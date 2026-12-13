@@ -1,0 +1,60 @@
+default_install_hook_types: [pre-commit, commit-msg]
+
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --no-sync ruff check
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+        require_serial: true
+      - id: ruff-format
+        name: ruff format --check
+        entry: uv run --no-sync ruff format --check
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+        require_serial: true
+      - id: ty-check
+        name: ty check
+        entry: uv run --no-sync ty check --error-on-warning
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+      - id: eslint
+        name: eslint
+        entry: pnpm --dir web run lint
+        language: system
+        files: ^web/
+        pass_filenames: false
+      - id: oxfmt-check
+        name: oxfmt --check
+        entry: pnpm --dir web run format:check
+        language: system
+        files: ^web/
+        pass_filenames: false
+      - id: svelte-check
+        name: svelte-check
+        entry: pnpm --dir web run check
+        language: system
+        files: ^web/
+        pass_filenames: false
+      - id: vitest
+        name: vitest
+        entry: pnpm --dir web run test
+        language: system
+        files: ^web/
+        pass_filenames: false
+      - id: conventional-commits
+        name: conventional commits (commit-msg)
+        language: system
+        stages: [commit-msg]
+        entry: >-
+          uv run --no-sync python -c "import pathlib, re, sys;
+          lines = [l for l in pathlib.Path(sys.argv[1]).read_text(encoding='utf-8').splitlines() if not l.startswith('#')];
+          subject = lines[0] if lines else '';
+          pat = re.compile(r'^(feat|fix|refactor|perf|test|docs|chore|build|ci)(\((core|config|sources|schemas?|text|excel|dialogue|pipeline|query|search|bundle|cli|web|ui|deploy|deps)\))?: [a-z0-9](?:[^\n]*[^\s.])?$');
+          ok = bool(subject) and len(subject) <= 72 and bool(pat.match(subject)) and (len(lines) == 1 or lines[1] == '');
+          sys.exit(0 if ok else (print('Invalid commit message: expected <type>[(<scope>)]: <lowercase summary> (<=72 chars, no trailing period, blank line before body)', file=sys.stderr) or 1))"

@@ -1,0 +1,468 @@
+import { describe, expect, it } from "vitest";
+
+import type {
+  CollectionSpeakerBreakdown,
+  DialogueChangelogEntry,
+  DialogueLineView,
+  QuestCollectionContent,
+} from "@/generated/types";
+import {
+  assignSpeakerColors,
+  buildMinimapModel,
+  buildSpeakerSparklines,
+  flattenBoundedScript,
+  groupChangelogEntries,
+  groupConversationLines,
+  matchesSpeakerQuery,
+  NEUTRAL_MINIMAP_BAND_COLOR,
+  prepareConversationLines,
+} from "@/lib/dialogue-script.ts";
+
+function makeLine(overrides: Partial<DialogueLineView>): DialogueLineView {
+  return {
+    conversation_key: "quest:1/talk:1:100:0",
+    collection_id: "quest:1",
+    seq_idx: 0,
+    dialog_node_id: 100,
+    text_key: "100",
+    text: "Hello",
+    speaker_name: "赫塔",
+    override_speaker_name: null,
+    title_speaker_name: null,
+    is_choice: false,
+    branch_depth: 0,
+    back_edge_ids: [],
+    ...overrides,
+  };
+}
+
+describe("dialogue-script", () => {
+  it("groups consecutive lines strictly by full 3-signal speaker tuple and flow boundaries", () => {
+    const lines: DialogueLineView[] = [
+      makeLine({ seq_idx: 0, dialog_node_id: 1, override_speaker_name: "似乎更为平静的赫塔" }),
+      makeLine({ seq_idx: 1, dialog_node_id: 2, override_speaker_name: "似乎更为平静的赫塔" }),
+      makeLine({ seq_idx: 2, dialog_node_id: 3, override_speaker_name: "更为平静的赫塔" }),
+      makeLine({
+        seq_idx: 3,
+        dialog_node_id: 4,
+        override_speaker_name: "更为平静的赫塔",
+        title_speaker_name: "骑士团后勤",
+      }),
+      makeLine({
+        seq_idx: 4,
+        dialog_node_id: 5,
+        override_speaker_name: "更为平静的赫塔",
+        title_speaker_name: "骑士团后勤",
+        is_choice: true,
+      }),
+      makeLine({
+        seq_idx: 5,
+        dialog_node_id: 6,
+        override_speaker_name: "更为平静的赫塔",
+        title_speaker_name: "骑士团后勤",
+        branch_depth: 1,
+      }),
+      makeLine({
+        seq_idx: 6,
+        dialog_node_id: 7,
+        override_speaker_name: "更为平静的赫塔",
+        title_speaker_name: "骑士团后勤",
+        branch_depth: 1,
+        back_edge_ids: [1],
+      }),
+      makeLine({
+        seq_idx: 7,
+        dialog_node_id: 8,
+        override_speaker_name: "更为平静的赫塔",
+        title_speaker_name: "骑士团后勤",
+        branch_depth: 1,
+      }),
+    ];
+
+    const groups = groupConversationLines(lines, false);
+    expect(groups.map((g) => g.lines.map((l) => l.dialog_node_id))).toEqual([
+      [1, 2],
+      [3],
+      [4],
+      [5],
+      [6, 7],
+      [8],
+    ]);
+
+    const bilingualLines: DialogueLineView[] = [
+      makeLine({
+        seq_idx: 0,
+        dialog_node_id: 10,
+        secondary: { speaker_name: "Hertha", override_speaker_name: "Calmer Hertha", text: "A" },
+      }),
+      makeLine({
+        seq_idx: 1,
+        dialog_node_id: 11,
+        secondary: {
+          speaker_name: "Hertha",
+          override_speaker_name: "Even Calmer Hertha",
+          text: "B",
+        },
+      }),
+    ];
+    expect(groupConversationLines(bilingualLines, false)).toHaveLength(1);
+    expect(groupConversationLines(bilingualLines, true)).toHaveLength(2);
+  });
+
+  it("pairs single-parent exit choices inline and attaches hints for shared exit sinks", () => {
+    const staircase: DialogueLineView[] = [
+      makeLine({ seq_idx: 0, dialog_node_id: 1, text: "留言一", next_dialog_ids: [2, 3] }),
+      makeLine({
+        seq_idx: 1,
+        dialog_node_id: 2,
+        text: "继续阅读…",
+        is_choice: true,
+        branch_depth: 0,
+        next_dialog_ids: [4],
+      }),
+      makeLine({ seq_idx: 2, dialog_node_id: 4, text: "留言二", next_dialog_ids: [5, 6] }),
+      makeLine({
+        seq_idx: 3,
+        dialog_node_id: 5,
+        text: "继续阅读…",
+        is_choice: true,
+        branch_depth: 0,
+        next_dialog_ids: [7],
+      }),
+      makeLine({ seq_idx: 4, dialog_node_id: 7, text: "留言三", next_dialog_ids: [] }),
+      makeLine({
+        seq_idx: 5,
+        dialog_node_id: 6,
+        text: "离开",
+        is_choice: true,
+        branch_depth: 1,
+        next_dialog_ids: [],
+      }),
+      makeLine({
+        seq_idx: 6,
+        dialog_node_id: 3,
+        text: "离开",
+        is_choice: true,
+        branch_depth: 1,
+        next_dialog_ids: [],
+      }),
+    ];
+    const preparedStaircase = prepareConversationLines(staircase);
+    expect(preparedStaircase.map((p) => p.line.dialog_node_id)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(preparedStaircase.map((p) => p.isPairedExit)).toEqual([
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+    ]);
+    expect(preparedStaircase.every((p) => p.displayDepth === 0)).toBe(true);
+
+    const sharedSink: DialogueLineView[] = [
+      makeLine({ seq_idx: 0, dialog_node_id: 10, text: "公告一", next_dialog_ids: [11, 99] }),
+      makeLine({
+        seq_idx: 1,
+        dialog_node_id: 11,
+        text: "继续阅读…",
+        is_choice: true,
+        branch_depth: 0,
+        next_dialog_ids: [12],
+      }),
+      makeLine({ seq_idx: 2, dialog_node_id: 12, text: "公告二", next_dialog_ids: [13, 99] }),
+      makeLine({
+        seq_idx: 3,
+        dialog_node_id: 13,
+        text: "继续阅读…",
+        is_choice: true,
+        branch_depth: 0,
+        next_dialog_ids: [14],
+      }),
+      makeLine({ seq_idx: 4, dialog_node_id: 14, text: "公告三", next_dialog_ids: [] }),
+      makeLine({
+        seq_idx: 5,
+        dialog_node_id: 99,
+        text: "离开",
+        secondary: { text: "Leave" },
+        is_choice: true,
+        branch_depth: 0,
+        next_dialog_ids: [],
+      }),
+    ];
+    const preparedShared = prepareConversationLines(sharedSink);
+    expect(preparedShared.map((p) => p.line.dialog_node_id)).toEqual([10, 11, 12, 13, 14, 99]);
+    expect(preparedShared[1]!.exitHints).toEqual([
+      { targetNodeId: 99, text: "离开", secondaryText: "Leave" },
+    ]);
+    expect(preparedShared[3]!.exitHints).toEqual([
+      { targetNodeId: 99, text: "离开", secondaryText: "Leave" },
+    ]);
+
+    const dupSharedSink: DialogueLineView[] = [
+      makeLine({ seq_idx: 0, dialog_node_id: 201, is_choice: true, next_dialog_ids: [203, 204] }),
+      makeLine({ seq_idx: 1, dialog_node_id: 202, is_choice: true, next_dialog_ids: [203, 204] }),
+      makeLine({ seq_idx: 2, dialog_node_id: 203, is_choice: true, next_dialog_ids: [205] }),
+      makeLine({
+        seq_idx: 3,
+        dialog_node_id: 204,
+        text: "就这个动作吧。",
+        is_choice: true,
+        next_dialog_ids: [],
+      }),
+      makeLine({ seq_idx: 4, dialog_node_id: 205, next_dialog_ids: [] }),
+    ];
+    const preparedDup = prepareConversationLines(dupSharedSink);
+    expect(preparedDup[2]!.exitHints).toEqual([
+      { targetNodeId: 204, text: "就这个动作吧。", secondaryText: null },
+    ]);
+
+    const npcContWithChoiceSinks: DialogueLineView[] = [
+      makeLine({ seq_idx: 0, dialog_node_id: 300, is_choice: false, next_dialog_ids: [301, 302] }),
+      makeLine({ seq_idx: 1, dialog_node_id: 301, is_choice: true, next_dialog_ids: [] }),
+      makeLine({ seq_idx: 2, dialog_node_id: 302, is_choice: false, next_dialog_ids: [] }),
+    ];
+    const preparedNpcCont = prepareConversationLines(npcContWithChoiceSinks);
+    expect(preparedNpcCont.map((p) => p.line.dialog_node_id)).toEqual([300, 301, 302]);
+    expect(preparedNpcCont.every((p) => !p.isPairedExit && p.exitHints.length === 0)).toBe(true);
+  });
+
+  it("flattens bounded quest content, detects duplicate nodes, and builds sparklines and minimap", () => {
+    const content: QuestCollectionContent = {
+      content_kind: "quest",
+      locale: "CHS",
+      collection_id: "quest:1",
+      quest_id: 1,
+      subquests: [
+        {
+          subquest_id: 10,
+          quest_id: 1,
+          sub_order: 1,
+          desc: "与派蒙交谈",
+          step_desc: "",
+          conversations: [
+            {
+              conversation_key: "quest:1/talk:1:100:0",
+              collection_id: "quest:1",
+              source_kind: "talk",
+              lines: [
+                makeLine({
+                  conversation_key: "quest:1/talk:1:100:0",
+                  dialog_node_id: 500,
+                  speaker_name: "派蒙",
+                  change: { kind: "added" },
+                }),
+                makeLine({
+                  conversation_key: "quest:1/talk:1:100:0",
+                  dialog_node_id: 501,
+                  speaker_name: "旅行者",
+                  change: { kind: "modified", old_doc_id: 1, diff: [] },
+                }),
+              ],
+            },
+          ],
+          subtitles: [],
+        },
+        {
+          subquest_id: 20,
+          quest_id: 1,
+          sub_order: 2,
+          desc: "击败魔物",
+          step_desc: "",
+          conversations: [],
+          subtitles: [],
+        },
+        {
+          subquest_id: 30,
+          quest_id: 1,
+          sub_order: 3,
+          desc: "回报",
+          step_desc: "",
+          conversations: [
+            {
+              conversation_key: "quest:1/talk:2:500:0",
+              collection_id: "quest:1",
+              source_kind: "talk",
+              lines: [
+                makeLine({
+                  conversation_key: "quest:1/talk:2:500:0",
+                  dialog_node_id: 500,
+                  speaker_name: "派蒙",
+                }),
+              ],
+            },
+          ],
+          subtitles: [],
+        },
+      ],
+      unattached_conversations: [],
+      unattached_subtitles: [
+        {
+          cutscene_id: 99,
+          text_key: "SUB_CHANGED",
+          text: "字幕变动",
+          change: { kind: "modified", old_doc_id: 2, diff: [] },
+        },
+      ],
+    };
+
+    const flat = flattenBoundedScript(content);
+    expect(flat.lines).toHaveLength(3);
+    expect(flat.duplicateNodeIds.has(500)).toBe(true);
+    expect(flat.duplicateNodeIds.has(501)).toBe(false);
+    expect(flat.addedCount).toBe(1);
+    expect(flat.modifiedCount).toBe(2);
+    expect(flat.changedSubtitles).toHaveLength(1);
+    expect(flat.changedSubtitles[0]?.domId).toBe("subtitle-99-SUB_CHANGED");
+    expect(flat.outline.map((o) => o.hasDialogue)).toEqual([true, false, true]);
+
+    const speakers: CollectionSpeakerBreakdown[] = [
+      {
+        name: "派蒙",
+        line_count: 2,
+        override_variants: [{ name: "最好的伙伴", line_count: 1 }],
+        title_variants: [{ name: "应急食品", line_count: 1 }],
+      },
+      { name: "旅行者", line_count: 1 },
+    ];
+    expect(matchesSpeakerQuery(speakers[0]!, "最好的伙伴")).toBe(true);
+    expect(matchesSpeakerQuery(speakers[0]!, "应急食品")).toBe(true);
+    expect(matchesSpeakerQuery(speakers[0]!, "不存在")).toBe(false);
+
+    const sparklines = buildSpeakerSparklines(flat.lines.length, flat.speakerLineIndices, 6);
+    expect(sparklines.get("派蒙")?.length).toBe(6);
+
+    const colors = assignSpeakerColors(speakers, ["派蒙"]);
+    const minimap = buildMinimapModel(flat.lines, colors, new Set(["派蒙"]), null, true);
+    expect(minimap.totalVisibleLines).toBe(3);
+    expect(minimap.changeTicks).toHaveLength(2);
+    expect(minimap.dividers).toHaveLength(1);
+
+    const manySpeakers: CollectionSpeakerBreakdown[] = Array.from({ length: 15 }, (_, i) => ({
+      name: `角色${i + 1}`,
+      line_count: 50 - i,
+    }));
+    const baseColors = assignSpeakerColors(manySpeakers, []);
+    expect(baseColors.size).toBe(12);
+    expect(baseColors.has("角色12")).toBe(true);
+    expect(baseColors.has("角色13")).toBe(false);
+
+    const withSelectedTop = assignSpeakerColors(manySpeakers, ["角色8"]);
+    expect(withSelectedTop.get("角色1")).toBe(baseColors.get("角色1"));
+    expect(withSelectedTop.get("角色8")).toBe(baseColors.get("角色8"));
+    expect(withSelectedTop.has("角色13")).toBe(false);
+
+    const withOverflowSelected = assignSpeakerColors(manySpeakers, ["角色1", "角色13"], "角色14");
+    expect(withOverflowSelected.get("角色1")).toBe(baseColors.get("角色1"));
+    expect(withOverflowSelected.get("角色13")).toBeDefined();
+    expect(withOverflowSelected.get("角色13")).not.toBe(withOverflowSelected.get("角色1"));
+    expect(withOverflowSelected.get("角色14")).toBeDefined();
+    expect(withOverflowSelected.get("角色14")).not.toBe(withOverflowSelected.get("角色13"));
+    expect(withOverflowSelected.has("角色15")).toBe(false);
+
+    const minorMap = new Map<string, string>();
+    const neutralMinimap = buildMinimapModel(flat.lines, minorMap, new Set(), null, false);
+    expect(neutralMinimap.bands.every((b) => b.color === NEUTRAL_MINIMAP_BAND_COLOR)).toBe(true);
+    const hoverMinor = buildMinimapModel(flat.lines, minorMap, new Set(), "派蒙", false);
+    expect(hoverMinor.bands.some((b) => b.color === "var(--primary)")).toBe(true);
+  });
+
+  it("groups dialogue changelog entries into updated, chapter-nested new, standalone, and pools", () => {
+    const entries: DialogueChangelogEntry[] = [
+      {
+        collection: {
+          collection_id: "quest:3029",
+          kind: "quest",
+          quest_family: "WQ",
+          title: "旧任务",
+        },
+        is_bounded: true,
+        is_new_collection: false,
+        new_line_count: 0,
+        modified_line_count: 1,
+      },
+      {
+        collection: {
+          collection_id: "quest:77114",
+          kind: "quest",
+          quest_family: "WQ",
+          title: "新任务一",
+          chapter_id: 10280,
+          chapter_num: "终章",
+          chapter_title: "映向仇雠的镜影",
+        },
+        is_bounded: true,
+        is_new_collection: true,
+        new_line_count: 100,
+        modified_line_count: 0,
+      },
+      {
+        collection: {
+          collection_id: "quest:77115",
+          kind: "quest",
+          quest_family: "WQ",
+          title: "新任务二",
+          chapter_id: 10280,
+          chapter_num: "终章",
+          chapter_title: "映向仇雠的镜影",
+        },
+        is_bounded: true,
+        is_new_collection: true,
+        new_line_count: 50,
+        modified_line_count: 0,
+      },
+      {
+        collection: {
+          collection_id: "quest:77501",
+          kind: "quest",
+          quest_family: "WQ",
+          title: "冰宫任务一",
+          quest_tag: "MAINQUEST_TAG_SNEZ_QUEEN",
+        },
+        is_bounded: true,
+        is_new_collection: true,
+        new_line_count: 40,
+        modified_line_count: 0,
+      },
+      {
+        collection: {
+          collection_id: "quest:77502",
+          kind: "quest",
+          quest_family: "WQ",
+          title: "冰宫任务二",
+          quest_tag: "MAINQUEST_TAG_SNEZ_QUEEN",
+        },
+        is_bounded: true,
+        is_new_collection: true,
+        new_line_count: 60,
+        modified_line_count: 0,
+      },
+      {
+        collection: { collection_id: "anecdote:108201", kind: "anecdote", title: "旅闻" },
+        is_bounded: true,
+        is_new_collection: true,
+        new_line_count: 20,
+        modified_line_count: 0,
+      },
+      {
+        collection: { collection_id: "talk_type:FREE", kind: "talk_type", title: "FREE" },
+        is_bounded: false,
+        is_new_collection: false,
+        new_line_count: 300,
+        modified_line_count: 2,
+      },
+    ];
+
+    const grouped = groupChangelogEntries(entries);
+    expect(grouped.updatedBounded).toHaveLength(1);
+    expect(grouped.newChapterGroups).toHaveLength(1);
+    expect(grouped.newChapterGroups[0]!.entries).toHaveLength(2);
+    expect(grouped.newChapterGroups[0]!.totalNewLines).toBe(150);
+    expect(grouped.newTagGroups).toHaveLength(1);
+    expect(grouped.newTagGroups[0]!.tag).toBe("MAINQUEST_TAG_SNEZ_QUEEN");
+    expect(grouped.newTagGroups[0]!.entries).toHaveLength(2);
+    expect(grouped.newTagGroups[0]!.totalNewLines).toBe(100);
+    expect(grouped.newStandalone).toHaveLength(1);
+    expect(grouped.unboundedPools).toHaveLength(1);
+  });
+});

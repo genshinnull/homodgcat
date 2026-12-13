@@ -1,0 +1,137 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import msgspec
+
+from homodgcat.bundle.manifest import normalize_sha256
+from homodgcat.config.loader import load_manifest_pin
+from homodgcat.config.models import DEFAULT_MANIFEST_PIN_PATH
+
+_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_bool_env(name: str, *, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in _TRUE_VALUES:
+        return True
+    if normalized in _FALSE_VALUES:
+        return False
+    msg = f"Invalid boolean environment variable {name}={raw!r}"
+    raise ValueError(msg)
+
+
+def _parse_int_env(name: str, *, default: int, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        msg = f"Invalid integer environment variable {name}={raw!r}"
+        raise ValueError(msg) from exc
+    if value < minimum:
+        msg = f"Environment variable {name} must be >= {minimum}, got {value}"
+        raise ValueError(msg)
+    return value
+
+
+def default_project_root() -> Path:
+    cwd = Path.cwd()
+    if (cwd / "web").is_dir():
+        return cwd
+    candidate = Path(__file__).resolve().parents[3]
+    if (candidate / "web").is_dir():
+        return candidate
+    return cwd
+
+
+def resolve_manifest_pin(
+    project_root: Path,
+    *,
+    explicit_sha256: str | None,
+    dev_mode: bool,
+    allow_unpinned: bool,
+    pin_path: Path | None = None,
+) -> str | None:
+    if allow_unpinned and explicit_sha256 is not None:
+        msg = "Cannot specify both manifest_sha256 and allow_unpinned"
+        raise ValueError(msg)
+    if explicit_sha256 is not None:
+        return normalize_sha256(explicit_sha256)
+    if allow_unpinned or dev_mode:
+        return None
+    resolved_pin = (project_root / DEFAULT_MANIFEST_PIN_PATH) if pin_path is None else pin_path
+    return load_manifest_pin(resolved_pin)
+
+
+class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
+    bundle_dir: Path
+    manifest_sha256: str | None = None
+    verify_checksums: bool = False
+    dev_mode: bool = False
+    debug: bool = False
+    web_root: Path
+    bundle_output_dir: Path
+    asset_url: str = "/static/"
+    vite_port: int = 5173
+    trusted_proxies: str | None = "127.0.0.1,::1"
+    cache_max_entries: int = 256
+    max_concurrency: int = 8
+    log_json: bool = True
+    log_level: str = "INFO"
+
+
+def load_web_settings() -> WebSettings:
+    project_root = default_project_root()
+    web_root = Path(os.getenv("HOMODGCAT_WEB_ROOT", str(project_root / "web"))).resolve()
+    bundle_dir = Path(
+        os.getenv("HOMODGCAT_BUNDLE", str(project_root / "dist" / "bundle"))
+    ).resolve()
+    bundle_output_dir = Path(os.getenv("HOMODGCAT_ASSETS_DIR", str(web_root / "dist"))).resolve()
+    dev_mode = (
+        _parse_bool_env("HOMODGCAT_DEV_MODE", default=False)
+        if os.getenv("HOMODGCAT_DEV_MODE") is not None
+        else _parse_bool_env("VITE_DEV_MODE", default=False)
+    )
+    debug = _parse_bool_env("HOMODGCAT_DEBUG", default=dev_mode)
+    log_json = _parse_bool_env("HOMODGCAT_LOG_JSON", default=not dev_mode)
+    allow_unpinned = _parse_bool_env("HOMODGCAT_ALLOW_UNPINNED", default=False)
+    explicit_sha256 = os.getenv("HOMODGCAT_MANIFEST_SHA256")
+    manifest_sha256 = resolve_manifest_pin(
+        project_root,
+        explicit_sha256=explicit_sha256,
+        dev_mode=dev_mode,
+        allow_unpinned=allow_unpinned,
+    )
+    verify_checksums = _parse_bool_env("HOMODGCAT_VERIFY_CHECKSUMS", default=False)
+    asset_url = os.getenv("ASSET_URL", "/static/")
+    vite_port = _parse_int_env("VITE_PORT", default=5173, minimum=1)
+    trusted_proxies_raw = os.getenv("LITESTAR_TRUSTED_PROXIES")
+    trusted_proxies = (
+        "127.0.0.1,::1" if trusted_proxies_raw is None else (trusted_proxies_raw or None)
+    )
+    cache_max_entries = _parse_int_env("HOMODGCAT_CACHE_MAX_ENTRIES", default=256, minimum=0)
+    max_concurrency = _parse_int_env("HOMODGCAT_MAX_CONCURRENCY", default=8, minimum=1)
+    log_level = os.getenv("HOMODGCAT_LOG_LEVEL", "DEBUG" if debug else "INFO").strip().upper()
+    return WebSettings(
+        bundle_dir=bundle_dir,
+        manifest_sha256=manifest_sha256,
+        verify_checksums=verify_checksums,
+        dev_mode=dev_mode,
+        debug=debug,
+        web_root=web_root,
+        bundle_output_dir=bundle_output_dir,
+        asset_url=asset_url,
+        vite_port=vite_port,
+        trusted_proxies=trusted_proxies,
+        cache_max_entries=cache_max_entries,
+        max_concurrency=max_concurrency,
+        log_json=log_json,
+        log_level=log_level,
+    )

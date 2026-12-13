@@ -1,0 +1,28 @@
+{
+  "placeholders": {
+    "nickname": {
+      "CHS": "旅行者",
+      "EN": "Traveler"
+    },
+    "realnames": {
+      "1": {
+        "CHS": "流浪者",
+        "EN": "Wanderer"
+      },
+      "2": {
+        "CHS": "小家伙",
+        "EN": "Little Guy"
+      }
+    }
+  },
+  "talk_roles": {
+    "TALK_ROLE_PLAYER": {
+      "CHS": "旅行者",
+      "EN": "Traveler"
+    },
+    "TALK_ROLE_MATE_AVATAR": {
+      "CHS": "反主",
+      "EN": "Twin"
+    }
+  }
+}

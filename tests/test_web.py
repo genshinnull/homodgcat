@@ -1,0 +1,1866 @@
+from __future__ import annotations
+
+import importlib
+import json
+import logging
+import sys
+import threading
+import time
+from pathlib import Path
+
+import anyio
+import msgspec
+import pytest
+from click.testing import CliRunner
+from litestar import Litestar
+from litestar.testing import AsyncTestClient
+
+from homodgcat.bundle.manifest import compute_file_sha256, read_sqlite_stats
+from homodgcat.bundle.models import MANIFEST_FILENAME, SQLITE_FILENAME, Manifest
+from homodgcat.cli import main as cli_group
+from homodgcat.config.loader import load_manifest_pin
+from homodgcat.query import (
+    AddedChange,
+    BundleSearcher,
+    DialogueChangelogSummaryCounts,
+    ExactAnd,
+    ExactOr,
+    ExactQuery,
+    ExactTerm,
+    QueryLimits,
+    QuestCollectionContent,
+)
+from homodgcat.web.app import create_app
+from homodgcat.web.cache import QueryCache
+from homodgcat.web.codec import (
+    decode_dialogue_changelog,
+    decode_dialogue_collection,
+    decode_dialogue_index,
+    decode_doc_keys_request,
+    decode_excel_changelog,
+    decode_excel_diff,
+    decode_excel_file,
+    decode_excel_index,
+    decode_text_search,
+)
+from homodgcat.web.logging import JsonLogFormatter, build_logging_config
+from homodgcat.web.models import (
+    BUNDLE_DOWNLOAD_URL,
+    GITHUB_REPO_URL,
+    WEB_EXPORTED_TYPES,
+    PatchSummary,
+    TextSearchQueryState,
+)
+from homodgcat.web.runner import (
+    APP_IMPORT_PATH,
+    ServeOptions,
+    build_litestar_run_args,
+    build_serve_env,
+)
+from homodgcat.web.settings import (
+    WebSettings,
+    load_web_settings,
+    resolve_manifest_pin,
+)
+from homodgcat.web.typegen import default_types_output_path, render_typescript_types
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WEB_ROOT = REPO_ROOT / "web"
+
+
+def _make_stub_web_env(tmp_path: Path) -> tuple[Path, Path]:
+    web_root = tmp_path / "web"
+    templates_dir = web_root / "templates"
+    templates_dir.mkdir(parents=True)
+    (templates_dir / "base.html.j2").write_text(
+        (WEB_ROOT / "templates" / "base.html.j2").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    public_dir = web_root / "public"
+    public_dir.mkdir()
+    (public_dir / "favicon.ico").write_bytes(b"\x00\x00\x01\x00ico-stub")
+    (public_dir / "favicon.png").write_bytes(b"\x89PNG\r\n\x1a\npng-stub")
+    (public_dir / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\napple-stub")
+    assets_dir = web_root / "dist"
+    (assets_dir / "assets").mkdir(parents=True)
+    (assets_dir / "favicon.ico").write_bytes(b"\x00\x00\x01\x00ico-stub")
+    (assets_dir / "favicon.png").write_bytes(b"\x89PNG\r\n\x1a\npng-stub")
+    (assets_dir / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\napple-stub")
+    (assets_dir / "assets" / "main-test1234.js").write_text("console.log('ok');", encoding="utf-8")
+    (assets_dir / "assets" / "main-test1234.css").write_text("body {}", encoding="utf-8")
+    manifest = {
+        "src/main.ts": {
+            "file": "assets/main-test1234.js",
+            "css": ["assets/main-test1234.css"],
+            "isEntry": True,
+            "src": "src/main.ts",
+        }
+    }
+    (assets_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return web_root, assets_dir
+
+
+def _build_test_app(
+    bundle_dir: Path,
+    tmp_path: Path,
+    *,
+    asset_url: str = "/static/",
+    dev_mode: bool = False,
+) -> Litestar:
+    web_root, assets_dir = _make_stub_web_env(tmp_path)
+    settings = WebSettings(
+        bundle_dir=bundle_dir,
+        web_root=web_root,
+        bundle_output_dir=assets_dir,
+        asset_url=asset_url,
+        dev_mode=dev_mode,
+        debug=False,
+        log_json=False,
+        cache_max_entries=16,
+    )
+    return create_app(settings=settings, enable_vite=True)
+
+
+@pytest.mark.anyio
+async def test_health_and_hidden_openapi(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, manifest = compiled_bundle_rel_beta
+    app = _build_test_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        health_resp = await client.get("/health")
+        assert health_resp.status_code == 200
+        assert health_resp.headers.get("cache-control") == "no-store"
+        payload = health_resp.json()
+        assert payload["status"] == "ok"
+        assert len(payload["bundle_short_sha"]) == 8
+        assert payload["latest_rel"] == manifest.latest_rel
+        assert payload["latest_beta"] == manifest.latest_beta
+        assert payload["cache_size"] == 0
+
+        schema_resp = await client.get("/schema")
+        assert schema_resp.status_code == 404
+        openapi_resp = await client.get("/schema/openapi.json")
+        assert openapi_resp.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_home_inertia_json_and_html_shell(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, manifest = compiled_bundle_rel_beta
+    app = _build_test_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        inertia_resp = await client.get("/", headers={"X-Inertia": "true"})
+        assert inertia_resp.status_code == 200
+        assert inertia_resp.headers.get("x-inertia") == "true"
+        body = inertia_resp.json()
+        assert body["component"] == "Home"
+        assert body["url"] == "/"
+        props = body["props"]
+        assert props["bundle"]["latest_rel"] == manifest.latest_rel
+        assert props["bundle"]["latest_beta"] == manifest.latest_beta
+        assert props["bundle"]["has_beta"] is True
+        assert props["bundle"]["dev_mode"] is False
+        assert props["channel"] == "REL"
+        assert props["supported_locales"] == ["CHS", "EN"]
+        assert "supported_channels" not in props
+        assert props["archive_stats"]["version_count"] >= 1
+        assert props["archive_stats"]["distinct_texts"] >= 1
+        assert "dialogue_lines" not in props["archive_stats"]
+        assert props["patch_summary"]["channel"] == "REL"
+        assert props["patch_summary"]["to_version"] == manifest.latest_rel
+
+        beta_home = await client.get("/?channel=BETA", headers={"X-Inertia": "true"})
+        assert beta_home.status_code == 200
+        beta_props = beta_home.json()["props"]
+        assert beta_props["channel"] == "BETA"
+        assert beta_props["patch_summary"]["channel"] == "BETA"
+        assert beta_props["patch_summary"]["to_version"] == manifest.latest_beta
+        assert beta_props["patch_summary"]["dialogue_collections"] is None
+
+        html_resp = await client.get("/")
+        assert html_resp.status_code == 200
+        assert "text/html" in html_resp.headers["content-type"]
+        html = html_resp.text
+        assert '<meta name="color-scheme" content="light dark"' in html
+        assert f"<title>HomoDGCat — REL {manifest.latest_rel}" in html
+        assert '<meta name="description" content="Genshin Impact in-game text archive"' in html
+        assert 'property="og:title"' in html
+        assert 'property="og:description" content="Genshin Impact in-game text archive"' in html
+        assert '<script type="application/json" id="app_page" data-page="app">' in html
+        assert "/static/assets/main-test1234.js" in html
+        assert "/static/assets/main-test1234.css" in html
+        assert 'href="/static/favicon.ico"' in html
+        assert 'href="/static/favicon.png"' in html
+        assert 'href="/static/apple-touch-icon.png"' in html
+
+        asset_resp = await client.get("/static/assets/main-test1234.js")
+        assert asset_resp.status_code == 200
+        assert "immutable" in asset_resp.headers.get("cache-control", "")
+
+        favicon_ico_resp = await client.get("/static/favicon.ico")
+        assert favicon_ico_resp.status_code == 200
+        assert favicon_ico_resp.content == b"\x00\x00\x01\x00ico-stub"
+
+        favicon_png_resp = await client.get("/static/favicon.png")
+        assert favicon_png_resp.status_code == 200
+        assert favicon_png_resp.content == b"\x89PNG\r\n\x1a\npng-stub"
+
+        apple_icon_resp = await client.get("/static/apple-touch-icon.png")
+        assert apple_icon_resp.status_code == 200
+        assert apple_icon_resp.content == b"\x89PNG\r\n\x1a\napple-stub"
+
+        root_favicon_resp = await client.get("/favicon.ico")
+        assert root_favicon_resp.status_code == 200
+        assert root_favicon_resp.headers["content-type"].startswith("image/x-icon")
+        assert root_favicon_resp.content == b"\x00\x00\x01\x00ico-stub"
+        assert "max-age=86400" in root_favicon_resp.headers.get("cache-control", "")
+
+        manifest_resp = await client.get("/static/manifest.json")
+        assert manifest_resp.status_code == 404
+
+        assert app.template_engine is not None
+        rendered_defaults = app.template_engine.render_string(
+            "{{ default_site_title() }}|{{ default_site_description() }}",
+            {},
+        )
+        assert rendered_defaults == "HomoDGCat|Genshin Impact in-game text archive"
+
+
+@pytest.mark.anyio
+async def test_home_dev_mode_prop_and_shell(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VITE_DEV_MODE", raising=False)
+    monkeypatch.delenv("VITE_PORT", raising=False)
+    bundle_dir, _ = compiled_bundle_rel_beta
+    dev_app = _build_test_app(bundle_dir, tmp_path / "dev", dev_mode=True)
+    async with AsyncTestClient(app=dev_app) as dev_client:
+        inertia_resp = await dev_client.get("/", headers={"X-Inertia": "true"})
+        assert inertia_resp.status_code == 200
+        assert inertia_resp.json()["props"]["bundle"]["dev_mode"] is True
+
+        html_resp = await dev_client.get("/")
+        assert html_resp.status_code == 200
+        assert "text/html" in html_resp.headers["content-type"]
+        assert "/@vite/client" in html_resp.text
+        assert '"dev_mode":true' in html_resp.text
+
+
+@pytest.mark.anyio
+async def test_custom_asset_url_applies_to_favicon(
+    compiled_bundle_rel_only: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, _ = compiled_bundle_rel_only
+    app = _build_test_app(bundle_dir, tmp_path, asset_url="/cdn-assets/")
+    async with AsyncTestClient(app=app) as client:
+        html_resp = await client.get("/")
+        assert html_resp.status_code == 200
+        assert 'href="/cdn-assets/favicon.ico"' in html_resp.text
+        assert 'href="/cdn-assets/favicon.png"' in html_resp.text
+        assert 'href="/cdn-assets/apple-touch-icon.png"' in html_resp.text
+
+        not_found_resp = await client.get("/missing-page")
+        assert not_found_resp.status_code == 404
+        assert 'href="/cdn-assets/favicon.ico"' in not_found_resp.text
+        assert 'href="/cdn-assets/favicon.png"' in not_found_resp.text
+        assert 'href="/cdn-assets/apple-touch-icon.png"' in not_found_resp.text
+        for href in ("/", "/excel", "/text", "/dialogue", "/changelog"):
+            assert f'href="{href}"' in not_found_resp.text
+
+
+@pytest.mark.anyio
+async def test_home_rel_only_bundle_omits_beta_channel(
+    compiled_bundle_rel_only: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, manifest = compiled_bundle_rel_only
+    app = _build_test_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        resp = await client.get("/", headers={"X-Inertia": "true"})
+        assert resp.status_code == 200
+        props = resp.json()["props"]
+        assert props["bundle"]["latest_rel"] == manifest.latest_rel
+        assert props["bundle"]["latest_beta"] is None
+        assert props["bundle"]["has_beta"] is False
+        assert "supported_channels" not in props
+
+
+@pytest.mark.anyio
+async def test_query_cache_lru_and_async_loader() -> None:
+    cache = QueryCache(max_entries=2)
+    calls = 0
+
+    def _load(value: str) -> str:
+        nonlocal calls
+        calls += 1
+        return f"loaded:{value}"
+
+    assert await cache.run_cached("a", lambda: _load("a")) == "loaded:a"
+    assert await cache.run_cached("a", lambda: _load("a")) == "loaded:a"
+    assert calls == 1
+    assert await cache.run_cached("b", lambda: _load("b")) == "loaded:b"
+    assert await cache.run_cached("a", lambda: _load("a")) == "loaded:a"
+    assert await cache.run_cached("c", lambda: _load("c")) == "loaded:c"
+
+    stats = cache.stats()
+    assert stats.hits == 2
+    assert stats.misses == 3
+    assert stats.size == 2
+    assert await cache.run_cached("b", lambda: _load("b2")) == "loaded:b2"
+
+
+@pytest.mark.anyio
+async def test_query_cache_zero_capacity_and_validation() -> None:
+    zero = QueryCache(max_entries=0)
+    assert await zero.run_cached("k", lambda: 1) == 1
+    assert await zero.run_cached("k", lambda: 2) == 2
+    assert zero.stats().size == 0
+    assert zero.stats().misses == 2
+    with pytest.raises(ValueError, match="non-negative"):
+        QueryCache(max_entries=-1)
+
+
+def test_json_log_formatter_and_logging_config() -> None:
+    formatter = JsonLogFormatter()
+    record = logging.LogRecord(
+        name="homodgcat.web",
+        level=logging.INFO,
+        pathname="app.py",
+        lineno=1,
+        msg="ready %s",
+        args=("ok",),
+        exc_info=None,
+    )
+    parsed = json.loads(formatter.format(record))
+    assert parsed["level"] == "INFO"
+    assert parsed["logger"] == "homodgcat.web"
+    assert parsed["message"] == "ready ok"
+    assert "ts" in parsed
+    assert "exception" not in parsed
+
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError:
+        exc_record = logging.LogRecord(
+            name="homodgcat.web",
+            level=logging.ERROR,
+            pathname="app.py",
+            lineno=2,
+            msg="failed",
+            args=(),
+            exc_info=sys.exc_info(),
+        )
+    exc_parsed = json.loads(formatter.format(exc_record))
+    assert "RuntimeError: boom" in exc_parsed["exception"]
+
+    error_cfg = build_logging_config(level="ERROR", json_logs=True)
+    assert error_cfg.root["level"] == "ERROR"
+    assert error_cfg.loggers["litestar"]["level"] == "ERROR"
+    debug_cfg = build_logging_config(level="DEBUG", json_logs=False)
+    assert debug_cfg.root["level"] == "DEBUG"
+    assert debug_cfg.loggers["litestar"]["level"] == "DEBUG"
+
+
+@pytest.mark.parametrize(
+    ("env_name", "env_val"),
+    [
+        ("HOMODGCAT_DEV_MODE", "maybe"),
+        ("HOMODGCAT_CACHE_MAX_ENTRIES", "abc"),
+        ("HOMODGCAT_CACHE_MAX_ENTRIES", "-5"),
+        ("HOMODGCAT_MAX_CONCURRENCY", "0"),
+        ("VITE_PORT", "0"),
+    ],
+)
+def test_load_web_settings_rejects_invalid_env(
+    monkeypatch: pytest.MonkeyPatch,
+    env_name: str,
+    env_val: str,
+) -> None:
+    monkeypatch.setenv(env_name, env_val)
+    with pytest.raises(ValueError, match=env_name):
+        load_web_settings()
+
+
+def test_load_web_settings_reads_homodgcat_bundle_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    custom_bundle = tmp_path / "custom-bundle"
+    monkeypatch.setenv("HOMODGCAT_BUNDLE", str(custom_bundle))
+    monkeypatch.setenv("HOMODGCAT_DEV_MODE", "0")
+    monkeypatch.setenv("VITE_DEV_MODE", "bogus")
+    settings = load_web_settings()
+    assert settings.bundle_dir == custom_bundle.resolve()
+    assert settings.dev_mode is False
+    assert settings.manifest_sha256 == load_manifest_pin(REPO_ROOT / "config" / "manifest.sha256")
+
+
+def test_resolve_manifest_pin_precedence(tmp_path: Path) -> None:
+    pin_sha = "1" * 64
+    override_sha = "2" * 64
+    pin_dir = tmp_path / "config"
+    pin_dir.mkdir()
+    (pin_dir / "manifest.sha256").write_text(f"{pin_sha}\n", encoding="utf-8")
+
+    assert (
+        resolve_manifest_pin(
+            tmp_path,
+            explicit_sha256=None,
+            dev_mode=False,
+            allow_unpinned=False,
+        )
+        == pin_sha
+    )
+    assert (
+        resolve_manifest_pin(
+            tmp_path,
+            explicit_sha256=None,
+            dev_mode=True,
+            allow_unpinned=False,
+        )
+        is None
+    )
+    assert (
+        resolve_manifest_pin(
+            tmp_path,
+            explicit_sha256=None,
+            dev_mode=False,
+            allow_unpinned=True,
+        )
+        is None
+    )
+    assert (
+        resolve_manifest_pin(
+            tmp_path,
+            explicit_sha256=override_sha.upper(),
+            dev_mode=True,
+            allow_unpinned=False,
+        )
+        == override_sha
+    )
+    with pytest.raises(ValueError, match="allow_unpinned"):
+        resolve_manifest_pin(
+            tmp_path,
+            explicit_sha256=override_sha,
+            dev_mode=False,
+            allow_unpinned=True,
+        )
+
+
+def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
+    prod = ServeOptions(bundle_dir=tmp_path)
+    prod_env = build_serve_env(prod)
+    assert prod_env["LITESTAR_APP"] == APP_IMPORT_PATH
+    assert prod_env["HOMODGCAT_BUNDLE"] == str(tmp_path.resolve())
+    assert prod_env["HOMODGCAT_DEV_MODE"] == "0"
+    assert prod_env["HOMODGCAT_DEBUG"] == "0"
+    assert prod_env["HOMODGCAT_ALLOW_UNPINNED"] == "0"
+    assert prod_env["HOMODGCAT_VERIFY_CHECKSUMS"] == "0"
+    assert prod_env["HOMODGCAT_MANIFEST_SHA256"] is None
+    assert build_litestar_run_args(prod) == [
+        "--app",
+        APP_IMPORT_PATH,
+        "run",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--workers",
+        "1",
+        "--static-path-expires",
+        "31536000",
+    ]
+
+    dev = ServeOptions(
+        bundle_dir=tmp_path,
+        host="0.0.0.0",
+        port=9000,
+        workers=2,
+        dev=True,
+        manifest_sha256="a" * 64,
+        allow_unpinned=False,
+        verify_checksums=True,
+        log_level="DEBUG",
+        log_json=True,
+    )
+    dev_env = build_serve_env(dev)
+    assert dev_env["HOMODGCAT_DEV_MODE"] == "1"
+    assert dev_env["HOMODGCAT_DEBUG"] == "1"
+    assert dev_env["HOMODGCAT_ALLOW_UNPINNED"] == "0"
+    assert dev_env["HOMODGCAT_VERIFY_CHECKSUMS"] == "1"
+    assert dev_env["HOMODGCAT_MANIFEST_SHA256"] == "a" * 64
+    assert dev_env["HOMODGCAT_LOG_LEVEL"] == "DEBUG"
+    assert dev_env["HOMODGCAT_LOG_JSON"] == "1"
+    assert build_litestar_run_args(dev) == [
+        "--app",
+        APP_IMPORT_PATH,
+        "run",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "9000",
+        "--workers",
+        "2",
+        "--static-path-expires",
+        "0",
+        "--reload",
+        "--debug",
+    ]
+
+
+def test_cli_serve_invokes_runner_and_enforces_pin(
+    compiled_bundle_rel_only: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_dir, _ = compiled_bundle_rel_only
+    bundle_sha = compute_file_sha256(bundle_dir / MANIFEST_FILENAME)
+    cli_main_module = importlib.import_module("homodgcat.cli.main")
+    captured: list[ServeOptions] = []
+    monkeypatch.setattr(cli_main_module, "run_web_server", captured.append)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_group,
+        ["serve", str(bundle_dir), "--port", "8081", "--dev", "--no-reload", "--verify-checksums"],
+    )
+    assert res.exit_code == 0, res.output
+    assert len(captured) == 1
+    assert captured[0] == ServeOptions(
+        bundle_dir=bundle_dir.resolve(),
+        host="127.0.0.1",
+        port=8081,
+        workers=1,
+        dev=True,
+        reload=False,
+        manifest_sha256=None,
+        allow_unpinned=False,
+        verify_checksums=True,
+        log_level=None,
+        log_json=None,
+    )
+
+    mismatch = runner.invoke(cli_group, ["serve", str(bundle_dir), "--json"])
+    assert mismatch.exit_code == 1
+    mismatch_err = json.loads(mismatch.stdout)
+    assert mismatch_err["ok"] is False
+    assert mismatch_err["error_type"] == "ValueError"
+
+    pinned = runner.invoke(
+        cli_group,
+        ["serve", str(bundle_dir), "--manifest-sha256", bundle_sha],
+    )
+    assert pinned.exit_code == 0, pinned.output
+    assert captured[-1].manifest_sha256 == bundle_sha
+    assert captured[-1].allow_unpinned is False
+
+    unpinned = runner.invoke(cli_group, ["serve", str(bundle_dir), "--no-pin"])
+    assert unpinned.exit_code == 0, unpinned.output
+    assert captured[-1].manifest_sha256 is None
+    assert captured[-1].allow_unpinned is True
+
+    monkeypatch.setenv("HOMODGCAT_MANIFEST_SHA256", "0" * 64)
+    unpinned_over_env = runner.invoke(cli_group, ["serve", str(bundle_dir), "--no-pin"])
+    assert unpinned_over_env.exit_code == 0, unpinned_over_env.output
+    assert captured[-1].manifest_sha256 is None
+    assert captured[-1].allow_unpinned is True
+
+    conflict = runner.invoke(
+        cli_group,
+        ["serve", str(bundle_dir), "--no-pin", "--manifest-sha256", bundle_sha],
+    )
+    assert conflict.exit_code == 2
+
+    missing = runner.invoke(cli_group, ["serve", str(tmp_path / "missing"), "--no-pin", "--json"])
+    assert missing.exit_code == 1
+    err = json.loads(missing.stdout)
+    assert err["ok"] is False
+    assert err["error_type"] == "FileNotFoundError"
+
+
+def test_generated_typescript_types_are_in_sync() -> None:
+    generated_path = default_types_output_path(REPO_ROOT)
+    assert generated_path.is_file(), f"Missing generated types file: {generated_path}"
+    expected = render_typescript_types(WEB_EXPORTED_TYPES)
+    actual = generated_path.read_text(encoding="utf-8")
+    assert actual == expected, (
+        "web/src/generated/types.ts is out of sync; run `pnpm --dir web run generate-types`"
+    )
+
+
+def test_typegen_renders_recursive_unions_and_optional_fields() -> None:
+    rendered = render_typescript_types((ExactQuery, AddedChange))
+    assert "export interface ExactQuery {" in rendered
+    assert 'mode: "exact";' in rendered
+    assert "expr: ExactTerm | ExactAnd | ExactOr;" in rendered
+    assert "case_sensitive?: boolean;" in rendered
+    assert "clauses: (ExactTerm | ExactAnd | ExactOr)[];" in rendered
+    assert "exclude?: (ExactTerm | ExactAnd | ExactOr)[];" in rendered
+    assert 'export interface AddedChange {\n  kind: "added";\n}' in rendered
+
+    class EmptyStrict(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
+        pass
+
+    empty_rendered = render_typescript_types((EmptyStrict,))
+    assert "export type EmptyStrict = Record<string, never>;" in empty_rendered
+
+
+@pytest.mark.anyio
+async def test_query_cache_singleflight_coalescing_and_concurrency_cap() -> None:
+    cache = QueryCache(max_entries=8, max_concurrency=2)
+    started = threading.Event()
+    release = threading.Event()
+    calls = 0
+
+    def _slow_load() -> str:
+        nonlocal calls
+        calls += 1
+        started.set()
+        release.wait(timeout=2.0)
+        return "shared-value"
+
+    results: list[str] = []
+
+    async def _worker() -> None:
+        results.append(await cache.run_cached("same", _slow_load))
+
+    async def _unblock() -> None:
+        await anyio.to_thread.run_sync(started.wait, 2.0)
+        await anyio.sleep(0.02)
+        release.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_worker)
+        tg.start_soon(_worker)
+        tg.start_soon(_worker)
+        tg.start_soon(_unblock)
+
+    assert results == ["shared-value", "shared-value", "shared-value"]
+    assert calls == 1
+    assert cache.stats().coalesced >= 1
+
+    fail_calls = 0
+
+    def _flaky() -> str:
+        nonlocal fail_calls
+        fail_calls += 1
+        if fail_calls == 1:
+            raise RuntimeError("transient")
+        return "recovered"
+
+    with pytest.raises(RuntimeError, match="transient"):
+        await cache.run_cached("retry-key", _flaky)
+    assert await cache.run_cached("retry-key", _flaky) == "recovered"
+    assert fail_calls == 2
+
+    active = 0
+    peak = 0
+    guard = threading.Lock()
+
+    def _bounded(idx: int) -> int:
+        nonlocal active, peak
+        with guard:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.02)
+        with guard:
+            active -= 1
+        return idx
+
+    async def _run_distinct(idx: int) -> None:
+        assert await cache.run_cached(f"k-{idx}", lambda: _bounded(idx)) == idx
+
+    async with anyio.create_task_group() as tg:
+        for i in range(6):
+            tg.start_soon(_run_distinct, i)
+
+    assert peak <= 2
+    with pytest.raises(ValueError, match="max_concurrency"):
+        QueryCache(max_entries=4, max_concurrency=0)
+
+    cancel_started = threading.Event()
+    cancel_release = threading.Event()
+    handoff_calls = 0
+
+    def _cancellable_load() -> str:
+        nonlocal handoff_calls
+        handoff_calls += 1
+        if handoff_calls == 1:
+            cancel_started.set()
+            cancel_release.wait(timeout=2.0)
+            return "first"
+        return "second"
+
+    follower_out: list[str] = []
+
+    async def _leader() -> None:
+        await cache.run_cached("cancel-key", _cancellable_load)
+
+    async def _follower() -> None:
+        await anyio.to_thread.run_sync(cancel_started.wait, 2.0)
+        follower_out.append(await cache.run_cached("cancel-key", _cancellable_load))
+
+    async def _cancel_leader(scope: anyio.CancelScope) -> None:
+        await anyio.to_thread.run_sync(cancel_started.wait, 2.0)
+        await anyio.sleep(0.02)
+        scope.cancel()
+        cancel_release.set()
+
+    async with anyio.create_task_group() as outer_tg:
+        leader_scope = anyio.CancelScope()
+
+        async def _scoped_leader() -> None:
+            with leader_scope:
+                await _leader()
+
+        outer_tg.start_soon(_scoped_leader)
+        outer_tg.start_soon(_follower)
+        outer_tg.start_soon(_cancel_leader, leader_scope)
+
+    assert follower_out in (["first"], ["second"])
+    assert handoff_calls >= 1
+
+
+def test_text_search_codec_round_trip_and_validation() -> None:
+    limits = QueryLimits()
+    expr = ExactAnd(
+        clauses=[
+            ExactOr(clauses=[ExactTerm(text="Alpha"), ExactTerm(text="Beta")]),
+            ExactTerm(text="Gamma"),
+        ],
+        exclude=[ExactTerm(text="Skip")],
+    )
+    state = TextSearchQueryState(
+        mode="exact",
+        channel="REL",
+        locale="EN",
+        secondary_locale="CHS",
+        q="",
+        operator="and",
+        exact=expr,
+        case_sensitive=True,
+        key="",
+        include_history=True,
+        changelog=None,
+        text_sources=["TextMap", "Readable"],
+        ref_kinds=["dialogue"],
+        first_seen_kind="pair",
+        first_seen_min="1.0",
+        first_seen_max="7.2",
+        speaker_name="Paimon",
+        talk_role_id=None,
+        collection_id="quest:100",
+        chapter_id=None,
+        activity_id=None,
+        excel_filename=None,
+        sort="oldest",
+        page=3,
+        limit=25,
+    )
+    params = {
+        "locale": "EN",
+        "secondary": "1",
+        "mode": "exact",
+        "exact": msgspec.json.encode(expr).decode("utf-8"),
+        "cs": "1",
+        "history": "1",
+        "sources": "TextMap,Readable",
+        "refs": "dialogue",
+        "fs_kind": "pair",
+        "fs_min": "1.0",
+        "fs_max": "7.2",
+        "speaker": "Paimon",
+        "collection": "quest:100",
+        "sort": "oldest",
+        "page": "3",
+        "limit": "25",
+    }
+    decoded = decode_text_search(params, has_beta=True, limits=limits, changelog_mode=False)
+    assert decoded.error is None
+    assert decoded.state == state
+    assert decoded.search_request is not None
+    assert decoded.search_request.offset == 50
+    assert decoded.search_request.limit == 25
+    assert isinstance(decoded.search_request.query, ExactQuery)
+    assert decoded.search_request.query.case_sensitive is True
+
+    blank_rel = decode_text_search(
+        {"sort": "relevance"}, has_beta=True, limits=limits, changelog_mode=False
+    )
+    assert blank_rel.error is None
+    assert blank_rel.state.sort is None
+
+    doc_req = decode_doc_keys_request(
+        {"doc_id": "42", "locale": "CHS", "secondary": "1", "limit": "10", "offset": "5"},
+        has_beta=True,
+        limits=limits,
+    )
+    assert doc_req.doc_id == 42
+    assert doc_req.secondary_locale == "EN"
+    assert doc_req.limit == 10
+    assert doc_req.offset == 5
+    at_offset_cap = decode_doc_keys_request(
+        {"doc_id": "42", "offset": "500"},
+        has_beta=True,
+        limits=limits,
+    )
+    assert at_offset_cap.offset == 500
+    with pytest.raises(ValueError, match="offset"):
+        decode_doc_keys_request(
+            {"doc_id": "42", "offset": "501"},
+            has_beta=True,
+            limits=limits,
+        )
+    unbounded_offset = decode_doc_keys_request(
+        {"doc_id": "42", "offset": "999"},
+        has_beta=True,
+        limits=QueryLimits.unbounded(),
+    )
+    assert unbounded_offset.offset == 999
+    with pytest.raises(ValueError, match="doc_id"):
+        decode_doc_keys_request({}, has_beta=True, limits=limits)
+    with pytest.raises(ValueError, match="collection"):
+        decode_doc_keys_request(
+            {"doc_id": "42", "collection": "c" * 300},
+            has_beta=True,
+            limits=limits,
+        )
+
+
+@pytest.mark.parametrize(
+    ("params", "has_beta", "cl_mode"),
+    [
+        ({"channel": "BETA"}, False, False),
+        ({"locale": "JP"}, True, False),
+        ({"locale": "CHS", "secondary": "CHS"}, True, False),
+        ({"mode": "exact", "exact": "not-json"}, True, False),
+        ({"mode": "exact", "exact": "{" + " " * 17_000 + "}"}, True, False),
+        (
+            {
+                "mode": "exact",
+                "exact": json.dumps(
+                    {
+                        "op": "and",
+                        "clauses": [{"op": "or", "clauses": []}] * 40,
+                        "exclude": [],
+                    }
+                ),
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "mode": "exact",
+                "exact": msgspec.json.encode(ExactTerm(text="a")).decode("utf-8"),
+                "cs": "1",
+            },
+            True,
+            False,
+        ),
+        ({"mode": "key"}, True, True),
+        ({"channel": "BETA", "speaker": "Paimon"}, True, False),
+        ({"excel": "AvatarExcelConfigData", "speaker": "Paimon"}, True, False),
+        ({"speaker": "Paimon", "role_id": "1"}, True, False),
+        ({"chapter": "1", "activity": "2"}, True, False),
+        ({"fs_min": "7.2", "fs_max": "1.0"}, True, False),
+        ({"page": "0"}, True, False),
+        ({"page": str(10**40)}, True, False),
+        ({"limit": "999"}, True, False),
+        ({"sort": "bogus"}, True, False),
+        ({"chapter": "99999999999999999999"}, True, False),
+        ({"activity": "99999999999999999999"}, True, False),
+        ({"q": "x" * 300}, True, False),
+        ({"speaker": "s" * 300}, True, False),
+        ({"role_id": "r" * 300}, True, False),
+        ({"collection": "c" * 300}, True, False),
+        ({"excel": "e" * 300}, True, False),
+        ({"mode": "key", "key": "x" * 300}, True, False),
+        ({"mode": "key", "key": "123", "sources": "TextMap,Readable"}, True, False),
+    ],
+)
+def test_text_search_codec_rejects_invalid_inputs(
+    params: dict[str, str],
+    has_beta: bool,
+    cl_mode: bool,
+) -> None:
+    limits = QueryLimits()
+    res = decode_text_search(params, has_beta=has_beta, limits=limits, changelog_mode=cl_mode)
+    assert res.error is not None
+    assert res.search_request is None
+    assert res.key_lookup is None
+    assert res.state.page == 1
+    assert len(res.state.q) <= 256
+    assert len(res.state.key) <= 256
+    if "exact" in params and params.get("cs") != "1":
+        assert res.state.exact is None
+
+
+@pytest.mark.anyio
+async def test_text_search_changelog_and_internal_helpers(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, manifest = compiled_bundle_rel_beta
+    short_sha = compute_file_sha256(bundle_dir / MANIFEST_FILENAME)[:8]
+    with BundleSearcher(bundle_dir, manifest_sha256=None) as searcher:
+        browse_req = decode_text_search({}, has_beta=True, limits=searcher.limits).search_request
+        assert browse_req is not None
+        sample_browse = searcher.text.search(browse_req)
+        assert sample_browse.hits
+        first_hit = sample_browse.hits[0]
+        first_key = first_hit.keys[0].text_key
+        excel_files = searcher.excel.list_files(channel="REL", locale="CHS").files
+        sample_excel = excel_files[0].filename if excel_files else None
+        chapters = searcher.dialogue.list_chapters(locale="CHS")
+        sample_chapter_id = chapters[0].chapter_id if chapters else None
+        speakers = searcher.dialogue.autocomplete_speakers("派", locale="CHS", limit=5)
+        if not speakers:
+            speakers = searcher.dialogue.autocomplete_speakers("a", locale="EN", limit=5)
+
+    app = _build_test_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        browse_resp = await client.get("/text", headers={"X-Inertia": "true"})
+        assert browse_resp.status_code == 200
+        browse_body = browse_resp.json()
+        assert browse_body["component"] == "TextSearch"
+        assert browse_body["props"]["error"] is None
+        assert browse_body["props"]["response"]["total"] >= 1
+        assert len(browse_body["props"]["versions"]) >= 1
+
+        snippet = first_hit.text.strip().split()[0][:12]
+        fuzzy_resp = await client.get(
+            "/text",
+            params={"q": snippet, "secondary": "1"},
+            headers={"X-Inertia": "true"},
+        )
+        assert fuzzy_resp.status_code == 200
+        fuzzy_props = fuzzy_resp.json()["props"]
+        assert fuzzy_props["state"]["secondary_locale"] == "EN"
+        assert fuzzy_props["response"]["total"] >= 1
+
+        fuzzy_html = await client.get("/text", params={"q": snippet})
+        assert fuzzy_html.status_code == 200
+        assert f"<title>{snippet} — Text Search — HomoDGCat</title>" in fuzzy_html.text
+
+        exact_json = msgspec.json.encode(ExactTerm(text=snippet)).decode("utf-8")
+        exact_resp = await client.get(
+            "/text",
+            params={"mode": "exact", "exact": exact_json},
+            headers={"X-Inertia": "true"},
+        )
+        assert exact_resp.status_code == 200
+        assert exact_resp.json()["props"]["response"]["total"] >= 1
+
+        key_resp = await client.get(
+            "/text",
+            params={"mode": "key", "key": first_key},
+            headers={"X-Inertia": "true"},
+        )
+        assert key_resp.status_code == 200
+        assert key_resp.json()["props"]["response"]["total"] >= 1
+
+        invalid_resp = await client.get(
+            "/text",
+            params={"channel": "BETA", "speaker": "Paimon"},
+            headers={"X-Inertia": "true"},
+        )
+        assert invalid_resp.status_code == 200
+        assert invalid_resp.json()["props"]["error"] is not None
+        assert invalid_resp.json()["props"]["response"] is None
+
+        if sample_chapter_id is not None:
+            ch_resp = await client.get(
+                "/text",
+                params={"chapter": str(sample_chapter_id)},
+                headers={"X-Inertia": "true"},
+            )
+            assert ch_resp.status_code == 200
+            assert ch_resp.json()["props"]["active_container_label"] is not None
+
+        cl_resp = await client.get("/changelog", headers={"X-Inertia": "true"})
+        assert cl_resp.status_code == 200
+        cl_body = cl_resp.json()
+        assert cl_body["component"] == "Changelog"
+        assert cl_body["props"]["active_tab"] == "text"
+        assert cl_body["props"]["state"]["changelog"] == "all"
+        assert cl_body["props"]["response"] is not None
+
+        cl_beta = await client.get(
+            "/changelog/text",
+            params={"channel": "BETA", "change": "modified"},
+            headers={"X-Inertia": "true"},
+        )
+        assert cl_beta.status_code == 200
+        assert cl_beta.json()["props"]["state"]["channel"] == "BETA"
+        assert cl_beta.json()["props"]["state"]["changelog"] == "modified"
+        assert cl_beta.json()["props"]["patch_summary"]["to_version"] == manifest.latest_beta
+
+        cl_dialogue = await client.get(
+            "/changelog/dialogue",
+            params={"channel": "BETA"},
+            headers={"X-Inertia": "true"},
+        )
+        assert cl_dialogue.status_code == 200
+        assert cl_dialogue.json()["props"]["active_tab"] == "dialogue"
+        assert cl_dialogue.json()["props"]["state"]["channel"] == "REL"
+
+        cl_excel = await client.get("/changelog/excel", headers={"X-Inertia": "true"})
+        assert cl_excel.status_code == 200
+        assert cl_excel.json()["props"]["active_tab"] == "excel"
+
+        cl_missing = await client.get("/changelog/unknown", headers={"X-Inertia": "true"})
+        assert cl_missing.status_code == 404
+        assert cl_missing.headers.get("x-inertia") is None
+
+        cl_missing_html = await client.get("/changelog/unknown")
+        assert cl_missing_html.status_code == 404
+        assert '"component":"Changelog"' not in cl_missing_html.text
+
+        xss_html = await client.get("/text", params={"q": "</title><script>alert(1)</script>"})
+        assert xss_html.status_code == 200
+        assert "<script>alert(1)</script>" not in xss_html.text
+        assert "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;" in xss_html.text
+
+        ac_too_long = await client.get("/_internal/autocomplete/speakers", params={"q": "x" * 200})
+        assert ac_too_long.status_code == 400
+        ac_bad_limit = await client.get(
+            "/_internal/autocomplete/speakers", params={"q": "a", "limit": "999"}
+        )
+        assert ac_bad_limit.status_code == 400
+        history_empty = await client.get(
+            "/_internal/text/key-history",
+            params={"text_key": "   ", "text_source": "TextMap"},
+        )
+        assert history_empty.status_code == 400
+
+        doc_keys_ok = await client.get(
+            "/_internal/text/doc-keys",
+            params={"doc_id": str(first_hit.doc_id), "v": short_sha},
+        )
+        assert doc_keys_ok.status_code == 200
+        assert "immutable" in doc_keys_ok.headers["cache-control"]
+        assert doc_keys_ok.headers["vary"] == "Accept-Encoding"
+        assert doc_keys_ok.json()["total"] >= 1
+
+        doc_keys_unversioned = await client.get(
+            "/_internal/text/doc-keys",
+            params={"doc_id": str(first_hit.doc_id)},
+        )
+        assert doc_keys_unversioned.status_code == 200
+        assert doc_keys_unversioned.headers["cache-control"] == "no-store"
+
+        doc_keys_wrong_v = await client.get(
+            "/_internal/text/doc-keys",
+            params={"doc_id": str(first_hit.doc_id), "v": "00000000"},
+        )
+        assert doc_keys_wrong_v.status_code == 200
+        assert doc_keys_wrong_v.headers["cache-control"] == "no-store"
+
+        doc_keys_overflow = await client.get(
+            "/_internal/text/doc-keys",
+            params={"doc_id": "99999999999999999999"},
+        )
+        assert doc_keys_overflow.status_code == 400
+
+        doc_keys_at_offset_cap = await client.get(
+            "/_internal/text/doc-keys",
+            params={"doc_id": str(first_hit.doc_id), "offset": "500", "v": short_sha},
+        )
+        assert doc_keys_at_offset_cap.status_code == 200
+        assert doc_keys_at_offset_cap.json()["offset"] == 500
+
+        doc_keys_offset_overflow = await client.get(
+            "/_internal/text/doc-keys",
+            params={"doc_id": str(first_hit.doc_id), "offset": "501", "v": short_sha},
+        )
+        assert doc_keys_offset_overflow.status_code == 400
+
+        text_props = await client.get("/text", headers={"X-Inertia": "true"})
+        assert text_props.status_code == 200
+        assert text_props.json()["props"]["max_doc_keys_offset"] == 500
+
+        cl_text_props = await client.get("/changelog/text", headers={"X-Inertia": "true"})
+        assert cl_text_props.status_code == 200
+        assert cl_text_props.json()["props"]["max_doc_keys_offset"] == 500
+
+        cl_excel_props = await client.get("/changelog/excel", headers={"X-Inertia": "true"})
+        assert cl_excel_props.status_code == 200
+        assert cl_excel_props.json()["props"]["max_doc_keys_offset"] == 500
+
+        cl_dialogue_props = await client.get("/changelog/dialogue", headers={"X-Inertia": "true"})
+        assert cl_dialogue_props.status_code == 200
+        assert cl_dialogue_props.json()["props"]["max_doc_keys_offset"] == 500
+
+        chapter_overflow = await client.get(
+            "/text",
+            params={"chapter": "99999999999999999999"},
+            headers={"X-Inertia": "true"},
+        )
+        assert chapter_overflow.status_code == 200
+        assert chapter_overflow.json()["props"]["error"] is not None
+
+        history_ok = await client.get(
+            "/_internal/text/key-history",
+            params={
+                "text_key": first_key,
+                "text_source": first_hit.text_source,
+                "locale": first_hit.locale,
+                "secondary": "1",
+                "v": short_sha,
+            },
+        )
+        assert history_ok.status_code == 200
+        assert "immutable" in history_ok.headers["cache-control"]
+        assert len(history_ok.json()["entries"]) >= 1
+
+        history_bad = await client.get(
+            "/_internal/text/key-history",
+            params={"text_key": first_key, "text_source": "InvalidSource"},
+        )
+        assert history_bad.status_code == 400
+
+        if sample_excel is not None:
+            ac_excel = await client.get(
+                "/_internal/autocomplete/excel-files",
+                params={"q": sample_excel[:4], "v": short_sha},
+            )
+            assert ac_excel.status_code == 200
+            assert "immutable" in ac_excel.headers["cache-control"]
+            assert sample_excel in ac_excel.json()["items"]
+
+        ac_col = await client.get(
+            "/_internal/autocomplete/collections",
+            params={"q": "quest:", "v": short_sha},
+        )
+        assert ac_col.status_code == 200
+        assert "items" in ac_col.json()
+
+        ac_spk = await client.get(
+            "/_internal/autocomplete/speakers",
+            params={"q": "a", "locale": "EN", "v": short_sha},
+        )
+        assert ac_spk.status_code == 200
+        assert "items" in ac_spk.json()
+        if speakers:
+            assert len(speakers) >= 1
+
+
+@pytest.mark.anyio
+async def test_robots_txt_noscript_and_robots_headers(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, _manifest = compiled_bundle_rel_beta
+    app = _build_test_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        robots = await client.get("/robots.txt")
+        assert robots.status_code == 200
+        assert robots.headers["content-type"].startswith("text/plain")
+        assert robots.headers["cache-control"] == "public, max-age=86400"
+        assert "x-robots-tag" not in robots.headers
+        assert "optimized for human browsing only" in robots.text
+        assert GITHUB_REPO_URL in robots.text
+        assert BUNDLE_DOWNLOAD_URL in robots.text
+        assert "Allow: /$\nAllow: /static/\nDisallow: /\n" in robots.text
+
+        home = await client.get("/")
+        assert home.status_code == 200
+        assert "x-robots-tag" not in home.headers
+        assert "<noscript>" in home.text
+        assert "optimized for human browsing only" in " ".join(home.text.split())
+        assert GITHUB_REPO_URL in home.text
+        assert BUNDLE_DOWNLOAD_URL in home.text
+
+        home_beta = await client.get("/", params={"channel": "BETA"})
+        assert home_beta.status_code == 200
+        assert home_beta.headers.get("x-robots-tag") == "noindex, nofollow"
+
+        for path in ("/text", "/changelog", "/changelog/excel", "/changelog/dialogue"):
+            html_resp = await client.get(path)
+            assert html_resp.status_code == 200
+            assert html_resp.headers.get("x-robots-tag") == "noindex, nofollow"
+            inertia_resp = await client.get(path, headers={"X-Inertia": "true"})
+            assert inertia_resp.status_code == 200
+            assert inertia_resp.headers.get("x-robots-tag") == "noindex, nofollow"
+
+        health = await client.get("/health")
+        assert health.status_code == 200
+        assert health.headers.get("x-robots-tag") == "noindex, nofollow"
+
+        helper = await client.get("/_internal/autocomplete/speakers", params={"q": "a"})
+        assert helper.status_code == 200
+        assert helper.headers.get("x-robots-tag") == "noindex, nofollow"
+
+        favicon = await client.get("/static/favicon.png")
+        assert favicon.status_code == 200
+        assert "x-robots-tag" not in favicon.headers
+
+        root_favicon = await client.get("/favicon.ico")
+        assert root_favicon.status_code == 200
+        assert "x-robots-tag" not in root_favicon.headers
+
+    custom_app = _build_test_app(bundle_dir, tmp_path / "custom", asset_url="/cdn-assets/")
+    async with AsyncTestClient(app=custom_app) as client:
+        custom_robots = await client.get("/robots.txt")
+        assert custom_robots.status_code == 200
+        assert "Allow: /$\nAllow: /cdn-assets/\nDisallow: /\n" in custom_robots.text
+
+        custom_favicon = await client.get("/cdn-assets/favicon.png")
+        assert custom_favicon.status_code == 200
+        assert "x-robots-tag" not in custom_favicon.headers
+
+    external_app = _build_test_app(
+        bundle_dir, tmp_path / "external", asset_url="https://cdn.example.com/static/"
+    )
+    async with AsyncTestClient(app=external_app) as client:
+        external_robots = await client.get("/robots.txt")
+        assert external_robots.status_code == 200
+        assert "Allow: /$\nDisallow: /\n" in external_robots.text
+
+
+def test_dialogue_codec_parsing() -> None:
+    limits = QueryLimits()
+    idx_default = decode_dialogue_index([], limits=limits)
+    assert idx_default.tab == "chapters"
+    assert idx_default.locale == "CHS"
+    assert idx_default.page == 1
+
+    idx_tags = decode_dialogue_index([("tab", "tags"), ("locale", "EN")], limits=limits)
+    assert idx_tags.tab == "tags"
+    assert idx_tags.locale == "EN"
+
+    idx_quests = decode_dialogue_index(
+        [
+            ("tab", "quests"),
+            ("locale", "EN"),
+            ("family", "WQ"),
+            ("q", "aranyaka"),
+            ("page", "2"),
+            ("limit", "25"),
+        ],
+        limits=limits,
+    )
+    assert idx_quests.tab == "quests"
+    assert idx_quests.locale == "EN"
+    assert idx_quests.quest_family == "WQ"
+    assert idx_quests.q == "aranyaka"
+    assert idx_quests.page == 2
+    assert idx_quests.limit == 25
+
+    coll_state, coll_err = decode_dialogue_collection(
+        [
+            ("locale", "CHS"),
+            ("secondary", "1"),
+            ("changes", "1"),
+            ("speaker", "Paimon"),
+            ("conv", "talk:1:101:0"),
+            ("node", "101"),
+            ("radius", "10"),
+        ],
+        limits=limits,
+    )
+    assert coll_err is None
+    assert coll_state.secondary_locale == "EN"
+    assert coll_state.changes is True
+    assert coll_state.speaker == "Paimon"
+    assert coll_state.conv == "talk:1:101:0"
+    assert coll_state.node == 101
+    assert coll_state.radius == 10
+
+    cl_state = decode_dialogue_changelog(
+        [
+            ("locale", "EN"),
+            ("view", "speakers"),
+            ("kind", "anecdote"),
+            ("family", "AQ"),
+            ("tag", "MAINQUEST_TAG_GUIDE"),
+        ]
+    )
+    assert cl_state.locale == "EN"
+    assert cl_state.view == "speakers"
+    assert cl_state.kind == "anecdote"
+    assert cl_state.quest_family is None
+    assert cl_state.quest_tag is None
+
+    cl_tag_state = decode_dialogue_changelog(
+        [("locale", "CHS"), ("kind", "quest"), ("tag", "MAINQUEST_TAG_SNEZ_QUEEN")]
+    )
+    assert cl_tag_state.quest_tag == "MAINQUEST_TAG_SNEZ_QUEEN"
+
+
+@pytest.mark.anyio
+async def test_inertia_once_props_and_dialogue_routes_end_to_end(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, _manifest = compiled_bundle_rel_beta
+    pin = compute_file_sha256(bundle_dir / MANIFEST_FILENAME)
+    short_sha = pin[:8]
+    with BundleSearcher(bundle_dir, manifest_sha256=pin) as searcher:
+        chapters = searcher.dialogue.list_chapters(locale="CHS")
+        activities = searcher.dialogue.list_activities(locale="CHS")
+        tags = searcher.dialogue.list_quest_tags()
+        collections = searcher.dialogue.list_collections(locale="CHS")
+        bounded_sample = next((c for c in collections if c.kind == "quest"), None)
+        pool_sample = next(
+            (c for c in collections if c.kind not in {"quest", "anecdote", "activity_talk"}),
+            None,
+        )
+        conv_sample_key: str | None = None
+        pool_sample_node: int | None = None
+        if bounded_sample is not None:
+            content = searcher.dialogue.get_collection_content(
+                bounded_sample.collection_id, locale="CHS"
+            )
+            if isinstance(content, QuestCollectionContent):
+                for sq in content.subquests:
+                    if sq.conversations:
+                        conv_sample_key = sq.conversations[0].conversation_key
+                        break
+                if conv_sample_key is None and content.unattached_conversations:
+                    conv_sample_key = content.unattached_conversations[0].conversation_key
+            elif content.conversations:
+                conv_sample_key = content.conversations[0].conversation_key
+        if pool_sample is not None:
+            page = searcher.dialogue.get_pool_page(pool_sample.collection_id, locale="CHS", limit=5)
+            for conv in page.conversations:
+                if conv.lines:
+                    pool_sample_node = conv.lines[0].dialog_node_id
+                    if conv_sample_key is None:
+                        conv_sample_key = conv.conversation_key
+                    break
+        cl_speakers = searcher.dialogue.changelog_added_speakers(locale="CHS")
+
+    app = _build_test_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        once_expected = {"bundle", "supported_locales", "versions"}
+        home_initial = await client.get("/", headers={"X-Inertia": "true"})
+        assert home_initial.status_code == 200
+        home_body = home_initial.json()
+        assert once_expected <= set(home_body.get("onceProps", {}))
+        assert once_expected <= set(home_body["props"])
+
+        home_cached = await client.get(
+            "/",
+            headers={
+                "X-Inertia": "true",
+                "X-Inertia-Except-Once-Props": ",".join(sorted(once_expected)),
+            },
+        )
+        assert home_cached.status_code == 200
+        cached_props = home_cached.json()["props"]
+        assert once_expected.isdisjoint(cached_props)
+        assert "archive_stats" in cached_props
+
+        for tab in ("chapters", "quests", "tags", "events", "anecdotes", "pools"):
+            tab_resp = await client.get(
+                "/dialogue",
+                params={"tab": tab},
+                headers={"X-Inertia": "true"},
+            )
+            assert tab_resp.status_code == 200
+            assert tab_resp.headers.get("x-robots-tag") == "noindex, nofollow"
+            body = tab_resp.json()
+            assert body["component"] == "DialogueIndex"
+            assert body["props"]["state"]["tab"] == tab
+            assert once_expected <= set(body.get("onceProps", {}))
+            if tab == "quests":
+                qp = body["props"]["quests_page"]
+                assert isinstance(qp, dict)
+                assert isinstance(qp["quests"], list)
+                assert isinstance(qp["total"], int)
+                assert qp["offset"] == 0
+            if tab == "tags":
+                assert isinstance(body["props"]["quest_tags"], list)
+                assert body["props"]["counts"]["quest_tags"] == len(tags)
+
+        huge_quests_resp = await client.get(
+            "/dialogue",
+            params={"tab": "quests", "page": str((1 << 63) - 1)},
+            headers={"X-Inertia": "true"},
+        )
+        assert huge_quests_resp.status_code == 200
+        assert huge_quests_resp.json()["props"]["state"]["page"] == 1
+
+        if chapters:
+            ch_id = chapters[0].chapter_id
+            ch_resp = await client.get(
+                f"/dialogue/chapters/{ch_id}",
+                headers={"X-Inertia": "true"},
+            )
+            assert ch_resp.status_code == 200
+            assert ch_resp.json()["component"] == "DialogueChapter"
+            assert ch_resp.json()["props"]["chapter"]["chapter"]["chapter_id"] == ch_id
+        assert (
+            await client.get("/dialogue/chapters/99999999", headers={"X-Inertia": "true"})
+        ).status_code == 404
+
+        if activities:
+            act_id = activities[0].activity_id
+            act_resp = await client.get(
+                f"/dialogue/activities/{act_id}",
+                headers={"X-Inertia": "true"},
+            )
+            assert act_resp.status_code == 200
+            assert act_resp.json()["component"] == "DialogueActivity"
+            assert act_resp.json()["props"]["activity"]["activity_id"] == act_id
+        assert (
+            await client.get("/dialogue/activities/99999999", headers={"X-Inertia": "true"})
+        ).status_code == 404
+
+        if tags:
+            tag_name = tags[0].tag
+            tag_resp = await client.get(
+                f"/dialogue/tags/{tag_name}",
+                headers={"X-Inertia": "true"},
+            )
+            assert tag_resp.status_code == 200
+            assert tag_resp.json()["component"] == "DialogueTag"
+            assert tag_resp.json()["props"]["tag_data"]["tag"] == tag_name
+        assert (
+            await client.get("/dialogue/tags/NO_SUCH_TAG", headers={"X-Inertia": "true"})
+        ).status_code == 404
+
+        if bounded_sample is not None:
+            cid = bounded_sample.collection_id
+            b_resp = await client.get(
+                f"/dialogue/collections/{cid}",
+                params={"secondary": "1", "changes": "1"},
+                headers={"X-Inertia": "true"},
+            )
+            assert b_resp.status_code == 200
+            b_props = b_resp.json()["props"]
+            assert b_props["detail"]["is_bounded"] is True
+            assert b_props["bounded_content"] is not None
+            assert b_props["pool_page"] is None
+            assert b_props["state"]["secondary_locale"] == "EN"
+            assert b_props["state"]["changes"] is True
+            assert "secondary_title" in b_props["detail"]
+            assert "secondary_changelog_modified_line_count" in b_props["detail"]
+
+            sp_helper = await client.get(
+                "/_internal/dialogue/collection-speakers",
+                params={"collection": cid, "locale": "CHS", "v": short_sha},
+            )
+            assert sp_helper.status_code == 200
+            assert "immutable" in sp_helper.headers["cache-control"]
+            assert sp_helper.json()["collection_id"] == cid
+
+            sp_unversioned = await client.get(
+                "/_internal/dialogue/collection-speakers",
+                params={"collection": cid, "locale": "CHS"},
+            )
+            assert sp_unversioned.status_code == 200
+            assert sp_unversioned.headers["cache-control"] == "no-store"
+
+        assert (
+            await client.get(
+                "/dialogue/collections/quest:999999999",
+                headers={"X-Inertia": "true"},
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                "/_internal/dialogue/collection-speakers",
+                params={"collection": "quest:999999999"},
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                "/_internal/dialogue/collection-speakers",
+                params={"collection": "   "},
+            )
+        ).status_code == 400
+
+        if pool_sample is not None:
+            pid = pool_sample.collection_id
+            p_resp = await client.get(
+                f"/dialogue/collections/{pid}",
+                headers={"X-Inertia": "true"},
+            )
+            assert p_resp.status_code == 200
+            p_props = p_resp.json()["props"]
+            assert p_props["detail"]["is_bounded"] is False
+            assert p_props["detail"]["speakers"] == []
+            assert p_props["pool_page"] is not None
+            assert p_props["bounded_content"] is None
+
+            if pool_sample_node is not None:
+                w_resp = await client.get(
+                    f"/dialogue/collections/{pid}",
+                    params={"node": str(pool_sample_node), "radius": "5"},
+                    headers={"X-Inertia": "true"},
+                )
+                assert w_resp.status_code == 200
+                w_props = w_resp.json()["props"]
+                assert w_props["pool_window"] is not None
+                assert w_props["pool_window"]["target_dialog_node_id"] == pool_sample_node
+
+            bad_node_resp = await client.get(
+                f"/dialogue/collections/{pid}",
+                params={"node": "999999999"},
+                headers={"X-Inertia": "true"},
+            )
+            assert bad_node_resp.status_code == 200
+            bad_props = bad_node_resp.json()["props"]
+            assert bad_props["error"] is not None
+            assert bad_props["pool_page"] is not None
+
+            huge_pool_resp = await client.get(
+                f"/dialogue/collections/{pid}",
+                params={"page": str((1 << 63) - 1)},
+                headers={"X-Inertia": "true"},
+            )
+            assert huge_pool_resp.status_code == 200
+            assert huge_pool_resp.json()["props"]["state"]["page"] == 1
+
+        if conv_sample_key is not None:
+            c_resp = await client.get(
+                f"/dialogue/conversations/{conv_sample_key}",
+                params={"secondary": "1"},
+                headers={"X-Inertia": "true"},
+            )
+            assert c_resp.status_code == 200
+            assert c_resp.json()["component"] == "DialogueConversation"
+            assert (
+                c_resp.json()["props"]["data"]["conversation"]["conversation_key"]
+                == conv_sample_key
+            )
+        assert (
+            await client.get(
+                "/dialogue/conversations/quest:1/no-such-conv",
+                headers={"X-Inertia": "true"},
+            )
+        ).status_code == 404
+
+        cl_dlg = await client.get(
+            "/changelog/dialogue",
+            params={"channel": "BETA", "locale": "EN", "view": "speakers"},
+            headers={"X-Inertia": "true"},
+        )
+        assert cl_dlg.status_code == 200
+        cl_props = cl_dlg.json()["props"]
+        assert cl_props["active_tab"] == "dialogue"
+        assert cl_props["state"]["channel"] == "REL"
+        assert cl_props["dialogue_state"]["locale"] == "EN"
+        assert cl_props["dialogue_state"]["view"] == "speakers"
+        assert cl_props["dialogue_changelog"] is not None
+        assert isinstance(cl_props["dialogue_quest_tags"], list)
+        ps = cl_props["patch_summary"]
+        assert isinstance(ps["dialogue_collections_chs"], int)
+        assert isinstance(ps["dialogue_collections_en"], int)
+        assert isinstance(ps["dialogue_speakers_chs"], int)
+        assert isinstance(ps["dialogue_speakers_en"], int)
+
+        if tags:
+            cl_tag_resp = await client.get(
+                "/changelog/dialogue",
+                params={"tag": tags[0].tag},
+                headers={"X-Inertia": "true"},
+            )
+            assert cl_tag_resp.status_code == 200
+            assert cl_tag_resp.json()["props"]["dialogue_state"]["quest_tag"] == tags[0].tag
+
+        if cl_speakers:
+            sp_name = cl_speakers[0].name
+            cl_sp_resp = await client.get(
+                "/_internal/dialogue/changelog-speaker-collections",
+                params={
+                    "speaker": sp_name,
+                    "locale": "CHS",
+                    "tag": tags[0].tag if tags else None,
+                    "v": short_sha,
+                },
+            )
+            assert cl_sp_resp.status_code == 200
+            assert "immutable" in cl_sp_resp.headers["cache-control"]
+            assert cl_sp_resp.json()["speaker"] == sp_name
+
+        assert (
+            await client.get(
+                "/_internal/dialogue/changelog-speaker-collections",
+                params={"speaker": "  "},
+            )
+        ).status_code == 400
+        assert (
+            await client.get(
+                "/_internal/dialogue/changelog-speaker-collections",
+                params={"speaker": "Paimon", "kind": "invalid_kind"},
+            )
+        ).status_code == 400
+
+        for edge_q in ("²", "99999999999999999999"):
+            edge_resp = await client.get(
+                "/dialogue",
+                params={"tab": "quests", "q": edge_q},
+                headers={"X-Inertia": "true"},
+            )
+            assert edge_resp.status_code == 200
+            assert edge_resp.json()["props"]["quests_page"]["total"] == 0
+
+        text_only_counts = msgspec.structs.replace(
+            read_sqlite_stats(bundle_dir / SQLITE_FILENAME)[1],
+            dialogue=None,
+        )
+        text_only_summary = PatchSummary.from_bundle_stats(
+            _manifest,
+            text_only_counts,
+            "REL",
+            dialogue_cl_counts=DialogueChangelogSummaryCounts(
+                collections_chs=0,
+                collections_en=0,
+                added_speakers_chs=0,
+                added_speakers_en=0,
+            ),
+        )
+        assert text_only_summary.dialogue_collections is None
+        assert text_only_summary.dialogue_collections_chs is None
+        assert text_only_summary.dialogue_collections_en is None
+        assert text_only_summary.dialogue_speakers_chs is None
+        assert text_only_summary.dialogue_speakers_en is None
+
+
+def test_excel_codecs_validation() -> None:
+    idx_state = decode_excel_index({"channel": "BETA", "locale": "EN", "q": "Mat"}, has_beta=True)
+    assert (idx_state.channel, idx_state.locale, idx_state.q) == ("BETA", "EN", "Mat")
+    idx_no_beta = decode_excel_index({"channel": "BETA"}, has_beta=False)
+    assert idx_no_beta.channel == "REL"
+
+    file_state, file_err = decode_excel_file(
+        {
+            "channel": "BETA",
+            "locale": "EN",
+            "secondary": "1",
+            "view": "json",
+            "scope": "raw",
+            "q": "ab",
+            "line": "12",
+            "record": "#42",
+            "start": "10",
+            "page": "2",
+            "limit": "50",
+        },
+        has_beta=True,
+    )
+    assert file_err is None
+    assert file_state.channel == "BETA"
+    assert file_state.locale == "EN"
+    assert file_state.secondary_locale == "CHS"
+    assert file_state.view == "json"
+    assert file_state.scope == "raw"
+    assert file_state.record == "42"
+    assert file_state.line == 12
+    assert file_state.start == 10
+    assert file_state.page == 2
+    assert file_state.limit == 50
+
+    _, raw_short_err = decode_excel_file({"scope": "raw", "q": "a"}, has_beta=True)
+    assert raw_short_err is not None and "at least 2" in raw_short_err
+
+    _, bad_view_err = decode_excel_file({"view": "bogus"}, has_beta=True)
+    assert bad_view_err is not None
+
+    diff_state, diff_err = decode_excel_diff(
+        {
+            "locale": "CHS",
+            "secondary": "EN",
+            "kind": "modified",
+            "field": "nameTextMapHash",
+            "q": "1001",
+            "page": "2",
+            "limit": "25",
+        },
+        has_beta=True,
+    )
+    assert diff_err is None
+    assert diff_state.kind == "modified"
+    assert diff_state.field == "nameTextMapHash"
+    assert diff_state.secondary_locale == "EN"
+    assert diff_state.page == 2
+    assert diff_state.limit == 25
+
+    _, bad_kind_err = decode_excel_diff({"kind": "bogus"}, has_beta=True)
+    assert bad_kind_err is not None
+
+    cl_state = decode_excel_changelog({"channel": "BETA", "locale": "EN"}, has_beta=True)
+    assert (cl_state.channel, cl_state.locale) == ("BETA", "EN")
+
+
+@pytest.mark.anyio
+async def test_excel_pages_and_changelog(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+) -> None:
+    bundle_dir, _manifest = compiled_bundle_rel_beta
+    pin = compute_file_sha256(bundle_dir / MANIFEST_FILENAME)
+    app = _build_test_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        idx_resp = await client.get("/excel", headers={"X-Inertia": "true"})
+        assert idx_resp.status_code == 200
+        assert idx_resp.headers.get("x-robots-tag") == "noindex, nofollow"
+        idx_body = idx_resp.json()
+        assert idx_body["component"] == "ExcelIndex"
+        files = idx_body["props"]["data"]["files"]
+        assert len(files) >= 1
+        sample_file = files[0]["filename"]
+        assert files[0]["record_count"] >= 0
+        assert files[0]["byte_size"] > 0
+
+        beta_idx = await client.get(
+            "/excel",
+            params={"channel": "BETA", "locale": "EN"},
+            headers={"X-Inertia": "true"},
+        )
+        assert beta_idx.status_code == 200
+        assert beta_idx.json()["props"]["state"]["channel"] == "BETA"
+        assert beta_idx.json()["props"]["state"]["locale"] == "EN"
+
+        rec_resp = await client.get(
+            f"/excel/{sample_file}.json",
+            params={"secondary": "1"},
+            headers={"X-Inertia": "true"},
+        )
+        assert rec_resp.status_code == 200
+        assert rec_resp.headers.get("x-robots-tag") == "noindex, nofollow"
+        rec_body = rec_resp.json()
+        assert rec_body["component"] == "ExcelFile"
+        rec_props = rec_body["props"]
+        assert rec_props["filename"] == sample_file
+        assert rec_props["records_data"] is not None
+        assert rec_props["file_data"] is None
+        assert rec_props["error"] is None
+        assert rec_props["records_data"]["secondary_locale"] == "EN"
+
+        json_resp = await client.get(
+            f"/excel/{sample_file}",
+            params={"view": "json", "line": "2"},
+            headers={"X-Inertia": "true"},
+        )
+        assert json_resp.status_code == 200
+        json_props = json_resp.json()["props"]
+        assert json_props["file_data"] is not None
+        assert json_props["records_data"] is None
+        assert json_props["file_data"]["highlight_line"] == 2
+
+        bad_rec_resp = await client.get(
+            f"/excel/{sample_file}",
+            params={"record": "999999999"},
+            headers={"X-Inertia": "true"},
+        )
+        assert bad_rec_resp.status_code == 200
+        bad_rec_props = bad_rec_resp.json()["props"]
+        assert bad_rec_props["error"] is not None
+        assert bad_rec_props["records_data"] is not None
+
+        bad_raw_resp = await client.get(
+            f"/excel/{sample_file}",
+            params={"scope": "raw", "q": "a"},
+            headers={"X-Inertia": "true"},
+        )
+        assert bad_raw_resp.status_code == 200
+        assert bad_raw_resp.json()["props"]["error"] is not None
+        assert bad_raw_resp.json()["props"]["records_data"] is not None
+
+        missing_excel_inertia = await client.get(
+            "/excel/NoSuchExcelConfigData",
+            headers={"X-Inertia": "true"},
+        )
+        assert missing_excel_inertia.status_code == 404
+        assert missing_excel_inertia.headers.get("x-inertia") is None
+        assert '"component":"ExcelFile"' not in missing_excel_inertia.text
+
+        missing_excel_html = await client.get("/excel/NoSuchExcelConfigData")
+        assert missing_excel_html.status_code == 404
+        assert '"component":"ExcelFile"' not in missing_excel_html.text
+
+        assert (await client.get(f"/dialogue/chapters/{(1 << 63) + 7}")).status_code == 404
+        assert (await client.get(f"/dialogue/activities/{(1 << 63) + 7}")).status_code == 404
+
+        short_sha = pin[:8]
+        inertia_version = rec_resp.headers.get("x-inertia-version") or ""
+        assert short_sha in inertia_version
+        stale_version_resp = await client.get(
+            "/excel",
+            headers={"X-Inertia": "true", "X-Inertia-Version": "stale-version"},
+        )
+        assert stale_version_resp.status_code == 409
+
+        cl_resp = await client.get(
+            "/changelog/excel",
+            params={"locale": "CHS"},
+            headers={"X-Inertia": "true"},
+        )
+        assert cl_resp.status_code == 200
+        cl_props = cl_resp.json()["props"]
+        assert cl_props["active_tab"] == "excel"
+        assert cl_props["excel_state"]["locale"] == "CHS"
+        assert cl_props["excel_changelog"] is not None
+        entries = cl_props["excel_changelog"]["entries"]
+        assert entries
+
+        diff_file = entries[0]["filename"]
+        diff_resp = await client.get(
+            f"/excel/{diff_file}/diff",
+            params={"secondary": "1"},
+            headers={"X-Inertia": "true"},
+        )
+        assert diff_resp.status_code == 200
+        diff_props = diff_resp.json()["props"]
+        assert diff_props["diff"] is not None
+        assert diff_props["diff"]["secondary_locale"] == "EN"
+        assert diff_props["error"] is None
+
+        bad_kind_diff = await client.get(
+            f"/excel/{diff_file}/diff",
+            params={"kind": "bogus"},
+            headers={"X-Inertia": "true"},
+        )
+        assert bad_kind_diff.status_code == 200
+        bad_kind_props = bad_kind_diff.json()["props"]
+        assert bad_kind_props["error"] is not None
+        assert bad_kind_props["diff"] is not None
+
+        unchanged_file = next((f["filename"] for f in files if f["diff"] is None), None)
+        if unchanged_file is not None:
+            empty_diff_resp = await client.get(
+                f"/excel/{unchanged_file}/diff",
+                headers={"X-Inertia": "true"},
+            )
+            assert empty_diff_resp.status_code == 200
+            empty_props = empty_diff_resp.json()["props"]
+            assert empty_props["diff"] is None
+            assert empty_props["file_meta"] is not None
+
+        assert (
+            await client.get(
+                "/excel/NoSuchExcelConfigData/diff",
+                headers={"X-Inertia": "true"},
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                "/excel/NoSuchExcelConfigData/diff",
+                params={"kind": "bogus"},
+                headers={"X-Inertia": "true"},
+            )
+        ).status_code == 404
+
+        decoded_bad = decode_text_search(
+            [
+                ("locale", "BOGUS"),
+                ("mode", "exact"),
+                ("exact", '{"kind":"term","text":"   "}'),
+            ],
+            has_beta=True,
+            limits=QueryLimits(),
+        )
+        assert decoded_bad.error is not None
+        assert decoded_bad.state.exact is None

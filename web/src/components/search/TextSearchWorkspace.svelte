@@ -1,0 +1,445 @@
+<script lang="ts">
+  import { router } from "@inertiajs/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import CircleX from "@lucide/svelte/icons/circle-x";
+  import Hash from "@lucide/svelte/icons/hash";
+  import Search from "@lucide/svelte/icons/search";
+  import SearchX from "@lucide/svelte/icons/search-x";
+  import { untrack } from "svelte";
+
+  import DocKeysDrawer, { type DocKeysTarget } from "@/components/search/DocKeysDrawer.svelte";
+  import ExactQueryBuilder from "@/components/search/ExactQueryBuilder.svelte";
+  import FilterStrip from "@/components/search/FilterStrip.svelte";
+  import HitCard from "@/components/search/HitCard.svelte";
+  import KeyHistoryDrawer, {
+    type HistoryTarget,
+  } from "@/components/search/KeyHistoryDrawer.svelte";
+  import PaginationBar from "@/components/search/PaginationBar.svelte";
+  import { Button } from "@/components/ui/button";
+  import { Input } from "@/components/ui/input";
+  import type {
+    BundleInfo,
+    SearchResponse,
+    TextSearchQueryState,
+    VersionOption,
+  } from "@/generated/types";
+  import {
+    builderStateToExactExpr,
+    exactExprToBuilderState,
+    validateExactBuilder,
+    type ExactBuilderState,
+  } from "@/lib/exact-query.ts";
+  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import {
+    buildTextSearchUrl,
+    countActiveAdvancedFilters,
+    hasActiveQuery,
+    type SearchMode,
+  } from "@/lib/search-url.ts";
+  import { cn } from "@/lib/utils.ts";
+
+  interface Props {
+    bundle: BundleInfo;
+    versions: readonly VersionOption[];
+    state: TextSearchQueryState;
+    response: SearchResponse | null;
+    error: string | null;
+    activeContainerLabel: string | null;
+    maxExactTerms: number;
+    maxQueryChars: number;
+    maxSearchOffset: number | null;
+    maxDocKeysOffset: number | null;
+    changelogMode: boolean;
+  }
+
+  let {
+    bundle,
+    versions,
+    state: queryState,
+    response,
+    error,
+    activeContainerLabel,
+    maxExactTerms,
+    maxQueryChars,
+    maxSearchOffset,
+    maxDocKeysOffset,
+    changelogMode,
+  }: Props = $props();
+
+  const serverQ = $derived(queryState.q);
+  const serverOp = $derived<TextSearchQueryState["operator"]>(queryState.operator);
+  const serverKey = $derived(queryState.key);
+  const serverExactKey = $derived(
+    queryState.exact === null ? "" : JSON.stringify(queryState.exact),
+  );
+  const serverLocale = $derived(queryState.locale);
+  const serverCaseSensitive = $derived(queryState.case_sensitive);
+
+  let qDraft = $derived(serverQ);
+  let opDraft = $derived<TextSearchQueryState["operator"]>(serverOp);
+  let keyDraft = $derived(serverKey);
+  let exactDraft = $derived.by<ExactBuilderState>(() => {
+    void serverExactKey;
+    return exactExprToBuilderState(untrack(() => queryState.exact));
+  });
+  let caseSensitiveDraft = $derived.by(() => {
+    void serverLocale;
+    return serverCaseSensitive;
+  });
+  const resultKeyPrefix = $derived(buildTextSearchUrl(queryState, { changelogMode }));
+
+  let keysTarget = $derived.by<DocKeysTarget | null>(() => {
+    void resultKeyPrefix;
+    return null;
+  });
+  let historyTarget = $derived.by<HistoryTarget | null>(() => {
+    void resultKeyPrefix;
+    return null;
+  });
+
+  const uiLang = $derived(getUiLang());
+  const t = $derived(getMessages(uiLang));
+  const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
+
+  const availableModes = $derived<readonly SearchMode[]>(
+    changelogMode ? ["fuzzy", "exact"] : ["fuzzy", "exact", "key"],
+  );
+  const formAction = $derived(changelogMode ? "/changelog/text" : "/text");
+  const queryActive = $derived(hasActiveQuery(queryState));
+  const activeFilterCount = $derived(countActiveAdvancedFilters(queryState));
+
+  const shownHits = $derived(response?.hits ?? []);
+  const totalResults = $derived(response?.total ?? 0);
+  const rangeStart = $derived(
+    response !== null && totalResults > 0 && shownHits.length > 0 ? response.offset + 1 : 0,
+  );
+  const rangeEnd = $derived(
+    response !== null && totalResults > 0 && shownHits.length > 0
+      ? response.offset + shownHits.length
+      : 0,
+  );
+
+  function navigateWith(next: TextSearchQueryState, preserveScroll = false): void {
+    historyTarget = null;
+    keysTarget = null;
+    router.get(buildTextSearchUrl(next, { changelogMode }), undefined, {
+      preserveState: true,
+      preserveScroll,
+    });
+  }
+
+  function handleModeSwitch(nextMode: SearchMode): void {
+    if (nextMode === queryState.mode) {
+      return;
+    }
+    navigateWith({
+      ...queryState,
+      mode: nextMode,
+      text_sources:
+        nextMode === "key" ? queryState.text_sources.slice(0, 1) : queryState.text_sources,
+      page: 1,
+    });
+  }
+
+  function handleExactChange(next: ExactBuilderState): void {
+    exactDraft = next;
+  }
+
+  function handleCaseSensitiveChange(next: boolean): void {
+    caseSensitiveDraft = next;
+  }
+
+  function submitExactSearch(): void {
+    const code = validateExactBuilder(
+      exactDraft,
+      queryState.locale,
+      caseSensitiveDraft,
+      maxExactTerms,
+      maxQueryChars,
+    );
+    if (code !== null) {
+      return;
+    }
+    const nextExpr = builderStateToExactExpr(exactDraft);
+    navigateWith({
+      ...queryState,
+      exact: nextExpr,
+      case_sensitive: queryState.locale === "EN" ? caseSensitiveDraft : false,
+      sort: nextExpr === null && queryState.sort === "relevance" ? null : queryState.sort,
+      page: 1,
+    });
+  }
+
+  function handleSubmit(event: SubmitEvent): void {
+    event.preventDefault();
+    if (queryState.mode === "fuzzy") {
+      const hasTerms = qDraft.trim().length > 0;
+      navigateWith({
+        ...queryState,
+        q: qDraft,
+        operator: opDraft,
+        sort: !hasTerms && queryState.sort === "relevance" ? null : queryState.sort,
+        page: 1,
+      });
+      return;
+    }
+    if (queryState.mode === "exact") {
+      submitExactSearch();
+      return;
+    }
+    navigateWith({
+      ...queryState,
+      key: keyDraft.trim(),
+      page: 1,
+    });
+  }
+
+  function handleClearFilters(): void {
+    navigateWith({
+      ...queryState,
+      text_sources: [],
+      ref_kinds: [],
+      first_seen_kind: "value",
+      first_seen_min: null,
+      first_seen_max: null,
+      speaker_name: null,
+      talk_role_id: null,
+      collection_id: null,
+      chapter_id: null,
+      activity_id: null,
+      excel_filename: null,
+      page: 1,
+    });
+  }
+
+  function buildPageUrl(targetPage: number): string {
+    return buildTextSearchUrl({ ...queryState, page: targetPage }, { changelogMode });
+  }
+</script>
+
+<div class="flex flex-col gap-4">
+  <section class="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div
+        role="group"
+        aria-label={t.search.modeAriaLabel}
+        class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+      >
+        {#each availableModes as modeOption (modeOption)}
+          <button
+            type="button"
+            aria-pressed={queryState.mode === modeOption}
+            onclick={() => handleModeSwitch(modeOption)}
+            class={cn(
+              "inline-flex h-7 items-center rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              queryState.mode === modeOption
+                ? "bg-primary font-semibold text-primary-foreground"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+          >
+            {t.search.modes[modeOption]}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <search>
+      <form action={formAction} method="GET" onsubmit={handleSubmit} class="flex flex-col gap-3">
+        {#if queryState.channel !== "REL"}
+          <input type="hidden" name="channel" value={queryState.channel} />
+        {/if}
+        {#if queryState.locale !== "CHS"}
+          <input type="hidden" name="locale" value={queryState.locale} />
+        {/if}
+        {#if queryState.secondary_locale !== null}
+          <input type="hidden" name="secondary" value="1" />
+        {/if}
+        {#if queryState.mode !== "fuzzy"}
+          <input type="hidden" name="mode" value={queryState.mode} />
+        {/if}
+        {#if changelogMode && queryState.changelog !== null && queryState.changelog !== "all"}
+          <input type="hidden" name="change" value={queryState.changelog} />
+        {:else if !changelogMode && queryState.include_history}
+          <input type="hidden" name="history" value="1" />
+        {/if}
+
+        {#if queryState.mode === "fuzzy"}
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <Input
+              type="search"
+              name="q"
+              bind:value={qDraft}
+              maxlength={maxQueryChars}
+              enterkeyhint="search"
+              aria-label={t.search.fuzzyInputLabel}
+              placeholder={t.search.fuzzyPlaceholder}
+              class="min-w-0 flex-1"
+            />
+            <div class="relative inline-flex shrink-0 items-center">
+              <select
+                name="op"
+                aria-label={`${t.search.fuzzyOpAnd} / ${t.search.fuzzyOpOr}`}
+                bind:value={opDraft}
+                class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+              >
+                <option value="and">{t.search.fuzzyOpAnd}</option>
+                <option value="or">{t.search.fuzzyOpOr}</option>
+              </select>
+              <ChevronDown
+                class="pointer-events-none absolute right-2 size-3.5 text-muted-foreground"
+                aria-hidden="true"
+              />
+            </div>
+            <Button type="submit" class="shrink-0">
+              <Search class="size-4" aria-hidden="true" />
+              <span>{t.search.submit}</span>
+            </Button>
+          </div>
+        {:else if queryState.mode === "exact"}
+          <ExactQueryBuilder
+            builder={exactDraft}
+            locale={queryState.locale}
+            caseSensitive={caseSensitiveDraft}
+            maxTerms={maxExactTerms}
+            maxChars={maxQueryChars}
+            onchange={handleExactChange}
+            onCaseSensitiveChange={handleCaseSensitiveChange}
+            onSubmit={submitExactSearch}
+          />
+          <div class="flex justify-end">
+            <Button type="submit" class="shrink-0">
+              <Search class="size-4" aria-hidden="true" />
+              <span>{t.search.submit}</span>
+            </Button>
+          </div>
+        {:else}
+          <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <Input
+              type="search"
+              name="key"
+              bind:value={keyDraft}
+              maxlength={maxQueryChars}
+              enterkeyhint="search"
+              aria-label={t.search.keyInputLabel}
+              placeholder={t.search.keyPlaceholder}
+              class="min-w-0 flex-1"
+            />
+            <Button type="submit" class="shrink-0">
+              <Search class="size-4" aria-hidden="true" />
+              <span>{t.search.submit}</span>
+            </Button>
+          </div>
+        {/if}
+      </form>
+    </search>
+
+    <div class="border-t border-border-subtle pt-3">
+      <FilterStrip
+        state={queryState}
+        {versions}
+        shortSha={bundle.short_sha}
+        {changelogMode}
+        {activeContainerLabel}
+        hasQuery={queryActive}
+        onNavigate={(next) => navigateWith(next, true)}
+      />
+    </div>
+  </section>
+
+  {#if error !== null}
+    <div
+      role="alert"
+      class="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+    >
+      <CircleX class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      <p class="min-w-0 flex-1">{error}</p>
+    </div>
+  {/if}
+
+  {#if error === null && response === null && queryState.mode === "key"}
+    <div
+      class="flex flex-col items-center justify-center gap-2 rounded-xl border border-border bg-card px-6 py-10 text-center"
+    >
+      <Hash class="size-6 text-muted-foreground" aria-hidden="true" />
+      <p class="max-w-md text-sm text-muted-foreground">{t.search.keyEmptyPrompt}</p>
+    </div>
+  {:else if response !== null}
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+      <span class="font-mono">
+        {#if totalResults === 0}
+          {t.search.results.summaryZero}
+        {:else}
+          {formatMessage(t.search.results.summaryRange, {
+            start: numberFormatter.format(rangeStart),
+            end: numberFormatter.format(rangeEnd),
+            total: numberFormatter.format(totalResults),
+          })}
+        {/if}
+      </span>
+    </div>
+
+    {#if shownHits.length === 0}
+      <div
+        class="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-10 text-center"
+      >
+        <SearchX class="size-6 text-muted-foreground" aria-hidden="true" />
+        <div class="flex flex-col gap-1">
+          <p class="text-sm font-semibold text-foreground">{t.search.results.emptyTitle}</p>
+          <p class="max-w-md text-xs text-muted-foreground">{t.search.results.emptyHint}</p>
+        </div>
+        {#if activeFilterCount > 0}
+          <Button variant="outline" size="sm" onclick={handleClearFilters}>
+            {t.search.clearAllFilters}
+          </Button>
+        {/if}
+      </div>
+    {:else}
+      <div class="flex flex-col gap-3">
+        {#each shownHits as hit (`${resultKeyPrefix}:${hit.doc_id}:${hit.change?.kind === "modified" ? hit.change.old_doc_id : "0"}`)}
+          <HitCard
+            {hit}
+            state={queryState}
+            onOpenHistory={(target) => {
+              historyTarget = target;
+            }}
+            onOpenKeys={(target) => {
+              keysTarget = target;
+            }}
+          />
+        {/each}
+      </div>
+
+      {#if queryState.mode !== "key" && totalResults > 0}
+        <PaginationBar
+          page={queryState.page}
+          total={totalResults}
+          limit={response.limit ?? queryState.limit}
+          maxOffset={maxSearchOffset}
+          {buildPageUrl}
+        />
+      {/if}
+    {/if}
+  {/if}
+</div>
+
+<DocKeysDrawer
+  target={keysTarget}
+  shortSha={bundle.short_sha}
+  {maxDocKeysOffset}
+  onClose={() => {
+    keysTarget = null;
+  }}
+  onOpenHistory={(target) => {
+    historyTarget = target;
+  }}
+/>
+
+<KeyHistoryDrawer
+  target={historyTarget}
+  {versions}
+  shortSha={bundle.short_sha}
+  stacked={keysTarget !== null}
+  onClose={() => {
+    historyTarget = null;
+  }}
+/>

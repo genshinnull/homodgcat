@@ -1,0 +1,202 @@
+import { describe, expect, it } from "vitest";
+
+import type { CollectionDetail, DialogueLineRef } from "@/generated/types";
+import {
+  buildDialogueChangelogUrl,
+  buildDialogueCollectionUrl,
+  buildDialogueConversationUrl,
+  buildDialogueIndexUrl,
+  buildDialogueRefUrl,
+  buildDuplicateNodeRefKeys,
+  encodePathSegment,
+  getCollectionDisplayTitle,
+  getKnownChapterStyleBadge,
+  getPoolLabel,
+  getQuestTagLabel,
+  hasCollectionChangelogUpdates,
+  resolveFullConvKey,
+  stripCollectionConvPrefix,
+} from "@/lib/dialogue-url.ts";
+import { getMessages } from "@/lib/i18n.svelte.ts";
+import { buildChannelNavUrl } from "@/lib/search-url.ts";
+
+function makeRef(overrides: Partial<DialogueLineRef>): DialogueLineRef {
+  return {
+    collection_id: "quest:306",
+    collection_kind: "quest",
+    jump_kind: "collection",
+    source_kind: "talk",
+    conversation_key: "quest:306/talk:30611:3061101:0",
+    dialog_node_id: 3061101,
+    ...overrides,
+  };
+}
+
+describe("dialogue-url", () => {
+  it("strips and resolves conversation key prefixes deterministically", () => {
+    expect(stripCollectionConvPrefix("quest:306", "quest:306/talk:30611:3061101:0")).toBe(
+      "talk:30611:3061101:0",
+    );
+    expect(stripCollectionConvPrefix("quest:306", "talk:30611:3061101:0")).toBe(
+      "talk:30611:3061101:0",
+    );
+    expect(resolveFullConvKey("quest:306", "talk:30611:3061101:0")).toBe(
+      "quest:306/talk:30611:3061101:0",
+    );
+    expect(resolveFullConvKey("quest:306", "quest:306/talk:30611:3061101:0")).toBe(
+      "quest:306/talk:30611:3061101:0",
+    );
+    expect(resolveFullConvKey("quest:306", "  ")).toBeNull();
+  });
+
+  it("builds zero-synthetic-ID jump URLs for all dialogue_ref jump kinds", () => {
+    expect(encodePathSegment("quest:306")).toBe("quest:306");
+    expect(encodePathSegment("a/b?c#d")).toBe("a%2Fb%3Fc%23d");
+
+    const simpleLine = makeRef({});
+    expect(buildDialogueRefUrl(simpleLine, { locale: "CHS" })).toBe(
+      "/dialogue/collections/quest:306#node-3061101",
+    );
+
+    const dupRefs: DialogueLineRef[] = [
+      makeRef({
+        collection_id: "activity_talk:2022",
+        collection_kind: "activity_talk",
+        conversation_key: "activity_talk:2022/talk:7053203:705320301:0",
+        dialog_node_id: 705320302,
+      }),
+      makeRef({
+        collection_id: "activity_talk:2022",
+        collection_kind: "activity_talk",
+        conversation_key: "activity_talk:2022/talk:7053208:705320302:0",
+        dialog_node_id: 705320302,
+      }),
+    ];
+    const dupKeys = buildDuplicateNodeRefKeys(dupRefs);
+    expect(dupKeys.has("activity_talk:2022#705320302")).toBe(true);
+    expect(
+      buildDialogueRefUrl(dupRefs[1]!, {
+        locale: "EN",
+        secondaryLocale: "CHS",
+        disambiguateConv: true,
+      }),
+    ).toBe(
+      "/dialogue/collections/activity_talk:2022?locale=EN&secondary=1&conv=talk%3A7053208%3A705320302%3A0#node-705320302",
+    );
+
+    const subtitleRef = makeRef({
+      collection_id: "quest:394",
+      source_kind: "subtitle",
+      dialog_node_id: null,
+      conversation_key: null,
+      cutscene_id: 1001,
+    });
+    expect(buildDialogueRefUrl(subtitleRef, { locale: "CHS", textKey: "SUB_KEY_1" })).toBe(
+      "/dialogue/collections/quest:394#subtitle-1001-SUB_KEY_1",
+    );
+
+    const talkTypeRef = makeRef({
+      collection_id: "talk_type:FREE",
+      collection_kind: "talk_type",
+      jump_kind: "conversation",
+      conversation_key: "talk_type:FREE/talk:1:101:1",
+      dialog_node_id: 101,
+    });
+    expect(buildDialogueRefUrl(talkTypeRef, { locale: "CHS", secondaryLocale: "EN" })).toBe(
+      "/dialogue/conversations/talk_type:FREE/talk:1:101:1?secondary=1#node-101",
+    );
+
+    const windowRef = makeRef({
+      collection_id: "reminder",
+      collection_kind: "reminder",
+      jump_kind: "window",
+      conversation_key: "reminder/1003",
+      dialog_node_id: 1003,
+    });
+    expect(buildDialogueRefUrl(windowRef, { locale: "EN" })).toBe(
+      "/dialogue/collections/reminder?locale=EN&node=1003#node-1003",
+    );
+  });
+
+  it("keeps dialogue routes REL-only while propagating locale=EN in nav links", () => {
+    expect(buildChannelNavUrl("/dialogue", "BETA", "CHS")).toBe("/dialogue");
+    expect(buildChannelNavUrl("/dialogue", "BETA", "EN")).toBe("/dialogue?locale=EN");
+    expect(buildChannelNavUrl("/changelog/dialogue", "BETA", "EN")).toBe(
+      "/changelog/dialogue?locale=EN",
+    );
+    expect(
+      buildDialogueIndexUrl({
+        tab: "quests",
+        locale: "EN",
+        quest_family: "WQ",
+      }),
+    ).toBe("/dialogue?tab=quests&locale=EN&family=WQ");
+    expect(buildDialogueIndexUrl({ tab: "tags", locale: "CHS" })).toBe("/dialogue?tab=tags");
+    expect(buildDialogueCollectionUrl("quest:77017", { changes: true, speaker: "派蒙" })).toBe(
+      "/dialogue/collections/quest:77017?changes=1&speaker=%E6%B4%BE%E8%92%99",
+    );
+    expect(
+      buildDialogueConversationUrl("global_dialog/1000", { locale: "EN", hash: "node-1000" }),
+    ).toBe("/dialogue/conversations/global_dialog/1000?locale=EN#node-1000");
+    expect(
+      buildDialogueChangelogUrl({
+        view: "speakers",
+        kind: "anecdote",
+        quest_family: "AQ",
+        quest_tag: "MAINQUEST_TAG_GUIDE",
+      }),
+    ).toBe("/changelog/dialogue?view=speakers&kind=anecdote");
+    expect(
+      buildDialogueChangelogUrl({
+        kind: "quest",
+        quest_tag: "MAINQUEST_TAG_SNEZ_QUEEN",
+      }),
+    ).toBe("/changelog/dialogue?kind=quest&tag=MAINQUEST_TAG_SNEZ_QUEEN");
+  });
+
+  it("detects bilingual secondary-only changelog updates when requested", () => {
+    const detail: CollectionDetail = {
+      locale: "CHS",
+      collection: { collection_id: "quest:7015", kind: "quest" },
+      is_bounded: true,
+      is_new_in_changelog: false,
+      changelog_new_line_count: 0,
+      changelog_modified_line_count: 0,
+      secondary_changelog_modified_line_count: 3,
+    };
+    expect(hasCollectionChangelogUpdates(detail, false)).toBe(false);
+    expect(hasCollectionChangelogUpdates(detail, true)).toBe(true);
+  });
+
+  it("resolves verified bilingual terminology with raw-ID fallback for unknown tags", () => {
+    const zh = getMessages("zh-Hans");
+    const en = getMessages("en");
+    expect(zh.dialogue.tabs.anecdotes).toBe("游逸旅闻");
+    expect(en.dialogue.tabs.anecdotes).toBe("Travelers' Tales");
+    expect(getQuestTagLabel("MAINQUEST_TAG_FLOWERLAND", zh)).toBe("伴月纪闻");
+    expect(getQuestTagLabel("MAINQUEST_TAG_FLOWERLAND", en)).toBe("Selenic Chronicles");
+    expect(getQuestTagLabel("MAINQUEST_TAG_FUTURE_UNKNOWN", zh)).toBe(
+      "MAINQUEST_TAG_FUTURE_UNKNOWN",
+    );
+    expect(getPoolLabel("talk_type:BLOSSOM", zh)).toBe("矿点提示对话");
+    expect(getPoolLabel("talk_type:BLOSSOM", en)).toBe("Mining Outcrop Hints");
+    expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_AQ", zh)).toBeNull();
+    expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_PERSONALLINE", zh)).toBe("传说任务");
+    expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_TRIBAL", en)).toBe("Tribal Chronicles");
+    expect(getCollectionDisplayTitle({ collection_id: "quest:999", kind: "quest" }, en)).toBe(
+      "Untitled (quest:999)",
+    );
+    expect(
+      getCollectionDisplayTitle({ collection_id: "quest:999", kind: "quest", title: "  " }, zh),
+    ).toBe("无标题（quest:999）");
+    expect(
+      getCollectionDisplayTitle(
+        { collection_id: "quest:306", kind: "quest", title: "  A New Star Approaches  " },
+        en,
+      ),
+    ).toBe("A New Star Approaches");
+    expect(
+      getCollectionDisplayTitle({ collection_id: "talk_type:BLOSSOM", kind: "talk_type" }, zh),
+    ).toBe("矿点提示对话");
+  });
+});

@@ -1,0 +1,2042 @@
+<script lang="ts">
+  import { Link, router } from "@inertiajs/svelte";
+  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
+  import ArrowRight from "@lucide/svelte/icons/arrow-right";
+  import Calendar from "@lucide/svelte/icons/calendar";
+  import Check from "@lucide/svelte/icons/check";
+  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import CircleX from "@lucide/svelte/icons/circle-x";
+  import Clock from "@lucide/svelte/icons/clock";
+  import Copy from "@lucide/svelte/icons/copy";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import Film from "@lucide/svelte/icons/film";
+  import Hash from "@lucide/svelte/icons/hash";
+  import Link2 from "@lucide/svelte/icons/link-2";
+  import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
+  import Search from "@lucide/svelte/icons/search";
+  import Tag from "@lucide/svelte/icons/tag";
+  import X from "@lucide/svelte/icons/x";
+  import { onDestroy, tick } from "svelte";
+  import type { Attachment } from "svelte/attachments";
+
+  import AppShell from "@/components/AppShell.svelte";
+  import BoundedNavPanel from "@/components/dialogue/BoundedNavPanel.svelte";
+  import PlayscriptConversation from "@/components/dialogue/PlayscriptConversation.svelte";
+  import PoolSpeakersPanel from "@/components/dialogue/PoolSpeakersPanel.svelte";
+  import SpeakerActionPopover, {
+    type SpeakerMenuTarget,
+  } from "@/components/dialogue/SpeakerActionPopover.svelte";
+  import VerticalMinimap from "@/components/dialogue/VerticalMinimap.svelte";
+  import DiffView from "@/components/search/DiffView.svelte";
+  import KeyHistoryDrawer, {
+    type HistoryTarget,
+  } from "@/components/search/KeyHistoryDrawer.svelte";
+  import PaginationBar from "@/components/search/PaginationBar.svelte";
+  import { Badge } from "@/components/ui/badge";
+  import { Button } from "@/components/ui/button";
+  import type {
+    ConversationView,
+    DialogueCollectionPageProps,
+    SubtitleView,
+  } from "@/generated/types";
+  import {
+    assignSpeakerColors,
+    buildMinimapModel,
+    buildSpeakerSparklines,
+    findDuplicateConversationNodeIds,
+    flattenBoundedScript,
+    getSubquestPrimaryLabel,
+    resolveLineChangeKind,
+    resolveSubtitleChangeKind,
+    scrollElementIntoViewAsync,
+    type FlatScriptLine,
+  } from "@/lib/dialogue-script.ts";
+  import {
+    buildDialogueActivityUrl,
+    buildDialogueChapterUrl,
+    buildDialogueCollectionUrl,
+    buildDialogueConversationUrl,
+    buildDialogueIndexUrl,
+    buildDialogueTagUrl,
+    getCollectionDisplayTitle,
+    getCollectionKindLabel,
+    getPoolDescription,
+    getQuestTagLabel,
+    hasCollectionChangelogUpdates,
+    resolveFullConvKey,
+  } from "@/lib/dialogue-url.ts";
+  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { buildTextSearchUrl, createDefaultSearchState, type Locale } from "@/lib/search-url.ts";
+  import { cn } from "@/lib/utils.ts";
+
+  let {
+    bundle,
+    supported_locales,
+    versions,
+    state: queryState,
+    detail,
+    bounded_content,
+    pool_page,
+    pool_window,
+    error,
+  }: DialogueCollectionPageProps = $props();
+
+  const collection = $derived(detail.collection);
+  const collectionId = $derived(collection.collection_id);
+  const locale = $derived<Locale>(queryState.locale);
+  const secondaryLocale = $derived<Locale | null>(queryState.secondary_locale);
+  const counterpartLocale = $derived<Locale>(locale === "CHS" ? "EN" : "CHS");
+  const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
+  const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
+
+  const uiLang = $derived(getUiLang());
+  const t = $derived(getMessages(uiLang));
+  const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
+
+  const urlSpeaker = $derived(queryState.speaker);
+  const urlChanges = $derived(queryState.changes);
+  const urlConv = $derived(queryState.conv);
+  const urlNode = $derived(queryState.node);
+
+  let showTechIds = $state(false);
+  let diffDisplayMode = $state<"diff" | "latest">("diff");
+  let desktopPanelOpen = $derived(secondaryLocale === null);
+  let mobilePanelOpen = $state(false);
+  let selectedSpeakers = $derived.by<string[]>(() => {
+    void collectionId;
+    void locale;
+    return urlSpeaker ? [urlSpeaker] : [];
+  });
+  let hoveredSpeaker = $state<string | null>(null);
+  let filterMatchingConvs = $derived.by(() => {
+    void collectionId;
+    void locale;
+    return false;
+  });
+  let filterChangedConvs = $derived.by(() => {
+    void collectionId;
+    void urlChanges;
+    return false;
+  });
+  let activeSpeakerMatchIdx = $derived.by(() => {
+    void selectedSpeakers;
+    return 0;
+  });
+  let activeChangeIdx = $derived.by(() => {
+    void collectionId;
+    void urlChanges;
+    return 0;
+  });
+  type HighlightSource = "hash" | "speaker" | "change" | "jump" | null;
+  let highlightedLineKey = $derived.by<string | null>(() => {
+    void collectionId;
+    void locale;
+    return null;
+  });
+  let highlightedLineSpeaker = $derived.by<string | null>(() => {
+    void collectionId;
+    void locale;
+    return null;
+  });
+  let highlightedSubtitleId = $derived.by<string | null>(() => {
+    void collectionId;
+    void locale;
+    return null;
+  });
+  let highlightSource = $derived.by<HighlightSource>(() => {
+    void collectionId;
+    void locale;
+    return null;
+  });
+  let historyTarget = $state<HistoryTarget | null>(null);
+  let copiedId = $state<string | null>(null);
+  let liveAnnouncement = $state("");
+  let poolJumpInput = $derived(urlNode !== null ? String(urlNode) : "");
+  let poolJumpError = $derived.by<string | null>(() => {
+    void collectionId;
+    void urlNode;
+    return null;
+  });
+  let scriptContainer = $state<HTMLElement | null>(null);
+  let speakerPopover = $state<SpeakerActionPopover | null>(null);
+
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let scrollOpId = 0;
+  let lastLandedKey: string | null = null;
+  let destroyed = false;
+
+  onDestroy(() => {
+    destroyed = true;
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  });
+
+  const displayTitle = $derived(getCollectionDisplayTitle(collection, t));
+  const poolDescription = $derived(detail.is_bounded ? null : getPoolDescription(collectionId, t));
+  const canToggleChanges = $derived(
+    detail.is_bounded && hasCollectionChangelogUpdates(detail, secondaryLocale !== null),
+  );
+  const changesSummaryText = $derived.by(() => {
+    const parts: string[] = [];
+    if ((detail.changelog_new_line_count ?? 0) > 0) {
+      parts.push(
+        formatMessage(t.changelog.dialogue.addedLinesShort, {
+          count: numberFormatter.format(detail.changelog_new_line_count ?? 0),
+        }),
+      );
+    }
+    const primaryMod = detail.changelog_modified_line_count ?? 0;
+    const secondaryMod =
+      secondaryLocale !== null ? (detail.secondary_changelog_modified_line_count ?? 0) : 0;
+    if (primaryMod > 0) {
+      parts.push(
+        formatMessage(t.changelog.dialogue.modifiedLinesShort, {
+          count: numberFormatter.format(primaryMod),
+        }),
+      );
+    }
+    if (secondaryMod > 0 && secondaryLocale !== null) {
+      const secText = formatMessage(t.changelog.dialogue.modifiedLinesShort, {
+        count: numberFormatter.format(secondaryMod),
+      });
+      parts.push(`${secondaryLocale} ${secText}`);
+    }
+    return parts.join(" · ");
+  });
+
+  const flattened = $derived(
+    bounded_content !== null ? flattenBoundedScript(bounded_content) : null,
+  );
+  const duplicateNodeIds = $derived<ReadonlySet<number>>(
+    flattened?.duplicateNodeIds ?? new Set<number>(),
+  );
+  const selectedSpeakerSet = $derived(new Set(selectedSpeakers));
+  const speakers = $derived(detail.speakers ?? []);
+  const speakerColors = $derived(assignSpeakerColors(speakers, selectedSpeakers, hoveredSpeaker));
+  const effectiveHighlightedLineKey = $derived(
+    highlightSource === "speaker" &&
+      (selectedSpeakers.length === 0 ||
+        (highlightedLineSpeaker !== null && !selectedSpeakerSet.has(highlightedLineSpeaker)))
+      ? null
+      : highlightSource === "change" && !urlChanges
+        ? null
+        : highlightedLineKey,
+  );
+  const effectiveHighlightedSubtitleId = $derived(
+    highlightSource === "change" && !urlChanges ? null : highlightedSubtitleId,
+  );
+  const sparklines = $derived(
+    flattened !== null
+      ? buildSpeakerSparklines(flattened.lines.length, flattened.speakerLineIndices)
+      : new Map<string, readonly number[]>(),
+  );
+
+  function conversationMatchesFilters(conv: ConversationView): boolean {
+    const lines = conv.lines ?? [];
+    if (filterMatchingConvs && selectedSpeakerSet.size > 0) {
+      const hasSpeaker = lines.some(
+        (line) =>
+          line.speaker_name !== null &&
+          line.speaker_name !== undefined &&
+          selectedSpeakerSet.has(line.speaker_name),
+      );
+      if (!hasSpeaker) {
+        return false;
+      }
+    }
+    if (filterChangedConvs && queryState.changes) {
+      const hasChange = lines.some((line) => resolveLineChangeKind(line) !== null);
+      if (!hasChange) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const visibleConvKeys = $derived.by<ReadonlySet<string>>(() => {
+    const keys: string[] = [];
+    if (bounded_content === null) {
+      return new Set<string>();
+    }
+    if (bounded_content.content_kind === "quest") {
+      for (const sq of bounded_content.subquests ?? []) {
+        for (const conv of sq.conversations ?? []) {
+          if (conversationMatchesFilters(conv)) {
+            keys.push(conv.conversation_key);
+          }
+        }
+      }
+      for (const conv of bounded_content.unattached_conversations ?? []) {
+        if (conversationMatchesFilters(conv)) {
+          keys.push(conv.conversation_key);
+        }
+      }
+    } else {
+      for (const conv of bounded_content.conversations ?? []) {
+        if (conversationMatchesFilters(conv)) {
+          keys.push(conv.conversation_key);
+        }
+      }
+    }
+    return new Set(keys);
+  });
+
+  const visibleLines = $derived<readonly FlatScriptLine[]>(
+    flattened !== null ? flattened.lines.filter((item) => visibleConvKeys.has(item.convKey)) : [],
+  );
+
+  const minimapModel = $derived(
+    buildMinimapModel(
+      visibleLines,
+      speakerColors,
+      selectedSpeakerSet,
+      hoveredSpeaker,
+      queryState.changes,
+    ),
+  );
+
+  const visibleSpeakerMatches = $derived<readonly FlatScriptLine[]>(
+    selectedSpeakerSet.size > 0
+      ? visibleLines.filter(
+          (item) =>
+            item.line.speaker_name !== null &&
+            item.line.speaker_name !== undefined &&
+            selectedSpeakerSet.has(item.line.speaker_name),
+        )
+      : [],
+  );
+
+  const visibleChangedLines = $derived<readonly FlatScriptLine[]>(
+    queryState.changes ? visibleLines.filter((item) => item.changeKind !== null) : [],
+  );
+
+  type ChangeJumpTarget =
+    | { readonly kind: "line"; readonly convKey: string; readonly nodeId: number }
+    | { readonly kind: "subtitle"; readonly domId: string };
+
+  const visibleChangeTargets = $derived.by<readonly ChangeJumpTarget[]>(() => {
+    if (!queryState.changes) {
+      return [];
+    }
+    const targets: ChangeJumpTarget[] = visibleChangedLines.map((item) => ({
+      kind: "line",
+      convKey: item.convKey,
+      nodeId: item.nodeId,
+    }));
+    if (!(filterMatchingConvs && selectedSpeakerSet.size > 0)) {
+      for (const sub of flattened?.changedSubtitles ?? []) {
+        targets.push({ kind: "subtitle", domId: sub.domId });
+      }
+    }
+    return targets;
+  });
+
+  const safeSpeakerMatchIdx = $derived(
+    visibleSpeakerMatches.length > 0
+      ? Math.min(activeSpeakerMatchIdx, visibleSpeakerMatches.length - 1)
+      : 0,
+  );
+  const safeChangeIdx = $derived(
+    visibleChangeTargets.length > 0
+      ? Math.min(activeChangeIdx, visibleChangeTargets.length - 1)
+      : 0,
+  );
+
+  const hasBoundedNav = $derived(speakers.length > 0 || (flattened?.outline.length ?? 0) > 0);
+  const hasAnyNavPanel = $derived(
+    detail.is_bounded ? hasBoundedNav : (detail.speaker_count ?? 0) > 0,
+  );
+
+  const targetVisibleIndex = $derived.by<number | null>(() => {
+    if (effectiveHighlightedLineKey === null || visibleLines.length === 0) {
+      return null;
+    }
+    const idx = visibleLines.findIndex(
+      (item) => `${item.convKey}#${item.nodeId}` === effectiveHighlightedLineKey,
+    );
+    return idx >= 0 ? idx : null;
+  });
+
+  const poolConversations = $derived<readonly ConversationView[]>(
+    pool_window !== null ? (pool_window.conversations ?? []) : (pool_page?.conversations ?? []),
+  );
+
+  const poolDuplicateNodeIds = $derived<ReadonlySet<number>>(
+    findDuplicateConversationNodeIds(poolConversations),
+  );
+
+  const poolEarlierHref = $derived.by<string | null>(() => {
+    if (pool_window === null || pool_window.start_seq_idx <= 0) {
+      return null;
+    }
+    if (collection.kind !== "talk_type" && queryState.radius > 0) {
+      const first = pool_window.conversations?.[0]?.lines?.[0];
+      if (first) {
+        return buildDialogueCollectionUrl(collectionId, {
+          locale,
+          secondaryLocale,
+          node: first.dialog_node_id,
+          radius: queryState.radius,
+          hash: `node-${first.dialog_node_id}`,
+        });
+      }
+    }
+    const targetPage = Math.floor((pool_window.start_seq_idx - 1) / queryState.limit) + 1;
+    return buildDialogueCollectionUrl(collectionId, {
+      locale,
+      secondaryLocale,
+      page: targetPage,
+      limit: queryState.limit,
+    });
+  });
+
+  const poolLaterHref = $derived.by<string | null>(() => {
+    if (pool_window === null || pool_window.end_seq_idx + 1 >= pool_window.total_conversations) {
+      return null;
+    }
+    if (collection.kind !== "talk_type" && queryState.radius > 0) {
+      const last = pool_window.conversations?.at(-1)?.lines?.[0];
+      if (last) {
+        return buildDialogueCollectionUrl(collectionId, {
+          locale,
+          secondaryLocale,
+          node: last.dialog_node_id,
+          radius: queryState.radius,
+          hash: `node-${last.dialog_node_id}`,
+        });
+      }
+    }
+    const targetPage = Math.floor((pool_window.end_seq_idx + 1) / queryState.limit) + 1;
+    return buildDialogueCollectionUrl(collectionId, {
+      locale,
+      secondaryLocale,
+      page: targetPage,
+      limit: queryState.limit,
+    });
+  });
+
+  const localizedPoolError = $derived.by<string | null>(() => {
+    if (poolJumpError !== null) {
+      return poolJumpError;
+    }
+    if (error === null) {
+      return null;
+    }
+    if (!detail.is_bounded && queryState.node !== null && pool_window === null) {
+      return formatMessage(t.dialogue.reader.poolNodeNotFound, { node: queryState.node });
+    }
+    return error;
+  });
+
+  function subtitleMatchesFilters(sub: SubtitleView): boolean {
+    if (filterMatchingConvs && selectedSpeakerSet.size > 0) {
+      return false;
+    }
+    if (filterChangedConvs && queryState.changes) {
+      return resolveSubtitleChangeKind(sub) !== null;
+    }
+    return true;
+  }
+
+  const collectionSearchUrl = $derived(
+    buildTextSearchUrl(
+      createDefaultSearchState({
+        channel: "REL",
+        locale,
+        collection_id: collectionId,
+      }),
+    ),
+  );
+
+  const parentTabHref = $derived.by(() => {
+    if (!detail.is_bounded) {
+      return buildDialogueIndexUrl({ tab: "pools", locale });
+    }
+    if (collection.kind === "anecdote") {
+      return buildDialogueIndexUrl({ tab: "anecdotes", locale });
+    }
+    if (collection.kind === "activity_talk") {
+      return buildDialogueIndexUrl({ tab: "events", locale });
+    }
+    return buildDialogueIndexUrl({ tab: "quests", locale });
+  });
+
+  function findLineElement(convKey: string | null, nodeId: number): HTMLElement | null {
+    if (typeof document === "undefined") {
+      return null;
+    }
+    const root: HTMLElement | Document = scriptContainer ?? document;
+    if (convKey !== null) {
+      const exact = root.querySelector<HTMLElement>(
+        `[data-conv-key="${CSS.escape(convKey)}"][data-node-id="${nodeId}"]`,
+      );
+      if (exact !== null) {
+        return exact;
+      }
+    }
+    return root.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`);
+  }
+
+  function clearHighlight(expectedSource?: HighlightSource): void {
+    if (expectedSource !== undefined && highlightSource !== expectedSource) {
+      return;
+    }
+    highlightedLineKey = null;
+    highlightedLineSpeaker = null;
+    highlightedSubtitleId = null;
+    highlightSource = null;
+  }
+
+  async function scrollToLine(
+    convKey: string | null,
+    nodeId: number,
+    options: {
+      readonly highlight?: boolean;
+      readonly focus?: boolean;
+      readonly source?: HighlightSource;
+      readonly speakerName?: string | null;
+    } = {},
+  ): Promise<void> {
+    const highlight = options.highlight ?? true;
+    const shouldFocus = options.focus ?? false;
+    const opId = ++scrollOpId;
+
+    if (detail.is_bounded && (filterMatchingConvs || filterChangedConvs)) {
+      const visibleHit = visibleLines.some(
+        (item) => item.nodeId === nodeId && (convKey === null || item.convKey === convKey),
+      );
+      if (!visibleHit) {
+        filterMatchingConvs = false;
+        filterChangedConvs = false;
+        await tick();
+      }
+    }
+
+    const el = findLineElement(convKey, nodeId);
+    if (el === null || opId !== scrollOpId) {
+      return;
+    }
+    const resolvedConvKey = el.dataset.convKey ?? convKey;
+    if (highlight && resolvedConvKey) {
+      highlightedSubtitleId = null;
+      highlightedLineKey = `${resolvedConvKey}#${nodeId}`;
+      highlightedLineSpeaker = options.speakerName ?? null;
+      highlightSource = options.source ?? null;
+      liveAnnouncement = formatMessage(t.dialogue.reader.targetNodeHighlighted, { node: nodeId });
+    }
+    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "center" });
+    if (opId !== scrollOpId) {
+      return;
+    }
+    if (shouldFocus) {
+      el.focus({ preventScroll: true });
+    }
+  }
+
+  async function scrollToSubtitle(
+    subtitleDomId: string,
+    source: HighlightSource = "hash",
+  ): Promise<void> {
+    const opId = ++scrollOpId;
+    if (typeof document === "undefined") {
+      return;
+    }
+    const el = document.getElementById(subtitleDomId);
+    if (el === null) {
+      return;
+    }
+    highlightedLineKey = null;
+    highlightedLineSpeaker = null;
+    highlightedSubtitleId = subtitleDomId;
+    highlightSource = source;
+    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "center" });
+    if (opId !== scrollOpId) {
+      return;
+    }
+    el.focus({ preventScroll: true });
+  }
+
+  async function scrollToSubquest(subquestId: number): Promise<void> {
+    const opId = ++scrollOpId;
+    await tick();
+    if (typeof document === "undefined" || opId !== scrollOpId) {
+      return;
+    }
+    let el = document.getElementById(`subquest-${subquestId}`);
+    if (el === null && (filterMatchingConvs || filterChangedConvs)) {
+      filterMatchingConvs = false;
+      filterChangedConvs = false;
+      await tick();
+      if (opId !== scrollOpId) {
+        return;
+      }
+      el = document.getElementById(`subquest-${subquestId}`);
+    }
+    if (el === null) {
+      return;
+    }
+    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "start" });
+    if (opId !== scrollOpId) {
+      return;
+    }
+    el.focus({ preventScroll: true });
+  }
+
+  async function applyHashTarget(): Promise<boolean> {
+    if (destroyed || typeof window === "undefined") {
+      return false;
+    }
+    const rawHash = window.location.hash.replace(/^#/, "");
+    if (rawHash.startsWith("subtitle-")) {
+      await scrollToSubtitle(rawHash, "hash");
+      return true;
+    }
+    if (rawHash.startsWith("node-")) {
+      const parsed = Number.parseInt(rawHash.slice(5), 10);
+      if (!Number.isNaN(parsed)) {
+        const targetConv =
+          pool_window !== null && parsed === pool_window.target_dialog_node_id
+            ? pool_window.target_conversation_key
+            : resolveFullConvKey(collectionId, queryState.conv);
+        await scrollToLine(targetConv, parsed, { highlight: true, focus: true, source: "hash" });
+        return true;
+      }
+    }
+    return false;
+  }
+
+  const runInitialLanding: Attachment<HTMLElement> = (node) => {
+    scriptContainer = node;
+    const landingKey = `${collectionId}:${urlChanges}:${urlConv ?? ""}:${urlNode ?? ""}`;
+    if (landingKey === lastLandedKey) {
+      return () => {
+        if (scriptContainer === node) {
+          scriptContainer = null;
+        }
+      };
+    }
+    lastLandedKey = landingKey;
+
+    void tick().then(async () => {
+      if (destroyed || typeof window === "undefined") {
+        return;
+      }
+      if (await applyHashTarget()) {
+        return;
+      }
+      if (pool_window !== null) {
+        await scrollToLine(pool_window.target_conversation_key, pool_window.target_dialog_node_id, {
+          highlight: true,
+          focus: true,
+          source: "hash",
+        });
+        return;
+      }
+      if (urlChanges && visibleChangeTargets.length > 0) {
+        const firstChange = visibleChangeTargets[0]!;
+        activeChangeIdx = 0;
+        if (firstChange.kind === "line") {
+          await scrollToLine(firstChange.convKey, firstChange.nodeId, {
+            highlight: true,
+            focus: false,
+            source: "change",
+          });
+        } else {
+          await scrollToSubtitle(firstChange.domId, "change");
+        }
+        return;
+      }
+      if (urlSpeaker && visibleSpeakerMatches.length > 0) {
+        const firstHit = visibleSpeakerMatches[0]!;
+        activeSpeakerMatchIdx = 0;
+        await scrollToLine(firstHit.convKey, firstHit.nodeId, {
+          highlight: true,
+          focus: false,
+          source: "speaker",
+          speakerName: firstHit.line.speaker_name ?? urlSpeaker,
+        });
+      }
+    });
+
+    return () => {
+      if (scriptContainer === node) {
+        scriptContainer = null;
+      }
+    };
+  };
+
+  function toggleSpeakerSelection(name: string): void {
+    if (selectedSpeakerSet.has(name)) {
+      selectedSpeakers = selectedSpeakers.filter((sp) => sp !== name);
+      if (selectedSpeakers.length === 0) {
+        filterMatchingConvs = false;
+      }
+      if (
+        highlightSource === "speaker" &&
+        (selectedSpeakers.length === 0 || highlightedLineSpeaker === name)
+      ) {
+        clearHighlight("speaker");
+      }
+    } else {
+      selectedSpeakers = [...selectedSpeakers, name];
+    }
+    activeSpeakerMatchIdx = 0;
+  }
+
+  function stepSpeakerMatch(delta: -1 | 1): void {
+    if (visibleSpeakerMatches.length === 0) {
+      return;
+    }
+    const nextIdx =
+      (safeSpeakerMatchIdx + delta + visibleSpeakerMatches.length) % visibleSpeakerMatches.length;
+    activeSpeakerMatchIdx = nextIdx;
+    const item = visibleSpeakerMatches[nextIdx]!;
+    void scrollToLine(item.convKey, item.nodeId, {
+      highlight: true,
+      focus: false,
+      source: "speaker",
+      speakerName: item.line.speaker_name ?? null,
+    });
+  }
+
+  function stepChangeMatch(delta: -1 | 1): void {
+    if (visibleChangeTargets.length === 0) {
+      return;
+    }
+    const nextIdx =
+      (safeChangeIdx + delta + visibleChangeTargets.length) % visibleChangeTargets.length;
+    activeChangeIdx = nextIdx;
+    const target = visibleChangeTargets[nextIdx]!;
+    if (target.kind === "line") {
+      void scrollToLine(target.convKey, target.nodeId, {
+        highlight: true,
+        focus: false,
+        source: "change",
+      });
+    } else {
+      void scrollToSubtitle(target.domId, "change");
+    }
+  }
+
+  async function copyText(id: string, value: string): Promise<void> {
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(value);
+      if (destroyed) {
+        return;
+      }
+      copiedId = id;
+      if (copyTimer !== null) {
+        clearTimeout(copyTimer);
+      }
+      copyTimer = setTimeout(() => {
+        copiedId = null;
+        copyTimer = null;
+      }, 1800);
+    } catch {
+      return;
+    }
+  }
+
+  function handleCopyPermalink(convKey: string, nodeId: number): void {
+    const relative =
+      !detail.is_bounded && (collection.kind === "talk_type" || poolDuplicateNodeIds.has(nodeId))
+        ? buildDialogueConversationUrl(convKey, {
+            locale,
+            secondaryLocale,
+            hash: `node-${nodeId}`,
+          })
+        : buildDialogueCollectionUrl(collectionId, {
+            locale,
+            secondaryLocale,
+            changes: queryState.changes,
+            conv: detail.is_bounded && duplicateNodeIds.has(nodeId) ? convKey : null,
+            node: !detail.is_bounded ? nodeId : null,
+            hash: `node-${nodeId}`,
+          });
+    const absolute =
+      typeof window !== "undefined"
+        ? new URL(relative, window.location.origin).toString()
+        : relative;
+    void copyText(`link:${convKey}:${nodeId}`, absolute);
+  }
+
+  function handleCopySubtitlePermalink(subtitle: SubtitleView): void {
+    const hash = `subtitle-${subtitle.cutscene_id}-${subtitle.text_key}`;
+    const relative = buildDialogueCollectionUrl(collectionId, {
+      locale,
+      secondaryLocale,
+      changes: queryState.changes,
+      hash,
+    });
+    const absolute =
+      typeof window !== "undefined"
+        ? new URL(relative, window.location.origin).toString()
+        : relative;
+    void copyText(`sublink:${hash}`, absolute);
+  }
+
+  function openSpeakerMenu(trigger: HTMLElement, target: SpeakerMenuTarget): void {
+    speakerPopover?.open(trigger, target);
+  }
+
+  function navigateCollection(
+    overrides: Partial<{
+      locale: Locale;
+      secondaryLocale: Locale | null;
+      changes: boolean;
+      node: number | null;
+      page: number;
+    }>,
+  ): void {
+    if (overrides.changes === false) {
+      clearHighlight("change");
+    }
+    const nextLocale = overrides.locale ?? locale;
+    const nextSecondary =
+      overrides.secondaryLocale !== undefined
+        ? overrides.secondaryLocale
+        : secondaryLocale !== null && secondaryLocale === nextLocale
+          ? nextLocale === "CHS"
+            ? "EN"
+            : "CHS"
+          : secondaryLocale;
+    const localeChanged = nextLocale !== locale;
+    const keepPosition = overrides.node === undefined && overrides.page === undefined;
+    const currentHash =
+      keepPosition && typeof window !== "undefined" && window.location.hash.length > 1
+        ? window.location.hash
+        : null;
+    const nextSpeaker = localeChanged
+      ? null
+      : selectedSpeakers.length === 0
+        ? null
+        : selectedSpeakers.length === 1
+          ? selectedSpeakers[0]!
+          : urlSpeaker !== null && selectedSpeakerSet.has(urlSpeaker)
+            ? urlSpeaker
+            : null;
+    router.get(
+      buildDialogueCollectionUrl(collectionId, {
+        locale: nextLocale,
+        secondaryLocale: nextSecondary,
+        changes: overrides.changes ?? queryState.changes,
+        speaker: nextSpeaker,
+        conv: keepPosition ? queryState.conv : null,
+        node: overrides.node !== undefined ? overrides.node : queryState.node,
+        radius: queryState.radius,
+        page: overrides.page ?? queryState.page,
+        limit: queryState.limit,
+        hash: currentHash,
+      }),
+      {},
+      {
+        preserveState: keepPosition,
+        preserveScroll: keepPosition && overrides.changes === undefined,
+      },
+    );
+  }
+
+  function handlePoolJumpSubmit(event: SubmitEvent): void {
+    event.preventDefault();
+    const cleaned = poolJumpInput.trim();
+    if (cleaned.length === 0) {
+      poolJumpError = null;
+      navigateCollection({ node: null, page: 1 });
+      return;
+    }
+    if (!/^\d+$/.test(cleaned)) {
+      poolJumpError = t.dialogue.reader.poolJumpInvalid;
+      return;
+    }
+    const parsed = Number.parseInt(cleaned, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      poolJumpError = t.dialogue.reader.poolJumpInvalid;
+      return;
+    }
+    poolJumpError = null;
+    router.get(
+      buildDialogueCollectionUrl(collectionId, {
+        locale,
+        secondaryLocale,
+        node: parsed,
+        radius: queryState.radius,
+        hash: `node-${parsed}`,
+      }),
+    );
+  }
+</script>
+
+{#snippet renderSubtitleBlock(sub: SubtitleView)}
+  {@const domId = `subtitle-${sub.cutscene_id}-${sub.text_key}`}
+  {@const subChangeKind = resolveSubtitleChangeKind(sub)}
+  {@const isTarget = effectiveHighlightedSubtitleId === domId}
+  <article
+    id={domId}
+    tabindex="-1"
+    class={cn(
+      "flex scroll-mt-32 flex-col gap-2 rounded-xl border bg-surface-subtle/80 p-3.5 transition-colors outline-none",
+      queryState.changes && subChangeKind === "modified"
+        ? "border-diff-mod-border bg-diff-mod/25"
+        : queryState.changes && subChangeKind === "added"
+          ? "border-diff-add-border bg-diff-add/25"
+          : isTarget
+            ? "border-primary bg-accent/45"
+            : "border-border-subtle",
+      isTarget ? "border-primary ring-2 ring-primary/60" : "",
+    )}
+  >
+    <header class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-1.5">
+        <Film class="size-3.5 text-primary" aria-hidden="true" />
+        <span class="text-xs font-semibold text-foreground">
+          {t.dialogue.reader.cutsceneSubtitleBadge}
+        </span>
+        {#if showTechIds}
+          <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+            cutscene:{sub.cutscene_id} · {sub.text_key}
+          </code>
+        {/if}
+        {#if queryState.changes && subChangeKind === "added"}
+          <span
+            class="inline-flex items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px text-[10px] font-medium text-diff-add-foreground"
+          >
+            {t.search.results.changeAdded}
+          </span>
+        {:else if queryState.changes && subChangeKind === "modified"}
+          <span
+            class="inline-flex items-center rounded-full border border-diff-mod-border bg-diff-mod px-1.5 py-px text-[10px] font-medium text-diff-mod-foreground"
+          >
+            {t.search.results.changeModified}
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          onclick={() => void copyText(`sub:${domId}`, sub.text ?? "")}
+          aria-label={t.dialogue.reader.copyLine}
+          title={copiedId === `sub:${domId}`
+            ? t.search.results.copiedText
+            : t.dialogue.reader.copyLine}
+          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          {#if copiedId === `sub:${domId}`}
+            <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
+          {:else}
+            <Copy class="size-3" aria-hidden="true" />
+          {/if}
+        </button>
+        <button
+          type="button"
+          onclick={() => handleCopySubtitlePermalink(sub)}
+          aria-label={t.dialogue.reader.copyPermalink}
+          title={copiedId === `sublink:${domId}`
+            ? t.dialogue.reader.copiedPermalink
+            : t.dialogue.reader.copyPermalink}
+          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          {#if copiedId === `sublink:${domId}`}
+            <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
+          {:else}
+            <Link2 class="size-3" aria-hidden="true" />
+          {/if}
+        </button>
+        <button
+          type="button"
+          onclick={() => {
+            historyTarget = {
+              textKey: sub.text_key,
+              textSource: "Subtitle",
+              locale,
+              secondaryLocale,
+              channel: "REL",
+            };
+          }}
+          aria-label={t.search.results.historyButton}
+          title={t.search.results.historyButton}
+          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+        >
+          <Clock class="size-3" aria-hidden="true" />
+        </button>
+      </div>
+    </header>
+
+    {#if secondaryLocale !== null}
+      <div class="grid gap-3 md:grid-cols-2 md:gap-4">
+        <div lang={primaryLang} class="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
+          {#if queryState.changes && diffDisplayMode === "diff" && sub.change?.kind === "modified" && (sub.change.diff?.length ?? 0) > 0}
+            <DiffView blocks={sub.change.diff ?? []} text={sub.text} lang={primaryLang} />
+          {:else}
+            {sub.text}
+          {/if}
+        </div>
+        <div
+          lang={secondaryLang}
+          class="border-t border-border-subtle pt-2 text-sm leading-relaxed whitespace-pre-wrap text-foreground md:border-t-0 md:border-l md:pt-0 md:pl-4"
+        >
+          {#if sub.secondary && (sub.secondary.text ?? "").length > 0}
+            {#if queryState.changes && diffDisplayMode === "diff" && sub.secondary.change?.kind === "modified" && (sub.secondary.change.diff?.length ?? 0) > 0}
+              <DiffView
+                blocks={sub.secondary.change.diff ?? []}
+                text={sub.secondary.text ?? ""}
+                lang={secondaryLang}
+              />
+            {:else}
+              {sub.secondary.text ?? ""}
+            {/if}
+          {:else}
+            <span class="text-xs text-muted-foreground italic">
+              {formatMessage(t.search.results.noSecondary, { locale: secondaryLocale })}
+            </span>
+          {/if}
+        </div>
+      </div>
+    {:else}
+      <div lang={primaryLang} class="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
+        {#if queryState.changes && diffDisplayMode === "diff" && sub.change?.kind === "modified" && (sub.change.diff?.length ?? 0) > 0}
+          <DiffView blocks={sub.change.diff ?? []} text={sub.text} lang={primaryLang} />
+        {:else}
+          {sub.text}
+        {/if}
+      </div>
+    {/if}
+  </article>
+{/snippet}
+
+<svelte:window onhashchange={() => void applyHashTarget()} />
+
+<svelte:head>
+  <title>{displayTitle} — {t.dialogue.pageTitle} — {t.siteName}</title>
+</svelte:head>
+
+<AppShell
+  {bundle}
+  channel="REL"
+  {locale}
+  activeNav="dialogue"
+  channelLockedRel={true}
+  onChannelSwitch={() => {}}
+>
+  <span class="sr-only" role="status" aria-live="polite">{liveAnnouncement}</span>
+
+  <div
+    class={cn("flex flex-col gap-5", detail.is_bounded && visibleLines.length > 0 ? "lg:pr-8" : "")}
+  >
+    <header class="flex flex-col gap-3 border-b border-border pb-4">
+      <nav
+        aria-label={t.dialogue.breadcrumbAriaLabel}
+        class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
+      >
+        <Link href={parentTabHref} class="hover:text-primary hover:underline">
+          {t.dialogue.chapterPage.breadcrumbRoot}
+        </Link>
+        {#if detail.chapter !== null && detail.chapter !== undefined}
+          <ChevronRight class="size-3.5" aria-hidden="true" />
+          <Link
+            href={buildDialogueChapterUrl(detail.chapter.chapter_id, locale)}
+            class="hover:text-primary hover:underline"
+          >
+            <span lang={detail.chapter.title || detail.chapter.num ? primaryLang : undefined}>
+              {[detail.chapter.num, detail.chapter.title].filter(Boolean).join(" ") ||
+                formatMessage(t.dialogue.browse.untitledChapter, { id: detail.chapter.chapter_id })}
+            </span>
+            {#if secondaryLocale !== null && (detail.secondary_chapter_num || detail.secondary_chapter_title)}
+              <span class="mx-1 opacity-60" aria-hidden="true">/</span>
+              <span lang={secondaryLang} class="opacity-85">
+                {[detail.secondary_chapter_num, detail.secondary_chapter_title]
+                  .filter(Boolean)
+                  .join(" ")}
+              </span>
+            {/if}
+          </Link>
+        {:else if !detail.is_bounded}
+          <ChevronRight class="size-3.5" aria-hidden="true" />
+          <Link href={parentTabHref} class="hover:text-primary hover:underline">
+            {t.dialogue.tabs.pools}
+          </Link>
+        {:else}
+          <ChevronRight class="size-3.5" aria-hidden="true" />
+          <Link href={parentTabHref} class="hover:text-primary hover:underline">
+            {getCollectionKindLabel(collection.kind, t)}
+          </Link>
+        {/if}
+      </nav>
+
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="flex min-w-0 flex-col gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#if collection.quest_family}
+              <Badge variant="secondary" class="font-mono" lang="en">
+                {collection.quest_family}
+              </Badge>
+            {:else}
+              <Badge variant="secondary">
+                {getCollectionKindLabel(collection.kind, t)}
+              </Badge>
+            {/if}
+            <code lang="en" class="font-mono text-xs text-muted-foreground">{collectionId}</code>
+            {#if collection.quest_tag}
+              <Link
+                href={buildDialogueTagUrl(collection.quest_tag, locale)}
+                class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+              >
+                <Tag class="size-3" aria-hidden="true" />
+                <span>{getQuestTagLabel(collection.quest_tag, t)}</span>
+                <span lang="en" class="font-mono text-[10px] opacity-75">
+                  {collection.quest_tag}
+                </span>
+              </Link>
+            {/if}
+            {#if detail.is_new_in_changelog && bundle.latest_rel}
+              <span
+                class="inline-flex items-center rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-[11px] font-medium text-diff-add-foreground"
+              >
+                {formatMessage(t.dialogue.reader.newInPatchBadge, { version: bundle.latest_rel })}
+              </span>
+            {/if}
+          </div>
+
+          <h1
+            lang={detail.is_bounded ? primaryLang : undefined}
+            class="text-xl font-semibold tracking-tight"
+          >
+            {displayTitle}
+          </h1>
+
+          {#if secondaryLocale !== null && detail.is_bounded && detail.secondary_title}
+            <p lang={secondaryLang} class="text-sm font-medium text-muted-foreground">
+              {detail.secondary_title}
+            </p>
+          {/if}
+
+          {#if collection.desc && detail.is_bounded}
+            <p lang={primaryLang} class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
+              {collection.desc}
+            </p>
+            {#if secondaryLocale !== null && detail.secondary_desc}
+              <p
+                lang={secondaryLang}
+                class="max-w-3xl text-xs leading-relaxed text-muted-foreground/85"
+              >
+                {detail.secondary_desc}
+              </p>
+            {/if}
+          {:else if secondaryLocale !== null && detail.is_bounded && detail.secondary_desc}
+            <p
+              lang={secondaryLang}
+              class="max-w-3xl text-xs leading-relaxed text-muted-foreground/85"
+            >
+              {detail.secondary_desc}
+            </p>
+          {:else if poolDescription}
+            <p class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
+              {poolDescription}
+            </p>
+          {/if}
+
+          <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span>
+              {formatMessage(t.dialogue.browse.conversationsCount, {
+                count: numberFormatter.format(collection.conversation_count ?? 0),
+              })}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {formatMessage(t.dialogue.browse.linesCount, {
+                count: numberFormatter.format(collection.line_count ?? 0),
+              })}
+            </span>
+            {#if (detail.subtitle_count ?? 0) > 0}
+              <span aria-hidden="true">·</span>
+              <span>
+                {formatMessage(t.dialogue.browse.subtitlesCount, {
+                  count: numberFormatter.format(detail.subtitle_count ?? 0),
+                })}
+              </span>
+            {/if}
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label={t.search.dataLocaleLabel}
+            class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+          >
+            {#each supported_locales as loc (loc)}
+              <button
+                type="button"
+                aria-pressed={locale === loc}
+                onclick={() => {
+                  if (loc !== locale) {
+                    navigateCollection({ locale: loc });
+                  }
+                }}
+                class={cn(
+                  "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors",
+                  locale === loc
+                    ? "bg-primary font-semibold text-primary-foreground"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+              >
+                <span lang="en">{loc}</span>
+              </button>
+            {/each}
+          </div>
+
+          <button
+            type="button"
+            aria-pressed={secondaryLocale !== null}
+            onclick={() =>
+              navigateCollection({
+                secondaryLocale: secondaryLocale === null ? counterpartLocale : null,
+              })}
+            class={cn(
+              "inline-flex h-8 items-center rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              secondaryLocale !== null
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-border bg-card text-foreground hover:bg-muted",
+            )}
+          >
+            {formatMessage(t.search.secondaryToggle, { locale: counterpartLocale })}
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={showTechIds}
+            onclick={() => {
+              showTechIds = !showTechIds;
+            }}
+            class={cn(
+              "inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors",
+              showTechIds
+                ? "border-primary/50 bg-accent text-accent-foreground"
+                : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+          >
+            <Hash class="size-3.5" aria-hidden="true" />
+            <span>{t.dialogue.reader.showTechIds}</span>
+          </button>
+
+          {#if canToggleChanges && !queryState.changes}
+            <button
+              type="button"
+              onclick={() => navigateCollection({ changes: true })}
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-diff-mod-border bg-diff-mod px-2.5 text-xs font-medium text-diff-mod-foreground transition-colors hover:opacity-90"
+            >
+              <FileDiff class="size-3.5" aria-hidden="true" />
+              <span>
+                {formatMessage(t.dialogue.reader.viewChangesPill, {
+                  summary: changesSummaryText,
+                })}
+              </span>
+            </button>
+          {/if}
+
+          <Link
+            href={collectionSearchUrl}
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle"
+          >
+            <Search class="size-3.5" aria-hidden="true" />
+            <span>{t.dialogue.reader.searchInCollection}</span>
+          </Link>
+
+          {#if hasAnyNavPanel}
+            <button
+              type="button"
+              aria-expanded={desktopPanelOpen}
+              onclick={() => {
+                desktopPanelOpen = !desktopPanelOpen;
+              }}
+              class="hidden h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted xl:inline-flex"
+            >
+              <PanelRightOpen class="size-3.5" aria-hidden="true" />
+              <span>
+                {formatMessage(t.dialogue.reader.navPanelOpen, {
+                  count: numberFormatter.format(detail.speaker_count ?? speakers.length),
+                })}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              aria-expanded={mobilePanelOpen}
+              onclick={() => {
+                mobilePanelOpen = true;
+              }}
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted xl:hidden"
+            >
+              <PanelRightOpen class="size-3.5" aria-hidden="true" />
+              <span>
+                {formatMessage(t.dialogue.reader.navPanelOpen, {
+                  count: numberFormatter.format(detail.speaker_count ?? speakers.length),
+                })}
+              </span>
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if (detail.activities?.length ?? 0) > 0 || detail.chapter?.prev_quest_id || detail.chapter?.next_quest_id}
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            {#each detail.activities ?? [] as act (act.activity_id)}
+              <Link
+                href={buildDialogueActivityUrl(act.activity_id, locale)}
+                class="inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 text-foreground hover:border-primary/50 hover:text-primary"
+              >
+                <Calendar class="size-3" aria-hidden="true" />
+                <span lang={act.title ? primaryLang : undefined}>
+                  {act.title ||
+                    formatMessage(t.dialogue.browse.untitledActivity, { id: act.activity_id })}
+                </span>
+              </Link>
+            {/each}
+          </div>
+
+          {#if detail.chapter?.prev_quest_id || detail.chapter?.next_quest_id}
+            <div class="flex items-center gap-2">
+              {#if detail.chapter.prev_quest_id}
+                <Link
+                  href={buildDialogueCollectionUrl(`quest:${detail.chapter.prev_quest_id}`, {
+                    locale,
+                    secondaryLocale,
+                  })}
+                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground hover:border-primary/50 hover:text-primary"
+                >
+                  <ArrowLeft class="size-3" aria-hidden="true" />
+                  <span>{t.dialogue.reader.prevQuest}</span>
+                </Link>
+              {/if}
+              {#if detail.chapter.next_quest_id}
+                <Link
+                  href={buildDialogueCollectionUrl(`quest:${detail.chapter.next_quest_id}`, {
+                    locale,
+                    secondaryLocale,
+                  })}
+                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground hover:border-primary/50 hover:text-primary"
+                >
+                  <span>{t.dialogue.reader.nextQuest}</span>
+                  <ArrowRight class="size-3" aria-hidden="true" />
+                </Link>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </header>
+
+    {#if detail.is_bounded}
+      <div class="flex items-start gap-5">
+        <div class="flex min-w-0 flex-1 flex-col gap-4">
+          {#if queryState.changes || selectedSpeakers.length > 0 || visibleLines.length > 0}
+            <div
+              class={cn(
+                "sticky top-0 z-20 flex flex-col gap-1.5 pt-1 md:top-[3.35rem]",
+                !queryState.changes && selectedSpeakers.length === 0 ? "lg:static lg:pt-0" : "",
+              )}
+            >
+              {#if selectedSpeakers.length > 0}
+                <div
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-card/95 px-3.5 py-2 text-xs shadow-sm backdrop-blur-md"
+                >
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    {#each selectedSpeakers as spName (spName)}
+                      {@const color = speakerColors.get(spName)}
+                      <button
+                        type="button"
+                        aria-label={formatMessage(t.search.filters.chipRemove, { label: spName })}
+                        onclick={() => toggleSpeakerSelection(spName)}
+                        class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground hover:border-primary/50"
+                      >
+                        <span
+                          class="size-2 rounded-full bg-[var(--dot-color)]"
+                          style:--dot-color={color ?? "var(--primary)"}
+                          aria-hidden="true"
+                        ></span>
+                        <span lang={primaryLang}>{spName}</span>
+                        <X class="size-3 text-muted-foreground" aria-hidden="true" />
+                      </button>
+                    {/each}
+                    {#if selectedSpeakers.length === 1}
+                      {@const onlySpeaker = selectedSpeakers[0]!}
+                      <Link
+                        href={buildTextSearchUrl(
+                          createDefaultSearchState({
+                            channel: "REL",
+                            locale,
+                            secondary_locale: secondaryLocale,
+                            speaker_name: onlySpeaker,
+                          }),
+                        )}
+                        title={t.dialogue.reader.speakerMenu.searchAllText}
+                        aria-label={t.dialogue.reader.speakerMenu.searchAllText}
+                        class="inline-flex h-6 items-center gap-1 rounded-md border border-border-subtle bg-surface-subtle px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                      >
+                        <Search class="size-3" aria-hidden="true" />
+                        <span class="hidden sm:inline">
+                          {t.dialogue.reader.speakerMenu.searchAllText}
+                        </span>
+                      </Link>
+                      <Link
+                        href={buildTextSearchUrl(
+                          createDefaultSearchState({
+                            channel: "REL",
+                            locale,
+                            secondary_locale: secondaryLocale,
+                            changelog: "all",
+                            speaker_name: onlySpeaker,
+                          }),
+                          { changelogMode: true },
+                        )}
+                        title={t.dialogue.reader.speakerMenu.searchChangelogText}
+                        aria-label={t.dialogue.reader.speakerMenu.searchChangelogText}
+                        class="inline-flex h-6 items-center gap-1 rounded-md border border-border-subtle bg-surface-subtle px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                      >
+                        <FileDiff class="size-3" aria-hidden="true" />
+                        <span class="hidden sm:inline">
+                          {t.dialogue.reader.speakerMenu.searchChangelogText}
+                        </span>
+                      </Link>
+                    {/if}
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-2">
+                    <div class="inline-flex items-center gap-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={visibleSpeakerMatches.length === 0}
+                        onclick={() => stepSpeakerMatch(-1)}
+                        aria-label={t.dialogue.reader.prevMatch}
+                      >
+                        <ChevronLeft class="size-3.5" aria-hidden="true" />
+                        <span>{t.dialogue.reader.prevMatch}</span>
+                      </Button>
+                      <span
+                        class="min-w-12 text-center font-mono text-[11px] text-muted-foreground"
+                      >
+                        {visibleSpeakerMatches.length > 0
+                          ? formatMessage(t.dialogue.reader.stepCounter, {
+                              current: safeSpeakerMatchIdx + 1,
+                              total: visibleSpeakerMatches.length,
+                            })
+                          : "0 / 0"}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={visibleSpeakerMatches.length === 0}
+                        onclick={() => stepSpeakerMatch(1)}
+                        aria-label={t.dialogue.reader.nextMatch}
+                      >
+                        <span>{t.dialogue.reader.nextMatch}</span>
+                        <ChevronRight class="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+
+                    <label class="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                      <input
+                        type="checkbox"
+                        bind:checked={filterMatchingConvs}
+                        class="size-3.5 rounded border-input accent-primary"
+                      />
+                      <span>{t.dialogue.reader.filterMatchingConvs}</span>
+                    </label>
+                  </div>
+                </div>
+              {/if}
+              {#if queryState.changes}
+                <div
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-diff-mod-border bg-card/95 px-3.5 py-2.5 text-xs shadow-sm backdrop-blur-md"
+                >
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                      <FileDiff class="size-4 text-diff-mod-foreground" aria-hidden="true" />
+                      <span>{t.dialogue.reader.changesBarTitle}</span>
+                    </span>
+                    {#if flattened !== null}
+                      <span
+                        class="rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-[11px] font-medium text-diff-add-foreground"
+                      >
+                        {formatMessage(t.changelog.dialogue.addedLinesShort, {
+                          count: numberFormatter.format(flattened.addedCount),
+                        })}
+                      </span>
+                      <span
+                        class="rounded-full border border-diff-mod-border bg-diff-mod px-2 py-0.5 text-[11px] font-medium text-diff-mod-foreground"
+                      >
+                        {formatMessage(t.changelog.dialogue.modifiedLinesShort, {
+                          count: numberFormatter.format(flattened.modifiedCount),
+                        })}
+                      </span>
+                    {/if}
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-2">
+                    <div class="inline-flex items-center gap-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={visibleChangeTargets.length === 0}
+                        onclick={() => stepChangeMatch(-1)}
+                        aria-label={t.dialogue.reader.changesPrev}
+                        title={t.dialogue.reader.changesPrev}
+                      >
+                        <ChevronLeft class="size-3.5" aria-hidden="true" />
+                        <span class="hidden sm:inline">{t.dialogue.reader.changesPrev}</span>
+                      </Button>
+                      <span
+                        class="min-w-12 text-center font-mono text-[11px] text-muted-foreground"
+                      >
+                        {visibleChangeTargets.length > 0
+                          ? formatMessage(t.dialogue.reader.stepCounter, {
+                              current: safeChangeIdx + 1,
+                              total: visibleChangeTargets.length,
+                            })
+                          : "0 / 0"}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={visibleChangeTargets.length === 0}
+                        onclick={() => stepChangeMatch(1)}
+                        aria-label={t.dialogue.reader.changesNext}
+                        title={t.dialogue.reader.changesNext}
+                      >
+                        <span class="hidden sm:inline">{t.dialogue.reader.changesNext}</span>
+                        <ChevronRight class="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+
+                    <label class="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                      <input
+                        type="checkbox"
+                        bind:checked={filterChangedConvs}
+                        class="size-3.5 rounded border-input accent-primary"
+                      />
+                      <span>{t.dialogue.reader.changesFilterConvs}</span>
+                    </label>
+
+                    <div
+                      role="group"
+                      aria-label={t.search.results.diffViewLabel}
+                      class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={diffDisplayMode === "diff"}
+                        onclick={() => {
+                          diffDisplayMode = "diff";
+                        }}
+                        class={cn(
+                          "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
+                          diffDisplayMode === "diff"
+                            ? "bg-primary font-semibold text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {t.search.results.diffViewInline}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={diffDisplayMode === "latest"}
+                        onclick={() => {
+                          diffDisplayMode = "latest";
+                        }}
+                        class={cn(
+                          "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
+                          diffDisplayMode === "latest"
+                            ? "bg-primary font-semibold text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {t.search.results.diffViewLatest}
+                      </button>
+                    </div>
+
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onclick={() => navigateCollection({ changes: false })}
+                    >
+                      <X class="size-3" aria-hidden="true" />
+                      <span>{t.dialogue.reader.exitChangesMode}</span>
+                    </Button>
+                  </div>
+                </div>
+              {/if}
+
+              <VerticalMinimap
+                model={minimapModel}
+                {visibleLines}
+                {scriptContainer}
+                changesMode={queryState.changes}
+                targetLineIndex={targetVisibleIndex}
+                stickyMobile={false}
+                onScrubToLine={(item) => {
+                  void scrollToLine(item.convKey, item.nodeId, { highlight: false, focus: false });
+                }}
+              />
+            </div>
+
+            {#if queryState.changes && flattened !== null && flattened.changedLineIndices.length === 0 && flattened.changedSubtitles.length === 0}
+              <div
+                class="rounded-lg border border-border-subtle bg-surface-subtle px-3.5 py-2.5 text-xs text-muted-foreground"
+              >
+                {formatMessage(t.dialogue.reader.noChangesInLocale, { locale })}
+              </div>
+            {/if}
+          {/if}
+
+          <div {@attach runInitialLanding} class="flex flex-col gap-4">
+            {#if bounded_content === null}
+              <div
+                class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+              >
+                {t.dialogue.reader.noDialogueContent}
+              </div>
+            {:else if bounded_content.content_kind === "quest"}
+              {@const subquests = bounded_content.subquests ?? []}
+              {@const unattachedConvs = (bounded_content.unattached_conversations ?? []).filter(
+                (c) => visibleConvKeys.has(c.conversation_key),
+              )}
+              {@const unattachedSubs = (bounded_content.unattached_subtitles ?? []).filter(
+                subtitleMatchesFilters,
+              )}
+              {@const hasVisibleSubquest = subquests.some((sq) => {
+                const rawAny =
+                  (sq.conversations?.length ?? 0) > 0 || (sq.subtitles?.length ?? 0) > 0;
+                if (!rawAny) {
+                  return !filterMatchingConvs && !filterChangedConvs;
+                }
+                return (
+                  (sq.conversations ?? []).some((c) => visibleConvKeys.has(c.conversation_key)) ||
+                  (sq.subtitles ?? []).some(subtitleMatchesFilters)
+                );
+              })}
+
+              {#if !hasVisibleSubquest && unattachedConvs.length === 0 && unattachedSubs.length === 0}
+                <div
+                  class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+                >
+                  {t.dialogue.reader.noDialogueContent}
+                </div>
+              {/if}
+
+              {#each subquests as sq, sqIdx (sq.subquest_id)}
+                {@const sqConvs = (sq.conversations ?? []).filter((c) =>
+                  visibleConvKeys.has(c.conversation_key),
+                )}
+                {@const sqSubs = (sq.subtitles ?? []).filter(subtitleMatchesFilters)}
+                {@const hasAnyRaw =
+                  (sq.conversations?.length ?? 0) > 0 || (sq.subtitles?.length ?? 0) > 0}
+                {@const stepTitle = getSubquestPrimaryLabel(
+                  sq.desc ?? "",
+                  sq.step_desc ?? "",
+                  sq.sub_order,
+                )}
+                {@const secStepTitle = sq.secondary
+                  ? getSubquestPrimaryLabel(
+                      sq.secondary.desc ?? "",
+                      sq.secondary.step_desc ?? "",
+                      sq.sub_order,
+                    )
+                  : null}
+
+                {#if !hasAnyRaw}
+                  {#if !filterMatchingConvs && !filterChangedConvs}
+                    <div
+                      id={`subquest-${sq.subquest_id}`}
+                      tabindex="-1"
+                      class="flex scroll-mt-36 flex-wrap items-baseline justify-between gap-2 pb-0.5 text-muted-foreground outline-none"
+                    >
+                      <div class="flex min-w-0 flex-wrap items-baseline gap-2">
+                        <span class="font-mono text-xs font-medium text-muted-foreground/70">
+                          {sqIdx + 1}.
+                        </span>
+                        <h2 lang={primaryLang} class="text-sm font-medium text-muted-foreground">
+                          {stepTitle}
+                        </h2>
+                        {#if secondaryLocale !== null && secStepTitle && secStepTitle !== `#${sq.sub_order}`}
+                          <span lang={secondaryLang} class="text-xs text-muted-foreground/75">
+                            {secStepTitle}
+                          </span>
+                        {/if}
+                      </div>
+                      {#if showTechIds}
+                        <code lang="en" class="font-mono text-[11px] text-muted-foreground/75">
+                          subquest:{sq.subquest_id}
+                        </code>
+                      {/if}
+                    </div>
+                  {/if}
+                {:else if sqConvs.length > 0 || sqSubs.length > 0}
+                  <section
+                    id={`subquest-${sq.subquest_id}`}
+                    tabindex="-1"
+                    class="flex scroll-mt-36 flex-col gap-2.5 outline-none"
+                  >
+                    <div
+                      class="flex flex-wrap items-baseline justify-between gap-2 border-b border-border-subtle pb-1.5"
+                    >
+                      <div class="flex flex-wrap items-baseline gap-2">
+                        <span class="font-mono text-xs font-semibold text-primary">
+                          {sqIdx + 1}.
+                        </span>
+                        <h2 lang={primaryLang} class="text-sm font-semibold text-foreground">
+                          {stepTitle}
+                        </h2>
+                        {#if secondaryLocale !== null && secStepTitle && secStepTitle !== `#${sq.sub_order}`}
+                          <span lang={secondaryLang} class="text-xs text-muted-foreground">
+                            {secStepTitle}
+                          </span>
+                        {/if}
+                      </div>
+                      {#if showTechIds}
+                        <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+                          subquest:{sq.subquest_id}
+                        </code>
+                      {/if}
+                    </div>
+
+                    {#each sqConvs as conv (conv.conversation_key)}
+                      <PlayscriptConversation
+                        conversation={conv}
+                        {locale}
+                        {secondaryLocale}
+                        {showTechIds}
+                        changesMode={queryState.changes}
+                        {diffDisplayMode}
+                        selectedSpeakers={selectedSpeakerSet}
+                        {speakerColors}
+                        highlightedLineKey={effectiveHighlightedLineKey}
+                        {duplicateNodeIds}
+                        onOpenHistory={(target) => {
+                          historyTarget = target;
+                        }}
+                        onOpenSpeakerMenu={openSpeakerMenu}
+                        onJumpToNode={(convKey, nodeId) => {
+                          void scrollToLine(convKey, nodeId, {
+                            highlight: true,
+                            focus: true,
+                            source: "jump",
+                          });
+                        }}
+                        onCopyPermalink={handleCopyPermalink}
+                        onCopyLine={(id, text) => void copyText(id, text)}
+                        {copiedId}
+                      />
+                    {/each}
+
+                    {#each sqSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}
+                      {@render renderSubtitleBlock(sub)}
+                    {/each}
+                  </section>
+                {/if}
+              {/each}
+
+              {#if unattachedConvs.length > 0}
+                <section class="flex flex-col gap-2.5">
+                  <h2
+                    class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
+                  >
+                    {t.dialogue.reader.unattachedConversations}
+                  </h2>
+                  {#each unattachedConvs as conv (conv.conversation_key)}
+                    <PlayscriptConversation
+                      conversation={conv}
+                      {locale}
+                      {secondaryLocale}
+                      {showTechIds}
+                      changesMode={queryState.changes}
+                      {diffDisplayMode}
+                      selectedSpeakers={selectedSpeakerSet}
+                      {speakerColors}
+                      highlightedLineKey={effectiveHighlightedLineKey}
+                      {duplicateNodeIds}
+                      onOpenHistory={(target) => {
+                        historyTarget = target;
+                      }}
+                      onOpenSpeakerMenu={openSpeakerMenu}
+                      onJumpToNode={(convKey, nodeId) => {
+                        void scrollToLine(convKey, nodeId, {
+                          highlight: true,
+                          focus: true,
+                          source: "jump",
+                        });
+                      }}
+                      onCopyPermalink={handleCopyPermalink}
+                      onCopyLine={(id, text) => void copyText(id, text)}
+                      {copiedId}
+                    />
+                  {/each}
+                </section>
+              {/if}
+
+              {#if unattachedSubs.length > 0}
+                <section class="flex flex-col gap-2.5">
+                  <h2
+                    class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
+                  >
+                    {t.dialogue.reader.unattachedSubtitles}
+                  </h2>
+                  {#each unattachedSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}
+                    {@render renderSubtitleBlock(sub)}
+                  {/each}
+                </section>
+              {/if}
+            {:else}
+              {@const flatConvs = (bounded_content.conversations ?? []).filter((c) =>
+                visibleConvKeys.has(c.conversation_key),
+              )}
+              {#if flatConvs.length === 0}
+                <div
+                  class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+                >
+                  {t.dialogue.reader.noDialogueContent}
+                </div>
+              {:else}
+                {#each flatConvs as conv (conv.conversation_key)}
+                  <PlayscriptConversation
+                    conversation={conv}
+                    {locale}
+                    {secondaryLocale}
+                    {showTechIds}
+                    changesMode={queryState.changes}
+                    {diffDisplayMode}
+                    selectedSpeakers={selectedSpeakerSet}
+                    {speakerColors}
+                    highlightedLineKey={effectiveHighlightedLineKey}
+                    {duplicateNodeIds}
+                    onOpenHistory={(target) => {
+                      historyTarget = target;
+                    }}
+                    onOpenSpeakerMenu={openSpeakerMenu}
+                    onJumpToNode={(convKey, nodeId) => {
+                      void scrollToLine(convKey, nodeId, {
+                        highlight: true,
+                        focus: true,
+                        source: "jump",
+                      });
+                    }}
+                    onCopyPermalink={handleCopyPermalink}
+                    onCopyLine={(id, text) => void copyText(id, text)}
+                    {copiedId}
+                  />
+                {/each}
+              {/if}
+            {/if}
+          </div>
+        </div>
+
+        {#if hasBoundedNav}
+          <BoundedNavPanel
+            {locale}
+            {speakers}
+            outline={flattened?.outline ?? []}
+            {sparklines}
+            {speakerColors}
+            {selectedSpeakers}
+            desktopOpen={desktopPanelOpen}
+            mobileOpen={mobilePanelOpen}
+            onCloseDesktop={() => {
+              desktopPanelOpen = false;
+            }}
+            onCloseMobile={() => {
+              mobilePanelOpen = false;
+            }}
+            onToggleSpeaker={toggleSpeakerSelection}
+            onClearSpeakers={() => {
+              selectedSpeakers = [];
+              filterMatchingConvs = false;
+              clearHighlight("speaker");
+            }}
+            onHoverSpeaker={(name) => {
+              hoveredSpeaker = name;
+            }}
+            onJumpToSubquest={(subquestId) => {
+              void scrollToSubquest(subquestId);
+            }}
+          />
+        {/if}
+      </div>
+    {:else}
+      <div class="flex flex-col gap-4">
+        <div
+          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5"
+        >
+          <form onsubmit={handlePoolJumpSubmit} class="flex flex-wrap items-center gap-2">
+            <label for="pool-node-jump" class="text-xs font-medium text-muted-foreground">
+              {t.dialogue.reader.poolJumpLabel}
+            </label>
+            <input
+              id="pool-node-jump"
+              type="text"
+              inputmode="numeric"
+              bind:value={poolJumpInput}
+              placeholder={t.dialogue.reader.poolJumpPlaceholder}
+              class="h-8 w-44 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+            />
+            <Button type="submit" size="sm" variant="secondary">
+              {t.dialogue.reader.poolJumpSubmit}
+            </Button>
+          </form>
+
+          {#if pool_window !== null}
+            <div class="flex flex-wrap items-center gap-1.5">
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={poolEarlierHref === null}
+                onclick={() => {
+                  if (poolEarlierHref !== null) {
+                    router.get(poolEarlierHref);
+                  }
+                }}
+              >
+                <ChevronLeft class="size-3.5" aria-hidden="true" />
+                <span>{t.dialogue.reader.poolWindowEarlier}</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                disabled={poolLaterHref === null}
+                onclick={() => {
+                  if (poolLaterHref !== null) {
+                    router.get(poolLaterHref);
+                  }
+                }}
+              >
+                <span>{t.dialogue.reader.poolWindowLater}</span>
+                <ChevronRight class="size-3.5" aria-hidden="true" />
+              </Button>
+              <Link
+                href={buildDialogueCollectionUrl(collectionId, { locale, secondaryLocale })}
+                class="inline-flex h-7 items-center rounded-md border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+              >
+                {t.dialogue.reader.poolBackToPages}
+              </Link>
+            </div>
+          {/if}
+        </div>
+
+        {#if localizedPoolError !== null}
+          <div
+            role="alert"
+            class="flex items-start gap-2 rounded-lg border border-diff-del-border bg-diff-del px-3.5 py-2.5 text-xs text-diff-del-foreground"
+          >
+            <CircleX class="size-4 shrink-0" aria-hidden="true" />
+            <p class="min-w-0 flex-1">{localizedPoolError}</p>
+          </div>
+        {/if}
+
+        {#if pool_window !== null}
+          <div
+            class="rounded-lg border border-primary/30 bg-accent/35 px-3.5 py-2 text-xs text-foreground"
+          >
+            {formatMessage(t.dialogue.reader.poolWindowBanner, {
+              node: pool_window.target_dialog_node_id,
+              start: numberFormatter.format(pool_window.start_seq_idx + 1),
+              end: numberFormatter.format(pool_window.end_seq_idx + 1),
+              total: numberFormatter.format(pool_window.total_conversations),
+            })}
+          </div>
+        {/if}
+
+        <div class="flex items-start gap-5">
+          <div {@attach runInitialLanding} class="flex min-w-0 flex-1 flex-col gap-3">
+            {#if poolConversations.length === 0}
+              <div
+                class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+              >
+                {t.dialogue.reader.noDialogueContent}
+              </div>
+            {:else}
+              {#each poolConversations as conv (conv.conversation_key)}
+                <PlayscriptConversation
+                  conversation={conv}
+                  {locale}
+                  {secondaryLocale}
+                  {showTechIds}
+                  showConversationHeader={true}
+                  highlightedLineKey={effectiveHighlightedLineKey}
+                  duplicateNodeIds={poolDuplicateNodeIds}
+                  onOpenHistory={(target) => {
+                    historyTarget = target;
+                  }}
+                  onOpenSpeakerMenu={openSpeakerMenu}
+                  onJumpToNode={(convKey, nodeId) => {
+                    void scrollToLine(convKey, nodeId, {
+                      highlight: true,
+                      focus: true,
+                      source: "jump",
+                    });
+                  }}
+                  onCopyPermalink={handleCopyPermalink}
+                  onCopyLine={(id, text) => void copyText(id, text)}
+                  {copiedId}
+                />
+              {/each}
+            {/if}
+
+            {#if pool_page !== null}
+              <PaginationBar
+                page={queryState.page}
+                total={pool_page.total_conversations}
+                limit={queryState.limit}
+                buildPageUrl={(targetPage) =>
+                  buildDialogueCollectionUrl(collectionId, {
+                    locale,
+                    secondaryLocale,
+                    page: targetPage,
+                    limit: queryState.limit,
+                  })}
+              />
+            {/if}
+          </div>
+
+          {#if (detail.speaker_count ?? 0) > 0}
+            <PoolSpeakersPanel
+              {collectionId}
+              {locale}
+              shortSha={bundle.short_sha}
+              totalSpeakerCount={detail.speaker_count ?? 0}
+              desktopOpen={desktopPanelOpen}
+              mobileOpen={mobilePanelOpen}
+              onCloseDesktop={() => {
+                desktopPanelOpen = false;
+              }}
+              onCloseMobile={() => {
+                mobilePanelOpen = false;
+              }}
+            />
+          {/if}
+        </div>
+      </div>
+    {/if}
+  </div>
+
+  <KeyHistoryDrawer
+    target={historyTarget}
+    {versions}
+    shortSha={bundle.short_sha}
+    onClose={() => {
+      historyTarget = null;
+    }}
+  />
+
+  <SpeakerActionPopover
+    bind:this={speakerPopover}
+    isBounded={detail.is_bounded}
+    selectedSpeakers={selectedSpeakerSet}
+    onToggleSpotlight={toggleSpeakerSelection}
+  />
+</AppShell>

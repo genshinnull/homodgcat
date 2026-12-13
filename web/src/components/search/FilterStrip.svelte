@@ -1,0 +1,1044 @@
+<script lang="ts">
+  import { Link } from "@inertiajs/svelte";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import Search from "@lucide/svelte/icons/search";
+  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import X from "@lucide/svelte/icons/x";
+
+  import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
+  import { Button } from "@/components/ui/button";
+  import type {
+    CollectionAutocompleteResponse,
+    CollectionSearchHit,
+    ExcelFileAutocompleteResponse,
+    SpeakerAutocompleteResponse,
+    SpeakerSummary,
+    TextSearchQueryState,
+    VersionOption,
+  } from "@/generated/types";
+  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import {
+    buildHelperUrl,
+    buildTextSearchUrl,
+    countActiveAdvancedFilters,
+    hasDialogueFilters,
+    type ChangelogFilter,
+    type Locale,
+    type RefKind,
+    type SearchSort,
+    type TextSource,
+  } from "@/lib/search-url.ts";
+  import { cn } from "@/lib/utils.ts";
+
+  interface Props {
+    state: TextSearchQueryState;
+    versions: readonly VersionOption[];
+    shortSha: string;
+    changelogMode: boolean;
+    activeContainerLabel: string | null;
+    hasQuery: boolean;
+    onNavigate: (next: TextSearchQueryState) => void;
+  }
+
+  interface FilterChip {
+    readonly id: string;
+    readonly prefix: string;
+    readonly value: string;
+    readonly valueLang?: string;
+    readonly label: string;
+    readonly onRemove: () => void;
+  }
+
+  const LOCALES: readonly Locale[] = ["CHS", "EN"];
+  const CHANGELOG_OPTIONS: readonly ChangelogFilter[] = ["all", "added", "modified"];
+  const TEXT_SOURCES: readonly TextSource[] = ["TextMap", "Readable", "Subtitle"];
+  const REF_KINDS: readonly RefKind[] = ["dialogue", "excel", "none"];
+  const BASE_SORTS: readonly SearchSort[] = [
+    "newest",
+    "oldest",
+    "alpha_asc",
+    "alpha_desc",
+    "length_asc",
+    "length_desc",
+  ];
+  const QUERY_SORTS: readonly SearchSort[] = ["relevance", ...BASE_SORTS];
+
+  let {
+    state: queryState,
+    versions,
+    shortSha,
+    changelogMode,
+    activeContainerLabel,
+    hasQuery,
+    onNavigate,
+  }: Props = $props();
+
+  let trayOpen = $state(false);
+
+  const uiLang = $derived(getUiLang());
+  const t = $derived(getMessages(uiLang));
+  const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
+  const dataLang = $derived(queryState.locale === "EN" ? "en" : "zh-Hans");
+  const colonSep = $derived(uiLang === "zh-Hans" ? "：" : ": ");
+
+  const otherLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
+  const isKeyMode = $derived(queryState.mode === "key");
+  const isBeta = $derived(queryState.channel === "BETA");
+  const activeFilterCount = $derived(countActiveAdvancedFilters(queryState));
+  const dialogueActive = $derived(hasDialogueFilters(queryState));
+  const excelActive = $derived(queryState.excel_filename !== null);
+
+  const dialogueControlsDisabled = $derived(isBeta || excelActive);
+  const dialogueDisabledReason = $derived(
+    isBeta
+      ? t.search.filters.disabledInBeta
+      : excelActive
+        ? t.search.filters.disabledByExcel
+        : null,
+  );
+  const excelControlDisabled = $derived(dialogueActive);
+
+  const sortOptions = $derived<readonly SearchSort[]>(hasQuery ? QUERY_SORTS : BASE_SORTS);
+  const effectiveSort = $derived<SearchSort>(
+    hasQuery
+      ? (queryState.sort ?? "relevance")
+      : queryState.sort && queryState.sort !== "relevance"
+        ? queryState.sort
+        : "newest",
+  );
+
+  const availableVersions = $derived(
+    queryState.channel === "REL" ? versions.filter((v) => v.channel === "REL") : versions,
+  );
+
+  const changelogJumpUrl = $derived(
+    buildTextSearchUrl(
+      {
+        ...queryState,
+        include_history: false,
+        changelog: "all",
+        page: 1,
+      },
+      { changelogMode: true },
+    ),
+  );
+
+  const allTextJumpUrl = $derived(
+    buildTextSearchUrl(
+      {
+        ...queryState,
+        changelog: null,
+        page: 1,
+      },
+      { changelogMode: false },
+    ),
+  );
+
+  const speakerDisplayValue = $derived(
+    queryState.speaker_name ??
+      (queryState.talk_role_id !== null ? `#${queryState.talk_role_id}` : ""),
+  );
+
+  const containerFallbackLabel = $derived.by(() => {
+    if (queryState.collection_id !== null) {
+      return queryState.collection_id;
+    }
+    if (queryState.chapter_id !== null) {
+      return `${t.search.filters.matchKinds.chapter} #${queryState.chapter_id}`;
+    }
+    if (queryState.activity_id !== null) {
+      return `${t.search.filters.matchKinds.activity} #${queryState.activity_id}`;
+    }
+    return "";
+  });
+
+  const containerDisplayValue = $derived(activeContainerLabel ?? containerFallbackLabel);
+
+  const activeChips = $derived.by<readonly FilterChip[]>(() => {
+    const chips: FilterChip[] = [];
+    const shownSources = isKeyMode ? queryState.text_sources.slice(0, 1) : queryState.text_sources;
+    for (const src of shownSources) {
+      chips.push({
+        id: `source-${src}`,
+        prefix: t.search.filters.textSources,
+        value: src,
+        valueLang: "en",
+        label: `${t.search.filters.textSources}${colonSep}${src}`,
+        onRemove: () => {
+          onNavigate({
+            ...queryState,
+            text_sources: queryState.text_sources.filter((item) => item !== src),
+            page: 1,
+          });
+        },
+      });
+    }
+
+    if (isKeyMode) {
+      return chips;
+    }
+
+    for (const rk of queryState.ref_kinds) {
+      const refValue = t.search.filters.refKindLabels[rk];
+      chips.push({
+        id: `ref-${rk}`,
+        prefix: t.search.filters.refKinds,
+        value: refValue,
+        label: `${t.search.filters.refKinds}${colonSep}${refValue}`,
+        onRemove: () => {
+          onNavigate({
+            ...queryState,
+            ref_kinds: queryState.ref_kinds.filter((item) => item !== rk),
+            page: 1,
+          });
+        },
+      });
+    }
+
+    if (queryState.first_seen_min !== null || queryState.first_seen_max !== null) {
+      const kindLabel =
+        queryState.first_seen_kind === "pair"
+          ? t.search.filters.firstSeenPair
+          : t.search.filters.firstSeenValue;
+      const minLabel = queryState.first_seen_min ?? t.search.filters.anyVersion;
+      const maxLabel = queryState.first_seen_max ?? t.search.filters.anyVersion;
+      const rangeValue = `${minLabel} → ${maxLabel}`;
+      chips.push({
+        id: "version-range",
+        prefix: kindLabel,
+        value: rangeValue,
+        label: `${kindLabel}${colonSep}${rangeValue}`,
+        onRemove: () => {
+          onNavigate({
+            ...queryState,
+            first_seen_kind: "value",
+            first_seen_min: null,
+            first_seen_max: null,
+            page: 1,
+          });
+        },
+      });
+    }
+
+    if (queryState.speaker_name !== null || queryState.talk_role_id !== null) {
+      chips.push({
+        id: "speaker",
+        prefix: t.search.filters.speaker,
+        value: speakerDisplayValue,
+        valueLang: queryState.speaker_name !== null ? dataLang : "en",
+        label: `${t.search.filters.speaker}${colonSep}${speakerDisplayValue}`,
+        onRemove: () => {
+          onNavigate({
+            ...queryState,
+            speaker_name: null,
+            talk_role_id: null,
+            page: 1,
+          });
+        },
+      });
+    }
+
+    if (
+      queryState.collection_id !== null ||
+      queryState.chapter_id !== null ||
+      queryState.activity_id !== null
+    ) {
+      chips.push({
+        id: "container",
+        prefix: t.search.filters.container,
+        value: containerDisplayValue,
+        valueLang: activeContainerLabel !== null ? dataLang : undefined,
+        label: `${t.search.filters.container}${colonSep}${containerDisplayValue}`,
+        onRemove: () => {
+          onNavigate({
+            ...queryState,
+            collection_id: null,
+            chapter_id: null,
+            activity_id: null,
+            page: 1,
+          });
+        },
+      });
+    }
+
+    if (queryState.excel_filename !== null) {
+      chips.push({
+        id: "excel",
+        prefix: t.search.filters.excelFile,
+        value: queryState.excel_filename,
+        valueLang: "en",
+        label: `${t.search.filters.excelFile}${colonSep}${queryState.excel_filename}`,
+        onRemove: () => {
+          onNavigate({
+            ...queryState,
+            excel_filename: null,
+            page: 1,
+          });
+        },
+      });
+    }
+
+    return chips;
+  });
+
+  function handleLocaleChange(nextLocale: Locale): void {
+    if (nextLocale === queryState.locale) {
+      return;
+    }
+    const nextSecondary: Locale | null =
+      queryState.secondary_locale !== null ? (nextLocale === "CHS" ? "EN" : "CHS") : null;
+    onNavigate({
+      ...queryState,
+      locale: nextLocale,
+      secondary_locale: nextSecondary,
+      case_sensitive: nextLocale === "CHS" ? false : queryState.case_sensitive,
+      page: 1,
+    });
+  }
+
+  function handleToggleSecondary(): void {
+    onNavigate({
+      ...queryState,
+      secondary_locale: queryState.secondary_locale === null ? otherLocale : null,
+    });
+  }
+
+  function handleToggleHistory(): void {
+    onNavigate({
+      ...queryState,
+      include_history: !queryState.include_history,
+      page: 1,
+    });
+  }
+
+  function handleChangelogChange(next: ChangelogFilter): void {
+    if ((queryState.changelog ?? "all") === next) {
+      return;
+    }
+    onNavigate({
+      ...queryState,
+      changelog: next,
+      page: 1,
+    });
+  }
+
+  function handleSortChange(event: Event): void {
+    const target = event.currentTarget as HTMLSelectElement;
+    const nextSort = target.value as SearchSort;
+    onNavigate({
+      ...queryState,
+      sort: nextSort,
+      page: 1,
+    });
+  }
+
+  function handleToggleTextSource(source: TextSource): void {
+    const active = queryState.text_sources.includes(source);
+    let nextSources: TextSource[];
+    if (isKeyMode) {
+      nextSources = active ? [] : [source];
+    } else if (active) {
+      nextSources = queryState.text_sources.filter((item) => item !== source);
+    } else {
+      const combined = new Set([...queryState.text_sources, source]);
+      nextSources = TEXT_SOURCES.filter((item) => combined.has(item));
+    }
+    onNavigate({
+      ...queryState,
+      text_sources: nextSources,
+      page: 1,
+    });
+  }
+
+  function isRefKindDisabled(kind: RefKind): boolean {
+    if (kind === "dialogue") {
+      return isBeta || excelActive;
+    }
+    if (kind === "excel") {
+      return dialogueActive;
+    }
+    return dialogueActive || excelActive;
+  }
+
+  function handleToggleRefKind(kind: RefKind): void {
+    if (isRefKindDisabled(kind)) {
+      return;
+    }
+    const active = queryState.ref_kinds.includes(kind);
+    let nextKinds: RefKind[];
+    if (active) {
+      nextKinds = queryState.ref_kinds.filter((item) => item !== kind);
+    } else {
+      const combined = new Set([...queryState.ref_kinds, kind]);
+      nextKinds = REF_KINDS.filter((item) => combined.has(item));
+    }
+    onNavigate({
+      ...queryState,
+      ref_kinds: nextKinds,
+      page: 1,
+    });
+  }
+
+  function handleFirstSeenKindChange(nextKind: "pair" | "value"): void {
+    if (queryState.first_seen_kind === nextKind) {
+      return;
+    }
+    onNavigate({
+      ...queryState,
+      first_seen_kind: nextKind,
+      page: 1,
+    });
+  }
+
+  function handleVersionMinChange(event: Event): void {
+    const target = event.currentTarget as HTMLSelectElement;
+    const nextMin = target.value.length > 0 ? target.value : null;
+    onNavigate({
+      ...queryState,
+      first_seen_min: nextMin,
+      page: 1,
+    });
+  }
+
+  function handleVersionMaxChange(event: Event): void {
+    const target = event.currentTarget as HTMLSelectElement;
+    const nextMax = target.value.length > 0 ? target.value : null;
+    onNavigate({
+      ...queryState,
+      first_seen_max: nextMax,
+      page: 1,
+    });
+  }
+
+  function handleClearAllFilters(): void {
+    onNavigate({
+      ...queryState,
+      text_sources: [],
+      ref_kinds: [],
+      first_seen_kind: "value",
+      first_seen_min: null,
+      first_seen_max: null,
+      speaker_name: null,
+      talk_role_id: null,
+      collection_id: null,
+      chapter_id: null,
+      activity_id: null,
+      excel_filename: null,
+      page: 1,
+    });
+  }
+
+  async function fetchSpeakers(
+    query: string,
+    signal: AbortSignal,
+  ): Promise<readonly SpeakerSummary[]> {
+    const url = buildHelperUrl(
+      "/_internal/autocomplete/speakers",
+      { q: query, locale: queryState.locale, limit: 10 },
+      shortSha,
+    );
+    const res = await fetch(url, { signal });
+    if (!res.ok) {
+      return [];
+    }
+    const data = (await res.json()) as SpeakerAutocompleteResponse;
+    return data.items;
+  }
+
+  function getSpeakerKey(item: SpeakerSummary): string {
+    return item.name;
+  }
+
+  function getSpeakerLabel(item: SpeakerSummary): string {
+    return item.name;
+  }
+
+  function getSpeakerMeta(item: SpeakerSummary): string {
+    const primary = item.line_count ?? 0;
+    const override = item.override_line_count ?? 0;
+    const title = item.title_line_count ?? 0;
+    if (override === 0 && title === 0) {
+      return primary > 0
+        ? formatMessage(t.search.filters.speakerLines, {
+            count: numberFormatter.format(primary),
+          })
+        : "";
+    }
+    const parts: string[] = [];
+    if (primary > 0) {
+      parts.push(
+        formatMessage(t.search.filters.speakerSignalPrimary, {
+          count: numberFormatter.format(primary),
+        }),
+      );
+    }
+    if (override > 0) {
+      parts.push(
+        formatMessage(t.search.filters.speakerSignalOverride, {
+          count: numberFormatter.format(override),
+        }),
+      );
+    }
+    if (title > 0) {
+      parts.push(
+        formatMessage(t.search.filters.speakerSignalTitle, {
+          count: numberFormatter.format(title),
+        }),
+      );
+    }
+    return parts.join(" · ");
+  }
+
+  function handleSelectSpeaker(item: SpeakerSummary): void {
+    onNavigate({
+      ...queryState,
+      speaker_name: item.name,
+      talk_role_id: null,
+      ref_kinds: queryState.ref_kinds.filter((rk) => rk === "dialogue"),
+      page: 1,
+    });
+  }
+
+  function handleClearSpeaker(): void {
+    if (queryState.speaker_name !== null || queryState.talk_role_id !== null) {
+      onNavigate({
+        ...queryState,
+        speaker_name: null,
+        talk_role_id: null,
+        page: 1,
+      });
+    }
+  }
+
+  async function fetchCollections(
+    query: string,
+    signal: AbortSignal,
+  ): Promise<readonly CollectionSearchHit[]> {
+    const url = buildHelperUrl(
+      "/_internal/autocomplete/collections",
+      { q: query, locale: queryState.locale, limit: 10 },
+      shortSha,
+    );
+    const res = await fetch(url, { signal });
+    if (!res.ok) {
+      return [];
+    }
+    const data = (await res.json()) as CollectionAutocompleteResponse;
+    return data.items;
+  }
+
+  function getCollectionKey(item: CollectionSearchHit): string {
+    if (item.match_kind === "collection") {
+      return `collection:${item.collection_id ?? item.title ?? ""}`;
+    }
+    if (item.match_kind === "chapter") {
+      return `chapter:${item.chapter_id ?? item.title ?? ""}`;
+    }
+    return `activity:${item.activity_id ?? item.title ?? ""}`;
+  }
+
+  function getCollectionLabel(item: CollectionSearchHit): string {
+    const parts: string[] = [];
+    if (item.num && item.num.length > 0) {
+      parts.push(item.num);
+    }
+    if (item.title && item.title.length > 0) {
+      parts.push(item.title);
+    }
+    if (parts.length > 0) {
+      return parts.join(" · ");
+    }
+    if (item.collection_id) {
+      return item.collection_id;
+    }
+    if (item.chapter_id !== undefined && item.chapter_id !== null) {
+      return `#${item.chapter_id}`;
+    }
+    if (item.activity_id !== undefined && item.activity_id !== null) {
+      return `#${item.activity_id}`;
+    }
+    return "";
+  }
+
+  function getCollectionMeta(item: CollectionSearchHit): string {
+    const parts: string[] = [t.search.filters.matchKinds[item.match_kind]];
+    if (item.quest_family) {
+      parts.push(item.quest_family);
+    }
+    if (item.parent_title) {
+      parts.push(item.parent_title);
+    }
+    return parts.join(" · ");
+  }
+
+  function handleSelectCollection(item: CollectionSearchHit): void {
+    const cleanedRefKinds = queryState.ref_kinds.filter((rk) => rk === "dialogue");
+    if (item.match_kind === "collection" && item.collection_id) {
+      onNavigate({
+        ...queryState,
+        collection_id: item.collection_id,
+        chapter_id: null,
+        activity_id: null,
+        ref_kinds: cleanedRefKinds,
+        page: 1,
+      });
+    } else if (
+      item.match_kind === "chapter" &&
+      item.chapter_id !== undefined &&
+      item.chapter_id !== null
+    ) {
+      onNavigate({
+        ...queryState,
+        collection_id: null,
+        chapter_id: item.chapter_id,
+        activity_id: null,
+        ref_kinds: cleanedRefKinds,
+        page: 1,
+      });
+    } else if (
+      item.match_kind === "activity" &&
+      item.activity_id !== undefined &&
+      item.activity_id !== null
+    ) {
+      onNavigate({
+        ...queryState,
+        collection_id: null,
+        chapter_id: null,
+        activity_id: item.activity_id,
+        ref_kinds: cleanedRefKinds,
+        page: 1,
+      });
+    }
+  }
+
+  function handleClearCollection(): void {
+    if (
+      queryState.collection_id !== null ||
+      queryState.chapter_id !== null ||
+      queryState.activity_id !== null
+    ) {
+      onNavigate({
+        ...queryState,
+        collection_id: null,
+        chapter_id: null,
+        activity_id: null,
+        page: 1,
+      });
+    }
+  }
+
+  async function fetchExcelFiles(query: string, signal: AbortSignal): Promise<readonly string[]> {
+    const url = buildHelperUrl(
+      "/_internal/autocomplete/excel-files",
+      { q: query, channel: queryState.channel, limit: 10 },
+      shortSha,
+    );
+    const res = await fetch(url, { signal });
+    if (!res.ok) {
+      return [];
+    }
+    const data = (await res.json()) as ExcelFileAutocompleteResponse;
+    return data.items;
+  }
+
+  function getExcelKey(item: string): string {
+    return item;
+  }
+
+  function getExcelLabel(item: string): string {
+    return item;
+  }
+
+  function handleSelectExcel(item: string): void {
+    onNavigate({
+      ...queryState,
+      excel_filename: item,
+      ref_kinds: queryState.ref_kinds.filter((rk) => rk === "excel"),
+      page: 1,
+    });
+  }
+
+  function handleClearExcel(): void {
+    if (queryState.excel_filename !== null) {
+      onNavigate({
+        ...queryState,
+        excel_filename: null,
+        page: 1,
+      });
+    }
+  }
+</script>
+
+<div class="flex flex-col gap-2.5">
+  <div class="flex flex-wrap items-center gap-2">
+    <div
+      role="group"
+      aria-label={t.search.dataLocaleLabel}
+      class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+    >
+      {#each LOCALES as loc (loc)}
+        <button
+          type="button"
+          aria-pressed={queryState.locale === loc}
+          onclick={() => handleLocaleChange(loc)}
+          class={cn(
+            "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+            queryState.locale === loc
+              ? "bg-primary font-semibold text-primary-foreground"
+              : "text-muted-foreground hover:bg-muted hover:text-foreground",
+          )}
+        >
+          <span lang="en">{loc}</span>
+        </button>
+      {/each}
+    </div>
+
+    <button
+      type="button"
+      aria-pressed={queryState.secondary_locale !== null}
+      onclick={handleToggleSecondary}
+      class={cn(
+        "inline-flex h-8 items-center rounded-lg border px-2.5 font-mono text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        queryState.secondary_locale !== null
+          ? "border-primary/40 bg-accent text-accent-foreground"
+          : "border-border bg-card text-foreground hover:bg-muted",
+      )}
+    >
+      {formatMessage(t.search.secondaryToggle, { locale: otherLocale })}
+    </button>
+
+    {#if changelogMode}
+      <div
+        role="group"
+        aria-label={t.changelog.dialogue.changeFilterAriaLabel}
+        class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+      >
+        {#each CHANGELOG_OPTIONS as option (option)}
+          <button
+            type="button"
+            aria-pressed={(queryState.changelog ?? "all") === option}
+            onclick={() => handleChangelogChange(option)}
+            class={cn(
+              "inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              (queryState.changelog ?? "all") === option
+                ? "bg-primary font-semibold text-primary-foreground"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+          >
+            {t.search.changelogFilter[option]}
+          </button>
+        {/each}
+      </div>
+
+      <Link
+        href={allTextJumpUrl}
+        prefetch
+        class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
+        <Search class="size-3.5" aria-hidden="true" />
+        <span>{t.search.searchInAllText}</span>
+      </Link>
+    {:else}
+      <label
+        for="filter-include-history"
+        class="inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-subtle"
+      >
+        <input
+          id="filter-include-history"
+          type="checkbox"
+          checked={queryState.include_history}
+          onchange={handleToggleHistory}
+          class="size-3.5 rounded-xs border-input accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        />
+        <span>{t.search.includeHistory}</span>
+      </label>
+
+      {#if !isKeyMode}
+        <Link
+          href={changelogJumpUrl}
+          prefetch
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          <FileDiff class="size-3.5" aria-hidden="true" />
+          <span>{t.search.searchInChangelog}</span>
+        </Link>
+      {/if}
+    {/if}
+
+    <div class="ml-auto flex flex-wrap items-center gap-2">
+      {#if !isKeyMode}
+        <div class="inline-flex items-center gap-1.5">
+          <label for="filter-sort" class="text-xs font-medium text-muted-foreground">
+            {t.search.sortLabel}
+          </label>
+          <div class="relative inline-flex items-center">
+            <select
+              id="filter-sort"
+              value={effectiveSort}
+              onchange={handleSortChange}
+              class="archival-select h-8 rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+            >
+              {#each sortOptions as sortOption (sortOption)}
+                <option value={sortOption}>{t.search.sorts[sortOption]}</option>
+              {/each}
+            </select>
+            <ChevronDown
+              class="pointer-events-none absolute right-2 size-3.5 text-muted-foreground"
+              aria-hidden="true"
+            />
+          </div>
+        </div>
+      {/if}
+
+      <button
+        type="button"
+        aria-expanded={trayOpen}
+        aria-controls={trayOpen ? "search-filter-tray" : undefined}
+        onclick={() => {
+          trayOpen = !trayOpen;
+        }}
+        class={cn(
+          "inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+          trayOpen || activeFilterCount > 0
+            ? "border-primary/40 bg-accent text-accent-foreground"
+            : "border-border bg-card text-foreground hover:bg-muted",
+        )}
+      >
+        <SlidersHorizontal class="size-3.5" aria-hidden="true" />
+        <span>
+          {activeFilterCount > 0
+            ? formatMessage(t.search.filtersButtonCount, { count: activeFilterCount })
+            : t.search.filtersButton}
+        </span>
+      </button>
+    </div>
+  </div>
+
+  {#if trayOpen}
+    <div
+      id="search-filter-tray"
+      class="flex flex-col gap-4 rounded-xl border border-border bg-surface-subtle p-4"
+    >
+      <div class="flex flex-col gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-foreground">{t.search.filters.textSources}</span>
+          {#if isKeyMode}
+            <span class="text-xs text-muted-foreground">
+              {t.search.filters.textSourcesSingleHint}
+            </span>
+          {/if}
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#each TEXT_SOURCES as source (source)}
+            <button
+              lang="en"
+              type="button"
+              aria-pressed={queryState.text_sources.includes(source)}
+              onclick={() => handleToggleTextSource(source)}
+              class={cn(
+                "inline-flex h-7 items-center rounded-md border px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                queryState.text_sources.includes(source)
+                  ? "border-primary bg-primary font-semibold text-primary-foreground"
+                  : "border-border bg-card text-foreground hover:bg-muted",
+              )}
+            >
+              {source}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      {#if !isKeyMode}
+        <div class="grid gap-4 md:grid-cols-2">
+          <div class="flex flex-col gap-2">
+            <span class="text-xs font-semibold text-foreground">{t.search.filters.refKinds}</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              {#each REF_KINDS as kind (kind)}
+                {@const disabled = isRefKindDisabled(kind)}
+                {@const active = queryState.ref_kinds.includes(kind)}
+                <button
+                  type="button"
+                  aria-pressed={active}
+                  {disabled}
+                  onclick={() => handleToggleRefKind(kind)}
+                  class={cn(
+                    "inline-flex h-7 items-center rounded-md border px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                    disabled
+                      ? "cursor-not-allowed border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground"
+                      : active
+                        ? "border-primary bg-primary font-semibold text-primary-foreground"
+                        : "border-border bg-card text-foreground hover:bg-muted",
+                  )}
+                >
+                  {t.search.filters.refKindLabels[kind]}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="flex flex-col gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-foreground">
+                {t.search.filters.firstSeen}
+              </span>
+              <div class="flex flex-wrap items-center gap-3 text-xs text-foreground">
+                <label class="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="radio"
+                    name="filter-first-seen-kind"
+                    value="value"
+                    checked={queryState.first_seen_kind === "value"}
+                    onchange={() => handleFirstSeenKindChange("value")}
+                    class="size-3.5 accent-primary"
+                  />
+                  <span>{t.search.filters.firstSeenValue}</span>
+                </label>
+                <label class="inline-flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="radio"
+                    name="filter-first-seen-kind"
+                    value="pair"
+                    checked={queryState.first_seen_kind === "pair"}
+                    onchange={() => handleFirstSeenKindChange("pair")}
+                    class="size-3.5 accent-primary"
+                  />
+                  <span>{t.search.filters.firstSeenPair}</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-2">
+              <div class="flex flex-col gap-1 text-xs">
+                <label for="filter-version-min" class="text-muted-foreground">
+                  {t.search.filters.versionMin}
+                </label>
+                <div class="relative flex items-center">
+                  <select
+                    id="filter-version-min"
+                    value={queryState.first_seen_min ?? ""}
+                    onchange={handleVersionMinChange}
+                    class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2 font-mono text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                  >
+                    <option value="">{t.search.filters.anyVersion}</option>
+                    {#each availableVersions as ver (`${ver.channel}-${ver.label}`)}
+                      <option value={ver.label}>{ver.label}</option>
+                    {/each}
+                  </select>
+                  <ChevronDown
+                    class="pointer-events-none absolute right-2 size-3.5 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
+
+              <div class="flex flex-col gap-1 text-xs">
+                <label for="filter-version-max" class="text-muted-foreground">
+                  {t.search.filters.versionMax}
+                </label>
+                <div class="relative flex items-center">
+                  <select
+                    id="filter-version-max"
+                    value={queryState.first_seen_max ?? ""}
+                    onchange={handleVersionMaxChange}
+                    class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2 font-mono text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                  >
+                    <option value="">{t.search.filters.anyVersion}</option>
+                    {#each availableVersions as ver (`${ver.channel}-${ver.label}`)}
+                      <option value={ver.label}>{ver.label}</option>
+                    {/each}
+                  </select>
+                  <ChevronDown
+                    class="pointer-events-none absolute right-2 size-3.5 text-muted-foreground"
+                    aria-hidden="true"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid gap-4 md:grid-cols-3">
+          <div class="flex flex-col gap-1">
+            <AutocompleteInput
+              id="filter-speaker-input"
+              label={t.search.filters.speaker}
+              placeholder={t.search.filters.speakerPlaceholder}
+              value={speakerDisplayValue}
+              optionLang={dataLang}
+              disabled={dialogueControlsDisabled}
+              fetchItems={fetchSpeakers}
+              getItemKey={getSpeakerKey}
+              getItemLabel={getSpeakerLabel}
+              getItemMeta={getSpeakerMeta}
+              onSelect={handleSelectSpeaker}
+              onClear={handleClearSpeaker}
+            />
+            {#if dialogueDisabledReason !== null}
+              <p class="text-xs text-muted-foreground">{dialogueDisabledReason}</p>
+            {/if}
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <AutocompleteInput
+              id="filter-container-input"
+              label={t.search.filters.container}
+              placeholder={t.search.filters.containerPlaceholder}
+              value={containerDisplayValue}
+              optionLang={dataLang}
+              disabled={dialogueControlsDisabled}
+              fetchItems={fetchCollections}
+              getItemKey={getCollectionKey}
+              getItemLabel={getCollectionLabel}
+              getItemMeta={getCollectionMeta}
+              onSelect={handleSelectCollection}
+              onClear={handleClearCollection}
+            />
+            {#if dialogueDisabledReason !== null}
+              <p class="text-xs text-muted-foreground">{dialogueDisabledReason}</p>
+            {/if}
+          </div>
+
+          <div class="flex flex-col gap-1">
+            <AutocompleteInput
+              id="filter-excel-input"
+              label={t.search.filters.excelFile}
+              placeholder={t.search.filters.excelPlaceholder}
+              value={queryState.excel_filename ?? ""}
+              optionLang="en"
+              disabled={excelControlDisabled}
+              fetchItems={fetchExcelFiles}
+              getItemKey={getExcelKey}
+              getItemLabel={getExcelLabel}
+              onSelect={handleSelectExcel}
+              onClear={handleClearExcel}
+            />
+            {#if excelControlDisabled}
+              <p class="text-xs text-muted-foreground">{t.search.filters.disabledByDialogue}</p>
+            {/if}
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if activeFilterCount > 0}
+    <div class="flex flex-wrap items-center gap-1.5">
+      {#each activeChips as chip (chip.id)}
+        <button
+          type="button"
+          aria-label={formatMessage(t.search.filters.chipRemove, { label: chip.label })}
+          onclick={chip.onRemove}
+          class="inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          <span>{chip.prefix}{colonSep}<span lang={chip.valueLang}>{chip.value}</span></span>
+          <X class="size-3" aria-hidden="true" />
+        </button>
+      {/each}
+
+      <Button variant="ghost" size="xs" onclick={handleClearAllFilters}>
+        {t.search.clearAllFilters}
+      </Button>
+    </div>
+  {/if}
+</div>

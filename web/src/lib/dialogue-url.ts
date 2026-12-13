@@ -1,0 +1,349 @@
+import type {
+  CollectionDetail,
+  CollectionSummary,
+  DialogueChangelogQueryState,
+  DialogueIndexQueryState,
+  DialogueLineRef,
+} from "@/generated/types";
+import { formatMessage, type Messages } from "@/lib/i18n.svelte.ts";
+import type { Locale } from "@/lib/search-url.ts";
+
+export type CollectionKind = CollectionSummary["kind"];
+export type QuestFamily = NonNullable<CollectionSummary["quest_family"]>;
+export type DialogueTab = DialogueIndexQueryState["tab"];
+export type DialogueChangelogSubView = DialogueChangelogQueryState["view"];
+export type ChangeKind = NonNullable<DialogueChangelogQueryState["change_kind"]>;
+
+const DEFAULT_DIALOGUE_PAGE_SIZE = 50;
+const DEFAULT_POOL_RADIUS = 25;
+
+export function stripCollectionConvPrefix(collectionId: string, convKey: string): string {
+  const prefix = `${collectionId}/`;
+  return convKey.startsWith(prefix) ? convKey.slice(prefix.length) : convKey;
+}
+
+export function resolveFullConvKey(collectionId: string, convParam: string | null): string | null {
+  if (convParam === null || convParam.trim().length === 0) {
+    return null;
+  }
+  const cleaned = convParam.trim();
+  const prefix = `${collectionId}/`;
+  return cleaned.startsWith(prefix) ? cleaned : `${prefix}${cleaned}`;
+}
+
+export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): string {
+  const params = new URLSearchParams();
+  if (state.tab !== undefined && state.tab !== "chapters") {
+    params.set("tab", state.tab);
+  }
+  if (state.locale === "EN") {
+    params.set("locale", "EN");
+  }
+  if (state.quest_family) {
+    params.set("family", state.quest_family);
+  }
+  if (state.chapter_style) {
+    params.set("style", state.chapter_style);
+  }
+  if (state.arc) {
+    params.set("arc", state.arc);
+  }
+  if (state.q && state.q.trim().length > 0) {
+    params.set("q", state.q.trim());
+  }
+  if (state.page !== undefined && state.page > 1) {
+    params.set("page", String(state.page));
+  }
+  if (state.limit !== undefined && state.limit !== DEFAULT_DIALOGUE_PAGE_SIZE) {
+    params.set("limit", String(state.limit));
+  }
+  const qs = params.toString();
+  return qs ? `/dialogue?${qs}` : "/dialogue";
+}
+
+export function buildDialogueChapterUrl(chapterId: number, locale: Locale = "CHS"): string {
+  const base = `/dialogue/chapters/${chapterId}`;
+  return locale === "EN" ? `${base}?locale=EN` : base;
+}
+
+export function buildDialogueActivityUrl(activityId: number, locale: Locale = "CHS"): string {
+  const base = `/dialogue/activities/${activityId}`;
+  return locale === "EN" ? `${base}?locale=EN` : base;
+}
+
+export function encodePathSegment(segment: string): string {
+  return encodeURIComponent(segment).replaceAll("%3A", ":");
+}
+
+export function buildDialogueTagUrl(tag: string, locale: Locale = "CHS"): string {
+  const base = `/dialogue/tags/${encodePathSegment(tag)}`;
+  return locale === "EN" ? `${base}?locale=EN` : base;
+}
+
+interface CollectionUrlOptions {
+  readonly locale?: Locale;
+  readonly secondaryLocale?: Locale | null;
+  readonly changes?: boolean;
+  readonly speaker?: string | null;
+  readonly conv?: string | null;
+  readonly node?: number | null;
+  readonly radius?: number | null;
+  readonly page?: number | null;
+  readonly limit?: number | null;
+  readonly hash?: string | null;
+}
+
+export function buildDialogueCollectionUrl(
+  collectionId: string,
+  options: CollectionUrlOptions = {},
+): string {
+  const params = new URLSearchParams();
+  if (options.locale === "EN") {
+    params.set("locale", "EN");
+  }
+  if (options.secondaryLocale !== undefined && options.secondaryLocale !== null) {
+    params.set("secondary", "1");
+  }
+  if (options.changes) {
+    params.set("changes", "1");
+  }
+  if (options.speaker && options.speaker.trim().length > 0) {
+    params.set("speaker", options.speaker.trim());
+  }
+  if (options.conv && options.conv.trim().length > 0) {
+    params.set("conv", stripCollectionConvPrefix(collectionId, options.conv.trim()));
+  }
+  if (options.node !== undefined && options.node !== null) {
+    params.set("node", String(options.node));
+    if (
+      options.radius !== undefined &&
+      options.radius !== null &&
+      options.radius !== DEFAULT_POOL_RADIUS
+    ) {
+      params.set("radius", String(options.radius));
+    }
+  } else {
+    if (options.page !== undefined && options.page !== null && options.page > 1) {
+      params.set("page", String(options.page));
+    }
+    if (
+      options.limit !== undefined &&
+      options.limit !== null &&
+      options.limit !== DEFAULT_DIALOGUE_PAGE_SIZE
+    ) {
+      params.set("limit", String(options.limit));
+    }
+  }
+  const base = `/dialogue/collections/${encodePathSegment(collectionId)}`;
+  const qs = params.toString();
+  const hash = options.hash ? `#${options.hash.replace(/^#/, "")}` : "";
+  return `${base}${qs ? `?${qs}` : ""}${hash}`;
+}
+
+interface ConversationUrlOptions {
+  readonly locale?: Locale;
+  readonly secondaryLocale?: Locale | null;
+  readonly hash?: string | null;
+}
+
+export function buildDialogueConversationUrl(
+  conversationKey: string,
+  options: ConversationUrlOptions = {},
+): string {
+  const encodedPath = conversationKey
+    .split("/")
+    .map((segment) => encodePathSegment(segment))
+    .join("/");
+  const params = new URLSearchParams();
+  if (options.locale === "EN") {
+    params.set("locale", "EN");
+  }
+  if (options.secondaryLocale !== undefined && options.secondaryLocale !== null) {
+    params.set("secondary", "1");
+  }
+  const qs = params.toString();
+  const hash = options.hash ? `#${options.hash.replace(/^#/, "")}` : "";
+  return `/dialogue/conversations/${encodedPath}${qs ? `?${qs}` : ""}${hash}`;
+}
+
+export function buildDialogueChangelogUrl(state: Partial<DialogueChangelogQueryState>): string {
+  const params = new URLSearchParams();
+  if (state.locale === "EN") {
+    params.set("locale", "EN");
+  }
+  if (state.view === "speakers") {
+    params.set("view", "speakers");
+  }
+  if (state.kind) {
+    params.set("kind", state.kind);
+  }
+  if (state.quest_family && (!state.kind || state.kind === "quest")) {
+    params.set("family", state.quest_family);
+  }
+  if (state.quest_tag && (!state.kind || state.kind === "quest")) {
+    params.set("tag", state.quest_tag);
+  }
+  if (state.change_kind) {
+    params.set("change", state.change_kind);
+  }
+  const qs = params.toString();
+  return qs ? `/changelog/dialogue?${qs}` : "/changelog/dialogue";
+}
+
+export function buildDuplicateNodeRefKeys(refs: readonly DialogueLineRef[]): ReadonlySet<string> {
+  const counts = new Map<string, number>();
+  for (const ref of refs) {
+    if (
+      ref.jump_kind !== "collection" ||
+      ref.dialog_node_id === null ||
+      ref.dialog_node_id === undefined
+    ) {
+      continue;
+    }
+    const key = `${ref.collection_id}#${ref.dialog_node_id}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const duplicates = new Set<string>();
+  for (const [key, count] of counts) {
+    if (count > 1) {
+      duplicates.add(key);
+    }
+  }
+  return duplicates;
+}
+
+interface DialogueRefUrlOptions {
+  readonly locale: Locale;
+  readonly secondaryLocale?: Locale | null;
+  readonly textKey?: string;
+  readonly disambiguateConv?: boolean;
+}
+
+export function buildDialogueRefUrl(ref: DialogueLineRef, options: DialogueRefUrlOptions): string {
+  const { locale, secondaryLocale = null, textKey, disambiguateConv = false } = options;
+
+  if (ref.jump_kind === "conversation" && ref.conversation_key) {
+    return buildDialogueConversationUrl(ref.conversation_key, {
+      locale,
+      secondaryLocale,
+      hash:
+        ref.dialog_node_id !== null && ref.dialog_node_id !== undefined
+          ? `node-${ref.dialog_node_id}`
+          : null,
+    });
+  }
+
+  if (
+    ref.jump_kind === "window" &&
+    ref.dialog_node_id !== null &&
+    ref.dialog_node_id !== undefined
+  ) {
+    return buildDialogueCollectionUrl(ref.collection_id, {
+      locale,
+      secondaryLocale,
+      node: ref.dialog_node_id,
+      hash: `node-${ref.dialog_node_id}`,
+    });
+  }
+
+  if (
+    ref.source_kind === "subtitle" &&
+    ref.cutscene_id !== null &&
+    ref.cutscene_id !== undefined &&
+    textKey
+  ) {
+    return buildDialogueCollectionUrl(ref.collection_id, {
+      locale,
+      secondaryLocale,
+      hash: `subtitle-${ref.cutscene_id}-${textKey}`,
+    });
+  }
+
+  if (ref.dialog_node_id !== null && ref.dialog_node_id !== undefined) {
+    return buildDialogueCollectionUrl(ref.collection_id, {
+      locale,
+      secondaryLocale,
+      conv: disambiguateConv && ref.conversation_key ? ref.conversation_key : null,
+      hash: `node-${ref.dialog_node_id}`,
+    });
+  }
+
+  return buildDialogueCollectionUrl(ref.collection_id, {
+    locale,
+    secondaryLocale,
+  });
+}
+
+export function getQuestTagLabel(tag: string, t: Messages): string {
+  const lookup: Readonly<Record<string, string>> = t.dialogue.questTags;
+  return lookup[tag] ?? tag;
+}
+
+export function getPoolLabel(collectionId: string, t: Messages): string {
+  const lookup: Readonly<Record<string, string>> = t.dialogue.pools.labels;
+  return lookup[collectionId] ?? collectionId;
+}
+
+export function getPoolDescription(collectionId: string, t: Messages): string | null {
+  const lookup: Readonly<Record<string, string>> = t.dialogue.pools.descriptions;
+  return lookup[collectionId] ?? null;
+}
+
+export function getChapterStyleLabel(style: string | null | undefined, t: Messages): string {
+  if (!style) {
+    return t.dialogue.chapterStyles.all;
+  }
+  const lookup: Readonly<Record<string, string>> = t.dialogue.chapterStyles;
+  return lookup[style] ?? style;
+}
+
+export function getKnownChapterStyleBadge(
+  style: string | null | undefined,
+  t: Messages,
+): string | null {
+  if (!style || style === "all") {
+    return null;
+  }
+  const lookup: Readonly<Record<string, string>> = t.dialogue.chapterStyles;
+  return lookup[style] ?? null;
+}
+
+export function getQuestFamilyLabel(family: QuestFamily, t: Messages): string {
+  return t.dialogue.families[family];
+}
+
+export function getCollectionKindLabel(kind: CollectionKind, t: Messages): string {
+  return t.dialogue.collectionKinds[kind];
+}
+
+export function getCollectionDisplayTitle(
+  collection: Pick<CollectionSummary, "collection_id" | "kind" | "title">,
+  t: Messages,
+): string {
+  if (
+    collection.kind === "talk_type" ||
+    collection.kind === "global_dialog" ||
+    collection.kind === "reminder"
+  ) {
+    return getPoolLabel(collection.collection_id, t);
+  }
+  if (collection.title && collection.title.trim().length > 0) {
+    return collection.title.trim();
+  }
+  return formatMessage(t.dialogue.browse.untitledCollection, {
+    id: collection.collection_id,
+  });
+}
+
+export function hasCollectionChangelogUpdates(
+  detail: CollectionDetail,
+  includeSecondary = false,
+): boolean {
+  const secMod = includeSecondary ? (detail.secondary_changelog_modified_line_count ?? 0) : 0;
+  return (
+    !detail.is_new_in_changelog &&
+    ((detail.changelog_new_line_count ?? 0) > 0 ||
+      (detail.changelog_modified_line_count ?? 0) > 0 ||
+      secMod > 0)
+  );
+}

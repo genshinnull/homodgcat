@@ -1,0 +1,1669 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import msgspec
+from litestar import Controller, Request, Response, get
+from litestar.datastructures import State
+from litestar.di import NamedDependency
+from litestar.exceptions import NotFoundException, ValidationException
+from litestar.params import FromPath, FromQuery
+from litestar_vite.inertia import once, share
+
+from homodgcat.core.tokenize import MAX_EXACT_TERMS, MAX_SEARCH_QUERY_CHARS
+from homodgcat.core.types import (
+    LOCALES,
+    CollectionKind,
+    Locale,
+    TextSource,
+    normalize_excel_name,
+)
+from homodgcat.query.autocomplete import MAX_AUTOCOMPLETE_QUERY_CHARS
+from homodgcat.query.models import (
+    ActivitySummary,
+    BoundedCollectionContent,
+    ChapterSummary,
+    CollectionSummary,
+    DocKeysResponse,
+    ExcelDiffCounts,
+    ExcelDiffResponse,
+    ExcelFileResponse,
+    ExcelRecordsResponse,
+    KeyHistoryResponse,
+    PoolPageResponse,
+    PoolWindowResponse,
+    QuestListPage,
+    QuestTagSummary,
+    SearchResponse,
+)
+from homodgcat.web.codec import (
+    decode_dialogue_changelog,
+    decode_dialogue_collection,
+    decode_dialogue_index,
+    decode_doc_keys_request,
+    decode_excel_changelog,
+    decode_excel_diff,
+    decode_excel_file,
+    decode_excel_index,
+    decode_text_search,
+    parse_channel,
+    parse_collection_kind,
+    parse_locale,
+    parse_quest_family,
+    parse_secondary_locale,
+)
+from homodgcat.web.models import (
+    BUNDLE_DOWNLOAD_URL,
+    DEFAULT_SITE_DESCRIPTION,
+    DEFAULT_SITE_TITLE,
+    GITHUB_REPO_URL,
+    ChangelogPageProps,
+    ChangelogSpeakerCollectionsResponse,
+    ChangelogTab,
+    CollectionAutocompleteResponse,
+    CollectionSpeakersResponse,
+    DialogueActivityPageProps,
+    DialogueChapterPageProps,
+    DialogueCollectionPageProps,
+    DialogueConversationPageProps,
+    DialogueIndexPageProps,
+    DialogueTagPageProps,
+    ExcelDiffPageProps,
+    ExcelFileAutocompleteResponse,
+    ExcelFilePageProps,
+    ExcelIndexPageProps,
+    HealthResponse,
+    HomePageProps,
+    SpeakerAutocompleteResponse,
+    TextSearchPageProps,
+    TextSearchQueryState,
+    set_page_meta,
+)
+from homodgcat.web.state import WebRuntime
+
+_TEXT_SOURCE_BY_LOWER: dict[str, TextSource] = {
+    "textmap": "TextMap",
+    "readable": "Readable",
+    "subtitle": "Subtitle",
+}
+_CACHE_KEY_ENCODER = msgspec.json.Encoder(order="deterministic")
+_IMMUTABLE_CACHE_CONTROL = "public, max-age=604800, immutable"
+_ROBOTS_CACHE_CONTROL = "public, max-age=86400"
+_FAVICON_CACHE_CONTROL = "public, max-age=86400"
+_NO_STORE_CACHE_CONTROL = "no-store"
+_ONCE_PROP_KEYS: frozenset[str] = frozenset({"bundle", "supported_locales", "versions"})
+_UNBOUNDED_POOL_KINDS: tuple[CollectionKind, ...] = ("talk_type", "global_dialog", "reminder")
+_BOUNDED_COLLECTION_PREFIXES: tuple[str, ...] = ("quest:", "anecdote:", "activity_talk:")
+
+
+def normalize_robots_asset_prefix(asset_url: str) -> str | None:
+    if not asset_url.startswith("/"):
+        return None
+    stripped = asset_url.strip("/")
+    return f"/{stripped}/" if stripped else None
+
+
+def render_robots_txt(asset_url: str) -> str:
+    lines = [
+        "# This website is optimized for human browsing only.",
+        "# For programmatic or agentic access, download the source code",
+        f"# ({GITHUB_REPO_URL}) and the pre-built data bundle",
+        f"# ({BUNDLE_DOWNLOAD_URL}), or build your own locally.",
+        "",
+        "User-agent: *",
+        "Allow: /$",
+    ]
+    if (asset_prefix := normalize_robots_asset_prefix(asset_url)) is not None:
+        lines.append(f"Allow: {asset_prefix}")
+    lines.append("Disallow: /")
+    return "\n".join(lines) + "\n"
+
+
+def _inertia_page_content(
+    request: Request[object, object, State],
+    runtime: WebRuntime,
+    page_props: msgspec.Struct,
+) -> dict[str, object]:
+    info = runtime.bundle_info
+    share(request, "bundle", once("bundle", lambda: info))
+    share(request, "supported_locales", once("supported_locales", lambda: list(LOCALES)))
+    share(request, "versions", once("versions", lambda: runtime.versions))
+    return {
+        field_info.encode_name: getattr(page_props, field_info.name)
+        for field_info in msgspec.structs.fields(type(page_props))
+        if field_info.encode_name not in _ONCE_PROP_KEYS
+    }
+
+
+def _load_unbounded_pools(runtime: WebRuntime, locale: Locale) -> list[CollectionSummary]:
+    dialogue = runtime.searcher.dialogue
+    pools: list[CollectionSummary] = []
+    for pool_kind in _UNBOUNDED_POOL_KINDS:
+        pools.extend(dialogue.list_collections(locale=locale, kind=pool_kind))
+    pools.sort(key=lambda item: (-item.line_count, item.collection_id))
+    return pools
+
+
+def _cache_key(runtime: WebRuntime, namespace: str, payload: object) -> tuple[str, str, bytes]:
+    return (runtime.bundle_info.manifest_sha256, namespace, _CACHE_KEY_ENCODER.encode(payload))
+
+
+def _helper_headers(runtime: WebRuntime, version: str | None) -> dict[str, str]:
+    cache_control = (
+        _IMMUTABLE_CACHE_CONTROL
+        if version is not None and version == runtime.bundle_info.short_sha
+        else _NO_STORE_CACHE_CONTROL
+    )
+    return {"Cache-Control": cache_control, "Vary": "Accept-Encoding"}
+
+
+def _resolve_container_label(runtime: WebRuntime, state: TextSearchQueryState) -> str | None:
+    if state.channel == "BETA":
+        return None
+    dialogue = runtime.searcher.dialogue
+    try:
+        if state.collection_id is not None:
+            detail = dialogue.get_collection(state.collection_id, locale=state.locale)
+            return detail.collection.title or state.collection_id
+        if state.chapter_id is not None:
+            chapter = dialogue.get_chapter(state.chapter_id, locale=state.locale).chapter
+            parts = [part for part in (chapter.num, chapter.title) if part]
+            return " · ".join(parts) if parts else f"Chapter {state.chapter_id}"
+        if state.activity_id is not None:
+            activity = dialogue.get_activity(state.activity_id, locale=state.locale)
+            return activity.title or f"Activity {state.activity_id}"
+    except KeyError, ValueError:
+        return None
+    return None
+
+
+def _validate_autocomplete_params(
+    q: str,
+    limit: int,
+    max_limit: int | None,
+) -> str:
+    if limit < 0:
+        raise ValidationException("limit must be non-negative")
+    if max_limit is not None and limit > max_limit:
+        raise ValidationException(f"limit cannot exceed {max_limit}")
+    cleaned_q = q.strip()
+    if len(cleaned_q) > MAX_AUTOCOMPLETE_QUERY_CHARS:
+        raise ValidationException(f"query cannot exceed {MAX_AUTOCOMPLETE_QUERY_CHARS} characters")
+    return cleaned_q
+
+
+async def _run_helper_cached[T](
+    runtime: WebRuntime,
+    key: tuple[str, str, bytes],
+    loader: Callable[[], T],
+) -> T:
+    try:
+        return await runtime.cache.run_cached(key, loader)
+    except ValueError as exc:
+        raise ValidationException(str(exc)) from exc
+
+
+async def _execute_text_search(
+    runtime: WebRuntime,
+    request: Request[object, object, State],
+    *,
+    changelog_mode: bool,
+) -> tuple[TextSearchQueryState, SearchResponse | None, str | None, str | None]:
+    decoded = decode_text_search(
+        request.query_params.multi_items(),
+        has_beta=runtime.bundle_info.has_beta,
+        limits=runtime.searcher.limits,
+        changelog_mode=changelog_mode,
+    )
+    state = decoded.state
+    if decoded.error is not None:
+        return state, None, decoded.error, None
+
+    active_label: str | None = None
+    if (
+        state.mode != "key"
+        and state.channel != "BETA"
+        and any(v is not None for v in (state.collection_id, state.chapter_id, state.activity_id))
+    ):
+        label_key = _cache_key(
+            runtime,
+            "container_label",
+            (
+                state.locale,
+                state.channel,
+                state.collection_id,
+                state.chapter_id,
+                state.activity_id,
+            ),
+        )
+        active_label = await runtime.cache.run_cached(
+            label_key,
+            lambda: _resolve_container_label(runtime, state),
+            cache_none=False,
+        )
+
+    if decoded.key_lookup is not None:
+        lookup = decoded.key_lookup
+        key = _cache_key(runtime, "lookup_key", lookup)
+        try:
+            response = await runtime.cache.run_cached(
+                key,
+                lambda: runtime.searcher.text.lookup_key(
+                    lookup.text_key,
+                    locale=lookup.locale,
+                    text_source=lookup.text_source,
+                    channel=lookup.channel,
+                    include_history=lookup.include_history,
+                    secondary_locale=lookup.secondary_locale,
+                ),
+            )
+        except ValueError as exc:
+            return state, None, str(exc), active_label
+        return state, response, None, active_label
+
+    if decoded.search_request is not None:
+        search_req = decoded.search_request
+        key = _cache_key(runtime, "text_search", search_req)
+        try:
+            response = await runtime.cache.run_cached(
+                key,
+                lambda: runtime.searcher.text.search(search_req),
+            )
+        except ValueError as exc:
+            return state, None, str(exc), active_label
+        return state, response, None, active_label
+
+    return state, None, None, active_label
+
+
+def _search_page_title(state: TextSearchQueryState, *, changelog_mode: bool) -> str:
+    section = "Changelog" if changelog_mode else "Text Search"
+    if state.mode == "fuzzy" and state.q.strip():
+        snippet = " ".join(state.q.split())[:48]
+        return f"{snippet} — {section} — {DEFAULT_SITE_TITLE}"
+    if state.mode == "key" and state.key.strip():
+        key_snippet = " ".join(state.key.split())[:48]
+        return f"#{key_snippet} — {section} — {DEFAULT_SITE_TITLE}"
+    return f"{section} — {DEFAULT_SITE_TITLE}"
+
+
+class HealthController(Controller):
+    path = "/health"
+
+    @get("", name="health", include_in_schema=False)
+    async def health(self, runtime: NamedDependency[WebRuntime]) -> Response[HealthResponse]:
+        stats = runtime.cache.stats()
+        info = runtime.bundle_info
+        return Response(
+            content=HealthResponse(
+                status="ok",
+                bundle_short_sha=info.short_sha,
+                latest_rel=info.latest_rel,
+                latest_beta=info.latest_beta,
+                cache_hits=stats.hits,
+                cache_misses=stats.misses,
+                cache_coalesced=stats.coalesced,
+                cache_size=stats.size,
+            ),
+            headers={"Cache-Control": _NO_STORE_CACHE_CONTROL},
+        )
+
+
+class RobotsController(Controller):
+    path = "/robots.txt"
+
+    @get("", name="robots_txt", include_in_schema=False)
+    async def robots_txt(self, runtime: NamedDependency[WebRuntime]) -> Response[str]:
+        return Response(
+            content=render_robots_txt(runtime.asset_url),
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": _ROBOTS_CACHE_CONTROL},
+        )
+
+
+class FaviconController(Controller):
+    path = "/favicon.ico"
+
+    @get("", name="favicon_ico", include_in_schema=False)
+    async def favicon_ico(self, runtime: NamedDependency[WebRuntime]) -> Response[bytes]:
+        if runtime.favicon_ico is None:
+            raise NotFoundException("Favicon not found")
+        return Response(
+            content=runtime.favicon_ico,
+            media_type="image/x-icon",
+            headers={"Cache-Control": _FAVICON_CACHE_CONTROL},
+        )
+
+
+class PageController(Controller):
+    path = "/"
+
+    @get("", name="home", component="Home")
+    async def home(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        channel: FromQuery[str | None] = None,
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        resolved_channel = parse_channel(channel, has_beta=info.has_beta)
+        parts: list[str] = []
+        if info.latest_rel is not None:
+            parts.append(f"REL {info.latest_rel}")
+        if info.latest_beta is not None:
+            parts.append(f"BETA {info.latest_beta}")
+        title = f"{DEFAULT_SITE_TITLE} — {' / '.join(parts)}" if parts else DEFAULT_SITE_TITLE
+        set_page_meta(
+            request,
+            title=title,
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            HomePageProps(
+                bundle=info,
+                channel=resolved_channel,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                archive_stats=runtime.archive_stats,
+                patch_summary=runtime.patch_summary(resolved_channel),
+            ),
+        )
+
+    @get("/text", name="text_search", component="TextSearch")
+    async def text_search(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        state, response, error, active_label = await _execute_text_search(
+            runtime,
+            request,
+            changelog_mode=False,
+        )
+        set_page_meta(
+            request,
+            title=_search_page_title(state, changelog_mode=False),
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            TextSearchPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                state=state,
+                response=response,
+                error=error,
+                active_container_label=active_label,
+                max_exact_terms=MAX_EXACT_TERMS,
+                max_query_chars=MAX_SEARCH_QUERY_CHARS,
+                max_search_offset=runtime.searcher.limits.max_search_offset,
+                max_doc_keys_offset=runtime.searcher.limits.max_doc_keys_offset,
+            ),
+        )
+
+    @get("/dialogue", name="dialogue_index", component="DialogueIndex")
+    async def dialogue_index(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        state = decode_dialogue_index(
+            request.query_params.multi_items(),
+            limits=runtime.searcher.limits,
+        )
+        dialogue = runtime.searcher.dialogue
+        counts = await runtime.cache.run_cached(
+            _cache_key(runtime, "dialogue_browse_counts", ()),
+            dialogue.browse_counts,
+        )
+        quest_tags: list[QuestTagSummary] = []
+        chapters: list[ChapterSummary] = []
+        quests_page: QuestListPage | None = None
+        activities: list[ActivitySummary] = []
+        anecdotes: list[CollectionSummary] = []
+        pools: list[CollectionSummary] = []
+
+        if state.tab == "chapters":
+            chapters = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_chapters", (state.locale,)),
+                lambda: dialogue.list_chapters(locale=state.locale),
+            )
+        elif state.tab == "quests":
+            offset = (state.page - 1) * state.limit
+            quests_page = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_quests_page",
+                    (
+                        state.locale,
+                        state.quest_family,
+                        state.q,
+                        state.limit,
+                        offset,
+                    ),
+                ),
+                lambda: dialogue.list_quests(
+                    locale=state.locale,
+                    quest_family=state.quest_family,
+                    query=state.q or None,
+                    include_empty=True,
+                    limit=state.limit,
+                    offset=offset,
+                ),
+            )
+        elif state.tab == "tags":
+            quest_tags = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_quest_tags", ()),
+                dialogue.list_quest_tags,
+            )
+        elif state.tab == "events":
+            activities = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_activities", (state.locale,)),
+                lambda: dialogue.list_activities(locale=state.locale),
+            )
+        elif state.tab == "anecdotes":
+            anecdotes = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_anecdotes", (state.locale,)),
+                lambda: dialogue.list_collections(locale=state.locale, kind="anecdote"),
+            )
+        elif state.tab == "pools":
+            pools = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_pools", (state.locale,)),
+                lambda: _load_unbounded_pools(runtime, state.locale),
+            )
+
+        set_page_meta(
+            request,
+            title=f"Dialogue — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            DialogueIndexPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                state=state,
+                counts=counts,
+                quest_tags=quest_tags,
+                chapters=chapters,
+                quests_page=quests_page,
+                activities=activities,
+                anecdotes=anecdotes,
+                pools=pools,
+            ),
+        )
+
+    @get(
+        "/dialogue/chapters/{chapter_id:int}",
+        name="dialogue_chapter",
+        component="DialogueChapter",
+    )
+    async def dialogue_chapter(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        chapter_id: FromPath[int],
+        locale: FromQuery[str] = "CHS",
+    ) -> dict[str, object]:
+        if chapter_id < 0 or chapter_id > (1 << 63) - 1:
+            raise NotFoundException(f"Chapter not found: {chapter_id}")
+        info = runtime.bundle_info
+        errors: list[str] = []
+        resolved_locale = parse_locale(locale, errors)
+        try:
+            chapter_data = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_chapter", (chapter_id, resolved_locale)),
+                lambda: runtime.searcher.dialogue.get_chapter(chapter_id, locale=resolved_locale),
+            )
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        ch = chapter_data.chapter
+        heading = " ".join(part for part in (ch.num, ch.title) if part) or f"Chapter {chapter_id}"
+        set_page_meta(
+            request,
+            title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            DialogueChapterPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                locale=resolved_locale,
+                chapter=chapter_data,
+            ),
+        )
+
+    @get(
+        "/dialogue/activities/{activity_id:int}",
+        name="dialogue_activity",
+        component="DialogueActivity",
+    )
+    async def dialogue_activity(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        activity_id: FromPath[int],
+        locale: FromQuery[str] = "CHS",
+    ) -> dict[str, object]:
+        if activity_id < 0 or activity_id > (1 << 63) - 1:
+            raise NotFoundException(f"Activity not found: {activity_id}")
+        info = runtime.bundle_info
+        errors: list[str] = []
+        resolved_locale = parse_locale(locale, errors)
+        try:
+            activity_data = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_activity", (activity_id, resolved_locale)),
+                lambda: runtime.searcher.dialogue.get_activity(activity_id, locale=resolved_locale),
+            )
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        heading = activity_data.title or f"Activity {activity_id}"
+        set_page_meta(
+            request,
+            title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            DialogueActivityPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                locale=resolved_locale,
+                activity=activity_data,
+            ),
+        )
+
+    @get("/dialogue/tags/{tag:str}", name="dialogue_tag", component="DialogueTag")
+    async def dialogue_tag(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        tag: FromPath[str],
+        locale: FromQuery[str] = "CHS",
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        errors: list[str] = []
+        resolved_locale = parse_locale(locale, errors)
+        dialogue = runtime.searcher.dialogue
+        try:
+            tag_data = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_tag", (tag, resolved_locale)),
+                lambda: dialogue.get_quest_tag(tag, locale=resolved_locale),
+            )
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        all_tags = await runtime.cache.run_cached(
+            _cache_key(runtime, "dialogue_quest_tags", ()),
+            dialogue.list_quest_tags,
+        )
+        set_page_meta(
+            request,
+            title=f"{tag} — Dialogue — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            DialogueTagPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                locale=resolved_locale,
+                tag_data=tag_data,
+                all_tags=all_tags,
+            ),
+        )
+
+    @get(
+        "/dialogue/collections/{collection_id:str}",
+        name="dialogue_collection",
+        component="DialogueCollection",
+    )
+    async def dialogue_collection(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        collection_id: FromPath[str],
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        state, error = decode_dialogue_collection(
+            request.query_params.multi_items(),
+            limits=runtime.searcher.limits,
+        )
+        dialogue = runtime.searcher.dialogue
+        expect_bounded = collection_id.startswith(_BOUNDED_COLLECTION_PREFIXES)
+        try:
+            detail = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_collection_detail",
+                    (collection_id, state.locale, state.secondary_locale, expect_bounded),
+                ),
+                lambda: dialogue.get_collection(
+                    collection_id,
+                    locale=state.locale,
+                    secondary_locale=state.secondary_locale,
+                    include_speakers=expect_bounded,
+                ),
+            )
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        if detail.is_bounded and not expect_bounded:
+            detail = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_collection_detail",
+                    (collection_id, state.locale, state.secondary_locale, True),
+                ),
+                lambda: dialogue.get_collection(
+                    collection_id,
+                    locale=state.locale,
+                    secondary_locale=state.secondary_locale,
+                    include_speakers=True,
+                ),
+            )
+
+        bounded_content: BoundedCollectionContent | None = None
+        pool_page: PoolPageResponse | None = None
+        pool_window: PoolWindowResponse | None = None
+
+        if detail.is_bounded:
+            bounded_content = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_collection_content",
+                    (collection_id, state.locale, state.secondary_locale, state.changes),
+                ),
+                lambda: dialogue.get_collection_content(
+                    collection_id,
+                    locale=state.locale,
+                    secondary_locale=state.secondary_locale,
+                    include_changes=state.changes,
+                ),
+            )
+        else:
+            if state.node is not None:
+                target_node = state.node
+                try:
+                    pool_window = await runtime.cache.run_cached(
+                        _cache_key(
+                            runtime,
+                            "dialogue_pool_window",
+                            (
+                                collection_id,
+                                target_node,
+                                state.radius,
+                                state.locale,
+                                state.secondary_locale,
+                            ),
+                        ),
+                        lambda: dialogue.get_pool_window(
+                            collection_id,
+                            target_node,
+                            radius=state.radius,
+                            locale=state.locale,
+                            secondary_locale=state.secondary_locale,
+                        ),
+                    )
+                except KeyError:
+                    error = f"Dialog node #{target_node} not found in {collection_id}"
+            if pool_window is None:
+                offset = (state.page - 1) * state.limit
+                pool_page = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "dialogue_pool_page",
+                        (
+                            collection_id,
+                            state.locale,
+                            state.secondary_locale,
+                            state.limit,
+                            offset,
+                        ),
+                    ),
+                    lambda: dialogue.get_pool_page(
+                        collection_id,
+                        locale=state.locale,
+                        limit=state.limit,
+                        offset=offset,
+                        secondary_locale=state.secondary_locale,
+                    ),
+                )
+
+        heading = detail.collection.title or collection_id
+        set_page_meta(
+            request,
+            title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            DialogueCollectionPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                state=state,
+                detail=detail,
+                bounded_content=bounded_content,
+                pool_page=pool_page,
+                pool_window=pool_window,
+                error=error,
+            ),
+        )
+
+    @get(
+        "/dialogue/conversations/{conversation_key:path}",
+        name="dialogue_conversation",
+        component="DialogueConversation",
+    )
+    async def dialogue_conversation(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        conversation_key: FromPath[str],
+        locale: FromQuery[str] = "CHS",
+        secondary: FromQuery[str | None] = None,
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        errors: list[str] = []
+        resolved_locale = parse_locale(locale, errors)
+        resolved_secondary = parse_secondary_locale(secondary, resolved_locale, errors)
+        normalized_key = conversation_key.lstrip("/")
+        try:
+            conv_data = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_conversation",
+                    (normalized_key, resolved_locale, resolved_secondary),
+                ),
+                lambda: runtime.searcher.dialogue.get_conversation(
+                    normalized_key,
+                    locale=resolved_locale,
+                    secondary_locale=resolved_secondary,
+                ),
+            )
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        heading = conv_data.collection_title or normalized_key
+        set_page_meta(
+            request,
+            title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            DialogueConversationPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                locale=resolved_locale,
+                secondary_locale=resolved_secondary,
+                data=conv_data,
+            ),
+        )
+
+    @get("/excel", name="excel_index", component="ExcelIndex")
+    async def excel_index(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        state = decode_excel_index(
+            request.query_params.multi_items(),
+            has_beta=info.has_beta,
+        )
+        data = await runtime.cache.run_cached(
+            _cache_key(runtime, "excel_files", (state.channel, state.locale)),
+            lambda: runtime.searcher.excel.list_files(
+                channel=state.channel,
+                locale=state.locale,
+            ),
+        )
+        set_page_meta(
+            request,
+            title=f"Excel Tables — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            ExcelIndexPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                state=state,
+                patch_summary=runtime.patch_summary(state.channel),
+                data=data,
+            ),
+        )
+
+    @get("/excel/{filename:str}", name="excel_file", component="ExcelFile")
+    async def excel_file(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        filename: FromPath[str],
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        norm_name = normalize_excel_name(filename)
+        if not norm_name:
+            raise NotFoundException("Excel file not found")
+        state, error = decode_excel_file(
+            request.query_params.multi_items(),
+            has_beta=info.has_beta,
+        )
+        excel = runtime.searcher.excel
+        records_data: ExcelRecordsResponse | None = None
+        file_data: ExcelFileResponse | None = None
+
+        if state.view == "records":
+            if error is None:
+                try:
+                    records_data = await runtime.cache.run_cached(
+                        _cache_key(
+                            runtime,
+                            "excel_records",
+                            (
+                                norm_name,
+                                state.channel,
+                                state.locale,
+                                state.secondary_locale,
+                                state.q,
+                                state.scope,
+                                state.line,
+                                state.record,
+                                state.page,
+                                state.limit,
+                            ),
+                        ),
+                        lambda: excel.get_records(
+                            norm_name,
+                            channel=state.channel,
+                            locale=state.locale,
+                            secondary_locale=state.secondary_locale,
+                            query=state.q or None,
+                            scope=state.scope,
+                            around_line=state.line,
+                            record_id=state.record,
+                            page=state.page,
+                            limit=state.limit,
+                        ),
+                    )
+                except KeyError as exc:
+                    if state.record is None:
+                        raise NotFoundException(str(exc)) from exc
+                    error = f"Record #{state.record} not found in {norm_name}"
+                except ValueError as exc:
+                    error = str(exc)
+            if records_data is None:
+                try:
+                    records_data = await runtime.cache.run_cached(
+                        _cache_key(
+                            runtime,
+                            "excel_records",
+                            (
+                                norm_name,
+                                state.channel,
+                                state.locale,
+                                state.secondary_locale,
+                                "",
+                                "text",
+                                None,
+                                None,
+                                1,
+                                state.limit,
+                            ),
+                        ),
+                        lambda: excel.get_records(
+                            norm_name,
+                            channel=state.channel,
+                            locale=state.locale,
+                            secondary_locale=state.secondary_locale,
+                            page=1,
+                            limit=state.limit,
+                        ),
+                    )
+                except KeyError as exc:
+                    raise NotFoundException(str(exc)) from exc
+        else:
+            window_limit = (
+                runtime.searcher.limits.max_excel_limit
+                if state.start is not None
+                else msgspec.UNSET
+            )
+            cache_limit = (
+                runtime.searcher.limits.max_excel_limit if state.start is not None else "auto"
+            )
+            if error is None:
+                try:
+                    file_data = await runtime.cache.run_cached(
+                        _cache_key(
+                            runtime,
+                            "excel_file",
+                            (
+                                norm_name,
+                                state.channel,
+                                state.locale,
+                                state.secondary_locale,
+                                state.line,
+                                state.start,
+                                state.record,
+                                cache_limit,
+                            ),
+                        ),
+                        lambda: excel.get_file(
+                            norm_name,
+                            channel=state.channel,
+                            locale=state.locale,
+                            secondary_locale=state.secondary_locale,
+                            around_line=state.line,
+                            start_line=state.start,
+                            limit=window_limit,
+                            align_records=True,
+                            record_id=state.record,
+                        ),
+                    )
+                except KeyError as exc:
+                    if state.record is None:
+                        raise NotFoundException(str(exc)) from exc
+                    error = f"Record #{state.record} not found in {norm_name}"
+                except ValueError as exc:
+                    error = str(exc)
+            if file_data is None:
+                try:
+                    file_data = await runtime.cache.run_cached(
+                        _cache_key(
+                            runtime,
+                            "excel_file",
+                            (
+                                norm_name,
+                                state.channel,
+                                state.locale,
+                                state.secondary_locale,
+                                None,
+                                None,
+                                None,
+                                "auto",
+                            ),
+                        ),
+                        lambda: excel.get_file(
+                            norm_name,
+                            channel=state.channel,
+                            locale=state.locale,
+                            secondary_locale=state.secondary_locale,
+                            align_records=True,
+                        ),
+                    )
+                except KeyError as exc:
+                    raise NotFoundException(str(exc)) from exc
+
+        resolved_name = (
+            records_data.filename
+            if records_data is not None
+            else file_data.filename
+            if file_data is not None
+            else norm_name
+        )
+        set_page_meta(
+            request,
+            title=f"{resolved_name} — Excel — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            ExcelFilePageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                filename=resolved_name,
+                state=state,
+                patch_summary=runtime.patch_summary(state.channel),
+                records_data=records_data,
+                file_data=file_data,
+                error=error,
+            ),
+        )
+
+    @get("/excel/{filename:str}/diff", name="excel_diff", component="ExcelDiff")
+    async def excel_diff(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        filename: FromPath[str],
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        norm_name = normalize_excel_name(filename)
+        if not norm_name:
+            raise NotFoundException("Excel file not found")
+        state, error = decode_excel_diff(
+            request.query_params.multi_items(),
+            has_beta=info.has_beta,
+        )
+        excel = runtime.searcher.excel
+
+        file_meta: ExcelFileResponse | None = None
+        try:
+            file_meta = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "excel_file_meta",
+                    (norm_name, state.channel, state.locale),
+                ),
+                lambda: excel.get_file(
+                    norm_name,
+                    channel=state.channel,
+                    locale=state.locale,
+                    start_line=1,
+                    limit=0,
+                ),
+            )
+        except KeyError:
+            file_meta = None
+
+        diff: ExcelDiffResponse | None = None
+        counterpart_diff: ExcelDiffCounts | None = None
+        primary_missing = False
+        offset = (state.page - 1) * state.limit
+        if error is None:
+            try:
+                diff = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "excel_diff",
+                        (
+                            norm_name,
+                            state.channel,
+                            state.locale,
+                            state.secondary_locale,
+                            state.kind,
+                            state.field,
+                            state.q,
+                            state.limit,
+                            offset,
+                        ),
+                    ),
+                    lambda: excel.get_diff(
+                        norm_name,
+                        channel=state.channel,
+                        locale=state.locale,
+                        secondary_locale=state.secondary_locale,
+                        change_kind=state.kind,
+                        field=state.field,
+                        query=state.q or None,
+                        limit=state.limit,
+                        offset=offset,
+                    ),
+                )
+            except KeyError:
+                primary_missing = True
+            except ValueError as exc:
+                error = str(exc)
+
+        if diff is None and not primary_missing:
+            try:
+                diff = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "excel_diff",
+                        (
+                            norm_name,
+                            state.channel,
+                            state.locale,
+                            state.secondary_locale,
+                            None,
+                            None,
+                            "",
+                            state.limit,
+                            0,
+                        ),
+                    ),
+                    lambda: excel.get_diff(
+                        norm_name,
+                        channel=state.channel,
+                        locale=state.locale,
+                        secondary_locale=state.secondary_locale,
+                        limit=state.limit,
+                        offset=0,
+                    ),
+                )
+            except KeyError:
+                primary_missing = True
+
+        if primary_missing:
+            other_locale: Locale = "EN" if state.locale == "CHS" else "CHS"
+            try:
+                other_diff_resp = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "excel_diff_counts",
+                        (norm_name, state.channel, other_locale),
+                    ),
+                    lambda: excel.get_diff(
+                        norm_name,
+                        channel=state.channel,
+                        locale=other_locale,
+                        limit=0,
+                    ),
+                )
+                counterpart_diff = other_diff_resp.counts
+            except KeyError:
+                counterpart_diff = None
+            if file_meta is None and counterpart_diff is None:
+                raise NotFoundException(
+                    f"Excel file not found: {norm_name!r} (channel={state.channel})"
+                )
+
+        resolved_name = (
+            diff.filename
+            if diff is not None
+            else file_meta.filename
+            if file_meta is not None
+            else norm_name
+        )
+        set_page_meta(
+            request,
+            title=f"{resolved_name} Diff — Excel — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            ExcelDiffPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                filename=resolved_name,
+                state=state,
+                patch_summary=runtime.patch_summary(state.channel),
+                diff=diff,
+                file_meta=file_meta,
+                counterpart_diff=counterpart_diff,
+                error=error,
+            ),
+        )
+
+    @get("/changelog", name="changelog", component="Changelog")
+    async def changelog_index(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+    ) -> dict[str, object]:
+        return await self._render_changelog(request, runtime, "text")
+
+    @get("/changelog/text", name="changelog_text", component="Changelog")
+    async def changelog_text(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+    ) -> dict[str, object]:
+        return await self._render_changelog(request, runtime, "text")
+
+    @get("/changelog/excel", name="changelog_excel", component="Changelog")
+    async def changelog_excel(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+    ) -> dict[str, object]:
+        return await self._render_changelog(request, runtime, "excel")
+
+    @get("/changelog/dialogue", name="changelog_dialogue", component="Changelog")
+    async def changelog_dialogue(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+    ) -> dict[str, object]:
+        return await self._render_changelog(request, runtime, "dialogue")
+
+    async def _render_changelog(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        active_tab: ChangelogTab,
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        if active_tab == "text":
+            state, response, error, active_label = await _execute_text_search(
+                runtime,
+                request,
+                changelog_mode=True,
+            )
+            set_page_meta(
+                request,
+                title=_search_page_title(state, changelog_mode=True),
+                description=DEFAULT_SITE_DESCRIPTION,
+            )
+            return _inertia_page_content(
+                request,
+                runtime,
+                ChangelogPageProps(
+                    bundle=info,
+                    supported_locales=list(LOCALES),
+                    versions=runtime.versions,
+                    active_tab="text",
+                    patch_summary=runtime.patch_summary(state.channel),
+                    state=state,
+                    response=response,
+                    error=error,
+                    active_container_label=active_label,
+                    max_exact_terms=MAX_EXACT_TERMS,
+                    max_query_chars=MAX_SEARCH_QUERY_CHARS,
+                    max_search_offset=runtime.searcher.limits.max_search_offset,
+                    max_doc_keys_offset=runtime.searcher.limits.max_doc_keys_offset,
+                ),
+            )
+
+        if active_tab == "dialogue":
+            dialogue_state = decode_dialogue_changelog(request.query_params.multi_items())
+            dialogue = runtime.searcher.dialogue
+            dialogue_changelog = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_changelog",
+                    (
+                        dialogue_state.locale,
+                        dialogue_state.kind,
+                        dialogue_state.quest_family,
+                        dialogue_state.quest_tag,
+                        dialogue_state.change_kind,
+                    ),
+                ),
+                lambda: dialogue.changelog(
+                    locale=dialogue_state.locale,
+                    kind=dialogue_state.kind,
+                    quest_family=dialogue_state.quest_family,
+                    quest_tag=dialogue_state.quest_tag,
+                    change_kind=dialogue_state.change_kind,
+                ),
+            )
+            dialogue_speakers = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_changelog_speakers",
+                    (
+                        dialogue_state.locale,
+                        dialogue_state.kind,
+                        dialogue_state.quest_family,
+                        dialogue_state.quest_tag,
+                    ),
+                ),
+                lambda: dialogue.changelog_added_speakers(
+                    locale=dialogue_state.locale,
+                    kind=dialogue_state.kind,
+                    quest_family=dialogue_state.quest_family,
+                    quest_tag=dialogue_state.quest_tag,
+                ),
+            )
+            dialogue_quest_tags = await runtime.cache.run_cached(
+                _cache_key(runtime, "dialogue_changelog_quest_tags", (dialogue_state.locale,)),
+                lambda: dialogue.changelog_quest_tags(locale=dialogue_state.locale),
+            )
+            set_page_meta(
+                request,
+                title=f"Dialogue Changelog — {DEFAULT_SITE_TITLE}",
+                description=DEFAULT_SITE_DESCRIPTION,
+            )
+            return _inertia_page_content(
+                request,
+                runtime,
+                ChangelogPageProps(
+                    bundle=info,
+                    supported_locales=list(LOCALES),
+                    versions=runtime.versions,
+                    active_tab="dialogue",
+                    patch_summary=runtime.patch_summary("REL"),
+                    state=TextSearchQueryState.default(channel="REL", changelog="all"),
+                    response=None,
+                    error=None,
+                    active_container_label=None,
+                    max_exact_terms=MAX_EXACT_TERMS,
+                    max_query_chars=MAX_SEARCH_QUERY_CHARS,
+                    max_search_offset=runtime.searcher.limits.max_search_offset,
+                    max_doc_keys_offset=runtime.searcher.limits.max_doc_keys_offset,
+                    dialogue_state=dialogue_state,
+                    dialogue_changelog=dialogue_changelog,
+                    dialogue_added_speakers=dialogue_speakers,
+                    dialogue_quest_tags=dialogue_quest_tags,
+                ),
+            )
+
+        excel_state = decode_excel_changelog(
+            request.query_params.multi_items(),
+            has_beta=info.has_beta,
+        )
+        excel_changelog = await runtime.cache.run_cached(
+            _cache_key(runtime, "excel_changelog", (excel_state.channel, excel_state.locale)),
+            lambda: runtime.searcher.excel.changelog(
+                channel=excel_state.channel,
+                locale=excel_state.locale,
+            ),
+        )
+        set_page_meta(
+            request,
+            title=f"Excel Changelog — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return _inertia_page_content(
+            request,
+            runtime,
+            ChangelogPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                active_tab="excel",
+                patch_summary=runtime.patch_summary(excel_state.channel),
+                state=TextSearchQueryState.default(channel=excel_state.channel, changelog="all"),
+                response=None,
+                error=None,
+                active_container_label=None,
+                max_exact_terms=MAX_EXACT_TERMS,
+                max_query_chars=MAX_SEARCH_QUERY_CHARS,
+                max_search_offset=runtime.searcher.limits.max_search_offset,
+                max_doc_keys_offset=runtime.searcher.limits.max_doc_keys_offset,
+                excel_state=excel_state,
+                excel_changelog=excel_changelog,
+            ),
+        )
+
+
+class InternalHelperController(Controller):
+    path = "/_internal"
+    include_in_schema = False
+
+    @get("/autocomplete/speakers", name="internal_autocomplete_speakers")
+    async def autocomplete_speakers(
+        self,
+        runtime: NamedDependency[WebRuntime],
+        q: FromQuery[str] = "",
+        locale: FromQuery[str] = "CHS",
+        limit: FromQuery[int] = 10,
+        v: FromQuery[str | None] = None,
+    ) -> Response[SpeakerAutocompleteResponse]:
+        errors: list[str] = []
+        resolved_locale: Locale = parse_locale(locale, errors)
+        if errors:
+            raise ValidationException(errors[0])
+        cleaned_q = _validate_autocomplete_params(
+            q, limit, runtime.searcher.limits.max_autocomplete_limit
+        )
+        if not cleaned_q:
+            return Response(
+                content=SpeakerAutocompleteResponse(items=[]),
+                headers=_helper_headers(runtime, v),
+            )
+        key = _cache_key(runtime, "ac_speakers", (resolved_locale, cleaned_q, limit))
+        items = await _run_helper_cached(
+            runtime,
+            key,
+            lambda: runtime.searcher.dialogue.autocomplete_speakers(
+                cleaned_q, locale=resolved_locale, limit=limit
+            ),
+        )
+        return Response(
+            content=SpeakerAutocompleteResponse(items=items),
+            headers=_helper_headers(runtime, v),
+        )
+
+    @get("/autocomplete/collections", name="internal_autocomplete_collections")
+    async def autocomplete_collections(
+        self,
+        runtime: NamedDependency[WebRuntime],
+        q: FromQuery[str] = "",
+        locale: FromQuery[str] = "CHS",
+        limit: FromQuery[int] = 10,
+        v: FromQuery[str | None] = None,
+    ) -> Response[CollectionAutocompleteResponse]:
+        errors: list[str] = []
+        resolved_locale: Locale = parse_locale(locale, errors)
+        if errors:
+            raise ValidationException(errors[0])
+        cleaned_q = _validate_autocomplete_params(
+            q, limit, runtime.searcher.limits.max_autocomplete_limit
+        )
+        if not cleaned_q:
+            return Response(
+                content=CollectionAutocompleteResponse(items=[]),
+                headers=_helper_headers(runtime, v),
+            )
+        key = _cache_key(runtime, "ac_collections", (resolved_locale, cleaned_q, limit))
+        items = await _run_helper_cached(
+            runtime,
+            key,
+            lambda: runtime.searcher.dialogue.autocomplete_collections(
+                cleaned_q, locale=resolved_locale, limit=limit
+            ),
+        )
+        return Response(
+            content=CollectionAutocompleteResponse(items=items),
+            headers=_helper_headers(runtime, v),
+        )
+
+    @get("/autocomplete/excel-files", name="internal_autocomplete_excel_files")
+    async def autocomplete_excel_files(
+        self,
+        runtime: NamedDependency[WebRuntime],
+        q: FromQuery[str] = "",
+        channel: FromQuery[str] = "REL",
+        limit: FromQuery[int] = 10,
+        v: FromQuery[str | None] = None,
+    ) -> Response[ExcelFileAutocompleteResponse]:
+        errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
+        if errors:
+            raise ValidationException(errors[0])
+        cleaned_q = _validate_autocomplete_params(
+            q, limit, runtime.searcher.limits.max_autocomplete_limit
+        )
+        if not cleaned_q:
+            return Response(
+                content=ExcelFileAutocompleteResponse(items=[]),
+                headers=_helper_headers(runtime, v),
+            )
+        key = _cache_key(runtime, "ac_excel", (resolved_channel, cleaned_q, limit))
+        items = await _run_helper_cached(
+            runtime,
+            key,
+            lambda: runtime.searcher.excel.autocomplete_files(
+                cleaned_q, channel=resolved_channel, limit=limit
+            ),
+        )
+        return Response(
+            content=ExcelFileAutocompleteResponse(items=items),
+            headers=_helper_headers(runtime, v),
+        )
+
+    @get("/text/doc-keys", name="internal_text_doc_keys")
+    async def doc_keys(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        v: FromQuery[str | None] = None,
+    ) -> Response[DocKeysResponse]:
+        try:
+            doc_req = decode_doc_keys_request(
+                request.query_params.multi_items(),
+                has_beta=runtime.bundle_info.has_beta,
+                limits=runtime.searcher.limits,
+            )
+        except ValueError as exc:
+            raise ValidationException(str(exc)) from exc
+        key = _cache_key(runtime, "doc_keys", doc_req)
+        payload = await _run_helper_cached(
+            runtime,
+            key,
+            lambda: runtime.searcher.text.doc_keys(doc_req),
+        )
+        return Response(content=payload, headers=_helper_headers(runtime, v))
+
+    @get("/text/key-history", name="internal_text_key_history")
+    async def key_history(
+        self,
+        runtime: NamedDependency[WebRuntime],
+        text_key: FromQuery[str],
+        text_source: FromQuery[str],
+        locale: FromQuery[str] = "CHS",
+        channel: FromQuery[str] = "REL",
+        secondary: FromQuery[str | None] = None,
+        v: FromQuery[str | None] = None,
+    ) -> Response[KeyHistoryResponse]:
+        errors: list[str] = []
+        resolved_locale = parse_locale(locale, errors)
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
+        resolved_secondary = parse_secondary_locale(secondary, resolved_locale, errors)
+        resolved_source = _TEXT_SOURCE_BY_LOWER.get(text_source.strip().lower())
+        if resolved_source is None:
+            errors.append(f"Invalid text_source: {text_source!r}")
+        cleaned_key = text_key.strip()
+        if not cleaned_key:
+            errors.append("text_key must not be empty")
+        elif len(cleaned_key) > MAX_SEARCH_QUERY_CHARS:
+            errors.append(f"text_key cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+        if errors:
+            raise ValidationException(errors[0])
+        assert resolved_source is not None
+        key = _cache_key(
+            runtime,
+            "key_history",
+            (
+                resolved_locale,
+                resolved_secondary,
+                resolved_source,
+                cleaned_key,
+                resolved_channel,
+            ),
+        )
+        payload = await _run_helper_cached(
+            runtime,
+            key,
+            lambda: runtime.searcher.text.history(
+                locale=resolved_locale,
+                text_source=resolved_source,
+                text_key=cleaned_key,
+                channel=resolved_channel,
+                secondary_locale=resolved_secondary,
+            ),
+        )
+        return Response(content=payload, headers=_helper_headers(runtime, v))
+
+    @get("/dialogue/collection-speakers", name="internal_dialogue_collection_speakers")
+    async def dialogue_collection_speakers(
+        self,
+        runtime: NamedDependency[WebRuntime],
+        collection: FromQuery[str],
+        locale: FromQuery[str] = "CHS",
+        v: FromQuery[str | None] = None,
+    ) -> Response[CollectionSpeakersResponse]:
+        errors: list[str] = []
+        resolved_locale = parse_locale(locale, errors)
+        cleaned_collection = collection.strip()
+        if not cleaned_collection:
+            errors.append("collection must not be empty")
+        elif len(cleaned_collection) > MAX_SEARCH_QUERY_CHARS:
+            errors.append(f"collection cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+        if errors:
+            raise ValidationException(errors[0])
+        key = _cache_key(
+            runtime,
+            "dialogue_collection_speakers",
+            (cleaned_collection, resolved_locale),
+        )
+        try:
+            items = await runtime.cache.run_cached(
+                key,
+                lambda: runtime.searcher.dialogue.get_collection_speakers(
+                    cleaned_collection,
+                    locale=resolved_locale,
+                ),
+            )
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        except ValueError as exc:
+            raise ValidationException(str(exc)) from exc
+        return Response(
+            content=CollectionSpeakersResponse(
+                collection_id=cleaned_collection,
+                locale=resolved_locale,
+                items=items,
+            ),
+            headers=_helper_headers(runtime, v),
+        )
+
+    @get(
+        "/dialogue/changelog-speaker-collections",
+        name="internal_dialogue_changelog_speaker_collections",
+    )
+    async def dialogue_changelog_speaker_collections(
+        self,
+        runtime: NamedDependency[WebRuntime],
+        speaker: FromQuery[str],
+        locale: FromQuery[str] = "CHS",
+        kind: FromQuery[str | None] = None,
+        family: FromQuery[str | None] = None,
+        tag: FromQuery[str | None] = None,
+        v: FromQuery[str | None] = None,
+    ) -> Response[ChangelogSpeakerCollectionsResponse]:
+        errors: list[str] = []
+        resolved_locale = parse_locale(locale, errors)
+        resolved_kind = parse_collection_kind(kind, errors)
+        resolved_family = parse_quest_family(family, errors)
+        resolved_tag: str | None = None
+        if tag is not None and tag.strip():
+            cleaned_tag = tag.strip()
+            if len(cleaned_tag) > MAX_SEARCH_QUERY_CHARS:
+                errors.append(f"tag cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+            else:
+                resolved_tag = cleaned_tag
+        if resolved_kind is not None and resolved_kind != "quest":
+            resolved_family = None
+            resolved_tag = None
+        cleaned_speaker = speaker.strip()
+        if not cleaned_speaker:
+            errors.append("speaker must not be empty")
+        elif len(cleaned_speaker) > MAX_SEARCH_QUERY_CHARS:
+            errors.append(f"speaker cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+        if errors:
+            raise ValidationException(errors[0])
+        key = _cache_key(
+            runtime,
+            "dialogue_cl_speaker_colls",
+            (cleaned_speaker, resolved_locale, resolved_kind, resolved_family, resolved_tag),
+        )
+        items = await _run_helper_cached(
+            runtime,
+            key,
+            lambda: runtime.searcher.dialogue.changelog_speaker_collections(
+                cleaned_speaker,
+                locale=resolved_locale,
+                kind=resolved_kind,
+                quest_family=resolved_family,
+                quest_tag=resolved_tag,
+            ),
+        )
+        return Response(
+            content=ChangelogSpeakerCollectionsResponse(
+                speaker=cleaned_speaker,
+                locale=resolved_locale,
+                items=items,
+            ),
+            headers=_helper_headers(runtime, v),
+        )

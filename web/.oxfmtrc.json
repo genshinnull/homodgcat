@@ -1,0 +1,10 @@
+{
+  "ignorePatterns": [".svelte-check/**", "dist/**", "node_modules/**", "src/generated/**"],
+  "printWidth": 100,
+  "svelte": true,
+  "sortTailwindcss": {
+    "stylesheet": "./src/app.css",
+    "functions": ["cn", "tv"]
+  },
+  "sortImports": {}
+}

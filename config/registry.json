@@ -1,0 +1,87 @@
+{
+  "cbt3": {
+    "kind": "directory",
+    "channel": "REL",
+    "version": "0.9"
+  },
+  "rel-legacy": {
+    "kind": "git",
+    "channel": "REL",
+    "commits": {
+      "1.4": "86c28c0a59526cad72d5ec6548a0d6b3a9413826",
+      "1.5": "5ee08c0771f257ac06f37293973e6bf42302fa76",
+      "1.6": "9eeb6591fa5de850a0486fa6c2691e1f468d3d91",
+      "2.0": "97ec5bf557d7dd301beac19ab72cdf4edf9def0a",
+      "2.1": "23e4d9800ee43bfc21f16a7441af18b6acf59f68",
+      "2.2": "a92b5842daa911c095f47ef235b2bcd4b388d65a",
+      "2.3": "3d39b3502bdcec8d936f82f32ecc36f65eaba2b2",
+      "2.4": "27a2ca1cb72393e3b4a8420e830912f7704d4fff",
+      "2.5": "f6b76a7c958c121e43d4612d7d54e327066d2e73",
+      "2.6": "ecb5c64aa4fcba4ed83f69bee28103770061c189",
+      "2.7": "ebb117f78dab56e704853b71fa60f45ee2cefe79",
+      "2.8": "d56ed231c4513963d27051dd6f7828f0e06c2588",
+      "3.0": "45c509efd76550b17e394774fd90bec248ccefdb",
+      "3.1": "4c5e4f6889ee820be814c71e663bf19c2bf2275d",
+      "3.2": "e7c944395d00f0dc1848a66703c73d9763dfc5cc",
+      "3.3": "1a6597f5a67382119494beae22a4039a1cefc8e1",
+      "3.4": "28662783890fd9c3a16404e1971d37a23a7045ca",
+      "3.5": "410cafbc9ba35274b96a44f7b9e9c85be43a2334",
+      "3.6": "9aa4937b7dddc506677617150e29803004fee964",
+      "3.7": "23109cab0def51d4b598a91b33a1f642a83d0359",
+      "3.8": "6b5b54aa48e0158350cd82d0732d1667140dd860",
+      "4.0": "4f872fefab5ed8c6c6b72899e47bcb0344416a4f",
+      "4.2": "d2a73df4ff40bd9e666f86773012a5f52b548b0f",
+      "4.3": "ecce481664b72fa2ea1d141ed7d6d08acb80d63b",
+      "4.4": "61eaba93568a69466951b1c2bc5efe2157963bdc",
+      "4.5": "8c43a454992c4e339bf0b79b74cd081f8e8a2cca",
+      "4.6": "85c2f9e54ced5df20e50065abc3db73d0d07ce87",
+      "4.7": "c4775ae8295fa55703af9d6cd42ad39acadd508c",
+      "4.8": "411376ae92931a04d41ae5a9386d45c0d2deb8a8",
+      "5.0": "f90e7b375ea9a6441952c49a672f868028a9f92d",
+      "5.1": "92931454c0f7a703c64a1e3baec83571753bc0eb",
+      "5.2": "3847f0fc6e3119b87767508ac7471dff6a7b51d0",
+      "5.3": "51f5e2eaab4c1a7f4692ac3454122b28024ec62c",
+      "5.4": "dee14cc45e977782e1e93be9d3ed4b0d12e90e5a",
+      "5.5": "0077f79f1676bad3b121017fe2098bedbe284712",
+      "5.6": "cb46dc84d8897b49fbfbe944035fac5abc520f6f",
+      "5.7": "de661bd09b262ce320f78a03bc0adc437f8729a3",
+      "5.8": "13be4fd7343fe4cee8fa0096fe854b1c5b01b124",
+      "6.0": "4f9f22c8842a9e840baa51ff579b26dd248079ba",
+      "6.1": "f83066c8c20ced632c6fb07d8a4fb0ab8fbb4192",
+      "6.2": "2f0f85f19885ee632d9eab37226c9e60d8f1216f",
+      "6.3": "fe7c8592b2fd1cd3f285de5039285c99e641a5e1",
+      "6.4": "b761e4d2e9e509eb8aa8c04c381b46d2308d7e85",
+      "6.5": "f9a21406731cd33242defd88dfc2aa06674ab353",
+      "6.6": "4d9593eb73a52e3fd79c30c4f22f97be4a71ba36"
+    }
+  },
+  "rel-current": {
+    "kind": "git",
+    "channel": "REL",
+    "commits": {
+      "6.7": "d8ab29ce843fe7f2a41aa63458fd020a9da130ff",
+      "7.0": "26df1dfbdf05a82bbb1d97506859f3e1c40718d8",
+      "7.1": "c5ef717b77418e5a23234e990e7c0d3a829975ae",
+      "7.2": "a311cd77d7dafbd2bedc7d3cac4e986c6125b586"
+    }
+  },
+  "beta-primary": {
+    "kind": "git",
+    "channel": "BETA",
+    "commits": {
+      "7.2.50": "f11cf545a7eee32a29999f960ebfba305f896ed3",
+      "7.2.51": "b667becb69d712a46d3c8c5b1e375188def5e92e",
+      "7.2.52": "6044f5aae7dd79fbbe15c5748ef99b654f6132b7",
+      "7.2.54": "770b88c8baccce9ff8923f5fbc95978671342232"
+    }
+  },
+  "beta-readable": {
+    "kind": "git",
+    "channel": "BETA",
+    "commits": {
+      "7.2.50": "647e5aa84f9ea517e7e3651800dd257eeff844a7",
+      "7.2.52": "089898e53694ecc0726eecbabf03ffdc4de038c2",
+      "7.2.54": "ef1078ffb01e71345e3f3da859899f50d10040e7"
+    }
+  }
+}

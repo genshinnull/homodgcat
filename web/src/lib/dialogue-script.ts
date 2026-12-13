@@ -1,0 +1,863 @@
+import type {
+  CollectionSpeakerBreakdown,
+  ConversationView,
+  DialogueChangelogEntry,
+  DialogueLineView,
+  FlatCollectionContent,
+  QuestCollectionContent,
+  SubtitleView,
+} from "@/generated/types";
+
+type BoundedContent = QuestCollectionContent | FlatCollectionContent;
+type LineChangeKind = "added" | "modified" | null;
+
+export interface ExitSinkHint {
+  readonly targetNodeId: number;
+  readonly text: string;
+  readonly secondaryText: string | null;
+}
+
+interface PreparedConversationLine {
+  readonly line: DialogueLineView;
+  readonly isPairedExit: boolean;
+  readonly displayDepth: number;
+  readonly exitHints: readonly ExitSinkHint[];
+}
+
+export interface PlayscriptGroup {
+  readonly id: string;
+  readonly isChoice: boolean;
+  readonly isPairedExit: boolean;
+  readonly branchDepth: number;
+  readonly speakerName: string | null;
+  readonly overrideSpeakerName: string | null;
+  readonly titleSpeakerName: string | null;
+  readonly secondarySpeakerName: string | null;
+  readonly secondaryOverrideSpeakerName: string | null;
+  readonly secondaryTitleSpeakerName: string | null;
+  readonly lines: readonly DialogueLineView[];
+  readonly exitHints: readonly ExitSinkHint[];
+}
+
+export interface FlatScriptLine {
+  readonly globalIndex: number;
+  readonly convKey: string;
+  readonly nodeId: number;
+  readonly line: DialogueLineView;
+  readonly subquestId: number | null;
+  readonly subquestLabel: string | null;
+  readonly changeKind: LineChangeKind;
+}
+
+export interface SubquestOutlineItem {
+  readonly subquestId: number;
+  readonly subOrder: number;
+  readonly label: string;
+  readonly secondaryLabel: string | null;
+  readonly lineCount: number;
+  readonly subtitleCount: number;
+  readonly hasDialogue: boolean;
+  readonly firstLineIndex: number | null;
+  readonly fraction: number;
+}
+
+interface ChangedSubtitleRef {
+  readonly domId: string;
+  readonly subquestId: number | null;
+  readonly changeKind: "added" | "modified";
+}
+
+interface FlattenedBoundedScript {
+  readonly lines: readonly FlatScriptLine[];
+  readonly duplicateNodeIds: ReadonlySet<number>;
+  readonly outline: readonly SubquestOutlineItem[];
+  readonly changedLineIndices: readonly number[];
+  readonly changedSubtitles: readonly ChangedSubtitleRef[];
+  readonly addedCount: number;
+  readonly modifiedCount: number;
+  readonly speakerLineIndices: ReadonlyMap<string, readonly number[]>;
+}
+
+interface MinimapBand {
+  readonly startFrac: number;
+  readonly endFrac: number;
+  readonly color: string;
+  readonly isMuted: boolean;
+  readonly speakerName: string | null;
+}
+
+interface MinimapChangeTick {
+  readonly posFrac: number;
+  readonly kind: "added" | "modified";
+  readonly convKey: string;
+  readonly nodeId: number;
+  readonly visibleIndex: number;
+}
+
+interface MinimapDivider {
+  readonly posFrac: number;
+  readonly label: string;
+  readonly subquestId: number;
+}
+
+export interface MinimapModel {
+  readonly totalVisibleLines: number;
+  readonly bands: readonly MinimapBand[];
+  readonly changeTicks: readonly MinimapChangeTick[];
+  readonly dividers: readonly MinimapDivider[];
+}
+
+interface ChangelogChapterGroup {
+  readonly chapterId: number;
+  readonly chapterNum: string | null;
+  readonly chapterTitle: string | null;
+  readonly questFamily: DialogueChangelogEntry["collection"]["quest_family"];
+  readonly entries: readonly DialogueChangelogEntry[];
+  readonly totalNewLines: number;
+  readonly totalModifiedLines: number;
+}
+
+interface ChangelogTagGroup {
+  readonly tag: string;
+  readonly entries: readonly DialogueChangelogEntry[];
+  readonly totalNewLines: number;
+  readonly totalModifiedLines: number;
+}
+
+interface GroupedDialogueChangelog {
+  readonly updatedBounded: readonly DialogueChangelogEntry[];
+  readonly newChapterGroups: readonly ChangelogChapterGroup[];
+  readonly newTagGroups: readonly ChangelogTagGroup[];
+  readonly newStandalone: readonly DialogueChangelogEntry[];
+  readonly unboundedPools: readonly DialogueChangelogEntry[];
+}
+
+const SPEAKER_PALETTE: readonly string[] = [
+  "oklch(0.58 0.16 252)",
+  "oklch(0.60 0.15 162)",
+  "oklch(0.64 0.16 48)",
+  "oklch(0.58 0.16 302)",
+  "oklch(0.60 0.17 18)",
+  "oklch(0.58 0.14 210)",
+  "oklch(0.62 0.15 128)",
+  "oklch(0.60 0.16 342)",
+  "oklch(0.64 0.14 86)",
+  "oklch(0.56 0.15 276)",
+  "oklch(0.58 0.13 188)",
+  "oklch(0.60 0.14 32)",
+];
+
+export const NEUTRAL_MINIMAP_BAND_COLOR = "var(--border)";
+
+export function resolveLineChangeKind(line: DialogueLineView): LineChangeKind {
+  const primary = line.change?.kind ?? null;
+  const secondary = line.secondary?.change?.kind ?? null;
+  if (primary === "modified" || secondary === "modified") {
+    return "modified";
+  }
+  if (primary === "added" || secondary === "added") {
+    return "added";
+  }
+  return null;
+}
+
+export function resolveSubtitleChangeKind(subtitle: SubtitleView): LineChangeKind {
+  const primary = subtitle.change?.kind ?? null;
+  const secondary = subtitle.secondary?.change?.kind ?? null;
+  if (primary === "modified" || secondary === "modified") {
+    return "modified";
+  }
+  if (primary === "added" || secondary === "added") {
+    return "added";
+  }
+  return null;
+}
+
+function sameSpeakerTuple(
+  a: DialogueLineView,
+  b: DialogueLineView,
+  hasSecondary: boolean,
+): boolean {
+  if (
+    (a.speaker_name ?? null) !== (b.speaker_name ?? null) ||
+    (a.override_speaker_name ?? null) !== (b.override_speaker_name ?? null) ||
+    (a.title_speaker_name ?? null) !== (b.title_speaker_name ?? null)
+  ) {
+    return false;
+  }
+  if (!hasSecondary) {
+    return true;
+  }
+  return (
+    (a.secondary?.speaker_name ?? null) === (b.secondary?.speaker_name ?? null) &&
+    (a.secondary?.override_speaker_name ?? null) === (b.secondary?.override_speaker_name ?? null) &&
+    (a.secondary?.title_speaker_name ?? null) === (b.secondary?.title_speaker_name ?? null)
+  );
+}
+
+export function prepareConversationLines(
+  lines: readonly DialogueLineView[],
+): PreparedConversationLine[] {
+  const n = lines.length;
+  if (n === 0) {
+    return [];
+  }
+  const idxByNode = new Map<number, number>();
+  for (let i = 0; i < n; i += 1) {
+    const nid = lines[i]!.dialog_node_id;
+    if (!idxByNode.has(nid)) {
+      idxByNode.set(nid, i);
+    }
+  }
+  const fwdChildren: number[][] = Array.from({ length: n }, () => []);
+  const fwdParents: number[][] = Array.from({ length: n }, () => []);
+  for (let i = 0; i < n; i += 1) {
+    const nextIds = lines[i]!.next_dialog_ids ?? [];
+    const seen = new Set<number>();
+    for (const targetId of nextIds) {
+      const targetIdx = idxByNode.get(targetId);
+      if (targetIdx !== undefined && targetIdx > i && !seen.has(targetIdx)) {
+        seen.add(targetIdx);
+        fwdChildren[i]!.push(targetIdx);
+        fwdParents[targetIdx]!.push(i);
+      }
+    }
+  }
+  const isExitSink: boolean[] = lines.map(
+    (line, idx) =>
+      Boolean(line.is_choice) &&
+      fwdChildren[idx]!.length === 0 &&
+      (line.back_edge_ids?.length ?? 0) === 0,
+  );
+  const hoistedIndices = new Set<number>();
+  const pairedExitsAfter = new Map<number, number[]>();
+  const exitHintsByIndex = new Map<number, ExitSinkHint[]>();
+
+  for (let u = 0; u < n; u += 1) {
+    const children = fwdChildren[u]!;
+    if (children.length <= 1) {
+      continue;
+    }
+    const nonSinks: number[] = [];
+    const sinks: number[] = [];
+    for (const childIdx of children) {
+      if (isExitSink[childIdx]) {
+        sinks.push(childIdx);
+      } else {
+        nonSinks.push(childIdx);
+      }
+    }
+    if (nonSinks.length !== 1 || sinks.length === 0) {
+      continue;
+    }
+    const contIdx = nonSinks[0]!;
+    const canPairInline = Boolean(lines[contIdx]!.is_choice);
+    for (const sinkIdx of sinks) {
+      if (canPairInline && fwdParents[sinkIdx]!.length === 1) {
+        hoistedIndices.add(sinkIdx);
+        const list = pairedExitsAfter.get(contIdx);
+        if (list !== undefined) {
+          list.push(sinkIdx);
+        } else {
+          pairedExitsAfter.set(contIdx, [sinkIdx]);
+        }
+      } else if (fwdParents[sinkIdx]!.length > 1) {
+        const sinkLine = lines[sinkIdx]!;
+        const hint: ExitSinkHint = {
+          targetNodeId: sinkLine.dialog_node_id,
+          text: sinkLine.text ?? "",
+          secondaryText: sinkLine.secondary?.text ?? null,
+        };
+        const hints = exitHintsByIndex.get(contIdx);
+        if (hints !== undefined) {
+          if (!hints.some((existing) => existing.targetNodeId === hint.targetNodeId)) {
+            hints.push(hint);
+          }
+        } else {
+          exitHintsByIndex.set(contIdx, [hint]);
+        }
+      }
+    }
+  }
+
+  const out: PreparedConversationLine[] = [];
+  for (let i = 0; i < n; i += 1) {
+    if (hoistedIndices.has(i)) {
+      continue;
+    }
+    const line = lines[i]!;
+    const depth = line.branch_depth ?? 0;
+    out.push({
+      line,
+      isPairedExit: false,
+      displayDepth: depth,
+      exitHints: exitHintsByIndex.get(i) ?? [],
+    });
+    const paired = pairedExitsAfter.get(i);
+    if (paired !== undefined) {
+      for (const exitIdx of paired) {
+        out.push({
+          line: lines[exitIdx]!,
+          isPairedExit: true,
+          displayDepth: depth,
+          exitHints: [],
+        });
+      }
+    }
+  }
+  return out;
+}
+
+export function groupConversationLines(
+  lines: readonly DialogueLineView[],
+  hasSecondary: boolean,
+): PlayscriptGroup[] {
+  const prepared = prepareConversationLines(lines);
+  const groups: PlayscriptGroup[] = [];
+  for (let i = 0; i < prepared.length; i += 1) {
+    const item = prepared[i]!;
+    const { line } = item;
+    const prevGroup = groups.at(-1);
+    const prevLine = prevGroup?.lines.at(-1);
+    const canMerge =
+      prevGroup !== undefined &&
+      prevLine !== undefined &&
+      !prevLine.is_choice &&
+      !line.is_choice &&
+      !prevGroup.isPairedExit &&
+      !item.isPairedExit &&
+      prevGroup.exitHints.length === 0 &&
+      item.exitHints.length === 0 &&
+      (prevLine.back_edge_ids?.length ?? 0) === 0 &&
+      prevGroup.branchDepth === item.displayDepth &&
+      sameSpeakerTuple(prevLine, line, hasSecondary);
+
+    if (canMerge) {
+      groups[groups.length - 1] = {
+        ...prevGroup,
+        lines: [...prevGroup.lines, line],
+      };
+    } else {
+      groups.push({
+        id: `${line.conversation_key}#${line.dialog_node_id}#${i}`,
+        isChoice: Boolean(line.is_choice),
+        isPairedExit: item.isPairedExit,
+        branchDepth: item.displayDepth,
+        speakerName: line.speaker_name ?? null,
+        overrideSpeakerName: line.override_speaker_name ?? null,
+        titleSpeakerName: line.title_speaker_name ?? null,
+        secondarySpeakerName: line.secondary?.speaker_name ?? null,
+        secondaryOverrideSpeakerName: line.secondary?.override_speaker_name ?? null,
+        secondaryTitleSpeakerName: line.secondary?.title_speaker_name ?? null,
+        lines: [line],
+        exitHints: item.exitHints,
+      });
+    }
+  }
+  return groups;
+}
+
+export function getSubquestPrimaryLabel(desc: string, stepDesc: string, subOrder: number): string {
+  const cleanedStep = stepDesc.trim();
+  const cleanedDesc = desc.trim();
+  if (cleanedDesc.length > 0) {
+    return cleanedDesc;
+  }
+  if (cleanedStep.length > 0) {
+    return cleanedStep;
+  }
+  return `#${subOrder}`;
+}
+
+export function findDuplicateConversationNodeIds(
+  conversations: readonly ConversationView[],
+): ReadonlySet<number> {
+  const counts = new Map<number, number>();
+  for (const conv of conversations) {
+    for (const line of conv.lines ?? []) {
+      counts.set(line.dialog_node_id, (counts.get(line.dialog_node_id) ?? 0) + 1);
+    }
+  }
+  const dupes = new Set<number>();
+  for (const [nodeId, count] of counts) {
+    if (count > 1) {
+      dupes.add(nodeId);
+    }
+  }
+  return dupes;
+}
+
+export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedScript {
+  const flatLines: FlatScriptLine[] = [];
+  const nodeCounts = new Map<number, number>();
+  const outline: SubquestOutlineItem[] = [];
+  const changedLineIndices: number[] = [];
+  const changedSubtitles: ChangedSubtitleRef[] = [];
+  const speakerIndices = new Map<string, number[]>();
+  let addedCount = 0;
+  let modifiedCount = 0;
+
+  const recordSubtitleChanges = (
+    subtitles: readonly SubtitleView[] | undefined,
+    subquestId: number | null,
+  ): void => {
+    for (const sub of subtitles ?? []) {
+      const changeKind = resolveSubtitleChangeKind(sub);
+      if (changeKind === null) {
+        continue;
+      }
+      changedSubtitles.push({
+        domId: `subtitle-${sub.cutscene_id}-${sub.text_key}`,
+        subquestId,
+        changeKind,
+      });
+      if (changeKind === "added") {
+        addedCount += 1;
+      } else {
+        modifiedCount += 1;
+      }
+    }
+  };
+
+  const pushConversation = (
+    conv: ConversationView,
+    subquestId: number | null,
+    subquestLabel: string | null,
+  ): void => {
+    for (const { line } of prepareConversationLines(conv.lines ?? [])) {
+      const idx = flatLines.length;
+      const changeKind = resolveLineChangeKind(line);
+      if (changeKind !== null) {
+        changedLineIndices.push(idx);
+        if (changeKind === "added") {
+          addedCount += 1;
+        } else {
+          modifiedCount += 1;
+        }
+      }
+      nodeCounts.set(line.dialog_node_id, (nodeCounts.get(line.dialog_node_id) ?? 0) + 1);
+      if (line.speaker_name) {
+        const list = speakerIndices.get(line.speaker_name);
+        if (list !== undefined) {
+          list.push(idx);
+        } else {
+          speakerIndices.set(line.speaker_name, [idx]);
+        }
+      }
+      flatLines.push({
+        globalIndex: idx,
+        convKey: conv.conversation_key,
+        nodeId: line.dialog_node_id,
+        line,
+        subquestId,
+        subquestLabel,
+        changeKind,
+      });
+    }
+  };
+
+  if (content.content_kind === "quest") {
+    const rawOutline: Array<{
+      subquestId: number;
+      subOrder: number;
+      label: string;
+      secondaryLabel: string | null;
+      lineCount: number;
+      subtitleCount: number;
+      firstLineIndex: number | null;
+    }> = [];
+    for (const sq of content.subquests ?? []) {
+      const label = getSubquestPrimaryLabel(sq.desc ?? "", sq.step_desc ?? "", sq.sub_order);
+      const secLabelRaw = sq.secondary
+        ? getSubquestPrimaryLabel(
+            sq.secondary.desc ?? "",
+            sq.secondary.step_desc ?? "",
+            sq.sub_order,
+          )
+        : null;
+      const secLabel =
+        secLabelRaw !== null && secLabelRaw !== `#${sq.sub_order}` ? secLabelRaw : null;
+      const startIndex = flatLines.length;
+      for (const conv of sq.conversations ?? []) {
+        pushConversation(conv, sq.subquest_id, label);
+      }
+      recordSubtitleChanges(sq.subtitles, sq.subquest_id);
+      const lineCount = flatLines.length - startIndex;
+      const subtitleCount = sq.subtitles?.length ?? 0;
+      rawOutline.push({
+        subquestId: sq.subquest_id,
+        subOrder: sq.sub_order,
+        label,
+        secondaryLabel: secLabel,
+        lineCount,
+        subtitleCount,
+        firstLineIndex: lineCount > 0 ? startIndex : null,
+      });
+    }
+    for (const conv of content.unattached_conversations ?? []) {
+      pushConversation(conv, null, null);
+    }
+    recordSubtitleChanges(content.unattached_subtitles, null);
+    const total = Math.max(1, flatLines.length);
+    for (const item of rawOutline) {
+      outline.push({
+        ...item,
+        hasDialogue: item.lineCount > 0 || item.subtitleCount > 0,
+        fraction: item.firstLineIndex !== null ? item.firstLineIndex / total : 0,
+      });
+    }
+  } else {
+    for (const conv of content.conversations ?? []) {
+      pushConversation(conv, null, null);
+    }
+  }
+
+  const duplicateNodeIds = new Set<number>();
+  for (const [nodeId, count] of nodeCounts) {
+    if (count > 1) {
+      duplicateNodeIds.add(nodeId);
+    }
+  }
+
+  return {
+    lines: flatLines,
+    duplicateNodeIds,
+    outline,
+    changedLineIndices,
+    changedSubtitles,
+    addedCount,
+    modifiedCount,
+    speakerLineIndices: speakerIndices,
+  };
+}
+
+export function assignSpeakerColors(
+  speakers: readonly CollectionSpeakerBreakdown[],
+  selectedSpeakers: readonly string[],
+  hoveredSpeaker: string | null = null,
+): ReadonlyMap<string, string> {
+  const colorMap = new Map<string, string>();
+  const topCount = Math.min(speakers.length, SPEAKER_PALETTE.length);
+  for (let i = 0; i < topCount; i += 1) {
+    const speaker = speakers[i]!;
+    colorMap.set(speaker.name, SPEAKER_PALETTE[i]!);
+  }
+  const activeColors = new Set<string>();
+  for (const name of selectedSpeakers) {
+    const existing = colorMap.get(name);
+    if (existing !== undefined) {
+      activeColors.add(existing);
+    }
+  }
+  let overflowIdx = 0;
+  const pickDynamicColor = (): string => {
+    for (let step = 0; step < SPEAKER_PALETTE.length; step += 1) {
+      const candidate = SPEAKER_PALETTE[(overflowIdx + step) % SPEAKER_PALETTE.length]!;
+      if (!activeColors.has(candidate)) {
+        overflowIdx = (overflowIdx + step + 1) % SPEAKER_PALETTE.length;
+        activeColors.add(candidate);
+        return candidate;
+      }
+    }
+    const fallback = SPEAKER_PALETTE[overflowIdx % SPEAKER_PALETTE.length]!;
+    overflowIdx = (overflowIdx + 1) % SPEAKER_PALETTE.length;
+    return fallback;
+  };
+  for (const name of selectedSpeakers) {
+    if (!colorMap.has(name)) {
+      colorMap.set(name, pickDynamicColor());
+    }
+  }
+  if (hoveredSpeaker !== null && !colorMap.has(hoveredSpeaker)) {
+    colorMap.set(hoveredSpeaker, pickDynamicColor());
+  }
+  return colorMap;
+}
+
+export function buildSpeakerSparklines(
+  totalLines: number,
+  speakerLineIndices: ReadonlyMap<string, readonly number[]>,
+  binCount = 28,
+): ReadonlyMap<string, readonly number[]> {
+  const result = new Map<string, readonly number[]>();
+  if (totalLines <= 0 || binCount <= 0) {
+    return result;
+  }
+  for (const [speaker, indices] of speakerLineIndices) {
+    const counts = new Array<number>(binCount).fill(0);
+    let maxCount = 0;
+    for (const idx of indices) {
+      const bin = Math.min(binCount - 1, Math.floor((idx / totalLines) * binCount));
+      const next = (counts[bin] ?? 0) + 1;
+      counts[bin] = next;
+      if (next > maxCount) {
+        maxCount = next;
+      }
+    }
+    const normalized = counts.map((c) => (c === 0 ? 0 : Math.max(0.24, c / Math.max(1, maxCount))));
+    result.set(speaker, normalized);
+  }
+  return result;
+}
+
+export function buildMinimapModel(
+  visibleLines: readonly FlatScriptLine[],
+  speakerColors: ReadonlyMap<string, string>,
+  selectedSpeakers: ReadonlySet<string>,
+  hoveredSpeaker: string | null,
+  showChangeTicks: boolean,
+): MinimapModel {
+  const total = visibleLines.length;
+  if (total === 0) {
+    return { totalVisibleLines: 0, bands: [], changeTicks: [], dividers: [] };
+  }
+
+  const focusSpeakers = new Set<string>(selectedSpeakers);
+  if (hoveredSpeaker !== null) {
+    focusSpeakers.add(hoveredSpeaker);
+  }
+  const hasFocus = focusSpeakers.size > 0;
+
+  const slotCount = Math.min(total, 140);
+  const rawBands: MinimapBand[] = [];
+  for (let slot = 0; slot < slotCount; slot += 1) {
+    const startIdx = Math.floor((slot / slotCount) * total);
+    const endIdx = Math.max(startIdx + 1, Math.floor(((slot + 1) / slotCount) * total));
+    const speakerCounts = new Map<string, number>();
+    let focusedSpeaker: string | null = null;
+    let focusedBest = 0;
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const sp = visibleLines[i]?.line.speaker_name ?? null;
+      if (!sp) {
+        continue;
+      }
+      const nextCount = (speakerCounts.get(sp) ?? 0) + 1;
+      speakerCounts.set(sp, nextCount);
+      if (hasFocus && focusSpeakers.has(sp) && nextCount > focusedBest) {
+        focusedBest = nextCount;
+        focusedSpeaker = sp;
+      }
+    }
+
+    let chosenSpeaker: string | null = focusedSpeaker;
+    if (chosenSpeaker === null && !hasFocus) {
+      let bestCount = 0;
+      for (const [sp, cnt] of speakerCounts) {
+        if (cnt > bestCount) {
+          bestCount = cnt;
+          chosenSpeaker = sp;
+        }
+      }
+    }
+
+    const isMuted = hasFocus && chosenSpeaker === null;
+    const assignedColor =
+      chosenSpeaker !== null ? (speakerColors.get(chosenSpeaker) ?? null) : null;
+    const color =
+      chosenSpeaker === null
+        ? NEUTRAL_MINIMAP_BAND_COLOR
+        : assignedColor !== null
+          ? assignedColor
+          : hasFocus
+            ? "var(--primary)"
+            : NEUTRAL_MINIMAP_BAND_COLOR;
+    const startFrac = slot / slotCount;
+    const endFrac = (slot + 1) / slotCount;
+
+    const prev = rawBands.at(-1);
+    if (
+      prev &&
+      prev.color === color &&
+      prev.isMuted === isMuted &&
+      prev.speakerName === chosenSpeaker
+    ) {
+      rawBands[rawBands.length - 1] = { ...prev, endFrac };
+    } else {
+      rawBands.push({ startFrac, endFrac, color, isMuted, speakerName: chosenSpeaker });
+    }
+  }
+
+  const changeTicks: MinimapChangeTick[] = [];
+  if (showChangeTicks) {
+    for (let i = 0; i < total; i += 1) {
+      const item = visibleLines[i]!;
+      if (item.changeKind !== null) {
+        changeTicks.push({
+          posFrac: (i + 0.5) / total,
+          kind: item.changeKind,
+          convKey: item.convKey,
+          nodeId: item.nodeId,
+          visibleIndex: i,
+        });
+      }
+    }
+  }
+
+  const dividers: MinimapDivider[] = [];
+  let prevSubquestId: number | null = null;
+  for (let i = 0; i < total; i += 1) {
+    const item = visibleLines[i]!;
+    if (item.subquestId !== null && item.subquestId !== prevSubquestId) {
+      if (i > 0) {
+        dividers.push({
+          posFrac: i / total,
+          label: item.subquestLabel ?? `#${item.subquestId}`,
+          subquestId: item.subquestId,
+        });
+      }
+      prevSubquestId = item.subquestId;
+    }
+  }
+
+  return {
+    totalVisibleLines: total,
+    bands: rawBands,
+    changeTicks,
+    dividers,
+  };
+}
+
+export function groupChangelogEntries(
+  entries: readonly DialogueChangelogEntry[],
+): GroupedDialogueChangelog {
+  const updatedBounded: DialogueChangelogEntry[] = [];
+  const unboundedPools: DialogueChangelogEntry[] = [];
+  const newStandalone: DialogueChangelogEntry[] = [];
+  const chapterOrder: number[] = [];
+  const byChapter = new Map<number, DialogueChangelogEntry[]>();
+  const byTag = new Map<string, DialogueChangelogEntry[]>();
+
+  for (const entry of entries) {
+    if (!entry.is_bounded) {
+      unboundedPools.push(entry);
+      continue;
+    }
+    if (!entry.is_new_collection) {
+      updatedBounded.push(entry);
+      continue;
+    }
+    const chapterId = entry.collection.chapter_id ?? null;
+    const questTag = entry.collection.quest_tag ?? null;
+    if (chapterId !== null) {
+      const bucket = byChapter.get(chapterId);
+      if (bucket !== undefined) {
+        bucket.push(entry);
+      } else {
+        chapterOrder.push(chapterId);
+        byChapter.set(chapterId, [entry]);
+      }
+    } else if (questTag) {
+      const bucket = byTag.get(questTag);
+      if (bucket !== undefined) {
+        bucket.push(entry);
+      } else {
+        byTag.set(questTag, [entry]);
+      }
+    } else {
+      newStandalone.push(entry);
+    }
+  }
+
+  const newChapterGroups: ChangelogChapterGroup[] = chapterOrder.map((chapterId) => {
+    const list = byChapter.get(chapterId) ?? [];
+    const first = list[0]!;
+    let totalNewLines = 0;
+    let totalModifiedLines = 0;
+    for (const item of list) {
+      totalNewLines += item.new_line_count;
+      totalModifiedLines += item.modified_line_count;
+    }
+    return {
+      chapterId,
+      chapterNum: first.collection.chapter_num ?? null,
+      chapterTitle: first.collection.chapter_title ?? null,
+      questFamily: first.collection.quest_family ?? null,
+      entries: list,
+      totalNewLines,
+      totalModifiedLines,
+    };
+  });
+
+  const newTagGroups: ChangelogTagGroup[] = Array.from(byTag.entries())
+    .map(([tag, list]) => {
+      let totalNewLines = 0;
+      let totalModifiedLines = 0;
+      for (const item of list) {
+        totalNewLines += item.new_line_count;
+        totalModifiedLines += item.modified_line_count;
+      }
+      return {
+        tag,
+        entries: list,
+        totalNewLines,
+        totalModifiedLines,
+      };
+    })
+    .sort((a, b) => b.entries.length - a.entries.length || a.tag.localeCompare(b.tag));
+
+  return {
+    updatedBounded,
+    newChapterGroups,
+    newTagGroups,
+    newStandalone,
+    unboundedPools,
+  };
+}
+
+export function matchesSpeakerQuery(
+  speaker: Pick<CollectionSpeakerBreakdown, "name" | "override_variants" | "title_variants">,
+  rawQuery: string,
+): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (q.length === 0) {
+    return true;
+  }
+  if (speaker.name.toLowerCase().includes(q)) {
+    return true;
+  }
+  for (const v of speaker.override_variants ?? []) {
+    if (v.name.toLowerCase().includes(q)) {
+      return true;
+    }
+  }
+  for (const v of speaker.title_variants ?? []) {
+    if (v.name.toLowerCase().includes(q)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function scrollElementIntoViewAsync(
+  element: Element,
+  options: ScrollIntoViewOptions = { behavior: "smooth", block: "center" },
+): Promise<void> {
+  const maybePromise: unknown = element.scrollIntoView(options);
+  if (maybePromise instanceof Promise) {
+    return maybePromise.then(() => undefined);
+  }
+  if (typeof window === "undefined") {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const finish = (): void => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      window.removeEventListener("scrollend", finish);
+      window.removeEventListener("scroll", onScroll);
+      resolve();
+    };
+    const onScroll = (): void => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+      }
+      timerId = setTimeout(finish, 100);
+    };
+    window.addEventListener("scrollend", finish, { once: true });
+    window.addEventListener("scroll", onScroll, { passive: true });
+    timerId = setTimeout(finish, 100);
+  });
+}

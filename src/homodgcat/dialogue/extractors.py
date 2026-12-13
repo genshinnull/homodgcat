@@ -1,0 +1,1358 @@
+from __future__ import annotations
+
+import fnmatch
+import functools
+import logging
+import operator
+import threading
+import types
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Protocol, cast, runtime_checkable
+
+import msgspec
+
+from homodgcat.core.types import UTF8_BOM_BYTES, decode_json_bytes, decode_json_rows, is_ascii_int
+from homodgcat.dialogue import models as dm
+from homodgcat.schemas import models as sm
+from homodgcat.schemas.helpers import is_active_binoutput_doc, list_binoutput_group_files
+from homodgcat.sources.base import SnapshotReader, read_bytes_batch
+from homodgcat.text.metadata import extract_localization_subtitle_map
+
+logger = logging.getLogger(__name__)
+
+_BINOUTPUT_CHUNK_SIZE = 512
+type _FieldMapKey = tuple[tuple[str, str], ...]
+type _TalkPayload = tuple[int, str | None, tuple[dm.RawDialogNode, ...]]
+
+
+@runtime_checkable
+class _OidSnapshotReader(Protocol):
+    def blob_oid(self, path: str) -> str | None: ...
+
+
+class DialogueBlobCache:
+    __slots__ = ("_buckets", "_lock", "ordinary_talks")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.ordinary_talks: dict[_FieldMapKey, dict[str, _TalkPayload | None]] = {}
+        self._buckets: dict[object, dict[str, object]] = {}
+
+    def bucket[T](self, key: object) -> dict[str, T]:
+        return cast("dict[str, T]", self._buckets.setdefault(key, {}))
+
+    def get_or_load[T](
+        self,
+        reader: SnapshotReader,
+        path: str,
+        cache_key: object,
+        load_fn: Callable[[], T | None],
+        *,
+        cached: bool = True,
+    ) -> T | None:
+        oid = reader.blob_oid(path) if cached and isinstance(reader, _OidSnapshotReader) else None
+        if oid is not None:
+            with self._lock:
+                if (hit := self.bucket(cache_key).get(oid)) is not None:
+                    return cast("T", hit)
+        value = load_fn()
+        if oid is not None and value is not None:
+            with self._lock:
+                self.bucket(cache_key)[oid] = value
+        return value
+
+    def iter_blobs[T](
+        self,
+        reader: SnapshotReader,
+        paths: Sequence[str],
+        cache_key: object,
+        parse_blob: Callable[[str, bytes], tuple[T, bool]],
+        *,
+        ordinary_key: _FieldMapKey | None = None,
+    ) -> Iterator[tuple[str, T]]:
+        with self._lock:
+            target_bucket = (
+                cast("dict[str, T]", self.ordinary_talks.setdefault(ordinary_key, {}))
+                if ordinary_key is not None
+                else self.bucket(cache_key)
+            )
+        return _iter_cached_blobs(reader, paths, target_bucket, self._lock, parse_blob)
+
+
+_OPT_INT_TYPE: object = int | None
+_OPT_STR_TYPE: object = str | None
+_OPT_INT_TUPLE_TYPE: object = tuple[int, ...] | None
+_GET_DECODED_NODE = operator.attrgetter(
+    "node_id",
+    "next_dialogs",
+    "talk_role",
+    "content_hash",
+    "role_name_hash",
+    "title_hash",
+    "talk_show_type",
+    "option_icon",
+)
+_GET_DECODED_ROLE = operator.attrgetter("role_type", "role_id")
+_GET_DECODED_TALK = operator.attrgetter("talk_id", "talk_type", "dialog_list")
+_DIALOG_NODE_SPECS: tuple[tuple[str, object, str], ...] = (
+    ("node_id", _OPT_INT_TYPE, "id"),
+    ("next_dialogs", _OPT_INT_TUPLE_TYPE, "nextDialogs"),
+    ("content_hash", _OPT_INT_TYPE, "talkContentTextMapHash"),
+    ("role_name_hash", _OPT_INT_TYPE, "talkRoleNameTextMapHash"),
+    ("title_hash", _OPT_INT_TYPE, "talkTitleTextMapHash"),
+    ("talk_show_type", _OPT_STR_TYPE, "talkShowType"),
+    ("option_icon", _OPT_STR_TYPE, "optionIcon"),
+)
+
+
+class _TypedDecoder[T](Protocol):
+    def decode(self, buf: bytes) -> T: ...
+
+
+def _define_dynamic_struct(
+    name: str, specs: Sequence[tuple[str, object, str | None]]
+) -> type[msgspec.Struct] | None:
+    fields: list[tuple[str, object, object]] = []
+    namespace: dict[str, object] = {}
+    seen_keys: set[str] = set()
+    for attr_name, field_type, raw_key in specs:
+        if raw_key is None:
+            namespace[attr_name] = None
+        elif raw_key in seen_keys:
+            return None
+        else:
+            seen_keys.add(raw_key)
+            fields.append((attr_name, field_type, msgspec.field(name=raw_key, default=None)))
+    return msgspec.defstruct(name, fields, namespace=namespace or None, frozen=True, gc=False)
+
+
+@functools.lru_cache(maxsize=64)
+def _talk_doc_decoder(
+    field_map_key: _FieldMapKey,
+    talk_id_key: str,
+    talk_type_key: str | None,
+    dialog_list_key: str,
+) -> _TypedDecoder[msgspec.Struct] | None:
+    get_raw_key = dict(field_map_key).get
+    role_key = get_raw_key("dialogList.talkRole")
+    role_struct = (
+        _define_dynamic_struct(
+            "_DecodedTalkRole",
+            (
+                ("role_type", _OPT_STR_TYPE, get_raw_key("dialogList.talkRole.type")),
+                ("role_id", str | int | None, get_raw_key("dialogList.talkRole.id")),
+            ),
+        )
+        if role_key
+        else None
+    )
+    node_specs = [
+        *(
+            (attr_name, field_type, get_raw_key(f"dialogList.{field_key}"))
+            for attr_name, field_type, field_key in _DIALOG_NODE_SPECS
+        ),
+        ("talk_role", operator.or_(role_struct, None) if role_struct else None, role_key),
+    ]
+    if (role_key and not role_struct) or (
+        node_struct := _define_dynamic_struct("_DecodedDialogNode", node_specs)
+    ) is None:
+        return None
+    dialog_list_type = operator.or_(types.GenericAlias(list, (node_struct,)), None)
+    doc_struct = _define_dynamic_struct(
+        "_DecodedTalkDoc",
+        (
+            ("talk_id", _OPT_INT_TYPE, talk_id_key),
+            ("talk_type", _OPT_STR_TYPE, talk_type_key),
+            ("dialog_list", dialog_list_type, dialog_list_key),
+        ),
+    )
+    return (
+        cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
+        if doc_struct
+        else None
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _row_list_decoder(
+    keys: tuple[str, ...], field_types: tuple[object, ...]
+) -> _TypedDecoder[list[msgspec.Struct]] | None:
+    row_struct = _define_dynamic_struct(
+        "_DecodedExcelRow",
+        [
+            (f"col_{idx}", field_type, key)
+            for idx, (field_type, key) in enumerate(zip(field_types, keys, strict=True))
+        ],
+    )
+    if row_struct is None:
+        return None
+    decoder_factory = cast(
+        "Callable[[object], _TypedDecoder[list[msgspec.Struct]]]",
+        msgspec.json.Decoder,
+    )
+    return decoder_factory(types.GenericAlias(list, (row_struct,)))
+
+
+def _decode_typed_rows(
+    raw: bytes,
+    keys: tuple[str, ...],
+    field_types: tuple[object, ...],
+    *,
+    context: str,
+    version_label: str,
+) -> list[tuple[object, ...]]:
+    if (decoder := _row_list_decoder(keys, field_types)) is not None:
+        try:
+            return [
+                msgspec.structs.astuple(row)
+                for row in decoder.decode(raw.removeprefix(UTF8_BOM_BYTES))
+            ]
+        except msgspec.ValidationError:
+            pass
+        except msgspec.DecodeError:
+            decode_json_rows(raw, context=context, version_label=version_label)
+            return []
+    return [
+        tuple(row.get(key) for key in keys)
+        for row in decode_json_rows(raw, context=context, version_label=version_label)
+    ]
+
+
+def _field_map_key(fields: Mapping[str, str]) -> _FieldMapKey:
+    return tuple(sorted(fields.items()))
+
+
+def _as_int(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def _nonzero_int(value: object) -> int | None:
+    return value if type(value) is int and value != 0 else None
+
+
+def _as_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _as_ints(value: object) -> tuple[int, ...]:
+    if type(value) is tuple:
+        return cast("tuple[int, ...]", value)
+    return (
+        tuple(item for item in value if type(item) is int)
+        if isinstance(value, list) and value
+        else ()
+    )
+
+
+def _as_strs(value: object) -> tuple[str, ...]:
+    return (
+        tuple(
+            item if isinstance(item, str) else str(item) if type(item) is int else ""
+            for item in value
+        )
+        if isinstance(value, list) and value
+        else ()
+    )
+
+
+def _field_keys(fields: Mapping[str, str], keys: str) -> tuple[str, ...]:
+    return tuple(fields[key] for key in keys.split())
+
+
+def _iter_cached_blobs[T](
+    reader: SnapshotReader,
+    paths: Sequence[str],
+    group_cache: dict[str, T],
+    cache_lock: threading.Lock,
+    parse_blob: Callable[[str, bytes], tuple[T, bool]],
+) -> Iterator[tuple[str, T]]:
+    if not paths:
+        return
+    if not isinstance(reader, _OidSnapshotReader):
+        for offset in range(0, len(paths), _BINOUTPUT_CHUNK_SIZE):
+            chunk = paths[offset : offset + _BINOUTPUT_CHUNK_SIZE]
+            for path, raw in zip(chunk, read_bytes_batch(reader, chunk), strict=True):
+                yield path, parse_blob(path, raw)[0]
+        return
+    path_oids = [reader.blob_oid(path) for path in paths]
+    resolved: dict[str, T] = {}
+    new_entries: dict[str, T] = {}
+    first_pass: dict[str, T] = {}
+    to_read: list[tuple[str, str | None]] = []
+    scheduled: set[str] = set()
+    with cache_lock:
+        for path, oid in zip(paths, path_oids, strict=True):
+            if oid is None:
+                to_read.append((path, None))
+            elif oid in group_cache:
+                resolved[oid] = group_cache[oid]
+            elif oid not in scheduled:
+                scheduled.add(oid)
+                to_read.append((path, oid))
+    for offset in range(0, len(to_read), _BINOUTPUT_CHUNK_SIZE):
+        pairs = to_read[offset : offset + _BINOUTPUT_CHUNK_SIZE]
+        for (path, oid), raw in zip(
+            pairs, read_bytes_batch(reader, [pair_path for pair_path, _ in pairs]), strict=True
+        ):
+            parsed, cacheable = parse_blob(path, raw)
+            if oid is not None and cacheable:
+                resolved[oid] = new_entries[oid] = parsed
+            else:
+                first_pass[path] = parsed
+    if new_entries:
+        with cache_lock:
+            group_cache.update(new_entries)
+    for path, oid in zip(paths, path_oids, strict=True):
+        yield (
+            path,
+            resolved[oid]
+            if oid is not None and oid in resolved
+            else first_pass[path]
+            if path in first_pass
+            else parse_blob(path, reader.read_bytes(path))[0],
+        )
+
+
+def _extract_dialog_nodes(
+    raw_list: Sequence[object], fields: Mapping[str, str], *, typed: bool = False
+) -> tuple[dm.RawDialogNode, ...]:
+    node_cls = dm.RawDialogNode
+    if typed:
+        nodes: list[dm.RawDialogNode] = []
+        append = nodes.append
+        get_node = _GET_DECODED_NODE
+        get_role = _GET_DECODED_ROLE
+        for item in raw_list:
+            (
+                node_id,
+                next_dialogs,
+                role,
+                content_hash,
+                role_name_hash,
+                title_hash,
+                show_type,
+                option_icon,
+            ) = get_node(item)
+            if type(node_id) is not int:
+                continue
+            role_type, role_id = (
+                get_role(role) if isinstance(role, msgspec.Struct) else (None, None)
+            )
+            append(
+                node_cls(
+                    id=node_id,
+                    next_dialogs=(
+                        cast("tuple[int, ...]", next_dialogs) if type(next_dialogs) is tuple else ()
+                    ),
+                    talk_role_type=role_type if isinstance(role_type, str) and role_type else None,
+                    talk_role_id=(
+                        role_id
+                        if isinstance(role_id, str)
+                        else str(role_id)
+                        if type(role_id) is int
+                        else None
+                    ),
+                    content_hash=content_hash
+                    if type(content_hash) is int and content_hash
+                    else None,
+                    role_name_hash=(
+                        role_name_hash if type(role_name_hash) is int and role_name_hash else None
+                    ),
+                    title_hash=title_hash if type(title_hash) is int and title_hash else None,
+                    talk_show_type=show_type if isinstance(show_type, str) and show_type else None,
+                    option_icon=option_icon
+                    if isinstance(option_icon, str) and option_icon
+                    else None,
+                )
+            )
+        return tuple(nodes)
+    id_key, next_key, *rest_keys = (
+        fields.get(f"dialogList.{key}") for _, _, key in _DIALOG_NODE_SPECS
+    )
+    role_key, role_type_key, role_id_key = (
+        fields.get(f"dialogList.{key}") for key in ("talkRole", "talkRole.type", "talkRole.id")
+    )
+    assert id_key is not None
+    return tuple(
+        node_cls(
+            id=node_id,
+            next_dialogs=_as_ints(item.get(next_key)) if next_key else (),
+            talk_role_type=(
+                _as_str(role.get(role_type_key))
+                if isinstance(role, dict) and role_type_key
+                else None
+            ),
+            talk_role_id=(
+                role_id
+                if isinstance(role_id, str)
+                else str(role_id)
+                if type(role_id) is int
+                else None
+            ),
+            content_hash=_nonzero_int(item.get(rest_keys[0])) if rest_keys[0] else None,
+            role_name_hash=_nonzero_int(item.get(rest_keys[1])) if rest_keys[1] else None,
+            title_hash=_nonzero_int(item.get(rest_keys[2])) if rest_keys[2] else None,
+            talk_show_type=_as_str(item.get(rest_keys[3])) if rest_keys[3] else None,
+            option_icon=_as_str(item.get(rest_keys[4])) if rest_keys[4] else None,
+        )
+        for item in raw_list
+        if isinstance(item, dict) and (node_id := _as_int(item.get(id_key))) is not None
+        for role in (item.get(role_key) if role_key else None,)
+        for role_id in (role.get(role_id_key) if isinstance(role, dict) and role_id_key else None,)
+    )
+
+
+def _extract_talk_excel_links(
+    reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache,
+) -> tuple[dm.RawTalkLink, ...]:
+    excel_files = sorted(
+        path
+        for path in reader.list_files("ExcelBinOutput")
+        if fnmatch.fnmatchcase(path, sm.TALK_EXCEL_TABLE)
+    )
+    if not excel_files:
+        return ()
+    keys = tuple(
+        field_mapping.raw_key(sm.TALK_EXCEL_TABLE, field)
+        for field in ("id", "questId", "initDialog", "loadType")
+    )
+    row_types = (_OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_STR_TYPE)
+
+    def parse_one(path: str, raw: bytes) -> tuple[tuple[dm.RawTalkLink, ...], bool]:
+        return (
+            tuple(
+                dm.RawTalkLink(
+                    talk_id=talk_id,
+                    init_dialog=_nonzero_int(row[2]),
+                    target_id=quest_id,
+                    load_type=_as_str(row[3]),
+                )
+                for row in _decode_typed_rows(
+                    raw, keys, row_types, context=path, version_label=version_label
+                )
+                if (talk_id := _as_int(row[0])) is not None
+                and (quest_id := _nonzero_int(row[1])) is not None
+            ),
+            True,
+        )
+
+    return tuple(
+        talk_link
+        for _, batch in blob_cache.iter_blobs(reader, excel_files, ("talk_excel", keys), parse_one)
+        for talk_link in batch
+    )
+
+
+def _extract_talks(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    source_group: str,
+    version_label: str,
+    blob_cache: DialogueBlobCache,
+    is_coop: bool,
+    paths: Sequence[str] | None = None,
+) -> tuple[dm.RawTalk, ...]:
+    fields = field_mapping.get_fields(source_group)
+    fm_key = _field_map_key(fields)
+    talk_id_key = fields["talkId"]
+    talk_type_key = None if is_coop else fields.get("type")
+    dialog_list_key = fields["dialogList"]
+    decoder = _talk_doc_decoder(fm_key, talk_id_key, talk_type_key, dialog_list_key)
+
+    def parse_blob(path: str, raw: bytes) -> tuple[_TalkPayload | None, bool]:
+        if decoder is not None:
+            try:
+                talk_id, talk_type, dialog_list = _GET_DECODED_TALK(
+                    decoder.decode(raw.removeprefix(UTF8_BOM_BYTES))
+                )
+                if type(talk_id) is not int or not isinstance(dialog_list, list) or not dialog_list:
+                    return None, True
+                nodes = _extract_dialog_nodes(dialog_list, fields, typed=True)
+                return (
+                    ((talk_id, _as_str(talk_type) if talk_type_key else None, nodes), True)
+                    if nodes
+                    else (None, True)
+                )
+            except msgspec.ValidationError:
+                pass
+            except msgspec.DecodeError:
+                decode_json_bytes(raw, context=path, version_label=version_label)
+                return None, False
+        if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
+            return None, False
+        if not isinstance(parsed, dict) or not is_active_binoutput_doc(
+            parsed, source_group, fields
+        ):
+            return None, True
+        talk_id = _as_int(parsed.get(talk_id_key))
+        raw_dialogs = parsed.get(dialog_list_key)
+        nodes = (
+            _extract_dialog_nodes(raw_dialogs, fields)
+            if talk_id is not None and isinstance(raw_dialogs, list)
+            else ()
+        )
+        if not nodes or talk_id is None:
+            return None, True
+        return (talk_id, _as_str(parsed.get(talk_type_key)) if talk_type_key else None, nodes), True
+
+    all_paths = list(
+        paths if paths is not None else list_binoutput_group_files(dialogue_reader, source_group)
+    )
+    sub_ids = {
+        path: int(parts[0])
+        for path in (all_paths if is_coop else ())
+        if len(parts := path.rsplit("/", 1)[-1].removesuffix(".json").split("_")) == 2
+        and all(is_ascii_int(part) for part in parts)
+    }
+    target_paths = list(sub_ids) if is_coop else all_paths
+
+    return tuple(
+        dm.RawTalk(
+            talk_id=item[0],
+            source_path=path,
+            talk_type="COOP" if is_coop else item[1],
+            coop_sub_id=sub_ids[path] if is_coop else None,
+            dialog_list=item[2],
+        )
+        for path, item in blob_cache.iter_blobs(
+            dialogue_reader,
+            target_paths,
+            ("coop", fm_key),
+            parse_blob,
+            ordinary_key=None if is_coop else fm_key,
+        )
+        if item is not None
+    )
+
+
+def _extract_global_dialog_nodes(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache,
+) -> tuple[dm.RawDialogNode, ...]:
+    if not dialogue_reader.has_file(sm.GLOBAL_DIALOG_PATH):
+        return ()
+    fields = field_mapping.get_fields(sm.BINOUTPUT_TALK_GROUP)
+    global_path = sm.GLOBAL_DIALOG_PATH
+
+    def _load() -> tuple[dm.RawDialogNode, ...] | None:
+        parsed = decode_json_bytes(
+            dialogue_reader.read_bytes(global_path),
+            context=global_path,
+            version_label=version_label,
+        )
+        if not isinstance(parsed, dict):
+            return None
+        raw_dialogs = parsed.get(fields["dialogList"])
+        return (
+            _extract_dialog_nodes(raw_dialogs, fields)
+            if isinstance(raw_dialogs, list) and raw_dialogs
+            else ()
+        )
+
+    return (
+        blob_cache.get_or_load(
+            dialogue_reader, global_path, ("global_dialog", _field_map_key(fields)), _load
+        )
+        or ()
+    )
+
+
+def _extract_quest_binoutputs(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache,
+) -> dict[int, dm.RawQuestBinOutput]:
+    fields = field_mapping.get_fields(sm.BINOUTPUT_QUEST_GROUP)
+    id_key, subquests_key, talks_key, dialog_list_key = _field_keys(
+        fields, "id subQuests talks dialogList"
+    )
+    sub_id_key, sub_order_key, sub_desc_key, sub_step_key, fc_key, fc_type_key, fc_param_key = (
+        _field_keys(
+            fields,
+            "subQuests.subId subQuests.order subQuests.descTextMapHash "
+            "subQuests.stepDescTextMapHash subQuests.finishCond subQuests.finishCond.type "
+            "subQuests.finishCond.param",
+        )
+    )
+    sub_show_key = fields.get("subQuests.showType")
+    talk_id_key, talk_init_key, talk_next_key, bc_key, bc_comb_key, bc_type_key, bc_param_key = (
+        _field_keys(
+            fields,
+            "talks.id talks.initDialog talks.nextTalks talks.beginCond talks.beginCondComb "
+            "talks.beginCond.type talks.beginCond.param",
+        )
+    )
+
+    def parse_blob(path: str, raw: bytes) -> tuple[dm.RawQuestBinOutput | None, bool]:
+        if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
+            return None, False
+        if (
+            not isinstance(parsed, dict)
+            or not is_active_binoutput_doc(parsed, sm.BINOUTPUT_QUEST_GROUP, fields)
+            or (quest_id := _as_int(parsed.get(id_key))) is None
+        ):
+            return None, True
+        raw_subquests = parsed.get(subquests_key)
+        raw_talks = parsed.get(talks_key)
+        raw_dialogs = parsed.get(dialog_list_key)
+        dialog_nodes = (
+            _extract_dialog_nodes(raw_dialogs, fields)
+            if isinstance(raw_dialogs, list) and raw_dialogs
+            else ()
+        )
+        subquests: list[dm.RawSubquest] = []
+        seen_subs: set[int] = set()
+        had_duplicate = False
+        for raw_sub in raw_subquests if isinstance(raw_subquests, list) else ():
+            if (
+                not isinstance(raw_sub, dict)
+                or (sub_id := _as_int(raw_sub.get(sub_id_key))) is None
+            ):
+                continue
+            if sub_id in seen_subs:
+                had_duplicate = True
+                logger.warning(
+                    "[%s] Duplicate subId %d in quest %d (%s); keeping first",
+                    version_label,
+                    sub_id,
+                    quest_id,
+                    path,
+                )
+                continue
+            seen_subs.add(sub_id)
+            finish_conds = (
+                tuple(
+                    dm.RawFinishCond(type=cond_type, param=_as_ints(cond.get(fc_param_key)))
+                    for cond in raw_fcs
+                    if isinstance(cond, dict) and (cond_type := _as_str(cond.get(fc_type_key)))
+                )
+                if isinstance(raw_fcs := raw_sub.get(fc_key), list)
+                else ()
+            )
+            subquests.append(
+                dm.RawSubquest(
+                    sub_id=sub_id,
+                    order=_as_int(raw_sub.get(sub_order_key)) or 0,
+                    desc_hash=_nonzero_int(raw_sub.get(sub_desc_key)),
+                    step_desc_hash=_nonzero_int(raw_sub.get(sub_step_key)),
+                    show_type=_as_str(raw_sub.get(sub_show_key)) if sub_show_key else None,
+                    finish_conds=finish_conds,
+                )
+            )
+        quest_talks = tuple(
+            dm.RawQuestTalkLink(
+                talk_id=talk_id,
+                init_dialog=_nonzero_int(raw_talk.get(talk_init_key)),
+                next_talks=_as_ints(raw_talk.get(talk_next_key)),
+                begin_conds=(
+                    tuple(
+                        dm.RawBeginCond(type=cond_type, param=_as_strs(cond.get(bc_param_key)))
+                        for cond in raw_bcs
+                        if isinstance(cond, dict) and (cond_type := _as_str(cond.get(bc_type_key)))
+                    )
+                    if isinstance(raw_bcs := raw_talk.get(bc_key), list)
+                    else ()
+                ),
+                begin_cond_comb=_as_str(raw_talk.get(bc_comb_key)),
+            )
+            for raw_talk in (raw_talks if isinstance(raw_talks, list) else ())
+            if isinstance(raw_talk, dict)
+            and (talk_id := _as_int(raw_talk.get(talk_id_key))) is not None
+        )
+        return (
+            dm.RawQuestBinOutput(
+                id=quest_id,
+                subquests=tuple(subquests),
+                talks=quest_talks,
+                dialog_list=dialog_nodes,
+            ),
+            not had_duplicate,
+        )
+
+    quest_binoutputs: dict[int, dm.RawQuestBinOutput] = {}
+    quest_files = list_binoutput_group_files(dialogue_reader, sm.BINOUTPUT_QUEST_GROUP)
+    for path, quest_binoutput in blob_cache.iter_blobs(
+        dialogue_reader, quest_files, ("quests", _field_map_key(fields)), parse_blob
+    ):
+        if quest_binoutput is None:
+            continue
+        if quest_binoutput.id in quest_binoutputs:
+            logger.warning(
+                "[%s] Duplicate quest id %d in %s; keeping earlier definition",
+                version_label,
+                quest_binoutput.id,
+                path,
+            )
+        else:
+            quest_binoutputs[quest_binoutput.id] = quest_binoutput
+    return quest_binoutputs
+
+
+def _extract_group_links(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    source_group: str,
+    doc_target_field: str | None,
+    item_target_field: str | None,
+    blob_cache: DialogueBlobCache,
+    version_label: str,
+) -> tuple[dm.RawTalkLink, ...]:
+    fields = field_mapping.get_fields(source_group)
+    doc_target_key = fields[doc_target_field] if doc_target_field else None
+    item_target_key = fields[item_target_field] if item_target_field else None
+    talks_key, talk_id_key, init_key = (
+        fields["talks"],
+        fields["talks.id"],
+        fields["talks.initDialog"],
+    )
+
+    def parse_blob(path: str, raw: bytes) -> tuple[tuple[dm.RawTalkLink, ...], bool]:
+        if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
+            return (), False
+        if not isinstance(parsed, dict) or not is_active_binoutput_doc(
+            parsed, source_group, fields
+        ):
+            return (), True
+        doc_target_id = _nonzero_int(parsed.get(doc_target_key)) if doc_target_key else None
+        if (doc_target_key and doc_target_id is None) or not isinstance(
+            raw_talks := parsed.get(talks_key), list
+        ):
+            return (), True
+        return (
+            tuple(
+                dm.RawTalkLink(
+                    talk_id=talk_id,
+                    init_dialog=_nonzero_int(raw_talk.get(init_key)),
+                    target_id=target_id,
+                )
+                for raw_talk in raw_talks
+                if isinstance(raw_talk, dict)
+                and (talk_id := _as_int(raw_talk.get(talk_id_key))) is not None
+                and (
+                    target_id := doc_target_id
+                    if doc_target_key
+                    else (_nonzero_int(raw_talk.get(item_target_key)) if item_target_key else None)
+                )
+                is not None
+            ),
+            True,
+        )
+
+    files = list_binoutput_group_files(dialogue_reader, source_group)
+    blobs = blob_cache.iter_blobs(
+        dialogue_reader, files, ("group", source_group, _field_map_key(fields)), parse_blob
+    )
+    return tuple(talk_link for _, doc_links in blobs for talk_link in doc_links)
+
+
+def _extract_codex_quests(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache,
+) -> dict[int, dm.RawCodexQuest]:
+    if sm.BINOUTPUT_CODEX_QUEST_GROUP not in field_mapping.sources:
+        return {}
+    fields = field_mapping.get_fields(sm.BINOUTPUT_CODEX_QUEST_GROUP)
+    main_quest_key, subquests_key, title_dict_key, title_text_key, items_key = _field_keys(
+        fields,
+        "mainQuestId subQuests subQuests.subQuestTitle subQuests.subQuestTitle.textId "
+        "subQuests.items",
+    )
+    item_id_key, next_item_key, dialogs_key = _field_keys(
+        fields,
+        "subQuests.items.itemId subQuests.items.nextItemId subQuests.items.dialogs",
+    )
+    next_list_key = fields.get("subQuests.items.nextItemIdList")
+    cutscene_key = fields.get("subQuests.items.cutsceneIndex")
+    sound_id_key, dialog_text_dict_key, dialog_text_id_key = _field_keys(
+        fields,
+        "subQuests.items.dialogs.soundId subQuests.items.dialogs.text "
+        "subQuests.items.dialogs.text.textId",
+    )
+    sound_type_key = fields.get("subQuests.items.dialogs.soundType")
+    dialog_next_key = fields.get("subQuests.items.dialogs.nextItemId")
+
+    def parse_blob(path: str, raw: bytes) -> tuple[dm.RawCodexQuest | None, bool]:
+        if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
+            return None, False
+        if (
+            not isinstance(parsed, dict)
+            or not is_active_binoutput_doc(parsed, sm.BINOUTPUT_CODEX_QUEST_GROUP, fields)
+            or (quest_id := _as_int(parsed.get(main_quest_key))) is None
+        ):
+            return None, True
+        raw_subquests = parsed.get(subquests_key)
+        subquests: list[dm.RawCodexSubquest] = []
+        for raw_sub in raw_subquests if isinstance(raw_subquests, list) else ():
+            if not isinstance(raw_sub, dict):
+                continue
+            title_dict = raw_sub.get(title_dict_key)
+            title_hash = (
+                _nonzero_int(title_dict.get(title_text_key))
+                if isinstance(title_dict, dict)
+                else None
+            )
+            items: list[dm.RawCodexItem] = []
+            for raw_item in (
+                raw_items if isinstance(raw_items := raw_sub.get(items_key), list) else ()
+            ):
+                if (
+                    not isinstance(raw_item, dict)
+                    or (item_id := _as_int(raw_item.get(item_id_key))) is None
+                ):
+                    continue
+                next_ids: list[int] = []
+                if (single_next := _nonzero_int(raw_item.get(next_item_key))) is not None:
+                    next_ids.append(single_next)
+                if next_list_key:
+                    for nxt in _as_ints(raw_item.get(next_list_key)):
+                        if nxt != 0 and nxt not in next_ids:
+                            next_ids.append(nxt)
+                dialogs: list[dm.RawCodexDialog] = []
+                for raw_dlg in (
+                    raw_dlgs if isinstance(raw_dlgs := raw_item.get(dialogs_key), list) else ()
+                ):
+                    if (
+                        not isinstance(raw_dlg, dict)
+                        or (sound_id := _nonzero_int(raw_dlg.get(sound_id_key))) is None
+                    ):
+                        continue
+                    dlg_text = raw_dlg.get(dialog_text_dict_key)
+                    content_hash = (
+                        _nonzero_int(dlg_text.get(dialog_text_id_key))
+                        if isinstance(dlg_text, dict)
+                        else None
+                    )
+                    dlg_next = (
+                        _nonzero_int(raw_dlg.get(dialog_next_key)) if dialog_next_key else None
+                    )
+                    if dlg_next is not None and dlg_next not in next_ids:
+                        next_ids.append(dlg_next)
+                    is_rem = bool(
+                        sound_type_key and _as_str(raw_dlg.get(sound_type_key)) == "Reminder"
+                    )
+                    dialogs.append(
+                        dm.RawCodexDialog(
+                            sound_id=sound_id,
+                            is_reminder=is_rem,
+                            content_hash=content_hash,
+                        )
+                    )
+                items.append(
+                    dm.RawCodexItem(
+                        item_id=item_id,
+                        next_item_ids=tuple(next_ids),
+                        cutscene_index=(
+                            _nonzero_int(raw_item.get(cutscene_key)) if cutscene_key else None
+                        ),
+                        dialogs=tuple(dialogs),
+                    )
+                )
+            subquests.append(dm.RawCodexSubquest(title_hash=title_hash, items=tuple(items)))
+        return dm.RawCodexQuest(quest_id=quest_id, subquests=tuple(subquests)), True
+
+    codex_quests: dict[int, dm.RawCodexQuest] = {}
+    files = list_binoutput_group_files(dialogue_reader, sm.BINOUTPUT_CODEX_QUEST_GROUP)
+    for _, codex_quest in blob_cache.iter_blobs(
+        dialogue_reader, files, ("codex_quests", _field_map_key(fields)), parse_blob
+    ):
+        if codex_quest is not None and codex_quest.quest_id not in codex_quests:
+            codex_quests[codex_quest.quest_id] = codex_quest
+    return codex_quests
+
+
+def _extract_cutscenes(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache,
+) -> dict[int, dm.RawCutsceneConfig]:
+    if sm.BINOUTPUT_CUTSCENE_GROUP not in field_mapping.sources:
+        return {}
+    fields = field_mapping.get_fields(sm.BINOUTPUT_CUTSCENE_GROUP)
+    normal_key, vc_key, sub_id_key, video_name_key = _field_keys(
+        fields,
+        "normal normal.videoConfig normal.videoConfig.subtitleId normal.videoConfig.videoName",
+    )
+    sub_other_key = fields.get("normal.videoConfig.subtitleIdOther")
+    video_other_key = fields.get("normal.videoConfig.videoNameOther")
+
+    def parse_blob(path: str, raw: bytes) -> tuple[dm.RawCutsceneConfig | None, bool]:
+        stem = path.rsplit("/", 1)[-1].removesuffix(".json")
+        if not is_ascii_int(stem):
+            return None, True
+        if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
+            return None, False
+        if not isinstance(parsed, dict) or not is_active_binoutput_doc(
+            parsed, sm.BINOUTPUT_CUTSCENE_GROUP, fields
+        ):
+            return None, True
+        normal_val = parsed.get(normal_key)
+        if not isinstance(normal_val, dict) or not isinstance(
+            vc_val := normal_val.get(vc_key), dict
+        ):
+            return None, True
+        sub_ids: list[int] = []
+        for key in (sub_id_key, sub_other_key):
+            if key and (sid := _nonzero_int(vc_val.get(key))) is not None and sid not in sub_ids:
+                sub_ids.append(sid)
+        stems: list[str] = []
+        for key in (video_name_key, video_other_key):
+            if key and (raw_name := _as_str(vc_val.get(key))):
+                vstem = raw_name.rsplit("/", 1)[-1]
+                if vstem.lower().endswith(".usm"):
+                    vstem = vstem[:-4]
+                if vstem and vstem not in stems:
+                    stems.append(vstem)
+        if not sub_ids and not stems:
+            return None, True
+        return (
+            dm.RawCutsceneConfig(
+                cutscene_id=int(stem), subtitle_ids=tuple(sub_ids), video_stems=tuple(stems)
+            ),
+            True,
+        )
+
+    cutscenes: dict[int, dm.RawCutsceneConfig] = {}
+    files = list_binoutput_group_files(dialogue_reader, sm.BINOUTPUT_CUTSCENE_GROUP)
+    for _, cfg in blob_cache.iter_blobs(
+        dialogue_reader, files, ("cutscenes", _field_map_key(fields)), parse_blob
+    ):
+        if cfg is not None and cfg.cutscene_id not in cutscenes:
+            cutscenes[cfg.cutscene_id] = cfg
+    return cutscenes
+
+
+class RawExcelTables(msgspec.Struct, kw_only=True, frozen=True):
+    npcs: dict[int, dm.RawNpc]
+    gadgets: dict[int, dm.RawGadget]
+    quests: dict[int, dm.RawQuest]
+    chapters: dict[int, dm.RawChapter]
+    activities: dict[int, dm.RawActivity]
+    activity_quests: tuple[dm.RawActivityQuest, ...]
+    anecdotes: dict[int, dm.RawAnecdote]
+    reminders: tuple[dm.RawReminder, ...]
+    quest_codex: tuple[dm.RawQuestCodexEntry, ...] = ()
+    localization_subtitles: dict[int, str] = msgspec.field(default_factory=dict)
+    talk_excel_links: tuple[dm.RawTalkLink, ...]
+
+
+class RawNonOrdinaryBinOutput(msgspec.Struct, kw_only=True, frozen=True):
+    coop_talks: tuple[dm.RawTalk, ...]
+    quest_binoutputs: dict[int, dm.RawQuestBinOutput]
+    codex_quests: dict[int, dm.RawCodexQuest] = msgspec.field(default_factory=dict)
+    cutscenes: dict[int, dm.RawCutsceneConfig] = msgspec.field(default_factory=dict)
+    global_dialog_nodes: tuple[dm.RawDialogNode, ...]
+    activity_group_links: tuple[dm.RawTalkLink, ...]
+    gadget_group_links: tuple[dm.RawTalkLink, ...]
+    storyboard_group_links: tuple[dm.RawTalkLink, ...]
+
+
+def assemble_raw_dialogue_snapshot(
+    version_label: str,
+    excel: RawExcelTables,
+    ordinary_talks: tuple[dm.RawTalk, ...],
+    other: RawNonOrdinaryBinOutput,
+) -> dm.RawDialogueSnapshot:
+    loc_subs = excel.localization_subtitles
+    cutscene_subtitles: dict[int, dm.RawCutsceneSubtitle] = {}
+    for cs_id, cfg in other.cutscenes.items():
+        resolved_keys: list[str] = []
+        for sid in cfg.subtitle_ids:
+            if (key := loc_subs.get(sid)) is not None and key not in resolved_keys:
+                resolved_keys.append(key)
+        if not resolved_keys:
+            for vstem in cfg.video_stems:
+                if vstem not in resolved_keys:
+                    resolved_keys.append(vstem)
+        if resolved_keys:
+            cutscene_subtitles[cs_id] = dm.RawCutsceneSubtitle(
+                cutscene_id=cs_id, subtitle_keys=tuple(resolved_keys)
+            )
+    return dm.RawDialogueSnapshot(
+        version=version_label,
+        npcs=excel.npcs,
+        gadgets=excel.gadgets,
+        quests=excel.quests,
+        chapters=excel.chapters,
+        activities=excel.activities,
+        activity_quests=excel.activity_quests,
+        anecdotes=excel.anecdotes,
+        reminders=excel.reminders,
+        quest_codex=excel.quest_codex,
+        ordinary_talks=ordinary_talks,
+        coop_talks=other.coop_talks,
+        quest_binoutputs=other.quest_binoutputs,
+        codex_quests=other.codex_quests,
+        cutscene_subtitles=cutscene_subtitles,
+        global_dialog_nodes=other.global_dialog_nodes,
+        activity_group_links=other.activity_group_links,
+        gadget_group_links=other.gadget_group_links,
+        storyboard_group_links=other.storyboard_group_links,
+        talk_excel_links=excel.talk_excel_links,
+    )
+
+
+def extract_ordinary_talks_subset(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    paths: Sequence[str],
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache | None = None,
+) -> tuple[dm.RawTalk, ...]:
+    cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+    return _extract_talks(
+        dialogue_reader,
+        field_mapping,
+        source_group=sm.BINOUTPUT_TALK_GROUP,
+        version_label=version_label,
+        blob_cache=cache,
+        is_coop=False,
+        paths=paths,
+    )
+
+
+def extract_excel_tables(
+    primary_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    include_speaker_tables: bool = True,
+    blob_cache: DialogueBlobCache | None = None,
+    for_baseline: bool = False,
+) -> RawExcelTables:
+    cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+
+    def load_table[OutT](
+        table_path: str,
+        field_names: str,
+        field_types: tuple[object, ...],
+        parse_rows: Callable[[Sequence[tuple[object, ...]]], OutT],
+        empty: OutT,
+        *,
+        cached: bool = True,
+    ) -> OutT:
+        keys = tuple(field_mapping.raw_key(table_path, name) for name in field_names.split())
+
+        def _load() -> OutT | None:
+            try:
+                raw = primary_reader.read_bytes(table_path)
+            except FileNotFoundError, KeyError:
+                logger.warning("[%s] Missing Excel file %s; skipping", version_label, table_path)
+                return None
+            return parse_rows(
+                _decode_typed_rows(
+                    raw, keys, field_types, context=table_path, version_label=version_label
+                )
+            )
+
+        loaded = cache.get_or_load(
+            primary_reader, table_path, ("excel", table_path, keys), _load, cached=cached
+        )
+        return empty if loaded is None else loaded
+
+    def load_by_id[T](
+        table_path: str,
+        field_names: str,
+        field_types: tuple[object, ...],
+        build_row: Callable[[int, tuple[object, ...]], T],
+        *,
+        cached: bool = True,
+    ) -> dict[int, T]:
+        return load_table(
+            table_path,
+            field_names,
+            field_types,
+            lambda rows: {
+                row_id: build_row(row_id, row)
+                for row in rows
+                if (row_id := _as_int(row[0])) is not None
+            },
+            {},
+            cached=cached,
+        )
+
+    def load_id_and_name[T](
+        table_path: str,
+        id_field: str,
+        build_row: Callable[[int, int | None], T],
+        *,
+        cached: bool = True,
+    ) -> dict[int, T]:
+        return load_by_id(
+            table_path,
+            f"{id_field} nameTextMapHash",
+            (_OPT_INT_TYPE, _OPT_INT_TYPE),
+            lambda row_id, row: build_row(row_id, _nonzero_int(row[1])),
+            cached=cached,
+        )
+
+    chapter_fields = field_mapping.get_fields(sm.CHAPTER_TABLE)
+    chapter_has_group = "groupId" in chapter_fields
+    chapter_has_img = "chapterImageTitleTextMapHash" in chapter_fields
+    chapter_field_names = (
+        "id beginQuestId endQuestId style chapterTitleTextMapHash chapterNumTextMapHash"
+    )
+    chapter_field_types: list[object] = [
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_STR_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+    ]
+    if chapter_has_group:
+        chapter_field_names += " groupId"
+        chapter_field_types.append(_OPT_INT_TYPE)
+    if chapter_has_img:
+        chapter_field_names += " chapterImageTitleTextMapHash"
+        chapter_field_types.append(_OPT_INT_TYPE)
+
+    def _build_chapter(chapter_id: int, row: tuple[object, ...]) -> dm.RawChapter:
+        idx = 6
+        group_id = _nonzero_int(row[idx]) if chapter_has_group else None
+        if chapter_has_group:
+            idx += 1
+        img_hash = _nonzero_int(row[idx]) if chapter_has_img else None
+        return dm.RawChapter(
+            id=chapter_id,
+            begin_quest_id=_nonzero_int(row[1]),
+            end_quest_id=_nonzero_int(row[2]),
+            style=_as_str(row[3]),
+            group_id=group_id,
+            image_title_hash=img_hash,
+            title_hash=_nonzero_int(row[4]),
+            num_hash=_nonzero_int(row[5]),
+        )
+
+    quest_fields = field_mapping.get_fields(sm.MAIN_QUEST_TABLE)
+    quest_has_suggest = "suggestTrackMainQuestList" in quest_fields
+    quest_field_names = (
+        "id chapterId series type mainQuestTag activityId titleTextMapHash descTextMapHash"
+        + (" suggestTrackMainQuestList" if quest_has_suggest else "")
+    )
+    quest_field_types: tuple[object, ...] = (
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_STR_TYPE,
+        _OPT_STR_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        *(() if not quest_has_suggest else (_OPT_INT_TUPLE_TYPE,)),
+    )
+
+    return RawExcelTables(
+        npcs=load_id_and_name(
+            sm.NPC_TABLE,
+            "id",
+            lambda npc_id, name_hash: dm.RawNpc(id=npc_id, name_hash=name_hash),
+            cached=False,
+        )
+        if include_speaker_tables
+        else {},
+        gadgets=load_id_and_name(
+            sm.GADGET_TABLE,
+            "id",
+            lambda gadget_id, name_hash: dm.RawGadget(id=gadget_id, name_hash=name_hash),
+            cached=False,
+        )
+        if include_speaker_tables
+        else {},
+        quests=load_by_id(
+            sm.MAIN_QUEST_TABLE,
+            quest_field_names,
+            quest_field_types,
+            lambda quest_id, row: dm.RawQuest(
+                id=quest_id,
+                chapter_id=_nonzero_int(row[1]),
+                series=_nonzero_int(row[2]),
+                quest_type=_as_str(row[3]),
+                quest_tag=_as_str(row[4]),
+                activity_id=_nonzero_int(row[5]),
+                suggest_track_quests=_as_ints(row[8]) if quest_has_suggest else (),
+                title_hash=_nonzero_int(row[6]),
+                desc_hash=_nonzero_int(row[7]),
+            ),
+        ),
+        chapters=load_by_id(
+            sm.CHAPTER_TABLE,
+            chapter_field_names,
+            tuple(chapter_field_types),
+            _build_chapter,
+        ),
+        activities=load_id_and_name(
+            sm.NEW_ACTIVITY_TABLE,
+            "activityId",
+            lambda activity_id, name_hash: dm.RawActivity(
+                activity_id=activity_id, name_hash=name_hash
+            ),
+        ),
+        activity_quests=()
+        if for_baseline
+        else load_table(
+            sm.NEW_ACTIVITY_MAIN_QUEST_TABLE,
+            "activityType questIdList",
+            (_OPT_INT_TYPE, _OPT_INT_TUPLE_TYPE),
+            lambda rows: tuple(
+                dm.RawActivityQuest(activity_id=activity_id, quest_ids=quest_ids)
+                for row in rows
+                if (activity_id := _nonzero_int(row[0])) is not None
+                and (quest_ids := _as_ints(row[1]))
+            ),
+            (),
+        ),
+        anecdotes=load_by_id(
+            sm.ANECDOTE_TABLE,
+            "id storyboardIds titleTextMapHash descTextMapHash",
+            (_OPT_INT_TYPE, _OPT_INT_TUPLE_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE),
+            lambda anecdote_id, row: dm.RawAnecdote(
+                id=anecdote_id,
+                storyboard_ids=_as_ints(row[1]),
+                title_hash=_nonzero_int(row[2]),
+                desc_hash=_nonzero_int(row[3]),
+            ),
+        ),
+        reminders=load_table(
+            sm.REMINDER_TABLE,
+            "id nextReminderId speakerTextMapHash contentTextMapHash",
+            (_OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE),
+            lambda rows: tuple(
+                dm.RawReminder(
+                    id=reminder_id,
+                    next_reminder_id=_nonzero_int(row[1]),
+                    speaker_hash=_nonzero_int(row[2]),
+                    content_hash=_nonzero_int(row[3]),
+                )
+                for row in rows
+                if (reminder_id := _as_int(row[0])) is not None
+            ),
+            (),
+        ),
+        quest_codex=(
+            load_table(
+                sm.QUEST_CODEX_TABLE,
+                "chapterId parentQuestId sortOrder",
+                (_OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE),
+                lambda rows: tuple(
+                    dm.RawQuestCodexEntry(
+                        chapter_id=cid,
+                        quest_id=qid,
+                        sort_order=sort_ord,
+                    )
+                    for row in rows
+                    if (cid := _nonzero_int(row[0])) is not None
+                    and (qid := _nonzero_int(row[1])) is not None
+                    and (sort_ord := _as_int(row[2])) is not None
+                ),
+                (),
+            )
+            if sm.QUEST_CODEX_TABLE in field_mapping.sources
+            else ()
+        ),
+        localization_subtitles=(
+            extract_localization_subtitle_map(primary_reader, field_mapping)
+            if not for_baseline and sm.LOCALIZATION_TABLE in field_mapping.sources
+            else {}
+        ),
+        talk_excel_links=_extract_talk_excel_links(
+            primary_reader, field_mapping, version_label=version_label, blob_cache=cache
+        ),
+    )
+
+
+def extract_non_ordinary_binoutput(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache | None = None,
+) -> RawNonOrdinaryBinOutput:
+    cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+
+    def group_links(
+        source_group: str, doc_field: str | None, item_field: str | None
+    ) -> tuple[dm.RawTalkLink, ...]:
+        return _extract_group_links(
+            dialogue_reader,
+            field_mapping,
+            source_group,
+            doc_field,
+            item_field,
+            cache,
+            version_label,
+        )
+
+    return RawNonOrdinaryBinOutput(
+        coop_talks=_extract_talks(
+            dialogue_reader,
+            field_mapping,
+            source_group=sm.BINOUTPUT_TALK_COOP_GROUP,
+            version_label=version_label,
+            blob_cache=cache,
+            is_coop=True,
+        ),
+        quest_binoutputs=_extract_quest_binoutputs(
+            dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
+        ),
+        codex_quests=_extract_codex_quests(
+            dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
+        ),
+        cutscenes=_extract_cutscenes(
+            dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
+        ),
+        global_dialog_nodes=_extract_global_dialog_nodes(
+            dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
+        ),
+        activity_group_links=group_links(sm.BINOUTPUT_ACTIVITY_GROUP, "activityId", None),
+        gadget_group_links=group_links(sm.BINOUTPUT_GADGET_GROUP, None, "talks.questId"),
+        storyboard_group_links=group_links(sm.BINOUTPUT_STORYBOARD_GROUP, "groupId", None),
+    )
+
+
+def extract_raw_dialogue_snapshot(
+    primary_reader: SnapshotReader,
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    include_speaker_tables: bool = True,
+    blob_cache: DialogueBlobCache | None = None,
+) -> dm.RawDialogueSnapshot:
+    cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+    return assemble_raw_dialogue_snapshot(
+        version_label,
+        extract_excel_tables(
+            primary_reader,
+            field_mapping,
+            version_label=version_label,
+            include_speaker_tables=include_speaker_tables,
+            blob_cache=cache,
+        ),
+        _extract_talks(
+            dialogue_reader,
+            field_mapping,
+            source_group=sm.BINOUTPUT_TALK_GROUP,
+            version_label=version_label,
+            blob_cache=cache,
+            is_coop=False,
+        ),
+        extract_non_ordinary_binoutput(
+            dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
+        ),
+    )

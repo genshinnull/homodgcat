@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+from homodgcat.bundle.models import ChangelogEntryRow
+from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
+from homodgcat.core.types import CHANNELS, LOCALES, TEXT_SOURCES, Channel, Locale, TextSource
+
+type SnapshotDocMap = Mapping[tuple[Locale, TextSource], Mapping[str, int]]
+
+
+def build_channel_changelog(
+    *,
+    channel: Channel,
+    base_snapshot: SnapshotDocMap,
+    target_snapshot: SnapshotDocMap,
+    distinct_text_by_doc_id: Mapping[int, str] | None = None,
+    locales: tuple[Locale, ...] = LOCALES,
+) -> list[ChangelogEntryRow]:
+    entries: list[ChangelogEntryRow] = []
+    for locale in locales:
+        diff_cache: dict[tuple[int, int], str] = {}
+        for text_source in TEXT_SOURCES:
+            base_keys = base_snapshot.get((locale, text_source), {})
+            target_keys = target_snapshot.get((locale, text_source), {})
+            for text_key in sorted(
+                key for key, doc_id in target_keys.items() if base_keys.get(key) != doc_id
+            ):
+                new_doc_id = target_keys[text_key]
+                old_doc_id = base_keys.get(text_key)
+                diff_json = ""
+                if old_doc_id is not None and distinct_text_by_doc_id is not None:
+                    pair_key = (old_doc_id, new_doc_id)
+                    if pair_key not in diff_cache:
+                        old_text = distinct_text_by_doc_id.get(old_doc_id)
+                        new_text = distinct_text_by_doc_id.get(new_doc_id)
+                        diff_cache[pair_key] = (
+                            encode_diff_json(compute_diff_blocks(old_text, new_text, locale=locale))
+                            if old_text is not None and new_text is not None
+                            else ""
+                        )
+                    diff_json = diff_cache[pair_key]
+                entries.append(
+                    ChangelogEntryRow(
+                        channel=channel,
+                        locale=locale,
+                        text_source=text_source,
+                        text_key=text_key,
+                        change_kind="added" if old_doc_id is None else "modified",
+                        old_doc_id=old_doc_id,
+                        new_doc_id=new_doc_id,
+                        diff_json=diff_json,
+                    )
+                )
+    return entries
+
+
+def build_changelogs(
+    *,
+    captured_snapshots: Mapping[int, SnapshotDocMap],
+    latest_rel_code: int | None,
+    previous_rel_code: int | None,
+    latest_beta_code: int | None,
+    previous_beta_base_code: int | None,
+    distinct_text_by_doc_id: Mapping[int, str] | None = None,
+) -> list[ChangelogEntryRow]:
+    entries: list[ChangelogEntryRow] = []
+    for channel, base_code, target_code in zip(
+        CHANNELS,
+        (previous_rel_code, previous_beta_base_code),
+        (latest_rel_code, latest_beta_code),
+        strict=True,
+    ):
+        if (
+            base_code is not None
+            and target_code is not None
+            and (base_snapshot := captured_snapshots.get(base_code)) is not None
+            and (target_snapshot := captured_snapshots.get(target_code)) is not None
+        ):
+            entries.extend(
+                build_channel_changelog(
+                    channel=channel,
+                    base_snapshot=base_snapshot,
+                    target_snapshot=target_snapshot,
+                    distinct_text_by_doc_id=distinct_text_by_doc_id,
+                )
+            )
+    return entries

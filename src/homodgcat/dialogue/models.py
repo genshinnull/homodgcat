@@ -1,0 +1,406 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import msgspec
+
+from homodgcat.bundle.models import SpeakerVariantCount
+from homodgcat.config.models import SourceKind
+from homodgcat.core import types as ct
+
+TALK_TYPE_SORT_ORDER: dict[str, int] = {
+    "FREE": 1,
+    "NARRATOR": 2,
+    "GADGET": 3,
+    "BLOSSOM": 4,
+    "SCENERY": 5,
+    "COOP": 6,
+    "OTHER": 99,
+}
+
+
+class RawBeginCond(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    type: str
+    param: tuple[str, ...] = ()
+
+
+class RawFinishCond(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    type: str
+    param: tuple[int, ...] = ()
+
+
+class RawNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    name_hash: int | None = None
+
+
+class RawGadget(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    name_hash: int | None = None
+
+
+class RawQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    chapter_id: int | None = None
+    series: int | None = None
+    quest_type: str | None = None
+    quest_tag: str | None = None
+    activity_id: int | None = None
+    suggest_track_quests: tuple[int, ...] = ()
+    title_hash: int | None = None
+    desc_hash: int | None = None
+
+
+class RawChapter(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    begin_quest_id: int | None = None
+    end_quest_id: int | None = None
+    style: str | None = None
+    group_id: int | None = None
+    image_title_hash: int | None = None
+    title_hash: int | None = None
+    num_hash: int | None = None
+
+
+class RawActivity(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    activity_id: int
+    name_hash: int | None = None
+
+
+class RawActivityQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    activity_id: int
+    quest_ids: tuple[int, ...] = ()
+
+
+class RawAnecdote(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    storyboard_ids: tuple[int, ...] = ()
+    title_hash: int | None = None
+    desc_hash: int | None = None
+
+
+class RawReminder(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    next_reminder_id: int | None = None
+    speaker_hash: int | None = None
+    content_hash: int | None = None
+
+
+class RawDialogNode(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    next_dialogs: tuple[int, ...] = ()
+    talk_role_type: str | None = None
+    talk_role_id: str | None = None
+    content_hash: int | None = None
+    role_name_hash: int | None = None
+    title_hash: int | None = None
+    talk_show_type: str | None = None
+    option_icon: str | None = None
+
+
+class RawTalk(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    talk_id: int
+    source_path: str
+    talk_type: str | None = None
+    coop_sub_id: int | None = None
+    dialog_list: tuple[RawDialogNode, ...] = ()
+
+
+class RawSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    sub_id: int
+    order: int = 0
+    desc_hash: int | None = None
+    step_desc_hash: int | None = None
+    show_type: str | None = None
+    finish_conds: tuple[RawFinishCond, ...] = ()
+
+
+class RawQuestTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    talk_id: int
+    init_dialog: int | None = None
+    next_talks: tuple[int, ...] = ()
+    begin_conds: tuple[RawBeginCond, ...] = ()
+    begin_cond_comb: str | None = None
+
+
+class RawQuestBinOutput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    subquests: tuple[RawSubquest, ...] = ()
+    talks: tuple[RawQuestTalkLink, ...] = ()
+    dialog_list: tuple[RawDialogNode, ...] = ()
+
+
+class RawTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    talk_id: int
+    init_dialog: int | None = None
+    target_id: int | None = None
+    load_type: str | None = None
+
+
+class RawQuestCodexEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    chapter_id: int
+    quest_id: int
+    sort_order: int
+
+
+class RawCodexDialog(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    sound_id: int
+    is_reminder: bool = False
+    content_hash: int | None = None
+
+
+class RawCodexItem(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    item_id: int
+    next_item_ids: tuple[int, ...] = ()
+    cutscene_index: int | None = None
+    dialogs: tuple[RawCodexDialog, ...] = ()
+
+
+class RawCodexSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    title_hash: int | None = None
+    items: tuple[RawCodexItem, ...] = ()
+
+
+class RawCodexQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    quest_id: int
+    subquests: tuple[RawCodexSubquest, ...] = ()
+
+
+class RawCutsceneConfig(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    cutscene_id: int
+    subtitle_ids: tuple[int, ...] = ()
+    video_stems: tuple[str, ...] = ()
+
+
+class RawCutsceneSubtitle(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    cutscene_id: int
+    subtitle_keys: tuple[str, ...] = ()
+
+
+class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
+    version: str
+    npcs: dict[int, RawNpc] = msgspec.field(default_factory=dict)
+    gadgets: dict[int, RawGadget] = msgspec.field(default_factory=dict)
+    quests: dict[int, RawQuest] = msgspec.field(default_factory=dict)
+    chapters: dict[int, RawChapter] = msgspec.field(default_factory=dict)
+    activities: dict[int, RawActivity] = msgspec.field(default_factory=dict)
+    activity_quests: tuple[RawActivityQuest, ...] = ()
+    anecdotes: dict[int, RawAnecdote] = msgspec.field(default_factory=dict)
+    reminders: tuple[RawReminder, ...] = ()
+    quest_codex: tuple[RawQuestCodexEntry, ...] = ()
+    ordinary_talks: tuple[RawTalk, ...] = ()
+    coop_talks: tuple[RawTalk, ...] = ()
+    quest_binoutputs: dict[int, RawQuestBinOutput] = msgspec.field(default_factory=dict)
+    codex_quests: dict[int, RawCodexQuest] = msgspec.field(default_factory=dict)
+    cutscene_subtitles: dict[int, RawCutsceneSubtitle] = msgspec.field(default_factory=dict)
+    global_dialog_nodes: tuple[RawDialogNode, ...] = ()
+    activity_group_links: tuple[RawTalkLink, ...] = ()
+    gadget_group_links: tuple[RawTalkLink, ...] = ()
+    storyboard_group_links: tuple[RawTalkLink, ...] = ()
+    talk_excel_links: tuple[RawTalkLink, ...] = ()
+
+
+class SpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    speaker_id: int
+    name_chs: str
+    name_en: str
+    talk_role_types: tuple[str, ...] = ()
+    talk_role_ids: tuple[int, ...] = ()
+    line_count: int = 0
+    override_line_count: int = 0
+    title_line_count: int = 0
+
+
+class ActivityRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    activity_id: int
+    name_chs: str = ""
+    name_en: str = ""
+
+
+class ActivityLinkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    activity_id: int
+    target_kind: ct.ActivityTargetKind
+    target_id: str
+
+
+class ChapterRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    chapter_id: int
+    quest_family: ct.QuestFamily
+    chapter_style: str | None = None
+    group_id: int | None = None
+    image_title_chs: str = ""
+    image_title_en: str = ""
+    num_chs: str = ""
+    num_en: str = ""
+    title_chs: str = ""
+    title_en: str = ""
+    quest_count: int = 0
+    conversation_count: int = 0
+    line_count: int = 0
+
+
+class DialogueCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    collection_id: str
+    kind: ct.CollectionKind
+    quest_family: ct.QuestFamily | None = None
+    sort_order: int = 0
+    source_id: int | None = None
+    title_chs: str = ""
+    title_en: str = ""
+    desc_chs: str = ""
+    desc_en: str = ""
+    line_count: int = 0
+    conversation_count: int = 0
+
+
+class QuestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    quest_id: int
+    collection_id: str
+    chapter_id: int | None = None
+    chapter_seq_idx: int = 0
+    series: int | None = None
+    quest_tag: str | None = None
+    activity_id: int | None = None
+
+
+class SubquestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    subquest_id: int
+    quest_id: int
+    sub_order: int
+    desc_chs: str = ""
+    desc_en: str = ""
+    step_desc_chs: str = ""
+    step_desc_en: str = ""
+
+
+class QuestSubtitleRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    quest_id: int
+    subquest_id: int | None = None
+    cutscene_id: int
+    subtitle_key: str
+    seq_idx: int = 0
+    doc_id_chs: int | None = None
+    doc_id_en: int | None = None
+
+
+class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    conversation_id: int
+    conv_key: str
+    collection_id: str
+    subquest_id: int | None = None
+    source_kind: ct.ConversationSourceKind
+    link_source: str = ""
+    talk_id: int | None = None
+    talk_type: str | None = None
+    init_dialog_id: int | None = None
+    seq_idx: int = 0
+    line_count: int = 0
+
+
+class DialogueLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    line_id: int
+    conversation_id: int
+    collection_id: str
+    seq_idx: int
+    dialog_node_id: int
+    text_key: str
+    doc_id_chs: int | None = None
+    doc_id_en: int | None = None
+    speaker_id: int | None = None
+    override_speaker_id: int | None = None
+    title_speaker_id: int | None = None
+    talk_role_type: str | None = None
+    talk_role_id: str | None = None
+    is_choice: bool = False
+    next_dialog_ids_json: str = ""
+
+
+class CollectionSpeakerCountRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    collection_id: str
+    speaker_id: int
+    line_count: int
+    override_variants: tuple[SpeakerVariantCount, ...] = ()
+    title_variants: tuple[SpeakerVariantCount, ...] = ()
+
+
+class DialogueChangelogCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    collection_id: str
+    is_new_collection: bool
+    new_line_count: int
+    modified_line_count_chs: int = 0
+    modified_line_count_en: int = 0
+
+
+class DialogueChangelogSpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    collection_id: str
+    speaker_id: int
+    new_line_count: int
+    modified_line_count_chs: int = 0
+    modified_line_count_en: int = 0
+    override_variants: tuple[SpeakerVariantCount, ...] = ()
+    title_variants: tuple[SpeakerVariantCount, ...] = ()
+
+
+type BaselineLineKey = tuple[ct.ConversationSourceKind, int]
+
+
+class DialogueBaselineSnapshot(msgspec.Struct, kw_only=True, frozen=True):
+    version: str
+    bounded_collection_ids: frozenset[str]
+    line_keys: frozenset[BaselineLineKey]
+
+
+class DialogueSnapshotSpec(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    reader_kind: SourceKind
+    path: str
+    commit_sha: str = ""
+    version_label: str
+
+
+class DialogueExtractionState(msgspec.Struct, kw_only=True, frozen=True):
+    raw_latest: RawDialogueSnapshot
+    raw_textmap_chs: dict[str, str]
+    raw_textmap_en: dict[str, str]
+    manual_textmap_chs: dict[str, str]
+    manual_textmap_en: dict[str, str]
+    previous_baseline: DialogueBaselineSnapshot | None = None
+    prebuilt_result: DialogueBuildResult | None = None
+    preassembled_missing_keys: tuple[str, ...] = ()
+
+
+class DialogueBuildResult(msgspec.Struct, kw_only=True, frozen=True):
+    version: str
+    previous_version: str | None = None
+    speakers: list[SpeakerRecord]
+    activities: list[ActivityRecord]
+    activity_links: list[ActivityLinkRecord]
+    chapters: list[ChapterRecord] = msgspec.field(default_factory=list)
+    collections: list[DialogueCollectionRecord]
+    quests: list[QuestRecord]
+    subquests: list[SubquestRecord]
+    quest_subtitles: list[QuestSubtitleRecord] = msgspec.field(default_factory=list)
+    conversations: list[ConversationRecord]
+    dialogue_lines: list[DialogueLineRecord]
+    collection_speaker_counts: list[CollectionSpeakerCountRecord]
+    changelog_collections: list[DialogueChangelogCollectionRecord]
+    changelog_speakers: list[DialogueChangelogSpeakerRecord]
+    changelog_new_line_ids: tuple[int, ...] = ()
+
+
+def iter_raw_dialog_nodes(raw: RawDialogueSnapshot) -> Iterator[RawDialogNode]:
+    for talk in raw.ordinary_talks:
+        yield from talk.dialog_list
+    for talk in raw.coop_talks:
+        yield from talk.dialog_list
+    for quest_binoutput in raw.quest_binoutputs.values():
+        yield from quest_binoutput.dialog_list
+    yield from raw.global_dialog_nodes
+
+
+def iter_raw_content_hashes(raw: RawDialogueSnapshot) -> Iterator[int]:
+    for node in iter_raw_dialog_nodes(raw):
+        if node.content_hash:
+            yield node.content_hash
+    for reminder in raw.reminders:
+        if reminder.content_hash:
+            yield reminder.content_hash

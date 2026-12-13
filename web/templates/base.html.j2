@@ -1,0 +1,54 @@
+{% set meta = request.state.get("page_meta") %}
+{% set page_title = meta.title if meta else default_site_title() %}
+{% set page_description = meta.description if meta else default_site_description() %}
+{% set og_type = meta.og_type if meta else "website" %}
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="icon" href="{{ static_asset_url('favicon.ico') }}" sizes="16x16 24x24 32x32 48x48" />
+    <link rel="icon" type="image/png" sizes="192x192" href="{{ static_asset_url('favicon.png') }}" />
+    <link
+      rel="apple-touch-icon"
+      sizes="180x180"
+      href="{{ static_asset_url('apple-touch-icon.png') }}"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        const stored = localStorage.getItem("color-scheme");
+        if (stored === "light" || stored === "dark") {
+          document.querySelector('meta[name="color-scheme"]').content = stored;
+        }
+      } catch {}
+    </script>
+    <title>{{ page_title }}</title>
+    <meta name="description" content="{{ page_description }}" />
+    <meta property="og:title" content="{{ page_title }}" />
+    <meta property="og:description" content="{{ page_description }}" />
+    <meta property="og:type" content="{{ og_type }}" />
+    {{ vite_hmr() }}
+    {{ vite_asset('src/main.ts') }}
+  </head>
+  <body class="bg-background text-foreground antialiased">
+    <div id="app"></div>
+    <noscript>
+      <div class="mx-auto max-w-3xl px-4 py-8 text-sm leading-relaxed text-foreground">
+        <p>
+          HomoDGCat requires JavaScript for interactive browsing. This website is optimized for
+          human browsing only. For programmatic or agentic access, download the source code (<a
+            href="{{ github_repo_url() }}"
+            class="underline"
+            >{{ github_repo_url() }}</a
+          >) and the pre-built data bundle (<a
+            href="{{ bundle_download_url() }}"
+            class="underline"
+            >{{ bundle_download_url() }}</a
+          >), or build your own locally.
+        </p>
+      </div>
+    </noscript>
+    {{ inertia_page }}
+  </body>
+</html>

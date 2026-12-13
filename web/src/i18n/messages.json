@@ -1,0 +1,2308 @@
+{
+  "siteName": {
+    "en": "HomoDGCat",
+    "zh-Hans": "HomoDGCat"
+  },
+  "siteSubtitle": {
+    "en": "Genshin Impact in-game text archive",
+    "zh-Hans": "原神游戏内文本归档"
+  },
+  "channels": {
+    "REL": {
+      "en": "REL",
+      "zh-Hans": "正式服"
+    },
+    "BETA": {
+      "en": "BETA",
+      "zh-Hans": "测试服"
+    }
+  },
+  "nav": {
+    "ariaLabel": {
+      "en": "Primary",
+      "zh-Hans": "主菜单"
+    },
+    "skipToContent": {
+      "en": "Skip to main content",
+      "zh-Hans": "跳转到主要内容"
+    },
+    "excel": {
+      "en": "Excel",
+      "zh-Hans": "Excel"
+    },
+    "text": {
+      "en": "Text",
+      "zh-Hans": "文本"
+    },
+    "dialogue": {
+      "en": "Dialogue",
+      "zh-Hans": "对话"
+    },
+    "changelog": {
+      "en": "Changelog",
+      "zh-Hans": "改动"
+    },
+    "channelGroupLabel": {
+      "en": "Data channel",
+      "zh-Hans": "数据通道"
+    },
+    "dialogueRelOnlyTooltip": {
+      "en": "Dialogue is REL-only",
+      "zh-Hans": "对话仅限正式服"
+    },
+    "betaBanner": {
+      "en": "BETA {version} active · Diff window {from} → {to} (Dialogue remains REL-only)",
+      "zh-Hans": "当前查看测试服 {version} · 差异窗口 {from} → {to}（对话仅限正式服）"
+    },
+    "betaBannerNoDiff": {
+      "en": "BETA {version} active (Dialogue remains REL-only)",
+      "zh-Hans": "当前查看测试服 {version}（对话仅限正式服）"
+    }
+  },
+  "controls": {
+    "langSwitchAriaLabel": {
+      "en": "Switch interface language to Simplified Chinese",
+      "zh-Hans": "切换界面语言为英文"
+    },
+    "themeSwitchToLight": {
+      "en": "Switch to light theme",
+      "zh-Hans": "切换到浅色主题"
+    },
+    "themeSwitchToDark": {
+      "en": "Switch to dark theme",
+      "zh-Hans": "切换到深色主题"
+    },
+    "clearInput": {
+      "en": "Clear input",
+      "zh-Hans": "清空输入"
+    }
+  },
+  "footer": {
+    "projectAttribution": {
+      "en": "A {project} project",
+      "zh-Hans": "{project} 出品"
+    },
+    "releaseChannelLabel": {
+      "en": "Release Notes & Discussion",
+      "zh-Hans": "更新公告与讨论"
+    },
+    "githubLabel": {
+      "en": "GitHub",
+      "zh-Hans": "GitHub"
+    },
+    "bundleDownloadLabel": {
+      "en": "Data Bundle",
+      "zh-Hans": "数据包"
+    },
+    "humanOnlyPrefix": {
+      "en": "Optimized for human browsing only:",
+      "zh-Hans": "仅为人类浏览优化："
+    },
+    "humanOnlyBody": {
+      "en": "For programmatic or agentic access, download the source code and the pre-built data bundle (or build your own locally).",
+      "zh-Hans": "如需程序化或 Agent 访问，请下载源码与预构建数据包（或自行本地构建）。"
+    },
+    "disclaimerPrefix": {
+      "en": "Disclaimer:",
+      "zh-Hans": "免责声明："
+    },
+    "disclaimerBody": {
+      "en": "HomoDGCat is not HomDGCat Wiki and is not affiliated with HoYoverse. All game text belongs to its respective copyright holders.",
+      "zh-Hans": "HomoDGCat 并非玉衡杯数据库，亦与米哈游无关。所有游戏文本版权归原权利人所有。"
+    },
+    "sourcesLabel": {
+      "en": "Data sources",
+      "zh-Hans": "数据来源"
+    },
+    "bundleLabel": {
+      "en": "Bundle",
+      "zh-Hans": "当前数据包"
+    },
+    "sourceScopes": {
+      "animeGameData": {
+        "en": "REL 1.4+",
+        "zh-Hans": "正式服 1.4+"
+      },
+      "genshinBetasData": {
+        "en": "CBT3 0.9",
+        "zh-Hans": "三测 0.9"
+      },
+      "yuanShenResources": {
+        "en": "BETA TextMap & Excel",
+        "zh-Hans": "测试服 TextMap 与 Excel"
+      },
+      "animeBook": {
+        "en": "BETA Readable",
+        "zh-Hans": "测试服阅读物"
+      }
+    },
+    "manifestShaTooltip": {
+      "en": "Manifest SHA-256: {sha}",
+      "zh-Hans": "清单 SHA-256：{sha}"
+    },
+    "provenanceUpdatedAt": {
+      "en": "Updated {time} UTC",
+      "zh-Hans": "更新于 {time} UTC"
+    }
+  },
+  "portal": {
+    "versionRangeBadge": {
+      "en": "{earliest} → {latest} · {count} versions",
+      "zh-Hans": "{earliest} → {latest} · 共 {count} 个版本"
+    },
+    "versionCountBadge": {
+      "en": "{count} versions",
+      "zh-Hans": "共 {count} 个版本"
+    },
+    "searchLabel": {
+      "en": "Search archive text",
+      "zh-Hans": "搜索归档文本"
+    },
+    "searchPlaceholder": {
+      "en": "Search CHS or EN text, readables, speaker lines, or keywords...",
+      "zh-Hans": "搜索中英文文本、阅读物、角色台词或关键词…"
+    },
+    "searchSubmit": {
+      "en": "Search",
+      "zh-Hans": "搜索"
+    },
+    "quickJumpsLabel": {
+      "en": "Quick jumps:",
+      "zh-Hans": "快捷入口："
+    },
+    "quickExact": {
+      "en": "Exact multi-term search",
+      "zh-Hans": "多条件精确搜索"
+    },
+    "quickKey": {
+      "en": "Look up Hash / Key",
+      "zh-Hans": "按 Hash / 键名直查"
+    },
+    "quickBrowse": {
+      "en": "Browse newest texts",
+      "zh-Hans": "浏览最新文本"
+    },
+    "patchSectionTitle": {
+      "en": "Active Patch Changes",
+      "zh-Hans": "当前版本改动"
+    },
+    "openFullChangelog": {
+      "en": "Open full Changelog",
+      "zh-Hans": "查看完整改动"
+    },
+    "patchExcelTitle": {
+      "en": "Excel Changelog",
+      "zh-Hans": "Excel 改动"
+    },
+    "patchExcelCount": {
+      "en": "{count} tables",
+      "zh-Hans": "{count} 张表"
+    },
+    "patchExcelDetail": {
+      "en": "+{added} added · ~{modified} modified · -{removed} removed",
+      "zh-Hans": "+{added} 新增 · ~{modified} 修改 · -{removed} 移除"
+    },
+    "patchTextTitle": {
+      "en": "Text Changelog ({locale})",
+      "zh-Hans": "文本改动（{locale}）"
+    },
+    "patchTextCount": {
+      "en": "{count} entries",
+      "zh-Hans": "{count} 条文本"
+    },
+    "patchTextDetail": {
+      "en": "+{added} added · ~{modified} modified",
+      "zh-Hans": "+{added} 新增 · ~{modified} 修改"
+    },
+    "patchDialogueTitle": {
+      "en": "Dialogue Changelog (REL)",
+      "zh-Hans": "对话改动（正式服）"
+    },
+    "patchDialogueCount": {
+      "en": "{count} collections",
+      "zh-Hans": "{count} 个合集"
+    },
+    "patchDialogueDetail": {
+      "en": "{speakers} speakers with new lines",
+      "zh-Hans": "{speakers} 位角色有新增台词"
+    },
+    "patchDialogueRelOnly": {
+      "en": "REL-only",
+      "zh-Hans": "仅限正式服"
+    },
+    "patchDialogueRelOnlyDetail": {
+      "en": "Open REL {from} → {to} dialogue changelog",
+      "zh-Hans": "查看正式服 {from} → {to} 对话改动"
+    },
+    "slicesSectionTitle": {
+      "en": "Explore the Archive",
+      "zh-Hans": "浏览归档模块"
+    },
+    "slices": {
+      "excel": {
+        "title": {
+          "en": "Localized Excel",
+          "zh-Hans": "本地化 Excel"
+        },
+        "metric": {
+          "en": "{count} tables",
+          "zh-Hans": "{count} 张表"
+        },
+        "description": {
+          "en": "Game data tables with inline CHS/EN text and diffs.",
+          "zh-Hans": "带行内中英文注释与版本差异的数据表。"
+        }
+      },
+      "text": {
+        "title": {
+          "en": "Text Search & Browse",
+          "zh-Hans": "文本搜索与浏览"
+        },
+        "metric": {
+          "en": "{count} texts",
+          "zh-Hans": "{count} 条文本"
+        },
+        "description": {
+          "en": "Search TextMap, Readables, and Subtitles with refs and history.",
+          "zh-Hans": "搜索 TextMap、阅读物与字幕，查看引用与历史。"
+        }
+      },
+      "dialogue": {
+        "title": {
+          "en": "Dialogue Browser",
+          "zh-Hans": "对话浏览"
+        },
+        "metric": {
+          "en": "{count} collections",
+          "zh-Hans": "{count} 个合集"
+        },
+        "description": {
+          "en": "Browse REL dialogue by quest, chapter, event, and speaker.",
+          "zh-Hans": "按任务、章节、活动与角色浏览正式服对话。"
+        }
+      }
+    }
+  },
+  "search": {
+    "pageTitle": {
+      "en": "Text Search",
+      "zh-Hans": "文本搜索"
+    },
+    "modeAriaLabel": {
+      "en": "Search mode",
+      "zh-Hans": "搜索模式"
+    },
+    "modes": {
+      "fuzzy": {
+        "en": "Fuzzy",
+        "zh-Hans": "模糊"
+      },
+      "exact": {
+        "en": "Exact",
+        "zh-Hans": "精确"
+      },
+      "key": {
+        "en": "Key",
+        "zh-Hans": "键名"
+      }
+    },
+    "fuzzyPlaceholder": {
+      "en": "Search TextMap, Readable books, and Subtitles (leave blank to browse)...",
+      "zh-Hans": "搜索 TextMap、阅读物与过场字幕（留空可浏览全部）…"
+    },
+    "fuzzyInputLabel": {
+      "en": "Fuzzy search query",
+      "zh-Hans": "模糊搜索词"
+    },
+    "fuzzyOpAnd": {
+      "en": "All words (AND)",
+      "zh-Hans": "全部词（AND）"
+    },
+    "fuzzyOpOr": {
+      "en": "Any word (OR)",
+      "zh-Hans": "任意词（OR）"
+    },
+    "keyPlaceholder": {
+      "en": "Enter exact TextMap hash, Readable ID, or Subtitle key...",
+      "zh-Hans": "输入精确的 TextMap Hash、阅读物 ID 或字幕键名…"
+    },
+    "keyInputLabel": {
+      "en": "Exact text key",
+      "zh-Hans": "精确文本键名"
+    },
+    "keyEmptyPrompt": {
+      "en": "Enter a TextMap hash, Readable key, or Subtitle key above to inspect matching records.",
+      "zh-Hans": "请在上方输入 TextMap Hash、阅读物键名或字幕键名以查看对应记录。"
+    },
+    "submit": {
+      "en": "Search",
+      "zh-Hans": "搜索"
+    },
+    "dataLocaleLabel": {
+      "en": "Data locale",
+      "zh-Hans": "数据语言"
+    },
+    "secondaryToggle": {
+      "en": "+ {locale} Split",
+      "zh-Hans": "+ {locale} 对照"
+    },
+    "includeHistory": {
+      "en": "Include history",
+      "zh-Hans": "包含历史版本"
+    },
+    "searchInChangelog": {
+      "en": "Search in Changelog",
+      "zh-Hans": "在改动中搜索"
+    },
+    "searchInAllText": {
+      "en": "Search in All Text",
+      "zh-Hans": "在全量文本中搜索"
+    },
+    "filtersButton": {
+      "en": "Filters",
+      "zh-Hans": "筛选"
+    },
+    "filtersButtonCount": {
+      "en": "Filters ({count})",
+      "zh-Hans": "筛选（{count}）"
+    },
+    "clearAllFilters": {
+      "en": "Clear filters",
+      "zh-Hans": "清空筛选"
+    },
+    "sortLabel": {
+      "en": "Sort",
+      "zh-Hans": "排序"
+    },
+    "sorts": {
+      "relevance": {
+        "en": "Relevance",
+        "zh-Hans": "相关度"
+      },
+      "newest": {
+        "en": "Newest first",
+        "zh-Hans": "最新版本优先"
+      },
+      "oldest": {
+        "en": "Oldest first",
+        "zh-Hans": "最早版本优先"
+      },
+      "alpha_asc": {
+        "en": "A → Z",
+        "zh-Hans": "字典序升序"
+      },
+      "alpha_desc": {
+        "en": "Z → A",
+        "zh-Hans": "字典序降序"
+      },
+      "length_asc": {
+        "en": "Shortest first",
+        "zh-Hans": "字数由短到长"
+      },
+      "length_desc": {
+        "en": "Longest first",
+        "zh-Hans": "字数由长到短"
+      }
+    },
+    "changelogFilter": {
+      "all": {
+        "en": "All changes",
+        "zh-Hans": "全部改动"
+      },
+      "added": {
+        "en": "Added",
+        "zh-Hans": "仅新增"
+      },
+      "modified": {
+        "en": "Modified",
+        "zh-Hans": "仅修改"
+      }
+    },
+    "exact": {
+      "matchBadge": {
+        "en": "MATCH",
+        "zh-Hans": "匹配"
+      },
+      "notBadge": {
+        "en": "NOT",
+        "zh-Hans": "排除"
+      },
+      "outerAnd": {
+        "en": "Match ALL rows (AND)",
+        "zh-Hans": "满足全部行（AND）"
+      },
+      "outerOr": {
+        "en": "Match ANY row (OR)",
+        "zh-Hans": "满足任一行（OR）"
+      },
+      "joinOr": {
+        "en": "OR",
+        "zh-Hans": "或"
+      },
+      "joinAnd": {
+        "en": "AND",
+        "zh-Hans": "且"
+      },
+      "termPlaceholder": {
+        "en": "Exact substring...",
+        "zh-Hans": "精确子串…"
+      },
+      "excludePlaceholder": {
+        "en": "Exclude substring...",
+        "zh-Hans": "排除子串…"
+      },
+      "addTerm": {
+        "en": "{op}",
+        "zh-Hans": "{op}"
+      },
+      "addGroup": {
+        "en": "Add group",
+        "zh-Hans": "添加条件组"
+      },
+      "addExclude": {
+        "en": "Exclude",
+        "zh-Hans": "添加排除"
+      },
+      "removeGroup": {
+        "en": "Remove group",
+        "zh-Hans": "删除该组"
+      },
+      "removeTerm": {
+        "en": "Remove term",
+        "zh-Hans": "删除词条"
+      },
+      "caseSensitive": {
+        "en": "Case-sensitive (EN only)",
+        "zh-Hans": "区分大小写（仅限 EN）"
+      },
+      "termCount": {
+        "en": "{count} / {max} terms",
+        "zh-Hans": "{count} / {max} 词条"
+      },
+      "customExprBanner": {
+        "en": "URL contains an advanced nested exact expression that exceeds the 2-level visual editor. You can run it as-is or reset to edit visually.",
+        "zh-Hans": "当前 URL 包含超过两层嵌套的高级精确搜索表达式，可直接运行或重置为可视化编辑。"
+      },
+      "resetBuilder": {
+        "en": "Reset visual editor",
+        "zh-Hans": "重置可视化编辑"
+      },
+      "errors": {
+        "exclude_without_match": {
+          "en": "Add at least one MATCH term alongside NOT exclusions.",
+          "zh-Hans": "使用排除条件时，请至少添加一个匹配词条。"
+        },
+        "too_many_terms": {
+          "en": "Exact search supports at most {max} terms.",
+          "zh-Hans": "精确搜索最多支持 {max} 个词条。"
+        },
+        "term_too_long": {
+          "en": "Each exact term must be at most {max} characters.",
+          "zh-Hans": "每个精确词条最多 {max} 个字符。"
+        },
+        "case_sensitive_chs": {
+          "en": "Case-sensitive matching is only supported for EN.",
+          "zh-Hans": "区分大小写仅支持 EN 数据语言。"
+        }
+      }
+    },
+    "filters": {
+      "textSources": {
+        "en": "Text Source",
+        "zh-Hans": "文本来源"
+      },
+      "textSourcesSingleHint": {
+        "en": "Key lookup accepts at most one source.",
+        "zh-Hans": "键名直查最多选择一个来源。"
+      },
+      "refKinds": {
+        "en": "Reference Kind",
+        "zh-Hans": "引用类型"
+      },
+      "refKindLabels": {
+        "dialogue": {
+          "en": "Dialogue",
+          "zh-Hans": "对话"
+        },
+        "excel": {
+          "en": "Excel",
+          "zh-Hans": "Excel"
+        },
+        "none": {
+          "en": "Unreferenced",
+          "zh-Hans": "无引用"
+        }
+      },
+      "firstSeen": {
+        "en": "First-Seen Version",
+        "zh-Hans": "首发版本范围"
+      },
+      "firstSeenValue": {
+        "en": "Text debut",
+        "zh-Hans": "文本首发"
+      },
+      "firstSeenPair": {
+        "en": "Key-text debut",
+        "zh-Hans": "键值首发"
+      },
+      "versionMin": {
+        "en": "From version",
+        "zh-Hans": "起始版本"
+      },
+      "versionMax": {
+        "en": "To version",
+        "zh-Hans": "截止版本"
+      },
+      "anyVersion": {
+        "en": "Any",
+        "zh-Hans": "不限"
+      },
+      "speaker": {
+        "en": "Speaker",
+        "zh-Hans": "角色"
+      },
+      "speakerPlaceholder": {
+        "en": "Type speaker name or role ID...",
+        "zh-Hans": "输入角色名称或角色 ID…"
+      },
+      "container": {
+        "en": "Quest / Chapter / Event",
+        "zh-Hans": "任务 / 章节 / 活动"
+      },
+      "containerPlaceholder": {
+        "en": "Search quest, chapter, or event...",
+        "zh-Hans": "搜索任务、章节或活动…"
+      },
+      "excelFile": {
+        "en": "Excel Filename",
+        "zh-Hans": "Excel 表名"
+      },
+      "excelPlaceholder": {
+        "en": "e.g. AvatarSkillExcelConfigData",
+        "zh-Hans": "如 AvatarSkillExcelConfigData"
+      },
+      "disabledInBeta": {
+        "en": "Dialogue filters are unavailable on BETA.",
+        "zh-Hans": "测试服不支持对话筛选。"
+      },
+      "disabledByExcel": {
+        "en": "Clear Excel filter to use dialogue filters.",
+        "zh-Hans": "请先清空 Excel 筛选再使用对话筛选。"
+      },
+      "disabledByDialogue": {
+        "en": "Clear dialogue filters to filter by Excel file.",
+        "zh-Hans": "请先清空对话筛选再按 Excel 表筛选。"
+      },
+      "noSuggestions": {
+        "en": "No matches",
+        "zh-Hans": "无匹配项"
+      },
+      "loadingSuggestions": {
+        "en": "Searching...",
+        "zh-Hans": "搜索中…"
+      },
+      "matchKinds": {
+        "collection": {
+          "en": "Collection",
+          "zh-Hans": "合集"
+        },
+        "chapter": {
+          "en": "Chapter",
+          "zh-Hans": "章节"
+        },
+        "activity": {
+          "en": "Event",
+          "zh-Hans": "活动"
+        }
+      },
+      "speakerLines": {
+        "en": "{count} lines",
+        "zh-Hans": "{count} 句"
+      },
+      "speakerSignalPrimary": {
+        "en": "{count} role",
+        "zh-Hans": "原 {count}"
+      },
+      "speakerSignalOverride": {
+        "en": "{count} display",
+        "zh-Hans": "显 {count}"
+      },
+      "speakerSignalTitle": {
+        "en": "{count} title",
+        "zh-Hans": "称 {count}"
+      },
+      "chipRemove": {
+        "en": "Remove {label}",
+        "zh-Hans": "移除 {label}"
+      }
+    },
+    "results": {
+      "summaryRange": {
+        "en": "Showing {start}–{end} of {total} results",
+        "zh-Hans": "显示第 {start}–{end} 条，共 {total} 条结果"
+      },
+      "summaryZero": {
+        "en": "0 results",
+        "zh-Hans": "0 条结果"
+      },
+      "emptyTitle": {
+        "en": "No matching texts found",
+        "zh-Hans": "未找到匹配的文本"
+      },
+      "emptyHint": {
+        "en": "Try adjusting your query terms, switching between Fuzzy and Exact, or relaxing active filters.",
+        "zh-Hans": "尝试调整关键词、切换模糊/精确模式或放宽筛选条件。"
+      },
+      "firstSeen": {
+        "en": "Text debut {version}",
+        "zh-Hans": "文本首发 {version}"
+      },
+      "firstSeenTooltip": {
+        "en": "Version when this text content first appeared under any key",
+        "zh-Hans": "该文本内容首次在任意键名下出现的版本"
+      },
+      "keySpan": {
+        "en": "Key span {spans}",
+        "zh-Hans": "此键版本 {spans}"
+      },
+      "keySpanTooltip": {
+        "en": "Versions where this key held this text (key-text debut: {version})",
+        "zh-Hans": "此键名对应该文本的版本范围（键值首发：{version}）"
+      },
+      "speakerRoleLabel": {
+        "en": "Role",
+        "zh-Hans": "原角色"
+      },
+      "speakerOverrideLabel": {
+        "en": "Display",
+        "zh-Hans": "显示名"
+      },
+      "speakerTitleLabel": {
+        "en": "Title",
+        "zh-Hans": "称谓"
+      },
+      "changeAdded": {
+        "en": "Added",
+        "zh-Hans": "新增"
+      },
+      "changeModified": {
+        "en": "Modified",
+        "zh-Hans": "修改"
+      },
+      "diffViewLabel": {
+        "en": "Diff display mode",
+        "zh-Hans": "差异显示模式"
+      },
+      "diffViewInline": {
+        "en": "Inline Diff",
+        "zh-Hans": "行内差异"
+      },
+      "diffViewLatest": {
+        "en": "Latest Text",
+        "zh-Hans": "最新全文"
+      },
+      "clippedBefore": {
+        "en": "… {count} earlier lines hidden",
+        "zh-Hans": "… 已折叠上方 {count} 行"
+      },
+      "clippedAfter": {
+        "en": "… {count} more lines hidden",
+        "zh-Hans": "… 已折叠下方 {count} 行"
+      },
+      "expandFullText": {
+        "en": "Show full text ({lines} lines · {chars} chars)",
+        "zh-Hans": "展开全文（{lines} 行 · {chars} 字）"
+      },
+      "collapseText": {
+        "en": "Collapse full text",
+        "zh-Hans": "收起全文"
+      },
+      "expandUnchangedDiff": {
+        "en": "Show {count} unchanged lines",
+        "zh-Hans": "展开 {count} 行未改动内容"
+      },
+      "keysCount": {
+        "en": "{shown} / {total} keys",
+        "zh-Hans": "已显示 {shown} / {total} 个键"
+      },
+      "browseKeys": {
+        "en": "Browse more keys (+{remaining})",
+        "zh-Hans": "查看更多键名（+{remaining}）"
+      },
+      "browseKeysSingle": {
+        "en": "View 1 more key",
+        "zh-Hans": "查看其余 1 个键"
+      },
+      "historyButton": {
+        "en": "History",
+        "zh-Hans": "历史"
+      },
+      "copyKey": {
+        "en": "Copy key",
+        "zh-Hans": "复制键名"
+      },
+      "copiedKey": {
+        "en": "Copied",
+        "zh-Hans": "已复制"
+      },
+      "copyText": {
+        "en": "Copy text",
+        "zh-Hans": "复制文本"
+      },
+      "copyLocaleText": {
+        "en": "Copy {locale} text",
+        "zh-Hans": "复制 {locale} 文本"
+      },
+      "copiedText": {
+        "en": "Copied text",
+        "zh-Hans": "已复制文本"
+      },
+      "moreRefs": {
+        "en": "+{count} more",
+        "zh-Hans": "+{count} 项"
+      },
+      "lessRefs": {
+        "en": "Show fewer",
+        "zh-Hans": "收起"
+      },
+      "excelRefBadge": {
+        "en": "{filename} :{line}",
+        "zh-Hans": "{filename} :{line}"
+      },
+      "altSecondaryLabel": {
+        "en": "{locale} for this key:",
+        "zh-Hans": "此键对应 {locale}："
+      },
+      "noSecondary": {
+        "en": "No counterpart in {locale}",
+        "zh-Hans": "{locale} 中无对应文本"
+      },
+      "rubyChangesLabel": {
+        "en": "Ruby changes",
+        "zh-Hans": "注音改动"
+      }
+    },
+    "pagination": {
+      "ariaLabel": {
+        "en": "Pagination",
+        "zh-Hans": "分页"
+      },
+      "previous": {
+        "en": "Previous",
+        "zh-Hans": "上一页"
+      },
+      "next": {
+        "en": "Next",
+        "zh-Hans": "下一页"
+      },
+      "pageOf": {
+        "en": "Page {page} of {total}",
+        "zh-Hans": "第 {page} / {total} 页"
+      }
+    },
+    "historyDrawer": {
+      "title": {
+        "en": "Key History",
+        "zh-Hans": "键名版本历史"
+      },
+      "close": {
+        "en": "Close history drawer",
+        "zh-Hans": "关闭历史抽屉"
+      },
+      "loading": {
+        "en": "Loading version timeline...",
+        "zh-Hans": "正在加载版本时间线…"
+      },
+      "error": {
+        "en": "Could not load history for this key.",
+        "zh-Hans": "无法加载该键名的历史记录。"
+      },
+      "empty": {
+        "en": "No historical versions recorded in this channel.",
+        "zh-Hans": "该通道下暂无历史版本记录。"
+      },
+      "latestRel": {
+        "en": "Latest REL",
+        "zh-Hans": "最新正式服"
+      },
+      "latestBeta": {
+        "en": "Latest BETA",
+        "zh-Hans": "最新测试服"
+      },
+      "spansLabel": {
+        "en": "Versions: {spans}",
+        "zh-Hans": "版本跨度：{spans}"
+      },
+      "textFirstSeen": {
+        "en": "Text debut {version}",
+        "zh-Hans": "文本首发 {version}"
+      },
+      "keyFirstSeen": {
+        "en": "Key-text debut {version}",
+        "zh-Hans": "键值首发 {version}"
+      },
+      "retry": {
+        "en": "Retry",
+        "zh-Hans": "重试"
+      },
+      "snapshotText": {
+        "en": "Snapshot Text",
+        "zh-Hans": "版本全文"
+      },
+      "notPresentInLocale": {
+        "en": "Not present in {locale} for these versions",
+        "zh-Hans": "这些版本中 {locale} 无对应文本"
+      }
+    },
+    "keysDrawer": {
+      "title": {
+        "en": "Keys",
+        "zh-Hans": "键名列表"
+      },
+      "close": {
+        "en": "Close keys drawer",
+        "zh-Hans": "关闭键名抽屉"
+      },
+      "countSummary": {
+        "en": "Showing {shown} of {total} keys",
+        "zh-Hans": "已显示 {shown} / {total} 个键"
+      },
+      "capUpfrontHint": {
+        "en": "Up to {cap} keys can be browsed here. Narrow results with search filters or query the local data bundle for all {total}.",
+        "zh-Hans": "此处最多浏览前 {cap} 个键。可使用搜索筛选缩小范围，或下载本地数据包查询全部 {total} 个键。"
+      },
+      "capReachedNotice": {
+        "en": "Reached the {cap}-key display limit (of {total}). Narrow results with search filters or query the local data bundle for all keys.",
+        "zh-Hans": "已达 {cap} 个键的显示上限（共 {total} 个）。请使用搜索筛选缩小范围，或下载本地数据包查询全部键名。"
+      },
+      "loadMore": {
+        "en": "Load {count} more ({remaining} left)",
+        "zh-Hans": "再加载 {count} 个（剩余 {remaining} 个）"
+      },
+      "loadMoreFinal": {
+        "en": "Load remaining {count} keys",
+        "zh-Hans": "加载剩余 {count} 个键"
+      },
+      "loadMoreFinalSingle": {
+        "en": "Load remaining 1 key",
+        "zh-Hans": "加载剩余 1 个键"
+      },
+      "loadMoreCapped": {
+        "en": "Load {count} more ({remaining} left up to {cap})",
+        "zh-Hans": "再加载 {count} 个（上限 {cap} 内剩余 {remaining} 个）"
+      },
+      "loadMoreFinalCapped": {
+        "en": "Load final {count} (up to {cap})",
+        "zh-Hans": "加载最后 {count} 个（上限 {cap}）"
+      },
+      "loading": {
+        "en": "Loading keys...",
+        "zh-Hans": "正在加载键名…"
+      },
+      "error": {
+        "en": "Could not load more keys.",
+        "zh-Hans": "无法加载更多键名。"
+      },
+      "retry": {
+        "en": "Retry",
+        "zh-Hans": "重试"
+      }
+    }
+  },
+  "changelog": {
+    "heading": {
+      "en": "Patch Changelog",
+      "zh-Hans": "版本改动"
+    },
+    "windowLabel": {
+      "en": "{channel} {from} → {to}",
+      "zh-Hans": "{channel} {from} → {to}"
+    },
+    "subNavAriaLabel": {
+      "en": "Changelog sections",
+      "zh-Hans": "改动分区"
+    },
+    "excelPreviewTitle": {
+      "en": "Localized Excel Changelog",
+      "zh-Hans": "本地化 Excel 改动"
+    },
+    "dialoguePreviewTitle": {
+      "en": "REL Dialogue Changelog",
+      "zh-Hans": "正式服对话改动"
+    },
+    "dialogueRelOnlyNote": {
+      "en": "Dialogue changelogs are always computed against REL releases because BETA omits dialogue graphs.",
+      "zh-Hans": "由于测试服不包含完整对话图，对话改动仅基于正式服版本计算。"
+    },
+    "dialogue": {
+      "viewsAriaLabel": {
+        "en": "Dialogue changelog views",
+        "zh-Hans": "对话改动视图"
+      },
+      "viewCollections": {
+        "en": "Changed Collections",
+        "zh-Hans": "改动合集"
+      },
+      "viewSpeakers": {
+        "en": "New Lines Leaderboard",
+        "zh-Hans": "新增台词排行"
+      },
+      "allKinds": {
+        "en": "All kinds",
+        "zh-Hans": "全部类型"
+      },
+      "allFamilies": {
+        "en": "All quest families",
+        "zh-Hans": "全部任务系列"
+      },
+      "allTags": {
+        "en": "All quest tags",
+        "zh-Hans": "全部任务标签"
+      },
+      "changeFilterAriaLabel": {
+        "en": "Filter by change type",
+        "zh-Hans": "按改动类型筛选"
+      },
+      "tagQuestsSummary": {
+        "en": "{quests} quests · +{added} new",
+        "zh-Hans": "{quests} 个任务 · +{added} 新增"
+      },
+      "sectionUpdatedBounded": {
+        "en": "Revised & Appended Existing Collections",
+        "zh-Hans": "旧合集修订与增补"
+      },
+      "sectionNewBounded": {
+        "en": "New Content",
+        "zh-Hans": "新增内容"
+      },
+      "sectionUnboundedPools": {
+        "en": "World & Other Pool Updates",
+        "zh-Hans": "大世界与其他更新"
+      },
+      "standaloneNew": {
+        "en": "Standalone Quests, Travelers' Tales & Event World Talks",
+        "zh-Hans": "独立任务、游逸旅闻与活动大世界对话"
+      },
+      "openInContextDiff": {
+        "en": "Open diff view",
+        "zh-Hans": "查看文内改动"
+      },
+      "openReader": {
+        "en": "Read dialogue",
+        "zh-Hans": "阅读对话"
+      },
+      "openTextChangelog": {
+        "en": "Text diffs",
+        "zh-Hans": "文本改动"
+      },
+      "openPool": {
+        "en": "Browse pool",
+        "zh-Hans": "浏览对话池"
+      },
+      "addedLinesShort": {
+        "en": "+{count} new",
+        "zh-Hans": "+{count} 新增"
+      },
+      "modifiedLinesShort": {
+        "en": "~{count} modified",
+        "zh-Hans": "~{count} 修改"
+      },
+      "chapterQuestsSummary": {
+        "en": "{quests} quests · +{added} new",
+        "zh-Hans": "{quests} 个任务 · +{added} 新增"
+      },
+      "emptyCollections": {
+        "en": "No changed dialogue collections match these filters.",
+        "zh-Hans": "当前筛选条件下没有改动的对话合集。"
+      },
+      "emptySpeakers": {
+        "en": "No speakers with new lines match these filters.",
+        "zh-Hans": "当前筛选条件下没有新增台词的角色。"
+      },
+      "speakerFilterPlaceholder": {
+        "en": "Filter speakers by name, display name, or title...",
+        "zh-Hans": "按原角色、显示名或称谓筛选角色…"
+      },
+      "speakerRankSummary": {
+        "en": "{shown} / {total} speakers",
+        "zh-Hans": "显示 {shown} / {total} 位角色"
+      },
+      "expandSpeakerCollections": {
+        "en": "Show changed collections",
+        "zh-Hans": "展开改动合集明细"
+      },
+      "collapseSpeakerCollections": {
+        "en": "Hide changed collections",
+        "zh-Hans": "收起改动合集明细"
+      },
+      "speakerCollectionsHeading": {
+        "en": "Changed collections",
+        "zh-Hans": "改动合集分布"
+      },
+      "loadingSpeakerCollections": {
+        "en": "Loading collection breakdown...",
+        "zh-Hans": "正在加载合集分布…"
+      },
+      "errorSpeakerCollections": {
+        "en": "Failed to load collection breakdown.",
+        "zh-Hans": "加载合集分布失败。"
+      },
+      "openSpeakerInCollection": {
+        "en": "Spotlight in reader",
+        "zh-Hans": "在剧本中定位"
+      },
+      "openSpeakerTextChangelog": {
+        "en": "View added lines in Text Changelog",
+        "zh-Hans": "在文本改动中查看新增台词"
+      }
+    }
+  },
+  "dialogue": {
+    "pageTitle": {
+      "en": "Dialogue Browser",
+      "zh-Hans": "对话浏览"
+    },
+    "heading": {
+      "en": "Dialogue Browser",
+      "zh-Hans": "对话浏览"
+    },
+    "breadcrumbAriaLabel": {
+      "en": "Breadcrumb",
+      "zh-Hans": "面包屑导航"
+    },
+    "omniboxLabel": {
+      "en": "Quick jump to chapter, quest, event, Travelers' Tales, or speaker",
+      "zh-Hans": "快速跳转至章节、任务、活动、游逸旅闻或角色"
+    },
+    "omniboxPlaceholder": {
+      "en": "Jump to chapter, quest, event, Travelers' Tales, or speaker...",
+      "zh-Hans": "快速跳转章节、任务、活动、游逸旅闻或角色…"
+    },
+    "omniboxClear": {
+      "en": "Clear quick jump",
+      "zh-Hans": "清空快速跳转"
+    },
+    "omniboxCollectionsGroup": {
+      "en": "Chapters, Quests & Events",
+      "zh-Hans": "章节、任务与活动"
+    },
+    "omniboxSpeakersGroup": {
+      "en": "Speakers (Search in Text)",
+      "zh-Hans": "角色（跳转文本搜索）"
+    },
+    "tabsAriaLabel": {
+      "en": "Dialogue categories",
+      "zh-Hans": "对话分类"
+    },
+    "tabs": {
+      "chapters": {
+        "en": "Chapters",
+        "zh-Hans": "章节"
+      },
+      "quests": {
+        "en": "Quests",
+        "zh-Hans": "任务"
+      },
+      "tags": {
+        "en": "Quest Tags",
+        "zh-Hans": "任务标签"
+      },
+      "events": {
+        "en": "Events",
+        "zh-Hans": "活动"
+      },
+      "anecdotes": {
+        "en": "Travelers' Tales",
+        "zh-Hans": "游逸旅闻"
+      },
+      "pools": {
+        "en": "World & Other",
+        "zh-Hans": "大世界与其他"
+      }
+    },
+    "families": {
+      "all": {
+        "en": "All",
+        "zh-Hans": "全部"
+      },
+      "AQ": {
+        "en": "Archon Quests",
+        "zh-Hans": "魔神任务"
+      },
+      "LQ": {
+        "en": "Story & Hangout",
+        "zh-Hans": "传说与邀约"
+      },
+      "EQ": {
+        "en": "Event Quests",
+        "zh-Hans": "活动任务"
+      },
+      "WQ": {
+        "en": "World Quests",
+        "zh-Hans": "世界任务"
+      },
+      "IQ": {
+        "en": "Commissions",
+        "zh-Hans": "每日委托"
+      }
+    },
+    "chapterStyles": {
+      "all": {
+        "en": "All styles",
+        "zh-Hans": "全部类型"
+      },
+      "CHAPTER_STYLE_TYPE_PERSONALLINE": {
+        "en": "Story Quests",
+        "zh-Hans": "传说任务"
+      },
+      "CHAPTER_STYLE_TYPE_COOP_QUEST": {
+        "en": "Hangout Events",
+        "zh-Hans": "邀约事件"
+      },
+      "CHAPTER_STYLE_TYPE_TRIBAL": {
+        "en": "Tribal Chronicles",
+        "zh-Hans": "部族纪闻"
+      }
+    },
+    "collectionKinds": {
+      "quest": {
+        "en": "Quest",
+        "zh-Hans": "任务"
+      },
+      "anecdote": {
+        "en": "Travelers' Tales",
+        "zh-Hans": "游逸旅闻"
+      },
+      "activity_talk": {
+        "en": "Event World Talks",
+        "zh-Hans": "活动大世界对话"
+      },
+      "talk_type": {
+        "en": "World Dialogue Pool",
+        "zh-Hans": "大世界对话池"
+      },
+      "global_dialog": {
+        "en": "Global / Standalone Lines",
+        "zh-Hans": "全局散落对话"
+      },
+      "reminder": {
+        "en": "Screen Reminders",
+        "zh-Hans": "屏幕提示语音"
+      }
+    },
+    "questTags": {
+      "MAINQUEST_TAG_GUIDE": {
+        "en": "Tutorial Quests",
+        "zh-Hans": "引导任务"
+      },
+      "MAINQUEST_TAG_RANK_ZERO_WQ": {
+        "en": "Major World Quests",
+        "zh-Hans": "大型世界任务"
+      },
+      "MAINQUEST_TAG_ACTIVITY": {
+        "en": "Event Quests",
+        "zh-Hans": "活动任务"
+      },
+      "MAINQUEST_TAG_RESIDENT_ACTIVITY": {
+        "en": "Permanent Event Quests",
+        "zh-Hans": "常驻活动（热点事件）"
+      },
+      "MAINQUEST_TAG_REPUTATION": {
+        "en": "Reputation Quests",
+        "zh-Hans": "声望任务"
+      },
+      "MAINQUEST_TAG_NATLAN_TRIBAL": {
+        "en": "Tribal Chronicles",
+        "zh-Hans": "部族纪闻"
+      },
+      "MAINQUEST_TAG_FLOWERLAND": {
+        "en": "Selenic Chronicles",
+        "zh-Hans": "伴月纪闻"
+      },
+      "MAINQUEST_TAG_THESPIA": {
+        "en": "Meeting Point Chronicles",
+        "zh-Hans": "聚所纪事"
+      },
+      "MAINQUEST_TAG_SNEZ_QUEEN": {
+        "en": "Secret Tsarist Assignments",
+        "zh-Hans": "冰宫密令"
+      },
+      "MAINQUEST_TAG_ANECDOTE": {
+        "en": "Travelers' Tales",
+        "zh-Hans": "游逸旅闻"
+      }
+    },
+    "pools": {
+      "labels": {
+        "talk_type:FREE": {
+          "en": "Free-Roam Dialogue",
+          "zh-Hans": "自由对话"
+        },
+        "talk_type:NARRATOR": {
+          "en": "Triggered Voiceovers",
+          "zh-Hans": "触发式语音"
+        },
+        "talk_type:GADGET": {
+          "en": "Object Interactions",
+          "zh-Hans": "物件交互对话"
+        },
+        "talk_type:BLOSSOM": {
+          "en": "Mining Outcrop Hints",
+          "zh-Hans": "矿点提示对话"
+        },
+        "talk_type:SCENERY": {
+          "en": "Scenic / Ambient NPCs",
+          "zh-Hans": "场景氛围对话"
+        },
+        "talk_type:OTHER": {
+          "en": "Other & Furnishing Talks",
+          "zh-Hans": "其他 / 摆设对话"
+        },
+        "global_dialog": {
+          "en": "Global / Standalone Lines",
+          "zh-Hans": "全局散落对话"
+        },
+        "reminder": {
+          "en": "Screen Reminders",
+          "zh-Hans": "屏幕提示语音"
+        }
+      },
+      "descriptions": {
+        "talk_type:FREE": {
+          "en": "Open-world NPC conversations, shops, and ambient chatter not bound to a quest.",
+          "zh-Hans": "不绑定具体任务的大世界 NPC 日常闲聊、商店与探索对话。"
+        },
+        "talk_type:NARRATOR": {
+          "en": "Location-triggered exploration voiceovers and Paimon field commentary.",
+          "zh-Hans": "大世界探索或特定区域触发的语音旁白与派蒙随行评论。"
+        },
+        "talk_type:GADGET": {
+          "en": "Interactive mechanisms, puzzles, signposts, and gadget prompts.",
+          "zh-Hans": "机关、解谜、路牌与大世界可交互物件的对话内容。"
+        },
+        "talk_type:BLOSSOM": {
+          "en": "Blacksmith and NPC daily rich ore outcrop location hints.",
+          "zh-Hans": "铁匠与各地 NPC 提供的每日富矿点位置提示对话。"
+        },
+        "talk_type:SCENERY": {
+          "en": "Ambient background NPC talks tied to regional scenes and viewpoints.",
+          "zh-Hans": "与地区场景或特定氛围点位关联的环境 NPC 对话。"
+        },
+        "talk_type:OTHER": {
+          "en": "Serenitea Pot interactive furnishing lines and uncategorized talks.",
+          "zh-Hans": "尘歌壶可交互摆设对话及其他未归类对话。"
+        },
+        "global_dialog": {
+          "en": "Standalone dialog nodes not referenced by a talk graph or quest.",
+          "zh-Hans": "未挂载到具体 Talk 对话图或任务的全局散落对话节点。"
+        },
+        "reminder": {
+          "en": "On-screen subtitle reminders played during gameplay, domains, and combat.",
+          "zh-Hans": "秘境、战斗与探索过程中在屏幕上方弹出的提示字幕与语音。"
+        }
+      }
+    },
+    "browse": {
+      "allArcs": {
+        "en": "All regions & arcs",
+        "zh-Hans": "全部地区与篇章"
+      },
+      "filterChaptersPlaceholder": {
+        "en": "Filter chapters by title or number...",
+        "zh-Hans": "按章节名或编号筛选…"
+      },
+      "filterQuestsPlaceholder": {
+        "en": "Search quests by title, chapter, or quest ID...",
+        "zh-Hans": "按任务名、章节名或任务 ID 搜索…"
+      },
+      "filterEventsPlaceholder": {
+        "en": "Filter events by name or ID...",
+        "zh-Hans": "按活动名称或 ID 筛选…"
+      },
+      "filterAnecdotesPlaceholder": {
+        "en": "Filter Travelers' Tales by title or ID...",
+        "zh-Hans": "按游逸旅闻标题或 ID 筛选…"
+      },
+      "questsCount": {
+        "en": "{count} quests",
+        "zh-Hans": "{count} 个任务"
+      },
+      "conversationsCount": {
+        "en": "{count} convs",
+        "zh-Hans": "{count} 段对话"
+      },
+      "linesCount": {
+        "en": "{count} lines",
+        "zh-Hans": "{count} 句"
+      },
+      "subtitlesCount": {
+        "en": "{count} subtitles",
+        "zh-Hans": "{count} 条字幕"
+      },
+      "linksCount": {
+        "en": "{count} linked items",
+        "zh-Hans": "{count} 项关联内容"
+      },
+      "untitledCollection": {
+        "en": "Untitled ({id})",
+        "zh-Hans": "无标题（{id}）"
+      },
+      "untitledChapter": {
+        "en": "Chapter {id}",
+        "zh-Hans": "章节 {id}"
+      },
+      "untitledActivity": {
+        "en": "Event {id}",
+        "zh-Hans": "活动 {id}"
+      },
+      "emptyResults": {
+        "en": "No matching entries found.",
+        "zh-Hans": "未找到匹配的条目。"
+      },
+      "summaryCount": {
+        "en": "{count} items",
+        "zh-Hans": "共 {count} 项"
+      },
+      "summaryRange": {
+        "en": "Showing {start}–{end} of {total}",
+        "zh-Hans": "显示第 {start}–{end} 项，共 {total} 项"
+      },
+      "clearQuestSearch": {
+        "en": "Clear quest search",
+        "zh-Hans": "清空任务搜索"
+      },
+      "tagsIntro": {
+        "en": "Quest tags classify themed quest groups across families, including quests without an assigned chapter. Select a tag to browse its quests.",
+        "zh-Hans": "任务标签用于归类跨系列或未归属章节的专题任务，点击标签可浏览该类别下的全部任务。"
+      },
+      "poolsIntro": {
+        "en": "Unbounded pools collect open-world, ambient, and standalone lines outside quests. Browse by page, jump to a dialog node window, or filter speakers directly into Text Search.",
+        "zh-Hans": "大世界与其他对话池收录任务之外的开放世界、环境与散落台词。支持分页浏览、按节点 ID 定位上下文窗口，或从角色列表直达文本搜索。"
+      }
+    },
+    "chapterPage": {
+      "breadcrumbRoot": {
+        "en": "Dialogue",
+        "zh-Hans": "对话"
+      },
+      "questsSection": {
+        "en": "Quests in This Chapter",
+        "zh-Hans": "本章节任务"
+      },
+      "speakersSection": {
+        "en": "All Speakers ({count})",
+        "zh-Hans": "全部出场角色（{count}）"
+      },
+      "linkedActivities": {
+        "en": "Linked Events",
+        "zh-Hans": "关联活动"
+      },
+      "searchInChapter": {
+        "en": "Search in chapter",
+        "zh-Hans": "在本章中搜索文本"
+      }
+    },
+    "activityPage": {
+      "chaptersSection": {
+        "en": "Event Chapters",
+        "zh-Hans": "活动章节"
+      },
+      "questsSection": {
+        "en": "Event Quests",
+        "zh-Hans": "活动任务"
+      },
+      "directTalksSection": {
+        "en": "Event World Talks",
+        "zh-Hans": "活动大世界对话"
+      },
+      "searchInActivity": {
+        "en": "Search in event",
+        "zh-Hans": "在本活动中搜索文本"
+      },
+      "emptyActivity": {
+        "en": "No linked dialogue content recorded for this event.",
+        "zh-Hans": "该活动暂无关联对话内容。"
+      }
+    },
+    "tagPage": {
+      "questsCount": {
+        "en": "{count} tagged quests",
+        "zh-Hans": "共 {count} 个任务"
+      }
+    },
+    "reader": {
+      "showTechIds": {
+        "en": "Show IDs",
+        "zh-Hans": "显示技术 ID"
+      },
+      "viewChangesPill": {
+        "en": "View patch changes ({summary})",
+        "zh-Hans": "查看本版本改动（{summary}）"
+      },
+      "newInPatchBadge": {
+        "en": "New in {version}",
+        "zh-Hans": "{version} 新增"
+      },
+      "searchInCollection": {
+        "en": "Search lines",
+        "zh-Hans": "在合集中搜索"
+      },
+      "prevQuest": {
+        "en": "Previous quest",
+        "zh-Hans": "上一任务"
+      },
+      "nextQuest": {
+        "en": "Next quest",
+        "zh-Hans": "下一任务"
+      },
+      "navPanelAriaLabel": {
+        "en": "Cast & Outline",
+        "zh-Hans": "角色与目录"
+      },
+      "navPanelOpen": {
+        "en": "Cast & Outline ({count})",
+        "zh-Hans": "角色与目录（{count}）"
+      },
+      "navPanelClose": {
+        "en": "Collapse panel",
+        "zh-Hans": "收起侧栏"
+      },
+      "navTabCast": {
+        "en": "All Speakers ({count})",
+        "zh-Hans": "全部角色（{count}）"
+      },
+      "navTabOutline": {
+        "en": "Steps",
+        "zh-Hans": "步骤目录"
+      },
+      "filterSpeakersPlaceholder": {
+        "en": "Filter speakers...",
+        "zh-Hans": "筛选角色…"
+      },
+      "clearSpeakerSelection": {
+        "en": "Clear selection ({count})",
+        "zh-Hans": "清空已选（{count}）"
+      },
+      "selectedSpeakersCount": {
+        "en": "{count} selected · {lines} lines",
+        "zh-Hans": "已选 {count} 位 · {lines} 句"
+      },
+      "filterMatchingConvs": {
+        "en": "Only matching conversations",
+        "zh-Hans": "仅看相关对话段"
+      },
+      "prevMatch": {
+        "en": "Previous",
+        "zh-Hans": "上一处"
+      },
+      "nextMatch": {
+        "en": "Next",
+        "zh-Hans": "下一处"
+      },
+      "stepCounter": {
+        "en": "{current} / {total}",
+        "zh-Hans": "{current} / {total}"
+      },
+      "unattachedConversations": {
+        "en": "Additional Conversations",
+        "zh-Hans": "其他对话"
+      },
+      "unattachedSubtitles": {
+        "en": "Additional Cutscene Subtitles",
+        "zh-Hans": "其他过场动画字幕"
+      },
+      "cutsceneSubtitleBadge": {
+        "en": "Cutscene Subtitle",
+        "zh-Hans": "过场动画字幕"
+      },
+      "choiceBadge": {
+        "en": "Choice",
+        "zh-Hans": "选项"
+      },
+      "narratorLabel": {
+        "en": "Narration",
+        "zh-Hans": "旁白"
+      },
+      "backEdgeJump": {
+        "en": "Jump to #{node}",
+        "zh-Hans": "跳转至 #{node}"
+      },
+      "orExitHint": {
+        "en": "Or: {text}",
+        "zh-Hans": "或：{text}"
+      },
+      "speakerMenu": {
+        "ariaLabel": {
+          "en": "Speaker actions for {name}",
+          "zh-Hans": "{name} 的相关操作"
+        },
+        "spotlightInCollection": {
+          "en": "Spotlight in this collection",
+          "zh-Hans": "在本合集筛选此角色"
+        },
+        "unspotlightInCollection": {
+          "en": "Remove spotlight in this collection",
+          "zh-Hans": "取消本合集角色筛选"
+        },
+        "searchAllText": {
+          "en": "Search in All Text",
+          "zh-Hans": "全量文本搜索"
+        },
+        "searchChangelogText": {
+          "en": "Search in Text Changelog",
+          "zh-Hans": "文本改动搜索"
+        },
+        "searchOverride": {
+          "en": "Search display name: {name}",
+          "zh-Hans": "按显示名搜索：{name}"
+        },
+        "searchOverrideChangelog": {
+          "en": "Search display name in changelog: {name}",
+          "zh-Hans": "按显示名在改动中搜索：{name}"
+        },
+        "searchTitle": {
+          "en": "Search title: {name}",
+          "zh-Hans": "按称谓搜索：{name}"
+        },
+        "searchTitleChangelog": {
+          "en": "Search title in changelog: {name}",
+          "zh-Hans": "按称谓在改动中搜索：{name}"
+        },
+        "close": {
+          "en": "Close speaker menu",
+          "zh-Hans": "关闭角色菜单"
+        }
+      },
+      "copyLine": {
+        "en": "Copy line",
+        "zh-Hans": "复制台词"
+      },
+      "copyPermalink": {
+        "en": "Copy link",
+        "zh-Hans": "复制锚点链接"
+      },
+      "copiedPermalink": {
+        "en": "Copied link",
+        "zh-Hans": "已复制链接"
+      },
+      "openConversation": {
+        "en": "Open conversation",
+        "zh-Hans": "单独打开对话段"
+      },
+      "noDialogueContent": {
+        "en": "This collection has no recorded dialogue lines or cutscene subtitles.",
+        "zh-Hans": "该合集未收录对话台词或过场动画字幕。"
+      },
+      "changesBarTitle": {
+        "en": "In-Context Changelog",
+        "zh-Hans": "文内改动视图"
+      },
+      "changesPrev": {
+        "en": "Previous change",
+        "zh-Hans": "上一处改动"
+      },
+      "changesNext": {
+        "en": "Next change",
+        "zh-Hans": "下一处改动"
+      },
+      "changesFilterConvs": {
+        "en": "Changed conversations only",
+        "zh-Hans": "仅看含改动对话段"
+      },
+      "exitChangesMode": {
+        "en": "Exit changes view",
+        "zh-Hans": "退出改动视图"
+      },
+      "noChangesInLocale": {
+        "en": "No changed lines recorded in {locale} for this release window.",
+        "zh-Hans": "当前版本窗口内 {locale} 没有改动的台词。"
+      },
+      "minimapAriaLabel": {
+        "en": "Dialogue progress minimap",
+        "zh-Hans": "对话进度缩略条"
+      },
+      "minimapTooltip": {
+        "en": "Line {index} · {speaker}",
+        "zh-Hans": "第 {index} 句 · {speaker}"
+      },
+      "minimapTooltipWithStep": {
+        "en": "Line {index} · {speaker} · {step}",
+        "zh-Hans": "第 {index} 句 · {speaker} · {step}"
+      },
+      "poolJumpLabel": {
+        "en": "Jump to dialog node ID",
+        "zh-Hans": "按节点 ID 跳转窗口"
+      },
+      "poolJumpPlaceholder": {
+        "en": "Dialog node ID...",
+        "zh-Hans": "输入节点 ID…"
+      },
+      "poolJumpSubmit": {
+        "en": "Jump",
+        "zh-Hans": "跳转"
+      },
+      "poolJumpInvalid": {
+        "en": "Enter a valid numeric dialog node ID.",
+        "zh-Hans": "请输入有效的纯数字节点 ID。"
+      },
+      "poolNodeNotFound": {
+        "en": "Dialog node #{node} was not found in this pool.",
+        "zh-Hans": "在此对话池中未找到节点 #{node}。"
+      },
+      "poolWindowBanner": {
+        "en": "Centered window around #{node} (conversations {start}–{end} of {total})",
+        "zh-Hans": "已定位节点 #{node} 附近窗口（第 {start}–{end} / {total} 段对话）"
+      },
+      "poolWindowEarlier": {
+        "en": "Earlier",
+        "zh-Hans": "更早"
+      },
+      "poolWindowLater": {
+        "en": "Later",
+        "zh-Hans": "更晚"
+      },
+      "poolBackToPages": {
+        "en": "Back to paged browsing",
+        "zh-Hans": "返回分页浏览"
+      },
+      "poolSpeakersOpenSearch": {
+        "en": "Search speaker lines in this pool",
+        "zh-Hans": "在文本搜索中查看此角色在本池的台词"
+      },
+      "poolSpeakersLoading": {
+        "en": "Loading all speakers...",
+        "zh-Hans": "正在加载全部角色…"
+      },
+      "poolSpeakersError": {
+        "en": "Failed to load speakers.",
+        "zh-Hans": "加载角色列表失败。"
+      },
+      "poolSpeakersShowMore": {
+        "en": "Show {count} more speakers",
+        "zh-Hans": "展开更多 {count} 位角色"
+      },
+      "conversationViewInCollection": {
+        "en": "View in parent collection",
+        "zh-Hans": "在所属合集中查看"
+      },
+      "conversationViewInPoolWindow": {
+        "en": "View surrounding pool window",
+        "zh-Hans": "在对话池上下文窗口中查看"
+      },
+      "targetNodeHighlighted": {
+        "en": "Jumped to #{node}",
+        "zh-Hans": "已定位至 #{node}"
+      }
+    }
+  },
+  "excel": {
+    "pageTitle": {
+      "en": "Excel Tables",
+      "zh-Hans": "Excel 数据表"
+    },
+    "directory": {
+      "heading": {
+        "en": "Excel Tables",
+        "zh-Hans": "Excel 数据表"
+      },
+      "summary": {
+        "en": "{total} tables · {changed} changed in {to}",
+        "zh-Hans": "共 {total} 张表 · {to} 中改动 {changed} 张"
+      },
+      "summaryNoDiff": {
+        "en": "{total} tables in {channel}",
+        "zh-Hans": "{channel}共收录 {total} 张表"
+      },
+      "searchLabel": {
+        "en": "Filter Excel tables",
+        "zh-Hans": "筛选 Excel 表"
+      },
+      "searchPlaceholder": {
+        "en": "Filter by filename or topic (e.g. Material, 圣遗物, Achievement, TCG)...",
+        "zh-Hans": "按文件名或主题筛选（如 Material、圣遗物、成就、七圣召唤）…"
+      },
+      "filterGroupLabel": {
+        "en": "Quick filters",
+        "zh-Hans": "快捷筛选"
+      },
+      "filterAll": {
+        "en": "All",
+        "zh-Hans": "全部"
+      },
+      "filterChanged": {
+        "en": "Changed in {to}",
+        "zh-Hans": "{to} 改动"
+      },
+      "filterNew": {
+        "en": "New in {to}",
+        "zh-Hans": "{to} 新增"
+      },
+      "filterBetaOnly": {
+        "en": "BETA-only",
+        "zh-Hans": "仅测试服"
+      },
+      "showingCount": {
+        "en": "Showing {shown} of {total} tables",
+        "zh-Hans": "显示 {shown} / {total} 张表"
+      },
+      "tableCaption": {
+        "en": "Excel tables in {channel} ({locale})",
+        "zh-Hans": "{channel} Excel 数据表列表（{locale}）"
+      },
+      "columns": {
+        "file": {
+          "en": "Table",
+          "zh-Hans": "数据表"
+        },
+        "debut": {
+          "en": "Debut",
+          "zh-Hans": "首发版本"
+        },
+        "records": {
+          "en": "Records",
+          "zh-Hans": "记录数"
+        },
+        "hashes": {
+          "en": "Text Hashes",
+          "zh-Hans": "文本 Hash"
+        },
+        "size": {
+          "en": "Size",
+          "zh-Hans": "大小"
+        },
+        "diff": {
+          "en": "Patch Diff",
+          "zh-Hans": "版本改动"
+        },
+        "actions": {
+          "en": "Actions",
+          "zh-Hans": "操作"
+        }
+      },
+      "debutTooltip": {
+        "en": "First archive version containing this file (empty stub files may have had no localized text yet).",
+        "zh-Hans": "该表在归档中的首发版本（空占位表在首发时可能尚未包含本地化文本）。"
+      },
+      "betaOnlyBadge": {
+        "en": "BETA-only",
+        "zh-Hans": "仅测试服"
+      },
+      "newTableBadge": {
+        "en": "New",
+        "zh-Hans": "新增"
+      },
+      "openDiff": {
+        "en": "Diff",
+        "zh-Hans": "差异"
+      },
+      "noChangesDash": {
+        "en": "—",
+        "zh-Hans": "—"
+      },
+      "emptyTitle": {
+        "en": "No matching Excel tables",
+        "zh-Hans": "没有匹配的 Excel 数据表"
+      },
+      "emptyBody": {
+        "en": "Try another filename, EN/ZH topic keyword, or switch back to All tables.",
+        "zh-Hans": "请尝试其他文件名或中英文主题词，或切回「全部」。"
+      },
+      "showMore": {
+        "en": "Show all {count} remaining tables",
+        "zh-Hans": "显示其余 {count} 张表"
+      }
+    },
+    "file": {
+      "breadcrumbAriaLabel": {
+        "en": "Breadcrumb",
+        "zh-Hans": "面包屑导航"
+      },
+      "breadcrumbRoot": {
+        "en": "Excel",
+        "zh-Hans": "Excel"
+      },
+      "switcherLabel": {
+        "en": "Switch Excel table",
+        "zh-Hans": "切换数据表"
+      },
+      "switcherPlaceholder": {
+        "en": "Jump to another table...",
+        "zh-Hans": "跳转至其他数据表…"
+      },
+      "tabsAriaLabel": {
+        "en": "Excel file views",
+        "zh-Hans": "Excel 文件视图"
+      },
+      "tabRecords": {
+        "en": "Records",
+        "zh-Hans": "记录视图"
+      },
+      "tabJson": {
+        "en": "Annotated JSON",
+        "zh-Hans": "注释 JSON"
+      },
+      "tabDiff": {
+        "en": "Patch Changes",
+        "zh-Hans": "版本改动"
+      },
+      "removedDisabledNote": {
+        "en": "Removed in {to}",
+        "zh-Hans": "已在 {to} 移除"
+      },
+      "metaDebut": {
+        "en": "Debut {version}",
+        "zh-Hans": "首发 {version}"
+      },
+      "metaRecords": {
+        "en": "{count} records",
+        "zh-Hans": "{count} 条记录"
+      },
+      "metaHashes": {
+        "en": "{count} text hashes",
+        "zh-Hans": "{count} 个文本 Hash"
+      },
+      "metaLines": {
+        "en": "{count} lines",
+        "zh-Hans": "{count} 行"
+      },
+      "searchInTextSlice": {
+        "en": "Search in Text",
+        "zh-Hans": "在文本搜索中查看"
+      },
+      "filterLabel": {
+        "en": "Filter records in this table",
+        "zh-Hans": "筛选本表记录"
+      },
+      "filterScopeAriaLabel": {
+        "en": "Filter scope",
+        "zh-Hans": "筛选范围"
+      },
+      "scopeText": {
+        "en": "Text",
+        "zh-Hans": "本地化文本"
+      },
+      "scopeRaw": {
+        "en": "Raw JSON",
+        "zh-Hans": "原始 JSON"
+      },
+      "filterPlaceholderText": {
+        "en": "Search localized text, hash, or exact ID...",
+        "zh-Hans": "搜索本地化文本、Hash 或精确 ID…"
+      },
+      "filterPlaceholderRaw": {
+        "en": "Substring in raw JSON (min 2 chars, Enter to run)...",
+        "zh-Hans": "原始 JSON 子串匹配（至少 2 字符，回车执行）…"
+      },
+      "filterSubmit": {
+        "en": "Filter",
+        "zh-Hans": "筛选"
+      },
+      "filterClear": {
+        "en": "Clear",
+        "zh-Hans": "清空"
+      },
+      "jumpLabel": {
+        "en": "Jump to line or record ID",
+        "zh-Hans": "跳转到行号或记录 ID"
+      },
+      "jumpPlaceholderRecords": {
+        "en": "Jump #ID or L#...",
+        "zh-Hans": "跳转 #ID 或 L行号…"
+      },
+      "jumpPlaceholderJson": {
+        "en": "Jump L# or #ID...",
+        "zh-Hans": "跳转 L行号 或 #ID…"
+      },
+      "jumpSubmit": {
+        "en": "Go",
+        "zh-Hans": "跳转"
+      },
+      "pageSizeLabel": {
+        "en": "Records per page",
+        "zh-Hans": "每页记录数"
+      },
+      "pageSizeOption": {
+        "en": "{count} / page",
+        "zh-Hans": "{count} 条/页"
+      },
+      "resultsSummary": {
+        "en": "Showing records {start}–{end} of {total}",
+        "zh-Hans": "显示第 {start}–{end} 条，共 {total} 条记录"
+      },
+      "resultsSummaryLocalized": {
+        "en": "Showing {start}–{end} of {localized} localized records ({total} total in table)",
+        "zh-Hans": "显示第 {start}–{end} 条，共 {localized} 条含文本记录（全表 {total} 条）"
+      },
+      "matchedSummary": {
+        "en": "{matched} matching records (showing {start}–{end})",
+        "zh-Hans": "匹配 {matched} 条记录（显示第 {start}–{end} 条）"
+      },
+      "matchedCappedSummary": {
+        "en": "{matched}+ matching records (scan capped; refine query for exact total)",
+        "zh-Hans": "匹配 {matched}+ 条记录（已达扫描上限，请缩小关键词范围）"
+      },
+      "jumpedToRecord": {
+        "en": "Jumped to record #{index} (L{line})",
+        "zh-Hans": "已定位至第 {index} 条记录（L{line}）"
+      },
+      "jumpedToLine": {
+        "en": "Jumped to L{line}",
+        "zh-Hans": "已定位至 L{line}"
+      },
+      "recordFallbackTitle": {
+        "en": "Record #{index}",
+        "zh-Hans": "记录 #{index}"
+      },
+      "recordIdPrefix": {
+        "en": "{field}:",
+        "zh-Hans": "{field}："
+      },
+      "statusAdded": {
+        "en": "Added",
+        "zh-Hans": "新增"
+      },
+      "statusModified": {
+        "en": "Modified",
+        "zh-Hans": "修改"
+      },
+      "statusRemoved": {
+        "en": "Removed",
+        "zh-Hans": "移除"
+      },
+      "openLineInJson": {
+        "en": "L{start}–L{end} JSON",
+        "zh-Hans": "L{start}–L{end} JSON"
+      },
+      "openSingleLineInJson": {
+        "en": "L{line} JSON",
+        "zh-Hans": "L{line} JSON"
+      },
+      "inFullTableLink": {
+        "en": "In full table (L{line})",
+        "zh-Hans": "在全表中定位（L{line}）"
+      },
+      "rawJsonToggle": {
+        "en": "Raw JSON ({count} other fields)",
+        "zh-Hans": "原始 JSON（含其余 {count} 个字段）"
+      },
+      "rawJsonTogglePlain": {
+        "en": "Raw JSON",
+        "zh-Hans": "原始 JSON"
+      },
+      "copyJson": {
+        "en": "Copy JSON",
+        "zh-Hans": "复制 JSON"
+      },
+      "copiedJson": {
+        "en": "Copied",
+        "zh-Hans": "已复制"
+      },
+      "copyTableName": {
+        "en": "Copy table name",
+        "zh-Hans": "复制表名"
+      },
+      "copiedTableName": {
+        "en": "Copied table name",
+        "zh-Hans": "已复制表名"
+      },
+      "matchedRawLinesLabel": {
+        "en": "Matched raw JSON lines",
+        "zh-Hans": "命中的原始 JSON 行"
+      },
+      "noLocalizedFields": {
+        "en": "No localized text fields in this record.",
+        "zh-Hans": "该记录不含本地化文本字段。"
+      },
+      "unresolvedHash": {
+        "en": "(No {locale} text in TextMap)",
+        "zh-Hans": "（TextMap 中无 {locale} 文本）"
+      },
+      "emptyRecordsTitle": {
+        "en": "No matching records",
+        "zh-Hans": "没有匹配的记录"
+      },
+      "emptyRecordsBody": {
+        "en": "Try another query or switch between Text and Raw JSON scope.",
+        "zh-Hans": "请尝试其他关键词，或在「本地化文本」与「原始 JSON」之间切换。"
+      },
+      "emptyTableBody": {
+        "en": "This table has no top-level JSON records.",
+        "zh-Hans": "该数据表不含顶层 JSON 记录。"
+      },
+      "emptyLocalizedTableBody": {
+        "en": "No records in this table contain localized text hashes. Open Annotated JSON to inspect raw entries.",
+        "zh-Hans": "该数据表不含带本地化文本的记录，可前往「注释 JSON」查看原始条目。"
+      },
+      "pageOutOfRangeTitle": {
+        "en": "Page {page} is out of range",
+        "zh-Hans": "第 {page} 页超出范围"
+      },
+      "pageOutOfRangeBody": {
+        "en": "This view has {total} records.",
+        "zh-Hans": "当前视图共有 {total} 条记录。"
+      },
+      "backToFirstPage": {
+        "en": "Back to page 1",
+        "zh-Hans": "返回第 1 页"
+      },
+      "jsonWindowRange": {
+        "en": "Lines {start}–{end} of {total}",
+        "zh-Hans": "第 {start}–{end} 行 / 共 {total} 行"
+      },
+      "jsonFullLoaded": {
+        "en": "Full file loaded ({total} lines)",
+        "zh-Hans": "已加载完整文件（共 {total} 行）"
+      },
+      "jsonPrevWindow": {
+        "en": "Previous window",
+        "zh-Hans": "上一窗口"
+      },
+      "jsonNextWindow": {
+        "en": "Next window",
+        "zh-Hans": "下一窗口"
+      },
+      "jsonFirstWindow": {
+        "en": "Start",
+        "zh-Hans": "回到开头"
+      },
+      "jsonAnnotationsToggle": {
+        "en": "Annotations",
+        "zh-Hans": "文本注释"
+      },
+      "jsonCopyWindow": {
+        "en": "Copy window",
+        "zh-Hans": "复制当前窗口"
+      },
+      "jsonCopyFull": {
+        "en": "Copy full JSON",
+        "zh-Hans": "复制完整 JSON"
+      },
+      "jsonOpenHashHistory": {
+        "en": "Open history for hash {hash}",
+        "zh-Hans": "查看 Hash {hash} 的历史版本"
+      },
+      "jsonOpenRecordView": {
+        "en": "Open in Records view",
+        "zh-Hans": "在记录视图中打开"
+      }
+    },
+    "diff": {
+      "subtitle": {
+        "en": "Localized text changes ({from} → {to})",
+        "zh-Hans": "本地化文本改动（{from} → {to}）"
+      },
+      "subtitleNoWindow": {
+        "en": "Localized text changes",
+        "zh-Hans": "本地化文本改动"
+      },
+      "kindGroupLabel": {
+        "en": "Filter by record change kind",
+        "zh-Hans": "按记录改动类型筛选"
+      },
+      "kindAll": {
+        "en": "All ({count})",
+        "zh-Hans": "全部（{count}）"
+      },
+      "kindModified": {
+        "en": "Modified ({count})",
+        "zh-Hans": "修改（{count}）"
+      },
+      "kindAdded": {
+        "en": "Added ({count})",
+        "zh-Hans": "新增（{count}）"
+      },
+      "kindRemoved": {
+        "en": "Removed ({count})",
+        "zh-Hans": "移除（{count}）"
+      },
+      "fieldsLabel": {
+        "en": "Changed fields:",
+        "zh-Hans": "改动字段："
+      },
+      "allFields": {
+        "en": "All fields",
+        "zh-Hans": "全部字段"
+      },
+      "filterPlaceholder": {
+        "en": "Filter diff by ID, field, hash, or text...",
+        "zh-Hans": "按 ID、字段名、Hash 或文本筛选差异…"
+      },
+      "filterLabel": {
+        "en": "Filter changed records",
+        "zh-Hans": "筛选改动记录"
+      },
+      "resultsCount": {
+        "en": "Showing {start}–{end} of {total} changed records",
+        "zh-Hans": "显示第 {start}–{end} 条，共 {total} 条改动记录"
+      },
+      "contextStripLabel": {
+        "en": "Context",
+        "zh-Hans": "上下文"
+      },
+      "openRecord": {
+        "en": "Open record",
+        "zh-Hans": "打开记录"
+      },
+      "emptyNoChangesTitle": {
+        "en": "No {locale} localized text changes in {from} → {to}",
+        "zh-Hans": "{from} → {to} 中该表没有 {locale} 本地化文本改动"
+      },
+      "emptyNoChangesNoWindow": {
+        "en": "No {locale} localized text changes recorded",
+        "zh-Hans": "该表暂无 {locale} 本地化文本改动记录"
+      },
+      "emptyNoChangesBody": {
+        "en": "Non-text numeric or structural fields may still have changed between patches.",
+        "zh-Hans": "版本之间可能仍存在非本地化文本的数值或结构改动。"
+      },
+      "switchCounterpart": {
+        "en": "View {locale} changes (+{added} ~{modified} -{removed})",
+        "zh-Hans": "查看 {locale} 改动（+{added} ~{modified} -{removed}）"
+      },
+      "browseRecordsCta": {
+        "en": "Browse records",
+        "zh-Hans": "浏览记录视图"
+      },
+      "emptyFilteredTitle": {
+        "en": "No changed records match these filters",
+        "zh-Hans": "没有符合当前筛选条件的改动记录"
+      },
+      "clearDiffFilters": {
+        "en": "Clear filters",
+        "zh-Hans": "清空筛选"
+      },
+      "removedFileBanner": {
+        "en": "This table was removed in {to}. Showing the localized text records that were removed.",
+        "zh-Hans": "该数据表已在 {to} 移除，以下展示被移除的本地化文本记录。"
+      },
+      "removedSecondaryNotice": {
+        "en": "(Removed in {locale})",
+        "zh-Hans": "（已在 {locale} 中移除）"
+      }
+    },
+    "changelog": {
+      "subtitle": {
+        "en": "Localized text changes ({from} → {to})",
+        "zh-Hans": "本地化文本改动（{from} → {to}）"
+      },
+      "kpiChangedTables": {
+        "en": "Changed tables",
+        "zh-Hans": "改动数据表"
+      },
+      "kpiTableBreakdown": {
+        "en": "+{added} added · ~{modified} modified · -{removed} removed",
+        "zh-Hans": "+{added} 新增 · ~{modified} 修改 · -{removed} 移除"
+      },
+      "kpiAddedRecords": {
+        "en": "Added records",
+        "zh-Hans": "新增记录"
+      },
+      "kpiModifiedRecords": {
+        "en": "Modified records",
+        "zh-Hans": "修改记录"
+      },
+      "kpiRemovedRecords": {
+        "en": "Removed records",
+        "zh-Hans": "移除记录"
+      },
+      "filterPlaceholder": {
+        "en": "Filter changed tables by filename or topic...",
+        "zh-Hans": "按文件名或中英文主题筛选改动表…"
+      },
+      "filterLabel": {
+        "en": "Filter changed Excel tables",
+        "zh-Hans": "筛选改动的 Excel 表"
+      },
+      "kindGroupLabel": {
+        "en": "Filter by table change kind",
+        "zh-Hans": "按数据表改动类型筛选"
+      },
+      "kindAll": {
+        "en": "All ({count})",
+        "zh-Hans": "全部（{count}）"
+      },
+      "kindAdded": {
+        "en": "New ({count})",
+        "zh-Hans": "新增表（{count}）"
+      },
+      "kindModified": {
+        "en": "Modified ({count})",
+        "zh-Hans": "修改表（{count}）"
+      },
+      "kindRemoved": {
+        "en": "Removed ({count})",
+        "zh-Hans": "移除表（{count}）"
+      },
+      "sortLabel": {
+        "en": "Sort changed tables",
+        "zh-Hans": "排序方式"
+      },
+      "sortOptions": {
+        "total": {
+          "en": "Most changed",
+          "zh-Hans": "改动最多"
+        },
+        "modified": {
+          "en": "Most edited (~)",
+          "zh-Hans": "修改最多（~）"
+        },
+        "alpha": {
+          "en": "A–Z",
+          "zh-Hans": "文件名 A–Z"
+        }
+      },
+      "sectionNew": {
+        "en": "New tables ({count})",
+        "zh-Hans": "新增数据表（{count}）"
+      },
+      "sectionModified": {
+        "en": "Modified tables ({count})",
+        "zh-Hans": "修改数据表（{count}）"
+      },
+      "sectionRemoved": {
+        "en": "Removed tables ({count})",
+        "zh-Hans": "移除数据表（{count}）"
+      },
+      "colTable": {
+        "en": "Table",
+        "zh-Hans": "数据表"
+      },
+      "colAdded": {
+        "en": "+Added",
+        "zh-Hans": "+新增"
+      },
+      "colModified": {
+        "en": "~Modified",
+        "zh-Hans": "~修改"
+      },
+      "colRemoved": {
+        "en": "-Removed",
+        "zh-Hans": "-移除"
+      },
+      "colLinks": {
+        "en": "Links",
+        "zh-Hans": "快捷入口"
+      },
+      "viewDiff": {
+        "en": "Diff",
+        "zh-Hans": "差异"
+      },
+      "browseFile": {
+        "en": "Browse",
+        "zh-Hans": "浏览"
+      },
+      "textChangelogLink": {
+        "en": "Text diffs",
+        "zh-Hans": "文本改动"
+      },
+      "emptyNoEntries": {
+        "en": "No localized Excel text changes recorded in {locale} for this release window.",
+        "zh-Hans": "当前版本窗口内 {locale} 没有 Excel 本地化文本改动。"
+      },
+      "emptyFiltered": {
+        "en": "No changed tables match your current filter.",
+        "zh-Hans": "没有符合当前筛选条件的改动数据表。"
+      }
+    }
+  }
+}

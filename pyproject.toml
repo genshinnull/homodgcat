@@ -1,0 +1,176 @@
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[project]
+name = "homodgcat"
+version = "0.1.0"
+description = "Genshin Impact in-game text archive"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.15"
+dependencies = [
+    "anyio",
+    "click",
+    "jinja2",
+    "litestar",
+    "litestar-granian",
+    "litestar-vite",
+    "msgspec",
+    "pypinyin",
+    "pysubs2",
+    "tantivy",
+]
+
+[project.urls]
+Homepage = "https://github.com/genshinnull/homodgcat"
+Repository = "https://github.com/genshinnull/homodgcat"
+Issues = "https://github.com/genshinnull/homodgcat/issues"
+
+[project.scripts]
+homodgcat = "homodgcat.cli:main"
+
+[dependency-groups]
+dev = [
+    "filelock",
+    "pre-commit",
+    "pytest",
+    "pytest-xdist",
+    "ruff",
+    "ty",
+]
+
+[tool.uv]
+exclude-newer = "1 day"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "A",
+    "ANN",
+    "ARG",
+    "B",
+    "BLE",
+    "C4",
+    "DTZ",
+    "E",
+    "ERA",
+    "F",
+    "FA",
+    "FLY",
+    "FURB",
+    "G",
+    "I",
+    "ICN",
+    "INP",
+    "ISC",
+    "LOG",
+    "N",
+    "PERF101",
+    "PERF102",
+    "PERF203",
+    "PERF403",
+    "PGH",
+    "PIE",
+    "PLC",
+    "PLE",
+    "PLR0402",
+    "PLR1704",
+    "PLR1711",
+    "PLR1714",
+    "PLR1716",
+    "PLR1722",
+    "PLR1730",
+    "PLR1733",
+    "PLR1736",
+    "PLR5501",
+    "PLW",
+    "PT001",
+    "PT003",
+    "PT006",
+    "PT007",
+    "PT008",
+    "PT009",
+    "PT010",
+    "PT012",
+    "PT013",
+    "PT014",
+    "PT015",
+    "PT016",
+    "PT017",
+    "PT020",
+    "PT021",
+    "PT022",
+    "PT023",
+    "PT024",
+    "PT025",
+    "PT026",
+    "PT027",
+    "PT028",
+    "PT030",
+    "PT031",
+    "PTH",
+    "PYI",
+    "RET",
+    "RSE",
+    "RUF",
+    "SIM",
+    "SLF",
+    "SLOT",
+    "T10",
+    "T20",
+    "TID",
+    "TRY002",
+    "TRY004",
+    "TRY201",
+    "TRY203",
+    "TRY400",
+    "TRY401",
+    "UP",
+    "W",
+    "YTT",
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"typing.Any".msg = ""
+"os.cpu_count".msg = ""
+"multiprocessing.cpu_count".msg = ""
+"fnmatch.fnmatch".msg = ""
+"fnmatch.filter".msg = ""
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["RUF001"]
+
+[tool.ty.environment]
+python-platform = "all"
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+disjoint-cast = "error"
+division-by-zero = "error"
+dynamic-function-decorator-return = "error"
+invalid-legacy-positional-parameter = "error"
+mismatched-enum-name = "error"
+mismatched-namedtuple-name = "error"
+mismatched-sentinel-name = "error"
+missing-direct-dependency = "error"
+missing-override-decorator = "error"
+missing-type-argument = "error"
+possibly-missing-attribute = "error"
+possibly-missing-import = "error"
+possibly-unresolved-reference = "error"
+unsound-assignment = "error"
+unsound-return = "error"
+unsound-yield = "error"
+unsupported-dynamic-base = "error"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-n", "auto", "--maxprocesses=8", "--dist", "worksteal"]
+filterwarnings = ["error"]

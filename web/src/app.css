@@ -1,0 +1,289 @@
+@import "tailwindcss";
+
+@custom-variant dark {
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) & {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not(:has(> head > meta[name="color-scheme"][content="light"])) & {
+      @slot;
+    }
+  }
+}
+
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  --radius: 0.5rem;
+  --background: light-dark(oklch(0.985 0.003 250), oklch(0.145 0.012 258));
+  --foreground: light-dark(oklch(0.18 0.016 255), oklch(0.95 0.006 250));
+  --card: light-dark(oklch(1 0 0), oklch(0.185 0.015 258));
+  --card-foreground: light-dark(oklch(0.18 0.016 255), oklch(0.95 0.006 250));
+  --popover: light-dark(oklch(1 0 0), oklch(0.185 0.015 258));
+  --popover-foreground: light-dark(oklch(0.18 0.016 255), oklch(0.95 0.006 250));
+  --primary: light-dark(oklch(0.46 0.14 252), oklch(0.73 0.13 248));
+  --primary-foreground: light-dark(oklch(0.99 0.003 250), oklch(0.15 0.016 258));
+  --secondary: light-dark(oklch(0.945 0.009 250), oklch(0.245 0.017 258));
+  --secondary-foreground: light-dark(oklch(0.22 0.018 255), oklch(0.94 0.007 250));
+  --muted: light-dark(oklch(0.955 0.007 250), oklch(0.22 0.016 258));
+  --muted-foreground: light-dark(oklch(0.44 0.02 255), oklch(0.75 0.015 250));
+  --accent: light-dark(oklch(0.94 0.032 252), oklch(0.265 0.055 252));
+  --accent-foreground: light-dark(oklch(0.34 0.12 252), oklch(0.87 0.08 248));
+  --destructive: light-dark(oklch(0.53 0.21 25), oklch(0.68 0.18 22));
+  --border: light-dark(oklch(0.875 0.01 250), oklch(0.31 0.018 258));
+  --border-subtle: light-dark(oklch(0.925 0.007 250), oklch(0.255 0.016 258));
+  --input: light-dark(oklch(0.65 0.015 250), oklch(0.5 0.02 258));
+  --ring: light-dark(oklch(0.52 0.14 252), oklch(0.73 0.13 248));
+
+  --surface-subtle: light-dark(oklch(0.968 0.006 250), oklch(0.215 0.016 258));
+  --disabled-pill: light-dark(oklch(0.935 0.007 250), oklch(0.24 0.014 258));
+  --disabled-pill-foreground: light-dark(oklch(0.44 0.016 255), oklch(0.76 0.014 250));
+  --disabled-pill-border: light-dark(oklch(0.83 0.01 250), oklch(0.37 0.018 258));
+
+  --mark: light-dark(oklch(0.92 0.11 92), oklch(0.42 0.11 86));
+  --mark-foreground: light-dark(oklch(0.2 0.03 70), oklch(0.97 0.03 92));
+  --ruby-foreground: light-dark(oklch(0.42 0.11 252), oklch(0.78 0.11 245));
+
+  --diff-add: light-dark(oklch(0.94 0.055 152), oklch(0.26 0.065 154));
+  --diff-add-foreground: light-dark(oklch(0.3 0.11 152), oklch(0.86 0.12 152));
+  --diff-add-border: light-dark(oklch(0.78 0.1 152), oklch(0.44 0.1 154));
+  --diff-del: light-dark(oklch(0.945 0.045 20), oklch(0.27 0.075 22));
+  --diff-del-foreground: light-dark(oklch(0.42 0.15 22), oklch(0.88 0.11 22));
+  --diff-del-border: light-dark(oklch(0.81 0.1 20), oklch(0.47 0.12 22));
+  --diff-mod: light-dark(oklch(0.95 0.06 78), oklch(0.28 0.065 74));
+  --diff-mod-foreground: light-dark(oklch(0.4 0.11 65), oklch(0.89 0.11 80));
+  --diff-mod-border: light-dark(oklch(0.82 0.1 76), oklch(0.48 0.1 76));
+
+  --beta-channel: light-dark(oklch(0.95 0.065 78), oklch(0.28 0.07 74));
+  --beta-channel-foreground: light-dark(oklch(0.39 0.115 62), oklch(0.9 0.115 80));
+  --beta-channel-border: light-dark(oklch(0.81 0.105 74), oklch(0.5 0.11 76));
+
+  --code-key: light-dark(oklch(0.38 0.12 252), oklch(0.8 0.1 248));
+  --code-string: light-dark(oklch(0.36 0.11 152), oklch(0.82 0.11 152));
+  --code-number: light-dark(oklch(0.45 0.13 55), oklch(0.84 0.11 72));
+  --code-keyword: light-dark(oklch(0.44 0.14 300), oklch(0.82 0.11 300));
+  --excel-highlight: light-dark(oklch(0.95 0.045 252), oklch(0.25 0.055 252));
+}
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-border-subtle: var(--border-subtle);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-surface-subtle: var(--surface-subtle);
+  --color-disabled-pill: var(--disabled-pill);
+  --color-disabled-pill-foreground: var(--disabled-pill-foreground);
+  --color-disabled-pill-border: var(--disabled-pill-border);
+  --color-mark: var(--mark);
+  --color-mark-foreground: var(--mark-foreground);
+  --color-ruby-foreground: var(--ruby-foreground);
+  --color-diff-add: var(--diff-add);
+  --color-diff-add-foreground: var(--diff-add-foreground);
+  --color-diff-add-border: var(--diff-add-border);
+  --color-diff-del: var(--diff-del);
+  --color-diff-del-foreground: var(--diff-del-foreground);
+  --color-diff-del-border: var(--diff-del-border);
+  --color-diff-mod: var(--diff-mod);
+  --color-diff-mod-foreground: var(--diff-mod-foreground);
+  --color-diff-mod-border: var(--diff-mod-border);
+  --color-beta-channel: var(--beta-channel);
+  --color-beta-channel-foreground: var(--beta-channel-foreground);
+  --color-beta-channel-border: var(--beta-channel-border);
+  --color-code-key: var(--code-key);
+  --color-code-string: var(--code-string);
+  --color-code-number: var(--code-number);
+  --color-code-keyword: var(--code-keyword);
+  --color-excel-highlight: var(--excel-highlight);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  body {
+    line-height: 1.5;
+  }
+
+  ruby {
+    ruby-position: over;
+    ruby-align: center;
+  }
+
+  rt {
+    font-size: 0.72em;
+    font-weight: 500;
+    color: var(--ruby-foreground);
+  }
+
+  dialog:modal {
+    overscroll-behavior: contain;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background-color: oklch(0 0 0 / 0.45);
+  }
+
+  input[type="search"]::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+}
+
+@layer components {
+  .deferred-key-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 72px;
+  }
+
+  dialog.drawer-stacked::backdrop {
+    background-color: oklch(0 0 0 / 0.15);
+  }
+
+  .archival-select {
+    appearance: none;
+    line-height: 1.25;
+  }
+
+  .archival-select:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  .archival-select option {
+    background-color: var(--popover);
+    color: var(--popover-foreground);
+  }
+
+  @supports (appearance: base-select) {
+    .archival-select,
+    .archival-select::picker(select) {
+      appearance: base-select;
+    }
+
+    .archival-select {
+      display: inline-flex;
+      align-items: center;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .archival-select::picker-icon {
+      display: none;
+    }
+
+    .archival-select::picker(select) {
+      background-color: var(--popover);
+      color: var(--popover-foreground);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 0.25rem;
+      box-shadow: 0 4px 12px oklch(0 0 0 / 0.12);
+    }
+
+    .archival-select option {
+      border-radius: var(--radius-sm);
+      padding: 0.375rem 0.5rem;
+      background-color: transparent;
+      color: var(--popover-foreground);
+    }
+
+    .archival-select option:hover,
+    .archival-select option:focus-visible,
+    .archival-select option:checked {
+      background-color: var(--accent);
+      color: var(--accent-foreground);
+    }
+  }
+
+  .speaker-action-popover {
+    inset: auto;
+    margin: 0;
+  }
+
+  @supports (position-area: block-end) {
+    .speaker-action-popover[data-anchored="true"] {
+      position-area: block-end span-inline-end;
+      position-try-fallbacks:
+        flip-block,
+        flip-inline,
+        flip-block flip-inline;
+      margin-block: 0.375rem;
+    }
+  }
+
+  .speaker-action-popover[data-anchored="false"] {
+    position: fixed;
+    top: var(--pop-top, 0px);
+    left: var(--pop-left, 0px);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .speaker-action-popover {
+      opacity: 0;
+      transition:
+        opacity 120ms ease-out,
+        display 120ms allow-discrete,
+        overlay 120ms allow-discrete;
+    }
+
+    .speaker-action-popover:popover-open {
+      opacity: 1;
+    }
+
+    @starting-style {
+      .speaker-action-popover:popover-open {
+        opacity: 0;
+      }
+    }
+  }
+
+  .leaderboard-row-deferred {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 72px;
+  }
+
+  .deferred-excel-card {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 220px;
+  }
+
+  .deferred-excel-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 48px;
+  }
+
+  .deferred-json-chunk {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 360px;
+  }
+}
