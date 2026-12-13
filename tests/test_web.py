@@ -30,7 +30,7 @@ from homodgcat.query import (
     QueryLimits,
     QuestCollectionContent,
 )
-from homodgcat.web.app import create_app
+from homodgcat.web.app import build_vite_config, create_app
 from homodgcat.web.cache import QueryCache
 from homodgcat.web.codec import (
     decode_dialogue_changelog,
@@ -461,6 +461,7 @@ def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
     assert prod_env["HOMODGCAT_BUNDLE"] == str(tmp_path.resolve())
     assert prod_env["HOMODGCAT_DEV_MODE"] == "0"
     assert prod_env["HOMODGCAT_DEBUG"] == "0"
+    assert prod_env["HOMODGCAT_VITE_SET_ENVIRONMENT"] == "0"
     assert prod_env["HOMODGCAT_ALLOW_UNPINNED"] == "0"
     assert prod_env["HOMODGCAT_VERIFY_CHECKSUMS"] == "0"
     assert prod_env["HOMODGCAT_MANIFEST_SHA256"] is None
@@ -493,6 +494,7 @@ def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
     dev_env = build_serve_env(dev)
     assert dev_env["HOMODGCAT_DEV_MODE"] == "1"
     assert dev_env["HOMODGCAT_DEBUG"] == "1"
+    assert dev_env["HOMODGCAT_VITE_SET_ENVIRONMENT"] == "1"
     assert dev_env["HOMODGCAT_ALLOW_UNPINNED"] == "0"
     assert dev_env["HOMODGCAT_VERIFY_CHECKSUMS"] == "1"
     assert dev_env["HOMODGCAT_MANIFEST_SHA256"] == "a" * 64
@@ -513,6 +515,14 @@ def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
         "--reload",
         "--debug",
     ]
+
+    ro_settings = WebSettings(
+        bundle_dir=tmp_path,
+        web_root=WEB_ROOT,
+        bundle_output_dir=WEB_ROOT / "dist",
+        vite_set_environment=False,
+    )
+    assert build_vite_config(ro_settings).set_environment is False
 
 
 def test_cli_serve_invokes_runner_and_enforces_pin(

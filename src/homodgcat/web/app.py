@@ -128,6 +128,7 @@ def build_vite_config(
             port=settings.vite_port,
             executor="pnpm",
             start_dev_server=settings.dev_mode,
+            set_environment=settings.vite_set_environment,
             set_static_folders=True,
             trusted_proxies=settings.trusted_proxies,
         ),

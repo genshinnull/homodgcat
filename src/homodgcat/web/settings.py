@@ -80,6 +80,7 @@ class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
     bundle_output_dir: Path
     asset_url: str = "/static/"
     vite_port: int = 5173
+    vite_set_environment: bool = True
     trusted_proxies: str | None = "127.0.0.1,::1"
     cache_max_entries: int = 256
     max_concurrency: int = 8
@@ -112,6 +113,7 @@ def load_web_settings() -> WebSettings:
     verify_checksums = _parse_bool_env("HOMODGCAT_VERIFY_CHECKSUMS", default=False)
     asset_url = os.getenv("ASSET_URL", "/static/")
     vite_port = _parse_int_env("VITE_PORT", default=5173, minimum=1)
+    vite_set_environment = _parse_bool_env("HOMODGCAT_VITE_SET_ENVIRONMENT", default=True)
     trusted_proxies_raw = os.getenv("LITESTAR_TRUSTED_PROXIES")
     trusted_proxies = (
         "127.0.0.1,::1" if trusted_proxies_raw is None else (trusted_proxies_raw or None)
@@ -129,6 +131,7 @@ def load_web_settings() -> WebSettings:
         bundle_output_dir=bundle_output_dir,
         asset_url=asset_url,
         vite_port=vite_port,
+        vite_set_environment=vite_set_environment,
         trusted_proxies=trusted_proxies,
         cache_max_entries=cache_max_entries,
         max_concurrency=max_concurrency,

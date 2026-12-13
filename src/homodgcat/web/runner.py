@@ -31,6 +31,7 @@ def build_serve_env(options: ServeOptions) -> dict[str, str | None]:
         "HOMODGCAT_BUNDLE": str(options.bundle_dir.resolve()),
         "HOMODGCAT_DEV_MODE": "1" if options.dev else "0",
         "HOMODGCAT_DEBUG": "1" if options.dev else "0",
+        "HOMODGCAT_VITE_SET_ENVIRONMENT": "1" if options.dev else "0",
         "HOMODGCAT_ALLOW_UNPINNED": "1" if options.allow_unpinned else "0",
         "HOMODGCAT_VERIFY_CHECKSUMS": "1" if options.verify_checksums else "0",
         "HOMODGCAT_MANIFEST_SHA256": options.manifest_sha256,
