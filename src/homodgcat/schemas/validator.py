@@ -277,10 +277,13 @@ def _validate_rel_dialogue_sources(
         raw_pairs = validator.cache.binoutput_group_docs(source_path, max_files=limit)
         if source_path == schema_models.BINOUTPUT_STORYBOARD_GROUP:
             storyboard_stems = validator.cache.storyboard_stems()
+        required_element_keys = validator.mapping.sources[source_path].required_element_keys
         active = [
             doc
             for _, doc in raw_pairs
-            if helpers.is_active_binoutput_doc(doc, source_path, field_map)
+            if helpers.is_active_binoutput_doc(
+                doc, source_path, field_map, required_element_keys=required_element_keys
+            )
         ]
         if not active:
             struct_errors.append(
@@ -296,7 +299,6 @@ def _validate_rel_dialogue_sources(
         validator.errors.extend(struct_errors)
         return
 
-    npc_ids = validator.ids(schema_models.NPC_TABLE)
     activity_ids = validator.ids(schema_models.NEW_ACTIVITY_TABLE, "activityId")
     chapter_ids = validator.ids(schema_models.CHAPTER_TABLE)
     quest_ids = validator.ids(schema_models.MAIN_QUEST_TABLE)
@@ -333,16 +335,6 @@ def _validate_rel_dialogue_sources(
         )
 
     storyboard_talks = validator.nested(schema_models.BINOUTPUT_STORYBOARD_GROUP, "talks")
-    storyboard_npc_key = validator.mapping.get_fields(schema_models.BINOUTPUT_STORYBOARD_GROUP)[
-        "talks.npcId"
-    ]
-    storyboard_npc_ids = {
-        npc_id
-        for talk in storyboard_talks
-        if isinstance(val := talk.get(storyboard_npc_key), list)
-        for npc_id in val
-        if helpers.is_strict_int(npc_id)
-    }
     if textmap_lengths:
         anecdote_rows = validator.loaded[schema_models.ANECDOTE_TABLE]
         anecdote_fields = validator.mapping.get_fields(schema_models.ANECDOTE_TABLE)
@@ -372,17 +364,6 @@ def _validate_rel_dialogue_sources(
     codex_title_rows = validator.nested(
         schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests.subQuestTitle", codex_sub_rows
     )
-    codex_item_rows = validator.nested(
-        schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests.items", codex_sub_rows
-    )
-    codex_dialog_rows = validator.nested(
-        schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests.items.dialogs", codex_item_rows
-    )
-    codex_dialog_text_rows = validator.nested(
-        schema_models.BINOUTPUT_CODEX_QUEST_GROUP,
-        "subQuests.items.dialogs.text",
-        codex_dialog_rows,
-    )
     cutscene_normal_rows = validator.nested(schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal")
     cutscene_vc_rows = validator.nested(
         schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal.videoConfig", cutscene_normal_rows
@@ -400,7 +381,6 @@ def _validate_rel_dialogue_sources(
         (schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE, "activityType", activity_ids, None, 1, False),
         (schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE, "questIdList", quest_ids, None, 1, True),
         (schema_models.ANECDOTE_TABLE, "storyboardIds", storyboard_stems, None, 1, True),
-        (schema_models.ANECDOTE_TABLE, "npcId", npc_ids & storyboard_npc_ids, None, 1, False),
         (schema_models.REMINDER_TABLE, "nextReminderId", reminder_ids, None, 1, False),
         (schema_models.BINOUTPUT_QUEST_GROUP, "id", quest_ids, None, 1, False),
         (
@@ -422,7 +402,6 @@ def _validate_rel_dialogue_sources(
         ),
         (schema_models.BINOUTPUT_ACTIVITY_GROUP, "activityId", activity_ids, None, 1, False),
         (schema_models.BINOUTPUT_GADGET_GROUP, "talks.questId", quest_ids, gadget_talks, 1, False),
-        (schema_models.BINOUTPUT_STORYBOARD_GROUP, "groupId", storyboard_stems, None, 1, False),
         (
             schema_models.BINOUTPUT_STORYBOARD_GROUP,
             "talks.questId",
@@ -430,14 +409,6 @@ def _validate_rel_dialogue_sources(
             storyboard_talks,
             1,
             False,
-        ),
-        (
-            schema_models.BINOUTPUT_STORYBOARD_GROUP,
-            "talks.npcId",
-            npc_ids,
-            storyboard_talks,
-            1,
-            True,
         ),
     ):
         validator.fk(
@@ -449,11 +420,6 @@ def _validate_rel_dialogue_sources(
         schema_models.BINOUTPUT_CODEX_QUEST_GROUP,
         "subQuests.subQuestTitle.textId",
         rows=codex_title_rows,
-    )
-    validator.tm(
-        schema_models.BINOUTPUT_CODEX_QUEST_GROUP,
-        "subQuests.items.dialogs.text.textId",
-        rows=codex_dialog_text_rows,
     )
 
     for source_path, field_name, prefix, rows in (

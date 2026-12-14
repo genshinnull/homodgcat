@@ -108,7 +108,6 @@ def _build_bundle_from_pipeline_result(
     *,
     dialogue: DialogueBuildResult | None = None,
     dialogue_builder: DialogueBuilderHook | None = None,
-    async_dialogue_min_docs: int = DEFAULT_ASYNC_DIALOGUE_MIN_DOCS,
     pack_path: str | Path | None = None,
     heap_size: int = _DEFAULT_TANTIVY_HEAP_SIZE,
     num_threads: int = _DEFAULT_TANTIVY_NUM_THREADS,
@@ -122,8 +121,6 @@ def _build_bundle_from_pipeline_result(
     stage_total: int | None = None,
     schemas_swap: tuple[Path, Path] | None = None,
 ) -> bm.Manifest:
-    if async_dialogue_min_docs < 0:
-        raise ValueError("async_dialogue_min_docs must be non-negative")
     resolved = concurrency if concurrency is not None else resolve_build_concurrency(workers)
     should_defer = (not resolved.dialogue_overlap) if defer_dialogue is None else defer_dialogue
     total = stage_total or (stage_offset + (4 if pack_path is not None else 3))
@@ -312,7 +309,6 @@ def build_bundle_from_pipeline_result(
     *,
     dialogue: DialogueBuildResult | None = None,
     dialogue_builder: DialogueBuilderHook | None = None,
-    async_dialogue_min_docs: int = DEFAULT_ASYNC_DIALOGUE_MIN_DOCS,
     pack_path: str | Path | None = None,
     heap_size: int = _DEFAULT_TANTIVY_HEAP_SIZE,
     num_threads: int = _DEFAULT_TANTIVY_NUM_THREADS,
@@ -326,7 +322,6 @@ def build_bundle_from_pipeline_result(
         out_dir,
         dialogue=dialogue,
         dialogue_builder=dialogue_builder,
-        async_dialogue_min_docs=async_dialogue_min_docs,
         pack_path=pack_path,
         heap_size=heap_size,
         num_threads=num_threads,
@@ -503,7 +498,6 @@ def build_bundle(
                 _run_text(),
                 out_dir,
                 dialogue_builder=dialogue_builder,
-                async_dialogue_min_docs=async_dialogue_min_docs,
                 pack_path=pack_path,
                 heap_size=heap_size,
                 num_threads=num_threads,

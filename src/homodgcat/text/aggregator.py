@@ -194,8 +194,8 @@ def _finalize_from_chunk(
     capture_codes = set(capture_version_codes)
     rel_indexed = [(idx, ver) for idx, ver in enumerate(versions) if ver.channel == "REL"]
     beta_indexed = [(idx, ver) for idx, ver in enumerate(versions) if ver.channel == "BETA"]
-    latest_rel_idx, latest_rel = rel_indexed[-1] if rel_indexed else (None, None)
-    latest_beta_idx, latest_beta = beta_indexed[-1] if beta_indexed else (None, None)
+    latest_rel = rel_indexed[-1][1] if rel_indexed else None
+    latest_beta = beta_indexed[-1][1] if beta_indexed else None
     latest_rel_code = latest_rel.code if latest_rel else None
     previous_rel_code = rel_indexed[-2][1].code if len(rel_indexed) >= 2 else None
     latest_beta_code = latest_beta.code if latest_beta else None
@@ -213,19 +213,23 @@ def _finalize_from_chunk(
     all_presence: _PresenceList = []
     for src_code, src in enumerate(TEXT_SOURCES):
         has_attr = _SOURCE_HAS_ATTRS[src_code]
-        eff_rel, eff_rel_bit = (
-            (latest_rel_code, 1 << latest_rel_idx)
-            if latest_rel_idx is not None and getattr(latest_rel, has_attr)
-            else (None, 0)
+        eff_rel, eff_rel_bit = next(
+            ((ver.code, 1 << idx) for idx, ver in reversed(rel_indexed) if getattr(ver, has_attr)),
+            (None, 0),
         )
         effective_latest_rel[src] = eff_rel
         latest_rel_bits.append(eff_rel_bit)
         effective_latest_beta[src], beta_bit = (
             (None, 0)
-            if latest_beta_idx is None
-            else (latest_beta_code, 1 << latest_beta_idx)
-            if getattr(latest_beta, has_attr)
-            else (eff_rel, eff_rel_bit)
+            if latest_beta is None
+            else next(
+                (
+                    (ver.code, 1 << idx)
+                    for idx, ver in reversed(beta_indexed)
+                    if getattr(ver, has_attr)
+                ),
+                (eff_rel, eff_rel_bit),
+            )
         )
         latest_beta_bits.append(beta_bit)
         all_indices = [idx for idx, ver in enumerate(versions) if getattr(ver, has_attr)]

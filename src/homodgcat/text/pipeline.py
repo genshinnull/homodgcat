@@ -41,6 +41,7 @@ class _SnapshotTask:
     primary: sources_timeline.SnapshotReaderSpec
     readable: sources_timeline.SnapshotReaderSpec | None
     readable_is_supplementary: bool
+    include_subtitle: bool
     locale: Locale
 
 
@@ -105,7 +106,7 @@ class _DeltaTextMap(Mapping[str, str]):
 
 
 type _ChunkItem = tuple[int, Version, int, _SnapshotTask]
-type _StreamEntry = tuple[int, Version, int, SnapshotReader, SnapshotReader | None, bool]
+type _StreamEntry = tuple[int, Version, int, SnapshotReader, SnapshotReader | None, bool, bool]
 type _BootResult = tuple[dict[str, str], dict[str, str], list[tuple[str, str]], bool]
 type _ChunkResult = tuple[str, list[bundle_models.VersionRow]]
 type _LocaleDelta = tuple[set[str], dict[str, str], dict[str, str]]
@@ -140,32 +141,24 @@ def _noop_warmup() -> None:
     return None
 
 
-def _freeze_field_mapping(
-    field_mapping: text_metadata.FieldMappingProtocol,
-) -> schema_models.FieldMapping:
-    if isinstance(field_mapping, schema_models.FieldMapping):
-        return field_mapping
-    sources = {
-        table_path: schema_models.SourceFieldMapping(
-            {field: field_mapping.raw_key(table_path, field) for field in fields}
-        )
-        for table_path, fields in schema_models.CORE_TEXT_TABLES.items()
-    }
-    return schema_models.FieldMapping(version="", sources=sources)
-
-
 def _has_own_readable(snapshot: sources_timeline.Snapshot) -> bool:
     return not (snapshot.version.channel == "BETA" and snapshot.readable_version.channel != "BETA")
 
 
+def _has_own_subtitle(snapshot: sources_timeline.Snapshot) -> bool:
+    return not snapshot.subtitle_carried_over
+
+
 def _snapshot_to_task(snapshot: sources_timeline.Snapshot, locale: Locale) -> _SnapshotTask | None:
     has_readable = _has_own_readable(snapshot)
+    include_subtitle = _has_own_subtitle(snapshot)
     is_official = has_readable and not snapshot.readable_is_supplementary
-    primary_paths = (
-        ("TextMap", f"Readable/{locale}", f"Subtitle/{locale}")
-        if is_official
-        else ("TextMap", f"Subtitle/{locale}")
-    )
+    primary_path_list = ["TextMap"]
+    if is_official:
+        primary_path_list.append(f"Readable/{locale}")
+    if include_subtitle:
+        primary_path_list.append(f"Subtitle/{locale}")
+    primary_paths = tuple(primary_path_list)
     if (
         primary_spec := sources_timeline.reader_to_spec(snapshot.primary_reader, primary_paths)
     ) is None:
@@ -182,7 +175,13 @@ def _snapshot_to_task(snapshot: sources_timeline.Snapshot, locale: Locale) -> _S
         is None
     ):
         return None
-    return _SnapshotTask(primary_spec, readable_spec, snapshot.readable_is_supplementary, locale)
+    return _SnapshotTask(
+        primary_spec,
+        readable_spec,
+        snapshot.readable_is_supplementary,
+        include_subtitle,
+        locale,
+    )
 
 
 def _partition_weighted[T](
@@ -333,7 +332,15 @@ def _stream_into_aggregator(
             raw_map, locale=locale, manual_textmap=manual_textmap, substitutions=substitutions
         )
 
-    for bit_idx, version, seq_idx, primary_reader, readable_reader, is_supplementary in entries:
+    for (
+        bit_idx,
+        version,
+        seq_idx,
+        primary_reader,
+        readable_reader,
+        is_supplementary,
+        include_subtitle,
+    ) in entries:
         version_label = version.label
         raw_textmap = text_extractors.extract_textmap(
             primary_reader, locale, version_label=version_label
@@ -351,8 +358,12 @@ def _stream_into_aggregator(
                 version_label=version_label,
                 blob_cache=readable_supp_cache if is_supplementary else readable_official_cache,
             )
-        raw_subtitle = text_extractors.extract_subtitle(
-            primary_reader, locale, version_label=version_label, blob_cache=subtitle_cache
+        raw_subtitle = (
+            text_extractors.extract_subtitle(
+                primary_reader, locale, version_label=version_label, blob_cache=subtitle_cache
+            )
+            if include_subtitle
+            else {}
         )
         prev_textmap_cache = aggregator.add_locale_snapshot_with_raw_textmap(
             version=version,
@@ -421,6 +432,7 @@ def _run_chunk_worker(
                     primary_reader,
                     readable_reader,
                     task.readable_is_supplementary,
+                    task.include_subtitle,
                 )
 
         aggregator = _stream_into_aggregator(
@@ -581,8 +593,8 @@ def _run_parallel(
     workers: int,
     timeline: sources_timeline.SnapshotTimeline,
     tasks: Mapping[Locale, list[_SnapshotTask]],
-    rel_map: text_metadata.FieldMappingProtocol,
-    beta_map: text_metadata.FieldMappingProtocol | None,
+    rel_map: schema_models.FieldMapping,
+    beta_map: schema_models.FieldMapping | None,
     substitutions: SubstitutionTable,
     capture_codes: set[int],
     diff_futures: dict[Channel, list[Future[str]]],
@@ -632,20 +644,19 @@ def _run_parallel(
         rel_boot_spec,
         "EN",
         latest_rel.version.label,
-        _freeze_field_mapping(rel_map),
+        rel_map,
         rel_en_vh_path,
         False,
     )
     all_futures.append(rel_en_future)
     beta_chs_future = beta_en_future = None
     if latest_beta and beta_map and beta_boot_spec:
-        frozen_beta_map = _freeze_field_mapping(beta_map)
         beta_chs_future = executor.submit(
             _run_boot_task,
             beta_boot_spec,
             "CHS",
             latest_beta.version.label,
-            frozen_beta_map,
+            beta_map,
             beta_chs_vh_path,
             True,
         )
@@ -654,7 +665,7 @@ def _run_parallel(
             beta_boot_spec,
             "EN",
             latest_beta.version.label,
-            frozen_beta_map,
+            beta_map,
             beta_en_vh_path,
             False,
         )
@@ -756,7 +767,7 @@ def _run_parallel(
 
     def _extract_titles(
         reader: SnapshotReader,
-        field_mapping: text_metadata.FieldMappingProtocol,
+        field_mapping: schema_models.FieldMapping,
         textmaps: Mapping[Locale, Mapping[str, str]],
     ) -> dict[tuple[str, Locale], tuple[str, str]]:
         return text_metadata.extract_readable_titles_for_snapshot(
@@ -1039,9 +1050,7 @@ def _run_parallel(
 
 def _run_serial(
     timeline: sources_timeline.SnapshotTimeline,
-    field_mappings: tuple[
-        text_metadata.FieldMappingProtocol, text_metadata.FieldMappingProtocol | None
-    ],
+    field_mappings: tuple[schema_models.FieldMapping, schema_models.FieldMapping | None],
     substitutions: SubstitutionTable,
     capture_codes: set[int],
     serial_specs: list[_SerialDiff],
@@ -1049,7 +1058,7 @@ def _run_serial(
     latest_rel, latest_beta = timeline.latest_rel, timeline.latest_beta
     boot: dict[
         Channel,
-        tuple[SnapshotReader, text_metadata.FieldMappingProtocol, dict[Locale, dict[str, str]]],
+        tuple[SnapshotReader, schema_models.FieldMapping, dict[Locale, dict[str, str]]],
     ] = {}
     manual_by_channel: dict[Channel, dict[Locale, dict[str, str]]] = {}
     for channel, snapshot, mapping in zip(
@@ -1109,6 +1118,7 @@ def _run_serial(
             snap.primary_reader,
             snap.readable_reader if _has_own_readable(snap) else None,
             snap.readable_is_supplementary,
+            _has_own_subtitle(snap),
         )
         for idx, snap in enumerate(timeline.snapshots)
     ]
@@ -1138,8 +1148,8 @@ def run_text_pipeline(
     substitutions: SubstitutionTable,
     schemas: str
     | Path
-    | Mapping[int, text_metadata.FieldMappingProtocol]
-    | Mapping[str, text_metadata.FieldMappingProtocol],
+    | Mapping[int, schema_models.FieldMapping]
+    | Mapping[str, schema_models.FieldMapping],
     max_workers: int | None = None,
 ) -> TextPipelineResult:
     latest_rel, latest_beta, snapshots = (
@@ -1151,11 +1161,37 @@ def run_text_pipeline(
     beta_map = (
         resolve_field_mapping(schemas, latest_beta.version) if latest_beta is not None else None
     )
-    capture_codes = {
-        snap.version.code
-        for snap in (latest_rel, timeline.previous_rel, latest_beta, timeline.previous_beta_base)
-        if snap
-    }
+
+    def _effective_source_codes(
+        target_snap: sources_timeline.Snapshot | None,
+        base_snap: sources_timeline.Snapshot | None,
+    ) -> set[int]:
+        if target_snap is None or base_snap is None:
+            return set()
+        codes = {base_snap.version.code}
+        candidates = [
+            snap
+            for snap in snapshots
+            if snap.seq_idx < base_snap.seq_idx
+            and (base_snap.version.channel == "BETA" or snap.version.channel == "REL")
+        ]
+        for has_fn in (
+            lambda s: s.has_textmap,
+            lambda s: _has_own_readable(s) and s.has_readable,
+            lambda s: s.has_subtitle,
+        ):
+            if has_fn(target_snap) and not has_fn(base_snap):
+                for snap in reversed(candidates):
+                    if has_fn(snap):
+                        codes.add(snap.version.code)
+                        break
+        return codes
+
+    capture_codes = (
+        {snap.version.code for snap in (latest_rel, latest_beta) if snap}
+        | _effective_source_codes(latest_rel, timeline.previous_rel)
+        | _effective_source_codes(latest_beta, timeline.previous_beta_base)
+    )
     if max_workers is not None and max_workers < 1:
         raise ValueError("max_workers must be >= 1")
     worker_cap = (

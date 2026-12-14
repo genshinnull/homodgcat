@@ -31,6 +31,7 @@ from homodgcat.text import excel as tx_excel
 from homodgcat.text import extractors as tx_ext
 from homodgcat.text import metadata as tx_meta
 from homodgcat.text.aggregator import SourceDeltaCache, TextAggregator
+from homodgcat.text.changelog import build_changelogs
 from homodgcat.text.models import TextPipelineResult
 from homodgcat.text.pipeline import run_text_pipeline
 
@@ -954,6 +955,151 @@ def test_text_aggregator_beta_subtitle_falls_back_to_latest_rel() -> None:
     assert (eb["TextMap"], eb["Subtitle"]) == (v7250.code, v72.code)
     sub_rec = next(r for r in b_res.text_records if r.text_source == "Subtitle")
     assert sub_rec.in_latest_rel and sub_rec.in_latest_beta
+
+
+def test_text_aggregator_rel_subtitle_fallback_and_changelog_gap_baseline() -> None:
+    v72, v73 = parse_version("7.2"), parse_version("7.3")
+    v7350, v7351 = parse_version("7.3.50"), parse_version("7.3.51")
+    v74 = parse_version("7.4")
+
+    agg = TextAggregator(
+        capture_version_codes={v72.code, v73.code, v7350.code},
+        locales=("CHS",),
+    )
+    prev = _delta(agg, 0, v72, {"1": "甲"}, None, rd={"B1": "卷一"}, sub={"Sub1": "旧字幕"})
+    prev = _delta(agg, 1, v73, {"1": "乙"}, prev, rd={"B1": "卷一"}, sub={})
+    _delta(agg, 2, v7350, {"1": "丙"}, prev, rd={}, sub={})
+    res = agg.finalize()
+    assert res.effective_latest_rel == {
+        "TextMap": v73.code,
+        "Readable": v73.code,
+        "Subtitle": v72.code,
+    }
+    assert res.effective_latest_beta == {
+        "TextMap": v7350.code,
+        "Readable": v73.code,
+        "Subtitle": v72.code,
+    }
+    sub_rec = next(r for r in res.text_records if r.text_source == "Subtitle")
+    assert (sub_rec.spans_rel, sub_rec.spans_all) == ("7.2", "7.2")
+    assert sub_rec.in_latest_rel and sub_rec.in_latest_beta
+    cl_empty = build_changelogs(
+        captured_snapshots=res.captured_snapshots,
+        latest_rel_code=v73.code,
+        previous_rel_code=v72.code,
+        latest_beta_code=v7350.code,
+        previous_beta_base_code=v73.code,
+    )
+    assert [e for e in cl_empty if e.text_source == "Subtitle"] == []
+    assert [e for e in cl_empty if e.channel == "BETA" and e.text_source == "Readable"] == []
+
+    agg2 = TextAggregator(
+        capture_version_codes={v72.code, v73.code, v74.code},
+        locales=("CHS",),
+    )
+    p2 = _delta(agg2, 0, v72, {"1": "甲"}, None, sub={"SubOld": "旧字幕"})
+    p2 = _delta(agg2, 1, v73, {"1": "乙"}, p2, sub={})
+    _delta(agg2, 2, v74, {"1": "丙"}, p2, sub={"SubOld": "旧字幕", "SubNew": "新字幕"})
+    res2 = agg2.finalize()
+    cl_resume = build_changelogs(
+        captured_snapshots=res2.captured_snapshots,
+        latest_rel_code=v74.code,
+        previous_rel_code=v73.code,
+        latest_beta_code=None,
+        previous_beta_base_code=None,
+    )
+    assert [(e.text_key, e.change_kind) for e in cl_resume if e.text_source == "Subtitle"] == [
+        ("SubNew", "added")
+    ]
+
+    agg3 = TextAggregator(
+        capture_version_codes={v73.code, v7350.code, v7351.code},
+        locales=("CHS",),
+    )
+    p3 = _delta(agg3, 0, v73, {"1": "甲"}, None, rd={"BookOld": "旧书"})
+    p3 = _delta(agg3, 1, v7350, {"1": "乙"}, p3, rd={})
+    _delta(agg3, 2, v7351, {"1": "丙"}, p3, rd={"BookOld": "旧书", "BookNew": "新书"})
+    res3 = agg3.finalize()
+    cl_beta = build_changelogs(
+        captured_snapshots=res3.captured_snapshots,
+        latest_rel_code=v73.code,
+        previous_rel_code=None,
+        latest_beta_code=v7351.code,
+        previous_beta_base_code=v7350.code,
+    )
+    assert [
+        (e.text_key, e.change_kind)
+        for e in cl_beta
+        if e.channel == "BETA" and e.text_source == "Readable"
+    ] == [("BookNew", "added")]
+
+
+def test_run_text_pipeline_carried_over_rel_subtitle_serial_parallel_parity(
+    tmp_path: Path,
+) -> None:
+    rel_repo = tmp_path / "rel"
+    beta_repo = tmp_path / "beta"
+    f71 = fx.build_snapshot_files("7.1", include_dialogue=False)
+    f72 = fx.build_snapshot_files("7.2", include_dialogue=False)
+    f73 = dict(f72)
+    f73["TextMap/TextMapCHS.json"] = f73["TextMap/TextMapCHS.json"].replace("测试剑", "七三剑")
+    f7350 = {
+        path: body for path, body in f73.items() if not path.startswith(("Readable/", "Subtitle/"))
+    }
+    f7350["TextMap/TextMapCHS.json"] = f7350["TextMap/TextMapCHS.json"].replace("七三剑", "测服剑")
+    rel_shas = fx.make_git_repo(rel_repo, [("7.1", f71), ("7.2", f72), ("7.3", f73)])
+    beta_shas = fx.make_git_repo(beta_repo, [("7.3.50", f7350)])
+    reg = fx.write_json(
+        tmp_path / "registry.json",
+        {
+            "rel-current": {
+                "kind": "git",
+                "channel": "REL",
+                "commits": dict(zip(("7.1", "7.2", "7.3"), rel_shas, strict=True)),
+            },
+            "beta-primary": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": {"7.3.50": beta_shas[0]},
+            },
+            "beta-readable": {"kind": "git", "channel": "BETA", "commits": {}},
+        },
+    )
+    src = fx.write_json(
+        tmp_path / "sources.json",
+        {
+            "rel-current": str(rel_repo),
+            "beta-primary": str(beta_repo),
+            "beta-readable": str(beta_repo),
+        },
+    )
+    schemas = {
+        "7.3": fx.canonical_field_mapping("7.3", include_dialogue=False),
+        "7.3.5x": fx.canonical_field_mapping("7.3.5x", include_dialogue=False),
+    }
+    subs = fx.default_substitutions()
+    with load_timeline(src, registry_path=reg) as timeline:
+        assert timeline.rel_snapshots[-1].subtitle_carried_over is True
+        assert timeline.rel_snapshots[-1].has_subtitle is False
+        serial = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=1)
+        parallel = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=2)
+
+    v72, v73, v7350 = encode_version("7.2"), encode_version("7.3"), encode_version("7.3.50")
+    for res in (serial, parallel):
+        assert res.effective_latest_rel == {"TextMap": v73, "Readable": v73, "Subtitle": v72}
+        assert res.effective_latest_beta == {"TextMap": v7350, "Readable": v73, "Subtitle": v72}
+        ver_by_label = {v.label: v for v in res.versions}
+        assert ver_by_label["7.2"].has_subtitle is True
+        assert ver_by_label["7.3"].has_subtitle is False
+        assert res.latest_rel_subtitle_doc_ids is not None
+        assert "Intro" in res.latest_rel_subtitle_doc_ids["CHS"]
+        assert "Intro" in res.latest_rel_subtitle_doc_ids["EN"]
+        assert not [e for e in res.changelog_entries if e.text_source == "Subtitle"]
+        assert not [
+            e for e in res.changelog_entries if e.channel == "BETA" and e.text_source == "Readable"
+        ]
+    assert serial.latest_rel_subtitle_doc_ids == parallel.latest_rel_subtitle_doc_ids
+    assert serial.changelog_entries == parallel.changelog_entries
 
 
 def _seed_dialogue_excel_overlap_db(conn: sqlite3.Connection) -> None:

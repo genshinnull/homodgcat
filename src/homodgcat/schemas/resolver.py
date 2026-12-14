@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import contextlib
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -31,8 +30,6 @@ class _ResolveJob:
     seq_idx: int
     version_label: str
     primary_spec: source_timeline.SnapshotReaderSpec
-    dialogue_spec: source_timeline.SnapshotReaderSpec | None
-    overrides: schema_models.FieldMapping | None
     config: schema_models.ResolverConfig | None
 
 
@@ -40,7 +37,6 @@ class _ResolveJob:
 class _PreparedResolver:
     snapshot: source_timeline.Snapshot
     version_label: str
-    overrides: schema_models.FieldMapping | None
     job: _ResolveJob | None
 
 
@@ -52,13 +48,6 @@ def _resolve_worker(
         primary = source_timeline.open_reader_from_spec(
             job.primary_spec, sessions, tree_paths=paths
         )
-        dialogue_reader = (
-            source_timeline.open_reader_from_spec(
-                job.dialogue_spec, sessions, tree_paths=DIALOGUE_TREE_PATHS
-            )
-            if job.dialogue_spec
-            else primary
-        )
         snapshot = source_timeline.Snapshot(
             job.version,
             job.seq_idx,
@@ -66,17 +55,13 @@ def _resolve_worker(
             primary,
             False,
             job.version,
-            dialogue_reader=dialogue_reader,
         )
-        return resolve_snapshot_schema(
-            snapshot, overrides=job.overrides, config=job.config, version_label=job.version_label
-        )
+        return resolve_snapshot_schema(snapshot, config=job.config, version_label=job.version_label)
 
 
 def resolve_snapshot_schema(
     snapshot: source_timeline.Snapshot,
     *,
-    overrides: schema_models.FieldMapping | None = None,
     config: schema_models.ResolverConfig | None = None,
     version_label: str | None = None,
     include_dialogue: bool | None = None,
@@ -96,7 +81,7 @@ def resolve_snapshot_schema(
         raise schema_models.SchemaResolutionError(
             f"Snapshot {snapshot.version.label} has no numeric TextMap keys for schema resolution"
         )
-    env = ResolverEnv(cache, textmap_keys, textmap_lengths, channel, overrides, cfg)
+    env = ResolverEnv(cache, textmap_keys, textmap_lengths, channel, cfg)
     resolve_core_text_schemas(env)
     if should_resolve_dialogue:
         resolve_rel_dialogue_schemas(env)
@@ -118,55 +103,36 @@ def _resolve_narrow(
     item: _PreparedResolver, config: schema_models.ResolverConfig | None
 ) -> tuple[schema_models.FieldMapping, schema_models.ResolutionReport]:
     snapshot = item.snapshot
-    if snapshot.dialogue_reader is None:
-        narrow = source_timeline.narrow_reader(
-            snapshot.primary_reader,
-            _REL_PATHS if snapshot.version.channel == "REL" else _BETA_PATHS,
-        )
-        if narrow is not snapshot.primary_reader:
-            snapshot = replace(snapshot, primary_reader=narrow, dialogue_reader=narrow)
-    return resolve_snapshot_schema(
-        snapshot, overrides=item.overrides, config=config, version_label=item.version_label
+    narrow = source_timeline.narrow_reader(
+        snapshot.primary_reader,
+        _REL_PATHS if snapshot.version.channel == "REL" else _BETA_PATHS,
     )
+    if narrow is not snapshot.primary_reader:
+        snapshot = replace(snapshot, primary_reader=narrow)
+    return resolve_snapshot_schema(snapshot, config=config, version_label=item.version_label)
 
 
 def _prepare_jobs(
     timeline: source_timeline.SnapshotTimeline,
     *,
-    overrides_dir: Path | None,
     config: schema_models.ResolverConfig | None,
 ) -> list[_PreparedResolver]:
     prepared: list[_PreparedResolver] = []
     for snapshot in timeline.active_schema_snapshots():
         version_label = schema_loader.mapping_version_label(snapshot.version)
-        overrides: schema_models.FieldMapping | None = None
-        if overrides_dir is not None:
-            with contextlib.suppress(FileNotFoundError):
-                overrides = schema_loader.load_mapping_for_version(overrides_dir, snapshot.version)
         primary_spec = source_timeline.reader_to_spec(snapshot.primary_reader)
-        has_separate_dialogue = (
-            snapshot.dialogue_reader is not None
-            and snapshot.dialogue_reader is not snapshot.primary_reader
-        )
-        dialogue_spec = (
-            source_timeline.reader_to_spec(snapshot.dialogue_reader)
-            if has_separate_dialogue and snapshot.dialogue_reader
-            else None
-        )
         job = (
             _ResolveJob(
                 snapshot.version,
                 snapshot.seq_idx,
                 version_label,
                 primary_spec,
-                dialogue_spec,
-                overrides,
                 config,
             )
-            if primary_spec is not None and (not has_separate_dialogue or dialogue_spec is not None)
+            if primary_spec is not None
             else None
         )
-        prepared.append(_PreparedResolver(snapshot, version_label, overrides, job))
+        prepared.append(_PreparedResolver(snapshot, version_label, job))
     return prepared
 
 
@@ -174,12 +140,11 @@ def resolve_active_schemas(
     timeline: source_timeline.SnapshotTimeline,
     *,
     out_dir: Path | None = None,
-    overrides_dir: Path | None = None,
     config: schema_models.ResolverConfig | None = None,
     max_workers: int | None = None,
 ) -> dict[str, tuple[schema_models.FieldMapping, schema_models.ResolutionReport]]:
     schema_workers = resolve_build_concurrency(max_workers).schema_workers
-    prepared = _prepare_jobs(timeline, overrides_dir=overrides_dir, config=config)
+    prepared = _prepare_jobs(timeline, config=config)
     jobs = [item.job for item in prepared if item.job is not None]
     spawn_cap = min(2, max(0, schema_workers - 1))
     if spawn_cap >= 1 and len(jobs) >= 2 and len(jobs) == len(prepared):
@@ -251,7 +216,7 @@ def check_active_schemas(
     max_workers: int | None = None,
 ) -> schema_models.SchemaCheckReport:
     schema_workers = resolve_build_concurrency(max_workers).schema_workers
-    prepared = _prepare_jobs(timeline, overrides_dir=None, config=config)
+    prepared = _prepare_jobs(timeline, config=config)
     jobs = [item.job for item in prepared if item.job is not None]
     if schema_workers > 1 and len(jobs) >= 2 and len(jobs) == len(prepared):
         with spawn_executor(min(schema_workers, len(jobs))) as executor:

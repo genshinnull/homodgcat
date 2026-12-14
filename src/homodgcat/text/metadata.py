@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Protocol
 
 from homodgcat.bundle.models import ReadableTitleRow
 from homodgcat.config.models import SubstitutionTable
@@ -24,10 +23,6 @@ _TITLE_TABLES: tuple[str, ...] = (
     schema_models.DOCUMENT_TABLE,
     *(table_path for table_path, _, _ in _EQUIP_TABLES),
 )
-
-
-class FieldMappingProtocol(Protocol):
-    def raw_key(self, source_path: str, canonical_field: str) -> str: ...
 
 
 def _load_tables(reader: FileReader, paths: tuple[str, ...]) -> dict[str, list[dict[str, object]]]:
@@ -52,7 +47,7 @@ def _nonzero_int(value: object) -> int | None:
 
 def extract_manual_textmap_for_snapshot(
     reader: FileReader,
-    field_mapping: FieldMappingProtocol,
+    field_mapping: schema_models.FieldMapping,
     raw_textmaps: Mapping[Locale, Mapping[str, str]],
 ) -> dict[Locale, dict[str, str]]:
     result: dict[Locale, dict[str, str]] = {"CHS": {}, "EN": {}}
@@ -110,7 +105,7 @@ def normalize_localization_subtitle_path(asset_path: str) -> str | None:
 
 
 def extract_localization_subtitle_map(
-    reader: FileReader, field_mapping: FieldMappingProtocol
+    reader: FileReader, field_mapping: schema_models.FieldMapping
 ) -> dict[int, str]:
     loc_rows = _load_tables(reader, (schema_models.LOCALIZATION_TABLE,)).get(
         schema_models.LOCALIZATION_TABLE
@@ -135,7 +130,7 @@ def extract_localization_subtitle_map(
 
 
 def _equip_story_titles(
-    tables: Mapping[str, list[dict[str, object]]], field_mapping: FieldMappingProtocol
+    tables: Mapping[str, list[dict[str, object]]], field_mapping: schema_models.FieldMapping
 ) -> dict[int, tuple[str, int]]:
     story_titles: dict[int, tuple[str, int]] = {}
     for table_path, link_field, source_kind in _EQUIP_TABLES:
@@ -151,7 +146,7 @@ def _equip_story_titles(
 
 
 def collect_readable_title_hash_keys(
-    reader: FileReader, field_mapping: FieldMappingProtocol
+    reader: FileReader, field_mapping: schema_models.FieldMapping
 ) -> set[str]:
     tables = _load_tables(reader, _TITLE_TABLES)
     if not tables.get(schema_models.LOCALIZATION_TABLE) or not (
@@ -170,7 +165,7 @@ def collect_readable_title_hash_keys(
 
 def extract_readable_titles_for_snapshot(
     reader: FileReader,
-    field_mapping: FieldMappingProtocol,
+    field_mapping: schema_models.FieldMapping,
     raw_textmaps: Mapping[Locale, Mapping[str, str]],
     *,
     manual_textmaps: Mapping[Locale, Mapping[str, str]] | None = None,
@@ -211,7 +206,7 @@ def extract_readable_titles_for_snapshot(
         loc_ids = (
             [val for val in raw_content_ids if type(val) is int and val != 0]
             if isinstance(raw_content_ids, list)
-            else ([single_id] if (single_id := _nonzero_int(raw_content_ids)) is not None else [])
+            else []
         )
         if not (
             resolved_keys := [

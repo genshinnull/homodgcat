@@ -146,7 +146,6 @@ class RawQuestCodexEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 class RawCodexDialog(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     sound_id: int
     is_reminder: bool = False
-    content_hash: int | None = None
 
 
 class RawCodexItem(msgspec.Struct, kw_only=True, frozen=True, gc=False):

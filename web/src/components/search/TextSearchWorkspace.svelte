@@ -337,7 +337,7 @@
       <FilterStrip
         state={queryState}
         {versions}
-        shortSha={bundle.short_sha}
+        {bundle}
         {changelogMode}
         {activeContainerLabel}
         hasQuery={queryActive}

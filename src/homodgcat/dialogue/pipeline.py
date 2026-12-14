@@ -213,10 +213,7 @@ def _partition_hashes(
 
 
 def snapshot_to_dialogue_spec(snapshot: tl.Snapshot) -> dm.DialogueSnapshotSpec | None:
-    if (
-        snapshot.dialogue_reader is not None
-        or (spec := tl.reader_to_spec(snapshot.primary_reader)) is None
-    ):
+    if (spec := tl.reader_to_spec(snapshot.primary_reader)) is None:
         return None
     return dm.DialogueSnapshotSpec(
         reader_kind=spec.kind,
@@ -581,7 +578,7 @@ def _extract_stage_impl(
 
 def _side_from_snapshot(snapshot: tl.Snapshot, schemas: SchemasInput) -> _Side:
     field_mapping = resolve_field_mapping(schemas, snapshot.version)
-    spec = tl.reader_to_spec(snapshot.primary_reader) if snapshot.dialogue_reader is None else None
+    spec = tl.reader_to_spec(snapshot.primary_reader)
     git = (
         _WorkerSpec(spec, snapshot.version.label, field_mapping)
         if spec is not None and spec.kind == "git"

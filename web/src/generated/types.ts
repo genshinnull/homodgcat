@@ -48,6 +48,7 @@ export interface BundleInfo {
   previous_rel: string | null;
   latest_beta: string | null;
   previous_beta_base: string | null;
+  effective_latest: EffectiveLatest;
   has_beta: boolean;
   dev_mode: boolean;
 }
@@ -469,6 +470,17 @@ export interface DocKeysResponse {
   offset: number;
   total: number;
   keys: HydratedKey[];
+}
+
+export interface EffectiveLatest {
+  rel: EffectiveLatestChannel;
+  beta?: EffectiveLatestChannel | null;
+}
+
+export interface EffectiveLatestChannel {
+  textmap?: string | null;
+  readable?: string | null;
+  subtitle?: string | null;
 }
 
 export interface ExactAnd {

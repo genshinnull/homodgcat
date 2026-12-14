@@ -65,6 +65,10 @@
   --beta-channel-foreground: light-dark(oklch(0.39 0.115 62), oklch(0.9 0.115 80));
   --beta-channel-border: light-dark(oklch(0.81 0.105 74), oklch(0.5 0.11 76));
 
+  --warning: light-dark(oklch(0.95 0.065 78), oklch(0.28 0.07 74));
+  --warning-foreground: light-dark(oklch(0.39 0.115 62), oklch(0.9 0.115 80));
+  --warning-border: light-dark(oklch(0.81 0.105 74), oklch(0.5 0.11 76));
+
   --code-key: light-dark(oklch(0.38 0.12 252), oklch(0.8 0.1 248));
   --code-string: light-dark(oklch(0.36 0.11 152), oklch(0.82 0.11 152));
   --code-number: light-dark(oklch(0.45 0.13 55), oklch(0.84 0.11 72));
@@ -115,6 +119,9 @@
   --color-beta-channel: var(--beta-channel);
   --color-beta-channel-foreground: var(--beta-channel-foreground);
   --color-beta-channel-border: var(--beta-channel-border);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
+  --color-warning-border: var(--warning-border);
   --color-code-key: var(--code-key);
   --color-code-string: var(--code-string);
   --color-code-number: var(--code-number);

@@ -51,6 +51,10 @@ def _suspend_gc() -> Generator[None]:
             gc.enable()
 
 
+def _changelog_node_namespace(source_kind: ct.ConversationSourceKind) -> str:
+    return "reminder" if source_kind == "reminder" else "dialog"
+
+
 def compute_dialogue_changelog(
     *,
     collections: Sequence[dm.DialogueCollectionRecord],
@@ -64,9 +68,9 @@ def compute_dialogue_changelog(
 ]:
     if baseline is None:
         return [], [], ()
-    base_ids_by_kind: dict[ct.ConversationSourceKind, set[int]] = defaultdict(set)
+    base_ids_by_ns: dict[str, set[int]] = defaultdict(set)
     for source_kind, node_id in baseline.line_keys:
-        base_ids_by_kind[source_kind].add(node_id)
+        base_ids_by_ns[_changelog_node_namespace(source_kind)].add(node_id)
     convs_by_collection: dict[str, list[dm.ConversationRecord]] = defaultdict(list)
     for conv in conversations:
         convs_by_collection[conv.collection_id].append(conv)
@@ -85,7 +89,8 @@ def compute_dialogue_changelog(
             line
             for conv in coll_convs
             for line in lines_by_conv.get(conv.conversation_id, ())
-            if line.dialog_node_id not in base_ids_by_kind.get(conv.source_kind, empty_ids)
+            if line.dialog_node_id
+            not in base_ids_by_ns.get(_changelog_node_namespace(conv.source_kind), empty_ids)
         ]
         if not coll_new:
             continue

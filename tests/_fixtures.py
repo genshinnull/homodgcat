@@ -519,9 +519,13 @@ def build_snapshot_files(
         sm.AVATAR_COSTUME_TABLE: _rows("skinId nameTextMapHash itemId", cos_r),
         sm.AVATAR_FLYCLOAK_TABLE: _rows("flycloakId nameTextMapHash materialId", fly_r),
         "ExcelBinOutput/CustomItemExcelConfigData.json": _rows("id nameTextMapHash obfHash", cust),
-        "Subtitle/CHS/Intro_CHS.srt": "1\n00:00:01,000 --> 00:00:03,000\n风起字幕正文\n",
+        "Subtitle/CHS/Intro_CHS.srt": (
+            f"1\n00:00:01,000 --> 00:00:0{3 if is_prev else 4},000\n风起字幕正文\n"
+        ),
         "Subtitle/CHS/Intro_CHS.txt": "应被SRT覆盖的旧字幕",
-        "Subtitle/EN/Intro_EN.srt": "1\n00:00:01,000 --> 00:00:03,000\nWindrise subtitle body\n",
+        "Subtitle/EN/Intro_EN.srt": (
+            f"1\n00:00:01,000 --> 00:00:0{3 if is_prev else 4},000\nWindrise subtitle body\n"
+        ),
     }
     if not is_beta:
         c2, e2 = ("旧词", "old") if is_prev else ("新词", "new")

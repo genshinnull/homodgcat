@@ -62,26 +62,20 @@
       "6.7": "d8ab29ce843fe7f2a41aa63458fd020a9da130ff",
       "7.0": "26df1dfbdf05a82bbb1d97506859f3e1c40718d8",
       "7.1": "c5ef717b77418e5a23234e990e7c0d3a829975ae",
-      "7.2": "a311cd77d7dafbd2bedc7d3cac4e986c6125b586"
+      "7.2": "a311cd77d7dafbd2bedc7d3cac4e986c6125b586",
+      "7.3": "ea9e30934a772cd8c63c4dd7ddb5620e2f63ab72"
     }
   },
   "beta-primary": {
     "kind": "git",
     "channel": "BETA",
     "commits": {
-      "7.2.50": "f11cf545a7eee32a29999f960ebfba305f896ed3",
-      "7.2.51": "b667becb69d712a46d3c8c5b1e375188def5e92e",
-      "7.2.52": "6044f5aae7dd79fbbe15c5748ef99b654f6132b7",
-      "7.2.54": "770b88c8baccce9ff8923f5fbc95978671342232"
+      "7.3.50": "4919a2dd6159828a24b9b9f82e60eac1fee29245"
     }
   },
   "beta-readable": {
     "kind": "git",
     "channel": "BETA",
-    "commits": {
-      "7.2.50": "647e5aa84f9ea517e7e3651800dd257eeff844a7",
-      "7.2.52": "089898e53694ecc0726eecbabf03ffdc4de038c2",
-      "7.2.54": "ef1078ffb01e71345e3f3da859899f50d10040e7"
-    }
+    "commits": {}
   }
 }

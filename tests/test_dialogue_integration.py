@@ -24,6 +24,7 @@ from homodgcat.dialogue import speakers as spk_mod
 from homodgcat.dialogue.assembler import (
     build_dialogue_snapshot,
     build_preassembled_dialogue_snapshot,
+    compute_dialogue_changelog,
     patch_preassembled_dialogue_result,
 )
 from homodgcat.dialogue.extractors import DialogueBlobCache, extract_raw_dialogue_snapshot
@@ -858,7 +859,15 @@ def test_dialogue_in_process_baseline_and_sqlite_path_guard(
     with load_timeline(ws.sources_rel_only_path, registry_path=ws.registry_path) as tl:
         prev_snap = tl.previous_rel
         assert prev_snap is not None
-        prev_in = dataclasses.replace(prev_snap, dialogue_reader=prev_snap.open_dialogue_reader())
+        prev_files: dict[str, bytes] = {
+            path: prev_snap.primary_reader.read_bytes(path)
+            for path in prev_snap.primary_reader.list_files()
+        }
+        prev_dlg = prev_snap.open_dialogue_reader()
+        for path in prev_dlg.list_files():
+            prev_files.setdefault(path, prev_dlg.read_bytes(path))
+        mem_reader = fx.MemoryReader(prev_files)
+        prev_in = dataclasses.replace(prev_snap, primary_reader=mem_reader)
         tl_in = SnapshotTimeline(
             rel_snapshots=(prev_in, tl.latest_rel), beta_snapshots=(), sessions=()
         )
@@ -867,6 +876,92 @@ def test_dialogue_in_process_baseline_and_sqlite_path_guard(
         doc_ids = {str(k): k for k in range(101_401, 101_421)}
         res = run(doc_id_by_key_chs=doc_ids, doc_id_by_key_en=doc_ids)
         assert res.previous_version == "7.1" and len(res.changelog_collections) == 5
+
+
+def test_dialogue_changelog_shares_dialog_namespace_across_talk_and_quest_dialog() -> None:
+    collections = [
+        dm.DialogueCollectionRecord(
+            collection_id="quest:19182",
+            kind="quest",
+            source_id=19182,
+            sort_order=19182,
+            title_chs="假面",
+            title_en="Mask",
+        ),
+        dm.DialogueCollectionRecord(
+            collection_id="reminder",
+            kind="reminder",
+            source_id=None,
+            sort_order=0,
+            title_chs="Reminder",
+            title_en="Reminder",
+        ),
+    ]
+    conversations = [
+        dm.ConversationRecord(
+            conversation_id=1,
+            conv_key="quest:19182/coop:1918202:334:191822301",
+            collection_id="quest:19182",
+            source_kind="talk",
+            line_count=1,
+        ),
+        dm.ConversationRecord(
+            conversation_id=2,
+            conv_key="quest:19182/quest_dialog:19182:191822301",
+            collection_id="quest:19182",
+            source_kind="quest_dialog",
+            line_count=1,
+        ),
+        dm.ConversationRecord(
+            conversation_id=3,
+            conv_key="reminder/191822301",
+            collection_id="reminder",
+            source_kind="reminder",
+            line_count=1,
+        ),
+    ]
+    lines = [
+        dm.DialogueLineRecord(
+            line_id=1,
+            conversation_id=1,
+            collection_id="quest:19182",
+            seq_idx=0,
+            dialog_node_id=191822301,
+            text_key="833057746",
+            doc_id_chs=1,
+        ),
+        dm.DialogueLineRecord(
+            line_id=2,
+            conversation_id=2,
+            collection_id="quest:19182",
+            seq_idx=0,
+            dialog_node_id=191822301,
+            text_key="833057746",
+            doc_id_chs=1,
+        ),
+        dm.DialogueLineRecord(
+            line_id=3,
+            conversation_id=3,
+            collection_id="reminder",
+            seq_idx=0,
+            dialog_node_id=191822301,
+            text_key="999999",
+            doc_id_chs=2,
+        ),
+    ]
+    baseline = dm.DialogueBaselineSnapshot(
+        version="7.2",
+        bounded_collection_ids=frozenset({"quest:19182"}),
+        line_keys=frozenset({("quest_dialog", 191822301)}),
+    )
+    cl_colls, _, new_line_ids = compute_dialogue_changelog(
+        collections=collections,
+        conversations=conversations,
+        dialogue_lines=lines,
+        baseline=baseline,
+    )
+    assert [(c.collection_id, c.new_line_count) for c in cl_colls] == [("reminder", 1)]
+    assert new_line_ids == (3,)
 
 
 def test_async_dialogue_worker_path_parity(

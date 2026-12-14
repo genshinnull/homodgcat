@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -8,7 +9,7 @@ from typing import override
 
 from homodgcat.config import loader as config_loader
 from homodgcat.config import models as config_models
-from homodgcat.core.types import CloseableMixin
+from homodgcat.core.types import LOCALES, CloseableMixin
 from homodgcat.core.version import Version
 from homodgcat.sources import base
 from homodgcat.sources.dir_reader import DirectorySnapshotReader
@@ -77,14 +78,12 @@ class Snapshot:
     readable_reader: base.SnapshotReader
     readable_is_supplementary: bool
     readable_version: Version
-    dialogue_reader: base.SnapshotReader | None = None
+    subtitle_carried_over: bool = False
     _dialogue_cache: list[base.SnapshotReader] = field(
         default_factory=list, init=False, repr=False, compare=False
     )
 
     def open_dialogue_reader(self) -> base.SnapshotReader:
-        if self.dialogue_reader is not None:
-            return self.dialogue_reader
         if not self._dialogue_cache:
             self._dialogue_cache.append(
                 narrow_reader(self.primary_reader, base.DIALOGUE_TREE_PATHS)
@@ -114,7 +113,9 @@ class Snapshot:
 
     @property
     def has_subtitle(self) -> bool:
-        return bool(self.primary_reader.list_files("Subtitle"))
+        return not self.subtitle_carried_over and any(
+            self.primary_reader.list_files(f"Subtitle/{locale}") for locale in LOCALES
+        )
 
 
 class SnapshotTimeline(CloseableMixin):
@@ -152,6 +153,45 @@ class SnapshotTimeline(CloseableMixin):
     def close(self) -> None:
         for session in self._sessions:
             session.close()
+
+
+def _subtitle_tree_signature(
+    reader: base.SnapshotReader,
+) -> tuple[tuple[str, str | bytes], ...]:
+    paths = [path for locale in LOCALES for path in reader.list_files(f"Subtitle/{locale}")]
+    if not paths:
+        return ()
+    if isinstance(reader, GitSnapshotReader):
+        return tuple((path, reader.blob_oid(path) or "") for path in paths)
+    blobs = base.read_bytes_batch(reader, paths)
+    return tuple(
+        (path, hashlib.sha256(raw).digest()) for path, raw in zip(paths, blobs, strict=True)
+    )
+
+
+def _trailing_carried_over_subtitle_indices(
+    rel_readers: Sequence[base.SnapshotReader],
+) -> set[int]:
+    if len(rel_readers) < 2:
+        return set()
+    signatures: dict[int, tuple[tuple[str, str | bytes], ...]] = {}
+
+    def get_sig(idx: int) -> tuple[tuple[str, str | bytes], ...]:
+        if idx not in signatures:
+            signatures[idx] = _subtitle_tree_signature(rel_readers[idx])
+        return signatures[idx]
+
+    carried_over: set[int] = set()
+    for idx in range(len(rel_readers) - 1, 0, -1):
+        curr_sig = get_sig(idx)
+        if not curr_sig:
+            continue
+        prev_sig = get_sig(idx - 1)
+        if prev_sig and curr_sig == prev_sig:
+            carried_over.add(idx)
+        else:
+            break
+    return carried_over
 
 
 def build_timeline(configs: Sequence[config_models.ResolvedSourceConfig]) -> SnapshotTimeline:
@@ -216,8 +256,19 @@ def build_timeline(configs: Sequence[config_models.ResolvedSourceConfig]) -> Sna
             raise base.SourceError("No REL Data Sources configured")
         rel_versions = sorted(rel_primary)
         latest_rel_version, latest_rel_reader = rel_versions[-1], rel_primary[rel_versions[-1]][1]
+        carried_over_subtitles = _trailing_carried_over_subtitle_indices(
+            [rel_primary[version][1] for version in rel_versions]
+        )
         rel_snapshots = tuple(
-            Snapshot(version, idx, rel_primary[version][1], rel_primary[version][1], False, version)
+            Snapshot(
+                version,
+                idx,
+                rel_primary[version][1],
+                rel_primary[version][1],
+                False,
+                version,
+                subtitle_carried_over=(idx in carried_over_subtitles),
+            )
             for idx, version in enumerate(rel_versions)
         )
         for is_supplementary_beta, bucket in ((False, beta_primary), (True, beta_readable)):

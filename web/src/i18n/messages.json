@@ -511,6 +511,24 @@
         "en": "Text Source",
         "zh-Hans": "文本来源"
       },
+      "textSourceLabels": {
+        "TextMap": {
+          "en": "TextMap",
+          "zh-Hans": "TextMap"
+        },
+        "Readable": {
+          "en": "Readable",
+          "zh-Hans": "阅读物"
+        },
+        "Subtitle": {
+          "en": "Subtitle",
+          "zh-Hans": "字幕"
+        }
+      },
+      "sourceLagItem": {
+        "en": "{source} at {version}",
+        "zh-Hans": "{source}为 {version}"
+      },
       "textSourcesSingleHint": {
         "en": "Key lookup accepts at most one source.",
         "zh-Hans": "键名直查最多选择一个来源。"

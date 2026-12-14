@@ -30,12 +30,9 @@ def finalize_field(
     table_path: str,
     canonical_field: str,
     tier1_candidates: Sequence[str],
-    target_rows: Sequence[Mapping[str, object]],
     resolved_so_far: dict[str, str],
     channel: Channel,
-    overrides: schema_models.FieldMapping | None,
     detail_note: str = "",
-    profile: helpers.SourceProfile | None = None,
 ) -> tuple[str, schema_models.FieldDiagnostic]:
     def _diag(
         raw_key: str, tier: schema_models.ResolutionTier, detail: str
@@ -47,23 +44,6 @@ def finalize_field(
             tier=tier,
             detail=detail,
         )
-
-    if (
-        overrides is not None
-        and table_path in overrides.sources
-        and (raw_key := overrides.sources[table_path].fields.get(canonical_field)) is not None
-    ):
-        expected = schema_models.ALL_FIELD_KINDS[(table_path, canonical_field)]
-        if not (
-            profile.matches_kind(raw_key, expected)
-            if profile is not None
-            else helpers.field_matches_kind(target_rows, raw_key, expected)
-        ):
-            raise schema_models.SchemaResolutionError(
-                f"Manual override {table_path}.{canonical_field} -> {raw_key!r} "
-                f"failed type check (expected {expected})"
-            )
-        return _diag(raw_key, "override", "manual override")
 
     parent_prefix = canonical_field.rpartition(".")[0]
     used = {
@@ -118,32 +98,39 @@ class ResolverEnv:
     textmap_keys: set[int]
     textmap_lengths: helpers.TextMapLengths
     channel: Channel
-    overrides: schema_models.FieldMapping | None
     cfg: schema_models.ResolverConfig
     sources_out: dict[str, schema_models.SourceFieldMapping] = field(default_factory=dict)
     diagnostics: list[schema_models.FieldDiagnostic] = field(default_factory=list)
 
-    def override_raw_key(self, source: str, field_name: str) -> str | None:
-        if self.overrides is None or source not in self.overrides.sources:
-            return None
-        return self.overrides.sources[source].fields.get(field_name)
-
-    def scope(self, source: str, rows: Sequence[Mapping[str, object]]) -> SourceScope:
-        return SourceScope(self, source, rows, {})
+    def scope(
+        self,
+        source: str,
+        rows: Sequence[Mapping[str, object]],
+        *,
+        required_element_keys: tuple[str, ...] = (),
+    ) -> SourceScope:
+        return SourceScope(self, source, rows, {}, required_element_keys=required_element_keys)
 
     def excel(self, table_path: str) -> SourceScope:
         return self.scope(table_path, self.cache.excel_rows(table_path))
 
     def binoutput(
-        self, source_group: str, container_field: str, *, max_files: int | None = None
+        self, source_group: str, *, max_files: int | None = None
     ) -> tuple[SourceScope, str]:
         docs = [
             doc for _, doc in self.cache.binoutput_group_docs(source_group, max_files=max_files)
         ]
-        dom_docs, dom_key = helpers.select_dominant_binoutput_docs(
-            docs, preferred_key=self.override_raw_key(source_group, container_field)
-        )
-        return self.scope(source_group, dom_docs), dom_key
+        dom_docs, dom_key = helpers.select_dominant_binoutput_docs(docs)
+        required_element_keys = helpers.detect_required_element_keys(dom_docs, dom_key)
+        if required_element_keys:
+            dom_docs = [
+                doc
+                for doc in dom_docs
+                if helpers.doc_matches_required_element_keys(doc, dom_key, required_element_keys)
+            ]
+        return self.scope(
+            source_group, dom_docs, required_element_keys=required_element_keys
+        ), dom_key
 
     def finish(self, scope: SourceScope, order: Sequence[str] | None = None) -> None:
         fields = (
@@ -151,11 +138,22 @@ class ResolverEnv:
             if order is not None
             else dict(scope.resolved)
         )
-        self.sources_out[scope.source_path] = schema_models.SourceFieldMapping(fields=fields)
+        self.sources_out[scope.source_path] = schema_models.SourceFieldMapping(
+            fields=fields,
+            required_element_keys=scope.required_element_keys,
+        )
 
 
 class SourceScope:
-    __slots__ = ("cfg", "env", "profile", "resolved", "rows", "source_path")
+    __slots__ = (
+        "cfg",
+        "env",
+        "profile",
+        "required_element_keys",
+        "resolved",
+        "rows",
+        "source_path",
+    )
 
     def __init__(
         self,
@@ -163,15 +161,21 @@ class SourceScope:
         source_path: str,
         rows: Sequence[Mapping[str, object]],
         resolved: dict[str, str],
+        *,
+        required_element_keys: tuple[str, ...] = (),
     ) -> None:
         self.env, self.cfg, self.source_path = env, env.cfg, source_path
         self.rows, self.resolved, self.profile = rows, resolved, env.cache.source_profile(rows)
-
-    def has_override(self, field_name: str) -> bool:
-        return self.env.override_raw_key(self.source_path, field_name) is not None
+        self.required_element_keys = required_element_keys
 
     def with_rows(self, rows: Sequence[Mapping[str, object]]) -> SourceScope:
-        return SourceScope(self.env, self.source_path, rows, self.resolved)
+        return SourceScope(
+            self.env,
+            self.source_path,
+            rows,
+            self.resolved,
+            required_element_keys=self.required_element_keys,
+        )
 
     def nested(
         self, raw_key: str, *, precomputed: Mapping[str, list[dict[str, object]]] | None = None
@@ -188,12 +192,9 @@ class SourceScope:
             table_path=self.source_path,
             canonical_field=field_name,
             tier1_candidates=candidates,
-            target_rows=self.rows,
             resolved_so_far=self.resolved,
             channel=self.env.channel,
-            overrides=self.env.overrides,
             detail_note=detail,
-            profile=self.profile,
         )
         self.resolved[field_name] = raw_key
         self.env.diagnostics.append(diag)

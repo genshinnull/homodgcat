@@ -9,6 +9,7 @@ import pytest
 
 from homodgcat.core.types import Channel
 from homodgcat.core.version import beta_series_label, parse_version
+from homodgcat.dialogue import extractors as dialogue_extractors
 from homodgcat.schemas import helpers as schema_helpers
 from homodgcat.schemas import loader as schema_loader
 from homodgcat.schemas import models as schema_models
@@ -36,7 +37,7 @@ _AG, _GG, _SG = (
 
 def _make_snapshot(files: Mapping[str, object], version: str = "7.2") -> Snapshot:
     ver, rdr = parse_version(version), fx.MemoryReader(files)
-    return Snapshot(ver, 0, rdr, rdr, False, ver, rdr)
+    return Snapshot(ver, 0, rdr, rdr, False, ver)
 
 
 def _j(payload: object) -> str:
@@ -47,18 +48,14 @@ def _fin(
     tbl: str,
     field: str,
     cands: list[str],
-    rows: list[dict[str, object]],
     ch: Channel = "REL",
-    ov: schema_models.FieldMapping | None = None,
 ) -> tuple[str, schema_models.FieldDiagnostic]:
     return schema_solver.finalize_field(
         table_path=tbl,
         canonical_field=field,
         tier1_candidates=cands,
-        target_rows=rows,
         resolved_so_far={},
         channel=ch,
-        overrides=ov,
     )
 
 
@@ -84,11 +81,11 @@ _ACTIVE_CASES: list[tuple[str, tuple[str, ...], dict[str, object], bool]] = [
     (_QG, _QD, {"STALE_ID": 101, "STALE_SQ": []}, False),
     (_AG, ("activityId", "talks"), {"activityId": 5001, "talks": []}, False),
     (_GG, ("talks",), {"talks": [{"id": 1}]}, True),
-    (_SG, ("groupId", "talks"), {"groupId": 8001, "talks": [{"id": 1}]}, True),
+    (_SG, ("talks",), {"talks": [{"id": 1}]}, True),
 ]
 _EXCL = (
     *("ActivityGroup", "BlossomGroup", "Coop", "FurnitureGroup"),
-    *("GadgetGroup", "NpcGroup", "StoryboardGroup"),
+    *("GadgetGroup", "NpcGroup", "SceneryGroup", "StoryboardGroup"),
 )
 _T_PATHS = (
     *("BinOutput/Talk/FreeGroup/1001.json", "BinOutput/Talk/12345.json"),
@@ -103,35 +100,86 @@ _ORD_CASES = [(p, True) for p in _T_PATHS] + [(p, False) for p in _F_PATHS]
 
 
 class TestSchemas:
-    def test_finalize_field_override_valid_and_wrong_kind_rejection(self) -> None:
-        rows: list[dict[str, object]] = [{"okInt": 101, "badStr": "not_an_int"}]
-        fm, sfm = schema_models.FieldMapping, schema_models.SourceFieldMapping
-        ov_ok = fm(
-            version="7.2", sources={schema_models.WEAPON_TABLE: sfm(fields={"storyId": "okInt"})}
+    def test_detect_and_filter_required_element_keys_for_stale_talks(self) -> None:
+        active_node = {"id": 1, "talkContentTextMapHash": 100, "DNMLOKMIDIO": "", "IFIIEEEOPGL": ""}
+        stale_node = {"id": 2, "talkContentTextMapHash": 200, "talkAudioName": ""}
+        docs: list[dict[str, object]] = [
+            {"talkId": 10, "dialogList": [{**active_node, "nextDialogs": [2]}]},
+            {"talkId": 11, "dialogList": [active_node]},
+            {"talkId": 12, "dialogList": [active_node]},
+            {"talkId": 13, "dialogList": [active_node]},
+            {"talkId": 99, "dialogList": [stale_node]},
+        ]
+        req_keys = schema_helpers.detect_required_element_keys(docs, "dialogList")
+        assert req_keys == ("DNMLOKMIDIO", "IFIIEEEOPGL")
+        assert schema_helpers.is_active_binoutput_doc(
+            docs[0], _CG, {"talkId": "talkId", "dialogList": "dialogList"}, req_keys
         )
-        key, diag = _fin(schema_models.WEAPON_TABLE, "storyId", [], rows, ov=ov_ok)
-        assert (key, diag.tier) == ("okInt", "override")
-        ov_bad = fm(
-            version="7.2", sources={schema_models.WEAPON_TABLE: sfm(fields={"storyId": "badStr"})}
-        )
-        err = schema_models.SchemaResolutionError
-        fx.assert_raises(
-            err, _fin, schema_models.WEAPON_TABLE, "storyId", ["okInt"], rows, ov=ov_bad
+        assert not schema_helpers.is_active_binoutput_doc(
+            docs[-1], _CG, {"talkId": "talkId", "dialogList": "dialogList"}, req_keys
         )
 
+        files = fx.build_snapshot_files("7.2", include_dialogue=True)
+        for path, raw_text in list(files.items()):
+            if path.startswith("BinOutput/Talk/Coop/") or schema_helpers.is_ordinary_talk_path(
+                path
+            ):
+                doc = json.loads(raw_text)
+                for node in doc.get("dialogList", []):
+                    node["DNMLOKMIDIO"] = ""
+                    node["IFIIEEEOPGL"] = ""
+                files[path] = _j(doc)
+        first_coop_path = min(p for p in files if p.startswith("BinOutput/Talk/Coop/"))
+        coop_prefix = first_coop_path.rsplit("/", 1)[-1].split("_", 1)[0]
+        extra_coop_base = json.loads(files[first_coop_path])
+        for suffix in (1, 2, 3):
+            copy_doc = json.loads(_j(extra_coop_base))
+            copy_doc["talkId"] = 5010 + suffix
+            files[f"BinOutput/Talk/Coop/{coop_prefix}_{5010 + suffix}.json"] = _j(copy_doc)
+        stale_coop = {
+            "talkId": 5999,
+            "type": "COOP",
+            "dialogList": [
+                {
+                    "id": 99599901,
+                    "nextDialogs": [],
+                    "talkRole": {"type": "TALK_ROLE_PLAYER", "id": ""},
+                    "talkContentTextMapHash": fx.TM_DL_AQ_1,
+                    "talkRoleNameTextMapHash": 0,
+                    "talkShowType": "TALK_SHOW_DEFAULT",
+                    "talkAudioName": "",
+                }
+            ],
+        }
+        files[f"BinOutput/Talk/Coop/{coop_prefix}_5999.json"] = _j(stale_coop)
+        files["BinOutput/Talk/Quest/995999.json"] = _j(stale_coop)
+        snap = _make_snapshot(files, version="7.3")
+        mapping, _ = schema_resolver.resolve_snapshot_schema(snap, config=_LOW_CFG)
+        assert {"DNMLOKMIDIO", "IFIIEEEOPGL"} <= set(mapping.sources[_CG].required_element_keys)
+        assert {"DNMLOKMIDIO", "IFIIEEEOPGL"} <= set(mapping.sources[_TG].required_element_keys)
+        assert schema_validator.validate_snapshot_schema(snap, mapping, config=_LOW_CFG).ok is True
+
+        raw_non_ord = dialogue_extractors.extract_non_ordinary_binoutput(
+            snap.open_dialogue_reader(), mapping, version_label="7.3"
+        )
+        assert 5999 not in {t.talk_id for t in raw_non_ord.coop_talks}
+        raw_ord = dialogue_extractors.extract_ordinary_talks_subset(
+            snap.open_dialogue_reader(),
+            mapping,
+            schema_helpers.list_binoutput_group_files(snap.open_dialogue_reader(), _TG),
+            version_label="7.3",
+        )
+        assert 5999 not in {t.talk_id for t in raw_ord}
+
     def test_finalize_field_tier3_exact_canonical_beta_snake_case_and_ambiguity(self) -> None:
-        rows: list[dict[str, object]] = [
-            {"material_id": 1, "OBF_OTHER": 2},
-            {"material_id": 3, "OBF_OTHER": 4},
-        ]
         cands, ft = ["OBF_OTHER", "material_id"], schema_models.AVATAR_FLYCLOAK_TABLE
         err = schema_models.SchemaResolutionError
-        w1, d1 = _fin(_TG, "dialogList.id", ["OBF_X", "id"], [{"OBF_X": 1, "id": 10}])
+        w1, d1 = _fin(_TG, "dialogList.id", ["OBF_X", "id"])
         assert (w1, d1.tier) == ("id", "tier3")
-        w2, d2 = _fin(ft, "materialId", cands, rows, "BETA")
+        w2, d2 = _fin(ft, "materialId", cands, "BETA")
         assert (w2, d2.tier) == ("material_id", "tier3") and "snake_case" in d2.detail
-        fx.assert_raises(err, _fin, ft, "materialId", cands, rows, "REL")
-        fx.assert_raises(err, _fin, schema_models.WEAPON_TABLE, "storyId", [], rows, "REL")
+        fx.assert_raises(err, _fin, ft, "materialId", cands, "REL")
+        fx.assert_raises(err, _fin, schema_models.WEAPON_TABLE, "storyId", [], "REL")
 
     def test_tier1_flycloak_identical_twin_and_gadget_low_hit_rate(self) -> None:
         files, ft = (
@@ -153,9 +201,9 @@ class TestSchemas:
             _make_snapshot(files), config=_LOW_CFG
         )
         fly = mapping.get_fields(ft)
-        assert (fly["flycloakId"], fly["materialId"]) == ("OBF_TWIN_A", "OBF_TWIN_B")
+        assert "flycloakId" not in fly and fly["materialId"] == "OBF_TWIN_A"
         tiers = {d.canonical_field: d.tier for d in rep.diagnostics if d.source == ft}
-        assert (tiers["flycloakId"], tiers["materialId"]) == ("tier1+identical_twin",) * 2
+        assert tiers["materialId"] == "tier1+identical_twin"
         assert mapping.raw_key(schema_models.GADGET_TABLE, "nameTextMapHash") == "OBF_INTERACT"
 
     @pytest.mark.parametrize(("grp", "keys", "doc", "expected"), _ACTIVE_CASES)
@@ -164,7 +212,7 @@ class TestSchemas:
     ) -> None:
         assert schema_helpers.is_active_binoutput_doc(doc, grp, {k: k for k in keys}) is expected
 
-    def test_select_dominant_binoutput_docs_majority_tiebreak_and_preferred(self) -> None:
+    def test_select_dominant_binoutput_docs_majority_and_tiebreak(self) -> None:
         docs: list[dict[str, object]] = [
             {"NEW_LIST": [{"a": 1}]},
             {"NEW_LIST": [{"a": 2}]},
@@ -172,8 +220,6 @@ class TestSchemas:
         ]
         sel, key = schema_helpers.select_dominant_binoutput_docs(docs)
         assert (key, len(sel)) == ("NEW_LIST", 2)
-        psel, pkey = schema_helpers.select_dominant_binoutput_docs(docs, preferred_key="STALE_LIST")
-        assert (pkey, len(psel)) == ("STALE_LIST", 1)
         tied: list[dict[str, object]] = [{"Z_KEY": [{"a": 1}]}, {"A_KEY": [{"a": 2}]}]
         assert schema_helpers.select_dominant_binoutput_docs(tied)[1] == "A_KEY"
         fx.assert_raises(
@@ -418,3 +464,98 @@ class TestSchemas:
                     "suggestTrackMainQuestList" in m.sources[schema_models.MAIN_QUEST_TABLE].fields
                 )
                 assert "groupId" in m.sources[schema_models.CHAPTER_TABLE].fields
+
+    def test_storyboard_optional_group_id_and_reminder_next_id_disambiguation(self) -> None:
+        files = fx.build_snapshot_files("7.2", include_dialogue=True)
+        expected_links: list[tuple[int, int]] = []
+        for path, raw_text in list(files.items()):
+            if path.startswith("BinOutput/Talk/StoryboardGroup/"):
+                sb_doc = json.loads(raw_text)
+                gid = sb_doc.pop("groupId")
+                sb_doc["PHBCHAPNGHJ"] = 3_121_699_040 + gid
+                files[path] = _j(sb_doc)
+                for talk in sb_doc["talks"]:
+                    expected_links.append((talk["id"], gid))
+
+        rem_rows = json.loads(files[schema_models.REMINDER_TABLE])
+        sample_spk = rem_rows[0]["speakerTextMapHash"]
+        sample_cnt = rem_rows[0]["contentTextMapHash"]
+        chs_tm = json.loads(files["TextMap/TextMapCHS.json"])
+        chs_tm[str(sample_spk)] = "派蒙"
+        chs_tm[str(sample_cnt)] = "这是一段明显比说话人名字长很多的提示内容文本。"
+        files["TextMap/TextMapCHS.json"] = _j(chs_tm)
+        for extra_id in range(9010, 9020):
+            rem_rows.append(
+                {
+                    "id": extra_id,
+                    "nextReminderId": extra_id + 1 if extra_id < 9019 else 0,
+                    "speakerTextMapHash": sample_spk,
+                    "contentTextMapHash": sample_cnt,
+                }
+            )
+        obf_rem = [
+            {
+                "LAJGDDBHHPP": row["id"],
+                "NPKOHNMICFD": row["nextReminderId"],
+                "OBF_SPEAKER": row["speakerTextMapHash"],
+                "OBF_CONTENT": row["contentTextMapHash"],
+                **(
+                    {"GJFOPPCMKFK": row["nextReminderId"]}
+                    if idx == 0 and row["nextReminderId"]
+                    else {}
+                ),
+            }
+            for idx, row in enumerate(rem_rows)
+        ]
+        files[schema_models.REMINDER_TABLE] = _j(obf_rem)
+
+        quest_paths = sorted(p for p in files if p.startswith("BinOutput/Quest/"))
+        sub_idx = 0
+        for path in quest_paths:
+            q_doc = json.loads(files[path])
+            subs = q_doc.get("subQuests", [])
+            if sub_idx == 0 and subs:
+                tpl = subs[0]
+                for extra in range(1, 5):
+                    subs.append(
+                        {
+                            **tpl,
+                            "subId": tpl["subId"] + extra * 10,
+                            "order": tpl["order"] + extra,
+                        }
+                    )
+            for sub in subs:
+                sub["OBF_DESC"] = sub.pop("descTextMapHash")
+                step_val = sub.pop("stepDescTextMapHash")
+                sub["OBF_STEP"] = step_val if sub_idx < 2 else 0
+                sub["OBF_NOISE_A"] = fx.TM_DL_AQ_1 if sub_idx == 0 else 0
+                sub["OBF_NOISE_B"] = fx.TM_DL_AQ_1 if sub_idx == 0 else 0
+                sub_idx += 1
+            files[path] = _j(q_doc)
+        assert sub_idx >= 6
+
+        snap = _make_snapshot(files, version="7.3")
+        mapping, report = schema_resolver.resolve_snapshot_schema(snap, config=_LOW_CFG)
+        schema_validator.validate_snapshot_schema(
+            snap, mapping, config=_LOW_CFG, include_dialogue=True
+        )
+        sb_fields = mapping.get_fields(_SG)
+        assert "groupId" not in sb_fields
+        assert mapping.raw_key(schema_models.REMINDER_TABLE, "nextReminderId") == "NPKOHNMICFD"
+        assert mapping.raw_key(schema_models.REMINDER_TABLE, "speakerTextMapHash") == "OBF_SPEAKER"
+        assert mapping.raw_key(schema_models.REMINDER_TABLE, "contentTextMapHash") == "OBF_CONTENT"
+        assert mapping.raw_key(_QG, "subQuests.descTextMapHash") == "OBF_DESC"
+        assert mapping.raw_key(_QG, "subQuests.stepDescTextMapHash") == "OBF_STEP"
+        tiers = {(d.source, d.canonical_field): d.tier for d in report.diagnostics}
+        assert tiers[(schema_models.REMINDER_TABLE, "contentTextMapHash")] == "tier1"
+        assert tiers[(schema_models.REMINDER_TABLE, "speakerTextMapHash")] == "tier1"
+        assert tiers[(_QG, "subQuests.descTextMapHash")] == "tier1"
+        assert tiers[(_QG, "subQuests.stepDescTextMapHash")] == "tier1"
+
+        raw_non_ord = dialogue_extractors.extract_non_ordinary_binoutput(
+            snap.open_dialogue_reader(), mapping, version_label="7.3"
+        )
+        got_links = sorted(
+            (lnk.talk_id, lnk.target_id) for lnk in raw_non_ord.storyboard_group_links
+        )
+        assert got_links == sorted(expected_links)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Literal
 
 from homodgcat.core.types import QUEST_FAMILIES, is_ascii_int
 from homodgcat.schemas import helpers
@@ -13,7 +14,10 @@ _TALK_TYPES: frozenset[str] = frozenset(
 
 
 def _resolve_dialog_list_fields(
-    dialog_scope: SourceScope, *, optional_title: bool, optional_option_icon: bool
+    dialog_scope: SourceScope,
+    *,
+    title_mode: Literal["required", "optional", "skip"],
+    optional_option_icon: bool,
 ) -> None:
     role_cands, role_by_key = dialog_scope.find_nested_by_prefix("dict", "TALK_ROLE_")
     role_scope = dialog_scope.nested(
@@ -35,11 +39,7 @@ def _resolve_dialog_list_fields(
 
     dialog_scope.str_prefix("dialogList.talkShowType", "TALK_SHOW_")
     option_cands = dialog_scope.str_prefix_cands("UI_Icon_")
-    if (
-        option_cands
-        or dialog_scope.has_override("dialogList.optionIcon")
-        or not optional_option_icon
-    ):
+    if option_cands or not optional_option_icon:
         dialog_scope.resolve("dialogList.optionIcon", option_cands, "UI_Icon_* option icon")
 
     textmap_scored = dialog_scope.tm_ranked()
@@ -77,17 +77,15 @@ def _resolve_dialog_list_fields(
         dominant_leader(role_name_pool, 2),
         "speaker override TextMap hash",
     )
-    title_cands = dominant_leader(
-        [item for item in remaining if item[0] != raw_role_name and item[1] >= min_title_hits], 5
-    )
-    if (
-        title_cands
-        or dialog_scope.has_override("dialogList.talkTitleTextMapHash")
-        or not optional_title
-    ):
-        dialog_scope.resolve(
-            "dialogList.talkTitleTextMapHash", title_cands, "speaker title TextMap hash"
+    if title_mode != "skip":
+        title_cands = dominant_leader(
+            [item for item in remaining if item[0] != raw_role_name and item[1] >= min_title_hits],
+            5,
         )
+        if title_cands or title_mode == "required":
+            dialog_scope.resolve(
+                "dialogList.talkTitleTextMapHash", title_cands, "speaker title TextMap hash"
+            )
 
 
 def _classify_quest_containers(
@@ -115,15 +113,12 @@ def _select_quest_docs_cluster(
     quest_raw_docs = [
         doc for _, doc in env.cache.binoutput_group_docs(schema_models.BINOUTPUT_QUEST_GROUP)
     ]
-    override_subquests = env.override_raw_key(schema_models.BINOUTPUT_QUEST_GROUP, "subQuests")
-    quest_docs, dom_subquest_key = helpers.select_dominant_binoutput_docs(
-        quest_raw_docs, preferred_key=override_subquests
-    )
+    quest_docs, dom_subquest_key = helpers.select_dominant_binoutput_docs(quest_raw_docs)
     quest_scope = env.scope(schema_models.BINOUTPUT_QUEST_GROUP, quest_docs)
     subquest_cands, talks_cands, dialog_cands, nested_by_key = _classify_quest_containers(
         quest_scope, quest_ids
     )
-    if not subquest_cands and override_subquests is None:
+    if not subquest_cands:
         docs_by_key: dict[str, list[dict[str, object]]] = {}
         for doc in quest_raw_docs:
             for key, val in doc.items():
@@ -142,6 +137,23 @@ def _select_quest_docs_cluster(
             subquest_cands, talks_cands, dialog_cands, nested_by_key = _classify_quest_containers(
                 quest_scope, quest_ids
             )
+    required_element_keys = helpers.detect_required_element_keys(quest_docs, dom_subquest_key)
+    if required_element_keys:
+        quest_docs = [
+            doc
+            for doc in quest_docs
+            if helpers.doc_matches_required_element_keys(
+                doc, dom_subquest_key, required_element_keys
+            )
+        ]
+        quest_scope = env.scope(
+            schema_models.BINOUTPUT_QUEST_GROUP,
+            quest_docs,
+            required_element_keys=required_element_keys,
+        )
+        subquest_cands, talks_cands, dialog_cands, nested_by_key = _classify_quest_containers(
+            quest_scope, quest_ids
+        )
     return quest_scope, dom_subquest_key, subquest_cands, talks_cands, dialog_cands, nested_by_key
 
 
@@ -165,7 +177,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         [table_path for table_path in schema_models.DIALOGUE_EXCEL_TABLES if "*" not in table_path]
     )
 
-    npc_ids = _resolve_id_and_name(schema_models.NPC_TABLE, "id")
+    _resolve_id_and_name(schema_models.NPC_TABLE, "id")
     _resolve_id_and_name(schema_models.GADGET_TABLE, "id", min_tm_rate=0.01)
     activity_ids = _resolve_id_and_name(schema_models.NEW_ACTIVITY_TABLE, "activityId")
 
@@ -252,14 +264,14 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         chapter_group_cands = dominant_leader(
             [(key, float(hits)) for key, hits in chapter_group_scored], 2
         )
-    if chapter_group_cands or chapter_scope.has_override("groupId"):
+    if chapter_group_cands:
         chapter_scope.resolve("groupId", chapter_group_cands, "Chapter group ID")
     chapter_image_cands = [
         key
         for key in chapter_scope.tm_cands(min_rate=0.05)
         if key not in chapter_scope.resolved.values()
     ]
-    if chapter_image_cands or chapter_scope.has_override("chapterImageTitleTextMapHash"):
+    if chapter_image_cands:
         chapter_scope.resolve(
             "chapterImageTitleTextMapHash",
             chapter_image_cands,
@@ -275,10 +287,6 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
     if len(raw_codex_id_cands) == 1 and raw_codex_id_cands[0] not in codex_exclude:
         codex_exclude.add(raw_codex_id_cands[0])
     codex_sort_cands = quest_codex_scope.pos_int_cands(exclude=codex_exclude)
-    if len(codex_sort_cands) > 1:
-        codex_sort_cands = [
-            key for key in codex_sort_cands if key not in raw_codex_id_cands
-        ] or codex_sort_cands
     quest_codex_scope.resolve("sortOrder", codex_sort_cands, "QuestCodex sortOrder")
     _finish(quest_codex_scope)
 
@@ -292,51 +300,29 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         top_fk: tuple[str, set[int]] | None,
         nested_fks: Sequence[tuple[str, set[int], bool]],
         min_cov: float,
-    ) -> tuple[SourceScope, dict[str, str]]:
-        scope, talks_key = env.binoutput(source_group, "talks")
+    ) -> None:
+        scope, talks_key = env.binoutput(source_group)
         raw_talks = scope.resolve("talks", [talks_key], "dominant dict_list container")
         if top_fk is not None:
             scope.fk(top_fk[0], top_fk[1])
         talks_scope = scope.nested(raw_talks)
-        raw_fks = {
-            name: talks_scope.fk(name, ids, is_list=is_list) for name, ids, is_list in nested_fks
-        }
+        for name, ids, is_list in nested_fks:
+            talks_scope.fk(name, ids, is_list=is_list)
         pos_cands = talks_scope.pos_int_cands(min_coverage=min_cov)
         talks_scope.resolve("talks.id", pos_cands, "talk ID")
         talks_scope.resolve("talks.initDialog", pos_cands, "initDialog")
         _finish(scope)
-        return talks_scope, raw_fks
 
     storyboard_stems = env.cache.storyboard_stems()
-    storyboard_talks, storyboard_fks = _resolve_talk_group(
+    _resolve_talk_group(
         schema_models.BINOUTPUT_STORYBOARD_GROUP,
-        ("groupId", storyboard_stems),
-        (("talks.npcId", npc_ids, True), ("talks.questId", storyboard_stems | quest_ids, False)),
+        None,
+        (("talks.questId", storyboard_stems | quest_ids, False),),
         0.90,
     )
-    raw_storyboard_npc = storyboard_fks["talks.npcId"]
-    storyboard_npc_ids = {
-        npc_id
-        for talk in storyboard_talks.rows
-        if isinstance(npc_val := talk.get(raw_storyboard_npc), list)
-        for npc_id in npc_val
-        if helpers.is_strict_int(npc_id)
-    }
-    storyboard_cond_ints = {
-        int(item) if isinstance(item, str) else item
-        for talk in storyboard_talks.rows
-        for field_val in talk.values()
-        if helpers.is_strict_dict_list(field_val)
-        for cond in field_val
-        for cond_val in cond.values()
-        if isinstance(cond_val, list)
-        for item in cond_val
-        if (isinstance(item, str) and is_ascii_int(item)) or helpers.is_strict_int(item)
-    }
 
     anecdote_scope = env.excel(schema_models.ANECDOTE_TABLE)
     anecdote_scope.fk("storyboardIds", storyboard_stems, is_list=True)
-    anecdote_scope.fk("npcId", npc_ids & storyboard_npc_ids)
     anecdote_textmap = anecdote_scope.tm_cands()
     anecdote_rows = anecdote_scope.rows
     anecdote_scored = [
@@ -375,46 +361,45 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         dominant_leader(desc_pool, 1.5, require_positive_second=True),
         "Anecdote desc hash",
     )
-    anecdote_ids = anecdote_scope.unique_id_cands(exclude=set(anecdote_textmap))
-    if len(anecdote_ids) > 1 and storyboard_cond_ints:
-        anecdote_ids = [
-            key
-            for key in anecdote_ids
-            if helpers.int_hit_stats(anecdote_rows, key, storyboard_cond_ints)[2]
-            >= env.cfg.min_fk_join_rate
-        ] or anecdote_ids
-    anecdote_scope.resolve("id", anecdote_ids, "Anecdote ID")
+    anecdote_scope.unique_id(exclude=set(anecdote_textmap))
     _finish(anecdote_scope)
 
     reminder_scope = env.excel(schema_models.REMINDER_TABLE)
     reminder_textmap = reminder_scope.tm_cands()
     raw_reminder_id = reminder_scope.unique_id(exclude=set(reminder_textmap))
-    reminder_scope.fk(
-        "nextReminderId",
-        helpers.collect_int_ids(reminder_scope.rows, raw_reminder_id),
+    reminder_ids = helpers.collect_int_ids(reminder_scope.rows, raw_reminder_id)
+    next_rem_cands = reminder_scope.fk_cands(
+        reminder_ids,
         exclude={raw_reminder_id, *reminder_textmap},
     )
-    reminder_cardinality = sorted(
-        (
+    if len(next_rem_cands) > 1:
+        next_rem_scored = sorted(
             (
-                key,
-                float(
-                    len(
-                        {
-                            val
-                            for row in reminder_scope.rows
-                            if helpers.is_strict_int(val := row.get(key)) and val != 0
-                        }
-                    )
-                ),
-            )
+                (
+                    key,
+                    float(
+                        helpers.int_hit_stats(
+                            reminder_scope.rows, key, reminder_ids, strict_int=True
+                        )[1]
+                    ),
+                )
+                for key in next_rem_cands
+            ),
+            key=lambda item: item[1],
+            reverse=True,
+        )
+        next_rem_cands = dominant_leader(next_rem_scored, 5, require_positive_second=True)
+    reminder_scope.resolve("nextReminderId", next_rem_cands, "int FK")
+    reminder_by_len = sorted(
+        (
+            (key, helpers.textmap_avg_length(reminder_scope.rows, key, env.textmap_lengths))
             for key in reminder_textmap
         ),
         key=lambda item: item[1],
         reverse=True,
     )
     reminder_content, reminder_speaker = split_pair_by_ratio(
-        reminder_cardinality, 2, require_positive=True
+        reminder_by_len, 2, require_positive=True
     )
     reminder_scope.resolve("contentTextMapHash", reminder_content, "Reminder content hash")
     reminder_scope.resolve("speakerTextMapHash", reminder_speaker, "Reminder speaker hash")
@@ -429,25 +414,29 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
     talk_excel_scope.resolve("initDialog", talk_excel_pos, "initDialog node ID")
     _finish(talk_excel_scope)
 
-    for talk_group, max_files, optional_title, optional_icon in (
-        (schema_models.BINOUTPUT_TALK_GROUP, env.cfg.talk_sample_size, False, False),
-        (schema_models.BINOUTPUT_TALK_COOP_GROUP, None, True, True),
-    ):
-        talk_scope, dialog_list_key = env.binoutput(talk_group, "dialogList", max_files=max_files)
+    talk_specs: tuple[
+        tuple[str, int | None, Literal["required", "optional", "skip"], bool], ...
+    ] = (
+        (schema_models.BINOUTPUT_TALK_GROUP, env.cfg.talk_sample_size, "required", False),
+        (schema_models.BINOUTPUT_TALK_COOP_GROUP, None, "skip", True),
+    )
+    for talk_group, max_files, title_mode, optional_icon in talk_specs:
+        talk_scope, dialog_list_key = env.binoutput(talk_group, max_files=max_files)
         raw_dialog_list = talk_scope.resolve(
             "dialogList", [dialog_list_key], "dominant dialogList container"
         )
         talk_scope.resolve("talkId", talk_scope.pos_int_cands(min_coverage=0.90), "talkId")
-        type_cands = [
-            key
-            for key in talk_scope.profile.keys_of_kind("str")
-            if {val for row in talk_scope.rows if isinstance(val := row.get(key), str) and val}
-            & _TALK_TYPES
-        ]
-        talk_scope.resolve("type", type_cands, "Talk type enum")
+        if talk_group == schema_models.BINOUTPUT_TALK_GROUP:
+            type_cands = [
+                key
+                for key in talk_scope.profile.keys_of_kind("str")
+                if {val for row in talk_scope.rows if isinstance(val := row.get(key), str) and val}
+                & _TALK_TYPES
+            ]
+            talk_scope.resolve("type", type_cands, "Talk type enum")
         _resolve_dialog_list_fields(
             talk_scope.nested(raw_dialog_list),
-            optional_title=optional_title,
+            title_mode=title_mode,
             optional_option_icon=optional_icon,
         )
         _finish(talk_scope, ordered=False)
@@ -477,9 +466,17 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         subquest_scope.pos_int_cands(exclude=set(subquest_textmap) | {raw_subquest_id}),
         "subquest order",
     )
-    subquest_desc, subquest_step = split_pair_by_ratio(subquest_ranked, 2)
-    subquest_scope.resolve("subQuests.descTextMapHash", subquest_desc, "subquest desc hash")
-    subquest_scope.resolve("subQuests.stepDescTextMapHash", subquest_step, "subquest stepDesc hash")
+    raw_subquest_desc = subquest_scope.resolve(
+        "subQuests.descTextMapHash",
+        dominant_leader(subquest_ranked, 2),
+        "subquest desc hash",
+    )
+    subquest_step_pool = [item for item in subquest_ranked if item[0] != raw_subquest_desc]
+    subquest_scope.resolve(
+        "subQuests.stepDescTextMapHash",
+        dominant_leader(subquest_step_pool, 2),
+        "subquest stepDesc hash",
+    )
     show_type_scored = sorted(
         (
             (key, float(hits))
@@ -489,7 +486,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         key=lambda item: (-item[1], item[0]),
     )
     show_type_cands = dominant_leader(show_type_scored, 2)
-    if show_type_cands or subquest_scope.has_override("subQuests.showType"):
+    if show_type_cands:
         subquest_scope.resolve("subQuests.showType", show_type_cands, "QUEST_HIDDEN showType enum")
 
     def _resolve_cond(
@@ -539,7 +536,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
     )
     _resolve_dialog_list_fields(
         quest_bin_scope.nested(raw_quest_dialogs, precomputed=nested_by_key),
-        optional_title=True,
+        title_mode="optional",
         optional_option_icon=True,
     )
     _finish(quest_bin_scope, ordered=False)
@@ -551,9 +548,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         schema_models.BINOUTPUT_GADGET_GROUP, None, (("talks.questId", quest_ids, False),), 0.80
     )
 
-    codex_scope, codex_subquests_key = env.binoutput(
-        schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests"
-    )
+    codex_scope, codex_subquests_key = env.binoutput(schema_models.BINOUTPUT_CODEX_QUEST_GROUP)
     raw_codex_subquests = codex_scope.resolve(
         "subQuests", [codex_subquests_key], "CodexQuest subQuests container"
     )
@@ -596,7 +591,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         min_rate=0.50,
     )
     codex_next_list_cands = codex_item_scope.fk_cands(codex_item_ids, is_list=True, min_rate=0.50)
-    if codex_next_list_cands or codex_item_scope.has_override("subQuests.items.nextItemIdList"):
+    if codex_next_list_cands:
         codex_item_scope.resolve(
             "subQuests.items.nextItemIdList", codex_next_list_cands, "Codex nextItemIdList"
         )
@@ -611,7 +606,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         exclude={raw_codex_item_id, raw_codex_next_item},
         min_rate=0.50,
     )
-    if codex_cutscene_cands or codex_item_scope.has_override("subQuests.items.cutsceneIndex"):
+    if codex_cutscene_cands:
         codex_item_scope.resolve(
             "subQuests.items.cutsceneIndex", codex_cutscene_cands, "Codex cutsceneIndex"
         )
@@ -634,9 +629,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
     codex_dialog_scope = codex_item_scope.nested(raw_codex_dialogs)
     codex_dialog_next_cands = codex_dialog_scope.fk_cands(codex_item_ids, min_rate=0.50)
     codex_sound_exclude: set[str] = set()
-    if codex_dialog_next_cands or codex_dialog_scope.has_override(
-        "subQuests.items.dialogs.nextItemId"
-    ):
+    if codex_dialog_next_cands:
         raw_dialog_next = codex_dialog_scope.resolve(
             "subQuests.items.dialogs.nextItemId",
             codex_dialog_next_cands,
@@ -653,30 +646,12 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         for key in codex_dialog_scope.profile.keys_of_kind("str")
         if any(row.get(key) == "Reminder" for row in codex_dialog_scope.rows)
     ]
-    if codex_sound_type_cands or codex_dialog_scope.has_override(
-        "subQuests.items.dialogs.soundType"
-    ):
+    if codex_sound_type_cands:
         codex_dialog_scope.resolve(
             "subQuests.items.dialogs.soundType",
             codex_sound_type_cands,
             "Codex dialog soundType",
         )
-    codex_dialog_text_cands = [
-        key
-        for key in codex_dialog_scope.profile.keys_of_kind("dict")
-        if codex_dialog_scope.with_rows(
-            helpers.extract_nested_rows(codex_dialog_scope.rows, [key])
-        ).tm_cands()
-    ]
-    raw_codex_dialog_text = codex_dialog_scope.resolve(
-        "subQuests.items.dialogs.text", codex_dialog_text_cands, "Codex dialog text dict"
-    )
-    codex_dialog_text_scope = codex_dialog_scope.nested(raw_codex_dialog_text)
-    codex_dialog_text_scope.resolve(
-        "subQuests.items.dialogs.text.textId",
-        codex_dialog_text_scope.tm_cands(),
-        "Codex dialog textId",
-    )
     _finish(codex_scope, ordered=False)
 
     loc_rows = env.cache.excel_rows(schema_models.LOCALIZATION_TABLE)
@@ -746,7 +721,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         "normal.videoConfig.videoName", primary_video_cands, "Cutscene videoName"
     )
     other_video_cands = [key for key in usm_str_cands if key != raw_video_name]
-    if other_video_cands or vc_scope.has_override("normal.videoConfig.videoNameOther"):
+    if other_video_cands:
         vc_scope.resolve(
             "normal.videoConfig.videoNameOther", other_video_cands, "Cutscene videoNameOther"
         )
@@ -764,7 +739,7 @@ def resolve_rel_dialogue_schemas(env: ResolverEnv) -> None:
         "normal.videoConfig.subtitleId", primary_sub_cands, "Cutscene subtitleId"
     )
     other_sub_cands = [key for key in sub_id_cands if key != raw_sub_id]
-    if other_sub_cands or vc_scope.has_override("normal.videoConfig.subtitleIdOther"):
+    if other_sub_cands:
         vc_scope.resolve(
             "normal.videoConfig.subtitleIdOther", other_sub_cands, "Cutscene subtitleIdOther"
         )

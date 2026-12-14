@@ -162,6 +162,15 @@ async def test_home_inertia_json_and_html_shell(
         props = body["props"]
         assert props["bundle"]["latest_rel"] == manifest.latest_rel
         assert props["bundle"]["latest_beta"] == manifest.latest_beta
+        assert props["bundle"]["effective_latest"]["rel"]["subtitle"] == (
+            manifest.effective_latest.rel.subtitle
+        )
+        assert manifest.effective_latest.beta is not None
+        assert props["bundle"]["effective_latest"]["beta"] == {
+            "textmap": manifest.effective_latest.beta.textmap,
+            "readable": manifest.effective_latest.beta.readable,
+            "subtitle": manifest.effective_latest.beta.subtitle,
+        }
         assert props["bundle"]["has_beta"] is True
         assert props["bundle"]["dev_mode"] is False
         assert props["channel"] == "REL"

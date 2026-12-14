@@ -43,7 +43,7 @@ _ACTIVE_DOC_RULES: dict[str, tuple[str | None, str, bool]] = {
     schema_models.BINOUTPUT_CODEX_QUEST_GROUP: ("mainQuestId", "subQuests", False),
     schema_models.BINOUTPUT_ACTIVITY_GROUP: ("activityId", "talks", True),
     schema_models.BINOUTPUT_GADGET_GROUP: (None, "talks", True),
-    schema_models.BINOUTPUT_STORYBOARD_GROUP: ("groupId", "talks", True),
+    schema_models.BINOUTPUT_STORYBOARD_GROUP: (None, "talks", True),
 }
 
 
@@ -161,8 +161,62 @@ def extract_nested_rows(
     return result
 
 
+def doc_matches_required_element_keys(
+    doc: Mapping[str, object], list_key: str, required_element_keys: Sequence[str]
+) -> bool:
+    if not required_element_keys:
+        return True
+    val = doc.get(list_key)
+    if not is_strict_dict_list(val) or not val:
+        return False
+    return all(all(req_key in item for req_key in required_element_keys) for item in val)
+
+
+def detect_required_element_keys(
+    docs: Sequence[Mapping[str, object]], list_key: str
+) -> tuple[str, ...]:
+    doc_intersections: list[frozenset[str]] = []
+    doc_unions: list[frozenset[str]] = []
+    for doc in docs:
+        val = doc.get(list_key)
+        if not is_strict_dict_list(val) or not val:
+            continue
+        doc_intersections.append(frozenset(val[0]).intersection(*val[1:]))
+        doc_unions.append(frozenset(val[0]).union(*val[1:]))
+    total = len(doc_intersections)
+    if total < 2:
+        return ()
+    freq = Counter(key for keys in doc_intersections for key in keys)
+    discriminators: list[str] = []
+    for key, count in sorted(freq.items()):
+        if not (0.75 * total <= count < total):
+            continue
+        if any(
+            key in union and key not in inter
+            for inter, union in zip(doc_intersections, doc_unions, strict=True)
+        ):
+            continue
+        missing_inter = [inter for inter in doc_intersections if key not in inter]
+        present_union = set[str]().union(
+            *(
+                union
+                for inter, union in zip(doc_intersections, doc_unions, strict=True)
+                if key in inter
+            )
+        )
+        alt_counts = Counter(
+            alt_key for inter in missing_inter for alt_key in inter if alt_key not in present_union
+        )
+        if alt_counts and max(alt_counts.values()) >= 0.9 * len(missing_inter):
+            discriminators.append(key)
+    return tuple(discriminators)
+
+
 def is_active_binoutput_doc(
-    doc: Mapping[str, object], source_group: str, field_map: Mapping[str, str]
+    doc: Mapping[str, object],
+    source_group: str,
+    field_map: Mapping[str, str],
+    required_element_keys: Sequence[str] = (),
 ) -> bool:
     if source_group == schema_models.BINOUTPUT_CUTSCENE_GROUP:
         normal_key = field_map.get("normal")
@@ -179,27 +233,20 @@ def is_active_binoutput_doc(
         if not int_key or not is_strict_int(doc.get(int_key)):
             return False
     list_key = field_map.get(list_field)
-    return (
+    if not (
         bool(list_key)
         and is_strict_dict_list(val := doc.get(list_key))
         and (bool(val) or not require_non_empty)
-    )
+    ):
+        return False
+    if required_element_keys and val:
+        return all(all(req_key in item for req_key in required_element_keys) for item in val)
+    return True
 
 
 def select_dominant_binoutput_docs(
     docs: Sequence[dict[str, object]],
-    *,
-    require_non_empty_dict_list: bool = True,
-    preferred_key: str | None = None,
 ) -> tuple[list[dict[str, object]], str]:
-    if preferred_key is not None:
-        matched = [
-            doc
-            for doc in docs
-            if is_strict_dict_list(val := doc.get(preferred_key))
-            and (bool(val) or not require_non_empty_dict_list)
-        ]
-        return matched or [doc for doc in docs if preferred_key in doc] or list(docs), preferred_key
     key_counts: Counter[str] = Counter()
     docs_by_key: dict[str, list[dict[str, object]]] = {}
     for doc in docs:

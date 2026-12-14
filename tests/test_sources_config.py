@@ -515,3 +515,65 @@ class TestSourcesAndConfig:
             config_loader.load_manifest_pin,
             tmp_path / "missing.sha256",
         )
+
+    def test_trailing_carried_over_subtitle_detection(self, tmp_path: Path) -> None:
+        sub_a = "1\n00:00:01,000 --> 00:00:02,000\n字幕甲\n"
+        sub_b = "1\n00:00:01,000 --> 00:00:02,000\n字幕乙\n"
+        repo = tmp_path / "rel_sub"
+        shas = fx.make_git_repo(
+            repo,
+            [
+                ("7.0", {_TM: '{"1": "a"}', "Subtitle/CHS/S1.srt": sub_a}),
+                ("7.1", {_TM: '{"1": "b"}', "Subtitle/CHS/S1.srt": sub_a}),
+                ("7.2", {_TM: '{"1": "c"}', "Subtitle/CHS/S1.srt": sub_b}),
+                ("7.3", {_TM: '{"1": "d"}', "Subtitle/CHS/S1.srt": sub_b}),
+                ("7.4", {_TM: '{"1": "e"}', "Subtitle/CHS/S1.srt": sub_b}),
+            ],
+        )
+        reg = fx.write_json(
+            tmp_path / "reg.json",
+            {
+                _REL_CURRENT: _g(
+                    "REL",
+                    {
+                        "7.0": shas[0],
+                        "7.1": shas[1],
+                        "7.2": shas[2],
+                        "7.3": shas[3],
+                        "7.4": shas[4],
+                    },
+                )
+            },
+        )
+        src = fx.write_json(tmp_path / "src.json", {_REL_CURRENT: str(repo)})
+        with load_timeline(src, registry_path=reg) as tl:
+            flags = [
+                (s.version.label, s.subtitle_carried_over, s.has_subtitle) for s in tl.rel_snapshots
+            ]
+        assert flags == [
+            ("7.0", False, True),
+            ("7.1", False, True),
+            ("7.2", False, True),
+            ("7.3", True, False),
+            ("7.4", True, False),
+        ]
+
+        dir_prev = tmp_path / "dir_prev"
+        dir_curr = tmp_path / "dir_curr"
+        for root, tm_val in ((dir_prev, '{"1": "a"}'), (dir_curr, '{"1": "b"}')):
+            for rel, content in ((_TM, tm_val), ("Subtitle/CHS/S1.srt", sub_a)):
+                target = root / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+        dir_reg = fx.write_json(
+            tmp_path / "dir_reg.json",
+            {"d1": _d("REL", "7.2"), "d2": _d("REL", "7.3")},
+        )
+        dir_src = fx.write_json(
+            tmp_path / "dir_src.json", {"d1": str(dir_prev), "d2": str(dir_curr)}
+        )
+        with load_timeline(dir_src, registry_path=dir_reg) as tl:
+            assert [(s.version.label, s.subtitle_carried_over) for s in tl.rel_snapshots] == [
+                ("7.2", False),
+                ("7.3", True),
+            ]

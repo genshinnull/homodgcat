@@ -4,11 +4,13 @@
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Search from "@lucide/svelte/icons/search";
   import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
   import X from "@lucide/svelte/icons/x";
 
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
   import { Button } from "@/components/ui/button";
   import type {
+    BundleInfo,
     CollectionAutocompleteResponse,
     CollectionSearchHit,
     ExcelFileAutocompleteResponse,
@@ -29,12 +31,13 @@
     type SearchSort,
     type TextSource,
   } from "@/lib/search-url.ts";
+  import { formatLaggingTextSource, laggingTextSources } from "@/lib/sources.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
     state: TextSearchQueryState;
     versions: readonly VersionOption[];
-    shortSha: string;
+    bundle: BundleInfo;
     changelogMode: boolean;
     activeContainerLabel: string | null;
     hasQuery: boolean;
@@ -67,7 +70,7 @@
   let {
     state: queryState,
     versions,
-    shortSha,
+    bundle,
     changelogMode,
     activeContainerLabel,
     hasQuery,
@@ -85,6 +88,9 @@
   const otherLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
   const isKeyMode = $derived(queryState.mode === "key");
   const isBeta = $derived(queryState.channel === "BETA");
+  const laggingBySource = $derived(
+    new Map(laggingTextSources(bundle, queryState.channel).map((item) => [item.source, item])),
+  );
   const activeFilterCount = $derived(countActiveAdvancedFilters(queryState));
   const dialogueActive = $derived(hasDialogueFilters(queryState));
   const excelActive = $derived(queryState.excel_filename !== null);
@@ -436,7 +442,7 @@
     const url = buildHelperUrl(
       "/_internal/autocomplete/speakers",
       { q: query, locale: queryState.locale, limit: 10 },
-      shortSha,
+      bundle.short_sha,
     );
     const res = await fetch(url, { signal });
     if (!res.ok) {
@@ -518,7 +524,7 @@
     const url = buildHelperUrl(
       "/_internal/autocomplete/collections",
       { q: query, locale: queryState.locale, limit: 10 },
-      shortSha,
+      bundle.short_sha,
     );
     const res = await fetch(url, { signal });
     if (!res.ok) {
@@ -632,7 +638,7 @@
     const url = buildHelperUrl(
       "/_internal/autocomplete/excel-files",
       { q: query, channel: queryState.channel, limit: 10 },
-      shortSha,
+      bundle.short_sha,
     );
     const res = await fetch(url, { signal });
     if (!res.ok) {
@@ -831,19 +837,38 @@
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           {#each TEXT_SOURCES as source (source)}
+            {@const active = queryState.text_sources.includes(source)}
+            {@const lagItem = laggingBySource.get(source) ?? null}
             <button
-              lang="en"
               type="button"
-              aria-pressed={queryState.text_sources.includes(source)}
+              aria-pressed={active}
+              title={lagItem !== null
+                ? formatLaggingTextSource(
+                    lagItem,
+                    t.search.filters.textSourceLabels,
+                    t.search.filters.sourceLagItem,
+                  )
+                : undefined}
               onclick={() => handleToggleTextSource(source)}
               class={cn(
-                "inline-flex h-7 items-center rounded-md border px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                queryState.text_sources.includes(source)
+                "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                active
                   ? "border-primary bg-primary font-semibold text-primary-foreground"
-                  : "border-border bg-card text-foreground hover:bg-muted",
+                  : lagItem !== null
+                    ? "border-warning-border/80 bg-card text-foreground hover:bg-muted"
+                    : "border-border bg-card text-foreground hover:bg-muted",
               )}
             >
-              {source}
+              <span lang="en">{source}</span>
+              {#if lagItem !== null}
+                <span
+                  lang="en"
+                  class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[10px] leading-tight font-medium text-warning-foreground tabular-nums"
+                >
+                  <TriangleAlert class="size-2.5 shrink-0" aria-hidden="true" />
+                  <span>{lagItem.version}</span>
+                </span>
+              {/if}
             </button>
           {/each}
         </div>

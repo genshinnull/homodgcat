@@ -71,55 +71,45 @@ def resolve_core_text_schemas(env: ResolverEnv) -> None:
     env.finish(document, schema_models.CORE_TEXT_TABLES[schema_models.DOCUMENT_TABLE])
     doc_ids = helpers.collect_int_ids(document.rows, raw_doc_id)
 
-    for table_path, id_field, fk_field in (
-        (schema_models.WEAPON_TABLE, "id", "storyId"),
-        (schema_models.RELIQUARY_TABLE, "id", "storyId"),
-        (schema_models.AVATAR_COSTUME_TABLE, "skinId", "itemId"),
+    for table_path, fk_field in (
+        (schema_models.WEAPON_TABLE, "storyId"),
+        (schema_models.RELIQUARY_TABLE, "storyId"),
+        (schema_models.AVATAR_COSTUME_TABLE, "itemId"),
     ):
         table_scope = env.excel(table_path)
-        raw_fk = table_scope.fk(
+        table_scope.fk(
             fk_field, doc_ids, min_rate=cfg.min_doc_join_rate, min_matches=cfg.min_doc_join_matches
         )
-        textmap_cands = table_scope.tm_cands()
-        table_scope.unique_id(id_field, exclude=set(textmap_cands) | {raw_fk})
-        table_scope.resolve("nameTextMapHash", textmap_cands, "TextMap hash lookup")
+        table_scope.resolve("nameTextMapHash", table_scope.tm_cands(), "TextMap hash lookup")
         env.finish(table_scope, schema_models.CORE_TEXT_TABLES[table_path])
 
     flycloak = env.excel(schema_models.AVATAR_FLYCLOAK_TABLE)
-    flycloak_textmap = flycloak.tm_cands()
-    flycloak.resolve("nameTextMapHash", flycloak_textmap, "TextMap hash lookup")
+    flycloak.resolve("nameTextMapHash", flycloak.tm_cands(), "TextMap hash lookup")
     flycloak_fk = flycloak.fk_cands(
         doc_ids, min_rate=cfg.min_doc_join_rate, min_matches=cfg.min_doc_join_matches
     )
-    flycloak_ids = flycloak.unique_id_cands(exclude=set(flycloak_textmap))
-    twins = [col for col in flycloak_ids if col in flycloak_fk]
-    has_named = any(
-        flycloak.has_override(field_name)
-        or tier3_disambiguate(canonical_field=field_name, candidates=cands, channel=env.channel)[0]
+    has_named = (
+        tier3_disambiguate(
+            canonical_field="materialId", candidates=flycloak_fk, channel=env.channel
+        )[0]
         is not None
-        for field_name, cands in (("flycloakId", flycloak_ids), ("materialId", flycloak_fk))
     )
     if (
         not has_named
-        and len(flycloak_ids) == 2
         and len(flycloak_fk) == 2
-        and len(twins) == 2
-        and all(row.get(twins[0]) == row.get(twins[1]) for row in flycloak.rows)
+        and all(row.get(flycloak_fk[0]) == row.get(flycloak_fk[1]) for row in flycloak.rows)
     ):
-        first_col, second_col = twins
-        detail = f"element-wise identical pair ({first_col}, {second_col}) -> Document.id"
-        for field_name, raw_key in (("flycloakId", first_col), ("materialId", second_col)):
-            flycloak.resolved[field_name] = raw_key
-            env.diagnostics.append(
-                schema_models.FieldDiagnostic(
-                    source=schema_models.AVATAR_FLYCLOAK_TABLE,
-                    canonical_field=field_name,
-                    raw_key=raw_key,
-                    tier="tier1+identical_twin",
-                    detail=detail,
-                )
+        first_col, second_col = flycloak_fk
+        flycloak.resolved["materialId"] = first_col
+        env.diagnostics.append(
+            schema_models.FieldDiagnostic(
+                source=schema_models.AVATAR_FLYCLOAK_TABLE,
+                canonical_field="materialId",
+                raw_key=first_col,
+                tier="tier1+identical_twin",
+                detail=f"element-wise identical pair ({first_col}, {second_col}) -> Document.id",
             )
+        )
     else:
-        flycloak.resolve("flycloakId", flycloak_ids, "unique positive int primary key")
         flycloak.resolve("materialId", flycloak_fk, "Document.id FK")
     env.finish(flycloak, schema_models.CORE_TEXT_TABLES[schema_models.AVATAR_FLYCLOAK_TABLE])

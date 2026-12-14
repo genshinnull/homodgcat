@@ -42,15 +42,12 @@ def save_field_mapping(mapping: FieldMapping, path: str | Path) -> Path:
 def load_mapping_for_version(schemas_dir: str | Path, version: Version | str) -> FieldMapping:
     directory = Path(schemas_dir)
     ver = parse_version(version) if isinstance(version, str) else version
-    names = [f"field_mappings_{ver.label}.json"]
-    if ver.channel == "BETA":
-        names.append(f"field_mappings_{beta_series_label(ver)}.json")
-    for name in names:
-        if (candidate := directory / name).is_file():
-            return load_field_mapping(candidate)
-    checked = " and ".join(names) if len(names) > 1 else f"expected {names[0]}"
+    name = mapping_filename_for_version(ver)
+    if (candidate := directory / name).is_file():
+        return load_field_mapping(candidate)
     raise FileNotFoundError(
-        f"No Field Mapping found for {ver.channel} version {ver.label!r} in {directory}: {checked}"
+        f"No Field Mapping found for {ver.channel} version {ver.label!r} in {directory}: "
+        f"expected {name}"
     )
 
 

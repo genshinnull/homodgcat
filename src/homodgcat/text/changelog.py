@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from homodgcat.bundle.models import ChangelogEntryRow
 from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
 from homodgcat.core.types import CHANNELS, LOCALES, TEXT_SOURCES, Channel, Locale, TextSource
+from homodgcat.core.version import version_channel
 
 type SnapshotDocMap = Mapping[tuple[Locale, TextSource], Mapping[str, int]]
 
@@ -55,6 +56,36 @@ def build_channel_changelog(
     return entries
 
 
+def _effective_base_snapshot(
+    captured_snapshots: Mapping[int, SnapshotDocMap],
+    channel: Channel,
+    base_code: int,
+    locales: tuple[Locale, ...] = LOCALES,
+) -> SnapshotDocMap:
+    base_snapshot = captured_snapshots[base_code]
+    earlier_codes = sorted(
+        (
+            code
+            for code in captured_snapshots
+            if code < base_code and (channel == "BETA" or version_channel(code) == "REL")
+        ),
+        reverse=True,
+    )
+    if not earlier_codes:
+        return base_snapshot
+    resolved: dict[tuple[Locale, TextSource], Mapping[str, int]] = dict(base_snapshot)
+    for locale in locales:
+        for text_source in TEXT_SOURCES:
+            pair = (locale, text_source)
+            if resolved.get(pair):
+                continue
+            for fallback_code in earlier_codes:
+                if fallback_map := captured_snapshots[fallback_code].get(pair):
+                    resolved[pair] = fallback_map
+                    break
+    return resolved
+
+
 def build_changelogs(
     *,
     captured_snapshots: Mapping[int, SnapshotDocMap],
@@ -74,9 +105,10 @@ def build_changelogs(
         if (
             base_code is not None
             and target_code is not None
-            and (base_snapshot := captured_snapshots.get(base_code)) is not None
+            and base_code in captured_snapshots
             and (target_snapshot := captured_snapshots.get(target_code)) is not None
         ):
+            base_snapshot = _effective_base_snapshot(captured_snapshots, channel, base_code)
             entries.extend(
                 build_channel_changelog(
                     channel=channel,

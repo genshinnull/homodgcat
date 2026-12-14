@@ -3,7 +3,7 @@ from typing import Literal
 import msgspec
 
 FieldKind = Literal["str", "int", "int_list", "str_list", "dict", "dict_list"]
-ResolutionTier = Literal["override", "tier1", "tier1+identical_twin", "tier3"]
+ResolutionTier = Literal["tier1", "tier1+identical_twin", "tier3"]
 
 MANUAL_TEXTMAP_TABLE = "ExcelBinOutput/ManualTextMapConfigData.json"
 LOCALIZATION_TABLE = "ExcelBinOutput/LocalizationExcelConfigData.json"
@@ -44,6 +44,7 @@ ORDINARY_TALK_EXCLUDED_DIRS: tuple[str, ...] = tuple(
         "FurnitureGroup",
         "GadgetGroup",
         "NpcGroup",
+        "SceneryGroup",
         "StoryboardGroup",
     )
 )
@@ -72,10 +73,10 @@ _CORE_TEXT_SPEC: dict[str, dict[str, FieldKind]] = {
     MANUAL_TEXTMAP_TABLE: _spec("textMapId:str textMapContentTextMapHash:int"),
     LOCALIZATION_TABLE: _spec("id:int scPath:str enPath:str"),
     DOCUMENT_TABLE: _spec("id:int contentLocalizedIds:int_list titleTextMapHash:int"),
-    WEAPON_TABLE: _spec("id:int nameTextMapHash:int storyId:int"),
-    RELIQUARY_TABLE: _spec("id:int nameTextMapHash:int storyId:int"),
-    AVATAR_COSTUME_TABLE: _spec("skinId:int nameTextMapHash:int itemId:int"),
-    AVATAR_FLYCLOAK_TABLE: _spec("flycloakId:int nameTextMapHash:int materialId:int"),
+    WEAPON_TABLE: _spec("nameTextMapHash:int storyId:int"),
+    RELIQUARY_TABLE: _spec("nameTextMapHash:int storyId:int"),
+    AVATAR_COSTUME_TABLE: _spec("nameTextMapHash:int itemId:int"),
+    AVATAR_FLYCLOAK_TABLE: _spec("nameTextMapHash:int materialId:int"),
 }
 
 _REL_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
@@ -92,9 +93,7 @@ _REL_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
     ),
     NEW_ACTIVITY_TABLE: _spec("activityId:int nameTextMapHash:int"),
     NEW_ACTIVITY_MAIN_QUEST_TABLE: _spec("activityType:int questIdList:int_list"),
-    ANECDOTE_TABLE: _spec(
-        "id:int npcId:int storyboardIds:int_list titleTextMapHash:int descTextMapHash:int"
-    ),
+    ANECDOTE_TABLE: _spec("id:int storyboardIds:int_list titleTextMapHash:int descTextMapHash:int"),
     REMINDER_TABLE: _spec(
         "id:int nextReminderId:int speakerTextMapHash:int contentTextMapHash:int"
     ),
@@ -105,7 +104,7 @@ _REL_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
         **_DIALOG_LIST_REQUIRED,
         **_DIALOG_LIST_OPTIONAL,
     },
-    BINOUTPUT_TALK_COOP_GROUP: {**_spec("talkId:int type:str"), **_DIALOG_LIST_REQUIRED},
+    BINOUTPUT_TALK_COOP_GROUP: {**_spec("talkId:int"), **_DIALOG_LIST_REQUIRED},
     BINOUTPUT_QUEST_GROUP: {
         **_spec(
             "id:int subQuests:dict_list subQuests.subId:int subQuests.order:int "
@@ -124,15 +123,13 @@ _REL_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
         "talks:dict_list talks.id:int talks.questId:int talks.initDialog:int"
     ),
     BINOUTPUT_STORYBOARD_GROUP: _spec(
-        "groupId:int talks:dict_list talks.id:int talks.questId:int "
-        "talks.initDialog:int talks.npcId:int_list"
+        "talks:dict_list talks.id:int talks.questId:int talks.initDialog:int"
     ),
     BINOUTPUT_CODEX_QUEST_GROUP: _spec(
         "mainQuestId:int subQuests:dict_list subQuests.subQuestTitle:dict "
         "subQuests.subQuestTitle.textId:int subQuests.items:dict_list "
         "subQuests.items.itemId:int subQuests.items.nextItemId:int "
-        "subQuests.items.dialogs:dict_list subQuests.items.dialogs.soundId:int "
-        "subQuests.items.dialogs.text:dict subQuests.items.dialogs.text.textId:int"
+        "subQuests.items.dialogs:dict_list subQuests.items.dialogs.soundId:int"
     ),
     BINOUTPUT_CUTSCENE_GROUP: _spec(
         "normal:dict normal.videoConfig:dict normal.videoConfig.subtitleId:int "
@@ -142,7 +139,7 @@ _REL_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
 
 _REL_DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
     CHAPTER_TABLE: _spec("groupId:int chapterImageTitleTextMapHash:int"),
-    BINOUTPUT_TALK_COOP_GROUP: _DIALOG_LIST_OPTIONAL,
+    BINOUTPUT_TALK_COOP_GROUP: _spec("dialogList.optionIcon:str"),
     BINOUTPUT_QUEST_GROUP: {**_DIALOG_LIST_OPTIONAL, **_spec("subQuests.showType:str")},
     BINOUTPUT_CODEX_QUEST_GROUP: _spec(
         "subQuests.items.nextItemIdList:int_list subQuests.items.cutsceneIndex:int "
@@ -170,18 +167,12 @@ REL_DIALOGUE_OPTIONAL_FIELDS = {
     source_path: tuple(fields_spec)
     for source_path, fields_spec in _REL_DIALOGUE_OPTIONAL_SPEC.items()
 }
-CORE_TEXT_FIELD_KINDS = {
+ALL_FIELD_KINDS = {
     (source_path, field_name): kind
-    for source_path, fields_spec in _CORE_TEXT_SPEC.items()
-    for field_name, kind in fields_spec.items()
-}
-REL_DIALOGUE_FIELD_KINDS = {
-    (source_path, field_name): kind
-    for spec in (_REL_DIALOGUE_SPEC, _REL_DIALOGUE_OPTIONAL_SPEC)
+    for spec in (_CORE_TEXT_SPEC, _REL_DIALOGUE_SPEC, _REL_DIALOGUE_OPTIONAL_SPEC)
     for source_path, fields_spec in spec.items()
     for field_name, kind in fields_spec.items()
 }
-ALL_FIELD_KINDS = {**CORE_TEXT_FIELD_KINDS, **REL_DIALOGUE_FIELD_KINDS}
 
 
 class SchemaError(RuntimeError):
@@ -196,8 +187,11 @@ class SchemaValidationError(SchemaError):
     pass
 
 
-class SourceFieldMapping(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class SourceFieldMapping(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True
+):
     fields: dict[str, str]
+    required_element_keys: tuple[str, ...] = ()
 
 
 class FieldMapping(msgspec.Struct, kw_only=True, frozen=True, forbid_unknown_fields=True):

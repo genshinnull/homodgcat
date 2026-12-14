@@ -6,7 +6,7 @@ import msgspec
 from litestar import Request
 from litestar.datastructures import State
 
-from homodgcat.bundle.models import BundleCounts, Manifest, VersionRow
+from homodgcat.bundle.models import BundleCounts, EffectiveLatest, Manifest, VersionRow
 from homodgcat.core.types import (
     ChangeKind,
     ChangelogFilter,
@@ -74,7 +74,7 @@ class PageMeta(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     og_type: str = "website"
 
 
-class BundleInfo(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+class BundleInfo(msgspec.Struct, frozen=True, kw_only=True):
     manifest_sha256: str
     short_sha: str
     built_at_utc: str
@@ -82,6 +82,7 @@ class BundleInfo(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     previous_rel: str | None
     latest_beta: str | None
     previous_beta_base: str | None
+    effective_latest: EffectiveLatest
     has_beta: bool
     dev_mode: bool
 
@@ -101,6 +102,7 @@ class BundleInfo(msgspec.Struct, frozen=True, kw_only=True, gc=False):
             previous_rel=manifest.previous_rel,
             latest_beta=manifest.latest_beta,
             previous_beta_base=manifest.previous_beta_base,
+            effective_latest=manifest.effective_latest,
             has_beta=manifest.latest_beta is not None,
             dev_mode=dev_mode,
         )

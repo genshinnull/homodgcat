@@ -7,6 +7,7 @@
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import Search from "@lucide/svelte/icons/search";
   import Table2 from "@lucide/svelte/icons/table-2";
+  import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
 
   import AppShell from "@/components/AppShell.svelte";
   import { Badge } from "@/components/ui/badge";
@@ -21,6 +22,7 @@
     type Channel,
     type Locale,
   } from "@/lib/search-url.ts";
+  import { formatLaggingTextSource, laggingTextSources } from "@/lib/sources.ts";
   import { cn } from "@/lib/utils.ts";
 
   let { bundle, channel, supported_locales, archive_stats, patch_summary }: HomePageProps =
@@ -93,6 +95,7 @@
     selectedLocale === "EN" ? patch_summary.text_modified_en : patch_summary.text_modified_chs,
   );
   const textTotal = $derived(textAdded + textModified);
+  const laggingTextItems = $derived(laggingTextSources(bundle, channel));
 
   const dialogueCollections = $derived<number | null>(
     selectedLocale === "EN"
@@ -314,12 +317,32 @@
           <div class="font-mono text-xl font-semibold text-foreground">
             {formatMessage(t.portal.patchTextCount, { count: formatCount(textTotal) })}
           </div>
-          <p class="text-xs text-muted-foreground">
-            {formatMessage(t.portal.patchTextDetail, {
-              added: formatCount(textAdded),
-              modified: formatCount(textModified),
-            })}
-          </p>
+          <div class="flex flex-col gap-2">
+            <p class="text-xs text-muted-foreground">
+              {formatMessage(t.portal.patchTextDetail, {
+                added: formatCount(textAdded),
+                modified: formatCount(textModified),
+              })}
+            </p>
+            {#if laggingTextItems.length > 0}
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#each laggingTextItems as item (item.source)}
+                  <span
+                    class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-0.5 text-[11px] leading-tight font-medium text-warning-foreground tabular-nums"
+                  >
+                    <TriangleAlert class="size-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {formatLaggingTextSource(
+                        item,
+                        t.search.filters.textSourceLabels,
+                        t.search.filters.sourceLagItem,
+                      )}
+                    </span>
+                  </span>
+                {/each}
+              </div>
+            {/if}
+          </div>
         </Link>
 
         <Link
