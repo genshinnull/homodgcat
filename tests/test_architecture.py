@@ -51,7 +51,13 @@ PACKAGE_ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
     "web": frozenset({"core", "config", "bundle", "query", "web"}),
 }
 
-CHECKED_IN_MARKDOWN_ALLOWLIST: frozenset[str] = frozenset({"AGENTS.md", "README.md"})
+CHECKED_IN_MARKDOWN_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "AGENTS.md",
+        "README.md",
+        ".agents/skills/patch-update/SKILL.md",
+    }
+)
 
 ALLOWED_NONEMPTY_INITS: frozenset[str] = frozenset(
     {
