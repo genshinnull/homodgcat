@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import NamedTuple
 
 import msgspec
@@ -179,9 +179,13 @@ def _strip_required(value: str | None, name: str) -> str | None:
 
 
 def _validate_filters(
-    request: m.TextFilterBase, *, has_beta: bool, locale: Locale | None = None
+    request: m.TextFilterBase,
+    *,
+    has_beta: bool,
+    has_dialogue: Callable[[Channel], bool],
+    locale: Locale | None = None,
 ) -> _ResolvedTextFilter:
-    _validation.validate_channel(request.channel, has_beta=has_beta)
+    channel = _validation.validate_channel(request.channel, has_beta=has_beta)
     sec_locale = _validation.validate_secondary_locale(request.secondary_locale, locale)
     for src in request.text_sources:
         _validation.validate_text_source(src)
@@ -201,21 +205,21 @@ def _validate_filters(
     ref_kinds = list(dict.fromkeys(_validation.validate_ref_kind(rk) for rk in request.ref_kinds))
     speaker_name = _strip_required(request.speaker_name, "speaker_name")
     container_vals = (request.collection_id, request.chapter_id, request.activity_id)
-    has_dialogue = any(
+    has_dialogue_filter = any(
         val is not None for val in (speaker_name, request.talk_role_id, *container_vals)
     )
-    if request.channel == "BETA" and (has_dialogue or "dialogue" in ref_kinds):
-        raise ValueError("Dialogue filters are not supported on the BETA channel")
+    if (has_dialogue_filter or "dialogue" in ref_kinds) and not has_dialogue(channel):
+        raise ValueError(f"Dialogue filters are not available on the {channel} channel")
     excel_filename = (
         normalize_excel_name(request.excel_filename) if request.excel_filename is not None else None
     )
     if request.excel_filename is not None and not excel_filename:
         raise ValueError("excel_filename cannot be empty")
-    if excel_filename is not None and has_dialogue:
+    if excel_filename is not None and has_dialogue_filter:
         raise ValueError("Cannot combine excel_filename with dialogue filters")
     if excel_filename is not None and ref_kinds and set(ref_kinds) != {"excel"}:
         raise ValueError("excel_filename can only be combined with ref_kinds=['excel']")
-    if has_dialogue and ref_kinds and set(ref_kinds) != {"dialogue"}:
+    if has_dialogue_filter and ref_kinds and set(ref_kinds) != {"dialogue"}:
         raise ValueError("Dialogue sub-filters can only be combined with ref_kinds=['dialogue']")
     if speaker_name is not None and request.talk_role_id is not None:
         raise ValueError("Cannot specify both speaker_name and talk_role_id")
@@ -318,10 +322,12 @@ def _record_filter_sql(
             f"WHERE er.text_key = r.text_key AND ef.filename = ? AND {excel_ref_cond})"
         )
         params.append(resolved_filter.excel_filename)
-    line_clauses, line_params = _sql.dialogue_line_filter_sql(resolved_filter)
+    line_clauses, line_params = _sql.dialogue_line_filter_sql(
+        resolved_filter, resolved_filter.channel
+    )
     if line_clauses:
         line_exists = (
-            f"(r.ref_kind_rel = {REF_KIND_DIALOGUE} AND EXISTS ("
+            f"({ref_col} = {REF_KIND_DIALOGUE} AND EXISTS ("
             "SELECT 1 FROM dialogue_lines dl WHERE dl.text_key = r.text_key AND ("
             f"(r.locale = {LOCALE_CHS} AND dl.doc_id_chs = r.doc_id) "
             f"OR (r.locale = {LOCALE_EN} AND dl.doc_id_en = r.doc_id)) "
@@ -334,17 +340,21 @@ def _record_filter_sql(
             and (not resolved_filter.text_sources or "Subtitle" in resolved_filter.text_sources)
         )
         if can_match_subtitle:
-            sub_clauses, sub_params = _sql.subtitle_ref_filter_sql(resolved_filter)
+            sub_clauses, sub_params = _sql.subtitle_ref_filter_sql(
+                resolved_filter, resolved_filter.channel
+            )
             sub_exists = (
                 f"(r.text_source = {TEXT_SOURCE_SUBTITLE} AND EXISTS ("
-                "SELECT 1 FROM quest_subtitles qs JOIN quests q ON q.quest_id = qs.quest_id "
-                "WHERE qs.subtitle_key = r.text_key AND ("
+                "SELECT 1 FROM quest_subtitles qs "
+                "JOIN quests q ON q.channel = qs.channel AND q.quest_id = qs.quest_id "
+                "WHERE qs.channel = ? AND qs.subtitle_key = r.text_key AND ("
                 f"(r.locale = {LOCALE_CHS} AND qs.doc_id_chs = r.doc_id) "
                 f"OR (r.locale = {LOCALE_EN} AND qs.doc_id_en = r.doc_id)) "
                 f"AND {' AND '.join(sub_clauses)}))"
             )
             clauses.append(f"({line_exists} OR {sub_exists})")
             params.extend(line_params)
+            params.append(resolved_filter.channel)
             params.extend(sub_params)
         else:
             clauses.append(line_exists)
@@ -455,8 +465,9 @@ class TextService:
         if not norm:
             return msgspec.structs.replace(resolved_filter, speaker_ids=())
         loc_suffix = _validation.locale_suffix(locale)
+        flag_col = _sql.channel_flag_col(resolved_filter.channel)
         sql = (
-            f"SELECT speaker_id FROM speakers WHERE name_{loc_suffix}_norm = ? "
+            f"SELECT speaker_id FROM speakers WHERE {flag_col} = 1 AND name_{loc_suffix}_norm = ? "
             "ORDER BY speaker_id ASC"
         )
         with self._db_conn.acquire() as conn:
@@ -718,7 +729,7 @@ class TextService:
         resolved_filter: _ResolvedTextFilter,
     ) -> dict[K, list[m.HydratedKey]]:
         is_beta = resolved_filter.channel == "BETA"
-        allow_dialogue = resolved_filter.channel == "REL"
+        allow_dialogue = self._db_conn.has_dialogue(resolved_filter.channel)
         readable_keys: list[str] = []
         excel_keys: list[str] = []
         dialogue_docs: dict[str, int] = {}
@@ -734,9 +745,9 @@ class TextService:
                 elif distinct.text_source == "TextMap":
                     if in_channel:
                         excel_keys.append(rec.text_key)
-                    if allow_dialogue and rec.in_latest_rel:
-                        dialogue_docs[rec.text_key] = rec.doc_id
-                elif distinct.text_source == "Subtitle" and allow_dialogue and rec.in_latest_rel:
+                        if allow_dialogue:
+                            dialogue_docs[rec.text_key] = rec.doc_id
+                elif distinct.text_source == "Subtitle" and allow_dialogue and in_channel:
                     subtitle_docs[rec.text_key] = rec.doc_id
                 if resolved_filter.secondary_locale is not None and in_channel:
                     secondary_pairs.append((distinct.text_source, rec.text_key))
@@ -787,6 +798,7 @@ class TextService:
                 conn,
                 self._db_conn,
                 list(dialogue_docs),
+                channel=resolved_filter.channel,
                 locale=locale,
                 doc_ids_by_key=dialogue_docs,
                 resolved_filter=resolved_filter,
@@ -796,6 +808,7 @@ class TextService:
                 conn,
                 self._db_conn,
                 list(subtitle_docs),
+                channel=resolved_filter.channel,
                 locale=locale,
                 doc_ids_by_key=subtitle_docs,
                 resolved_filter=resolved_filter,
@@ -811,9 +824,9 @@ class TextService:
                 in_channel = rec.in_latest_beta if is_beta else rec.in_latest_rel
                 line_refs = (
                     [*dialogue_refs.get(text_key, ())]
-                    if allow_dialogue and is_textmap and rec.in_latest_rel
+                    if allow_dialogue and is_textmap and in_channel
                     else [*subtitle_refs.get(text_key, ())]
-                    if allow_dialogue and source == "Subtitle" and rec.in_latest_rel
+                    if allow_dialogue and source == "Subtitle" and in_channel
                     else []
                 )
                 hydrated_list.append(
@@ -1186,7 +1199,12 @@ class TextService:
             request.key_limit, self._limits.max_search_key_limit, name="key_limit"
         )
         _validate_text_query(request.query, request.locale)
-        resolved_filter = _validate_filters(request, has_beta=self._has_beta, locale=request.locale)
+        resolved_filter = _validate_filters(
+            request,
+            has_beta=self._has_beta,
+            has_dialogue=self._db_conn.has_dialogue,
+            locale=request.locale,
+        )
 
         is_empty_query = request.query is None
         if request.sort is not None:
@@ -1331,7 +1349,12 @@ class TextService:
             _validation.validate_locale(request.locale)
         _validation.validate_limit(request.limit, self._limits.max_doc_keys_limit, name="limit")
         _validation.validate_bound(request.offset, self._limits.max_doc_keys_offset, name="offset")
-        resolved_filter = _validate_filters(request, has_beta=self._has_beta, locale=request.locale)
+        resolved_filter = _validate_filters(
+            request,
+            has_beta=self._has_beta,
+            has_dialogue=self._db_conn.has_dialogue,
+            locale=request.locale,
+        )
         if request.change_kind is not None:
             _validation.validate_change_kind(request.change_kind)
             if request.changelog is None:

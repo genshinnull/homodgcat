@@ -54,6 +54,7 @@ class BundleSearcher(CloseableMixin):
                 db_conn=self._conn,
                 autocomplete=autocomplete,
                 manifest=self._manifest,
+                has_beta=has_beta,
                 limits=limits,
             )
             self._excel = ExcelService(

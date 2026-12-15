@@ -79,6 +79,14 @@ def query_structs[T: msgspec.Struct](
     return convert_rows(cls, query_dicts(conn, sql, params))
 
 
+def channel_flag_col(channel: ct.Channel) -> str:
+    return "in_beta" if channel == "BETA" else "in_rel"
+
+
+def channel_suffix(channel: ct.Channel) -> str:
+    return "beta" if channel == "BETA" else "rel"
+
+
 def collection_filter_sql(
     kind: ct.CollectionKind | None,
     quest_family: ct.QuestFamily | None,
@@ -99,7 +107,9 @@ def collection_filter_sql(
 
 def dialogue_line_filter_sql(
     resolved_filter: _ResolvedTextFilter,
+    channel: ct.Channel | None = None,
 ) -> tuple[list[str], list[int | str]]:
+    active_channel = resolved_filter.channel if channel is None else channel
     clauses, params = list[str](), list[int | str]()
     if resolved_filter.speaker_ids is not None:
         if not resolved_filter.speaker_ids:
@@ -125,30 +135,46 @@ def dialogue_line_filter_sql(
             params.append(value)
     if resolved_filter.chapter_id is not None:
         clauses.append(
-            "EXISTS (SELECT 1 FROM quests q WHERE q.collection_id = dl.collection_id "
-            "AND q.chapter_id = ?)"
+            "EXISTS (SELECT 1 FROM quests q WHERE q.channel = ? "
+            "AND q.collection_id = dl.collection_id AND q.chapter_id = ?)"
         )
-        params.append(resolved_filter.chapter_id)
+        params.extend((active_channel, resolved_filter.chapter_id))
     if resolved_filter.activity_id is not None:
         clauses.append(
             "(dl.collection_id = 'activity_talk:' || ? "
-            "OR EXISTS (SELECT 1 FROM quests q WHERE q.collection_id = dl.collection_id AND ("
+            "OR EXISTS (SELECT 1 FROM quests q WHERE q.channel = ? "
+            "AND q.collection_id = dl.collection_id AND ("
             "q.activity_id = ? "
-            "OR EXISTS (SELECT 1 FROM activity_links al WHERE al.activity_id = ? "
-            "AND al.target_kind = 'quest' AND al.target_id = CAST(q.quest_id AS TEXT)) "
+            "OR EXISTS (SELECT 1 FROM activity_links al WHERE al.channel = ? "
+            "AND al.activity_id = ? AND al.target_kind = 'quest' "
+            "AND al.target_id = CAST(q.quest_id AS TEXT)) "
             "OR (q.chapter_id IS NOT NULL AND EXISTS (SELECT 1 FROM activity_links al "
-            "WHERE al.activity_id = ? AND al.target_kind = 'chapter' "
+            "WHERE al.channel = ? AND al.activity_id = ? AND al.target_kind = 'chapter' "
             "AND al.target_id = CAST(q.chapter_id AS TEXT))))))"
         )
-        params.extend((resolved_filter.activity_id,) * 4)
+        params.extend(
+            (
+                resolved_filter.activity_id,
+                active_channel,
+                resolved_filter.activity_id,
+                active_channel,
+                resolved_filter.activity_id,
+                active_channel,
+                resolved_filter.activity_id,
+            )
+        )
+    if clauses:
+        clauses.insert(0, f"dl.{channel_flag_col(active_channel)} = 1")
     return clauses, params
 
 
 def subtitle_ref_filter_sql(
     resolved_filter: _ResolvedTextFilter,
+    channel: ct.Channel | None = None,
 ) -> tuple[list[str], list[int | str]]:
     if resolved_filter.speaker_ids is not None or resolved_filter.talk_role_id is not None:
         return ["0 = 1"], []
+    active_channel = resolved_filter.channel if channel is None else channel
     clauses, params = list[str](), list[int | str]()
     if resolved_filter.collection_id is not None:
         clauses.append("q.collection_id = ?")
@@ -159,11 +185,23 @@ def subtitle_ref_filter_sql(
     if resolved_filter.activity_id is not None:
         clauses.append(
             "(q.activity_id = ? "
-            "OR EXISTS (SELECT 1 FROM activity_links al WHERE al.activity_id = ? "
-            "AND al.target_kind = 'quest' AND al.target_id = CAST(q.quest_id AS TEXT)) "
+            "OR EXISTS (SELECT 1 FROM activity_links al WHERE al.channel = ? "
+            "AND al.activity_id = ? AND al.target_kind = 'quest' "
+            "AND al.target_id = CAST(q.quest_id AS TEXT)) "
             "OR (q.chapter_id IS NOT NULL AND EXISTS (SELECT 1 FROM activity_links al "
-            "WHERE al.activity_id = ? AND al.target_kind = 'chapter' "
+            "WHERE al.channel = ? AND al.activity_id = ? AND al.target_kind = 'chapter' "
             "AND al.target_id = CAST(q.chapter_id AS TEXT))))"
         )
-        params.extend((resolved_filter.activity_id,) * 3)
+        params.extend(
+            (
+                resolved_filter.activity_id,
+                active_channel,
+                resolved_filter.activity_id,
+                active_channel,
+                resolved_filter.activity_id,
+            )
+        )
+    if clauses:
+        clauses.insert(0, "q.channel = ?")
+        params.insert(0, active_channel)
     return clauses, params

@@ -25,6 +25,7 @@ from homodgcat.core.types import (
     COLLECTION_KIND_ORDER,
     QUEST_FAMILY_PRIORITY,
     ChangeKind,
+    Channel,
     CollectionKind,
     Locale,
     QuestFamily,
@@ -179,12 +180,13 @@ def _collection_summary_from(loc_suffix: str) -> str:
         f"dc.title_{loc_suffix} AS title, dc.desc_{loc_suffix} AS desc, "
         f"q.chapter_id, ch.num_{loc_suffix} AS chapter_num, "
         f"ch.title_{loc_suffix} AS chapter_title, "
-        "q.quest_tag, dc.line_count, dc.conversation_count, "
-        "COALESCE((SELECT COUNT(*) FROM quest_subtitles qs WHERE qs.quest_id = q.quest_id), 0) "
+        "q.quest_tag, dc.line_count, dc.conversation_count, dc.redacted_line_count, "
+        "COALESCE((SELECT COUNT(*) FROM quest_subtitles qs "
+        "WHERE qs.channel = dc.channel AND qs.quest_id = q.quest_id), 0) "
         "AS subtitle_count "
         "FROM dialogue_collections dc "
-        "LEFT JOIN quests q ON q.collection_id = dc.collection_id "
-        "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id"
+        "LEFT JOIN quests q ON q.channel = dc.channel AND q.collection_id = dc.collection_id "
+        "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id"
     )
 
 
@@ -197,7 +199,7 @@ def _chapter_summary_cols(loc_suffix: str, prefix: str = "") -> str:
         f"{prefix}chapter_id, {prefix}quest_family, {prefix}chapter_style, {prefix}group_id, "
         f"{prefix}image_title_{loc_suffix} AS image_title, {prefix}num_{loc_suffix} AS num, "
         f"{prefix}title_{loc_suffix} AS title, {prefix}quest_count, "
-        f"{prefix}conversation_count, {prefix}line_count"
+        f"{prefix}conversation_count, {prefix}line_count, {prefix}redacted_line_count"
     )
 
 
@@ -287,10 +289,12 @@ def _primary_activity(
     collection_id: str,
     quest_id: int | None,
     quest_activity_id: int | None,
+    *,
+    channel: Channel,
 ) -> int | None:
     if quest_activity_id is not None:
         return quest_activity_id
-    collection_activities, quest_activities = db_conn.primary_activity_maps
+    collection_activities, quest_activities = db_conn.primary_activity_maps_by_channel[channel]
     if quest_id is not None and quest_id in quest_activities:
         return quest_activities[quest_id][0]
     return (
@@ -313,13 +317,22 @@ def _dedup_speaker_triple(
 
 
 def _fetch_names(
-    conn: sqlite3.Connection, table: str, id_col: str, ids: set[int], loc_suffix: str
+    conn: sqlite3.Connection,
+    table: str,
+    id_col: str,
+    ids: set[int],
+    loc_suffix: str,
+    *,
+    channel: Channel | None = None,
 ) -> dict[int, str]:
     if not ids:
         return {}
-    sql = f"SELECT {id_col}, name_{loc_suffix} FROM {table} WHERE {id_col} IN ({{ph}})"
+    ch_cond = "channel = ? AND " if channel is not None else ""
+    prefix: tuple[object, ...] = (channel,) if channel is not None else ()
+    sql = f"SELECT {id_col}, name_{loc_suffix} FROM {table} WHERE {ch_cond}{id_col} IN ({{ph}})"
     return {
-        _validation.as_int(row[0]): str(row[1]) for row in _sql.iter_chunked(conn, sql, sorted(ids))
+        _validation.as_int(row[0]): str(row[1])
+        for row in _sql.iter_chunked(conn, sql, sorted(ids), prefix=prefix)
     }
 
 
@@ -330,16 +343,20 @@ def _fetch_bilingual_names(
     ids: set[int],
     loc_suffix: str,
     sec_suffix: str,
+    *,
+    channel: Channel | None = None,
 ) -> dict[int, tuple[str, str]]:
     if not ids:
         return {}
+    ch_cond = "channel = ? AND " if channel is not None else ""
+    prefix: tuple[object, ...] = (channel,) if channel is not None else ()
     sql = (
         f"SELECT {id_col}, name_{loc_suffix}, name_{sec_suffix} "
-        f"FROM {table} WHERE {id_col} IN ({{ph}})"
+        f"FROM {table} WHERE {ch_cond}{id_col} IN ({{ph}})"
     )
     return {
         _validation.as_int(row[0]): (str(row[1]), str(row[2]))
-        for row in _sql.iter_chunked(conn, sql, sorted(ids))
+        for row in _sql.iter_chunked(conn, sql, sorted(ids), prefix=prefix)
     }
 
 
@@ -419,10 +436,10 @@ def _resolve_breakdowns[
     T: (m.CollectionSpeakerBreakdown, m.ChangelogSpeakerBreakdown),
 ](
     conn: sqlite3.Connection,
-    raw_by_key: Mapping[K, list[tuple[int, int, str, str]]],
+    raw_by_key: Mapping[K, list[tuple[int, int, bool, str, str]]],
     loc_suffix: str,
     build_item: Callable[
-        [str, int, list[m.ResolvedSpeakerVariant], list[m.ResolvedSpeakerVariant]], T
+        [str, int, bool, list[m.ResolvedSpeakerVariant], list[m.ResolvedSpeakerVariant]], T
     ],
 ) -> dict[K, list[T]]:
     if not raw_by_key:
@@ -432,17 +449,18 @@ def _resolve_breakdowns[
             (
                 speaker_id,
                 count,
+                is_fallback,
                 decode_speaker_variants(override_raw),
                 decode_speaker_variants(title_raw),
             )
-            for speaker_id, count, override_raw, title_raw in rows
+            for speaker_id, count, is_fallback, override_raw, title_raw in rows
         ]
         for key, rows in raw_by_key.items()
     }
     needed_ids = {
         variant_id
         for items in decoded.values()
-        for speaker_id, _, overrides, titles in items
+        for speaker_id, _, _, overrides, titles in items
         for variant_id in (speaker_id, *(variant.speaker_id for variant in (*overrides, *titles)))
     }
     names = _fetch_names(conn, "speakers", "speaker_id", needed_ids, loc_suffix)
@@ -467,25 +485,35 @@ def _resolve_breakdowns[
     resolved: dict[K, list[T]] = {}
     for key, items in decoded.items():
         merged_counts: dict[str, int] = {}
+        merged_fallback: dict[str, bool] = {}
         merged_overrides: dict[str, dict[str, int]] = defaultdict(dict)
         merged_titles: dict[str, dict[str, int]] = defaultdict(dict)
-        for speaker_id, count, overrides, titles in items:
+        for speaker_id, count, is_fallback, overrides, titles in items:
             primary_name = name_lookup(speaker_id, "")
             if not primary_name:
                 continue
             merged_counts[primary_name] = merged_counts.get(primary_name, 0) + count
+            merged_fallback[primary_name] = merged_fallback.get(primary_name, False) or is_fallback
             _merge_variants(merged_overrides[primary_name], overrides, primary_name)
             _merge_variants(merged_titles[primary_name], titles, primary_name)
+        final_rows = [
+            (
+                primary_name,
+                total_count,
+                total_count == 0 and merged_fallback.get(primary_name, False),
+            )
+            for primary_name, total_count in merged_counts.items()
+        ]
+        final_rows.sort(key=lambda item: (item[2], -item[1], item[0]))
         resolved[key] = [
             build_item(
                 primary_name,
                 total_count,
+                is_fallback_final,
                 _finalize_variants(merged_overrides.get(primary_name, {})),
                 _finalize_variants(merged_titles.get(primary_name, {})),
             )
-            for primary_name, total_count in sorted(
-                merged_counts.items(), key=lambda item: (-item[1], item[0])
-            )
+            for primary_name, total_count, is_fallback_final in final_rows
         ]
     return resolved
 
@@ -493,12 +521,14 @@ def _resolve_breakdowns[
 def _build_collection_speaker_breakdown(
     name: str,
     line_count: int,
+    is_metadata_fallback: bool,
     override_variants: list[m.ResolvedSpeakerVariant],
     title_variants: list[m.ResolvedSpeakerVariant],
 ) -> m.CollectionSpeakerBreakdown:
     return m.CollectionSpeakerBreakdown(
         name=name,
         line_count=line_count,
+        is_metadata_fallback=is_metadata_fallback,
         override_variants=override_variants,
         title_variants=title_variants,
     )
@@ -507,12 +537,14 @@ def _build_collection_speaker_breakdown(
 def _build_changelog_speaker_breakdown(
     name: str,
     new_line_count: int,
+    is_metadata_fallback: bool,
     override_variants: list[m.ResolvedSpeakerVariant],
     title_variants: list[m.ResolvedSpeakerVariant],
 ) -> m.ChangelogSpeakerBreakdown:
     return m.ChangelogSpeakerBreakdown(
         name=name,
         new_line_count=new_line_count,
+        is_metadata_fallback=is_metadata_fallback,
         override_variants=override_variants,
         title_variants=title_variants,
     )
@@ -522,6 +554,7 @@ def _hydrate_text_changes(
     conn: sqlite3.Connection,
     rows: Sequence[dict[str, object]],
     *,
+    channel: Channel,
     text_source_code: int,
     locale: Locale,
     sec_locale: Locale | None = None,
@@ -540,7 +573,7 @@ def _hydrate_text_changes(
     cl_sql = (
         "SELECT text_key, change_kind, old_doc_id, new_doc_id, diff_json "
         "FROM changelog_entries "
-        "WHERE channel = 'REL' AND locale = ? AND text_source = ? AND text_key IN ({ph})"
+        "WHERE channel = ? AND locale = ? AND text_source = ? AND text_key IN ({ph})"
     )
     primary_cl: dict[str, dict[str, object]] = {}
     secondary_cl: dict[str, dict[str, object]] = {}
@@ -551,7 +584,7 @@ def _hydrate_text_changes(
             conn,
             cl_sql,
             primary_keys,
-            prefix=(LOCALE_TO_CODE[locale], text_source_code),
+            prefix=(channel, LOCALE_TO_CODE[locale], text_source_code),
         ):
             primary_cl[str(cl_row["text_key"])] = cl_row
             if cl_row["change_kind"] == "modified" and cl_row["old_doc_id"] is not None:
@@ -562,7 +595,7 @@ def _hydrate_text_changes(
             conn,
             cl_sql,
             secondary_keys,
-            prefix=(LOCALE_TO_CODE[sec_locale], text_source_code),
+            prefix=(channel, LOCALE_TO_CODE[sec_locale], text_source_code),
         ):
             secondary_cl[str(cl_row["text_key"])] = cl_row
             if cl_row["change_kind"] == "modified" and cl_row["old_doc_id"] is not None:
@@ -628,6 +661,7 @@ def _hydrate_conversations(
     loc_suffix: str,
     talk_role_types: Mapping[int, str],
     *,
+    channel: Channel,
     sec_suffix: str | None = None,
     include_changes: bool = False,
     locale: Locale = "CHS",
@@ -640,6 +674,7 @@ def _hydrate_conversations(
         _validation.as_int(row["conversation_id"]): str(row["conversation_key"])
         for row in conv_rows
     }
+    flag_col = _sql.channel_flag_col(channel)
     sec_cols = (
         f"dl.doc_id_{sec_suffix} AS secondary_doc_id, "
         "COALESCE(d2.text, '') AS secondary_text, d2.ruby_json AS secondary_ruby_json, "
@@ -660,7 +695,7 @@ def _hydrate_conversations(
         "dl.next_dialog_ids_json FROM dialogue_lines dl "
         f"LEFT JOIN distinct_texts d ON d.doc_id = dl.doc_id_{loc_suffix} "
         f"{sec_join}"
-        "WHERE dl.conversation_id IN ({ph}) "
+        f"WHERE dl.conversation_id IN ({{ph}}) AND dl.{flag_col} = 1 "
         "ORDER BY dl.conversation_id ASC, dl.seq_idx ASC, dl.line_id ASC"
     )
     line_rows = _sql.chunked_dicts(conn, sql, conv_ids)
@@ -669,6 +704,7 @@ def _hydrate_conversations(
         _hydrate_text_changes(
             conn,
             line_rows,
+            channel=channel,
             text_source_code=TEXT_SOURCE_TEXTMAP,
             locale=locale,
             sec_locale=sec_locale,
@@ -727,6 +763,7 @@ def _hydrate_quest_subtitles(
     quest_id: int,
     loc_suffix: str,
     *,
+    channel: Channel,
     sec_suffix: str | None = None,
     include_changes: bool = False,
     locale: Locale = "CHS",
@@ -748,13 +785,15 @@ def _hydrate_quest_subtitles(
         "FROM quest_subtitles qs "
         f"LEFT JOIN distinct_texts d ON d.doc_id = qs.doc_id_{loc_suffix} "
         f"{sec_join}"
-        "WHERE qs.quest_id = ? ORDER BY qs.seq_idx ASC, qs.cutscene_id ASC, qs.subtitle_key ASC"
+        "WHERE qs.channel = ? AND qs.quest_id = ? "
+        "ORDER BY qs.seq_idx ASC, qs.cutscene_id ASC, qs.subtitle_key ASC"
     )
-    rows = _sql.query_dicts(conn, sql, (quest_id,))
+    rows = _sql.query_dicts(conn, sql, (channel, quest_id))
     if include_changes:
         _hydrate_text_changes(
             conn,
             rows,
+            channel=channel,
             text_source_code=TEXT_SOURCE_SUBTITLE,
             locale=locale,
             sec_locale=sec_locale,
@@ -778,6 +817,7 @@ def _fill_activity_titles(
     rows: Sequence[dict[str, object]],
     loc_suffix: str,
     *,
+    channel: Channel,
     sec_suffix: str | None = None,
 ) -> None:
     activity_ids: set[int] = set()
@@ -792,12 +832,15 @@ def _fill_activity_titles(
             str(row["collection_id"]),
             quest_id,
             _validation.opt_int(row.get("quest_activity_id")),
+            channel=channel,
         )
         row["activity_id"] = activity_id
         if activity_id is not None:
             activity_ids.add(activity_id)
     if sec_suffix is None:
-        activity_titles = _fetch_names(conn, "activities", "activity_id", activity_ids, loc_suffix)
+        activity_titles = _fetch_names(
+            conn, "activities", "activity_id", activity_ids, loc_suffix, channel=channel
+        )
         for row in rows:
             activity_id = _validation.opt_int(row.get("activity_id"))
             row["activity_title"] = (
@@ -805,7 +848,7 @@ def _fill_activity_titles(
             )
         return
     bilingual_titles = _fetch_bilingual_names(
-        conn, "activities", "activity_id", activity_ids, loc_suffix, sec_suffix
+        conn, "activities", "activity_id", activity_ids, loc_suffix, sec_suffix, channel=channel
     )
     for row in rows:
         activity_id = _validation.opt_int(row.get("activity_id"))
@@ -819,14 +862,17 @@ def fetch_dialogue_refs_for_keys(
     db_conn: SqliteConnectionPool,
     text_keys: Sequence[str],
     *,
+    channel: Channel | None = None,
     locale: Locale,
     doc_ids_by_key: Mapping[str, int] | None = None,
     resolved_filter: _validation._ResolvedTextFilter,
 ) -> dict[str, list[m.DialogueLineRef]]:
     if not text_keys:
         return {}
+    active_channel = resolved_filter.channel if channel is None else channel
     loc_suffix = _validation.locale_suffix(locale)
-    line_clauses, line_params = _sql.dialogue_line_filter_sql(resolved_filter)
+    flag_col = _sql.channel_flag_col(active_channel)
+    line_clauses, line_params = _sql.dialogue_line_filter_sql(resolved_filter, active_channel)
     extra_sql = (" AND " + " AND ".join(line_clauses)) if line_clauses else ""
     sql = (
         f"SELECT dl.text_key, dl.collection_id, dl.dialog_node_id, dl.speaker_id, "
@@ -838,11 +884,12 @@ def fetch_dialogue_refs_for_keys(
         f"ch.title_{loc_suffix} AS chapter_title, "
         "q.activity_id AS quest_activity_id "
         "FROM dialogue_lines dl INDEXED BY idx_dialogue_lines_text_key "
-        "JOIN conversations c ON c.conversation_id = dl.conversation_id "
-        "JOIN dialogue_collections dc ON dc.collection_id = dl.collection_id "
-        "LEFT JOIN quests q ON q.collection_id = dc.collection_id "
-        "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
-        f"WHERE dl.text_key IN ({{ph}}) AND dl.doc_id_{loc_suffix} IS NOT NULL{extra_sql} "
+        f"JOIN conversations c ON c.conversation_id = dl.conversation_id AND c.{flag_col} = 1 "
+        "JOIN dialogue_collections dc ON dc.channel = ? AND dc.collection_id = dl.collection_id "
+        "LEFT JOIN quests q ON q.channel = dc.channel AND q.collection_id = dc.collection_id "
+        "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id "
+        f"WHERE dl.text_key IN ({{ph}}) AND dl.{flag_col} = 1 "
+        f"AND dl.doc_id_{loc_suffix} IS NOT NULL{extra_sql} "
         f"ORDER BY dl.text_key ASC, {_case_order_sql('dc.kind', COLLECTION_KIND_ORDER)} ASC, "
         f"{_case_order_sql('dc.quest_family', QUEST_FAMILY_PRIORITY)} ASC, "
         "dc.sort_order ASC, dc.collection_id ASC, c.seq_idx ASC, dl.seq_idx ASC, dl.line_id ASC"
@@ -850,7 +897,9 @@ def fetch_dialogue_refs_for_keys(
     talk_role_types = db_conn.talk_role_types
     by_key: dict[str, list[dict[str, object]]] = defaultdict(list)
     kept_rows = list[dict[str, object]]()
-    for row in _sql.chunked_dicts(conn, sql, text_keys, suffix=line_params):
+    for row in _sql.chunked_dicts(
+        conn, sql, text_keys, prefix=(active_channel,), suffix=line_params
+    ):
         text_key = str(row["text_key"])
         if doc_ids_by_key is not None and _validation.as_int(row["doc_id"]) != doc_ids_by_key.get(
             text_key
@@ -864,7 +913,7 @@ def fetch_dialogue_refs_for_keys(
     if not kept_rows:
         return {}
     _fill_speaker_names(conn, kept_rows, loc_suffix)
-    _fill_activity_titles(conn, db_conn, kept_rows, loc_suffix)
+    _fill_activity_titles(conn, db_conn, kept_rows, loc_suffix, channel=active_channel)
     return {
         text_key: _sql.convert_rows(m.DialogueLineRef, rows) for text_key, rows in by_key.items()
     }
@@ -875,14 +924,16 @@ def fetch_subtitle_refs_for_keys(
     db_conn: SqliteConnectionPool,
     subtitle_keys: Sequence[str],
     *,
+    channel: Channel | None = None,
     locale: Locale,
     doc_ids_by_key: Mapping[str, int] | None = None,
     resolved_filter: _validation._ResolvedTextFilter,
 ) -> dict[str, list[m.DialogueLineRef]]:
     if not subtitle_keys:
         return {}
+    active_channel = resolved_filter.channel if channel is None else channel
     loc_suffix = _validation.locale_suffix(locale)
-    sub_clauses, sub_params = _sql.subtitle_ref_filter_sql(resolved_filter)
+    sub_clauses, sub_params = _sql.subtitle_ref_filter_sql(resolved_filter, active_channel)
     extra_sql = (" AND " + " AND ".join(sub_clauses)) if sub_clauses else ""
     sql = (
         f"SELECT qs.subtitle_key AS text_key, qs.quest_id, qs.subquest_id, qs.cutscene_id, "
@@ -892,17 +943,21 @@ def fetch_subtitle_refs_for_keys(
         f"ch.title_{loc_suffix} AS chapter_title, "
         "q.activity_id AS quest_activity_id "
         "FROM quest_subtitles qs INDEXED BY idx_quest_subtitles_key "
-        "JOIN quests q ON q.quest_id = qs.quest_id "
-        "JOIN dialogue_collections dc ON dc.collection_id = q.collection_id "
-        "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
-        f"WHERE qs.subtitle_key IN ({{ph}}) AND qs.doc_id_{loc_suffix} IS NOT NULL{extra_sql} "
+        "JOIN quests q ON q.channel = qs.channel AND q.quest_id = qs.quest_id "
+        "JOIN dialogue_collections dc ON dc.channel = q.channel "
+        "AND dc.collection_id = q.collection_id "
+        "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id "
+        f"WHERE qs.channel = ? AND qs.subtitle_key IN ({{ph}}) "
+        f"AND qs.doc_id_{loc_suffix} IS NOT NULL{extra_sql} "
         f"ORDER BY qs.subtitle_key ASC, "
         f"{_case_order_sql('dc.quest_family', QUEST_FAMILY_PRIORITY)} ASC, "
         "dc.sort_order ASC, qs.seq_idx ASC, qs.cutscene_id ASC"
     )
     by_key: dict[str, list[dict[str, object]]] = defaultdict(list)
     kept_rows = list[dict[str, object]]()
-    for row in _sql.chunked_dicts(conn, sql, subtitle_keys, suffix=sub_params):
+    for row in _sql.chunked_dicts(
+        conn, sql, subtitle_keys, prefix=(active_channel,), suffix=sub_params
+    ):
         text_key = str(row["text_key"])
         if doc_ids_by_key is not None and _validation.as_int(row["doc_id"]) != doc_ids_by_key.get(
             text_key
@@ -914,7 +969,7 @@ def fetch_subtitle_refs_for_keys(
         kept_rows.append(row)
     if not kept_rows:
         return {}
-    _fill_activity_titles(conn, db_conn, kept_rows, loc_suffix)
+    _fill_activity_titles(conn, db_conn, kept_rows, loc_suffix, channel=active_channel)
     return {
         text_key: _sql.convert_rows(m.DialogueLineRef, rows) for text_key, rows in by_key.items()
     }
@@ -927,29 +982,50 @@ class DialogueService:
         db_conn: SqliteConnectionPool,
         autocomplete: AutocompleteService,
         manifest: Manifest,
+        has_beta: bool | None = None,
         limits: m.QueryLimits = _validation.DEFAULT_QUERY_LIMITS,
     ) -> None:
         self._db_conn, self._autocomplete = db_conn, autocomplete
         self._manifest, self._limits = manifest, limits
+        self._has_beta = manifest.latest_beta is not None if has_beta is None else has_beta
+
+    def has_dialogue(self, channel: Channel = "REL") -> bool:
+        resolved_channel = _validation.validate_channel(channel)
+        return self._db_conn.has_dialogue(resolved_channel)
+
+    def _validate_channel(self, channel: Channel) -> Channel:
+        return _validation.validate_channel(channel, has_beta=self._has_beta)
 
     def _speakers_batch(
-        self, conn: sqlite3.Connection, collection_ids: Sequence[str], loc_suffix: str
+        self,
+        conn: sqlite3.Connection,
+        collection_ids: Sequence[str],
+        loc_suffix: str,
+        *,
+        channel: Channel,
     ) -> dict[str, list[m.CollectionSpeakerBreakdown]]:
         if not collection_ids:
             return {}
-        raw: dict[str, list[tuple[int, int, str, str]]] = defaultdict(list)
+        raw: dict[str, list[tuple[int, int, bool, str, str]]] = defaultdict(list)
         sql = (
-            "SELECT collection_id, speaker_id, line_count, override_variants_json, "
-            "title_variants_json FROM collection_speaker_counts WHERE collection_id IN ({ph}) "
+            "SELECT collection_id, speaker_id, line_count, is_metadata_fallback, "
+            "override_variants_json, title_variants_json FROM collection_speaker_counts "
+            "WHERE channel = ? AND collection_id IN ({ph}) "
             "ORDER BY collection_id ASC, line_count DESC, speaker_id ASC"
         )
-        for collection_id, speaker_id, line_count, override_json, title_json in _sql.iter_chunked(
-            conn, sql, collection_ids
-        ):
+        for (
+            collection_id,
+            speaker_id,
+            line_count,
+            is_fallback,
+            override_json,
+            title_json,
+        ) in _sql.iter_chunked(conn, sql, collection_ids, prefix=(channel,)):
             raw[str(collection_id)].append(
                 (
                     _validation.as_int(speaker_id),
                     _validation.as_int(line_count),
+                    bool(is_fallback),
                     str(override_json),
                     str(title_json),
                 )
@@ -957,22 +1033,29 @@ class DialogueService:
         return _resolve_breakdowns(conn, raw, loc_suffix, _build_collection_speaker_breakdown)
 
     def _speakers_merged(
-        self, conn: sqlite3.Connection, collection_ids: Sequence[str], loc_suffix: str
+        self,
+        conn: sqlite3.Connection,
+        collection_ids: Sequence[str],
+        loc_suffix: str,
+        *,
+        channel: Channel,
     ) -> list[m.CollectionSpeakerBreakdown]:
         if not collection_ids:
             return []
-        raw_rows: list[tuple[int, int, str, str]] = []
+        raw_rows: list[tuple[int, int, bool, str, str]] = []
         sql = (
-            "SELECT speaker_id, line_count, override_variants_json, title_variants_json "
-            "FROM collection_speaker_counts WHERE collection_id IN ({ph})"
+            "SELECT speaker_id, line_count, is_metadata_fallback, "
+            "override_variants_json, title_variants_json "
+            "FROM collection_speaker_counts WHERE channel = ? AND collection_id IN ({ph})"
         )
-        for speaker_id, line_count, override_json, title_json in _sql.iter_chunked(
-            conn, sql, collection_ids
+        for speaker_id, line_count, is_fallback, override_json, title_json in _sql.iter_chunked(
+            conn, sql, collection_ids, prefix=(channel,)
         ):
             raw_rows.append(
                 (
                     _validation.as_int(speaker_id),
                     _validation.as_int(line_count),
+                    bool(is_fallback),
                     str(override_json),
                     str(title_json),
                 )
@@ -982,45 +1065,68 @@ class DialogueService:
         ).get(0, [])
 
     def _activities_by_ids(
-        self, conn: sqlite3.Connection, activity_ids: Sequence[int], loc_suffix: str
+        self,
+        conn: sqlite3.Connection,
+        activity_ids: Sequence[int],
+        loc_suffix: str,
+        *,
+        channel: Channel,
     ) -> list[m.ActivitySummary]:
         if not activity_ids:
             return []
         sql = (
             f"SELECT a.activity_id, a.name_{loc_suffix} AS title, "
-            "(SELECT COUNT(*) FROM activity_links al WHERE al.activity_id = a.activity_id) "
-            "AS link_count FROM activities a WHERE a.activity_id IN ({ph}) "
+            "(SELECT COUNT(*) FROM activity_links al "
+            "WHERE al.channel = a.channel AND al.activity_id = a.activity_id) "
+            "AS link_count FROM activities a WHERE a.channel = ? AND a.activity_id IN ({ph}) "
             "ORDER BY a.activity_id ASC"
         )
         return _sql.convert_rows(
-            m.ActivitySummary, _sql.chunked_dicts(conn, sql, sorted(set(activity_ids)))
+            m.ActivitySummary,
+            _sql.chunked_dicts(conn, sql, sorted(set(activity_ids)), prefix=(channel,)),
         )
 
-    def browse_counts(self) -> m.DialogueBrowseCounts:
+    def browse_counts(self, *, channel: Channel = "REL") -> m.DialogueBrowseCounts:
+        resolved_channel = self._validate_channel(channel)
         with self._db_conn.acquire() as conn:
-            chapters = _sql.scalar_int(conn, "SELECT COUNT(*) FROM chapters")
+            chapters = _sql.scalar_int(
+                conn, "SELECT COUNT(*) FROM chapters WHERE channel = ?", (resolved_channel,)
+            )
             quests = _sql.scalar_int(
-                conn, "SELECT COUNT(*) FROM dialogue_collections WHERE kind = 'quest'"
+                conn,
+                "SELECT COUNT(*) FROM dialogue_collections WHERE channel = ? AND kind = 'quest'",
+                (resolved_channel,),
             )
             non_empty_quests = _sql.scalar_int(
                 conn,
                 "SELECT COUNT(*) FROM dialogue_collections dc "
-                "LEFT JOIN quests q ON q.collection_id = dc.collection_id "
-                "WHERE dc.kind = 'quest' AND ("
-                "dc.line_count > 0 OR EXISTS ("
-                "SELECT 1 FROM quest_subtitles qs WHERE qs.quest_id = q.quest_id))",
+                "LEFT JOIN quests q ON q.channel = dc.channel "
+                "AND q.collection_id = dc.collection_id "
+                "WHERE dc.channel = ? AND dc.kind = 'quest' AND ("
+                "dc.line_count > 0 OR dc.redacted_line_count > 0 OR EXISTS ("
+                "SELECT 1 FROM quest_subtitles qs "
+                "WHERE qs.channel = dc.channel AND qs.quest_id = q.quest_id))",
+                (resolved_channel,),
             )
             quest_tags = _sql.scalar_int(
-                conn, "SELECT COUNT(DISTINCT quest_tag) FROM quests WHERE quest_tag IS NOT NULL"
+                conn,
+                "SELECT COUNT(DISTINCT quest_tag) FROM quests "
+                "WHERE channel = ? AND quest_tag IS NOT NULL",
+                (resolved_channel,),
             )
-            activities = _sql.scalar_int(conn, "SELECT COUNT(*) FROM activities")
+            activities = _sql.scalar_int(
+                conn, "SELECT COUNT(*) FROM activities WHERE channel = ?", (resolved_channel,)
+            )
             anecdotes = _sql.scalar_int(
-                conn, "SELECT COUNT(*) FROM dialogue_collections WHERE kind = 'anecdote'"
+                conn,
+                "SELECT COUNT(*) FROM dialogue_collections WHERE channel = ? AND kind = 'anecdote'",
+                (resolved_channel,),
             )
             pools = _sql.scalar_int(
                 conn,
                 "SELECT COUNT(*) FROM dialogue_collections "
-                f"WHERE {unbounded_pool_collection_sql('collection_id')}",
+                f"WHERE channel = ? AND {unbounded_pool_collection_sql('collection_id')}",
+                (resolved_channel,),
             )
         return m.DialogueBrowseCounts(
             chapters=chapters,
@@ -1035,6 +1141,7 @@ class DialogueService:
     def list_quests(
         self,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         quest_family: QuestFamily | None = None,
         quest_tag: str | None = None,
@@ -1043,11 +1150,12 @@ class DialogueService:
         limit: int | None = 50,
         offset: int = 0,
     ) -> m.QuestListPage:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         _validation.validate_bound(offset, None, name="offset")
         _validation.validate_limit(limit, self._limits.max_collection_limit, name="limit")
-        clauses: list[str] = ["dc.kind = 'quest'"]
-        params: list[object] = []
+        clauses: list[str] = ["dc.channel = ?", "dc.kind = 'quest'"]
+        params: list[object] = [resolved_channel]
         if quest_family is not None:
             _validation.validate_quest_family(quest_family)
             clauses.append("dc.quest_family = ?")
@@ -1057,8 +1165,9 @@ class DialogueService:
             params.append(quest_tag.strip())
         if not include_empty:
             clauses.append(
-                "(dc.line_count > 0 OR EXISTS ("
-                "SELECT 1 FROM quest_subtitles qs WHERE qs.quest_id = q.quest_id))"
+                "(dc.line_count > 0 OR dc.redacted_line_count > 0 OR EXISTS ("
+                "SELECT 1 FROM quest_subtitles qs "
+                "WHERE qs.channel = dc.channel AND qs.quest_id = q.quest_id))"
             )
         if query is not None and query.strip():
             raw_q = query.strip()
@@ -1080,16 +1189,18 @@ class DialogueService:
         where_sql = f"WHERE {' AND '.join(clauses)}"
         count_sql = (
             "SELECT COUNT(*) FROM dialogue_collections dc "
-            "LEFT JOIN quests q ON q.collection_id = dc.collection_id "
-            "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
+            "LEFT JOIN quests q ON q.channel = dc.channel AND q.collection_id = dc.collection_id "
+            "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id "
             f"{where_sql}"
         )
         items_sql = (
             "WITH ch_min AS ("
             "SELECT q2.chapter_id, dc2.quest_family, MIN(dc2.sort_order) AS min_sort "
             "FROM quests q2 "
-            "JOIN dialogue_collections dc2 ON dc2.collection_id = q2.collection_id "
-            "WHERE q2.chapter_id IS NOT NULL GROUP BY q2.chapter_id, dc2.quest_family"
+            "JOIN dialogue_collections dc2 ON dc2.channel = q2.channel "
+            "AND dc2.collection_id = q2.collection_id "
+            "WHERE q2.channel = ? AND q2.chapter_id IS NOT NULL "
+            "GROUP BY q2.chapter_id, dc2.quest_family"
             ") "
             f"{_collection_summary_from(loc_suffix)} "
             "LEFT JOIN ch_min ON ch_min.chapter_id = q.chapter_id "
@@ -1109,10 +1220,11 @@ class DialogueService:
                     conn,
                     m.CollectionSummary,
                     items_sql,
-                    [*params, -1 if limit is None else limit, offset],
+                    [resolved_channel, *params, -1 if limit is None else limit, offset],
                 )
             )
         return m.QuestListPage(
+            channel=resolved_channel,
             locale=locale,
             total=total,
             limit=limit,
@@ -1123,49 +1235,62 @@ class DialogueService:
     def list_collections(
         self,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         kind: CollectionKind | None = None,
         quest_family: QuestFamily | None = None,
     ) -> list[m.CollectionSummary]:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         clauses, params = _sql.collection_filter_sql(kind, quest_family, prefix="dc.")
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        all_clauses = ["dc.channel = ?", *clauses]
+        all_params: list[object] = [resolved_channel, *params]
         sql = (
-            f"{_collection_summary_from(loc_suffix)} {where_sql} "
+            f"{_collection_summary_from(loc_suffix)} WHERE {' AND '.join(all_clauses)} "
             f"ORDER BY {_case_order_sql('dc.kind', COLLECTION_KIND_ORDER)} ASC, "
             f"{_case_order_sql('dc.quest_family', QUEST_FAMILY_PRIORITY)} ASC, "
             "dc.sort_order ASC, dc.collection_id ASC"
         )
         with self._db_conn.acquire() as conn:
-            return _sql.query_structs(conn, m.CollectionSummary, sql, params)
+            return _sql.query_structs(conn, m.CollectionSummary, sql, all_params)
 
     def get_collection_speakers(
-        self, collection_id: str, *, locale: Locale = "CHS"
+        self, collection_id: str, *, channel: Channel = "REL", locale: Locale = "CHS"
     ) -> list[m.CollectionSpeakerBreakdown]:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         with self._db_conn.acquire() as conn:
             exists = conn.execute(
-                "SELECT 1 FROM dialogue_collections WHERE collection_id = ?",
-                (collection_id,),
+                "SELECT 1 FROM dialogue_collections WHERE channel = ? AND collection_id = ?",
+                (resolved_channel, collection_id),
             ).fetchone()
             if exists is None:
                 raise KeyError(f"Dialogue collection not found: {collection_id!r}")
-            return self._speakers_batch(conn, [collection_id], loc_suffix).get(collection_id, [])
+            return self._speakers_batch(
+                conn, [collection_id], loc_suffix, channel=resolved_channel
+            ).get(collection_id, [])
 
     def get_collection(
         self,
         collection_id: str,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         secondary_locale: Locale | None = None,
         include_speakers: bool = True,
     ) -> m.CollectionDetail:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
         sec_suffix = _validation.locale_suffix(sec_locale) if sec_locale is not None else None
         with self._db_conn.acquire() as conn:
-            coll_sql = f"{_collection_summary_from(loc_suffix)} WHERE dc.collection_id = ?"
-            collections = _sql.query_structs(conn, m.CollectionSummary, coll_sql, (collection_id,))
+            coll_sql = (
+                f"{_collection_summary_from(loc_suffix)} "
+                "WHERE dc.channel = ? AND dc.collection_id = ?"
+            )
+            collections = _sql.query_structs(
+                conn, m.CollectionSummary, coll_sql, (resolved_channel, collection_id)
+            )
             if not collections:
                 raise KeyError(f"Dialogue collection not found: {collection_id!r}")
             collection = collections[0]
@@ -1178,10 +1303,12 @@ class DialogueService:
                     f"SELECT dc.title_{sec_suffix}, dc.desc_{sec_suffix}, "
                     f"ch.num_{sec_suffix}, ch.title_{sec_suffix} "
                     "FROM dialogue_collections dc "
-                    "LEFT JOIN quests q ON q.collection_id = dc.collection_id "
-                    "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
-                    "WHERE dc.collection_id = ?",
-                    (collection_id,),
+                    "LEFT JOIN quests q ON q.channel = dc.channel "
+                    "AND q.collection_id = dc.collection_id "
+                    "LEFT JOIN chapters ch ON ch.channel = q.channel "
+                    "AND ch.chapter_id = q.chapter_id "
+                    "WHERE dc.channel = ? AND dc.collection_id = ?",
+                    (resolved_channel, collection_id),
                 ).fetchone()
                 if sec_row is not None:
                     secondary_title = _opt_str(sec_row[0])
@@ -1198,8 +1325,8 @@ class DialogueService:
                 quest_id = collection.source_id
                 q_row = conn.execute(
                     "SELECT chapter_id, chapter_seq_idx, series, activity_id "
-                    "FROM quests WHERE quest_id = ?",
-                    (quest_id,),
+                    "FROM quests WHERE channel = ? AND quest_id = ?",
+                    (resolved_channel, quest_id),
                 ).fetchone()
                 if q_row is not None:
                     chapter_id = _validation.opt_int(q_row[0])
@@ -1210,8 +1337,8 @@ class DialogueService:
                         ch_rows = _sql.query_dicts(
                             conn,
                             f"SELECT {_chapter_summary_cols(loc_suffix)} FROM chapters "
-                            "WHERE chapter_id = ?",
-                            (chapter_id,),
+                            "WHERE channel = ? AND chapter_id = ?",
+                            (resolved_channel, chapter_id),
                         )
                         if ch_rows:
                             ch_row = ch_rows[0]
@@ -1219,8 +1346,9 @@ class DialogueService:
                                 _validation.as_int(r[0]): _validation.as_int(r[1])
                                 for r in conn.execute(
                                     "SELECT chapter_seq_idx, quest_id FROM quests "
-                                    "WHERE chapter_id = ? AND chapter_seq_idx IN (?, ?)",
-                                    (chapter_id, seq_idx - 1, seq_idx + 1),
+                                    "WHERE channel = ? AND chapter_id = ? "
+                                    "AND chapter_seq_idx IN (?, ?)",
+                                    (resolved_channel, chapter_id, seq_idx - 1, seq_idx + 1),
                                 )
                             }
                             ch_row["seq_idx"] = seq_idx
@@ -1232,39 +1360,44 @@ class DialogueService:
                         act_ids.add(direct_act_id)
                     for row in conn.execute(
                         "SELECT activity_id FROM activity_links "
-                        "WHERE target_kind = 'quest' AND target_id = ?",
-                        (str(quest_id),),
+                        "WHERE channel = ? AND target_kind = 'quest' AND target_id = ?",
+                        (resolved_channel, str(quest_id)),
                     ):
                         act_ids.add(_validation.as_int(row[0]))
                     if chapter_id is not None:
                         for row in conn.execute(
                             "SELECT activity_id FROM activity_links "
-                            "WHERE target_kind = 'chapter' AND target_id = ?",
-                            (str(chapter_id),),
+                            "WHERE channel = ? AND target_kind = 'chapter' AND target_id = ?",
+                            (resolved_channel, str(chapter_id)),
                         ):
                             act_ids.add(_validation.as_int(row[0]))
-                    activities = self._activities_by_ids(conn, sorted(act_ids), loc_suffix)
+                    activities = self._activities_by_ids(
+                        conn, sorted(act_ids), loc_suffix, channel=resolved_channel
+                    )
             elif collection.kind == "activity_talk" and collection.source_id is not None:
-                activities = self._activities_by_ids(conn, [collection.source_id], loc_suffix)
+                activities = self._activities_by_ids(
+                    conn, [collection.source_id], loc_suffix, channel=resolved_channel
+                )
 
             sec_mod_expr = (
                 f", modified_line_count_{sec_suffix}" if sec_suffix is not None else ", 0"
             )
             cl_row = conn.execute(
                 f"SELECT is_new_collection, new_line_count, modified_line_count_{loc_suffix}"
-                f"{sec_mod_expr} "
-                "FROM dialogue_changelog_collections WHERE collection_id = ?",
-                (collection_id,),
+                f"{sec_mod_expr}, redacted_line_count "
+                "FROM dialogue_changelog_collections WHERE channel = ? AND collection_id = ?",
+                (resolved_channel, collection_id),
             ).fetchone()
             is_new_in_changelog = bool(cl_row[0]) if cl_row is not None else False
             changelog_new = _validation.as_int(cl_row[1]) if cl_row is not None else 0
             changelog_mod = _validation.as_int(cl_row[2]) if cl_row is not None else 0
             sec_changelog_mod = _validation.as_int(cl_row[3]) if cl_row is not None else 0
+            changelog_redacted = _validation.as_int(cl_row[4]) if cl_row is not None else 0
 
             if include_speakers:
-                speakers = self._speakers_batch(conn, [collection_id], loc_suffix).get(
-                    collection_id, []
-                )
+                speakers = self._speakers_batch(
+                    conn, [collection_id], loc_suffix, channel=resolved_channel
+                ).get(collection_id, [])
                 speaker_count = len(speakers)
             else:
                 speakers = []
@@ -1273,11 +1406,13 @@ class DialogueService:
                     f"SELECT COUNT(DISTINCT s.name_{loc_suffix}) "
                     "FROM collection_speaker_counts csc "
                     "JOIN speakers s ON s.speaker_id = csc.speaker_id "
-                    f"WHERE csc.collection_id = ? AND s.name_{loc_suffix} != ''",
-                    (collection_id,),
+                    "WHERE csc.channel = ? AND csc.collection_id = ? "
+                    f"AND s.name_{loc_suffix} != ''",
+                    (resolved_channel, collection_id),
                 )
 
         return m.CollectionDetail(
+            channel=resolved_channel,
             locale=locale,
             collection=collection,
             is_bounded=is_bounded,
@@ -1289,6 +1424,7 @@ class DialogueService:
             changelog_new_line_count=changelog_new,
             changelog_modified_line_count=changelog_mod,
             secondary_changelog_modified_line_count=sec_changelog_mod,
+            changelog_redacted_line_count=changelog_redacted,
             is_new_in_changelog=is_new_in_changelog,
             secondary_title=secondary_title,
             secondary_desc=secondary_desc,
@@ -1301,17 +1437,21 @@ class DialogueService:
         self,
         collection_id: str,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         secondary_locale: Locale | None = None,
         include_changes: bool = False,
     ) -> m.BoundedCollectionContent:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
+        flag_col = _sql.channel_flag_col(resolved_channel)
         sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
         sec_suffix = _validation.locale_suffix(sec_locale) if sec_locale is not None else None
         with self._db_conn.acquire() as conn:
             row = conn.execute(
-                "SELECT kind, source_id FROM dialogue_collections WHERE collection_id = ?",
-                (collection_id,),
+                "SELECT kind, source_id FROM dialogue_collections "
+                "WHERE channel = ? AND collection_id = ?",
+                (resolved_channel, collection_id),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Dialogue collection not found: {collection_id!r}")
@@ -1323,7 +1463,8 @@ class DialogueService:
                     f"use get_pool_page or get_pool_window for {collection_id!r}"
                 )
             conv_sql = (
-                f"SELECT {_CONVERSATION_COLUMNS} FROM conversations WHERE collection_id = ? "
+                f"SELECT {_CONVERSATION_COLUMNS} FROM conversations "
+                f"WHERE collection_id = ? AND {flag_col} = 1 "
                 "ORDER BY seq_idx ASC, conversation_id ASC"
             )
             conv_rows = _sql.query_dicts(conn, conv_sql, (collection_id,))
@@ -1332,6 +1473,7 @@ class DialogueService:
                 conv_rows,
                 loc_suffix,
                 self._db_conn.talk_role_types,
+                channel=resolved_channel,
                 sec_suffix=sec_suffix,
                 include_changes=include_changes,
                 locale=locale,
@@ -1339,6 +1481,7 @@ class DialogueService:
             )
             if kind != "quest" or source_id is None:
                 return m.FlatCollectionContent(
+                    channel=resolved_channel,
                     locale=locale,
                     secondary_locale=sec_locale,
                     collection_id=collection_id,
@@ -1355,13 +1498,14 @@ class DialogueService:
                 conn,
                 f"SELECT subquest_id, quest_id, sub_order, desc_{loc_suffix} AS desc, "
                 f"step_desc_{loc_suffix} AS step_desc{sec_subquest_cols} FROM subquests "
-                "WHERE quest_id = ? ORDER BY sub_order ASC, subquest_id ASC",
-                (source_id,),
+                "WHERE channel = ? AND quest_id = ? ORDER BY sub_order ASC, subquest_id ASC",
+                (resolved_channel, source_id),
             )
             subtitles = _hydrate_quest_subtitles(
                 conn,
                 source_id,
                 loc_suffix,
+                channel=resolved_channel,
                 sec_suffix=sec_suffix,
                 include_changes=include_changes,
                 locale=locale,
@@ -1385,6 +1529,7 @@ class DialogueService:
                     step_desc=str(sub_row["secondary_step_desc"]),
                 )
         return m.QuestCollectionContent(
+            channel=resolved_channel,
             locale=locale,
             secondary_locale=sec_locale,
             collection_id=collection_id,
@@ -1398,20 +1543,24 @@ class DialogueService:
         self,
         collection_id: str,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         limit: int | None = 50,
         offset: int = 0,
         secondary_locale: Locale | None = None,
     ) -> m.PoolPageResponse:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
+        flag_col = _sql.channel_flag_col(resolved_channel)
         sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
         sec_suffix = _validation.locale_suffix(sec_locale) if sec_locale is not None else None
         _validation.validate_bound(offset, None, name="offset")
         _validation.validate_limit(limit, self._limits.max_collection_limit, name="limit")
         with self._db_conn.acquire() as conn:
             row = conn.execute(
-                "SELECT kind, conversation_count FROM dialogue_collections WHERE collection_id = ?",
-                (collection_id,),
+                "SELECT kind, conversation_count FROM dialogue_collections "
+                "WHERE channel = ? AND collection_id = ?",
+                (resolved_channel, collection_id),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Dialogue collection not found: {collection_id!r}")
@@ -1425,7 +1574,8 @@ class DialogueService:
                 convs: list[m.ConversationView] = []
             else:
                 conv_sql = (
-                    f"SELECT {_CONVERSATION_COLUMNS} FROM conversations WHERE collection_id = ? "
+                    f"SELECT {_CONVERSATION_COLUMNS} FROM conversations "
+                    f"WHERE collection_id = ? AND {flag_col} = 1 "
                     "ORDER BY seq_idx ASC, conversation_id ASC LIMIT ? OFFSET ?"
                 )
                 conv_rows = _sql.query_dicts(
@@ -1436,9 +1586,11 @@ class DialogueService:
                     conv_rows,
                     loc_suffix,
                     self._db_conn.talk_role_types,
+                    channel=resolved_channel,
                     sec_suffix=sec_suffix,
                 )
         return m.PoolPageResponse(
+            channel=resolved_channel,
             locale=locale,
             secondary_locale=sec_locale,
             collection_id=collection_id,
@@ -1453,18 +1605,22 @@ class DialogueService:
         collection_id: str,
         dialog_node_id: int,
         *,
+        channel: Channel = "REL",
         radius: int = 25,
         locale: Locale = "CHS",
         secondary_locale: Locale | None = None,
     ) -> m.PoolWindowResponse:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
+        flag_col = _sql.channel_flag_col(resolved_channel)
         sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
         sec_suffix = _validation.locale_suffix(sec_locale) if sec_locale is not None else None
         _validation.validate_bound(radius, self._limits.max_pool_radius, name="radius")
         with self._db_conn.acquire() as conn:
             coll_row = conn.execute(
-                "SELECT kind, conversation_count FROM dialogue_collections WHERE collection_id = ?",
-                (collection_id,),
+                "SELECT kind, conversation_count FROM dialogue_collections "
+                "WHERE channel = ? AND collection_id = ?",
+                (resolved_channel, collection_id),
             ).fetchone()
             if coll_row is None:
                 raise KeyError(f"Dialogue collection not found: {collection_id!r}")
@@ -1477,9 +1633,9 @@ class DialogueService:
             target = conn.execute(
                 "SELECT dl.dialog_node_id, c.conv_key, c.seq_idx "
                 "FROM dialogue_lines dl INDEXED BY idx_dialogue_lines_pool_node "
-                "JOIN conversations c "
-                "ON c.conversation_id = dl.conversation_id "
-                "WHERE dl.collection_id = ? AND dl.dialog_node_id = ? "
+                f"JOIN conversations c ON c.conversation_id = dl.conversation_id "
+                f"AND c.{flag_col} = 1 "
+                f"WHERE dl.collection_id = ? AND dl.dialog_node_id = ? AND dl.{flag_col} = 1 "
                 f"AND {unbounded_pool_collection_sql('dl.collection_id')} "
                 "ORDER BY dl.line_id ASC LIMIT 1",
                 (collection_id, dialog_node_id),
@@ -1493,7 +1649,7 @@ class DialogueService:
             center_seq_idx = _validation.as_int(target[2])
             window_sql = (
                 f"SELECT {_CONVERSATION_COLUMNS} FROM conversations "
-                "WHERE collection_id = ? AND seq_idx >= ? AND seq_idx <= ? "
+                f"WHERE collection_id = ? AND {flag_col} = 1 AND seq_idx >= ? AND seq_idx <= ? "
                 "ORDER BY seq_idx ASC, conversation_id ASC"
             )
             conv_rows = _sql.query_dicts(
@@ -1506,9 +1662,11 @@ class DialogueService:
                 conv_rows,
                 loc_suffix,
                 self._db_conn.talk_role_types,
+                channel=resolved_channel,
                 sec_suffix=sec_suffix,
             )
         return m.PoolWindowResponse(
+            channel=resolved_channel,
             collection_id=collection_id,
             locale=locale,
             secondary_locale=sec_locale,
@@ -1525,10 +1683,13 @@ class DialogueService:
         self,
         conversation_key: str,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         secondary_locale: Locale | None = None,
     ) -> m.ConversationResponse:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
+        flag_col = _sql.channel_flag_col(resolved_channel)
         sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
         sec_suffix = _validation.locale_suffix(sec_locale) if sec_locale is not None else None
         sec_cols = (
@@ -1554,24 +1715,35 @@ class DialogueService:
             "AS subquest_desc, "
             f"CASE WHEN c.subquest_id IS NOT NULL THEN COALESCE(sq.step_desc_{loc_suffix}, '') END "
             f"AS subquest_step_desc{sec_cols} FROM conversations c "
-            "JOIN dialogue_collections dc ON dc.collection_id = c.collection_id "
-            "LEFT JOIN quests q ON q.collection_id = c.collection_id "
-            "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
-            "LEFT JOIN subquests sq ON sq.subquest_id = c.subquest_id WHERE c.conv_key = ?"
+            "JOIN dialogue_collections dc ON dc.channel = ? "
+            "AND dc.collection_id = c.collection_id "
+            "LEFT JOIN quests q ON q.channel = dc.channel AND q.collection_id = dc.collection_id "
+            "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id "
+            "LEFT JOIN subquests sq ON sq.channel = dc.channel AND sq.subquest_id = c.subquest_id "
+            f"WHERE c.conv_key = ? AND c.{flag_col} = 1"
         )
         with self._db_conn.acquire() as conn:
-            rows = _sql.query_dicts(conn, sql, (conversation_key,))
+            rows = _sql.query_dicts(conn, sql, (resolved_channel, conversation_key))
             if not rows:
                 raise KeyError(f"Conversation not found: {conversation_key!r}")
             row = rows[0]
-            _fill_activity_titles(conn, self._db_conn, [row], loc_suffix, sec_suffix=sec_suffix)
+            _fill_activity_titles(
+                conn,
+                self._db_conn,
+                [row],
+                loc_suffix,
+                channel=resolved_channel,
+                sec_suffix=sec_suffix,
+            )
             row["conversation"] = _hydrate_conversations(
                 conn,
                 [row],
                 loc_suffix,
                 self._db_conn.talk_role_types,
+                channel=resolved_channel,
                 sec_suffix=sec_suffix,
             )[0]
+            row["channel"] = resolved_channel
             row["locale"] = locale
             row["secondary_locale"] = sec_locale
             if sec_suffix is not None:
@@ -1588,13 +1760,15 @@ class DialogueService:
     def list_chapters(
         self,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         quest_family: QuestFamily | None = None,
         chapter_style: str | None = None,
     ) -> list[m.ChapterSummary]:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
-        clauses: list[str] = []
-        params: list[object] = []
+        clauses: list[str] = ["channel = ?"]
+        params: list[object] = [resolved_channel]
         if quest_family is not None:
             _validation.validate_quest_family(quest_family)
             clauses.append("quest_family = ?")
@@ -1602,10 +1776,9 @@ class DialogueService:
         if chapter_style is not None:
             clauses.append("chapter_style = ?")
             params.append(chapter_style)
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
             f"SELECT {_chapter_summary_cols(loc_suffix)}, num_chs AS _num_chs "
-            f"FROM chapters {where_sql} "
+            f"FROM chapters WHERE {' AND '.join(clauses)} "
             f"ORDER BY {_case_order_sql('quest_family', QUEST_FAMILY_PRIORITY)} ASC, "
             "chapter_id ASC"
         )
@@ -1613,14 +1786,18 @@ class DialogueService:
             rows = _sql.query_dicts(conn, sql, params)
         return _sql.convert_rows(m.ChapterSummary, _order_chapter_rows(rows))
 
-    def get_chapter(self, chapter_id: int, *, locale: Locale = "CHS") -> m.ChapterResponse:
+    def get_chapter(
+        self, chapter_id: int, *, channel: Channel = "REL", locale: Locale = "CHS"
+    ) -> m.ChapterResponse:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         with self._db_conn.acquire() as conn:
             chapters = _sql.query_structs(
                 conn,
                 m.ChapterSummary,
-                f"SELECT {_chapter_summary_cols(loc_suffix)} FROM chapters WHERE chapter_id = ?",
-                (chapter_id,),
+                f"SELECT {_chapter_summary_cols(loc_suffix)} FROM chapters "
+                "WHERE channel = ? AND chapter_id = ?",
+                (resolved_channel, chapter_id),
             )
             if not chapters:
                 raise KeyError(f"Chapter not found: {chapter_id}")
@@ -1629,19 +1806,23 @@ class DialogueService:
                 f"SELECT q.quest_id, q.collection_id, q.chapter_seq_idx AS seq_idx, "
                 f"dc.quest_family, dc.title_{loc_suffix} AS title, dc.desc_{loc_suffix} AS desc, "
                 "q.quest_tag, q.activity_id, dc.line_count, dc.conversation_count, "
-                "(SELECT COUNT(*) FROM quest_subtitles qs WHERE qs.quest_id = q.quest_id) "
+                "dc.redacted_line_count, "
+                "(SELECT COUNT(*) FROM quest_subtitles qs "
+                "WHERE qs.channel = q.channel AND qs.quest_id = q.quest_id) "
                 "AS subtitle_count FROM quests q "
-                "JOIN dialogue_collections dc ON dc.collection_id = q.collection_id "
-                "WHERE q.chapter_id = ? ORDER BY q.chapter_seq_idx ASC, q.quest_id ASC"
+                "JOIN dialogue_collections dc ON dc.channel = q.channel "
+                "AND dc.collection_id = q.collection_id "
+                "WHERE q.channel = ? AND q.chapter_id = ? "
+                "ORDER BY q.chapter_seq_idx ASC, q.quest_id ASC"
             )
-            quest_rows = _sql.query_dicts(conn, quest_sql, (chapter_id,))
-            _, quest_activities = self._db_conn.primary_activity_maps
+            quest_rows = _sql.query_dicts(conn, quest_sql, (resolved_channel, chapter_id))
+            _, quest_activities = self._db_conn.primary_activity_maps_by_channel[resolved_channel]
             act_ids: set[int] = {
                 _validation.as_int(r[0])
                 for r in conn.execute(
                     "SELECT activity_id FROM activity_links "
-                    "WHERE target_kind = 'chapter' AND target_id = ?",
-                    (str(chapter_id),),
+                    "WHERE channel = ? AND target_kind = 'chapter' AND target_id = ?",
+                    (resolved_channel, str(chapter_id)),
                 )
             }
             for q_row in quest_rows:
@@ -1654,14 +1835,19 @@ class DialogueService:
                     act_ids.add(act_id)
                 for linked_act in quest_activities.get(qid, ()):
                     act_ids.add(linked_act)
-            activities = self._activities_by_ids(conn, sorted(act_ids), loc_suffix)
+            activities = self._activities_by_ids(
+                conn, sorted(act_ids), loc_suffix, channel=resolved_channel
+            )
             act_titles = {act.activity_id: act.title for act in activities}
             for q_row in quest_rows:
                 act_id = _validation.opt_int(q_row["activity_id"])
                 q_row["activity_title"] = act_titles.get(act_id) if act_id is not None else None
             collection_ids = [str(q_row["collection_id"]) for q_row in quest_rows]
-            speakers = self._speakers_merged(conn, collection_ids, loc_suffix)
+            speakers = self._speakers_merged(
+                conn, collection_ids, loc_suffix, channel=resolved_channel
+            )
         return m.ChapterResponse(
+            channel=resolved_channel,
             locale=locale,
             chapter=chapter,
             quests=_sql.convert_rows(m.ChapterQuestSummary, quest_rows),
@@ -1669,23 +1855,33 @@ class DialogueService:
             activities=activities,
         )
 
-    def list_activities(self, *, locale: Locale = "CHS") -> list[m.ActivitySummary]:
+    def list_activities(
+        self, *, channel: Channel = "REL", locale: Locale = "CHS"
+    ) -> list[m.ActivitySummary]:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         sql = (
             f"SELECT a.activity_id, a.name_{loc_suffix} AS title, "
             "COUNT(al.target_id) AS link_count "
-            "FROM activities a LEFT JOIN activity_links al ON al.activity_id = a.activity_id "
-            f"GROUP BY a.activity_id, a.name_{loc_suffix} ORDER BY a.activity_id ASC"
+            "FROM activities a "
+            "LEFT JOIN activity_links al ON al.channel = a.channel "
+            "AND al.activity_id = a.activity_id "
+            f"WHERE a.channel = ? GROUP BY a.activity_id, a.name_{loc_suffix} "
+            "ORDER BY a.activity_id ASC"
         )
         with self._db_conn.acquire() as conn:
-            return _sql.query_structs(conn, m.ActivitySummary, sql)
+            return _sql.query_structs(conn, m.ActivitySummary, sql, (resolved_channel,))
 
-    def get_activity(self, activity_id: int, *, locale: Locale = "CHS") -> m.ActivityResponse:
+    def get_activity(
+        self, activity_id: int, *, channel: Channel = "REL", locale: Locale = "CHS"
+    ) -> m.ActivityResponse:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         with self._db_conn.acquire() as conn:
             row = conn.execute(
-                f"SELECT activity_id, name_{loc_suffix} FROM activities WHERE activity_id = ?",
-                (activity_id,),
+                f"SELECT activity_id, name_{loc_suffix} FROM activities "
+                "WHERE channel = ? AND activity_id = ?",
+                (resolved_channel, activity_id),
             ).fetchone()
             if row is None:
                 raise KeyError(f"Activity not found: {activity_id}")
@@ -1693,31 +1889,34 @@ class DialogueService:
                 conn,
                 f"SELECT {_chapter_summary_cols(loc_suffix, 'ch.')}, ch.num_chs AS _num_chs "
                 "FROM activity_links al "
-                "JOIN chapters ch ON CAST(ch.chapter_id AS TEXT) = al.target_id "
-                "WHERE al.activity_id = ? AND al.target_kind = 'chapter' "
+                "JOIN chapters ch ON ch.channel = al.channel "
+                "AND CAST(ch.chapter_id AS TEXT) = al.target_id "
+                "WHERE al.channel = ? AND al.activity_id = ? AND al.target_kind = 'chapter' "
                 f"ORDER BY {_case_order_sql('ch.quest_family', QUEST_FAMILY_PRIORITY)} ASC, "
                 "ch.chapter_id ASC",
-                (activity_id,),
+                (resolved_channel, activity_id),
             )
             chapters = _sql.convert_rows(m.ChapterSummary, _order_chapter_rows(chapter_rows))
             quests = _sql.query_structs(
                 conn,
                 m.CollectionSummary,
                 f"{_collection_summary_from(loc_suffix)} "
-                "JOIN activity_links al ON al.target_kind = 'quest' "
-                "AND al.target_id = CAST(q.quest_id AS TEXT) "
-                "WHERE al.activity_id = ? "
+                "JOIN activity_links al ON al.channel = dc.channel "
+                "AND al.target_kind = 'quest' AND al.target_id = CAST(q.quest_id AS TEXT) "
+                "WHERE dc.channel = ? AND al.activity_id = ? "
                 f"ORDER BY {_case_order_sql('dc.quest_family', QUEST_FAMILY_PRIORITY)} ASC, "
                 "dc.sort_order ASC, dc.collection_id ASC",
-                (activity_id,),
+                (resolved_channel, activity_id),
             )
             direct_rows = _sql.query_structs(
                 conn,
                 m.CollectionSummary,
-                f"{_collection_summary_from(loc_suffix)} WHERE dc.collection_id = ?",
-                (f"activity_talk:{activity_id}",),
+                f"{_collection_summary_from(loc_suffix)} "
+                "WHERE dc.channel = ? AND dc.collection_id = ?",
+                (resolved_channel, f"activity_talk:{activity_id}"),
             )
         return m.ActivityResponse(
+            channel=resolved_channel,
             activity_id=_validation.as_int(row[0]),
             locale=locale,
             title=str(row[1]),
@@ -1726,18 +1925,20 @@ class DialogueService:
             direct_talks=direct_rows[0] if direct_rows else None,
         )
 
-    def list_quest_tags(self) -> list[m.QuestTagSummary]:
+    def list_quest_tags(self, *, channel: Channel = "REL") -> list[m.QuestTagSummary]:
+        resolved_channel = self._validate_channel(channel)
         sql = (
             "SELECT q.quest_tag AS tag, COUNT(*) AS quest_count, "
             "COALESCE(SUM(dc.line_count), 0) AS line_count, "
             "GROUP_CONCAT(DISTINCT dc.quest_family) AS families_raw "
             "FROM quests q "
-            "JOIN dialogue_collections dc ON dc.collection_id = q.collection_id "
-            "WHERE q.quest_tag IS NOT NULL "
+            "JOIN dialogue_collections dc ON dc.channel = q.channel "
+            "AND dc.collection_id = q.collection_id "
+            "WHERE q.channel = ? AND q.quest_tag IS NOT NULL "
             "GROUP BY q.quest_tag ORDER BY quest_count DESC, q.quest_tag ASC"
         )
         with self._db_conn.acquire() as conn:
-            rows = _sql.query_dicts(conn, sql)
+            rows = _sql.query_dicts(conn, sql, (resolved_channel,))
         return [
             m.QuestTagSummary(
                 tag=str(row["tag"]),
@@ -1748,7 +1949,10 @@ class DialogueService:
             for row in rows
         ]
 
-    def changelog_quest_tags(self, *, locale: Locale = "CHS") -> list[m.QuestTagSummary]:
+    def changelog_quest_tags(
+        self, *, channel: Channel = "REL", locale: Locale = "CHS"
+    ) -> list[m.QuestTagSummary]:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         mod_col = f"dcc.modified_line_count_{loc_suffix}"
         sql = (
@@ -1756,13 +1960,15 @@ class DialogueService:
             "COALESCE(SUM(dc.line_count), 0) AS line_count, "
             "GROUP_CONCAT(DISTINCT dc.quest_family) AS families_raw "
             "FROM dialogue_changelog_collections dcc "
-            "JOIN dialogue_collections dc ON dc.collection_id = dcc.collection_id "
-            "JOIN quests q ON q.collection_id = dcc.collection_id "
-            f"WHERE q.quest_tag IS NOT NULL AND (dcc.new_line_count > 0 OR {mod_col} > 0) "
+            "JOIN dialogue_collections dc ON dc.channel = dcc.channel "
+            "AND dc.collection_id = dcc.collection_id "
+            "JOIN quests q ON q.channel = dcc.channel AND q.collection_id = dcc.collection_id "
+            "WHERE dcc.channel = ? AND q.quest_tag IS NOT NULL "
+            f"AND (dcc.new_line_count > 0 OR {mod_col} > 0 OR dcc.redacted_line_count > 0) "
             "GROUP BY q.quest_tag ORDER BY quest_count DESC, q.quest_tag ASC"
         )
         with self._db_conn.acquire() as conn:
-            rows = _sql.query_dicts(conn, sql)
+            rows = _sql.query_dicts(conn, sql, (resolved_channel,))
         return [
             m.QuestTagSummary(
                 tag=str(row["tag"]),
@@ -1773,15 +1979,19 @@ class DialogueService:
             for row in rows
         ]
 
-    def changelog_summary_counts(self) -> m.DialogueChangelogSummaryCounts:
+    def changelog_summary_counts(
+        self, *, channel: Channel = "REL"
+    ) -> m.DialogueChangelogSummaryCounts:
+        resolved_channel = self._validate_channel(channel)
         with self._db_conn.acquire() as conn:
             coll_row = conn.execute(
                 "SELECT "
                 "COALESCE(SUM(CASE WHEN new_line_count > 0 OR modified_line_count_chs > 0 "
-                "THEN 1 ELSE 0 END), 0), "
+                "OR redacted_line_count > 0 THEN 1 ELSE 0 END), 0), "
                 "COALESCE(SUM(CASE WHEN new_line_count > 0 OR modified_line_count_en > 0 "
-                "THEN 1 ELSE 0 END), 0) "
-                "FROM dialogue_changelog_collections"
+                "OR redacted_line_count > 0 THEN 1 ELSE 0 END), 0) "
+                "FROM dialogue_changelog_collections WHERE channel = ?",
+                (resolved_channel,),
             ).fetchone()
             spk_row = conn.execute(
                 "SELECT "
@@ -1789,7 +1999,9 @@ class DialogueService:
                 "COUNT(DISTINCT CASE WHEN s.name_en != '' THEN s.name_en END) "
                 "FROM dialogue_changelog_speakers dcs "
                 "JOIN speakers s ON s.speaker_id = dcs.speaker_id "
-                "WHERE dcs.new_line_count > 0"
+                "WHERE dcs.channel = ? "
+                "AND (dcs.new_line_count > 0 OR dcs.is_metadata_fallback = 1)",
+                (resolved_channel,),
             ).fetchone()
         return m.DialogueChangelogSummaryCounts(
             collections_chs=_validation.as_int(coll_row[0]) if coll_row is not None else 0,
@@ -1798,40 +2010,48 @@ class DialogueService:
             added_speakers_en=_validation.as_int(spk_row[1]) if spk_row is not None else 0,
         )
 
-    def get_quest_tag(self, tag: str, *, locale: Locale = "CHS") -> m.QuestTagResponse:
+    def get_quest_tag(
+        self, tag: str, *, channel: Channel = "REL", locale: Locale = "CHS"
+    ) -> m.QuestTagResponse:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         sql = (
             f"SELECT q.quest_id, q.collection_id, dc.quest_family, "
             f"dc.title_{loc_suffix} AS title, q.chapter_id, "
             f"ch.num_{loc_suffix} AS chapter_num, ch.title_{loc_suffix} AS chapter_title, "
-            "dc.line_count, dc.conversation_count, "
-            "COALESCE((SELECT COUNT(*) FROM quest_subtitles qs WHERE qs.quest_id = q.quest_id), 0) "
+            "dc.line_count, dc.conversation_count, dc.redacted_line_count, "
+            "COALESCE((SELECT COUNT(*) FROM quest_subtitles qs "
+            "WHERE qs.channel = q.channel AND qs.quest_id = q.quest_id), 0) "
             "AS subtitle_count FROM quests q "
-            "JOIN dialogue_collections dc ON dc.collection_id = q.collection_id "
-            "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
-            "WHERE q.quest_tag IS NOT NULL AND q.quest_tag = ? "
+            "JOIN dialogue_collections dc ON dc.channel = q.channel "
+            "AND dc.collection_id = q.collection_id "
+            "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id "
+            "WHERE q.channel = ? AND q.quest_tag IS NOT NULL AND q.quest_tag = ? "
             "ORDER BY q.chapter_id IS NULL ASC, q.chapter_id ASC, "
             "q.chapter_seq_idx ASC, q.quest_id ASC"
         )
         with self._db_conn.acquire() as conn:
-            quests = _sql.query_structs(conn, m.QuestTagQuest, sql, (tag,))
+            quests = _sql.query_structs(conn, m.QuestTagQuest, sql, (resolved_channel, tag))
         if not quests:
             raise KeyError(f"Quest tag not found: {tag!r}")
-        return m.QuestTagResponse(tag=tag, locale=locale, quests=quests)
+        return m.QuestTagResponse(channel=resolved_channel, tag=tag, locale=locale, quests=quests)
 
     def _changelog_collection_speakers(
         self,
         conn: sqlite3.Connection,
         collection_ids: Sequence[str],
         loc_suffix: str,
+        *,
+        channel: Channel,
     ) -> tuple[dict[str, list[m.SpeakerLineCount]], dict[str, list[m.SpeakerLineCount]]]:
         if not collection_ids:
             return {}, {}
         mod_col = f"modified_line_count_{loc_suffix}"
         sql = (
-            f"SELECT collection_id, speaker_id, new_line_count, {mod_col} "
+            f"SELECT collection_id, speaker_id, new_line_count, {mod_col}, is_metadata_fallback "
             "FROM dialogue_changelog_speakers "
-            f"WHERE collection_id IN ({{ph}}) AND (new_line_count > 0 OR {mod_col} > 0)"
+            "WHERE channel = ? AND collection_id IN ({ph}) "
+            f"AND (new_line_count > 0 OR {mod_col} > 0 OR is_metadata_fallback = 1)"
         )
         raw_rows = [
             (
@@ -1839,65 +2059,92 @@ class DialogueService:
                 _validation.as_int(speaker_id),
                 _validation.as_int(new_count),
                 _validation.as_int(mod_count),
+                bool(is_fallback),
             )
-            for collection_id, speaker_id, new_count, mod_count in _sql.iter_chunked(
-                conn, sql, collection_ids
+            for collection_id, speaker_id, new_count, mod_count, is_fallback in _sql.iter_chunked(
+                conn, sql, collection_ids, prefix=(channel,)
             )
         ]
         if not raw_rows:
             return {}, {}
-        needed_ids = {speaker_id for _, speaker_id, _, _ in raw_rows}
+        needed_ids = {speaker_id for _, speaker_id, _, _, _ in raw_rows}
         names = _fetch_names(conn, "speakers", "speaker_id", needed_ids, loc_suffix)
         added_counts: dict[str, dict[str, int]] = defaultdict(dict)
+        added_fallback: dict[str, dict[str, bool]] = defaultdict(dict)
         modified_counts: dict[str, dict[str, int]] = defaultdict(dict)
-        for collection_id, speaker_id, new_count, mod_count in raw_rows:
+        for collection_id, speaker_id, new_count, mod_count, is_fallback in raw_rows:
             primary_name = names.get(speaker_id, "")
             if not primary_name:
                 continue
-            if new_count > 0:
+            if new_count > 0 or is_fallback:
                 coll_added = added_counts[collection_id]
                 coll_added[primary_name] = coll_added.get(primary_name, 0) + new_count
+                coll_fb = added_fallback[collection_id]
+                coll_fb[primary_name] = coll_fb.get(primary_name, False) or is_fallback
             if mod_count > 0:
                 coll_mod = modified_counts[collection_id]
                 coll_mod[primary_name] = coll_mod.get(primary_name, 0) + mod_count
 
-        def _finalize(
-            grouped: Mapping[str, Mapping[str, int]],
-        ) -> dict[str, list[m.SpeakerLineCount]]:
-            return {
-                cid: [
-                    m.SpeakerLineCount(name=name, line_count=count)
-                    for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-                ]
-                for cid, counts in grouped.items()
-            }
-
-        return _finalize(added_counts), _finalize(modified_counts)
+        added_out = {
+            cid: [
+                m.SpeakerLineCount(
+                    name=name,
+                    line_count=count,
+                    is_metadata_fallback=is_fb,
+                )
+                for name, count, is_fb in sorted(
+                    (
+                        (
+                            name,
+                            count,
+                            count == 0 and added_fallback[cid].get(name, False),
+                        )
+                        for name, count in counts.items()
+                    ),
+                    key=lambda item: (item[2], -item[1], item[0]),
+                )
+            ]
+            for cid, counts in added_counts.items()
+        }
+        modified_out = {
+            cid: [
+                m.SpeakerLineCount(name=name, line_count=count)
+                for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            ]
+            for cid, counts in modified_counts.items()
+        }
+        return added_out, modified_out
 
     def changelog(
         self,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         kind: CollectionKind | None = None,
         quest_family: QuestFamily | None = None,
         quest_tag: str | None = None,
         change_kind: ChangeKind | None = None,
     ) -> m.DialogueChangelogResponse:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         if change_kind is not None:
             _validation.validate_change_kind(change_kind)
         cleaned_tag = quest_tag.strip() if quest_tag is not None and quest_tag.strip() else None
         mod_col = f"dcc.modified_line_count_{loc_suffix}"
-        clauses, params = _sql.collection_filter_sql(kind, quest_family, prefix="dc.")
+        filter_clauses, filter_params = _sql.collection_filter_sql(kind, quest_family, prefix="dc.")
+        clauses: list[str] = ["dcc.channel = ?", *filter_clauses]
+        params: list[object] = [resolved_channel, *filter_params]
         if cleaned_tag is not None:
             clauses.append("q.quest_tag = ?")
             params.append(cleaned_tag)
         if change_kind == "added":
-            clauses.append("dcc.new_line_count > 0")
+            clauses.append("(dcc.new_line_count > 0 OR dcc.redacted_line_count > 0)")
         elif change_kind == "modified":
             clauses.append(f"{mod_col} > 0")
         else:
-            clauses.append(f"(dcc.new_line_count > 0 OR {mod_col} > 0)")
+            clauses.append(
+                f"(dcc.new_line_count > 0 OR {mod_col} > 0 OR dcc.redacted_line_count > 0)"
+            )
         bounded_sql = ", ".join(f"'{coll_kind}'" for coll_kind in sorted(BOUNDED_COLLECTION_KINDS))
         order_terms = [
             f"CASE WHEN dc.kind IN ({bounded_sql}) THEN 0 ELSE 1 END ASC",
@@ -1919,22 +2166,26 @@ class DialogueService:
             f"q.quest_id, q.chapter_id, ch.num_{loc_suffix} AS chapter_num, "
             f"ch.title_{loc_suffix} AS chapter_title, q.quest_tag, "
             f"q.activity_id AS quest_activity_id, dc.line_count, dc.conversation_count, "
-            "COALESCE((SELECT COUNT(*) FROM quest_subtitles qs WHERE qs.quest_id = q.quest_id), 0) "
+            "dc.redacted_line_count, "
+            "COALESCE((SELECT COUNT(*) FROM quest_subtitles qs "
+            "WHERE qs.channel = dcc.channel AND qs.quest_id = q.quest_id), 0) "
             "AS subtitle_count, "
-            f"dcc.is_new_collection, dcc.new_line_count, {mod_col} AS modified_line_count "
+            f"dcc.is_new_collection, dcc.new_line_count, {mod_col} AS modified_line_count, "
+            "dcc.redacted_line_count AS changelog_redacted_line_count "
             "FROM dialogue_changelog_collections dcc "
-            "JOIN dialogue_collections dc ON dc.collection_id = dcc.collection_id "
-            "LEFT JOIN quests q ON q.collection_id = dcc.collection_id "
-            "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
+            "JOIN dialogue_collections dc ON dc.channel = dcc.channel "
+            "AND dc.collection_id = dcc.collection_id "
+            "LEFT JOIN quests q ON q.channel = dcc.channel AND q.collection_id = dcc.collection_id "
+            "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id "
             f"WHERE {' AND '.join(clauses)} "
             f"ORDER BY {', '.join(order_terms)}"
         )
         with self._db_conn.acquire() as conn:
             rows = _sql.query_dicts(conn, sql, params)
-            _fill_activity_titles(conn, self._db_conn, rows, loc_suffix)
+            _fill_activity_titles(conn, self._db_conn, rows, loc_suffix, channel=resolved_channel)
             collection_ids = [str(row["collection_id"]) for row in rows]
             added_speakers, modified_speakers = self._changelog_collection_speakers(
-                conn, collection_ids, loc_suffix
+                conn, collection_ids, loc_suffix, channel=resolved_channel
             )
         entries: list[m.DialogueChangelogEntry] = []
         for row in rows:
@@ -1949,14 +2200,24 @@ class DialogueService:
                     activity_title=_opt_str(row.get("activity_title")),
                     new_line_count=_validation.as_int(row["new_line_count"]),
                     modified_line_count=_validation.as_int(row["modified_line_count"]),
+                    redacted_line_count=_validation.as_int(row["changelog_redacted_line_count"]),
                     added_speakers=added_speakers.get(cid, []),
                     modified_speakers=modified_speakers.get(cid, []),
                 )
             )
+        from_version = (
+            self._manifest.previous_beta_base
+            if resolved_channel == "BETA"
+            else self._manifest.previous_rel
+        )
+        to_version = (
+            self._manifest.latest_beta if resolved_channel == "BETA" else self._manifest.latest_rel
+        )
         return m.DialogueChangelogResponse(
+            channel=resolved_channel,
             locale=locale,
-            from_version=self._manifest.previous_rel,
-            to_version=self._manifest.latest_rel,
+            from_version=from_version,
+            to_version=to_version,
             kind=kind,
             quest_family=quest_family,
             quest_tag=cleaned_tag,
@@ -1967,26 +2228,36 @@ class DialogueService:
     def changelog_added_speakers(
         self,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         kind: CollectionKind | None = None,
         quest_family: QuestFamily | None = None,
         quest_tag: str | None = None,
     ) -> list[m.ChangelogSpeakerBreakdown]:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         cleaned_tag = quest_tag.strip() if quest_tag is not None and quest_tag.strip() else None
-        clauses, params = _sql.collection_filter_sql(kind, quest_family, prefix="dc.")
+        filter_clauses, filter_params = _sql.collection_filter_sql(kind, quest_family, prefix="dc.")
+        clauses: list[str] = ["dcs.channel = ?", *filter_clauses]
+        params: list[object] = [resolved_channel, *filter_params]
         joins: list[str] = []
-        if clauses:
-            joins.append("JOIN dialogue_collections dc ON dc.collection_id = dcs.collection_id")
+        if filter_clauses:
+            joins.append(
+                "JOIN dialogue_collections dc ON dc.channel = dcs.channel "
+                "AND dc.collection_id = dcs.collection_id"
+            )
         if cleaned_tag is not None:
-            joins.append("JOIN quests q ON q.collection_id = dcs.collection_id")
+            joins.append(
+                "JOIN quests q ON q.channel = dcs.channel AND q.collection_id = dcs.collection_id"
+            )
             clauses.append("q.quest_tag = ?")
             params.append(cleaned_tag)
         join_sql = f"{' '.join(joins)} " if joins else ""
-        clauses.append("dcs.new_line_count > 0")
+        clauses.append("(dcs.new_line_count > 0 OR dcs.is_metadata_fallback = 1)")
         sql = (
-            "SELECT dcs.speaker_id, dcs.new_line_count, dcs.override_variants_json, "
-            "dcs.title_variants_json FROM dialogue_changelog_speakers dcs "
+            "SELECT dcs.speaker_id, dcs.new_line_count, dcs.is_metadata_fallback, "
+            "dcs.override_variants_json, dcs.title_variants_json "
+            "FROM dialogue_changelog_speakers dcs "
             f"{join_sql}WHERE {' AND '.join(clauses)}"
         )
         with self._db_conn.acquire() as conn:
@@ -1995,8 +2266,9 @@ class DialogueService:
                 (
                     _validation.as_int(row[0]),
                     _validation.as_int(row[1]),
-                    str(row[2]),
+                    bool(row[2]),
                     str(row[3]),
+                    str(row[4]),
                 )
                 for row in rows
             ]
@@ -2008,11 +2280,13 @@ class DialogueService:
         self,
         speaker_name: str,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         kind: CollectionKind | None = None,
         quest_family: QuestFamily | None = None,
         quest_tag: str | None = None,
     ) -> list[m.ChangelogSpeakerCollection]:
+        resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
         cleaned = speaker_name.strip()
         if not cleaned:
@@ -2034,8 +2308,8 @@ class DialogueService:
             if not speaker_ids:
                 return []
             ph = ",".join("?" for _ in speaker_ids)
-            all_clauses = [f"dcs.speaker_id IN ({ph})", *clauses]
-            all_params: list[object] = [*speaker_ids, *params]
+            all_clauses = ["dcs.channel = ?", f"dcs.speaker_id IN ({ph})", *clauses]
+            all_params: list[object] = [resolved_channel, *speaker_ids, *params]
             bounded_sql = ", ".join(
                 f"'{coll_kind}'" for coll_kind in sorted(BOUNDED_COLLECTION_KINDS)
             )
@@ -2047,35 +2321,54 @@ class DialogueService:
                 f"ch.title_{loc_suffix} AS chapter_title, "
                 f"COALESCE(dcc.is_new_collection, 0) AS is_new_collection, "
                 f"SUM(dcs.new_line_count) AS new_line_count, "
-                f"SUM({mod_col}) AS modified_line_count "
+                f"SUM({mod_col}) AS modified_line_count, "
+                "COALESCE(dcc.redacted_line_count, 0) AS redacted_line_count "
                 "FROM dialogue_changelog_speakers dcs "
-                "JOIN dialogue_collections dc ON dc.collection_id = dcs.collection_id "
+                "JOIN dialogue_collections dc ON dc.channel = dcs.channel "
+                "AND dc.collection_id = dcs.collection_id "
                 "LEFT JOIN dialogue_changelog_collections dcc "
-                "ON dcc.collection_id = dc.collection_id "
-                "LEFT JOIN quests q ON q.collection_id = dc.collection_id "
-                "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
+                "ON dcc.channel = dc.channel AND dcc.collection_id = dc.collection_id "
+                "LEFT JOIN quests q ON q.channel = dc.channel "
+                "AND q.collection_id = dc.collection_id "
+                "LEFT JOIN chapters ch ON ch.channel = q.channel AND ch.chapter_id = q.chapter_id "
                 f"WHERE {' AND '.join(all_clauses)} "
                 "GROUP BY dc.collection_id "
                 f"HAVING SUM(dcs.new_line_count) > 0 OR SUM({mod_col}) > 0 "
+                "OR MAX(dcs.is_metadata_fallback) = 1 "
                 "ORDER BY new_line_count DESC, modified_line_count DESC, "
-                "is_bounded DESC, dc.sort_order ASC, dc.collection_id ASC"
+                "redacted_line_count DESC, is_bounded DESC, dc.sort_order ASC, dc.collection_id ASC"
             )
             return _sql.query_structs(conn, m.ChangelogSpeakerCollection, sql, all_params)
 
     def autocomplete_speakers(
-        self, query: str, *, locale: Locale = "CHS", limit: int | None = 20
+        self,
+        query: str,
+        *,
+        channel: Channel = "REL",
+        locale: Locale = "CHS",
+        limit: int | None = 20,
     ) -> list[m.SpeakerSummary]:
-        return self._autocomplete.autocomplete_speakers(query, locale=locale, limit=limit)
+        resolved_channel = self._validate_channel(channel)
+        return self._autocomplete.autocomplete_speakers(
+            query, channel=resolved_channel, locale=locale, limit=limit
+        )
 
     def autocomplete_collections(
         self,
         query: str,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         kind: CollectionKind | None = None,
         quest_family: QuestFamily | None = None,
         limit: int | None = 20,
     ) -> list[m.CollectionSearchHit]:
+        resolved_channel = self._validate_channel(channel)
         return self._autocomplete.autocomplete_collections(
-            query, locale=locale, kind=kind, quest_family=quest_family, limit=limit
+            query,
+            channel=resolved_channel,
+            locale=locale,
+            kind=kind,
+            quest_family=quest_family,
+            limit=limit,
         )

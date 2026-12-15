@@ -592,10 +592,30 @@ def build_search_query(
             if resolved_filter.excel_filename is not None
             else None,
         ),
-        ("talk_role_ids", resolved_filter.talk_role_id),
-        ("collection_ids", resolved_filter.collection_id),
-        ("chapter_ids", resolved_filter.chapter_id),
-        ("activity_ids", resolved_filter.activity_id),
+        (
+            "talk_role_scopes",
+            f"{channel_prefix}:{resolved_filter.talk_role_id}"
+            if resolved_filter.talk_role_id is not None
+            else None,
+        ),
+        (
+            "collection_scopes",
+            f"{channel_prefix}:{resolved_filter.collection_id}"
+            if resolved_filter.collection_id is not None
+            else None,
+        ),
+        (
+            "chapter_scopes",
+            f"{channel_prefix}:{resolved_filter.chapter_id}"
+            if resolved_filter.chapter_id is not None
+            else None,
+        ),
+        (
+            "activity_scopes",
+            f"{channel_prefix}:{resolved_filter.activity_id}"
+            if resolved_filter.activity_id is not None
+            else None,
+        ),
     )
     clauses = [
         _zero_score_must(Query.term_query(schema, field_name, val))
@@ -607,7 +627,7 @@ def build_search_query(
             _zero_score_must(
                 _combine_queries(
                     [
-                        Query.term_query(schema, "speaker_ids", sid)
+                        Query.term_query(schema, "speaker_scopes", f"{channel_prefix}:{sid}")
                         for sid in resolved_filter.speaker_ids
                     ]
                 )

@@ -21,6 +21,7 @@ from homodgcat.bundle import archive, manifest, models
 from homodgcat.bundle.manifest import read_sqlite_stats
 from homodgcat.config.models import DEFAULT_SOURCES_PATH
 from homodgcat.core.logging import configure_logging
+from homodgcat.core.types import Channel
 from homodgcat.pipeline.builder import build_bundle
 from homodgcat.pipeline.checks import SubstitutionCheckReport, check_active_substitutions
 from homodgcat.schemas.models import SchemaCheckReport
@@ -329,7 +330,55 @@ def _format_effective_latest(bundle_manifest: models.Manifest) -> list[str]:
             lines.append(
                 f"  {label} textmap={channel_versions.textmap or '-'} "
                 f"readable={channel_versions.readable or '-'} "
-                f"subtitle={channel_versions.subtitle or '-'}"
+                f"subtitle={channel_versions.subtitle or '-'} "
+                f"dialogue={channel_versions.dialogue or '-'}"
+            )
+    return lines
+
+
+def _format_dialogue_counts(
+    dialogue_by_channel: Mapping[Channel, models.DialogueCounts] | None,
+    *,
+    detailed: bool,
+) -> list[str]:
+    if not dialogue_by_channel:
+        return []
+    lines: list[str] = []
+    for channel, dialogue_counts in dialogue_by_channel.items():
+        label = f"  dialogue.{channel.lower()}:".ljust(19)
+        redacted_part = (
+            f", redacted_collections={dialogue_counts.redacted_collections:,}, "
+            f"redacted_lines={dialogue_counts.redacted_lines:,}"
+            if dialogue_counts.redacted_collections or dialogue_counts.redacted_lines
+            else ""
+        )
+        if detailed:
+            lines.append(
+                f"{label}collections={dialogue_counts.collections:,}, "
+                f"chapters={dialogue_counts.chapters:,}, "
+                f"quests={dialogue_counts.quests:,}, subquests={dialogue_counts.subquests:,}, "
+                f"subtitles={dialogue_counts.quest_subtitles:,}, "
+                f"conversations={dialogue_counts.conversations:,}, "
+                f"lines={dialogue_counts.lines:,}, speakers={dialogue_counts.speakers:,}, "
+                f"activities={dialogue_counts.activities:,}, "
+                f"changelog_collections={dialogue_counts.changelog_collections:,}, "
+                f"changelog_speakers={dialogue_counts.changelog_speakers:,}"
+                f"{redacted_part}"
+            )
+            if dialogue_counts.collections_by_kind:
+                lines.append(
+                    f"    by_kind:       {_format_counts(dialogue_counts.collections_by_kind)}"
+                )
+        else:
+            lines.append(
+                f"{label}collections={dialogue_counts.collections:,}, "
+                f"chapters={dialogue_counts.chapters:,}, quests={dialogue_counts.quests:,}, "
+                f"subtitles={dialogue_counts.quest_subtitles:,}, "
+                f"conversations={dialogue_counts.conversations:,}, "
+                f"lines={dialogue_counts.lines:,}, speakers={dialogue_counts.speakers:,}, "
+                f"activities={dialogue_counts.activities:,}, "
+                f"changelog_collections={dialogue_counts.changelog_collections:,}"
+                f"{redacted_part}"
             )
     return lines
 
@@ -553,15 +602,7 @@ def build_cmd(ctx: click.Context, sources_path: Path, out_dir: Path, workers: in
             f"excel_refs={counts.text_excel_refs:,}"
         ),
     ]
-    if (dialogue_counts := counts.dialogue) is not None:
-        lines.append(
-            f"  dialogue:        collections={dialogue_counts.collections:,}, "
-            f"chapters={dialogue_counts.chapters:,}, quests={dialogue_counts.quests:,}, "
-            f"subtitles={dialogue_counts.quest_subtitles:,}, "
-            f"conversations={dialogue_counts.conversations:,}, lines={dialogue_counts.lines:,}, "
-            f"speakers={dialogue_counts.speakers:,}, activities={dialogue_counts.activities:,}, "
-            f"changelog_collections={dialogue_counts.changelog_collections:,}"
-        )
+    lines.extend(_format_dialogue_counts(counts.dialogue, detailed=False))
     click.echo("\n".join(lines))
 
 
@@ -720,22 +761,7 @@ def inspect_cmd(
                 excel_parts := _format_nested_counts(counts.excel_changelogs)
             ):
                 lines.append(f"  excel_changelogs: {' | '.join(excel_parts)}")
-            if (dialogue_counts := counts.dialogue) is not None:
-                lines.append(
-                    f"  dialogue:        collections={dialogue_counts.collections:,}, "
-                    f"chapters={dialogue_counts.chapters:,}, "
-                    f"quests={dialogue_counts.quests:,}, subquests={dialogue_counts.subquests:,}, "
-                    f"subtitles={dialogue_counts.quest_subtitles:,}, "
-                    f"conversations={dialogue_counts.conversations:,}, "
-                    f"lines={dialogue_counts.lines:,}, speakers={dialogue_counts.speakers:,}, "
-                    f"activities={dialogue_counts.activities:,}, "
-                    f"changelog_collections={dialogue_counts.changelog_collections:,}, "
-                    f"changelog_speakers={dialogue_counts.changelog_speakers:,}"
-                )
-                if dialogue_counts.collections_by_kind:
-                    lines.append(
-                        f"    by_kind:       {_format_counts(dialogue_counts.collections_by_kind)}"
-                    )
+            lines.extend(_format_dialogue_counts(counts.dialogue, detailed=True))
         lines.append(
             f"  sizes:           total={_format_bytes(report.total_size_bytes)} "
             f"(sqlite={_format_bytes(report.sqlite_size_bytes)}, "

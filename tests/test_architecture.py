@@ -920,19 +920,23 @@ def test_readme_sources_match_registry() -> None:
     )
 
 
-def test_dialogue_service_exposes_no_channel_parameter() -> None:
+def test_dialogue_service_exposes_channel_parameter() -> None:
     public_methods = [
         (name, obj)
         for name, obj in inspect.getmembers(DialogueService, predicate=callable)
         if not name.startswith("_")
     ]
     assert public_methods
-    violations = [
-        name
-        for name, method in sorted(public_methods)
-        if "channel" in inspect.signature(method).parameters
-    ]
-    assert not violations, f"DialogueService methods must not accept channel: {violations}"
+    violations: list[str] = []
+    for name, method in sorted(public_methods):
+        param = inspect.signature(method).parameters.get("channel")
+        if param is None:
+            violations.append(f"{name}: missing 'channel' parameter")
+        elif param.default != "REL":
+            violations.append(f"{name}: 'channel' default is {param.default!r}, expected 'REL'")
+    assert not violations, (
+        "DialogueService public methods must expose channel='REL':\n" + "\n".join(violations)
+    )
 
 
 def test_tantivy_schema_queries_stay_in_tantivy_query() -> None:

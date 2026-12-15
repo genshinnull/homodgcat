@@ -84,19 +84,34 @@ class AutocompleteService:
         return _NormQuery(stripped.lower(), norm) if norm else None
 
     def autocomplete_speakers(
-        self, query: str, *, locale: Locale = "CHS", limit: int | None = 20
+        self,
+        query: str,
+        *,
+        channel: Channel = "REL",
+        locale: Locale = "CHS",
+        limit: int | None = 20,
     ) -> list[m.SpeakerSummary]:
+        _validation.validate_channel(channel)
         if (norm_query := self._prepare(query, limit, locale)) is None:
             return []
         loc_suffix, id_int = _validation.locale_suffix(locale), _parse_int(norm_query.lower)
+        flag_col = _sql.channel_flag_col(channel)
+        ch_suffix = _sql.channel_suffix(channel)
         id_predicates = (
-            ("INSTR(talk_role_ids_json, ?) > 0", norm_query.lower if id_int is not None else None),
+            (
+                f"INSTR(talk_role_ids_{ch_suffix}_json, ?) > 0",
+                norm_query.lower if id_int is not None else None,
+            ),
         )
         where_clause, params = _match_sql(norm_query, (f"name_{loc_suffix}_norm",), id_predicates)
         sql = (
             f"SELECT name_{loc_suffix} AS name, name_{loc_suffix}_norm AS norm, "
-            "talk_role_types_json, talk_role_ids_json, "
-            f"line_count, override_line_count, title_line_count FROM speakers WHERE {where_clause}"
+            f"talk_role_types_{ch_suffix}_json AS talk_role_types_json, "
+            f"talk_role_ids_{ch_suffix}_json AS talk_role_ids_json, "
+            f"line_count_{ch_suffix} AS line_count, "
+            f"override_line_count_{ch_suffix} AS override_line_count, "
+            f"title_line_count_{ch_suffix} AS title_line_count "
+            f"FROM speakers WHERE {flag_col} = 1 AND {where_clause}"
         )
         with self._db_conn.acquire() as conn:
             rows = _sql.query_dicts(conn, sql, params)
@@ -117,9 +132,13 @@ class AutocompleteService:
                 return []
             if id_int is not None:
                 sibling_sql = (
-                    f"SELECT name_{loc_suffix} AS name, talk_role_types_json, talk_role_ids_json, "
-                    "line_count, override_line_count, title_line_count FROM speakers "
-                    f"WHERE name_{loc_suffix} IN ({{ph}})"
+                    f"SELECT name_{loc_suffix} AS name, "
+                    f"talk_role_types_{ch_suffix}_json AS talk_role_types_json, "
+                    f"talk_role_ids_{ch_suffix}_json AS talk_role_ids_json, "
+                    f"line_count_{ch_suffix} AS line_count, "
+                    f"override_line_count_{ch_suffix} AS override_line_count, "
+                    f"title_line_count_{ch_suffix} AS title_line_count FROM speakers "
+                    f"WHERE {flag_col} = 1 AND name_{loc_suffix} IN ({{ph}})"
                 )
                 agg_rows = _sql.chunked_dicts(conn, sibling_sql, sorted(best_tier_by_name))
             else:
@@ -186,11 +205,13 @@ class AutocompleteService:
         self,
         query: str,
         *,
+        channel: Channel = "REL",
         locale: Locale = "CHS",
         kind: CollectionKind | None = None,
         quest_family: QuestFamily | None = None,
         limit: int | None = 20,
     ) -> list[m.CollectionSearchHit]:
+        _validation.validate_channel(channel)
         if kind is not None:
             _validation.validate_collection_kind(kind)
         if quest_family is not None:
@@ -218,6 +239,8 @@ class AutocompleteService:
             filter_clauses, filter_params = _sql.collection_filter_sql(
                 kind, quest_family, prefix="dc."
             )
+            filter_clauses.insert(0, "dc.channel = ?")
+            filter_params.insert(0, channel)
             if kind is None:
                 filter_clauses.append("(dc.kind != 'activity_talk' OR LOWER(dc.collection_id) = ?)")
                 filter_params.append(norm_query.lower)
@@ -235,8 +258,10 @@ class AutocompleteService:
                 f"dc.title_{loc_suffix}_norm AS norm, q.chapter_id, "
                 f"COALESCE(ch.title_{loc_suffix}, '') AS parent_title "
                 "FROM dialogue_collections dc "
-                "LEFT JOIN quests q ON q.collection_id = dc.collection_id "
-                "LEFT JOIN chapters ch ON ch.chapter_id = q.chapter_id "
+                "LEFT JOIN quests q ON q.channel = dc.channel "
+                "AND q.collection_id = dc.collection_id "
+                "LEFT JOIN chapters ch ON ch.channel = q.channel "
+                "AND ch.chapter_id = q.chapter_id "
                 f"WHERE {' AND '.join(where_parts)}"
             )
             for row in _sql.query_dicts(conn, sql, [*filter_params, *match_params]):
@@ -256,8 +281,8 @@ class AutocompleteService:
                 )
 
             if kind is None:
-                ch_clauses: list[str] = []
-                ch_params: list[object] = []
+                ch_clauses: list[str] = ["channel = ?"]
+                ch_params: list[object] = [channel]
                 if quest_family is not None:
                     ch_clauses.append("quest_family = ?")
                     ch_params.append(quest_family)
@@ -300,11 +325,12 @@ class AutocompleteService:
                     f"SELECT a.activity_id, a.name_{loc_suffix} AS title, "
                     f"a.name_{loc_suffix}_norm AS norm, "
                     "EXISTS (SELECT 1 FROM dialogue_collections dc "
-                    "WHERE dc.collection_id = 'activity_talk:' || a.activity_id "
+                    "WHERE dc.channel = a.channel "
+                    "AND dc.collection_id = 'activity_talk:' || a.activity_id "
                     "AND dc.kind = 'activity_talk') AS has_direct "
-                    f"FROM activities a WHERE {act_match_where}"
+                    f"FROM activities a WHERE a.channel = ? AND {act_match_where}"
                 )
-                for row in _sql.query_dicts(conn, act_sql, act_match_params):
+                for row in _sql.query_dicts(conn, act_sql, [channel, *act_match_params]):
                     activity_id = _validation.as_int(row["activity_id"])
                     has_direct = bool(row["has_direct"])
                     direct_cid = f"activity_talk:{activity_id}" if has_direct else None
@@ -320,11 +346,12 @@ class AutocompleteService:
     def autocomplete_excel_files(
         self, query: str, *, channel: Channel = "REL", limit: int | None = 20
     ) -> list[str]:
+        _validation.validate_channel(channel)
         _validate_autocomplete_query(query, limit, self._limits.max_autocomplete_limit)
         needle = query.strip().casefold().removesuffix(".json")
         if limit == 0 or not needle:
             return []
-        channel_col = "in_beta" if channel == "BETA" else "in_rel"
+        channel_col = _sql.channel_flag_col(channel)
         sql = (
             f"SELECT filename, filename_lower FROM excel_files "
             f"WHERE {channel_col} = 1 AND INSTR(filename_lower, ?) > 0"

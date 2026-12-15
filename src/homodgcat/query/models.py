@@ -296,6 +296,7 @@ class ResolvedSpeakerVariant(Struct, frozen=True, kw_only=True, gc=False):
 class SpeakerLineCount(Struct, frozen=True, kw_only=True, gc=False):
     name: str
     line_count: int
+    is_metadata_fallback: bool = False
 
 
 class SpeakerSummary(Struct, frozen=True, kw_only=True):
@@ -310,6 +311,7 @@ class SpeakerSummary(Struct, frozen=True, kw_only=True):
 class CollectionSpeakerBreakdown(Struct, frozen=True, kw_only=True):
     name: str
     line_count: int
+    is_metadata_fallback: bool = False
     override_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
     title_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
 
@@ -317,6 +319,7 @@ class CollectionSpeakerBreakdown(Struct, frozen=True, kw_only=True):
 class ChangelogSpeakerBreakdown(Struct, frozen=True, kw_only=True):
     name: str
     new_line_count: int
+    is_metadata_fallback: bool = False
     override_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
     title_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
 
@@ -391,6 +394,7 @@ class ConversationContextSecondary(Struct, frozen=True, kw_only=True, gc=False):
 
 
 class ConversationResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     locale: Locale
     secondary_locale: Locale | None = None
     conversation: ConversationView
@@ -449,6 +453,7 @@ class ChapterSummary(Struct, frozen=True, kw_only=True):
     quest_count: int = 0
     conversation_count: int = 0
     line_count: int = 0
+    redacted_line_count: int = 0
 
 
 class ChapterQuestSummary(Struct, frozen=True, kw_only=True):
@@ -464,6 +469,7 @@ class ChapterQuestSummary(Struct, frozen=True, kw_only=True):
     line_count: int = 0
     conversation_count: int = 0
     subtitle_count: int = 0
+    redacted_line_count: int = 0
 
 
 class ActivitySummary(Struct, frozen=True, kw_only=True):
@@ -473,6 +479,7 @@ class ActivitySummary(Struct, frozen=True, kw_only=True):
 
 
 class ChapterResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     locale: Locale
     chapter: ChapterSummary
     quests: list[ChapterQuestSummary] = field(default_factory=list)
@@ -495,9 +502,11 @@ class CollectionSummary(Struct, frozen=True, kw_only=True):
     line_count: int = 0
     conversation_count: int = 0
     subtitle_count: int = 0
+    redacted_line_count: int = 0
 
 
 class CollectionDetail(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     locale: Locale
     collection: CollectionSummary
     is_bounded: bool
@@ -509,6 +518,7 @@ class CollectionDetail(Struct, frozen=True, kw_only=True):
     changelog_new_line_count: int = 0
     changelog_modified_line_count: int = 0
     secondary_changelog_modified_line_count: int = 0
+    changelog_redacted_line_count: int = 0
     is_new_in_changelog: bool = False
     secondary_title: str | None = None
     secondary_desc: str | None = None
@@ -528,6 +538,7 @@ class DialogueBrowseCounts(Struct, frozen=True, kw_only=True, gc=False):
 
 
 class QuestListPage(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     locale: Locale
     total: int
     limit: int | None
@@ -538,6 +549,7 @@ class QuestListPage(Struct, frozen=True, kw_only=True):
 class QuestCollectionContent(
     Struct, frozen=True, kw_only=True, tag="quest", tag_field="content_kind"
 ):
+    channel: Channel = "REL"
     locale: Locale
     secondary_locale: Locale | None = None
     collection_id: str
@@ -550,6 +562,7 @@ class QuestCollectionContent(
 class FlatCollectionContent(
     Struct, frozen=True, kw_only=True, tag="flat", tag_field="content_kind"
 ):
+    channel: Channel = "REL"
     locale: Locale
     secondary_locale: Locale | None = None
     collection_id: str
@@ -561,6 +574,7 @@ BoundedCollectionContent = QuestCollectionContent | FlatCollectionContent
 
 
 class PoolPageResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     locale: Locale
     secondary_locale: Locale | None = None
     collection_id: str
@@ -571,6 +585,7 @@ class PoolPageResponse(Struct, frozen=True, kw_only=True):
 
 
 class PoolWindowResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     collection_id: str
     locale: Locale
     secondary_locale: Locale | None = None
@@ -584,6 +599,7 @@ class PoolWindowResponse(Struct, frozen=True, kw_only=True):
 
 
 class ActivityResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     activity_id: int
     locale: Locale
     title: str = ""
@@ -610,9 +626,11 @@ class QuestTagQuest(Struct, frozen=True, kw_only=True):
     line_count: int = 0
     conversation_count: int = 0
     subtitle_count: int = 0
+    redacted_line_count: int = 0
 
 
 class QuestTagResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     tag: str
     locale: Locale
     quests: list[QuestTagQuest] = field(default_factory=list)
@@ -641,6 +659,7 @@ class DialogueChangelogEntry(Struct, frozen=True, kw_only=True):
     activity_title: str | None = None
     new_line_count: int
     modified_line_count: int
+    redacted_line_count: int = 0
     added_speakers: list[SpeakerLineCount] = field(default_factory=list)
     modified_speakers: list[SpeakerLineCount] = field(default_factory=list)
 
@@ -657,6 +676,7 @@ class ChangelogSpeakerCollection(Struct, frozen=True, kw_only=True):
     is_new_collection: bool = False
     new_line_count: int = 0
     modified_line_count: int = 0
+    redacted_line_count: int = 0
 
 
 class DialogueChangelogSummaryCounts(Struct, frozen=True, kw_only=True, gc=False):
@@ -667,6 +687,7 @@ class DialogueChangelogSummaryCounts(Struct, frozen=True, kw_only=True, gc=False
 
 
 class DialogueChangelogResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
     locale: Locale
     from_version: str | None
     to_version: str | None
