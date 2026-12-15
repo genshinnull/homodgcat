@@ -12,14 +12,12 @@ from litestar_vite import VitePlugin
 from homodgcat.bundle.manifest import read_sqlite_stats
 from homodgcat.bundle.models import SQLITE_FILENAME
 from homodgcat.core.types import Channel
-from homodgcat.query import BundleSearcher, QueryLimits
+from homodgcat.query import BundleSearcher
 from homodgcat.web.cache import QueryCache
 from homodgcat.web.models import ArchiveStats, BundleInfo, PatchSummary, VersionOption
 from homodgcat.web.settings import WebSettings
 
 RUNTIME_STATE_KEY = "web_runtime"
-WEB_EXCEL_WINDOW_LIMIT = 1_000
-WEB_EXCEL_FULL_THRESHOLD = 2_000
 
 
 class WebRuntime:
@@ -92,10 +90,6 @@ def _open_runtime(settings: WebSettings) -> WebRuntime:
         settings.bundle_dir,
         manifest_sha256=settings.manifest_sha256,
         verify_checksums=settings.verify_checksums,
-        limits=QueryLimits(
-            max_excel_limit=WEB_EXCEL_WINDOW_LIMIT,
-            excel_full_threshold=WEB_EXCEL_FULL_THRESHOLD,
-        ),
     )
     try:
         version_rows, counts = read_sqlite_stats(searcher.bundle_dir / SQLITE_FILENAME)

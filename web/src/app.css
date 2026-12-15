@@ -288,9 +288,4 @@
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 48px;
   }
-
-  .deferred-json-chunk {
-    content-visibility: auto;
-    contain-intrinsic-size: auto none auto 360px;
-  }
 }

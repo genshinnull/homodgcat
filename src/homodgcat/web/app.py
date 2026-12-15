@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import html
+import re
 from collections.abc import Callable, Mapping
 from typing import override
 
 from litestar import Litestar, MediaType, Request, Response
+from litestar.config.compression import CompressionConfig
 from litestar.datastructures import MutableScopeHeaders, State
 from litestar.di import Provide
 from litestar.enums import ScopeType
@@ -87,6 +89,38 @@ class RobotsHeaderMiddleware(ASGIMiddleware):
             if message["type"] == "http.response.start":
                 headers = MutableScopeHeaders.from_message(message=message)
                 headers.setdefault("X-Robots-Tag", "noindex, nofollow")
+            await send(message)
+
+        await next_app(scope, receive, send_wrapper)
+
+
+class NormalizeVaryMiddleware(ASGIMiddleware):
+    scopes = (ScopeType.HTTP,)
+
+    @override
+    async def handle(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        next_app: ASGIApp,
+    ) -> None:
+        async def send_wrapper(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableScopeHeaders.from_message(message=message)
+                raw_values = headers.getall("vary", [])
+                if raw_values and (len(raw_values) > 1 or "," in raw_values[0]):
+                    seen: set[str] = set()
+                    deduped: list[str] = []
+                    for raw_val in raw_values:
+                        for part in raw_val.split(","):
+                            token = part.strip()
+                            lowered = token.lower()
+                            if token and lowered not in seen:
+                                seen.add(lowered)
+                                deduped.append(token)
+                    if deduped:
+                        headers["Vary"] = ", ".join(deduped)
             await send(message)
 
         await next_app(scope, receive, send_wrapper)
@@ -281,6 +315,12 @@ def create_app(
         engine=JinjaTemplateEngine,
         engine_callback=_build_jinja_callback(resolved.asset_url),
     )
+    asset_prefix = normalize_robots_asset_prefix(resolved.asset_url)
+    static_binary_exclude = (
+        rf"^{re.escape(asset_prefix)}.*\.(?:png|ico)$"
+        if asset_prefix is not None
+        else r"^/static/.*\.(?:png|ico)$"
+    )
     return Litestar(
         route_handlers=[
             HealthController,
@@ -292,7 +332,20 @@ def create_app(
         dependencies={"runtime": Provide(provide_runtime)},
         exception_handlers={NotFoundException: _build_not_found_handler(resolved.asset_url)},
         lifespan=[build_runtime_lifespan(resolved)],
-        middleware=[RobotsHeaderMiddleware(normalize_robots_asset_prefix(resolved.asset_url))],
+        middleware=[
+            RobotsHeaderMiddleware(asset_prefix),
+            NormalizeVaryMiddleware(),
+        ],
+        compression_config=CompressionConfig(
+            backend="gzip",
+            minimum_size=1024,
+            gzip_compress_level=5,
+            exclude=[
+                r"^/favicon\.ico$",
+                r"^/_internal/excel/",
+                static_binary_exclude,
+            ],
+        ),
         plugins=[vite_plugin, GranianPlugin(static="auto")],
         template_config=template_config,
         openapi_config=None,

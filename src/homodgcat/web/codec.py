@@ -11,7 +11,6 @@ from homodgcat.core.types import (
     Channel,
     CollectionKind,
     ExcelChangeKind,
-    ExcelSearchScope,
     FirstSeenKind,
     Locale,
     QuestFamily,
@@ -53,7 +52,6 @@ DEFAULT_EXCEL_RECORDS_PAGE_SIZE = 25
 MAX_EXCEL_RECORDS_PAGE_SIZE = 50
 DEFAULT_EXCEL_DIFF_PAGE_SIZE = 50
 MAX_EXCEL_DIFF_PAGE_SIZE = 100
-MIN_EXCEL_RAW_QUERY_CHARS = 2
 DEFAULT_POOL_RADIUS = 25
 DEFAULT_KEY_LIMIT = 5
 MAX_EXACT_JSON_CHARS = 16_384
@@ -120,10 +118,6 @@ _DIALOGUE_CL_VIEW_LOOKUP: dict[str, DialogueChangelogSubView] = {
 _EXCEL_VIEW_LOOKUP: dict[str, ExcelViewMode] = {
     "records": "records",
     "json": "json",
-}
-_EXCEL_SCOPE_LOOKUP: dict[str, ExcelSearchScope] = {
-    "text": "text",
-    "raw": "raw",
 }
 _EXCEL_CHANGE_KIND_LOOKUP: dict[str, ExcelChangeKind] = {
     "added": "added",
@@ -896,21 +890,24 @@ def decode_excel_file(
     view: ExcelViewMode = _EXCEL_VIEW_LOOKUP.get(raw_view, "records")
     if raw_view not in _EXCEL_VIEW_LOOKUP:
         errors.append(f"Invalid Excel view: {raw_view!r}")
-    raw_scope = (_first_param(params, "scope") or "text").strip().lower()
-    scope: ExcelSearchScope = _EXCEL_SCOPE_LOOKUP.get(raw_scope, "text")
-    if raw_scope not in _EXCEL_SCOPE_LOOKUP:
-        errors.append(f"Invalid Excel search scope: {raw_scope!r}")
-    q = _parse_bounded_str(_first_param(params, "q"), "q", errors) or ""
-    if view == "records" and scope == "raw" and q and len(q) < MIN_EXCEL_RAW_QUERY_CHARS:
-        errors.append(f"Raw JSON search requires at least {MIN_EXCEL_RAW_QUERY_CHARS} characters")
+    raw_q = _first_param(params, "q")
+    if view == "json":
+        if raw_q is None:
+            q = ""
+        elif len(raw_q) > MAX_SEARCH_QUERY_CHARS:
+            errors.append(f"q cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+            q = ""
+        else:
+            q = raw_q
+    else:
+        q = _parse_bounded_str(raw_q, "q", errors) or ""
+    cs = _parse_bool(_first_param(params, "cs"), "cs", errors)
+    regex = _parse_bool(_first_param(params, "regex"), "regex", errors)
     line = _parse_optional_int(
         _first_param(params, "line"), "line", errors, minimum=1, maximum=_MAX_SQLITE_INT
     )
     raw_record = _parse_bounded_str(_first_param(params, "record"), "record", errors)
     record = raw_record.removeprefix("#").strip() or None if raw_record is not None else None
-    start = _parse_optional_int(
-        _first_param(params, "start"), "start", errors, minimum=1, maximum=_MAX_SQLITE_INT
-    )
     parsed_limit = _parse_optional_int(
         _first_param(params, "limit"),
         "limit",
@@ -929,11 +926,11 @@ def decode_excel_file(
         locale=locale,
         secondary_locale=secondary_locale,
         view=view,
-        scope=scope,
         q=q,
+        cs=cs,
+        regex=regex,
         line=line,
         record=record,
-        start=start,
         page=page,
         limit=limit,
     )

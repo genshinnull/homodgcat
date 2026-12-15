@@ -1171,6 +1171,59 @@ class ExcelService:
             records=records,
         )
 
+    def get_raw_content(self, filename: str, *, channel: Channel = "REL") -> tuple[str, bytes]:
+        _validation.validate_channel(channel, has_beta=self._has_beta)
+        norm_name = normalize_excel_name(filename)
+        sql = (
+            "SELECT efc.content_zstd FROM excel_files ef "
+            "JOIN excel_file_contents efc ON efc.file_id = ef.file_id "
+            "WHERE ef.filename = ? AND efc.channel = ?"
+        )
+        with self._db_conn.acquire() as conn:
+            if not (rows := _sql.query_dicts(conn, sql, (norm_name, channel))):
+                raise KeyError(f"Excel file not found: {norm_name!r} (channel={channel})")
+            return norm_name, exl.decompress_excel_bytes(_as_bytes(rows[0]["content_zstd"]))
+
+    def get_file_annotations(
+        self,
+        filename: str,
+        *,
+        channel: Channel = "REL",
+        locale: Locale = "CHS",
+    ) -> tuple[str, list[int], list[str], dict[str, str]]:
+        self._validate(channel, locale)
+        norm_name = normalize_excel_name(filename)
+        sql = (
+            "SELECT efc.line_hashes_zstd FROM excel_files ef "
+            "JOIN excel_file_contents efc ON efc.file_id = ef.file_id "
+            "WHERE ef.filename = ? AND efc.channel = ?"
+        )
+        with self._db_conn.acquire() as conn:
+            if not (rows := _sql.query_dicts(conn, sql, (norm_name, channel))):
+                raise KeyError(f"Excel file not found: {norm_name!r} (channel={channel})")
+            line_hashes = exl.decode_line_hashes(_as_bytes(rows[0]["line_hashes_zstd"]))
+            if not line_hashes:
+                return norm_name, [], [], {}
+            lines = [line_no for line_no, _ in line_hashes]
+            keys = [text_key for _, text_key in line_hashes]
+            channel_suffix = "beta" if channel == "BETA" else "rel"
+            text_sql = (
+                "SELECT r.text_key, d.text FROM text_records r "
+                "JOIN distinct_texts d ON d.doc_id = r.doc_id "
+                f"WHERE r.text_source = {TEXT_SOURCE_TEXTMAP} AND r.text_key IN ({{ph}}) "
+                f"AND r.locale = ? AND r.in_latest_{channel_suffix} = 1"
+            )
+            texts = {
+                str(text_key): str(text)
+                for text_key, text in _sql.iter_chunked(
+                    conn,
+                    text_sql,
+                    keys,
+                    suffix=(LOCALE_TO_CODE[locale],),
+                )
+            }
+            return norm_name, lines, keys, texts
+
     def autocomplete_files(
         self, query: str, *, channel: Channel = "REL", limit: int | None = 20
     ) -> list[str]:

@@ -1887,25 +1887,9 @@
         "en": "Filter records in this table",
         "zh-Hans": "筛选本表记录"
       },
-      "filterScopeAriaLabel": {
-        "en": "Filter scope",
-        "zh-Hans": "筛选范围"
-      },
-      "scopeText": {
-        "en": "Text",
-        "zh-Hans": "本地化文本"
-      },
-      "scopeRaw": {
-        "en": "Raw JSON",
-        "zh-Hans": "原始 JSON"
-      },
       "filterPlaceholderText": {
         "en": "Search localized text, hash, or exact ID...",
         "zh-Hans": "搜索本地化文本、Hash 或精确 ID…"
-      },
-      "filterPlaceholderRaw": {
-        "en": "Substring in raw JSON (min 2 chars, Enter to run)...",
-        "zh-Hans": "原始 JSON 子串匹配（至少 2 字符，回车执行）…"
       },
       "filterSubmit": {
         "en": "Filter",
@@ -2019,10 +2003,6 @@
         "en": "Copied table name",
         "zh-Hans": "已复制表名"
       },
-      "matchedRawLinesLabel": {
-        "en": "Matched raw JSON lines",
-        "zh-Hans": "命中的原始 JSON 行"
-      },
       "noLocalizedFields": {
         "en": "No localized text fields in this record.",
         "zh-Hans": "该记录不含本地化文本字段。"
@@ -2036,8 +2016,8 @@
         "zh-Hans": "没有匹配的记录"
       },
       "emptyRecordsBody": {
-        "en": "Try another query or switch between Text and Raw JSON scope.",
-        "zh-Hans": "请尝试其他关键词，或在「本地化文本」与「原始 JSON」之间切换。"
+        "en": "Try another text query, or switch to Annotated JSON to search raw keys, enums, and numeric IDs.",
+        "zh-Hans": "请尝试其他关键词，或切换至「注释 JSON」搜索原始字段、枚举与数值 ID。"
       },
       "emptyTableBody": {
         "en": "This table has no top-level JSON records.",
@@ -2059,37 +2039,125 @@
         "en": "Back to page 1",
         "zh-Hans": "返回第 1 页"
       },
-      "jsonWindowRange": {
-        "en": "Lines {start}–{end} of {total}",
-        "zh-Hans": "第 {start}–{end} 行 / 共 {total} 行"
-      },
       "jsonFullLoaded": {
-        "en": "Full file loaded ({total} lines)",
-        "zh-Hans": "已加载完整文件（共 {total} 行）"
-      },
-      "jsonPrevWindow": {
-        "en": "Previous window",
-        "zh-Hans": "上一窗口"
-      },
-      "jsonNextWindow": {
-        "en": "Next window",
-        "zh-Hans": "下一窗口"
-      },
-      "jsonFirstWindow": {
-        "en": "Start",
-        "zh-Hans": "回到开头"
+        "en": "{total} lines",
+        "zh-Hans": "共 {total} 行"
       },
       "jsonAnnotationsToggle": {
         "en": "Annotations",
         "zh-Hans": "文本注释"
       },
-      "jsonCopyWindow": {
-        "en": "Copy window",
-        "zh-Hans": "复制当前窗口"
+      "jsonFindLabel": {
+        "en": "Find in raw JSON",
+        "zh-Hans": "在原始 JSON 中查找"
       },
-      "jsonCopyFull": {
-        "en": "Copy full JSON",
-        "zh-Hans": "复制完整 JSON"
+      "jsonFindPlaceholder": {
+        "en": "Find in JSON (Ctrl/Cmd+F)...",
+        "zh-Hans": "查找 JSON（Ctrl/Cmd+F）…"
+      },
+      "jsonFindClear": {
+        "en": "Clear search",
+        "zh-Hans": "清空查找"
+      },
+      "jsonCaseSensitive": {
+        "en": "Match case",
+        "zh-Hans": "区分大小写"
+      },
+      "jsonRegex": {
+        "en": "Use regular expression",
+        "zh-Hans": "使用正则表达式"
+      },
+      "jsonPrevMatch": {
+        "en": "Previous match (Shift+Enter)",
+        "zh-Hans": "上一个匹配（Shift+Enter）"
+      },
+      "jsonNextMatch": {
+        "en": "Next match (Enter)",
+        "zh-Hans": "下一个匹配（Enter）"
+      },
+      "jsonMatchCounter": {
+        "en": "{current} / {total}",
+        "zh-Hans": "{current} / {total}"
+      },
+      "jsonMatchCounterCapped": {
+        "en": "{current} / {total}+",
+        "zh-Hans": "{current} / {total}+"
+      },
+      "jsonNoMatches": {
+        "en": "No matches",
+        "zh-Hans": "无匹配"
+      },
+      "jsonModeAriaLabel": {
+        "en": "Search display mode",
+        "zh-Hans": "搜索显示模式"
+      },
+      "jsonModeAll": {
+        "en": "All",
+        "zh-Hans": "全部"
+      },
+      "jsonModeRecords": {
+        "en": "Records ({count})",
+        "zh-Hans": "记录（{count}）"
+      },
+      "jsonModeLines": {
+        "en": "Lines ({count})",
+        "zh-Hans": "行（{count}）"
+      },
+      "jsonHiddenLinesGap": {
+        "en": "{count} hidden lines",
+        "zh-Hans": "省略 {count} 行"
+      },
+      "jsonRevealInContext": {
+        "en": "Show in full file",
+        "zh-Hans": "在完整文件中定位"
+      },
+      "jsonExpand": {
+        "en": "Expand",
+        "zh-Hans": "全屏"
+      },
+      "jsonExitExpand": {
+        "en": "Exit full view",
+        "zh-Hans": "退出全屏"
+      },
+      "jsonLoadingContent": {
+        "en": "Loading JSON file...",
+        "zh-Hans": "正在加载 JSON 文件…"
+      },
+      "jsonLoadingAnnotations": {
+        "en": "Loading annotations...",
+        "zh-Hans": "正在加载注释…"
+      },
+      "jsonLoadingLocale": {
+        "en": "Loading {locale}...",
+        "zh-Hans": "正在加载 {locale}…"
+      },
+      "jsonLoadError": {
+        "en": "Failed to load JSON file.",
+        "zh-Hans": "加载 JSON 文件失败。"
+      },
+      "jsonAnnotationsError": {
+        "en": "Failed to load localized annotations.",
+        "zh-Hans": "加载本地化注释失败。"
+      },
+      "jsonRetry": {
+        "en": "Retry",
+        "zh-Hans": "重试"
+      },
+      "jsonRecordNotFound": {
+        "en": "Record #{record} not found in {filename}",
+        "zh-Hans": "在 {filename} 中未找到记录 #{record}"
+      },
+      "jsonEmptyFilterTitle": {
+        "en": "No matching lines",
+        "zh-Hans": "没有匹配的行"
+      },
+      "jsonEmptyFilterBody": {
+        "en": "Try another search query or adjust case sensitivity / regex.",
+        "zh-Hans": "请尝试其他关键词，或调整大小写 / 正则选项。"
+      },
+      "jsonDialogLabel": {
+        "en": "{filename} — Annotated JSON",
+        "zh-Hans": "{filename} — 注释 JSON"
       },
       "jsonOpenHashHistory": {
         "en": "Open history for hash {hash}",

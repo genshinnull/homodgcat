@@ -13,7 +13,6 @@ from homodgcat.core.types import (
     Channel,
     CollectionKind,
     ExcelChangeKind,
-    ExcelSearchScope,
     FirstSeenKind,
     Locale,
     QuestFamily,
@@ -474,16 +473,58 @@ class ExcelIndexPageProps(msgspec.Struct, frozen=True, kw_only=True):
     data: ExcelFileListResponse
 
 
+class ExcelFileMeta(msgspec.Struct, frozen=True, kw_only=True):
+    filename: str
+    channel: Channel
+    locale: Locale
+    secondary_locale: Locale | None = None
+    first_seen: str | None = None
+    total_lines: int
+    hash_count: int = 0
+    record_count: int = 0
+    byte_size: int = 0
+    diff: ExcelDiffCounts | None = None
+
+    @classmethod
+    def from_file_response(
+        cls,
+        resp: ExcelFileResponse,
+        *,
+        secondary_locale: Locale | None = None,
+    ) -> ExcelFileMeta:
+        return cls(
+            filename=resp.filename,
+            channel=resp.channel,
+            locale=resp.locale,
+            secondary_locale=secondary_locale,
+            first_seen=resp.first_seen,
+            total_lines=resp.total_lines,
+            hash_count=resp.hash_count,
+            record_count=resp.record_count,
+            byte_size=resp.byte_size,
+            diff=resp.diff,
+        )
+
+
+class ExcelFileAnnotationsResponse(msgspec.Struct, frozen=True, kw_only=True):
+    filename: str
+    channel: Channel
+    locale: Locale
+    lines: list[int]
+    keys: list[str]
+    texts: dict[str, str]
+
+
 class ExcelFileQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     channel: Channel
     locale: Locale
     secondary_locale: Locale | None
     view: ExcelViewMode
-    scope: ExcelSearchScope
     q: str
+    cs: bool
+    regex: bool
     line: int | None
     record: str | None
-    start: int | None
     page: int
     limit: int
 
@@ -495,7 +536,7 @@ class ExcelFilePageProps(msgspec.Struct, frozen=True, kw_only=True):
     filename: str
     state: ExcelFileQueryState
     records_data: ExcelRecordsResponse | None
-    file_data: ExcelFileResponse | None
+    file_meta: ExcelFileMeta | None
     error: str | None
 
 
@@ -517,7 +558,7 @@ class ExcelDiffPageProps(msgspec.Struct, frozen=True, kw_only=True):
     filename: str
     state: ExcelDiffQueryState
     diff: ExcelDiffResponse | None
-    file_meta: ExcelFileResponse
+    file_meta: ExcelFileMeta
     counterpart_diff: ExcelDiffCounts | None
     error: str | None
 
@@ -542,7 +583,9 @@ WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     ExcelChangelogQueryState,
     ExcelDiffPageProps,
     ExcelDiffQueryState,
+    ExcelFileAnnotationsResponse,
     ExcelFileAutocompleteResponse,
+    ExcelFileMeta,
     ExcelFilePageProps,
     ExcelFileQueryState,
     ExcelIndexPageProps,

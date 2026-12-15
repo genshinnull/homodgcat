@@ -19,6 +19,7 @@ from homodgcat.bundle.manifest import compute_file_sha256, read_sqlite_stats
 from homodgcat.bundle.models import MANIFEST_FILENAME, SQLITE_FILENAME, Manifest
 from homodgcat.cli import main as cli_group
 from homodgcat.config.loader import load_manifest_pin
+from homodgcat.core.tokenize import MAX_SEARCH_QUERY_CHARS
 from homodgcat.query import (
     AddedChange,
     BundleSearcher,
@@ -750,6 +751,43 @@ async def test_query_cache_singleflight_coalescing_and_concurrency_cap() -> None
     assert follower_out in (["first"], ["second"])
     assert handoff_calls >= 1
 
+    uncached_started = threading.Event()
+    uncached_release = threading.Event()
+    uncached_calls = 0
+
+    def _uncached_load() -> str:
+        nonlocal uncached_calls
+        uncached_calls += 1
+        uncached_started.set()
+        uncached_release.wait(timeout=2.0)
+        return f"uncached-{uncached_calls}"
+
+    uncached_results: list[str] = []
+    size_before = cache.stats().size
+    coalesced_before = cache.stats().coalesced
+
+    async def _uncached_worker() -> None:
+        uncached_results.append(await cache.run_uncached("uncached-key", _uncached_load))
+
+    async def _uncached_unblock() -> None:
+        await anyio.to_thread.run_sync(uncached_started.wait, 2.0)
+        await anyio.sleep(0.02)
+        uncached_release.set()
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_uncached_worker)
+        tg.start_soon(_uncached_worker)
+        tg.start_soon(_uncached_worker)
+        tg.start_soon(_uncached_unblock)
+
+    assert uncached_results == ["uncached-1", "uncached-1", "uncached-1"]
+    assert uncached_calls == 1
+    assert cache.stats().size == size_before
+    assert cache.stats().coalesced >= coalesced_before + 2
+    assert await cache.run_uncached("uncached-key", _uncached_load) == "uncached-2"
+    assert uncached_calls == 2
+    assert cache.stats().size == size_before
+
 
 def test_text_search_codec_round_trip_and_validation() -> None:
     limits = QueryLimits()
@@ -1186,7 +1224,7 @@ async def test_robots_txt_noscript_and_robots_headers(
     async with AsyncTestClient(app=app) as client:
         robots = await client.get("/robots.txt")
         assert robots.status_code == 200
-        assert robots.headers["content-type"].startswith("text/plain")
+        assert robots.headers["content-type"] == "text/plain; charset=utf-8"
         assert robots.headers["cache-control"] == "public, max-age=86400"
         assert "x-robots-tag" not in robots.headers
         assert "optimized for human browsing only" in robots.text
@@ -1663,11 +1701,11 @@ def test_excel_codecs_validation() -> None:
             "locale": "EN",
             "secondary": "1",
             "view": "json",
-            "scope": "raw",
             "q": "ab",
+            "cs": "1",
+            "regex": "1",
             "line": "12",
             "record": "#42",
-            "start": "10",
             "page": "2",
             "limit": "50",
         },
@@ -1678,18 +1716,40 @@ def test_excel_codecs_validation() -> None:
     assert file_state.locale == "EN"
     assert file_state.secondary_locale == "CHS"
     assert file_state.view == "json"
-    assert file_state.scope == "raw"
+    assert file_state.q == "ab"
+    assert file_state.cs is True
+    assert file_state.regex is True
     assert file_state.record == "42"
     assert file_state.line == 12
-    assert file_state.start == 10
     assert file_state.page == 2
     assert file_state.limit == 50
 
-    _, raw_short_err = decode_excel_file({"scope": "raw", "q": "a"}, has_beta=True)
-    assert raw_short_err is not None and "at least 2" in raw_short_err
+    _, bad_cs_err = decode_excel_file({"view": "json", "cs": "bogus"}, has_beta=True)
+    assert bad_cs_err is not None
 
     _, bad_view_err = decode_excel_file({"view": "bogus"}, has_beta=True)
     assert bad_view_err is not None
+
+    ws_json_state, ws_json_err = decode_excel_file(
+        {"view": "json", "q": '  ": '},
+        has_beta=True,
+    )
+    assert ws_json_err is None
+    assert ws_json_state.q == '  ": '
+
+    ws_rec_state, ws_rec_err = decode_excel_file(
+        {"view": "records", "q": "  ab  "},
+        has_beta=True,
+    )
+    assert ws_rec_err is None
+    assert ws_rec_state.q == "ab"
+
+    long_json_state, long_json_err = decode_excel_file(
+        {"view": "json", "q": "x" * (MAX_SEARCH_QUERY_CHARS + 1)},
+        has_beta=True,
+    )
+    assert long_json_err is not None
+    assert long_json_state.q == ""
 
     diff_state, diff_err = decode_excel_diff(
         {
@@ -1730,9 +1790,17 @@ async def test_excel_pages_and_changelog(
     pin = compute_file_sha256(bundle_dir / MANIFEST_FILENAME)
     app = _build_test_app(bundle_dir, tmp_path)
     async with AsyncTestClient(app=app) as client:
-        idx_resp = await client.get("/excel", headers={"X-Inertia": "true"})
+        idx_resp = await client.get(
+            "/excel",
+            headers={"X-Inertia": "true", "Accept-Encoding": "gzip"},
+        )
         assert idx_resp.status_code == 200
         assert idx_resp.headers.get("x-robots-tag") == "noindex, nofollow"
+        assert len(idx_resp.content) >= 1024
+        assert idx_resp.headers.get("content-encoding") == "gzip"
+        vary_tokens = [tok.strip().lower() for tok in idx_resp.headers["vary"].split(",")]
+        assert len(vary_tokens) == len(set(vary_tokens))
+        assert "accept-encoding" in vary_tokens
         idx_body = idx_resp.json()
         assert idx_body["component"] == "ExcelIndex"
         assert "patch_summary" not in idx_body["props"]
@@ -1764,21 +1832,109 @@ async def test_excel_pages_and_changelog(
         assert rec_props["filename"] == sample_file
         assert "patch_summary" not in rec_props
         assert rec_props["records_data"] is not None
-        assert rec_props["file_data"] is None
+        assert rec_props["file_meta"] is None
         assert rec_props["error"] is None
         assert rec_props["records_data"]["secondary_locale"] == "EN"
 
         json_resp = await client.get(
             f"/excel/{sample_file}",
-            params={"view": "json", "line": "2"},
+            params={"view": "json", "line": "2", "q": "id", "cs": "1", "regex": "1"},
             headers={"X-Inertia": "true"},
         )
         assert json_resp.status_code == 200
         json_props = json_resp.json()["props"]
         assert "patch_summary" not in json_props
-        assert json_props["file_data"] is not None
+        assert json_props["file_meta"] is not None
         assert json_props["records_data"] is None
-        assert json_props["file_data"]["highlight_line"] == 2
+        assert json_props["file_meta"]["filename"] == sample_file
+        assert json_props["file_meta"]["total_lines"] > 0
+        assert "content" not in json_props["file_meta"]
+        assert "annotations" not in json_props["file_meta"]
+        assert json_props["state"]["line"] == 2
+        assert json_props["state"]["q"] == "id"
+        assert json_props["state"]["cs"] is True
+        assert json_props["state"]["regex"] is True
+
+        short_sha = pin[:8]
+        cache_before = (await client.get("/health")).json()["cache_size"]
+        content_resp = await client.get(
+            "/_internal/excel/content",
+            params={"file": f"{sample_file}.json", "channel": "REL", "v": short_sha},
+            headers={"Accept-Encoding": "gzip"},
+        )
+        assert content_resp.status_code == 200
+        assert content_resp.headers["content-type"] == "text/plain; charset=utf-8"
+        assert "immutable" in content_resp.headers["cache-control"]
+        assert content_resp.headers["vary"] == "Accept-Encoding"
+        assert content_resp.text.lstrip().startswith(("[", "{"))
+
+        content_no_gzip = await client.get(
+            "/_internal/excel/content",
+            params={"file": sample_file, "v": short_sha},
+            headers={"Accept-Encoding": "gzip;q=0"},
+        )
+        assert content_no_gzip.status_code == 200
+        assert content_no_gzip.headers.get("content-encoding") is None
+        assert content_no_gzip.headers["vary"] == "Accept-Encoding"
+
+        content_unversioned = await client.get(
+            "/_internal/excel/content",
+            params={"file": sample_file},
+        )
+        assert content_unversioned.status_code == 200
+        assert content_unversioned.headers["cache-control"] == "no-store"
+
+        ann_resp = await client.get(
+            "/_internal/excel/annotations",
+            params={"file": sample_file, "channel": "REL", "locale": "CHS", "v": short_sha},
+            headers={"Accept-Encoding": "gzip"},
+        )
+        assert ann_resp.status_code == 200
+        assert ann_resp.headers["content-type"] == "application/json"
+        assert "immutable" in ann_resp.headers["cache-control"]
+        assert ann_resp.headers["vary"] == "Accept-Encoding"
+        ann_body = ann_resp.json()
+        assert ann_body["filename"] == sample_file
+        assert ann_body["channel"] == "REL"
+        assert ann_body["locale"] == "CHS"
+        assert len(ann_body["lines"]) == len(ann_body["keys"])
+        assert isinstance(ann_body["texts"], dict)
+
+        ann_unversioned = await client.get(
+            "/_internal/excel/annotations",
+            params={"file": sample_file, "locale": "EN"},
+        )
+        assert ann_unversioned.status_code == 200
+        assert ann_unversioned.headers["cache-control"] == "no-store"
+        assert ann_unversioned.json()["locale"] == "EN"
+
+        cache_after = (await client.get("/health")).json()["cache_size"]
+        assert cache_after == cache_before
+
+        assert (
+            await client.get(
+                "/_internal/excel/content",
+                params={"file": "NoSuchExcelConfigData"},
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                "/_internal/excel/content",
+                params={"file": "   "},
+            )
+        ).status_code == 400
+        assert (
+            await client.get(
+                "/_internal/excel/annotations",
+                params={"file": "NoSuchExcelConfigData", "locale": "CHS"},
+            )
+        ).status_code == 404
+        assert (
+            await client.get(
+                "/_internal/excel/annotations",
+                params={"file": sample_file, "locale": "BOGUS"},
+            )
+        ).status_code == 400
 
         bad_rec_resp = await client.get(
             f"/excel/{sample_file}",
@@ -1790,14 +1946,14 @@ async def test_excel_pages_and_changelog(
         assert bad_rec_props["error"] is not None
         assert bad_rec_props["records_data"] is not None
 
-        bad_raw_resp = await client.get(
+        bad_view_resp = await client.get(
             f"/excel/{sample_file}",
-            params={"scope": "raw", "q": "a"},
+            params={"view": "bogus"},
             headers={"X-Inertia": "true"},
         )
-        assert bad_raw_resp.status_code == 200
-        assert bad_raw_resp.json()["props"]["error"] is not None
-        assert bad_raw_resp.json()["props"]["records_data"] is not None
+        assert bad_view_resp.status_code == 200
+        assert bad_view_resp.json()["props"]["error"] is not None
+        assert bad_view_resp.json()["props"]["records_data"] is not None
 
         missing_excel_inertia = await client.get(
             "/excel/NoSuchExcelConfigData",
@@ -1814,7 +1970,6 @@ async def test_excel_pages_and_changelog(
         assert (await client.get(f"/dialogue/chapters/{(1 << 63) + 7}")).status_code == 404
         assert (await client.get(f"/dialogue/activities/{(1 << 63) + 7}")).status_code == 404
 
-        short_sha = pin[:8]
         inertia_version = rec_resp.headers.get("x-inertia-version") or ""
         assert short_sha in inertia_version
         stale_version_resp = await client.get(
@@ -1853,6 +2008,8 @@ async def test_excel_pages_and_changelog(
         assert "file_exists" not in diff_props["diff"]
         assert diff_props["file_meta"]["filename"] == diff_file
         assert diff_props["file_meta"]["diff"] == diff_props["diff"]["counts"]
+        assert "content" not in diff_props["file_meta"]
+        assert "annotations" not in diff_props["file_meta"]
         assert diff_props["counterpart_diff"] is None
         assert diff_props["diff"]["secondary_locale"] == "EN"
         assert diff_props["error"] is None
@@ -1927,3 +2084,112 @@ async def test_excel_pages_and_changelog(
         )
         assert decoded_bad.error is not None
         assert decoded_bad.state.exact is None
+
+
+@pytest.mark.anyio
+async def test_compression_excludes_and_excel_worker_gzip(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_dir, _manifest = compiled_bundle_rel_beta
+    web_root, assets_dir = _make_stub_web_env(tmp_path)
+    large_ico = b"\x00\x00\x01\x00" + b"I" * 2048
+    large_png = b"\x89PNG\r\n\x1a\n" + b"P" * 2048
+    (web_root / "public" / "favicon.ico").write_bytes(large_ico)
+    (assets_dir / "favicon.ico").write_bytes(large_ico)
+    (assets_dir / "favicon.png").write_bytes(large_png)
+    settings = WebSettings(
+        bundle_dir=bundle_dir,
+        web_root=web_root,
+        bundle_output_dir=assets_dir,
+        dev_mode=False,
+        debug=False,
+        log_json=False,
+        cache_max_entries=16,
+    )
+    app = create_app(settings=settings, enable_vite=True)
+    short_sha = compute_file_sha256(bundle_dir / MANIFEST_FILENAME)[:8]
+    large_json = (
+        "[\n" + ",\n".join(f'  {{"id": {i}, "label": "row_{i:04d}"}}' for i in range(80)) + "\n]"
+    ).encode("utf-8")
+    large_lines = list(range(2, 162, 2))
+    large_keys = [str(100_000 + i) for i in range(80)]
+    large_texts = {k: f"Localized text entry {k} with enough bytes to compress" for k in large_keys}
+
+    async with AsyncTestClient(app=app) as client:
+        ico_resp = await client.get("/favicon.ico", headers={"Accept-Encoding": "gzip"})
+        assert ico_resp.status_code == 200
+        assert ico_resp.headers.get("content-encoding") is None
+        assert ico_resp.content == large_ico
+
+        png_resp = await client.get("/static/favicon.png", headers={"Accept-Encoding": "gzip"})
+        assert png_resp.status_code == 200
+        assert png_resp.headers.get("content-encoding") is None
+        assert png_resp.content == large_png
+
+        runtime = app.state.web_runtime
+        monkeypatch.setattr(
+            runtime.searcher.excel,
+            "get_raw_content",
+            lambda *_args, **_kwargs: ("SyntheticLargeConfigData", large_json),
+        )
+        monkeypatch.setattr(
+            runtime.searcher.excel,
+            "get_file_annotations",
+            lambda *_args, **_kwargs: (
+                "SyntheticLargeConfigData",
+                large_lines,
+                large_keys,
+                large_texts,
+            ),
+        )
+
+        content_gz = await client.get(
+            "/_internal/excel/content",
+            params={"file": "SyntheticLargeConfigData", "v": short_sha},
+            headers={"Accept-Encoding": "gzip, br"},
+        )
+        assert content_gz.status_code == 200
+        assert content_gz.headers["content-encoding"] == "gzip"
+        assert content_gz.headers["content-type"] == "text/plain; charset=utf-8"
+        assert content_gz.headers["vary"] == "Accept-Encoding"
+        assert content_gz.content == large_json
+
+        content_plain = await client.get(
+            "/_internal/excel/content",
+            params={"file": "SyntheticLargeConfigData", "v": short_sha},
+            headers={"Accept-Encoding": "identity"},
+        )
+        assert content_plain.status_code == 200
+        assert content_plain.headers.get("content-encoding") is None
+        assert content_plain.headers["vary"] == "Accept-Encoding"
+        assert content_plain.content == large_json
+
+        ann_gz = await client.get(
+            "/_internal/excel/annotations",
+            params={"file": "SyntheticLargeConfigData", "locale": "CHS", "v": short_sha},
+            headers={"Accept-Encoding": "gzip"},
+        )
+        assert ann_gz.status_code == 200
+        assert ann_gz.headers["content-encoding"] == "gzip"
+        assert ann_gz.headers["content-type"] == "application/json"
+        assert ann_gz.headers["vary"] == "Accept-Encoding"
+        assert ann_gz.json()["texts"] == large_texts
+
+        monkeypatch.setattr(
+            runtime.searcher.excel,
+            "autocomplete_files",
+            lambda *_args, **_kwargs: [
+                f"LongTableNameForCompressionTest{i:03d}ExcelConfigData" for i in range(40)
+            ],
+        )
+        ac_gz = await client.get(
+            "/_internal/autocomplete/excel-files",
+            params={"q": "Long", "v": short_sha},
+            headers={"Accept-Encoding": "gzip"},
+        )
+        assert ac_gz.status_code == 200
+        assert ac_gz.headers["content-encoding"] == "gzip"
+        assert ac_gz.headers["vary"] == "Accept-Encoding"
+        assert len(ac_gz.json()["items"]) == 40

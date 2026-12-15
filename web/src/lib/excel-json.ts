@@ -99,6 +99,74 @@ export function shouldInlineAnnotation(
   return primaryLen <= MAX_INLINE_SINGLE_LENGTH;
 }
 
+export interface LineMatchSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly active: boolean;
+}
+
+export interface HighlightedSegment {
+  readonly text: string;
+  readonly hit: boolean;
+  readonly active: boolean;
+}
+
+export function splitTokenWithHighlights(
+  token: string,
+  tokenStartCol: number,
+  matches: readonly LineMatchSpan[],
+): readonly HighlightedSegment[] {
+  if (token.length === 0 || matches.length === 0) {
+    return [{ text: token, hit: false, active: false }];
+  }
+  const tokenEndCol = tokenStartCol + token.length;
+  let hasOverlap = false;
+  for (const m of matches) {
+    if (m.end > tokenStartCol && m.start < tokenEndCol) {
+      hasOverlap = true;
+      break;
+    }
+  }
+  if (!hasOverlap) {
+    return [{ text: token, hit: false, active: false }];
+  }
+  const out: HighlightedSegment[] = [];
+  let cursor = tokenStartCol;
+  for (const m of matches) {
+    if (m.end <= cursor) {
+      continue;
+    }
+    if (m.start >= tokenEndCol) {
+      break;
+    }
+    const segStart = Math.max(cursor, m.start);
+    const segEnd = Math.min(tokenEndCol, m.end);
+    if (segStart > cursor) {
+      out.push({
+        text: token.slice(cursor - tokenStartCol, segStart - tokenStartCol),
+        hit: false,
+        active: false,
+      });
+    }
+    if (segEnd > segStart) {
+      out.push({
+        text: token.slice(segStart - tokenStartCol, segEnd - tokenStartCol),
+        hit: true,
+        active: m.active,
+      });
+      cursor = segEnd;
+    }
+  }
+  if (cursor < tokenEndCol) {
+    out.push({
+      text: token.slice(cursor - tokenStartCol),
+      hit: false,
+      active: false,
+    });
+  }
+  return out;
+}
+
 export function reconstructTextFromDiffBlocks(
   blocks: readonly ExcelDiffBlock[],
   side: "new" | "old" = "new",

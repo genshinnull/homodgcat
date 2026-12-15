@@ -4,6 +4,7 @@ import {
   parseCanonicalJsonLine,
   reconstructTextFromDiffBlocks,
   shouldInlineAnnotation,
+  splitTokenWithHighlights,
 } from "@/lib/excel-json.ts";
 
 describe("excel-json", () => {
@@ -96,5 +97,25 @@ describe("excel-json", () => {
     ];
     expect(reconstructTextFromDiffBlocks(blocks, "new")).toBe("Line 1\nATK +15%\nAdded line");
     expect(reconstructTextFromDiffBlocks(blocks, "old")).toBe("Line 1\nATK +10%\nRemoved line");
+  });
+
+  it("splits syntax tokens against line-level match spans preserving active state", () => {
+    const spans = [
+      { start: 6, end: 10, active: false },
+      { start: 18, end: 24, active: true },
+    ];
+    expect(splitTokenWithHighlights('"nameTextMapHash"', 4, spans)).toEqual([
+      { text: '"n', hit: false, active: false },
+      { text: "ameT", hit: true, active: false },
+      { text: "extMapHa", hit: false, active: false },
+      { text: 'sh"', hit: true, active: true },
+    ]);
+    expect(splitTokenWithHighlights("2361005188", 23, spans)).toEqual([
+      { text: "2", hit: true, active: true },
+      { text: "361005188", hit: false, active: false },
+    ]);
+    expect(splitTokenWithHighlights(",", 33, spans)).toEqual([
+      { text: ",", hit: false, active: false },
+    ]);
   });
 });

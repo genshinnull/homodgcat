@@ -22,22 +22,30 @@ describe("excel-url", () => {
         channel: "BETA",
         locale: "EN",
         secondaryLocale: "CHS",
-        scope: "raw",
-        q: "ITEM_USE",
+        q: "Seed",
         page: 2,
         limit: 50,
       }),
     ).toBe(
-      "/excel/MaterialExcelConfigData?channel=BETA&locale=EN&secondary=1&scope=raw&q=ITEM_USE&page=2&limit=50",
+      "/excel/MaterialExcelConfigData?channel=BETA&locale=EN&secondary=1&q=Seed&page=2&limit=50",
     );
 
     expect(
       buildExcelFileUrl("MaterialExcelConfigData", {
         view: "json",
-        start: 1001,
+        q: "ITEM_USE",
+        cs: true,
+        regex: true,
         line: 1200,
       }),
-    ).toBe("/excel/MaterialExcelConfigData?view=json&start=1001&line=1200");
+    ).toBe("/excel/MaterialExcelConfigData?view=json&q=ITEM_USE&cs=1&regex=1&line=1200");
+
+    expect(
+      buildExcelFileUrl("MaterialExcelConfigData", {
+        view: "json",
+        record: "#220033",
+      }),
+    ).toBe("/excel/MaterialExcelConfigData?view=json&record=220033");
 
     expect(
       buildExcelDiffUrl("MaterialExcelConfigData", {

@@ -1847,7 +1847,23 @@ def test_excel_browser_localization_jump_windowing_diff_and_search(
     fx.assert_raises(ValueError, gd, _XL, locale="CHS", secondary_locale="CHS")
     mod_only = gd(_XL, change_kind="modified")
     assert mod_only.records and all(r.change_kind == "modified" for r in mod_only.records)
-    for call in (lambda: gf("NoSuchExcelConfigData"), lambda: gd("NoSuchExcelConfigData")):
+    raw_name, raw_bytes = excel_svc.get_raw_content(f"{_XL}.json")
+    assert raw_name == _XL and raw_bytes.decode("utf-8") == full.content
+    ann_name, ann_lines, ann_keys, ann_texts = excel_svc.get_file_annotations(
+        f"{_XL}.json", locale="CHS"
+    )
+    assert ann_name == _XL
+    assert ann_lines == [a.line for a in full.annotations]
+    assert ann_keys == [a.text_key for a in full.annotations]
+    assert ann_texts[key_item.text_key] == "新版蒙德诗歌"
+    _, _, _, en_ann_texts = excel_svc.get_file_annotations(_XL, locale="EN")
+    assert en_ann_texts[key_item.text_key] == "New Mondstadt ballad"
+    for call in (
+        lambda: gf("NoSuchExcelConfigData"),
+        lambda: gd("NoSuchExcelConfigData"),
+        lambda: excel_svc.get_raw_content("NoSuchExcelConfigData"),
+        lambda: excel_svc.get_file_annotations("NoSuchExcelConfigData"),
+    ):
         fx.assert_raises(KeyError, call)
 
 

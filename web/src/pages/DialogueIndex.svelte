@@ -33,6 +33,7 @@
     type QuestFamily,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { replaceInertiaUrlState } from "@/lib/inertia-history.ts";
   import type { Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -180,31 +181,13 @@
       arc: selectedChapterFamily === "AQ" ? selectedArc : null,
       q: localFilter,
     });
-    if (`${window.location.pathname}${window.location.search}` === nextUrl) {
-      return;
-    }
-    const prev = window.history.state as Record<string, unknown> | null;
-    const nextHistoryState =
-      prev !== null && typeof prev === "object"
-        ? {
-            ...prev,
-            url: nextUrl,
-            props:
-              prev.props !== null && typeof prev.props === "object"
-                ? {
-                    ...(prev.props as Record<string, unknown>),
-                    state: {
-                      ...queryState,
-                      quest_family: selectedChapterFamily,
-                      chapter_style: selectedChapterFamily === "LQ" ? selectedStyle : null,
-                      arc: selectedChapterFamily === "AQ" ? selectedArc : null,
-                      q: localFilter.trim(),
-                    },
-                  }
-                : prev.props,
-          }
-        : prev;
-    window.history.replaceState(nextHistoryState, "", nextUrl);
+    replaceInertiaUrlState(nextUrl, {
+      ...queryState,
+      quest_family: selectedChapterFamily,
+      chapter_style: selectedChapterFamily === "LQ" ? selectedStyle : null,
+      arc: selectedChapterFamily === "AQ" ? selectedArc : null,
+      q: localFilter.trim(),
+    });
   }
 
   function switchLocale(next: Locale): void {

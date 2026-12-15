@@ -24,7 +24,7 @@
     SecondaryText,
   } from "@/generated/types";
   import { parseCanonicalJsonLine } from "@/lib/excel-json.ts";
-  import { buildExcelFileUrl, parseJumpInput, type ExcelSearchScope } from "@/lib/excel-url.ts";
+  import { buildExcelFileUrl, parseJumpInput } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -39,7 +39,6 @@
   let { filename, state: queryState, data, error, onOpenHistory }: Props = $props();
 
   let filterInput = $derived(queryState.q);
-  let filterScope = $derived<ExcelSearchScope>(queryState.scope);
   let jumpInput = $derived(
     queryState.record !== null
       ? `#${queryState.record}`
@@ -124,30 +123,6 @@
         locale: queryState.locale,
         secondaryLocale: queryState.secondary_locale,
         view: "records",
-        scope: filterScope,
-        q: cleaned,
-        page: 1,
-        limit: queryState.limit,
-      }),
-    );
-  }
-
-  function handleScopeSelect(nextScope: ExcelSearchScope): void {
-    filterScope = nextScope;
-    const cleaned = filterInput.trim();
-    if (cleaned.length === 0) {
-      return;
-    }
-    if (nextScope === "raw" && cleaned.length < 2) {
-      return;
-    }
-    router.get(
-      buildExcelFileUrl(filename, {
-        channel: queryState.channel,
-        locale: queryState.locale,
-        secondaryLocale: queryState.secondary_locale,
-        view: "records",
-        scope: nextScope,
         q: cleaned,
         page: 1,
         limit: queryState.limit,
@@ -197,7 +172,6 @@
         locale: queryState.locale,
         secondaryLocale: queryState.secondary_locale,
         view: "records",
-        scope: queryState.scope,
         q: queryState.q,
         line: queryState.line,
         record: queryState.record,
@@ -213,7 +187,6 @@
       locale: queryState.locale,
       secondaryLocale: queryState.secondary_locale,
       view: "records",
-      scope: queryState.scope,
       q: queryState.q,
       page: targetPage,
       limit: queryState.limit,
@@ -302,47 +275,12 @@
     <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
       <search class="min-w-0 flex-1">
         <form onsubmit={submitFilter} class="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div
-            role="group"
-            aria-label={t.excel.file.filterScopeAriaLabel}
-            class="inline-flex shrink-0 items-center gap-0.5 self-start rounded-lg border border-border bg-surface-subtle p-0.5 sm:self-auto"
-          >
-            <button
-              type="button"
-              aria-pressed={filterScope === "text"}
-              onclick={() => handleScopeSelect("text")}
-              class={cn(
-                "inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                filterScope === "text"
-                  ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              {t.excel.file.scopeText}
-            </button>
-            <button
-              type="button"
-              aria-pressed={filterScope === "raw"}
-              onclick={() => handleScopeSelect("raw")}
-              class={cn(
-                "inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                filterScope === "raw"
-                  ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              {t.excel.file.scopeRaw}
-            </button>
-          </div>
-
           <div class="relative flex min-w-0 flex-1 items-center">
             <Input
               type="search"
               bind:value={filterInput}
               aria-label={t.excel.file.filterLabel}
-              placeholder={filterScope === "raw"
-                ? t.excel.file.filterPlaceholderRaw
-                : t.excel.file.filterPlaceholderText}
+              placeholder={t.excel.file.filterPlaceholderText}
               enterkeyhint="search"
               class="min-w-0 flex-1"
             />
@@ -511,7 +449,6 @@
         {@const textFields = rec.text_fields ?? []}
         {@const hasTargetField =
           isTargetRecord && textFields.some((fld) => data.highlight_line === fld.line)}
-        {@const matchedRawLines = rec.matched_raw_lines ?? []}
         {@const rawKey = `raw-${rec.record_index}-${rec.start_line}`}
         {@const isRawOpen = Boolean(expandedRawJson[rawKey])}
         {@const jsonCopyKey = `raw-json:${rec.record_index}`}
@@ -592,30 +529,6 @@
               </Link>
             </div>
           </div>
-
-          {#if matchedRawLines.length > 0}
-            <div
-              class="flex flex-col gap-1 border-b border-border-subtle bg-mark/25 px-4 py-2 text-xs"
-            >
-              <span class="font-medium text-muted-foreground">
-                {t.excel.file.matchedRawLinesLabel}
-              </span>
-              <div class="flex flex-col gap-1">
-                {#each matchedRawLines as hit (`hit-${rec.record_index}-${hit.line}`)}
-                  <div class="flex items-baseline gap-2 font-mono">
-                    <Link
-                      href={buildJsonLineHref(hit.line)}
-                      prefetch
-                      class="shrink-0 text-primary hover:underline"
-                    >
-                      L{hit.line}
-                    </Link>
-                    <code lang="en" class="min-w-0 break-all text-foreground">{hit.content}</code>
-                  </div>
-                {/each}
-              </div>
-            </div>
-          {/if}
 
           <div class="flex flex-col divide-y divide-border-subtle">
             {#if textFields.length === 0}

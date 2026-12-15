@@ -2,7 +2,6 @@ import type { ExcelRef } from "@/generated/types";
 import type { Channel, Locale } from "@/lib/search-url.ts";
 
 type ExcelViewMode = "records" | "json";
-export type ExcelSearchScope = "text" | "raw";
 export type ExcelChangeKind = "added" | "modified" | "removed";
 
 const DEFAULT_EXCEL_RECORDS_LIMIT = 25;
@@ -19,11 +18,11 @@ interface ExcelFileUrlParams {
   readonly locale?: Locale;
   readonly secondaryLocale?: Locale | null;
   readonly view?: ExcelViewMode;
-  readonly scope?: ExcelSearchScope;
   readonly q?: string;
+  readonly cs?: boolean;
+  readonly regex?: boolean;
   readonly line?: number | null;
   readonly record?: string | null;
-  readonly start?: number | null;
   readonly page?: number;
   readonly limit?: number;
 }
@@ -85,12 +84,7 @@ export function buildExcelFileUrl(filename: string, params: ExcelFileUrlParams =
   if (view === "records") {
     const trimmedQ = params.q?.trim() ?? "";
     if (trimmedQ.length > 0) {
-      if (params.scope && params.scope !== "text") {
-        qs.set("scope", params.scope);
-      }
       qs.set("q", trimmedQ);
-    } else if (params.scope && params.scope !== "text") {
-      qs.set("scope", params.scope);
     }
     if (params.record && params.record.trim().length > 0) {
       qs.set("record", params.record.trim().replace(/^#/, ""));
@@ -104,12 +98,19 @@ export function buildExcelFileUrl(filename: string, params: ExcelFileUrlParams =
       qs.set("limit", String(params.limit));
     }
   } else {
+    const rawQ = params.q ?? "";
+    if (rawQ.length > 0) {
+      qs.set("q", rawQ);
+    }
+    if (params.cs) {
+      qs.set("cs", "1");
+    }
+    if (params.regex) {
+      qs.set("regex", "1");
+    }
     if (params.record && params.record.trim().length > 0) {
       qs.set("record", params.record.trim().replace(/^#/, ""));
-    } else if (params.start !== undefined && params.start !== null && params.start >= 1) {
-      qs.set("start", String(params.start));
-    }
-    if (params.line !== undefined && params.line !== null && params.line >= 1) {
+    } else if (params.line !== undefined && params.line !== null && params.line >= 1) {
       qs.set("line", String(params.line));
     }
   }

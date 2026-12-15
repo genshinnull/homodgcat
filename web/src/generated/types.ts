@@ -549,7 +549,7 @@ export interface ExcelDiffPageProps {
   filename: string;
   state: ExcelDiffQueryState;
   diff: ExcelDiffResponse | null;
-  file_meta: ExcelFileResponse;
+  file_meta: ExcelFileMeta;
   counterpart_diff: ExcelDiffCounts | null;
   error: string | null;
 }
@@ -596,6 +596,15 @@ export interface ExcelFieldDiffSummary {
   removed?: number;
 }
 
+export interface ExcelFileAnnotationsResponse {
+  filename: string;
+  channel: "BETA" | "REL";
+  locale: "CHS" | "EN";
+  lines: number[];
+  keys: string[];
+  texts: Record<string, string>;
+}
+
 export interface ExcelFileAutocompleteResponse {
   items: string[];
 }
@@ -606,6 +615,19 @@ export interface ExcelFileListResponse {
   files: ExcelFileSummary[];
 }
 
+export interface ExcelFileMeta {
+  filename: string;
+  channel: "BETA" | "REL";
+  locale: "CHS" | "EN";
+  secondary_locale?: "CHS" | "EN" | null;
+  first_seen?: string | null;
+  total_lines: number;
+  hash_count?: number;
+  record_count?: number;
+  byte_size?: number;
+  diff?: ExcelDiffCounts | null;
+}
+
 export interface ExcelFilePageProps {
   bundle: BundleInfo;
   supported_locales: ("CHS" | "EN")[];
@@ -613,7 +635,7 @@ export interface ExcelFilePageProps {
   filename: string;
   state: ExcelFileQueryState;
   records_data: ExcelRecordsResponse | null;
-  file_data: ExcelFileResponse | null;
+  file_meta: ExcelFileMeta | null;
   error: string | null;
 }
 
@@ -622,33 +644,13 @@ export interface ExcelFileQueryState {
   locale: "CHS" | "EN";
   secondary_locale: "CHS" | "EN" | null;
   view: "json" | "records";
-  scope: "raw" | "text";
   q: string;
+  cs: boolean;
+  regex: boolean;
   line: number | null;
   record: string | null;
-  start: number | null;
   page: number;
   limit: number;
-}
-
-export interface ExcelFileResponse {
-  filename: string;
-  channel: "BETA" | "REL";
-  locale: "CHS" | "EN";
-  secondary_locale?: "CHS" | "EN" | null;
-  first_seen?: string | null;
-  total_lines: number;
-  start_line: number;
-  end_line: number;
-  is_windowed: boolean;
-  highlight_line?: number | null;
-  hash_count?: number;
-  record_count?: number;
-  byte_size?: number;
-  id_field?: string | null;
-  content?: string;
-  annotations?: ExcelLineAnnotation[];
-  diff?: ExcelDiffCounts | null;
 }
 
 export interface ExcelFileSummary {
@@ -675,15 +677,6 @@ export interface ExcelIndexQueryState {
   channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   q: string;
-}
-
-export interface ExcelLineAnnotation {
-  line: number;
-  text_key: string;
-  doc_id?: number | null;
-  text?: string | null;
-  secondary_doc_id?: number | null;
-  secondary_text?: string | null;
 }
 
 export interface ExcelRecordMatchedLine {

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import gzip
 from collections.abc import Callable
 
 import msgspec
-from litestar import Controller, Request, Response, get
+from litestar import Controller, MediaType, Request, Response, get
 from litestar.datastructures import State
 from litestar.di import NamedDependency
 from litestar.exceptions import NotFoundException, ValidationException
@@ -27,7 +28,6 @@ from homodgcat.query.models import (
     DocKeysResponse,
     ExcelDiffCounts,
     ExcelDiffResponse,
-    ExcelFileResponse,
     ExcelRecordsResponse,
     KeyHistoryResponse,
     PoolPageResponse,
@@ -69,7 +69,9 @@ from homodgcat.web.models import (
     DialogueIndexPageProps,
     DialogueTagPageProps,
     ExcelDiffPageProps,
+    ExcelFileAnnotationsResponse,
     ExcelFileAutocompleteResponse,
+    ExcelFileMeta,
     ExcelFilePageProps,
     ExcelIndexPageProps,
     HealthResponse,
@@ -87,6 +89,9 @@ _TEXT_SOURCE_BY_LOWER: dict[str, TextSource] = {
     "subtitle": "Subtitle",
 }
 _CACHE_KEY_ENCODER = msgspec.json.Encoder(order="deterministic")
+_EXCEL_ANNOTATIONS_ENCODER = msgspec.json.Encoder()
+_EXCEL_GZIP_MIN_BYTES = 1024
+_EXCEL_GZIP_LEVEL = 5
 _IMMUTABLE_CACHE_CONTROL = "public, max-age=604800, immutable"
 _ROBOTS_CACHE_CONTROL = "public, max-age=86400"
 _FAVICON_CACHE_CONTROL = "public, max-age=86400"
@@ -155,6 +160,34 @@ def _helper_headers(runtime: WebRuntime, version: str | None) -> dict[str, str]:
         else _NO_STORE_CACHE_CONTROL
     )
     return {"Cache-Control": cache_control, "Vary": "Accept-Encoding"}
+
+
+def _accepts_gzip(request: Request[object, object, State]) -> bool:
+    raw = request.headers.get("accept-encoding", "")
+    if not raw:
+        return False
+    for item in raw.split(","):
+        parts = item.split(";")
+        coding = parts[0].strip().lower()
+        if coding != "gzip":
+            continue
+        q_val = 1.0
+        for param in parts[1:]:
+            key, sep, val = param.partition("=")
+            if sep and key.strip().lower() == "q":
+                try:
+                    q_val = float(val.strip())
+                except ValueError:
+                    q_val = 0.0
+                break
+        return q_val > 0.0
+    return False
+
+
+def _maybe_gzip(payload: bytes, *, want_gzip: bool) -> tuple[bytes, bool]:
+    if want_gzip and len(payload) >= _EXCEL_GZIP_MIN_BYTES:
+        return gzip.compress(payload, compresslevel=_EXCEL_GZIP_LEVEL), True
+    return payload, False
 
 
 def _resolve_container_label(runtime: WebRuntime, state: TextSearchQueryState) -> str | None:
@@ -316,7 +349,7 @@ class RobotsController(Controller):
     async def robots_txt(self, runtime: NamedDependency[WebRuntime]) -> Response[str]:
         return Response(
             content=render_robots_txt(runtime.asset_url),
-            media_type="text/plain; charset=utf-8",
+            media_type=MediaType.TEXT,
             headers={"Cache-Control": _ROBOTS_CACHE_CONTROL},
         )
 
@@ -869,7 +902,7 @@ class PageController(Controller):
         )
         excel = runtime.searcher.excel
         records_data: ExcelRecordsResponse | None = None
-        file_data: ExcelFileResponse | None = None
+        file_meta: ExcelFileMeta | None = None
 
         if state.view == "records":
             if error is None:
@@ -884,7 +917,6 @@ class PageController(Controller):
                                 state.locale,
                                 state.secondary_locale,
                                 state.q,
-                                state.scope,
                                 state.line,
                                 state.record,
                                 state.page,
@@ -897,7 +929,7 @@ class PageController(Controller):
                             locale=state.locale,
                             secondary_locale=state.secondary_locale,
                             query=state.q or None,
-                            scope=state.scope,
+                            scope="text",
                             around_line=state.line,
                             record_id=state.record,
                             page=state.page,
@@ -922,7 +954,6 @@ class PageController(Controller):
                                 state.locale,
                                 state.secondary_locale,
                                 "",
-                                "text",
                                 None,
                                 None,
                                 1,
@@ -934,6 +965,7 @@ class PageController(Controller):
                             channel=state.channel,
                             locale=state.locale,
                             secondary_locale=state.secondary_locale,
+                            scope="text",
                             page=1,
                             limit=state.limit,
                         ),
@@ -941,82 +973,33 @@ class PageController(Controller):
                 except KeyError as exc:
                     raise NotFoundException(str(exc)) from exc
         else:
-            window_limit = (
-                runtime.searcher.limits.max_excel_limit
-                if state.start is not None
-                else msgspec.UNSET
+            try:
+                raw_meta = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "excel_file_meta",
+                        (norm_name, state.channel, state.locale),
+                    ),
+                    lambda: excel.get_file(
+                        norm_name,
+                        channel=state.channel,
+                        locale=state.locale,
+                        start_line=1,
+                        limit=0,
+                    ),
+                )
+            except KeyError as exc:
+                raise NotFoundException(str(exc)) from exc
+            file_meta = ExcelFileMeta.from_file_response(
+                raw_meta,
+                secondary_locale=state.secondary_locale,
             )
-            cache_limit = (
-                runtime.searcher.limits.max_excel_limit if state.start is not None else "auto"
-            )
-            if error is None:
-                try:
-                    file_data = await runtime.cache.run_cached(
-                        _cache_key(
-                            runtime,
-                            "excel_file",
-                            (
-                                norm_name,
-                                state.channel,
-                                state.locale,
-                                state.secondary_locale,
-                                state.line,
-                                state.start,
-                                state.record,
-                                cache_limit,
-                            ),
-                        ),
-                        lambda: excel.get_file(
-                            norm_name,
-                            channel=state.channel,
-                            locale=state.locale,
-                            secondary_locale=state.secondary_locale,
-                            around_line=state.line,
-                            start_line=state.start,
-                            limit=window_limit,
-                            align_records=True,
-                            record_id=state.record,
-                        ),
-                    )
-                except KeyError as exc:
-                    if state.record is None:
-                        raise NotFoundException(str(exc)) from exc
-                    error = f"Record #{state.record} not found in {norm_name}"
-                except ValueError as exc:
-                    error = str(exc)
-            if file_data is None:
-                try:
-                    file_data = await runtime.cache.run_cached(
-                        _cache_key(
-                            runtime,
-                            "excel_file",
-                            (
-                                norm_name,
-                                state.channel,
-                                state.locale,
-                                state.secondary_locale,
-                                None,
-                                None,
-                                None,
-                                "auto",
-                            ),
-                        ),
-                        lambda: excel.get_file(
-                            norm_name,
-                            channel=state.channel,
-                            locale=state.locale,
-                            secondary_locale=state.secondary_locale,
-                            align_records=True,
-                        ),
-                    )
-                except KeyError as exc:
-                    raise NotFoundException(str(exc)) from exc
 
         resolved_name = (
             records_data.filename
             if records_data is not None
-            else file_data.filename
-            if file_data is not None
+            else file_meta.filename
+            if file_meta is not None
             else norm_name
         )
         set_page_meta(
@@ -1034,7 +1017,7 @@ class PageController(Controller):
                 filename=resolved_name,
                 state=state,
                 records_data=records_data,
-                file_data=file_data,
+                file_meta=file_meta,
                 error=error,
             ),
         )
@@ -1057,7 +1040,7 @@ class PageController(Controller):
         excel = runtime.searcher.excel
 
         try:
-            file_meta = await runtime.cache.run_cached(
+            raw_meta = await runtime.cache.run_cached(
                 _cache_key(
                     runtime,
                     "excel_file_meta",
@@ -1075,6 +1058,11 @@ class PageController(Controller):
             raise NotFoundException(
                 f"Excel file not found: {norm_name!r} (channel={state.channel})"
             ) from exc
+
+        file_meta = ExcelFileMeta.from_file_response(
+            raw_meta,
+            secondary_locale=state.secondary_locale,
+        )
 
         diff: ExcelDiffResponse | None = None
         counterpart_diff: ExcelDiffCounts | None = None
@@ -1646,4 +1634,111 @@ class InternalHelperController(Controller):
                 items=items,
             ),
             headers=_helper_headers(runtime, v),
+        )
+
+    @get("/excel/content", name="internal_excel_content")
+    async def excel_content(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        file: FromQuery[str],
+        channel: FromQuery[str] = "REL",
+        v: FromQuery[str | None] = None,
+    ) -> Response[bytes]:
+        errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
+        cleaned_file = normalize_excel_name(file)
+        if not cleaned_file:
+            errors.append("file must not be empty")
+        elif len(cleaned_file) > MAX_SEARCH_QUERY_CHARS:
+            errors.append(f"file cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+        if errors:
+            raise ValidationException(errors[0])
+        want_gzip = _accepts_gzip(request)
+        key = _cache_key(runtime, "excel_raw_content", (cleaned_file, resolved_channel, want_gzip))
+
+        def _load() -> tuple[bytes, bool]:
+            _, raw_bytes = runtime.searcher.excel.get_raw_content(
+                cleaned_file,
+                channel=resolved_channel,
+            )
+            return _maybe_gzip(raw_bytes, want_gzip=want_gzip)
+
+        try:
+            payload, is_gzipped = await runtime.cache.run_uncached(key, _load)
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        except ValueError as exc:
+            raise ValidationException(str(exc)) from exc
+        headers = _helper_headers(runtime, v)
+        if is_gzipped:
+            headers["Content-Encoding"] = "gzip"
+        return Response(
+            content=payload,
+            media_type=MediaType.TEXT,
+            headers=headers,
+        )
+
+    @get("/excel/annotations", name="internal_excel_annotations")
+    async def excel_annotations(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        file: FromQuery[str],
+        channel: FromQuery[str] = "REL",
+        locale: FromQuery[str] = "CHS",
+        v: FromQuery[str | None] = None,
+    ) -> Response[bytes]:
+        errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
+        resolved_locale = parse_locale(locale, errors)
+        cleaned_file = normalize_excel_name(file)
+        if not cleaned_file:
+            errors.append("file must not be empty")
+        elif len(cleaned_file) > MAX_SEARCH_QUERY_CHARS:
+            errors.append(f"file cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+        if errors:
+            raise ValidationException(errors[0])
+        want_gzip = _accepts_gzip(request)
+        key = _cache_key(
+            runtime,
+            "excel_annotations",
+            (cleaned_file, resolved_channel, resolved_locale, want_gzip),
+        )
+
+        def _load() -> tuple[bytes, bool]:
+            norm_name, lines, keys, texts = runtime.searcher.excel.get_file_annotations(
+                cleaned_file,
+                channel=resolved_channel,
+                locale=resolved_locale,
+            )
+            encoded = _EXCEL_ANNOTATIONS_ENCODER.encode(
+                ExcelFileAnnotationsResponse(
+                    filename=norm_name,
+                    channel=resolved_channel,
+                    locale=resolved_locale,
+                    lines=lines,
+                    keys=keys,
+                    texts=texts,
+                )
+            )
+            return _maybe_gzip(encoded, want_gzip=want_gzip)
+
+        try:
+            payload, is_gzipped = await runtime.cache.run_uncached(key, _load)
+        except KeyError as exc:
+            raise NotFoundException(str(exc)) from exc
+        except ValueError as exc:
+            raise ValidationException(str(exc)) from exc
+        headers = _helper_headers(runtime, v)
+        if is_gzipped:
+            headers["Content-Encoding"] = "gzip"
+        return Response(
+            content=payload,
+            media_type=MediaType.JSON,
+            headers=headers,
         )

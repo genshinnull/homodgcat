@@ -20,7 +20,7 @@
     filename,
     state: queryState,
     records_data,
-    file_data,
+    file_meta,
     error,
   }: ExcelFilePageProps = $props();
 
@@ -29,18 +29,50 @@
     return null;
   });
 
+  let liveJsonLine = $derived.by<number | null>(() => {
+    void filename;
+    void queryState.channel;
+    return queryState.view === "json" ? queryState.line : null;
+  });
+
+  let liveJsonQuery = $derived.by<string>(() => {
+    void filename;
+    void queryState.channel;
+    return queryState.view === "json" ? queryState.q : "";
+  });
+
+  let liveJsonCs = $derived.by<boolean>(() => {
+    void filename;
+    void queryState.channel;
+    return queryState.view === "json" ? queryState.cs : false;
+  });
+
+  let liveJsonRegex = $derived.by<boolean>(() => {
+    void filename;
+    void queryState.channel;
+    return queryState.view === "json" ? queryState.regex : false;
+  });
+
+  let isJsonExpanded = $derived.by<boolean>(() => {
+    void filename;
+    void queryState.view;
+    return false;
+  });
+
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
 
-  const firstSeen = $derived(records_data?.first_seen ?? file_data?.first_seen ?? null);
-  const totalLines = $derived(records_data?.total_lines ?? file_data?.total_lines ?? 0);
-  const recordCount = $derived(records_data?.total_records ?? file_data?.record_count ?? 0);
-  const hashCount = $derived(records_data?.hash_count ?? file_data?.hash_count ?? 0);
-  const byteSize = $derived(records_data?.byte_size ?? file_data?.byte_size ?? 0);
-  const diffCounts = $derived(records_data?.diff ?? file_data?.diff ?? null);
+  const firstSeen = $derived(records_data?.first_seen ?? file_meta?.first_seen ?? null);
+  const totalLines = $derived(records_data?.total_lines ?? file_meta?.total_lines ?? 0);
+  const recordCount = $derived(records_data?.total_records ?? file_meta?.record_count ?? 0);
+  const hashCount = $derived(records_data?.hash_count ?? file_meta?.hash_count ?? 0);
+  const byteSize = $derived(records_data?.byte_size ?? file_meta?.byte_size ?? 0);
+  const diffCounts = $derived(records_data?.diff ?? file_meta?.diff ?? null);
 
   const activeHighlightLine = $derived(
-    records_data?.highlight_line ?? file_data?.highlight_line ?? queryState.line,
+    queryState.view === "json"
+      ? (liveJsonLine ?? queryState.line)
+      : (records_data?.highlight_line ?? queryState.line),
   );
 
   const recordsHref = $derived(
@@ -81,8 +113,9 @@
         locale: queryState.locale,
         secondaryLocale: queryState.secondary_locale,
         view: queryState.view,
-        scope: queryState.scope,
-        q: queryState.q,
+        q: queryState.view === "json" ? liveJsonQuery : queryState.q,
+        cs: queryState.view === "json" ? liveJsonCs : false,
+        regex: queryState.view === "json" ? liveJsonRegex : false,
         limit: queryState.limit,
       }),
     );
@@ -97,11 +130,16 @@
         locale: nextLocale,
         secondaryLocale: nextSecondary,
         view: queryState.view,
-        scope: queryState.scope,
-        q: queryState.q,
-        line: queryState.line,
-        record: queryState.record,
-        start: queryState.start,
+        q: queryState.view === "json" ? liveJsonQuery : queryState.q,
+        cs: queryState.view === "json" ? liveJsonCs : false,
+        regex: queryState.view === "json" ? liveJsonRegex : false,
+        line: queryState.view === "json" ? activeHighlightLine : queryState.line,
+        record:
+          queryState.view === "json"
+            ? activeHighlightLine === null
+              ? queryState.record
+              : null
+            : queryState.record,
         page: queryState.q.trim().length > 0 ? 1 : queryState.page,
         limit: queryState.limit,
       }),
@@ -117,11 +155,16 @@
         locale: queryState.locale,
         secondaryLocale: nextSecondary,
         view: queryState.view,
-        scope: queryState.scope,
-        q: queryState.q,
-        line: queryState.line,
-        record: queryState.record,
-        start: queryState.start,
+        q: queryState.view === "json" ? liveJsonQuery : queryState.q,
+        cs: queryState.view === "json" ? liveJsonCs : false,
+        regex: queryState.view === "json" ? liveJsonRegex : false,
+        line: queryState.view === "json" ? activeHighlightLine : queryState.line,
+        record:
+          queryState.view === "json"
+            ? activeHighlightLine === null
+              ? queryState.record
+              : null
+            : queryState.record,
         page: queryState.q.trim().length > 0 ? 1 : queryState.page,
         limit: queryState.limit,
       }),
@@ -168,18 +211,31 @@
       {recordsHref}
       {jsonHref}
       {diffHref}
-      searchQuery={queryState.scope === "text" ? queryState.q : ""}
+      searchQuery={queryState.view === "records" ? queryState.q : ""}
       onLocaleSwitch={handleLocaleSwitch}
       onSecondaryToggle={handleSecondaryToggle}
     />
 
-    {#if queryState.view === "json" && file_data !== null}
+    {#if queryState.view === "json" && file_meta !== null}
       <ExcelJsonView
         {filename}
+        shortSha={bundle.short_sha}
         state={queryState}
-        data={file_data}
+        meta={file_meta}
         {error}
+        historyOpen={historyTarget !== null}
         onOpenHistory={handleOpenHistory}
+        onHighlightLineChange={(line) => {
+          liveJsonLine = line;
+        }}
+        onSearchStateChange={(nextQ, nextCs, nextRegex) => {
+          liveJsonQuery = nextQ;
+          liveJsonCs = nextCs;
+          liveJsonRegex = nextRegex;
+        }}
+        onExpandedChange={(expanded) => {
+          isJsonExpanded = expanded;
+        }}
       />
     {:else if records_data !== null}
       <ExcelRecordsView
@@ -196,6 +252,7 @@
     target={historyTarget}
     {versions}
     shortSha={bundle.short_sha}
+    stacked={isJsonExpanded}
     onClose={() => {
       historyTarget = null;
     }}

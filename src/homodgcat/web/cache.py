@@ -100,17 +100,19 @@ class QueryCache:
                 size=len(self._entries),
             )
 
-    async def run_cached[T](
+    async def _run_inflight[T](
         self,
         key: Hashable,
         loader: Callable[[], T],
         *,
-        cache_none: bool = True,
+        store: bool,
+        cache_none: bool,
     ) -> T:
         while True:
-            cached = self.get(key)
-            if cached is not _MISSING:
-                return cast("T", cached)
+            if store:
+                cached = self.get(key)
+                if cached is not _MISSING:
+                    return cast("T", cached)
             existing = self._inflight.get(key)
             if existing is not None:
                 with self._lock:
@@ -125,7 +127,7 @@ class QueryCache:
             self._inflight[key] = entry
             try:
                 value = await anyio.to_thread.run_sync(loader, limiter=self._limiter)
-                if cache_none or value is not None:
+                if store and (cache_none or value is not None):
                     self.set(key, value)
                 entry.value = value
                 return value
@@ -139,3 +141,15 @@ class QueryCache:
                 if self._inflight.get(key) is entry:
                     self._inflight.pop(key, None)
                 entry.event.set()
+
+    async def run_uncached[T](self, key: Hashable, loader: Callable[[], T]) -> T:
+        return await self._run_inflight(key, loader, store=False, cache_none=False)
+
+    async def run_cached[T](
+        self,
+        key: Hashable,
+        loader: Callable[[], T],
+        *,
+        cache_none: bool = True,
+    ) -> T:
+        return await self._run_inflight(key, loader, store=True, cache_none=cache_none)
