@@ -23,10 +23,11 @@
   } from "@/lib/dialogue-script.ts";
   import { buildDialogueConversationUrl } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import type { Locale } from "@/lib/search-url.ts";
+  import type { Channel, Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
+    channel: Channel;
     conversation: ConversationView;
     locale: Locale;
     secondaryLocale: Locale | null;
@@ -47,6 +48,7 @@
   }
 
   let {
+    channel,
     conversation,
     locale,
     secondaryLocale,
@@ -92,6 +94,7 @@
 
   const conversationHref = $derived(
     buildDialogueConversationUrl(conversation.conversation_key, {
+      channel,
       locale,
       secondaryLocale,
     }),
@@ -241,7 +244,7 @@
           textSource: "TextMap",
           locale,
           secondaryLocale,
-          channel: "REL",
+          channel,
         })}
       aria-label={t.search.results.historyButton}
       title={t.search.results.historyButton}
@@ -363,6 +366,7 @@
           {#if hasSecondary && secondaryLocale !== null}
             <div class="hidden items-start gap-4 md:grid md:grid-cols-2">
               <SpeakerHeader
+                {channel}
                 speakerName={group.speakerName}
                 overrideSpeakerName={group.overrideSpeakerName}
                 titleSpeakerName={group.titleSpeakerName}
@@ -374,6 +378,7 @@
               />
               <div class="border-l border-border-subtle pl-4">
                 <SpeakerHeader
+                  {channel}
                   speakerName={group.secondarySpeakerName}
                   spotlightSpeakerName={group.speakerName}
                   overrideSpeakerName={group.secondaryOverrideSpeakerName}
@@ -386,6 +391,7 @@
             </div>
             <div class="flex flex-col gap-1 md:hidden">
               <SpeakerHeader
+                {channel}
                 speakerName={group.speakerName}
                 overrideSpeakerName={group.overrideSpeakerName}
                 titleSpeakerName={group.titleSpeakerName}
@@ -398,6 +404,7 @@
               {#if group.secondarySpeakerName !== null || group.secondaryOverrideSpeakerName !== null || group.secondaryTitleSpeakerName !== null}
                 <div class="opacity-80">
                   <SpeakerHeader
+                    {channel}
                     speakerName={group.secondarySpeakerName}
                     spotlightSpeakerName={group.speakerName}
                     overrideSpeakerName={group.secondaryOverrideSpeakerName}
@@ -411,6 +418,7 @@
             </div>
           {:else}
             <SpeakerHeader
+              {channel}
               speakerName={group.speakerName}
               overrideSpeakerName={group.overrideSpeakerName}
               titleSpeakerName={group.titleSpeakerName}

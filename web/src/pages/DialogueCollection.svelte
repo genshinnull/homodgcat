@@ -9,6 +9,7 @@
   import CircleX from "@lucide/svelte/icons/circle-x";
   import Clock from "@lucide/svelte/icons/clock";
   import Copy from "@lucide/svelte/icons/copy";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Film from "@lucide/svelte/icons/film";
   import Hash from "@lucide/svelte/icons/hash";
@@ -67,7 +68,12 @@
     resolveFullConvKey,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import { buildTextSearchUrl, createDefaultSearchState, type Locale } from "@/lib/search-url.ts";
+  import {
+    buildTextSearchUrl,
+    createDefaultSearchState,
+    type Channel,
+    type Locale,
+  } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   let {
@@ -84,11 +90,17 @@
 
   const collection = $derived(detail.collection);
   const collectionId = $derived(collection.collection_id);
+  const channel = $derived<Channel>(queryState.channel);
   const locale = $derived<Locale>(queryState.locale);
   const secondaryLocale = $derived<Locale | null>(queryState.secondary_locale);
   const counterpartLocale = $derived<Locale>(locale === "CHS" ? "EN" : "CHS");
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
+  const channelVersion = $derived(channel === "BETA" ? bundle.latest_beta : bundle.latest_rel);
+  const redactedLineCount = $derived(collection.redacted_line_count ?? 0);
+  const lineCount = $derived(collection.line_count ?? 0);
+  const isFullyRedacted = $derived(redactedLineCount > 0 && lineCount === 0);
+  const hasSearchableContent = $derived(lineCount > 0 || (detail.subtitle_count ?? 0) > 0);
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
@@ -104,17 +116,20 @@
   let desktopPanelOpen = $derived(secondaryLocale === null);
   let mobilePanelOpen = $state(false);
   let selectedSpeakers = $derived.by<string[]>(() => {
+    void channel;
     void collectionId;
     void locale;
     return urlSpeaker ? [urlSpeaker] : [];
   });
   let hoveredSpeaker = $state<string | null>(null);
   let filterMatchingConvs = $derived.by(() => {
+    void channel;
     void collectionId;
     void locale;
     return false;
   });
   let filterChangedConvs = $derived.by(() => {
+    void channel;
     void collectionId;
     void urlChanges;
     return false;
@@ -124,27 +139,32 @@
     return 0;
   });
   let activeChangeIdx = $derived.by(() => {
+    void channel;
     void collectionId;
     void urlChanges;
     return 0;
   });
   type HighlightSource = "hash" | "speaker" | "change" | "jump" | null;
   let highlightedLineKey = $derived.by<string | null>(() => {
+    void channel;
     void collectionId;
     void locale;
     return null;
   });
   let highlightedLineSpeaker = $derived.by<string | null>(() => {
+    void channel;
     void collectionId;
     void locale;
     return null;
   });
   let highlightedSubtitleId = $derived.by<string | null>(() => {
+    void channel;
     void collectionId;
     void locale;
     return null;
   });
   let highlightSource = $derived.by<HighlightSource>(() => {
+    void channel;
     void collectionId;
     void locale;
     return null;
@@ -154,6 +174,7 @@
   let liveAnnouncement = $state("");
   let poolJumpInput = $derived(urlNode !== null ? String(urlNode) : "");
   let poolJumpError = $derived.by<string | null>(() => {
+    void channel;
     void collectionId;
     void urlNode;
     return null;
@@ -376,6 +397,7 @@
       const first = pool_window.conversations?.[0]?.lines?.[0];
       if (first) {
         return buildDialogueCollectionUrl(collectionId, {
+          channel,
           locale,
           secondaryLocale,
           node: first.dialog_node_id,
@@ -386,6 +408,7 @@
     }
     const targetPage = Math.floor((pool_window.start_seq_idx - 1) / queryState.limit) + 1;
     return buildDialogueCollectionUrl(collectionId, {
+      channel,
       locale,
       secondaryLocale,
       page: targetPage,
@@ -401,6 +424,7 @@
       const last = pool_window.conversations?.at(-1)?.lines?.[0];
       if (last) {
         return buildDialogueCollectionUrl(collectionId, {
+          channel,
           locale,
           secondaryLocale,
           node: last.dialog_node_id,
@@ -411,6 +435,7 @@
     }
     const targetPage = Math.floor((pool_window.end_seq_idx + 1) / queryState.limit) + 1;
     return buildDialogueCollectionUrl(collectionId, {
+      channel,
       locale,
       secondaryLocale,
       page: targetPage,
@@ -444,7 +469,7 @@
   const collectionSearchUrl = $derived(
     buildTextSearchUrl(
       createDefaultSearchState({
-        channel: "REL",
+        channel,
         locale,
         collection_id: collectionId,
       }),
@@ -453,15 +478,15 @@
 
   const parentTabHref = $derived.by(() => {
     if (!detail.is_bounded) {
-      return buildDialogueIndexUrl({ tab: "pools", locale });
+      return buildDialogueIndexUrl({ channel, tab: "pools", locale });
     }
     if (collection.kind === "anecdote") {
-      return buildDialogueIndexUrl({ tab: "anecdotes", locale });
+      return buildDialogueIndexUrl({ channel, tab: "anecdotes", locale });
     }
     if (collection.kind === "activity_talk") {
-      return buildDialogueIndexUrl({ tab: "events", locale });
+      return buildDialogueIndexUrl({ channel, tab: "events", locale });
     }
-    return buildDialogueIndexUrl({ tab: "quests", locale });
+    return buildDialogueIndexUrl({ channel, tab: "quests", locale });
   });
 
   function findLineElement(convKey: string | null, nodeId: number): HTMLElement | null {
@@ -610,7 +635,7 @@
 
   const runInitialLanding: Attachment<HTMLElement> = (node) => {
     scriptContainer = node;
-    const landingKey = `${collectionId}:${urlChanges}:${urlConv ?? ""}:${urlNode ?? ""}`;
+    const landingKey = `${channel}:${collectionId}:${urlChanges}:${urlConv ?? ""}:${urlNode ?? ""}`;
     if (landingKey === lastLandedKey) {
       return () => {
         if (scriptContainer === node) {
@@ -747,11 +772,13 @@
     const relative =
       !detail.is_bounded && (collection.kind === "talk_type" || poolDuplicateNodeIds.has(nodeId))
         ? buildDialogueConversationUrl(convKey, {
+            channel,
             locale,
             secondaryLocale,
             hash: `node-${nodeId}`,
           })
         : buildDialogueCollectionUrl(collectionId, {
+            channel,
             locale,
             secondaryLocale,
             changes: queryState.changes,
@@ -769,6 +796,7 @@
   function handleCopySubtitlePermalink(subtitle: SubtitleView): void {
     const hash = `subtitle-${subtitle.cutscene_id}-${subtitle.text_key}`;
     const relative = buildDialogueCollectionUrl(collectionId, {
+      channel,
       locale,
       secondaryLocale,
       changes: queryState.changes,
@@ -823,6 +851,7 @@
             : null;
     router.get(
       buildDialogueCollectionUrl(collectionId, {
+        channel,
         locale: nextLocale,
         secondaryLocale: nextSecondary,
         changes: overrides.changes ?? queryState.changes,
@@ -839,6 +868,26 @@
         preserveState: keepPosition,
         preserveScroll: keepPosition && overrides.changes === undefined,
       },
+    );
+  }
+
+  function switchChannel(next: Channel): void {
+    if (next === channel) {
+      return;
+    }
+    router.get(
+      buildDialogueCollectionUrl(collectionId, {
+        channel: next,
+        locale,
+        secondaryLocale,
+        changes: queryState.changes,
+        speaker: urlSpeaker,
+        conv: queryState.conv,
+        node: queryState.node,
+        radius: queryState.radius,
+        page: queryState.page,
+        limit: queryState.limit,
+      }),
     );
   }
 
@@ -862,6 +911,7 @@
     poolJumpError = null;
     router.get(
       buildDialogueCollectionUrl(collectionId, {
+        channel,
         locale,
         secondaryLocale,
         node: parsed,
@@ -956,7 +1006,7 @@
               textSource: "Subtitle",
               locale,
               secondaryLocale,
-              channel: "REL",
+              channel,
             };
           }}
           aria-label={t.search.results.historyButton}
@@ -1018,11 +1068,11 @@
 
 <AppShell
   {bundle}
-  channel="REL"
+  {channel}
   {locale}
   activeNav="dialogue"
-  channelLockedRel={true}
-  onChannelSwitch={() => {}}
+  requiresDialogue={true}
+  onChannelSwitch={switchChannel}
 >
   <span class="sr-only" role="status" aria-live="polite">{liveAnnouncement}</span>
 
@@ -1040,7 +1090,7 @@
         {#if detail.chapter !== null && detail.chapter !== undefined}
           <ChevronRight class="size-3.5" aria-hidden="true" />
           <Link
-            href={buildDialogueChapterUrl(detail.chapter.chapter_id, locale)}
+            href={buildDialogueChapterUrl(detail.chapter.chapter_id, locale, channel)}
             class="hover:text-primary hover:underline"
           >
             <span lang={detail.chapter.title || detail.chapter.num ? primaryLang : undefined}>
@@ -1084,7 +1134,7 @@
             <code lang="en" class="font-mono text-xs text-muted-foreground">{collectionId}</code>
             {#if collection.quest_tag}
               <Link
-                href={buildDialogueTagUrl(collection.quest_tag, locale)}
+                href={buildDialogueTagUrl(collection.quest_tag, locale, channel)}
                 class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
               >
                 <Tag class="size-3" aria-hidden="true" />
@@ -1094,11 +1144,11 @@
                 </span>
               </Link>
             {/if}
-            {#if detail.is_new_in_changelog && bundle.latest_rel}
+            {#if detail.is_new_in_changelog && channelVersion}
               <span
                 class="inline-flex items-center rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-[11px] font-medium text-diff-add-foreground"
               >
-                {formatMessage(t.dialogue.reader.newInPatchBadge, { version: bundle.latest_rel })}
+                {formatMessage(t.dialogue.reader.newInPatchBadge, { version: channelVersion })}
               </span>
             {/if}
           </div>
@@ -1159,6 +1209,18 @@
                 {formatMessage(t.dialogue.browse.subtitlesCount, {
                   count: numberFormatter.format(detail.subtitle_count ?? 0),
                 })}
+              </span>
+            {/if}
+            {#if redactedLineCount > 0}
+              <span
+                class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+              >
+                <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                <span>
+                  {formatMessage(t.dialogue.reader.redactedBadge, {
+                    count: numberFormatter.format(redactedLineCount),
+                  })}
+                </span>
               </span>
             {/if}
           </div>
@@ -1240,13 +1302,15 @@
             </button>
           {/if}
 
-          <Link
-            href={collectionSearchUrl}
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle"
-          >
-            <Search class="size-3.5" aria-hidden="true" />
-            <span>{t.dialogue.reader.searchInCollection}</span>
-          </Link>
+          {#if hasSearchableContent}
+            <Link
+              href={collectionSearchUrl}
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle"
+            >
+              <Search class="size-3.5" aria-hidden="true" />
+              <span>{t.dialogue.reader.searchInCollection}</span>
+            </Link>
+          {/if}
 
           {#if hasAnyNavPanel}
             <button
@@ -1289,7 +1353,7 @@
           <div class="flex flex-wrap items-center gap-2">
             {#each detail.activities ?? [] as act (act.activity_id)}
               <Link
-                href={buildDialogueActivityUrl(act.activity_id, locale)}
+                href={buildDialogueActivityUrl(act.activity_id, locale, channel)}
                 class="inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 text-foreground hover:border-primary/50 hover:text-primary"
               >
                 <Calendar class="size-3" aria-hidden="true" />
@@ -1306,6 +1370,7 @@
               {#if detail.chapter.prev_quest_id}
                 <Link
                   href={buildDialogueCollectionUrl(`quest:${detail.chapter.prev_quest_id}`, {
+                    channel,
                     locale,
                     secondaryLocale,
                   })}
@@ -1318,6 +1383,7 @@
               {#if detail.chapter.next_quest_id}
                 <Link
                   href={buildDialogueCollectionUrl(`quest:${detail.chapter.next_quest_id}`, {
+                    channel,
                     locale,
                     secondaryLocale,
                   })}
@@ -1370,7 +1436,7 @@
                       <Link
                         href={buildTextSearchUrl(
                           createDefaultSearchState({
-                            channel: "REL",
+                            channel,
                             locale,
                             secondary_locale: secondaryLocale,
                             speaker_name: onlySpeaker,
@@ -1388,7 +1454,7 @@
                       <Link
                         href={buildTextSearchUrl(
                           createDefaultSearchState({
-                            channel: "REL",
+                            channel,
                             locale,
                             secondary_locale: secondaryLocale,
                             changelog: "all",
@@ -1596,13 +1662,34 @@
             {/if}
           {/if}
 
+          {#if redactedLineCount > 0}
+            <div
+              role="status"
+              class="flex items-start gap-2.5 rounded-xl border border-warning-border bg-warning/70 px-4 py-3 text-xs leading-relaxed text-warning-foreground"
+            >
+              <EyeOff class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              <p class="min-w-0 flex-1">
+                {formatMessage(
+                  isFullyRedacted
+                    ? speakers.length > 0
+                      ? t.dialogue.reader.redactedBannerFull
+                      : t.dialogue.reader.redactedBannerFullNoCast
+                    : t.dialogue.reader.redactedBannerPartial,
+                  { count: numberFormatter.format(redactedLineCount) },
+                )}
+              </p>
+            </div>
+          {/if}
+
           <div {@attach runInitialLanding} class="flex flex-col gap-4">
             {#if bounded_content === null}
-              <div
-                class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-              >
-                {t.dialogue.reader.noDialogueContent}
-              </div>
+              {#if !isFullyRedacted}
+                <div
+                  class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+                >
+                  {t.dialogue.reader.noDialogueContent}
+                </div>
+              {/if}
             {:else if bounded_content.content_kind === "quest"}
               {@const subquests = bounded_content.subquests ?? []}
               {@const unattachedConvs = (bounded_content.unattached_conversations ?? []).filter(
@@ -1623,7 +1710,7 @@
                 );
               })}
 
-              {#if !hasVisibleSubquest && unattachedConvs.length === 0 && unattachedSubs.length === 0}
+              {#if !hasVisibleSubquest && unattachedConvs.length === 0 && unattachedSubs.length === 0 && !isFullyRedacted}
                 <div
                   class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
                 >
@@ -1709,6 +1796,7 @@
 
                     {#each sqConvs as conv (conv.conversation_key)}
                       <PlayscriptConversation
+                        {channel}
                         conversation={conv}
                         {locale}
                         {secondaryLocale}
@@ -1752,6 +1840,7 @@
                   </h2>
                   {#each unattachedConvs as conv (conv.conversation_key)}
                     <PlayscriptConversation
+                      {channel}
                       conversation={conv}
                       {locale}
                       {secondaryLocale}
@@ -1798,14 +1887,17 @@
                 visibleConvKeys.has(c.conversation_key),
               )}
               {#if flatConvs.length === 0}
-                <div
-                  class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-                >
-                  {t.dialogue.reader.noDialogueContent}
-                </div>
+                {#if !isFullyRedacted}
+                  <div
+                    class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+                  >
+                    {t.dialogue.reader.noDialogueContent}
+                  </div>
+                {/if}
               {:else}
                 {#each flatConvs as conv (conv.conversation_key)}
                   <PlayscriptConversation
+                    {channel}
                     conversation={conv}
                     {locale}
                     {secondaryLocale}
@@ -1870,6 +1962,20 @@
       </div>
     {:else}
       <div class="flex flex-col gap-4">
+        {#if redactedLineCount > 0}
+          <div
+            role="status"
+            class="flex items-start gap-2.5 rounded-xl border border-warning-border bg-warning/70 px-4 py-3 text-xs leading-relaxed text-warning-foreground"
+          >
+            <EyeOff class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <p class="min-w-0 flex-1">
+              {formatMessage(t.dialogue.reader.redactedBannerPool, {
+                count: numberFormatter.format(redactedLineCount),
+              })}
+            </p>
+          </div>
+        {/if}
+
         <div
           class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5"
         >
@@ -1919,7 +2025,11 @@
                 <ChevronRight class="size-3.5" aria-hidden="true" />
               </Button>
               <Link
-                href={buildDialogueCollectionUrl(collectionId, { locale, secondaryLocale })}
+                href={buildDialogueCollectionUrl(collectionId, {
+                  channel,
+                  locale,
+                  secondaryLocale,
+                })}
                 class="inline-flex h-7 items-center rounded-md border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground hover:bg-muted"
               >
                 {t.dialogue.reader.poolBackToPages}
@@ -1962,6 +2072,7 @@
             {:else}
               {#each poolConversations as conv (conv.conversation_key)}
                 <PlayscriptConversation
+                  {channel}
                   conversation={conv}
                   {locale}
                   {secondaryLocale}
@@ -1994,6 +2105,7 @@
                 limit={queryState.limit}
                 buildPageUrl={(targetPage) =>
                   buildDialogueCollectionUrl(collectionId, {
+                    channel,
                     locale,
                     secondaryLocale,
                     page: targetPage,
@@ -2005,6 +2117,7 @@
 
           {#if (detail.speaker_count ?? 0) > 0}
             <PoolSpeakersPanel
+              {channel}
               {collectionId}
               {locale}
               shortSha={bundle.short_sha}

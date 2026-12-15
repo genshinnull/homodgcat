@@ -1,11 +1,12 @@
 <script lang="ts">
   import type { SpeakerMenuTarget } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import type { Locale } from "@/lib/search-url.ts";
+  import type { Channel, Locale } from "@/lib/search-url.ts";
   import { formatDialogueSpeaker, type FormattedSpeakerSignals } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
+    channel: Channel;
     speakerName: string | null;
     spotlightSpeakerName?: string | null;
     overrideSpeakerName: string | null;
@@ -18,6 +19,7 @@
   }
 
   let {
+    channel,
     speakerName,
     spotlightSpeakerName,
     overrideSpeakerName,
@@ -118,6 +120,7 @@
         })}
         onclick={(event) =>
           onOpenSpeakerMenu(event.currentTarget, {
+            channel,
             speakerName,
             spotlightSpeakerName,
             overrideSpeakerName,

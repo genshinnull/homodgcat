@@ -17,7 +17,12 @@
   import type { BundleInfo } from "@/generated/types";
   import { formatMessage, getMessages, getUiLang, toggleUiLang } from "@/lib/i18n.svelte.ts";
   import { PROJECT_LINKS } from "@/lib/project.ts";
-  import { buildChannelNavUrl, type Channel, type Locale } from "@/lib/search-url.ts";
+  import {
+    buildChannelNavUrl,
+    channelHasDialogue,
+    type Channel,
+    type Locale,
+  } from "@/lib/search-url.ts";
   import { visibleDataSources } from "@/lib/sources.ts";
   import { theme, toggleTheme } from "@/lib/theme.svelte.ts";
   import { cn } from "@/lib/utils.ts";
@@ -29,7 +34,7 @@
     channel: Channel;
     locale?: Locale;
     activeNav: ActiveNav;
-    channelLockedRel?: boolean;
+    requiresDialogue?: boolean;
     onChannelSwitch: (next: Channel) => void;
     children: Snippet;
   }
@@ -39,7 +44,7 @@
     channel,
     locale,
     activeNav,
-    channelLockedRel = false,
+    requiresDialogue = false,
     onChannelSwitch,
     children,
   }: Props = $props();
@@ -52,7 +57,31 @@
     isDark ? t.controls.themeSwitchToLight : t.controls.themeSwitchToDark,
   );
   const sources = $derived(visibleDataSources(bundle.has_beta));
-  const showBetaBanner = $derived(channel === "BETA" && !channelLockedRel);
+  const relDisabled = $derived(requiresDialogue && !channelHasDialogue(bundle, "REL"));
+  const betaDisabled = $derived(requiresDialogue && !channelHasDialogue(bundle, "BETA"));
+  const showBetaBanner = $derived(channel === "BETA" && !betaDisabled);
+  const relDisabledTooltip = $derived(
+    relDisabled
+      ? formatMessage(t.nav.dialogueUnavailableTooltip, { channel: t.channels.REL })
+      : undefined,
+  );
+  const betaDisabledTooltip = $derived(
+    betaDisabled
+      ? formatMessage(t.nav.dialogueUnavailableTooltip, { channel: t.channels.BETA })
+      : undefined,
+  );
+  const dialogueNavChannel = $derived<Channel>(
+    channelHasDialogue(bundle, channel)
+      ? channel
+      : channel === "REL" && bundle.has_beta_dialogue
+        ? "BETA"
+        : "REL",
+  );
+  const dialogueNavTooltip = $derived(
+    !channelHasDialogue(bundle, channel)
+      ? formatMessage(t.nav.dialogueUnavailableTooltip, { channel: t.channels[channel] })
+      : undefined,
+  );
 
   const betaBannerText = $derived.by(() => {
     const version = bundle.latest_beta ?? "";
@@ -90,13 +119,13 @@
   });
 
   function handleSelectRel(): void {
-    if (channel !== "REL") {
+    if (!relDisabled && channel !== "REL") {
       onChannelSwitch("REL");
     }
   }
 
   function handleSelectBeta(): void {
-    if (!channelLockedRel && channel !== "BETA") {
+    if (!betaDisabled && channel !== "BETA") {
       onChannelSwitch("BETA");
     }
   }
@@ -183,10 +212,12 @@
         </Link>
 
         <Link
-          href={buildChannelNavUrl("/dialogue", channel, navLocale)}
+          href={buildChannelNavUrl("/dialogue", dialogueNavChannel, navLocale, {
+            allowBetaDialogue: bundle.has_beta_dialogue,
+          })}
           prefetch
           aria-current={activeNav === "dialogue" ? "page" : undefined}
-          title={channel === "BETA" ? t.nav.dialogueRelOnlyTooltip : undefined}
+          title={dialogueNavTooltip}
           class={cn(
             "inline-flex min-h-8 shrink-0 items-center gap-1 border-b-2 px-1.5 py-1 text-xs transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:gap-1.5 sm:px-2.5 sm:text-sm",
             activeNav === "dialogue"
@@ -227,26 +258,30 @@
           >
             <button
               type="button"
-              aria-pressed={channel === "REL"}
+              aria-pressed={channel === "REL" && !relDisabled}
+              disabled={relDisabled}
+              title={relDisabledTooltip}
               onclick={handleSelectRel}
               class={cn(
-                "inline-flex h-full items-center rounded-md border border-transparent px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                channel === "REL"
-                  ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                "inline-flex h-full items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                relDisabled
+                  ? "cursor-not-allowed border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground"
+                  : channel === "REL"
+                    ? "border-transparent bg-primary font-semibold text-primary-foreground"
+                    : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
             >
               {@render channelPillLabel(t.channels.REL, bundle.latest_rel)}
             </button>
             <button
               type="button"
-              aria-pressed={channel === "BETA" && !channelLockedRel}
-              disabled={channelLockedRel}
-              title={channelLockedRel ? t.nav.dialogueRelOnlyTooltip : undefined}
+              aria-pressed={channel === "BETA" && !betaDisabled}
+              disabled={betaDisabled}
+              title={betaDisabledTooltip}
               onclick={handleSelectBeta}
               class={cn(
                 "inline-flex h-full items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                channelLockedRel
+                betaDisabled
                   ? "cursor-not-allowed border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground"
                   : channel === "BETA"
                     ? "border-beta-channel-border bg-beta-channel font-semibold text-beta-channel-foreground"

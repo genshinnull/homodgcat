@@ -27,13 +27,14 @@
     getCollectionKindLabel,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import type { Locale } from "@/lib/search-url.ts";
+  import type { Channel, Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   let {
     bundle,
     supported_locales,
     versions,
+    channel,
     locale,
     secondary_locale,
     data,
@@ -80,12 +81,14 @@
   const parentCollectionHref = $derived(
     isPool && firstNodeId !== null
       ? buildDialogueCollectionUrl(conv.collection_id, {
+          channel,
           locale,
           secondaryLocale: secondary_locale,
           node: firstNodeId,
           hash: `node-${firstNodeId}`,
         })
       : buildDialogueCollectionUrl(conv.collection_id, {
+          channel,
           locale,
           secondaryLocale: secondary_locale,
           conv: firstNodeId !== null ? conv.conversation_key : null,
@@ -163,6 +166,7 @@
 
   function handleCopyPermalink(convKey: string, nodeId: number): void {
     const rel = buildDialogueConversationUrl(convKey, {
+      channel,
       locale,
       secondaryLocale: secondary_locale,
       hash: `node-${nodeId}`,
@@ -183,12 +187,26 @@
         : null;
     router.get(
       buildDialogueConversationUrl(conv.conversation_key, {
+        channel,
         locale: nextLocale,
         secondaryLocale: nextSecondary,
         hash: currentHash,
       }),
       {},
       { preserveState: true, preserveScroll: true },
+    );
+  }
+
+  function switchChannel(next: Channel): void {
+    if (next === channel) {
+      return;
+    }
+    router.get(
+      buildDialogueConversationUrl(conv.conversation_key, {
+        channel: next,
+        locale,
+        secondaryLocale: secondary_locale,
+      }),
     );
   }
 </script>
@@ -201,11 +219,11 @@
 
 <AppShell
   {bundle}
-  channel="REL"
+  {channel}
   {locale}
   activeNav="dialogue"
-  channelLockedRel={true}
-  onChannelSwitch={() => {}}
+  requiresDialogue={true}
+  onChannelSwitch={switchChannel}
 >
   <div {@attach runInitialHashLanding} class="flex flex-col gap-5">
     <header class="flex flex-col gap-3 border-b border-border pb-4">
@@ -214,7 +232,7 @@
         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
       >
         <Link
-          href={buildDialogueIndexUrl({ tab: parentTab, locale })}
+          href={buildDialogueIndexUrl({ channel, tab: parentTab, locale })}
           class="hover:text-primary hover:underline"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
@@ -222,7 +240,7 @@
         {#if data.chapter_id !== null && data.chapter_id !== undefined}
           <ChevronRight class="size-3.5" aria-hidden="true" />
           <Link
-            href={buildDialogueChapterUrl(data.chapter_id, locale)}
+            href={buildDialogueChapterUrl(data.chapter_id, locale, channel)}
             class="hover:text-primary hover:underline"
           >
             <span lang={data.chapter_title || data.chapter_num ? primaryLang : undefined}>
@@ -241,7 +259,7 @@
         {:else if data.activity_id !== null && data.activity_id !== undefined}
           <ChevronRight class="size-3.5" aria-hidden="true" />
           <Link
-            href={buildDialogueActivityUrl(data.activity_id, locale)}
+            href={buildDialogueActivityUrl(data.activity_id, locale, channel)}
             class="hover:text-primary hover:underline"
           >
             <span lang={data.activity_title ? primaryLang : undefined}>
@@ -252,7 +270,7 @@
         {/if}
         <ChevronRight class="size-3.5" aria-hidden="true" />
         <Link
-          href={buildDialogueCollectionUrl(conv.collection_id, { locale })}
+          href={buildDialogueCollectionUrl(conv.collection_id, { channel, locale })}
           class="hover:text-primary hover:underline"
         >
           <span lang={isPool ? undefined : primaryLang}>{collectionTitle}</span>
@@ -372,6 +390,7 @@
     </header>
 
     <PlayscriptConversation
+      {channel}
       conversation={conv}
       {locale}
       secondaryLocale={secondary_locale}

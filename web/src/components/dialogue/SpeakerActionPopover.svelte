@@ -1,7 +1,8 @@
 <script lang="ts" module>
-  import type { Locale } from "@/lib/search-url.ts";
+  import type { Channel, Locale } from "@/lib/search-url.ts";
 
   export interface SpeakerMenuTarget {
+    readonly channel: Channel;
     readonly speakerName: string | null;
     readonly spotlightSpeakerName?: string | null;
     readonly overrideSpeakerName: string | null;
@@ -79,7 +80,7 @@
     }
     return buildTextSearchUrl(
       createDefaultSearchState({
-        channel: "REL",
+        channel: target.channel,
         locale: target.locale,
         secondary_locale: target.secondaryLocale,
         changelog: changelogMode ? "all" : null,

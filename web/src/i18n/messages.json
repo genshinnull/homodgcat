@@ -46,17 +46,17 @@
       "en": "Data channel",
       "zh-Hans": "数据通道"
     },
-    "dialogueRelOnlyTooltip": {
-      "en": "Dialogue is REL-only",
-      "zh-Hans": "对话仅限正式服"
+    "dialogueUnavailableTooltip": {
+      "en": "Dialogue is unavailable on {channel}",
+      "zh-Hans": "{channel}无可用对话数据"
     },
     "betaBanner": {
-      "en": "BETA {version} active · Diff window {from} → {to} (Dialogue remains REL-only)",
-      "zh-Hans": "当前查看测试服 {version} · 差异窗口 {from} → {to}（对话仅限正式服）"
+      "en": "BETA {version} active · Diff window {from} → {to}",
+      "zh-Hans": "当前查看测试服 {version} · 差异窗口 {from} → {to}"
     },
     "betaBannerNoDiff": {
-      "en": "BETA {version} active (Dialogue remains REL-only)",
-      "zh-Hans": "当前查看测试服 {version}（对话仅限正式服）"
+      "en": "BETA {version} active",
+      "zh-Hans": "当前查看测试服 {version}"
     }
   },
   "controls": {
@@ -128,8 +128,8 @@
         "zh-Hans": "三测 0.9"
       },
       "yuanShenResources": {
-        "en": "BETA TextMap & Excel",
-        "zh-Hans": "测试服 TextMap 与 Excel"
+        "en": "BETA TextMap, Excel & Dialogue",
+        "zh-Hans": "测试服 TextMap、Excel 与对话"
       },
       "animeBook": {
         "en": "BETA Readable",
@@ -215,8 +215,8 @@
       "zh-Hans": "+{added} 新增 · ~{modified} 修改"
     },
     "patchDialogueTitle": {
-      "en": "Dialogue Changelog (REL)",
-      "zh-Hans": "对话改动（正式服）"
+      "en": "Dialogue Changelog",
+      "zh-Hans": "对话改动"
     },
     "patchDialogueCount": {
       "en": "{count} collections",
@@ -226,13 +226,17 @@
       "en": "{speakers} speakers with new lines",
       "zh-Hans": "{speakers} 位角色有新增台词"
     },
-    "patchDialogueRelOnly": {
-      "en": "REL-only",
-      "zh-Hans": "仅限正式服"
+    "patchDialogueUnavailable": {
+      "en": "Unavailable",
+      "zh-Hans": "暂无数据"
     },
-    "patchDialogueRelOnlyDetail": {
-      "en": "Open REL {from} → {to} dialogue changelog",
-      "zh-Hans": "查看正式服 {from} → {to} 对话改动"
+    "patchDialogueUnavailableDetail": {
+      "en": "Open {channel} {from} → {to} dialogue changelog",
+      "zh-Hans": "查看{channel} {from} → {to} 对话改动"
+    },
+    "patchDialogueUnavailableNone": {
+      "en": "No dialogue changelog in this bundle",
+      "zh-Hans": "当前数据包无对话改动数据"
     },
     "slicesSectionTitle": {
       "en": "Explore the Archive",
@@ -277,8 +281,8 @@
           "zh-Hans": "{count} 个合集"
         },
         "description": {
-          "en": "Browse REL dialogue by quest, chapter, event, and speaker.",
-          "zh-Hans": "按任务、章节、活动与角色浏览正式服对话。"
+          "en": "Browse dialogue by quest, chapter, event, and speaker.",
+          "zh-Hans": "按任务、章节、活动与角色浏览对话。"
         }
       }
     }
@@ -599,9 +603,9 @@
         "en": "e.g. AvatarSkillExcelConfigData",
         "zh-Hans": "如 AvatarSkillExcelConfigData"
       },
-      "disabledInBeta": {
-        "en": "Dialogue filters are unavailable on BETA.",
-        "zh-Hans": "测试服不支持对话筛选。"
+      "disabledInChannel": {
+        "en": "Dialogue filters are unavailable on {channel}.",
+        "zh-Hans": "{channel}不支持对话筛选。"
       },
       "disabledByExcel": {
         "en": "Clear Excel filter to use dialogue filters.",
@@ -945,12 +949,16 @@
       "zh-Hans": "本地化 Excel 改动"
     },
     "dialoguePreviewTitle": {
-      "en": "REL Dialogue Changelog",
-      "zh-Hans": "正式服对话改动"
+      "en": "Dialogue Changelog",
+      "zh-Hans": "对话改动"
     },
-    "dialogueRelOnlyNote": {
-      "en": "Dialogue changelogs are always computed against REL releases because BETA omits dialogue graphs.",
-      "zh-Hans": "由于测试服不包含完整对话图，对话改动仅基于正式服版本计算。"
+    "dialogueUnavailableNote": {
+      "en": "No dialogue changelog is available for {channel} in this bundle.",
+      "zh-Hans": "当前数据包中没有{channel}的对话改动数据。"
+    },
+    "dialogueTabUnavailable": {
+      "en": "N/A",
+      "zh-Hans": "无"
     },
     "dialogue": {
       "viewsAriaLabel": {
@@ -1025,9 +1033,37 @@
         "en": "~{count} modified",
         "zh-Hans": "~{count} 修改"
       },
+      "redactedLinesShort": {
+        "en": "{count} redacted",
+        "zh-Hans": "{count} 句隐藏"
+      },
       "chapterQuestsSummary": {
         "en": "{quests} quests · +{added} new",
         "zh-Hans": "{quests} 个任务 · +{added} 新增"
+      },
+      "chapterQuestsRedactedOnly": {
+        "en": "{quests} quests · {redacted} redacted",
+        "zh-Hans": "{quests} 个任务 · {redacted} 句隐藏"
+      },
+      "chapterQuestsWithRedacted": {
+        "en": "{quests} quests · +{added} new · {redacted} redacted",
+        "zh-Hans": "{quests} 个任务 · +{added} 新增 · {redacted} 句隐藏"
+      },
+      "moreSpeakers": {
+        "en": "+{count} more",
+        "zh-Hans": "+{count} 位"
+      },
+      "lessSpeakers": {
+        "en": "Show fewer",
+        "zh-Hans": "收起"
+      },
+      "metadataOnlyBadge": {
+        "en": "Metadata",
+        "zh-Hans": "元数据"
+      },
+      "metadataOnlyTooltip": {
+        "en": "Speaker recovered from quest/talk metadata (dialogue text redacted in this snapshot)",
+        "zh-Hans": "从任务/对话元数据中恢复的角色（本版本对话文本已隐藏）"
       },
       "emptyCollections": {
         "en": "No changed dialogue collections match these filters.",
@@ -1352,6 +1388,10 @@
       "linesCount": {
         "en": "{count} lines",
         "zh-Hans": "{count} 句"
+      },
+      "redactedLinesCount": {
+        "en": "{count} redacted",
+        "zh-Hans": "{count} 句隐藏"
       },
       "subtitlesCount": {
         "en": "{count} subtitles",
@@ -1710,6 +1750,34 @@
       "targetNodeHighlighted": {
         "en": "Jumped to #{node}",
         "zh-Hans": "已定位至 #{node}"
+      },
+      "redactedBadge": {
+        "en": "{count} redacted",
+        "zh-Hans": "{count} 句隐藏"
+      },
+      "redactedBannerFull": {
+        "en": "{count} dialogue lines in this collection are redacted in this snapshot. Dialogue text is unavailable; cast members below were recovered from quest and talk metadata.",
+        "zh-Hans": "该合集在此版本中有 {count} 句对话文本被隐藏，无法读取正文；角色名单由任务与对话元数据恢复。"
+      },
+      "redactedBannerFullNoCast": {
+        "en": "{count} dialogue lines in this collection are redacted in this snapshot. Dialogue text is unavailable.",
+        "zh-Hans": "该合集在此版本中有 {count} 句对话文本被隐藏，无法读取正文。"
+      },
+      "redactedBannerPartial": {
+        "en": "{count} additional lines in this collection are redacted in this snapshot and omitted from the script below.",
+        "zh-Hans": "该合集在此版本中另有 {count} 句对话文本被隐藏，未显示在下方剧本中。"
+      },
+      "redactedBannerPool": {
+        "en": "{count} lines in this pool are redacted in this snapshot and omitted from the conversations below.",
+        "zh-Hans": "该对话池在此版本中有 {count} 句对话文本被隐藏，未显示在下方对话中。"
+      },
+      "metadataFallbackBadge": {
+        "en": "Metadata",
+        "zh-Hans": "元数据"
+      },
+      "metadataFallbackTooltip": {
+        "en": "Recovered from quest/talk metadata; line text is redacted in this snapshot",
+        "zh-Hans": "由任务/对话元数据恢复；本版本对应台词文本已隐藏"
       }
     }
   },

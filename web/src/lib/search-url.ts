@@ -1,4 +1,4 @@
-import type { SearchHit, TextSearchQueryState } from "@/generated/types";
+import type { BundleInfo, SearchHit, TextSearchQueryState, VersionOption } from "@/generated/types";
 
 export type Channel = TextSearchQueryState["channel"];
 export type Locale = TextSearchQueryState["locale"];
@@ -41,6 +41,48 @@ export function createDefaultSearchState(
     limit: DEFAULT_PAGE_SIZE,
     ...overrides,
   };
+}
+
+export function channelHasDialogue(
+  bundle: Pick<BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">,
+  channel: Channel,
+): boolean {
+  return channel === "BETA" ? bundle.has_beta_dialogue : bundle.has_rel_dialogue;
+}
+
+export function switchTextSearchChannel(
+  state: TextSearchQueryState,
+  next: Channel,
+  context: {
+    readonly versions: readonly VersionOption[];
+    readonly bundle: Pick<BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">;
+  },
+): TextSearchQueryState {
+  let nextState: TextSearchQueryState = {
+    ...state,
+    channel: next,
+    page: 1,
+  };
+  if (next === "REL") {
+    const betaLabels = new Set(
+      context.versions.filter((v) => v.channel === "BETA").map((v) => v.label),
+    );
+    nextState = {
+      ...nextState,
+      first_seen_min:
+        nextState.first_seen_min !== null && betaLabels.has(nextState.first_seen_min)
+          ? null
+          : nextState.first_seen_min,
+      first_seen_max:
+        nextState.first_seen_max !== null && betaLabels.has(nextState.first_seen_max)
+          ? null
+          : nextState.first_seen_max,
+    };
+  }
+  if (!channelHasDialogue(context.bundle, next)) {
+    nextState = withClearedDialogueFilters(nextState);
+  }
+  return nextState;
 }
 
 export function hasDialogueFilters(state: TextSearchQueryState): boolean {
@@ -93,10 +135,11 @@ export function countActiveAdvancedFilters(state: TextSearchQueryState): number 
 
 function buildTextSearchParams(
   rawState: TextSearchQueryState,
-  options: { readonly changelogMode?: boolean } = {},
+  options: { readonly changelogMode?: boolean; readonly hasChannelDialogue?: boolean } = {},
 ): URLSearchParams {
   const changelogMode = options.changelogMode ?? false;
-  const state = rawState.channel === "BETA" ? withClearedDialogueFilters(rawState) : rawState;
+  const hasChannelDialogue = options.hasChannelDialogue ?? true;
+  const state = hasChannelDialogue ? rawState : withClearedDialogueFilters(rawState);
   const params = new URLSearchParams();
 
   if (state.channel !== "REL") {
@@ -195,17 +238,23 @@ function buildTextSearchParams(
 
 export function buildTextSearchUrl(
   state: TextSearchQueryState,
-  options: { readonly changelogMode?: boolean } = {},
+  options: { readonly changelogMode?: boolean; readonly hasChannelDialogue?: boolean } = {},
 ): string {
   const basePath = options.changelogMode ? "/changelog/text" : "/text";
   const qs = buildTextSearchParams(state, options).toString();
   return qs ? `${basePath}?${qs}` : basePath;
 }
 
-export function buildChannelNavUrl(path: string, channel: Channel, locale?: Locale): string {
+export function buildChannelNavUrl(
+  path: string,
+  channel: Channel,
+  locale?: Locale,
+  options: { readonly allowBetaDialogue?: boolean } = {},
+): string {
   const [pathname = path, rawQuery = ""] = path.split("?", 2);
   const params = new URLSearchParams(rawQuery);
-  const allowBeta = !pathname.startsWith("/dialogue") && pathname !== "/changelog/dialogue";
+  const isDialogueRoute = pathname.startsWith("/dialogue") || pathname === "/changelog/dialogue";
+  const allowBeta = !isDialogueRoute || (options.allowBetaDialogue ?? true);
   if (allowBeta && channel === "BETA") {
     params.set("channel", "BETA");
   }
@@ -246,8 +295,9 @@ export function buildDocKeysHelperUrl(
   shortSha: string,
   offset: number,
   limit = 50,
+  hasChannelDialogue = true,
 ): string {
-  const effectiveState = state.channel === "BETA" ? withClearedDialogueFilters(state) : state;
+  const effectiveState = hasChannelDialogue ? state : withClearedDialogueFilters(state);
   const change = hit.change ?? null;
   return buildHelperUrl(
     "/_internal/text/doc-keys",

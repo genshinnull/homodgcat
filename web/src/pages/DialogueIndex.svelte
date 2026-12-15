@@ -4,6 +4,7 @@
   import BookOpen from "@lucide/svelte/icons/book-open";
   import Calendar from "@lucide/svelte/icons/calendar";
   import Compass from "@lucide/svelte/icons/compass";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
   import Globe from "@lucide/svelte/icons/globe";
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import Search from "@lucide/svelte/icons/search";
@@ -34,7 +35,7 @@
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { replaceInertiaUrlState } from "@/lib/inertia-history.ts";
-  import type { Locale } from "@/lib/search-url.ts";
+  import type { Channel, Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   const CHAPTER_FAMILIES: readonly QuestFamily[] = ["AQ", "LQ", "EQ", "WQ"];
@@ -59,6 +60,7 @@
   }: DialogueIndexPageProps = $props();
 
   let localFilter = $derived.by(() => {
+    void queryState.channel;
     void queryState.tab;
     void queryState.locale;
     return queryState.q;
@@ -174,6 +176,7 @@
       return;
     }
     const nextUrl = buildDialogueIndexUrl({
+      channel: queryState.channel,
       tab: "chapters",
       locale: queryState.locale,
       quest_family: selectedChapterFamily,
@@ -183,11 +186,36 @@
     });
     replaceInertiaUrlState(nextUrl, {
       ...queryState,
+      channel: queryState.channel,
       quest_family: selectedChapterFamily,
       chapter_style: selectedChapterFamily === "LQ" ? selectedStyle : null,
       arc: selectedChapterFamily === "AQ" ? selectedArc : null,
       q: localFilter.trim(),
     });
+  }
+
+  function switchChannel(next: Channel): void {
+    if (next === queryState.channel) {
+      return;
+    }
+    router.get(
+      buildDialogueIndexUrl({
+        ...queryState,
+        channel: next,
+        quest_family:
+          queryState.tab === "chapters" ? selectedChapterFamily : queryState.quest_family,
+        chapter_style:
+          queryState.tab === "chapters" && selectedChapterFamily === "LQ" ? selectedStyle : null,
+        arc: queryState.tab === "chapters" && selectedChapterFamily === "AQ" ? selectedArc : null,
+        q:
+          queryState.tab === "quests"
+            ? queryState.q
+            : queryState.tab === "chapters"
+              ? localFilter
+              : "",
+        page: 1,
+      }),
+    );
   }
 
   function switchLocale(next: Locale): void {
@@ -243,11 +271,11 @@
 
 <AppShell
   {bundle}
-  channel="REL"
+  channel={queryState.channel}
   locale={queryState.locale}
   activeNav="dialogue"
-  channelLockedRel={true}
-  onChannelSwitch={() => {}}
+  requiresDialogue={true}
+  onChannelSwitch={switchChannel}
 >
   <div class="flex flex-col gap-4">
     <div class="flex flex-col gap-3">
@@ -277,7 +305,11 @@
         </div>
       </div>
 
-      <DialogueQuickJump locale={queryState.locale} shortSha={bundle.short_sha} />
+      <DialogueQuickJump
+        channel={queryState.channel}
+        locale={queryState.locale}
+        shortSha={bundle.short_sha}
+      />
 
       <nav
         aria-label={t.dialogue.tabsAriaLabel}
@@ -286,7 +318,11 @@
         {#each tabItems as tab (tab.id)}
           {@const active = queryState.tab === tab.id}
           <Link
-            href={buildDialogueIndexUrl({ tab: tab.id, locale: queryState.locale })}
+            href={buildDialogueIndexUrl({
+              channel: queryState.channel,
+              tab: tab.id,
+              locale: queryState.locale,
+            })}
             prefetch
             aria-current={active ? "page" : undefined}
             class={cn(
@@ -489,7 +525,7 @@
             {#each filteredChapters as ch (ch.chapter_id)}
               {@const styleBadge = getKnownChapterStyleBadge(ch.chapter_style, t)}
               <Link
-                href={buildDialogueChapterUrl(ch.chapter_id, queryState.locale)}
+                href={buildDialogueChapterUrl(ch.chapter_id, queryState.locale, queryState.channel)}
                 prefetch
                 class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >
@@ -537,6 +573,18 @@
                         count: formatCount(ch.line_count ?? 0),
                       })}
                     </span>
+                    {#if (ch.redacted_line_count ?? 0) > 0}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                      >
+                        <EyeOff class="size-2.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                            count: formatCount(ch.redacted_line_count ?? 0),
+                          })}
+                        </span>
+                      </span>
+                    {/if}
                   </div>
                   <ArrowRight
                     class="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary"
@@ -646,6 +694,7 @@
                     {/if}
                     <Link
                       href={buildDialogueCollectionUrl(quest.collection_id, {
+                        channel: queryState.channel,
                         locale: queryState.locale,
                       })}
                       class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -665,7 +714,11 @@
                   <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     {#if quest.chapter_id !== null && quest.chapter_id !== undefined}
                       <Link
-                        href={buildDialogueChapterUrl(quest.chapter_id, queryState.locale)}
+                        href={buildDialogueChapterUrl(
+                          quest.chapter_id,
+                          queryState.locale,
+                          queryState.channel,
+                        )}
                         class="hover:text-primary hover:underline"
                       >
                         <span lang={dataLang}>
@@ -675,7 +728,11 @@
                     {/if}
                     {#if quest.quest_tag}
                       <Link
-                        href={buildDialogueTagUrl(quest.quest_tag, queryState.locale)}
+                        href={buildDialogueTagUrl(
+                          quest.quest_tag,
+                          queryState.locale,
+                          queryState.channel,
+                        )}
                         class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
                       >
                         <Tag class="size-3" aria-hidden="true" />
@@ -688,12 +745,26 @@
                   </div>
                 </div>
 
-                <div class="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
+                <div
+                  class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground"
+                >
                   <span>
                     {formatMessage(t.dialogue.browse.linesCount, {
                       count: formatCount(quest.line_count ?? 0),
                     })}
                   </span>
+                  {#if (quest.redacted_line_count ?? 0) > 0}
+                    <span
+                      class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                    >
+                      <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                      <span>
+                        {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                          count: formatCount(quest.redacted_line_count ?? 0),
+                        })}
+                      </span>
+                    </span>
+                  {/if}
                   {#if (quest.subtitle_count ?? 0) > 0}
                     <span
                       class="rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px]"
@@ -705,6 +776,7 @@
                   {/if}
                   <Link
                     href={buildDialogueCollectionUrl(quest.collection_id, {
+                      channel: queryState.channel,
                       locale: queryState.locale,
                     })}
                     aria-label={quest.title || quest.collection_id}
@@ -742,7 +814,7 @@
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each quest_tags as tagItem (tagItem.tag)}
               <Link
-                href={buildDialogueTagUrl(tagItem.tag, queryState.locale)}
+                href={buildDialogueTagUrl(tagItem.tag, queryState.locale, queryState.channel)}
                 prefetch
                 class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >
@@ -832,7 +904,11 @@
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredActivities as act (act.activity_id)}
               <Link
-                href={buildDialogueActivityUrl(act.activity_id, queryState.locale)}
+                href={buildDialogueActivityUrl(
+                  act.activity_id,
+                  queryState.locale,
+                  queryState.channel,
+                )}
                 prefetch
                 class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >
@@ -912,7 +988,10 @@
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredAnecdotes as item (item.collection_id)}
               <Link
-                href={buildDialogueCollectionUrl(item.collection_id, { locale: queryState.locale })}
+                href={buildDialogueCollectionUrl(item.collection_id, {
+                  channel: queryState.channel,
+                  locale: queryState.locale,
+                })}
                 prefetch
                 class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >
@@ -933,12 +1012,26 @@
                       })}
                   </h2>
                 </div>
-                <div class="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>
-                    {formatMessage(t.dialogue.browse.linesCount, {
-                      count: formatCount(item.line_count ?? 0),
-                    })}
-                  </span>
+                <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span>
+                      {formatMessage(t.dialogue.browse.linesCount, {
+                        count: formatCount(item.line_count ?? 0),
+                      })}
+                    </span>
+                    {#if (item.redacted_line_count ?? 0) > 0}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                      >
+                        <EyeOff class="size-2.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                            count: formatCount(item.redacted_line_count ?? 0),
+                          })}
+                        </span>
+                      </span>
+                    {/if}
+                  </div>
                   <ArrowRight
                     class="size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5 group-hover:text-primary"
                     aria-hidden="true"
@@ -961,7 +1054,10 @@
           {#each pools as pool (pool.collection_id)}
             {@const desc = getPoolDescription(pool.collection_id, t)}
             <Link
-              href={buildDialogueCollectionUrl(pool.collection_id, { locale: queryState.locale })}
+              href={buildDialogueCollectionUrl(pool.collection_id, {
+                channel: queryState.channel,
+                locale: queryState.locale,
+              })}
               prefetch
               class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
@@ -982,8 +1078,8 @@
                 {/if}
               </div>
 
-              <div class="flex items-center justify-between text-xs text-muted-foreground">
-                <div class="flex items-center gap-2">
+              <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <div class="flex flex-wrap items-center gap-2">
                   <span>
                     {formatMessage(t.dialogue.browse.conversationsCount, {
                       count: formatCount(pool.conversation_count ?? 0),
@@ -995,6 +1091,18 @@
                       count: formatCount(pool.line_count ?? 0),
                     })}
                   </span>
+                  {#if (pool.redacted_line_count ?? 0) > 0}
+                    <span
+                      class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                    >
+                      <EyeOff class="size-2.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                          count: formatCount(pool.redacted_line_count ?? 0),
+                        })}
+                      </span>
+                    </span>
+                  {/if}
                 </div>
                 <ArrowRight
                   class="size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5 group-hover:text-primary"

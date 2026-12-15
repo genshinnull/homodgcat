@@ -115,6 +115,7 @@ interface ChangelogChapterGroup {
   readonly entries: readonly DialogueChangelogEntry[];
   readonly totalNewLines: number;
   readonly totalModifiedLines: number;
+  readonly totalRedactedLines: number;
 }
 
 interface ChangelogTagGroup {
@@ -122,6 +123,7 @@ interface ChangelogTagGroup {
   readonly entries: readonly DialogueChangelogEntry[];
   readonly totalNewLines: number;
   readonly totalModifiedLines: number;
+  readonly totalRedactedLines: number;
 }
 
 interface GroupedDialogueChangelog {
@@ -537,9 +539,10 @@ export function assignSpeakerColors(
   hoveredSpeaker: string | null = null,
 ): ReadonlyMap<string, string> {
   const colorMap = new Map<string, string>();
-  const topCount = Math.min(speakers.length, SPEAKER_PALETTE.length);
+  const realSpeakers = speakers.filter((sp) => !sp.is_metadata_fallback);
+  const topCount = Math.min(realSpeakers.length, SPEAKER_PALETTE.length);
   for (let i = 0; i < topCount; i += 1) {
-    const speaker = speakers[i]!;
+    const speaker = realSpeakers[i]!;
     colorMap.set(speaker.name, SPEAKER_PALETTE[i]!);
   }
   const activeColors = new Set<string>();
@@ -763,9 +766,11 @@ export function groupChangelogEntries(
     const first = list[0]!;
     let totalNewLines = 0;
     let totalModifiedLines = 0;
+    let totalRedactedLines = 0;
     for (const item of list) {
       totalNewLines += item.new_line_count;
       totalModifiedLines += item.modified_line_count;
+      totalRedactedLines += item.redacted_line_count ?? 0;
     }
     return {
       chapterId,
@@ -775,6 +780,7 @@ export function groupChangelogEntries(
       entries: list,
       totalNewLines,
       totalModifiedLines,
+      totalRedactedLines,
     };
   });
 
@@ -782,15 +788,18 @@ export function groupChangelogEntries(
     .map(([tag, list]) => {
       let totalNewLines = 0;
       let totalModifiedLines = 0;
+      let totalRedactedLines = 0;
       for (const item of list) {
         totalNewLines += item.new_line_count;
         totalModifiedLines += item.modified_line_count;
+        totalRedactedLines += item.redacted_line_count ?? 0;
       }
       return {
         tag,
         entries: list,
         totalNewLines,
         totalModifiedLines,
+        totalRedactedLines,
       };
     })
     .sort((a, b) => b.entries.length - a.entries.length || a.tag.localeCompare(b.tag));

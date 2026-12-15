@@ -10,12 +10,14 @@
   import TextSearchWorkspace from "@/components/search/TextSearchWorkspace.svelte";
   import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
   import type { ChangelogPageProps } from "@/generated/types";
+  import { buildDialogueChangelogUrl } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
     buildChannelNavUrl,
     buildTextSearchUrl,
+    channelHasDialogue,
     createDefaultSearchState,
-    withClearedDialogueFilters,
+    switchTextSearchChannel,
     type Channel,
     type Locale,
   } from "@/lib/search-url.ts";
@@ -95,18 +97,33 @@
   );
   const textTabUrl = $derived(
     active_tab === "text"
-      ? buildTextSearchUrl(queryState, { changelogMode: true })
+      ? buildTextSearchUrl(queryState, {
+          changelogMode: true,
+          hasChannelDialogue: channelHasDialogue(bundle, queryState.channel),
+        })
       : buildTextSearchUrl(
           createDefaultSearchState({
             channel: queryState.channel,
             locale: displayLocale,
             changelog: "all",
           }),
-          { changelogMode: true },
+          {
+            changelogMode: true,
+            hasChannelDialogue: channelHasDialogue(bundle, queryState.channel),
+          },
         ),
   );
+  const dialogueTabChannel = $derived<Channel>(
+    channelHasDialogue(bundle, queryState.channel)
+      ? queryState.channel
+      : queryState.channel === "REL" && bundle.has_beta_dialogue
+        ? "BETA"
+        : "REL",
+  );
   const dialogueTabUrl = $derived(
-    buildChannelNavUrl("/changelog/dialogue", queryState.channel, displayLocale),
+    buildChannelNavUrl("/changelog/dialogue", dialogueTabChannel, displayLocale, {
+      allowBetaDialogue: bundle.has_beta_dialogue,
+    }),
   );
 
   const pageTitle = $derived.by(() => {
@@ -122,37 +139,30 @@
     return `${t.changelog.heading} — ${t.siteName}`;
   });
 
-  function sanitizeVersionBoundsForRel(
-    state: ChangelogPageProps["state"],
-  ): ChangelogPageProps["state"] {
-    const betaLabels = new Set(versions.filter((v) => v.channel === "BETA").map((v) => v.label));
-    return {
-      ...state,
-      first_seen_min:
-        state.first_seen_min !== null && betaLabels.has(state.first_seen_min)
-          ? null
-          : state.first_seen_min,
-      first_seen_max:
-        state.first_seen_max !== null && betaLabels.has(state.first_seen_max)
-          ? null
-          : state.first_seen_max,
-    };
-  }
-
   function handleChannelSwitch(next: Channel): void {
     if (active_tab === "text") {
-      const nextState =
-        next === "BETA"
-          ? withClearedDialogueFilters({ ...queryState, channel: next, page: 1 })
-          : sanitizeVersionBoundsForRel({ ...queryState, channel: next, page: 1 });
-      router.get(buildTextSearchUrl(nextState, { changelogMode: true }));
+      const nextState = switchTextSearchChannel(queryState, next, { versions, bundle });
+      router.get(
+        buildTextSearchUrl(nextState, {
+          changelogMode: true,
+          hasChannelDialogue: channelHasDialogue(bundle, next),
+        }),
+      );
       return;
     }
     if (active_tab === "excel") {
       router.get(buildChannelNavUrl("/changelog/excel", next, displayLocale));
       return;
     }
-    router.get("/changelog/dialogue");
+    if (dialogue_state !== null) {
+      router.get(buildDialogueChangelogUrl({ ...dialogue_state, channel: next }));
+      return;
+    }
+    router.get(
+      buildChannelNavUrl("/changelog/dialogue", next, displayLocale, {
+        allowBetaDialogue: bundle.has_beta_dialogue,
+      }),
+    );
   }
 </script>
 
@@ -165,7 +175,7 @@
   channel={queryState.channel}
   locale={displayLocale}
   activeNav="changelog"
-  channelLockedRel={active_tab === "dialogue"}
+  requiresDialogue={active_tab === "dialogue"}
   onChannelSwitch={handleChannelSwitch}
 >
   <div class="flex flex-col gap-4">
@@ -254,7 +264,7 @@
             <span
               class="rounded-full border border-disabled-pill-border bg-disabled-pill px-2 py-0.5 text-xs font-medium text-disabled-pill-foreground"
             >
-              {t.portal.patchDialogueRelOnly}
+              {t.changelog.dialogueTabUnavailable}
             </span>
           {/if}
         </Link>
@@ -310,7 +320,9 @@
             <h2>{t.changelog.dialoguePreviewTitle}</h2>
           </CardTitle>
           <CardDescription class="pt-1 leading-relaxed">
-            {t.changelog.dialogueRelOnlyNote}
+            {formatMessage(t.changelog.dialogueUnavailableNote, {
+              channel: t.channels[queryState.channel],
+            })}
           </CardDescription>
         </CardHeader>
       </Card>

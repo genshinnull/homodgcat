@@ -23,6 +23,7 @@
   import {
     buildHelperUrl,
     buildTextSearchUrl,
+    channelHasDialogue,
     countActiveAdvancedFilters,
     hasDialogueFilters,
     type ChangelogFilter,
@@ -87,7 +88,7 @@
 
   const otherLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
   const isKeyMode = $derived(queryState.mode === "key");
-  const isBeta = $derived(queryState.channel === "BETA");
+  const hasDialogue = $derived(channelHasDialogue(bundle, queryState.channel));
   const laggingBySource = $derived(
     new Map(laggingTextSources(bundle, queryState.channel).map((item) => [item.source, item])),
   );
@@ -95,10 +96,12 @@
   const dialogueActive = $derived(hasDialogueFilters(queryState));
   const excelActive = $derived(queryState.excel_filename !== null);
 
-  const dialogueControlsDisabled = $derived(isBeta || excelActive);
+  const dialogueControlsDisabled = $derived(!hasDialogue || excelActive);
   const dialogueDisabledReason = $derived(
-    isBeta
-      ? t.search.filters.disabledInBeta
+    !hasDialogue
+      ? formatMessage(t.search.filters.disabledInChannel, {
+          channel: t.channels[queryState.channel],
+        })
       : excelActive
         ? t.search.filters.disabledByExcel
         : null,
@@ -126,7 +129,7 @@
         changelog: "all",
         page: 1,
       },
-      { changelogMode: true },
+      { changelogMode: true, hasChannelDialogue: hasDialogue },
     ),
   );
 
@@ -137,7 +140,7 @@
         changelog: null,
         page: 1,
       },
-      { changelogMode: false },
+      { changelogMode: false, hasChannelDialogue: hasDialogue },
     ),
   );
 
@@ -359,7 +362,7 @@
 
   function isRefKindDisabled(kind: RefKind): boolean {
     if (kind === "dialogue") {
-      return isBeta || excelActive;
+      return !hasDialogue || excelActive;
     }
     if (kind === "excel") {
       return dialogueActive;
@@ -441,7 +444,7 @@
   ): Promise<readonly SpeakerSummary[]> {
     const url = buildHelperUrl(
       "/_internal/autocomplete/speakers",
-      { q: query, locale: queryState.locale, limit: 10 },
+      { q: query, channel: queryState.channel, locale: queryState.locale, limit: 10 },
       bundle.short_sha,
     );
     const res = await fetch(url, { signal });
@@ -523,7 +526,7 @@
   ): Promise<readonly CollectionSearchHit[]> {
     const url = buildHelperUrl(
       "/_internal/autocomplete/collections",
-      { q: query, locale: queryState.locale, limit: 10 },
+      { q: query, channel: queryState.channel, locale: queryState.locale, limit: 10 },
       bundle.short_sha,
     );
     const res = await fetch(url, { signal });

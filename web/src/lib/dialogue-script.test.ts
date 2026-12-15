@@ -347,6 +347,15 @@ describe("dialogue-script", () => {
     expect(baseColors.has("角色12")).toBe(true);
     expect(baseColors.has("角色13")).toBe(false);
 
+    const withMetadataFallback: CollectionSpeakerBreakdown[] = [
+      { name: "元数据角色", line_count: 0, is_metadata_fallback: true },
+      ...manySpeakers,
+    ];
+    const fallbackColors = assignSpeakerColors(withMetadataFallback, []);
+    expect(fallbackColors.has("元数据角色")).toBe(false);
+    expect(fallbackColors.get("角色1")).toBe(baseColors.get("角色1"));
+    expect(fallbackColors.has("角色12")).toBe(true);
+
     const withSelectedTop = assignSpeakerColors(manySpeakers, ["角色8"]);
     expect(withSelectedTop.get("角色1")).toBe(baseColors.get("角色1"));
     expect(withSelectedTop.get("角色8")).toBe(baseColors.get("角色8"));
@@ -410,6 +419,7 @@ describe("dialogue-script", () => {
         is_new_collection: true,
         new_line_count: 50,
         modified_line_count: 0,
+        redacted_line_count: 14,
       },
       {
         collection: {
@@ -458,10 +468,12 @@ describe("dialogue-script", () => {
     expect(grouped.newChapterGroups).toHaveLength(1);
     expect(grouped.newChapterGroups[0]!.entries).toHaveLength(2);
     expect(grouped.newChapterGroups[0]!.totalNewLines).toBe(150);
+    expect(grouped.newChapterGroups[0]!.totalRedactedLines).toBe(14);
     expect(grouped.newTagGroups).toHaveLength(1);
     expect(grouped.newTagGroups[0]!.tag).toBe("MAINQUEST_TAG_SNEZ_QUEEN");
     expect(grouped.newTagGroups[0]!.entries).toHaveLength(2);
     expect(grouped.newTagGroups[0]!.totalNewLines).toBe(100);
+    expect(grouped.newTagGroups[0]!.totalRedactedLines).toBe(0);
     expect(grouped.newStandalone).toHaveLength(1);
     expect(grouped.unboundedPools).toHaveLength(1);
   });

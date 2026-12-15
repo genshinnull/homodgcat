@@ -4,6 +4,7 @@
   import BookOpen from "@lucide/svelte/icons/book-open";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Globe from "@lucide/svelte/icons/globe";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
@@ -68,6 +69,21 @@
     "reminder",
   ];
   const QUEST_FAMILIES: readonly QuestFamily[] = ["AQ", "LQ", "EQ", "WQ", "IQ"];
+  const DEFAULT_VISIBLE_ENTRY_SPEAKERS = 8;
+
+  interface EntrySpeakerChip {
+    readonly key: string;
+    readonly kind: "added" | "modified";
+    readonly name: string;
+    readonly lineCount: number;
+    readonly isMetadataFallback: boolean;
+  }
+
+  interface RankedChangelogSpeaker {
+    readonly speaker: ChangelogSpeakerBreakdown;
+    readonly rank: number | null;
+    readonly isMetadataOnly: boolean;
+  }
 
   let {
     shortSha,
@@ -79,7 +95,9 @@
   }: Props = $props();
 
   let speakerSearch = $state("");
+  let expandedEntrySpeakers = $state<Record<string, boolean>>({});
   let expandedSpeaker = $derived.by<string | null>(() => {
+    void clState.channel;
     void clState.locale;
     void clState.kind;
     void clState.quest_family;
@@ -100,16 +118,29 @@
   }
 
   const grouped = $derived(groupChangelogEntries(changelog.entries ?? []));
-  const rankedSpeakers = $derived(
-    addedSpeakers.map((speaker, idx) => ({ speaker, rank: idx + 1 })),
-  );
+  const rankedSpeakers = $derived.by<readonly RankedChangelogSpeaker[]>(() => {
+    let rank = 0;
+    return addedSpeakers.map((speaker) => {
+      const isMetadataOnly = Boolean(speaker.is_metadata_fallback) || speaker.new_line_count === 0;
+      if (isMetadataOnly) {
+        return { speaker, rank: null, isMetadataOnly: true };
+      }
+      rank += 1;
+      return { speaker, rank, isMetadataOnly: false };
+    });
+  });
   const filteredSpeakers = $derived(
     rankedSpeakers.filter((entry) => matchesSpeakerQuery(entry.speaker, speakerSearch)),
   );
-  const maxSpeakerNewLines = $derived(Math.max(1, addedSpeakers[0]?.new_line_count ?? 1));
+  const maxSpeakerNewLines = $derived(
+    Math.max(
+      1,
+      ...rankedSpeakers.map((entry) => (entry.isMetadataOnly ? 0 : entry.speaker.new_line_count)),
+    ),
+  );
 
   const filterScopeKey = $derived(
-    `${clState.locale}:${clState.kind ?? ""}:${clState.quest_family ?? ""}:${clState.quest_tag ?? ""}`,
+    `${clState.channel}:${clState.locale}:${clState.kind ?? ""}:${clState.quest_family ?? ""}:${clState.quest_tag ?? ""}`,
   );
 
   function breakdownCacheKey(speakerName: string): string {
@@ -150,6 +181,7 @@
         "/_internal/dialogue/changelog-speaker-collections",
         {
           speaker: speakerName,
+          channel: clState.channel,
           locale: clState.locale,
           kind: clState.kind,
           family: clState.quest_family,
@@ -210,7 +242,7 @@
   }): string {
     return buildTextSearchUrl(
       createDefaultSearchState({
-        channel: "REL",
+        channel: clState.channel,
         locale: clState.locale,
         changelog: options.change ?? "all",
         collection_id: options.collectionId ?? null,
@@ -218,6 +250,62 @@
       }),
       { changelogMode: true },
     );
+  }
+
+  function buildEntrySpeakerChips(entry: DialogueChangelogEntry): readonly EntrySpeakerChip[] {
+    const chips: EntrySpeakerChip[] = [];
+    for (const sp of entry.added_speakers ?? []) {
+      chips.push({
+        key: `add-${entry.collection.collection_id}-${sp.name}`,
+        kind: "added",
+        name: sp.name,
+        lineCount: sp.line_count,
+        isMetadataFallback: Boolean(sp.is_metadata_fallback),
+      });
+    }
+    for (const sp of entry.modified_speakers ?? []) {
+      chips.push({
+        key: `mod-${entry.collection.collection_id}-${sp.name}`,
+        kind: "modified",
+        name: sp.name,
+        lineCount: sp.line_count,
+        isMetadataFallback: Boolean(sp.is_metadata_fallback),
+      });
+    }
+    return chips;
+  }
+
+  function toggleEntrySpeakers(collectionId: string): void {
+    const key = `${filterScopeKey}:${collectionId}`;
+    expandedEntrySpeakers = {
+      ...expandedEntrySpeakers,
+      [key]: !expandedEntrySpeakers[key],
+    };
+  }
+
+  function formatGroupSummary(
+    questCount: number,
+    newLines: number,
+    redactedLines: number,
+    defaultTemplate: string,
+  ): string {
+    if (newLines > 0 && redactedLines > 0) {
+      return formatMessage(t.changelog.dialogue.chapterQuestsWithRedacted, {
+        quests: formatCount(questCount),
+        added: formatCount(newLines),
+        redacted: formatCount(redactedLines),
+      });
+    }
+    if (newLines === 0 && redactedLines > 0) {
+      return formatMessage(t.changelog.dialogue.chapterQuestsRedactedOnly, {
+        quests: formatCount(questCount),
+        redacted: formatCount(redactedLines),
+      });
+    }
+    return formatMessage(defaultTemplate, {
+      quests: formatCount(questCount),
+      added: formatCount(newLines),
+    });
   }
 
   function collectionTitleForBreakdown(item: ChangelogSpeakerCollection): string {
@@ -242,7 +330,7 @@
   {/if}
 {/snippet}
 
-{#snippet renderCountPills(newCount: number, modCount: number)}
+{#snippet renderCountPills(newCount: number, modCount: number, redactedCount = 0)}
   <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
     {#if newCount > 0}
       <span
@@ -258,27 +346,68 @@
         {formatMessage(t.changelog.dialogue.modifiedLinesShort, { count: formatCount(modCount) })}
       </span>
     {/if}
+    {#if redactedCount > 0}
+      <span
+        class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px font-medium text-warning-foreground tabular-nums"
+      >
+        <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+        <span>
+          {formatMessage(t.changelog.dialogue.redactedLinesShort, {
+            count: formatCount(redactedCount),
+          })}
+        </span>
+      </span>
+    {/if}
   </div>
 {/snippet}
 
 {#snippet renderTopSpeakers(entry: DialogueChangelogEntry)}
-  {@const topAdded = (entry.added_speakers ?? []).slice(0, 4)}
-  {@const topMod = (entry.modified_speakers ?? []).slice(0, 4)}
-  {#if topAdded.length > 0 || topMod.length > 0}
+  {@const allChips = buildEntrySpeakerChips(entry)}
+  {#if allChips.length > 0}
+    {@const expandKey = `${filterScopeKey}:${entry.collection.collection_id}`}
+    {@const isExpanded = Boolean(expandedEntrySpeakers[expandKey])}
+    {@const visibleChips = isExpanded
+      ? allChips
+      : allChips.slice(0, DEFAULT_VISIBLE_ENTRY_SPEAKERS)}
+    {@const hiddenCount = Math.max(0, allChips.length - DEFAULT_VISIBLE_ENTRY_SPEAKERS)}
     <div
       lang={dataLang}
       class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
     >
-      {#each topAdded as sp (`add-${entry.collection.collection_id}-${sp.name}`)}
-        <span class="rounded bg-surface-subtle px-1.5 py-px">
-          {sp.name} <span class="font-mono text-diff-add-foreground">+{sp.line_count}</span>
-        </span>
+      {#each visibleChips as chip (chip.key)}
+        {#if chip.isMetadataFallback}
+          <span
+            title={t.changelog.dialogue.metadataOnlyTooltip}
+            class="rounded border border-warning-border/60 bg-warning/35 px-1.5 py-px text-foreground/90"
+          >
+            {chip.name}
+          </span>
+        {:else if chip.kind === "added"}
+          <span class="rounded bg-surface-subtle px-1.5 py-px">
+            {chip.name} <span class="font-mono text-diff-add-foreground">+{chip.lineCount}</span>
+          </span>
+        {:else}
+          <span class="rounded bg-surface-subtle px-1.5 py-px">
+            {chip.name} <span class="font-mono text-diff-mod-foreground">~{chip.lineCount}</span>
+          </span>
+        {/if}
       {/each}
-      {#each topMod as sp (`mod-${entry.collection.collection_id}-${sp.name}`)}
-        <span class="rounded bg-surface-subtle px-1.5 py-px">
-          {sp.name} <span class="font-mono text-diff-mod-foreground">~{sp.line_count}</span>
-        </span>
-      {/each}
+      {#if hiddenCount > 0}
+        <button
+          type="button"
+          aria-expanded={isExpanded}
+          onclick={() => toggleEntrySpeakers(entry.collection.collection_id)}
+          class="inline-flex items-center rounded-full border border-border-subtle bg-card px-2 py-px text-[11px] font-medium text-primary transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+        >
+          {#if isExpanded}
+            {t.changelog.dialogue.lessSpeakers}
+          {:else}
+            {formatMessage(t.changelog.dialogue.moreSpeakers, {
+              count: formatCount(hiddenCount),
+            })}
+          {/if}
+        </button>
+      {/if}
     </div>
   {/if}
 {/snippet}
@@ -499,6 +628,7 @@
             >
               {#each grouped.updatedBounded as entry (entry.collection.collection_id)}
                 {@const coll = entry.collection}
+                {@const hasReadableDiff = entry.new_line_count > 0 || entry.modified_line_count > 0}
                 <div
                   class="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
                 >
@@ -507,8 +637,9 @@
                       {@render renderCollectionBadge(coll.quest_family, coll.kind)}
                       <Link
                         href={buildDialogueCollectionUrl(coll.collection_id, {
+                          channel: clState.channel,
                           locale: clState.locale,
-                          changes: true,
+                          changes: hasReadableDiff,
                         })}
                         class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
                       >
@@ -522,7 +653,11 @@
                       <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         {#if coll.chapter_id !== null && coll.chapter_id !== undefined}
                           <Link
-                            href={buildDialogueChapterUrl(coll.chapter_id, clState.locale)}
+                            href={buildDialogueChapterUrl(
+                              coll.chapter_id,
+                              clState.locale,
+                              clState.channel,
+                            )}
                             class="w-fit hover:text-primary hover:underline"
                           >
                             <span lang={dataLang}>
@@ -532,7 +667,11 @@
                         {/if}
                         {#if coll.quest_tag}
                           <Link
-                            href={buildDialogueTagUrl(coll.quest_tag, clState.locale)}
+                            href={buildDialogueTagUrl(
+                              coll.quest_tag,
+                              clState.locale,
+                              clState.channel,
+                            )}
                             class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
                           >
                             <Tag class="size-3" aria-hidden="true" />
@@ -545,24 +684,41 @@
                   </div>
 
                   <div class="flex shrink-0 flex-wrap items-center gap-2">
-                    {@render renderCountPills(entry.new_line_count, entry.modified_line_count)}
-                    <Link
-                      href={buildDialogueCollectionUrl(coll.collection_id, {
-                        locale: clState.locale,
-                        changes: true,
-                      })}
-                      class="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
-                    >
-                      <FileDiff class="size-3" aria-hidden="true" />
-                      <span>{t.changelog.dialogue.openInContextDiff}</span>
-                    </Link>
-                    <Link
-                      href={buildTextChangelogLink({ collectionId: coll.collection_id })}
-                      class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
-                    >
-                      <span>{t.changelog.dialogue.openTextChangelog}</span>
-                      <ArrowUpRight class="size-3" aria-hidden="true" />
-                    </Link>
+                    {@render renderCountPills(
+                      entry.new_line_count,
+                      entry.modified_line_count,
+                      entry.redacted_line_count ?? 0,
+                    )}
+                    {#if hasReadableDiff}
+                      <Link
+                        href={buildDialogueCollectionUrl(coll.collection_id, {
+                          channel: clState.channel,
+                          locale: clState.locale,
+                          changes: true,
+                        })}
+                        class="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                      >
+                        <FileDiff class="size-3" aria-hidden="true" />
+                        <span>{t.changelog.dialogue.openInContextDiff}</span>
+                      </Link>
+                      <Link
+                        href={buildTextChangelogLink({ collectionId: coll.collection_id })}
+                        class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
+                      >
+                        <span>{t.changelog.dialogue.openTextChangelog}</span>
+                        <ArrowUpRight class="size-3" aria-hidden="true" />
+                      </Link>
+                    {:else}
+                      <Link
+                        href={buildDialogueCollectionUrl(coll.collection_id, {
+                          channel: clState.channel,
+                          locale: clState.locale,
+                        })}
+                        class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
+                      >
+                        <span>{t.changelog.dialogue.openReader}</span>
+                      </Link>
+                    {/if}
                   </div>
                 </div>
               {/each}
@@ -600,7 +756,11 @@
                         </Badge>
                       {/if}
                       <Link
-                        href={buildDialogueChapterUrl(group.chapterId, clState.locale)}
+                        href={buildDialogueChapterUrl(
+                          group.chapterId,
+                          clState.locale,
+                          clState.channel,
+                        )}
                         class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
                       >
                         <span lang={dataLang}>
@@ -612,10 +772,12 @@
                       </Link>
                     </div>
                     <span class="text-xs text-muted-foreground">
-                      {formatMessage(t.changelog.dialogue.chapterQuestsSummary, {
-                        quests: formatCount(group.entries.length),
-                        added: formatCount(group.totalNewLines),
-                      })}
+                      {formatGroupSummary(
+                        group.entries.length,
+                        group.totalNewLines,
+                        group.totalRedactedLines,
+                        t.changelog.dialogue.chapterQuestsSummary,
+                      )}
                     </span>
                   </div>
 
@@ -629,6 +791,7 @@
                           <div class="flex flex-wrap items-center gap-2">
                             <Link
                               href={buildDialogueCollectionUrl(coll.collection_id, {
+                                channel: clState.channel,
                                 locale: clState.locale,
                               })}
                               class="text-sm font-medium text-foreground hover:text-primary hover:underline"
@@ -640,7 +803,11 @@
                             </code>
                             {#if coll.quest_tag}
                               <Link
-                                href={buildDialogueTagUrl(coll.quest_tag, clState.locale)}
+                                href={buildDialogueTagUrl(
+                                  coll.quest_tag,
+                                  clState.locale,
+                                  clState.channel,
+                                )}
                                 class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
                               >
                                 <Tag class="size-3" aria-hidden="true" />
@@ -654,9 +821,11 @@
                           {@render renderCountPills(
                             entry.new_line_count,
                             entry.modified_line_count,
+                            entry.redacted_line_count ?? 0,
                           )}
                           <Link
                             href={buildDialogueCollectionUrl(coll.collection_id, {
+                              channel: clState.channel,
                               locale: clState.locale,
                             })}
                             class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
@@ -678,7 +847,7 @@
                     <div class="flex flex-wrap items-center gap-2">
                       <Tag class="size-4 text-primary" aria-hidden="true" />
                       <Link
-                        href={buildDialogueTagUrl(tagGroup.tag, clState.locale)}
+                        href={buildDialogueTagUrl(tagGroup.tag, clState.locale, clState.channel)}
                         class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
                       >
                         <span>{getQuestTagLabel(tagGroup.tag, t)}</span>
@@ -688,10 +857,12 @@
                       </code>
                     </div>
                     <span class="text-xs text-muted-foreground">
-                      {formatMessage(t.changelog.dialogue.tagQuestsSummary, {
-                        quests: formatCount(tagGroup.entries.length),
-                        added: formatCount(tagGroup.totalNewLines),
-                      })}
+                      {formatGroupSummary(
+                        tagGroup.entries.length,
+                        tagGroup.totalNewLines,
+                        tagGroup.totalRedactedLines,
+                        t.changelog.dialogue.tagQuestsSummary,
+                      )}
                     </span>
                   </div>
 
@@ -706,6 +877,7 @@
                             {@render renderCollectionBadge(coll.quest_family, coll.kind)}
                             <Link
                               href={buildDialogueCollectionUrl(coll.collection_id, {
+                                channel: clState.channel,
                                 locale: clState.locale,
                               })}
                               class="text-sm font-medium text-foreground hover:text-primary hover:underline"
@@ -722,9 +894,11 @@
                           {@render renderCountPills(
                             entry.new_line_count,
                             entry.modified_line_count,
+                            entry.redacted_line_count ?? 0,
                           )}
                           <Link
                             href={buildDialogueCollectionUrl(coll.collection_id, {
+                              channel: clState.channel,
                               locale: clState.locale,
                             })}
                             class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
@@ -756,6 +930,7 @@
                             {@render renderCollectionBadge(coll.quest_family, coll.kind)}
                             <Link
                               href={buildDialogueCollectionUrl(coll.collection_id, {
+                                channel: clState.channel,
                                 locale: clState.locale,
                               })}
                               class="text-sm font-medium text-foreground hover:text-primary hover:underline"
@@ -772,9 +947,11 @@
                           {@render renderCountPills(
                             entry.new_line_count,
                             entry.modified_line_count,
+                            entry.redacted_line_count ?? 0,
                           )}
                           <Link
                             href={buildDialogueCollectionUrl(coll.collection_id, {
+                              channel: clState.channel,
                               locale: clState.locale,
                             })}
                             class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
@@ -808,6 +985,7 @@
             >
               {#each grouped.unboundedPools as entry (entry.collection.collection_id)}
                 {@const coll = entry.collection}
+                {@const hasReadableDiff = entry.new_line_count > 0 || entry.modified_line_count > 0}
                 <div
                   class="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
                 >
@@ -827,16 +1005,23 @@
                   </div>
 
                   <div class="flex shrink-0 flex-wrap items-center gap-2">
-                    {@render renderCountPills(entry.new_line_count, entry.modified_line_count)}
-                    <Link
-                      href={buildTextChangelogLink({ collectionId: coll.collection_id })}
-                      class="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
-                    >
-                      <span>{t.changelog.dialogue.openTextChangelog}</span>
-                      <ArrowUpRight class="size-3" aria-hidden="true" />
-                    </Link>
+                    {@render renderCountPills(
+                      entry.new_line_count,
+                      entry.modified_line_count,
+                      entry.redacted_line_count ?? 0,
+                    )}
+                    {#if hasReadableDiff}
+                      <Link
+                        href={buildTextChangelogLink({ collectionId: coll.collection_id })}
+                        class="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+                      >
+                        <span>{t.changelog.dialogue.openTextChangelog}</span>
+                        <ArrowUpRight class="size-3" aria-hidden="true" />
+                      </Link>
+                    {/if}
                     <Link
                       href={buildDialogueCollectionUrl(coll.collection_id, {
+                        channel: clState.channel,
                         locale: clState.locale,
                       })}
                       class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
@@ -930,9 +1115,11 @@
                     onclick={() => void toggleSpeakerBreakdown(sp.name)}
                     class="flex min-w-0 flex-1 items-center gap-2.5 text-left focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
-                    <span class="w-8 shrink-0 font-mono text-xs text-muted-foreground">
-                      #{ranked.rank}
-                    </span>
+                    {#if ranked.rank !== null}
+                      <span class="w-8 shrink-0 font-mono text-xs text-muted-foreground">
+                        #{ranked.rank}
+                      </span>
+                    {/if}
                     <span lang={dataLang} class="truncate text-sm font-semibold text-foreground">
                       {sp.name}
                     </span>
@@ -946,19 +1133,30 @@
                     {/if}
                   </button>
 
-                  <span
-                    class="shrink-0 rounded-full border border-diff-add-border bg-diff-add px-2.5 py-0.5 font-mono text-xs font-semibold text-diff-add-foreground"
-                  >
-                    +{formatCount(sp.new_line_count)}
-                  </span>
+                  {#if ranked.isMetadataOnly}
+                    <span
+                      title={t.changelog.dialogue.metadataOnlyTooltip}
+                      class="shrink-0 rounded-full border border-warning-border/80 bg-warning/70 px-2 py-0.5 text-[11px] font-medium text-warning-foreground"
+                    >
+                      {t.changelog.dialogue.metadataOnlyBadge}
+                    </span>
+                  {:else}
+                    <span
+                      class="shrink-0 rounded-full border border-diff-add-border bg-diff-add px-2.5 py-0.5 font-mono text-xs font-semibold text-diff-add-foreground"
+                    >
+                      +{formatCount(sp.new_line_count)}
+                    </span>
+                  {/if}
                 </div>
 
-                <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
-                  <div
-                    class="h-full w-[var(--bar-w)] rounded-full bg-primary/70"
-                    style:--bar-w={`${barPct}%`}
-                  ></div>
-                </div>
+                {#if !ranked.isMetadataOnly}
+                  <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
+                    <div
+                      class="h-full w-[var(--bar-w)] rounded-full bg-primary/70"
+                      style:--bar-w={`${barPct}%`}
+                    ></div>
+                  </div>
+                {/if}
 
                 {#if overrides.length > 0 || titles.length > 0}
                   <div
@@ -988,13 +1186,15 @@
                     <span class="text-xs font-semibold text-foreground">
                       {t.changelog.dialogue.speakerCollectionsHeading}
                     </span>
-                    <Link
-                      href={buildTextChangelogLink({ speakerName: sp.name, change: "added" })}
-                      class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                    >
-                      <span>{t.changelog.dialogue.openSpeakerTextChangelog}</span>
-                      <ArrowUpRight class="size-3" aria-hidden="true" />
-                    </Link>
+                    {#if !ranked.isMetadataOnly}
+                      <Link
+                        href={buildTextChangelogLink({ speakerName: sp.name, change: "added" })}
+                        class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                      >
+                        <span>{t.changelog.dialogue.openSpeakerTextChangelog}</span>
+                        <ArrowUpRight class="size-3" aria-hidden="true" />
+                      </Link>
+                    {/if}
                   </div>
 
                   {#if isLoading}
@@ -1016,6 +1216,8 @@
                   {:else if items !== null}
                     <ul class="flex flex-col gap-1.5">
                       {#each items as item (item.collection_id)}
+                        {@const itemHasReadableLines =
+                          (item.new_line_count ?? 0) > 0 || (item.modified_line_count ?? 0) > 0}
                         <li
                           class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-card px-3 py-2 text-xs"
                         >
@@ -1024,19 +1226,30 @@
                             {#if item.is_bounded}
                               <Link
                                 href={buildDialogueCollectionUrl(item.collection_id, {
+                                  channel: clState.channel,
                                   locale: clState.locale,
-                                  speaker: sp.name,
+                                  speaker: itemHasReadableLines ? sp.name : null,
                                 })}
                                 class="font-medium text-foreground hover:text-primary hover:underline"
                               >
                                 <span lang={dataLang}>{collectionTitleForBreakdown(item)}</span>
                               </Link>
-                            {:else}
+                            {:else if itemHasReadableLines}
                               <Link
                                 href={buildTextChangelogLink({
                                   collectionId: item.collection_id,
                                   speakerName: sp.name,
                                   change: resolveBreakdownPoolChange(item),
+                                })}
+                                class="font-medium text-foreground hover:text-primary hover:underline"
+                              >
+                                <span>{collectionTitleForBreakdown(item)}</span>
+                              </Link>
+                            {:else}
+                              <Link
+                                href={buildDialogueCollectionUrl(item.collection_id, {
+                                  channel: clState.channel,
+                                  locale: clState.locale,
                                 })}
                                 class="font-medium text-foreground hover:text-primary hover:underline"
                               >
@@ -1054,16 +1267,22 @@
                             {@render renderCountPills(
                               item.new_line_count ?? 0,
                               item.modified_line_count ?? 0,
+                              item.redacted_line_count ?? 0,
                             )}
                             {#if item.is_bounded}
                               <Link
                                 href={buildDialogueCollectionUrl(item.collection_id, {
+                                  channel: clState.channel,
                                   locale: clState.locale,
-                                  speaker: sp.name,
+                                  speaker: itemHasReadableLines ? sp.name : null,
                                 })}
                                 class="inline-flex items-center gap-1 font-medium text-primary hover:underline"
                               >
-                                <span>{t.changelog.dialogue.openSpeakerInCollection}</span>
+                                <span>
+                                  {itemHasReadableLines
+                                    ? t.changelog.dialogue.openSpeakerInCollection
+                                    : t.changelog.dialogue.openReader}
+                                </span>
                                 <ArrowUpRight class="size-3" aria-hidden="true" />
                               </Link>
                             {/if}

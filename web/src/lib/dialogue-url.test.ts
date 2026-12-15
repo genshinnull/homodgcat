@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import type { CollectionDetail, DialogueLineRef } from "@/generated/types";
 import {
+  buildDialogueActivityUrl,
   buildDialogueChangelogUrl,
+  buildDialogueChapterUrl,
   buildDialogueCollectionUrl,
   buildDialogueConversationUrl,
   buildDialogueIndexUrl,
   buildDialogueRefUrl,
+  buildDialogueTagUrl,
   buildDuplicateNodeRefKeys,
   encodePathSegment,
   getCollectionDisplayTitle,
@@ -116,28 +119,84 @@ describe("dialogue-url", () => {
     expect(buildDialogueRefUrl(windowRef, { locale: "EN" })).toBe(
       "/dialogue/collections/reminder?locale=EN&node=1003#node-1003",
     );
+    expect(buildDialogueRefUrl(windowRef, { channel: "BETA", locale: "EN" })).toBe(
+      "/dialogue/collections/reminder?channel=BETA&locale=EN&node=1003#node-1003",
+    );
+    expect(
+      buildDialogueRefUrl(talkTypeRef, {
+        channel: "BETA",
+        locale: "CHS",
+        secondaryLocale: "EN",
+      }),
+    ).toBe("/dialogue/conversations/talk_type:FREE/talk:1:101:1?channel=BETA&secondary=1#node-101");
   });
 
-  it("keeps dialogue routes REL-only while propagating locale=EN in nav links", () => {
-    expect(buildChannelNavUrl("/dialogue", "BETA", "CHS")).toBe("/dialogue");
-    expect(buildChannelNavUrl("/dialogue", "BETA", "EN")).toBe("/dialogue?locale=EN");
+  it("serializes channel=BETA across all dialogue URL builders and omits channel for REL", () => {
+    expect(buildChannelNavUrl("/dialogue", "BETA", "CHS")).toBe("/dialogue?channel=BETA");
+    expect(buildChannelNavUrl("/dialogue", "BETA", "EN")).toBe("/dialogue?channel=BETA&locale=EN");
     expect(buildChannelNavUrl("/changelog/dialogue", "BETA", "EN")).toBe(
-      "/changelog/dialogue?locale=EN",
+      "/changelog/dialogue?channel=BETA&locale=EN",
     );
+    expect(buildChannelNavUrl("/dialogue", "BETA", "CHS", { allowBetaDialogue: false })).toBe(
+      "/dialogue",
+    );
+    expect(buildChannelNavUrl("/dialogue", "BETA", "EN", { allowBetaDialogue: false })).toBe(
+      "/dialogue?locale=EN",
+    );
+    expect(
+      buildChannelNavUrl("/changelog/dialogue", "BETA", "EN", { allowBetaDialogue: false }),
+    ).toBe("/changelog/dialogue?locale=EN");
+
     expect(
       buildDialogueIndexUrl({
         tab: "quests",
         locale: "EN",
         quest_family: "WQ",
       }),
-    ).toBe("/dialogue?tab=quests&locale=EN&family=WQ");
-    expect(buildDialogueIndexUrl({ tab: "tags", locale: "CHS" })).toBe("/dialogue?tab=tags");
+    ).toBe("/dialogue?locale=EN&tab=quests&family=WQ");
+    expect(
+      buildDialogueIndexUrl({
+        channel: "BETA",
+        tab: "quests",
+        locale: "EN",
+        quest_family: "WQ",
+      }),
+    ).toBe("/dialogue?channel=BETA&locale=EN&tab=quests&family=WQ");
+    expect(buildDialogueIndexUrl({ channel: "REL", tab: "tags", locale: "CHS" })).toBe(
+      "/dialogue?tab=tags",
+    );
+
+    expect(buildDialogueChapterUrl(10280, "CHS", "REL")).toBe("/dialogue/chapters/10280");
+    expect(buildDialogueChapterUrl(10280, "EN", "BETA")).toBe(
+      "/dialogue/chapters/10280?channel=BETA&locale=EN",
+    );
+    expect(buildDialogueActivityUrl(2022, "CHS", "BETA")).toBe(
+      "/dialogue/activities/2022?channel=BETA",
+    );
+    expect(buildDialogueTagUrl("MAINQUEST_TAG_GUIDE", "EN", "BETA")).toBe(
+      "/dialogue/tags/MAINQUEST_TAG_GUIDE?channel=BETA&locale=EN",
+    );
+
     expect(buildDialogueCollectionUrl("quest:77017", { changes: true, speaker: "派蒙" })).toBe(
       "/dialogue/collections/quest:77017?changes=1&speaker=%E6%B4%BE%E8%92%99",
     );
     expect(
+      buildDialogueCollectionUrl("quest:77017", {
+        channel: "BETA",
+        locale: "EN",
+        changes: true,
+      }),
+    ).toBe("/dialogue/collections/quest:77017?channel=BETA&locale=EN&changes=1");
+    expect(
       buildDialogueConversationUrl("global_dialog/1000", { locale: "EN", hash: "node-1000" }),
     ).toBe("/dialogue/conversations/global_dialog/1000?locale=EN#node-1000");
+    expect(
+      buildDialogueConversationUrl("global_dialog/1000", {
+        channel: "BETA",
+        locale: "CHS",
+        hash: "node-1000",
+      }),
+    ).toBe("/dialogue/conversations/global_dialog/1000?channel=BETA#node-1000");
     expect(
       buildDialogueChangelogUrl({
         view: "speakers",
@@ -148,10 +207,11 @@ describe("dialogue-url", () => {
     ).toBe("/changelog/dialogue?view=speakers&kind=anecdote");
     expect(
       buildDialogueChangelogUrl({
+        channel: "BETA",
         kind: "quest",
         quest_tag: "MAINQUEST_TAG_SNEZ_QUEEN",
       }),
-    ).toBe("/changelog/dialogue?kind=quest&tag=MAINQUEST_TAG_SNEZ_QUEEN");
+    ).toBe("/changelog/dialogue?channel=BETA&kind=quest&tag=MAINQUEST_TAG_SNEZ_QUEEN");
   });
 
   it("detects bilingual secondary-only changelog updates when requested", () => {

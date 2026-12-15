@@ -262,83 +262,109 @@
         {:else}
           <ul class="flex flex-col gap-1">
             {#each filteredSpeakers as sp (sp.name)}
-              {@const isSelected = selectedSet.has(sp.name)}
-              {@const color = speakerColors.get(sp.name) ?? null}
-              {@const bins = sparklines.get(sp.name) ?? []}
-              {@const overrides = sp.override_variants ?? []}
-              {@const titles = sp.title_variants ?? []}
-              <li>
-                <button
-                  type="button"
-                  aria-pressed={isSelected}
-                  onclick={() => onToggleSpeaker(sp.name)}
-                  onpointerenter={(event) => {
-                    if (event.pointerType === "mouse") {
-                      onHoverSpeaker(sp.name);
-                    }
-                  }}
-                  onpointerleave={() => onHoverSpeaker(null)}
-                  class={cn(
-                    "flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                    isSelected
-                      ? "border-primary/50 bg-accent/60"
-                      : "border-transparent hover:border-border-subtle hover:bg-surface-subtle",
-                  )}
+              {@const isFallback = Boolean(sp.is_metadata_fallback)}
+              {#if isFallback}
+                <li
+                  title={t.dialogue.reader.metadataFallbackTooltip}
+                  class="flex items-center justify-between gap-2 rounded-lg border border-transparent px-2.5 py-2 text-left"
                 >
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="flex min-w-0 items-center gap-1.5">
-                      <span
-                        class="size-2 shrink-0 rounded-full bg-[var(--dot-color)] opacity-[var(--dot-op)]"
-                        style:--dot-color={color ?? "var(--muted-foreground)"}
-                        style:--dot-op={color ? "1" : "0.4"}
-                        aria-hidden="true"
-                      ></span>
-                      <span lang={primaryLang} class="truncate text-xs font-medium text-foreground">
-                        {sp.name}
-                      </span>
-                    </span>
-                    <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
-                      {numberFormatter.format(sp.line_count)}
-                    </span>
-                  </div>
-
-                  {#if overrides.length > 0 || titles.length > 0}
-                    <div
-                      lang={primaryLang}
-                      class="flex flex-wrap gap-x-1.5 gap-y-0.5 pl-3.5 text-[10px] text-muted-foreground"
-                    >
-                      {#each overrides as ov (ov.name)}
-                        <span class="break-words">→ {ov.name}</span>
-                      {/each}
-                      {#each titles as tl (tl.name)}
-                        <span class="break-words opacity-80">{formatTitleVariant(tl.name)}</span>
-                      {/each}
-                    </div>
-                  {/if}
-
-                  {#if bins.length > 0}
-                    <div
-                      class="mt-0.5 flex h-2.5 w-full items-end gap-px overflow-hidden rounded-xs bg-surface-subtle/90 px-0.5 pt-0.5"
+                  <span class="flex min-w-0 items-center gap-1.5">
+                    <span
+                      class="size-2 shrink-0 rounded-full bg-muted-foreground/35"
                       aria-hidden="true"
-                    >
-                      {#each bins as level, binIdx (`sp-${sp.name}-${binIdx}`)}
+                    ></span>
+                    <span lang={primaryLang} class="truncate text-xs font-medium text-foreground">
+                      {sp.name}
+                    </span>
+                  </span>
+                  <span
+                    class="shrink-0 rounded-full border border-warning-border/80 bg-warning/70 px-1.5 py-px text-[10px] font-medium text-warning-foreground"
+                  >
+                    {t.dialogue.reader.metadataFallbackBadge}
+                  </span>
+                </li>
+              {:else}
+                {@const isSelected = selectedSet.has(sp.name)}
+                {@const color = speakerColors.get(sp.name) ?? null}
+                {@const bins = sparklines.get(sp.name) ?? []}
+                {@const overrides = sp.override_variants ?? []}
+                {@const titles = sp.title_variants ?? []}
+                <li>
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    onclick={() => onToggleSpeaker(sp.name)}
+                    onpointerenter={(event) => {
+                      if (event.pointerType === "mouse") {
+                        onHoverSpeaker(sp.name);
+                      }
+                    }}
+                    onpointerleave={() => onHoverSpeaker(null)}
+                    class={cn(
+                      "flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                      isSelected
+                        ? "border-primary/50 bg-accent/60"
+                        : "border-transparent hover:border-border-subtle hover:bg-surface-subtle",
+                    )}
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="flex min-w-0 items-center gap-1.5">
                         <span
-                          class="h-[var(--bar-h)] flex-1 rounded-t-[1px] bg-[var(--bar-bg)] opacity-[var(--bar-op)]"
-                          style:--bar-h={level > 0 ? `${Math.round(level * 100)}%` : "0%"}
-                          style:--bar-bg={color ?? "var(--muted-foreground)"}
-                          style:--bar-op={level > 0
-                            ? isSelected
-                              ? "0.95"
-                              : color
-                                ? "0.75"
-                                : "0.42"
-                            : "0"}
+                          class="size-2 shrink-0 rounded-full bg-[var(--dot-color)] opacity-[var(--dot-op)]"
+                          style:--dot-color={color ?? "var(--muted-foreground)"}
+                          style:--dot-op={color ? "1" : "0.4"}
+                          aria-hidden="true"
                         ></span>
-                      {/each}
+                        <span
+                          lang={primaryLang}
+                          class="truncate text-xs font-medium text-foreground"
+                        >
+                          {sp.name}
+                        </span>
+                      </span>
+                      <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
+                        {numberFormatter.format(sp.line_count)}
+                      </span>
                     </div>
-                  {/if}
-                </button>
-              </li>
+
+                    {#if overrides.length > 0 || titles.length > 0}
+                      <div
+                        lang={primaryLang}
+                        class="flex flex-wrap gap-x-1.5 gap-y-0.5 pl-3.5 text-[10px] text-muted-foreground"
+                      >
+                        {#each overrides as ov (ov.name)}
+                          <span class="break-words">→ {ov.name}</span>
+                        {/each}
+                        {#each titles as tl (tl.name)}
+                          <span class="break-words opacity-80">{formatTitleVariant(tl.name)}</span>
+                        {/each}
+                      </div>
+                    {/if}
+
+                    {#if bins.length > 0}
+                      <div
+                        class="mt-0.5 flex h-2.5 w-full items-end gap-px overflow-hidden rounded-xs bg-surface-subtle/90 px-0.5 pt-0.5"
+                        aria-hidden="true"
+                      >
+                        {#each bins as level, binIdx (`sp-${sp.name}-${binIdx}`)}
+                          <span
+                            class="h-[var(--bar-h)] flex-1 rounded-t-[1px] bg-[var(--bar-bg)] opacity-[var(--bar-op)]"
+                            style:--bar-h={level > 0 ? `${Math.round(level * 100)}%` : "0%"}
+                            style:--bar-bg={color ?? "var(--muted-foreground)"}
+                            style:--bar-op={level > 0
+                              ? isSelected
+                                ? "0.95"
+                                : color
+                                  ? "0.75"
+                                  : "0.42"
+                              : "0"}
+                          ></span>
+                        {/each}
+                      </div>
+                    {/if}
+                  </button>
+                </li>
+              {/if}
             {/each}
           </ul>
         {/if}

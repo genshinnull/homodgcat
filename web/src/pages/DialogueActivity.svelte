@@ -3,6 +3,7 @@
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import Search from "@lucide/svelte/icons/search";
@@ -18,10 +19,16 @@
     getCollectionKindLabel,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import { buildTextSearchUrl, createDefaultSearchState, type Locale } from "@/lib/search-url.ts";
+  import {
+    buildTextSearchUrl,
+    createDefaultSearchState,
+    type Channel,
+    type Locale,
+  } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
-  let { bundle, supported_locales, locale, activity }: DialogueActivityPageProps = $props();
+  let { bundle, supported_locales, channel, locale, activity }: DialogueActivityPageProps =
+    $props();
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
@@ -39,7 +46,7 @@
   const activitySearchUrl = $derived(
     buildTextSearchUrl(
       createDefaultSearchState({
-        channel: "REL",
+        channel,
         locale,
         activity_id: activity.activity_id,
       }),
@@ -48,7 +55,13 @@
 
   function switchLocale(next: Locale): void {
     if (next !== locale) {
-      router.get(buildDialogueActivityUrl(activity.activity_id, next));
+      router.get(buildDialogueActivityUrl(activity.activity_id, next, channel));
+    }
+  }
+
+  function switchChannel(next: Channel): void {
+    if (next !== channel) {
+      router.get(buildDialogueActivityUrl(activity.activity_id, locale, next));
     }
   }
 </script>
@@ -59,11 +72,11 @@
 
 <AppShell
   {bundle}
-  channel="REL"
+  {channel}
   {locale}
   activeNav="dialogue"
-  channelLockedRel={true}
-  onChannelSwitch={() => {}}
+  requiresDialogue={true}
+  onChannelSwitch={switchChannel}
 >
   <div class="flex flex-col gap-6">
     <div class="flex flex-col gap-3 border-b border-border pb-4">
@@ -72,14 +85,14 @@
         class="flex items-center gap-1.5 text-xs text-muted-foreground"
       >
         <Link
-          href={buildDialogueIndexUrl({ tab: "events", locale })}
+          href={buildDialogueIndexUrl({ channel, tab: "events", locale })}
           class="hover:text-primary hover:underline"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
         </Link>
         <ChevronRight class="size-3.5" aria-hidden="true" />
         <Link
-          href={buildDialogueIndexUrl({ tab: "events", locale })}
+          href={buildDialogueIndexUrl({ channel, tab: "events", locale })}
           class="hover:text-primary hover:underline"
         >
           {t.dialogue.tabs.events}
@@ -150,7 +163,7 @@
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {#each chapters as ch (ch.chapter_id)}
             <Link
-              href={buildDialogueChapterUrl(ch.chapter_id, locale)}
+              href={buildDialogueChapterUrl(ch.chapter_id, locale, channel)}
               class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle"
             >
               <div class="flex flex-col gap-1">
@@ -168,16 +181,30 @@
                     formatMessage(t.dialogue.browse.untitledChapter, { id: ch.chapter_id })}
                 </h3>
               </div>
-              <div class="flex items-center justify-between text-xs text-muted-foreground">
-                <span>
-                  {formatMessage(t.dialogue.browse.questsCount, {
-                    count: numberFormatter.format(ch.quest_count ?? 0),
-                  })}
-                  ·
-                  {formatMessage(t.dialogue.browse.linesCount, {
-                    count: numberFormatter.format(ch.line_count ?? 0),
-                  })}
-                </span>
+              <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span>
+                    {formatMessage(t.dialogue.browse.questsCount, {
+                      count: numberFormatter.format(ch.quest_count ?? 0),
+                    })}
+                    ·
+                    {formatMessage(t.dialogue.browse.linesCount, {
+                      count: numberFormatter.format(ch.line_count ?? 0),
+                    })}
+                  </span>
+                  {#if (ch.redacted_line_count ?? 0) > 0}
+                    <span
+                      class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                    >
+                      <EyeOff class="size-2.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                          count: numberFormatter.format(ch.redacted_line_count ?? 0),
+                        })}
+                      </span>
+                    </span>
+                  {/if}
+                </div>
                 <ArrowRight class="size-3.5 shrink-0 group-hover:text-primary" aria-hidden="true" />
               </div>
             </Link>
@@ -197,7 +224,7 @@
         >
           {#each quests as q (q.collection_id)}
             <Link
-              href={buildDialogueCollectionUrl(q.collection_id, { locale })}
+              href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
               class="group flex flex-wrap items-center justify-between gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle"
             >
               <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -219,12 +246,24 @@
                   {q.collection_id}
                 </code>
               </div>
-              <span class="inline-flex items-center gap-2 text-xs text-muted-foreground">
+              <span class="inline-flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>
                   {formatMessage(t.dialogue.browse.linesCount, {
                     count: numberFormatter.format(q.line_count ?? 0),
                   })}
                 </span>
+                {#if (q.redacted_line_count ?? 0) > 0}
+                  <span
+                    class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                  >
+                    <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                        count: numberFormatter.format(q.redacted_line_count ?? 0),
+                      })}
+                    </span>
+                  </span>
+                {/if}
                 <ArrowRight class="size-3.5 shrink-0 group-hover:text-primary" aria-hidden="true" />
               </span>
             </Link>
@@ -240,7 +279,7 @@
           <span>{t.dialogue.activityPage.directTalksSection}</span>
         </h2>
         <Link
-          href={buildDialogueCollectionUrl(directTalks.collection_id, { locale })}
+          href={buildDialogueCollectionUrl(directTalks.collection_id, { channel, locale })}
           class="group flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle"
         >
           <div class="flex flex-col gap-1">
@@ -257,7 +296,7 @@
               {directTalks.title || heading}
             </span>
           </div>
-          <div class="flex items-center gap-3 text-xs text-muted-foreground">
+          <div class="flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground">
             <span>
               {formatMessage(t.dialogue.browse.conversationsCount, {
                 count: numberFormatter.format(directTalks.conversation_count ?? 0),
@@ -267,6 +306,18 @@
                 count: numberFormatter.format(directTalks.line_count ?? 0),
               })}
             </span>
+            {#if (directTalks.redacted_line_count ?? 0) > 0}
+              <span
+                class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+              >
+                <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                <span>
+                  {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                    count: numberFormatter.format(directTalks.redacted_line_count ?? 0),
+                  })}
+                </span>
+              </span>
+            {/if}
             <ArrowRight class="size-3.5 shrink-0 group-hover:text-primary" aria-hidden="true" />
           </div>
         </Link>

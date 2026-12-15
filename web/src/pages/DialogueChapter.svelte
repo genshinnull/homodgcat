@@ -4,6 +4,7 @@
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Calendar from "@lucide/svelte/icons/calendar";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
   import Search from "@lucide/svelte/icons/search";
   import Tag from "@lucide/svelte/icons/tag";
   import Users from "@lucide/svelte/icons/users";
@@ -24,10 +25,21 @@
     getQuestTagLabel,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import { buildTextSearchUrl, createDefaultSearchState, type Locale } from "@/lib/search-url.ts";
+  import {
+    buildTextSearchUrl,
+    createDefaultSearchState,
+    type Channel,
+    type Locale,
+  } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
-  let { bundle, supported_locales, locale, chapter: data }: DialogueChapterPageProps = $props();
+  let {
+    bundle,
+    supported_locales,
+    channel,
+    locale,
+    chapter: data,
+  }: DialogueChapterPageProps = $props();
 
   let speakerQuery = $state("");
 
@@ -45,7 +57,7 @@
   const chapterSearchUrl = $derived(
     buildTextSearchUrl(
       createDefaultSearchState({
-        channel: "REL",
+        channel,
         locale,
         chapter_id: ch.chapter_id,
       }),
@@ -64,7 +76,13 @@
 
   function switchLocale(next: Locale): void {
     if (next !== locale) {
-      router.get(buildDialogueChapterUrl(ch.chapter_id, next));
+      router.get(buildDialogueChapterUrl(ch.chapter_id, next, channel));
+    }
+  }
+
+  function switchChannel(next: Channel): void {
+    if (next !== channel) {
+      router.get(buildDialogueChapterUrl(ch.chapter_id, locale, next));
     }
   }
 </script>
@@ -75,11 +93,11 @@
 
 <AppShell
   {bundle}
-  channel="REL"
+  {channel}
   {locale}
   activeNav="dialogue"
-  channelLockedRel={true}
-  onChannelSwitch={() => {}}
+  requiresDialogue={true}
+  onChannelSwitch={switchChannel}
 >
   <div class="flex flex-col gap-6">
     <div class="flex flex-col gap-3 border-b border-border pb-4">
@@ -88,14 +106,19 @@
         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
       >
         <Link
-          href={buildDialogueIndexUrl({ tab: "chapters", locale })}
+          href={buildDialogueIndexUrl({ channel, tab: "chapters", locale })}
           class="hover:text-primary hover:underline"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
         </Link>
         <ChevronRight class="size-3.5" aria-hidden="true" />
         <Link
-          href={buildDialogueIndexUrl({ tab: "chapters", locale, quest_family: ch.quest_family })}
+          href={buildDialogueIndexUrl({
+            channel,
+            tab: "chapters",
+            locale,
+            quest_family: ch.quest_family,
+          })}
           class="hover:text-primary hover:underline"
         >
           {getQuestFamilyLabel(ch.quest_family, t)}
@@ -142,6 +165,18 @@
                 count: numberFormatter.format(ch.line_count ?? 0),
               })}
             </span>
+            {#if (ch.redacted_line_count ?? 0) > 0}
+              <span
+                class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+              >
+                <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                <span>
+                  {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                    count: numberFormatter.format(ch.redacted_line_count ?? 0),
+                  })}
+                </span>
+              </span>
+            {/if}
           </div>
         </div>
 
@@ -185,7 +220,7 @@
           </span>
           {#each activities as act (act.activity_id)}
             <Link
-              href={buildDialogueActivityUrl(act.activity_id, locale)}
+              href={buildDialogueActivityUrl(act.activity_id, locale, channel)}
               class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground hover:border-primary/50 hover:text-primary"
             >
               <Calendar class="size-3" aria-hidden="true" />
@@ -216,7 +251,7 @@
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="font-mono text-xs text-muted-foreground">{idx + 1}.</span>
                   <Link
-                    href={buildDialogueCollectionUrl(q.collection_id, { locale })}
+                    href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                     class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
                   >
                     <span lang={dataLang}>
@@ -238,7 +273,7 @@
                 {#if q.quest_tag}
                   <div>
                     <Link
-                      href={buildDialogueTagUrl(q.quest_tag, locale)}
+                      href={buildDialogueTagUrl(q.quest_tag, locale, channel)}
                       class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
                     >
                       <Tag class="size-3" aria-hidden="true" />
@@ -249,12 +284,26 @@
                 {/if}
               </div>
 
-              <div class="flex shrink-0 items-center gap-2.5 text-xs text-muted-foreground">
+              <div
+                class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground"
+              >
                 <span>
                   {formatMessage(t.dialogue.browse.linesCount, {
                     count: numberFormatter.format(q.line_count ?? 0),
                   })}
                 </span>
+                {#if (q.redacted_line_count ?? 0) > 0}
+                  <span
+                    class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                  >
+                    <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                        count: numberFormatter.format(q.redacted_line_count ?? 0),
+                      })}
+                    </span>
+                  </span>
+                {/if}
                 {#if (q.subtitle_count ?? 0) > 0}
                   <span
                     class="rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px]"
@@ -265,7 +314,7 @@
                   </span>
                 {/if}
                 <Link
-                  href={buildDialogueCollectionUrl(q.collection_id, { locale })}
+                  href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                   aria-label={q.title || q.collection_id}
                   class="inline-flex size-7 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:border-primary/50 hover:text-primary"
                 >
@@ -315,52 +364,69 @@
 
         <ul class="flex max-h-[32rem] flex-col gap-1 overflow-y-auto">
           {#each filteredSpeakers as sp (sp.name)}
-            {@const overrides = sp.override_variants ?? []}
-            {@const titles = sp.title_variants ?? []}
-            <li>
-              <Link
-                href={buildTextSearchUrl(
-                  createDefaultSearchState({
-                    channel: "REL",
-                    locale,
-                    chapter_id: ch.chapter_id,
-                    speaker_name: sp.name,
-                  }),
-                )}
-                class="group flex flex-col gap-0.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-surface-subtle"
+            {@const isFallback = Boolean(sp.is_metadata_fallback)}
+            {#if isFallback}
+              <li
+                title={t.dialogue.reader.metadataFallbackTooltip}
+                class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs"
               >
-                <div class="flex items-center justify-between gap-2 text-xs">
-                  <span
-                    lang={dataLang}
-                    class="truncate font-medium text-foreground group-hover:text-primary"
-                  >
-                    {sp.name}
-                  </span>
-                  <span
-                    class="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground"
-                  >
-                    <span>{numberFormatter.format(sp.line_count)}</span>
-                    <ArrowUpRight
-                      class="size-3 opacity-60 group-hover:text-primary group-hover:opacity-100"
-                      aria-hidden="true"
-                    />
-                  </span>
-                </div>
-                {#if overrides.length > 0 || titles.length > 0}
-                  <div
-                    lang={dataLang}
-                    class="flex flex-wrap gap-x-1.5 text-[10px] text-muted-foreground"
-                  >
-                    {#each overrides as ov (ov.name)}
-                      <span>→ {ov.name}</span>
-                    {/each}
-                    {#each titles as tl (tl.name)}
-                      <span class="opacity-80">{formatTitleVariant(tl.name)}</span>
-                    {/each}
+                <span lang={dataLang} class="truncate font-medium text-foreground">
+                  {sp.name}
+                </span>
+                <span
+                  class="shrink-0 rounded-full border border-warning-border/80 bg-warning/70 px-1.5 py-px text-[10px] font-medium text-warning-foreground"
+                >
+                  {t.dialogue.reader.metadataFallbackBadge}
+                </span>
+              </li>
+            {:else}
+              {@const overrides = sp.override_variants ?? []}
+              {@const titles = sp.title_variants ?? []}
+              <li>
+                <Link
+                  href={buildTextSearchUrl(
+                    createDefaultSearchState({
+                      channel,
+                      locale,
+                      chapter_id: ch.chapter_id,
+                      speaker_name: sp.name,
+                    }),
+                  )}
+                  class="group flex flex-col gap-0.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-surface-subtle"
+                >
+                  <div class="flex items-center justify-between gap-2 text-xs">
+                    <span
+                      lang={dataLang}
+                      class="truncate font-medium text-foreground group-hover:text-primary"
+                    >
+                      {sp.name}
+                    </span>
+                    <span
+                      class="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground"
+                    >
+                      <span>{numberFormatter.format(sp.line_count)}</span>
+                      <ArrowUpRight
+                        class="size-3 opacity-60 group-hover:text-primary group-hover:opacity-100"
+                        aria-hidden="true"
+                      />
+                    </span>
                   </div>
-                {/if}
-              </Link>
-            </li>
+                  {#if overrides.length > 0 || titles.length > 0}
+                    <div
+                      lang={dataLang}
+                      class="flex flex-wrap gap-x-1.5 text-[10px] text-muted-foreground"
+                    >
+                      {#each overrides as ov (ov.name)}
+                        <span>→ {ov.name}</span>
+                      {/each}
+                      {#each titles as tl (tl.name)}
+                        <span class="opacity-80">{formatTitleVariant(tl.name)}</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </Link>
+              </li>
+            {/if}
           {/each}
         </ul>
       </aside>

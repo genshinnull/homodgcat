@@ -27,6 +27,7 @@
   interface Props {
     target: DocKeysTarget | null;
     shortSha: string;
+    hasChannelDialogue?: boolean;
     maxDocKeysOffset: number | null;
     onClose: () => void;
     onOpenHistory: (target: HistoryTarget) => void;
@@ -41,7 +42,14 @@
     readonly error: boolean;
   }
 
-  let { target, shortSha, maxDocKeysOffset, onClose, onOpenHistory }: Props = $props();
+  let {
+    target,
+    shortSha,
+    hasChannelDialogue = true,
+    maxDocKeysOffset,
+    onClose,
+    onOpenHistory,
+  }: Props = $props();
 
   let loadedState = $state.raw<LoadedKeysState | null>(null);
   let copiedId = $state<string | null>(null);
@@ -56,7 +64,9 @@
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
 
   const targetKey = $derived(
-    target === null ? null : buildDocKeysHelperUrl(target.hit, target.state, shortSha, 0, 1),
+    target === null
+      ? null
+      : buildDocKeysHelperUrl(target.hit, target.state, shortSha, 0, 1, hasChannelDialogue),
   );
   const activeLoaded = $derived(
     targetKey !== null && loadedState !== null && loadedState.key === targetKey
@@ -219,6 +229,7 @@
         shortSha,
         offset,
         limit,
+        hasChannelDialogue,
       );
       const response = await fetch(url, {
         headers: { Accept: "application/json" },
@@ -276,6 +287,7 @@
       shortSha,
       currentTarget.hit.keys.length,
       init.nextBatchSize,
+      hasChannelDialogue,
     );
     void fetch(url, {
       headers: { Accept: "application/json" },

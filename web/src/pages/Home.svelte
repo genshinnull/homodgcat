@@ -18,6 +18,7 @@
   import {
     buildChannelNavUrl,
     buildTextSearchUrl,
+    channelHasDialogue,
     createDefaultSearchState,
     type Channel,
     type Locale,
@@ -103,6 +104,37 @@
     selectedLocale === "EN"
       ? (patch_summary.dialogue_speakers_en ?? patch_summary.dialogue_speakers ?? 0)
       : (patch_summary.dialogue_speakers_chs ?? patch_summary.dialogue_speakers ?? 0),
+  );
+
+  const otherChannel = $derived<Channel>(channel === "REL" ? "BETA" : "REL");
+  const otherChannelHasDialogue = $derived(
+    (otherChannel === "BETA" ? bundle.has_beta : true) && channelHasDialogue(bundle, otherChannel),
+  );
+  const otherChannelFromVersion = $derived(
+    otherChannel === "BETA" ? bundle.previous_beta_base : bundle.previous_rel,
+  );
+  const otherChannelToVersion = $derived(
+    otherChannel === "BETA" ? bundle.latest_beta : bundle.latest_rel,
+  );
+  const dialogueChangelogUrl = $derived(
+    buildChannelNavUrl(
+      "/changelog/dialogue",
+      dialogueCollections !== null ? channel : otherChannelHasDialogue ? otherChannel : channel,
+      selectedLocale,
+      { allowBetaDialogue: bundle.has_beta_dialogue },
+    ),
+  );
+  const dialogueBrowseUrl = $derived(
+    buildChannelNavUrl(
+      "/dialogue",
+      channelHasDialogue(bundle, channel)
+        ? channel
+        : otherChannelHasDialogue
+          ? otherChannel
+          : channel,
+      selectedLocale,
+      { allowBetaDialogue: bundle.has_beta_dialogue },
+    ),
   );
 
   const pageTitle = $derived.by(() => {
@@ -342,7 +374,7 @@
         </Link>
 
         <Link
-          href={buildChannelNavUrl("/changelog/dialogue", channel, selectedLocale)}
+          href={dialogueChangelogUrl}
           prefetch
           class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
@@ -355,7 +387,7 @@
               aria-hidden="true"
             />
           </div>
-          {#if channel === "REL" && dialogueCollections !== null}
+          {#if dialogueCollections !== null}
             <div class="font-mono text-xl font-semibold text-foreground">
               {formatMessage(t.portal.patchDialogueCount, {
                 count: formatCount(dialogueCollections),
@@ -368,13 +400,18 @@
             </p>
           {:else}
             <div class="font-mono text-xl font-semibold text-muted-foreground">
-              {t.portal.patchDialogueRelOnly}
+              {t.portal.patchDialogueUnavailable}
             </div>
             <p class="text-xs text-muted-foreground">
-              {formatMessage(t.portal.patchDialogueRelOnlyDetail, {
-                from: bundle.previous_rel ?? "—",
-                to: bundle.latest_rel ?? "—",
-              })}
+              {#if otherChannelHasDialogue}
+                {formatMessage(t.portal.patchDialogueUnavailableDetail, {
+                  channel: t.channels[otherChannel],
+                  from: otherChannelFromVersion ?? "—",
+                  to: otherChannelToVersion ?? "—",
+                })}
+              {:else}
+                {t.portal.patchDialogueUnavailableNone}
+              {/if}
             </p>
           {/if}
         </Link>
@@ -442,7 +479,7 @@
         </Link>
 
         <Link
-          href={buildChannelNavUrl("/dialogue", channel, selectedLocale)}
+          href={dialogueBrowseUrl}
           prefetch
           class="group flex flex-col justify-between gap-4 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >

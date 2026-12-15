@@ -6,7 +6,7 @@ import type {
   DialogueLineRef,
 } from "@/generated/types";
 import { formatMessage, type Messages } from "@/lib/i18n.svelte.ts";
-import type { Locale } from "@/lib/search-url.ts";
+import type { Channel, Locale } from "@/lib/search-url.ts";
 
 export type CollectionKind = CollectionSummary["kind"];
 export type QuestFamily = NonNullable<CollectionSummary["quest_family"]>;
@@ -31,13 +31,29 @@ export function resolveFullConvKey(collectionId: string, convParam: string | nul
   return cleaned.startsWith(prefix) ? cleaned : `${prefix}${cleaned}`;
 }
 
+interface CommonDialogueUrlParams {
+  readonly channel?: Channel;
+  readonly locale?: Locale;
+  readonly secondaryLocale?: Locale | null;
+}
+
+function appendCommonParams(params: URLSearchParams, options: CommonDialogueUrlParams): void {
+  if (options.channel === "BETA") {
+    params.set("channel", "BETA");
+  }
+  if (options.locale === "EN") {
+    params.set("locale", "EN");
+  }
+  if (options.secondaryLocale !== undefined && options.secondaryLocale !== null) {
+    params.set("secondary", "1");
+  }
+}
+
 export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): string {
   const params = new URLSearchParams();
+  appendCommonParams(params, { channel: state.channel, locale: state.locale });
   if (state.tab !== undefined && state.tab !== "chapters") {
     params.set("tab", state.tab);
-  }
-  if (state.locale === "EN") {
-    params.set("locale", "EN");
   }
   if (state.quest_family) {
     params.set("family", state.quest_family);
@@ -61,26 +77,48 @@ export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): 
   return qs ? `/dialogue?${qs}` : "/dialogue";
 }
 
-export function buildDialogueChapterUrl(chapterId: number, locale: Locale = "CHS"): string {
+export function buildDialogueChapterUrl(
+  chapterId: number,
+  locale: Locale = "CHS",
+  channel: Channel = "REL",
+): string {
+  const params = new URLSearchParams();
+  appendCommonParams(params, { channel, locale });
+  const qs = params.toString();
   const base = `/dialogue/chapters/${chapterId}`;
-  return locale === "EN" ? `${base}?locale=EN` : base;
+  return qs ? `${base}?${qs}` : base;
 }
 
-export function buildDialogueActivityUrl(activityId: number, locale: Locale = "CHS"): string {
+export function buildDialogueActivityUrl(
+  activityId: number,
+  locale: Locale = "CHS",
+  channel: Channel = "REL",
+): string {
+  const params = new URLSearchParams();
+  appendCommonParams(params, { channel, locale });
+  const qs = params.toString();
   const base = `/dialogue/activities/${activityId}`;
-  return locale === "EN" ? `${base}?locale=EN` : base;
+  return qs ? `${base}?${qs}` : base;
 }
 
 export function encodePathSegment(segment: string): string {
   return encodeURIComponent(segment).replaceAll("%3A", ":");
 }
 
-export function buildDialogueTagUrl(tag: string, locale: Locale = "CHS"): string {
+export function buildDialogueTagUrl(
+  tag: string,
+  locale: Locale = "CHS",
+  channel: Channel = "REL",
+): string {
+  const params = new URLSearchParams();
+  appendCommonParams(params, { channel, locale });
+  const qs = params.toString();
   const base = `/dialogue/tags/${encodePathSegment(tag)}`;
-  return locale === "EN" ? `${base}?locale=EN` : base;
+  return qs ? `${base}?${qs}` : base;
 }
 
 interface CollectionUrlOptions {
+  readonly channel?: Channel;
   readonly locale?: Locale;
   readonly secondaryLocale?: Locale | null;
   readonly changes?: boolean;
@@ -98,12 +136,7 @@ export function buildDialogueCollectionUrl(
   options: CollectionUrlOptions = {},
 ): string {
   const params = new URLSearchParams();
-  if (options.locale === "EN") {
-    params.set("locale", "EN");
-  }
-  if (options.secondaryLocale !== undefined && options.secondaryLocale !== null) {
-    params.set("secondary", "1");
-  }
+  appendCommonParams(params, options);
   if (options.changes) {
     params.set("changes", "1");
   }
@@ -141,6 +174,7 @@ export function buildDialogueCollectionUrl(
 }
 
 interface ConversationUrlOptions {
+  readonly channel?: Channel;
   readonly locale?: Locale;
   readonly secondaryLocale?: Locale | null;
   readonly hash?: string | null;
@@ -155,12 +189,7 @@ export function buildDialogueConversationUrl(
     .map((segment) => encodePathSegment(segment))
     .join("/");
   const params = new URLSearchParams();
-  if (options.locale === "EN") {
-    params.set("locale", "EN");
-  }
-  if (options.secondaryLocale !== undefined && options.secondaryLocale !== null) {
-    params.set("secondary", "1");
-  }
+  appendCommonParams(params, options);
   const qs = params.toString();
   const hash = options.hash ? `#${options.hash.replace(/^#/, "")}` : "";
   return `/dialogue/conversations/${encodedPath}${qs ? `?${qs}` : ""}${hash}`;
@@ -168,9 +197,7 @@ export function buildDialogueConversationUrl(
 
 export function buildDialogueChangelogUrl(state: Partial<DialogueChangelogQueryState>): string {
   const params = new URLSearchParams();
-  if (state.locale === "EN") {
-    params.set("locale", "EN");
-  }
+  appendCommonParams(params, { channel: state.channel, locale: state.locale });
   if (state.view === "speakers") {
     params.set("view", "speakers");
   }
@@ -213,6 +240,7 @@ export function buildDuplicateNodeRefKeys(refs: readonly DialogueLineRef[]): Rea
 }
 
 interface DialogueRefUrlOptions {
+  readonly channel?: Channel;
   readonly locale: Locale;
   readonly secondaryLocale?: Locale | null;
   readonly textKey?: string;
@@ -220,10 +248,11 @@ interface DialogueRefUrlOptions {
 }
 
 export function buildDialogueRefUrl(ref: DialogueLineRef, options: DialogueRefUrlOptions): string {
-  const { locale, secondaryLocale = null, textKey, disambiguateConv = false } = options;
+  const { channel, locale, secondaryLocale = null, textKey, disambiguateConv = false } = options;
 
   if (ref.jump_kind === "conversation" && ref.conversation_key) {
     return buildDialogueConversationUrl(ref.conversation_key, {
+      channel,
       locale,
       secondaryLocale,
       hash:
@@ -239,6 +268,7 @@ export function buildDialogueRefUrl(ref: DialogueLineRef, options: DialogueRefUr
     ref.dialog_node_id !== undefined
   ) {
     return buildDialogueCollectionUrl(ref.collection_id, {
+      channel,
       locale,
       secondaryLocale,
       node: ref.dialog_node_id,
@@ -253,6 +283,7 @@ export function buildDialogueRefUrl(ref: DialogueLineRef, options: DialogueRefUr
     textKey
   ) {
     return buildDialogueCollectionUrl(ref.collection_id, {
+      channel,
       locale,
       secondaryLocale,
       hash: `subtitle-${ref.cutscene_id}-${textKey}`,
@@ -261,6 +292,7 @@ export function buildDialogueRefUrl(ref: DialogueLineRef, options: DialogueRefUr
 
   if (ref.dialog_node_id !== null && ref.dialog_node_id !== undefined) {
     return buildDialogueCollectionUrl(ref.collection_id, {
+      channel,
       locale,
       secondaryLocale,
       conv: disambiguateConv && ref.conversation_key ? ref.conversation_key : null,
@@ -269,6 +301,7 @@ export function buildDialogueRefUrl(ref: DialogueLineRef, options: DialogueRefUr
   }
 
   return buildDialogueCollectionUrl(ref.collection_id, {
+    channel,
     locale,
     secondaryLocale,
   });

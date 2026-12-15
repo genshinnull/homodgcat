@@ -32,6 +32,7 @@
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
     buildTextSearchUrl,
+    channelHasDialogue,
     countActiveAdvancedFilters,
     hasActiveQuery,
     type SearchMode,
@@ -86,7 +87,10 @@
     void serverLocale;
     return serverCaseSensitive;
   });
-  const resultKeyPrefix = $derived(buildTextSearchUrl(queryState, { changelogMode }));
+  const hasChannelDialogue = $derived(channelHasDialogue(bundle, queryState.channel));
+  const resultKeyPrefix = $derived(
+    buildTextSearchUrl(queryState, { changelogMode, hasChannelDialogue }),
+  );
 
   let keysTarget = $derived.by<DocKeysTarget | null>(() => {
     void resultKeyPrefix;
@@ -122,10 +126,17 @@
   function navigateWith(next: TextSearchQueryState, preserveScroll = false): void {
     historyTarget = null;
     keysTarget = null;
-    router.get(buildTextSearchUrl(next, { changelogMode }), undefined, {
-      preserveState: true,
-      preserveScroll,
-    });
+    router.get(
+      buildTextSearchUrl(next, {
+        changelogMode,
+        hasChannelDialogue: channelHasDialogue(bundle, next.channel),
+      }),
+      undefined,
+      {
+        preserveState: true,
+        preserveScroll,
+      },
+    );
   }
 
   function handleModeSwitch(nextMode: SearchMode): void {
@@ -213,7 +224,10 @@
   }
 
   function buildPageUrl(targetPage: number): string {
-    return buildTextSearchUrl({ ...queryState, page: targetPage }, { changelogMode });
+    return buildTextSearchUrl(
+      { ...queryState, page: targetPage },
+      { changelogMode, hasChannelDialogue },
+    );
   }
 </script>
 
@@ -425,6 +439,7 @@
 <DocKeysDrawer
   target={keysTarget}
   shortSha={bundle.short_sha}
+  {hasChannelDialogue}
   {maxDocKeysOffset}
   onClose={() => {
     keysTarget = null;

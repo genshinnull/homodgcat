@@ -16,10 +16,12 @@
     buildHelperUrl,
     buildTextSearchUrl,
     createDefaultSearchState,
+    type Channel,
     type Locale,
   } from "@/lib/search-url.ts";
 
   interface Props {
+    channel: Channel;
     collectionId: string;
     locale: Locale;
     shortSha: string;
@@ -33,6 +35,7 @@
   const PAGE_BATCH = 120;
 
   let {
+    channel,
     collectionId,
     locale,
     shortSha,
@@ -44,6 +47,7 @@
   }: Props = $props();
 
   let filterQuery = $derived.by(() => {
+    void channel;
     void collectionId;
     void locale;
     return "";
@@ -54,6 +58,7 @@
   let fetchErrorKey = $state<string | null>(null);
   let visibleCount = $derived.by(() => {
     void filterQuery;
+    void channel;
     void collectionId;
     void locale;
     return PAGE_BATCH;
@@ -64,7 +69,7 @@
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
 
-  const cacheKey = $derived(`${collectionId}:${locale}`);
+  const cacheKey = $derived(`${channel}:${collectionId}:${locale}`);
   let isWideDesktop = $state(false);
   const shouldLoad = $derived(mobileOpen || (desktopOpen && isWideDesktop));
   const isLoaded = $derived(loadedKey === cacheKey);
@@ -90,7 +95,7 @@
     }
     const url = buildHelperUrl(
       "/_internal/dialogue/collection-speakers",
-      { collection: collectionId, locale },
+      { collection: collectionId, channel, locale },
       shortSha,
     );
     const controller = new AbortController();
@@ -159,7 +164,7 @@
   function buildSpeakerSearchHref(speakerName: string): string {
     return buildTextSearchUrl(
       createDefaultSearchState({
-        channel: "REL",
+        channel,
         locale,
         collection_id: collectionId,
         speaker_name: speakerName,

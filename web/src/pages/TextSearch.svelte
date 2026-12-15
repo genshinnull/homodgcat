@@ -7,7 +7,8 @@
   import { getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
     buildTextSearchUrl,
-    withClearedDialogueFilters,
+    channelHasDialogue,
+    switchTextSearchChannel,
     type Channel,
   } from "@/lib/search-url.ts";
 
@@ -37,29 +38,14 @@
     return `${t.search.pageTitle} — ${t.siteName}`;
   });
 
-  function sanitizeVersionBoundsForRel(
-    state: TextSearchPageProps["state"],
-  ): TextSearchPageProps["state"] {
-    const betaLabels = new Set(versions.filter((v) => v.channel === "BETA").map((v) => v.label));
-    return {
-      ...state,
-      first_seen_min:
-        state.first_seen_min !== null && betaLabels.has(state.first_seen_min)
-          ? null
-          : state.first_seen_min,
-      first_seen_max:
-        state.first_seen_max !== null && betaLabels.has(state.first_seen_max)
-          ? null
-          : state.first_seen_max,
-    };
-  }
-
   function handleChannelSwitch(next: Channel): void {
-    const nextState =
-      next === "BETA"
-        ? withClearedDialogueFilters({ ...queryState, channel: next, page: 1 })
-        : sanitizeVersionBoundsForRel({ ...queryState, channel: next, page: 1 });
-    router.get(buildTextSearchUrl(nextState, { changelogMode: false }));
+    const nextState = switchTextSearchChannel(queryState, next, { versions, bundle });
+    router.get(
+      buildTextSearchUrl(nextState, {
+        changelogMode: false,
+        hasChannelDialogue: channelHasDialogue(bundle, next),
+      }),
+    );
   }
 </script>
 

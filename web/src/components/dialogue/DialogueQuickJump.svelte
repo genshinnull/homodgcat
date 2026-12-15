@@ -27,11 +27,13 @@
     buildHelperUrl,
     buildTextSearchUrl,
     createDefaultSearchState,
+    type Channel,
     type Locale,
   } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
+    channel: Channel;
     locale: Locale;
     shortSha: string;
   }
@@ -53,7 +55,7 @@
         readonly href: string;
       };
 
-  let { locale, shortSha }: Props = $props();
+  let { channel, locale, shortSha }: Props = $props();
 
   let query = $state("");
   let open = $state(false);
@@ -105,7 +107,7 @@
         meta: hit.quest_family
           ? `${t.search.filters.matchKinds.chapter} · ${hit.quest_family}`
           : t.search.filters.matchKinds.chapter,
-        href: buildDialogueChapterUrl(hit.chapter_id, locale),
+        href: buildDialogueChapterUrl(hit.chapter_id, locale, channel),
         matchKind: "chapter",
       };
     }
@@ -120,7 +122,7 @@
         label:
           hit.title || formatMessage(t.dialogue.browse.untitledActivity, { id: hit.activity_id }),
         meta: t.search.filters.matchKinds.activity,
-        href: buildDialogueActivityUrl(hit.activity_id, locale),
+        href: buildDialogueActivityUrl(hit.activity_id, locale, channel),
         matchKind: "activity",
       };
     }
@@ -151,7 +153,7 @@
       group: "collection",
       label,
       meta: metaParts.join(" · ") || targetId,
-      href: buildDialogueCollectionUrl(targetId, { locale }),
+      href: buildDialogueCollectionUrl(targetId, { channel, locale }),
       matchKind: "collection",
     };
   }
@@ -200,7 +202,7 @@
       meta: formatSpeakerCountMeta(speaker),
       href: buildTextSearchUrl(
         createDefaultSearchState({
-          channel: "REL",
+          channel,
           locale,
           speaker_name: speaker.name,
         }),
@@ -227,12 +229,12 @@
       activeController = controller;
       const collUrl = buildHelperUrl(
         "/_internal/autocomplete/collections",
-        { q: cleaned, locale, limit: 8 },
+        { q: cleaned, channel, locale, limit: 8 },
         shortSha,
       );
       const spUrl = buildHelperUrl(
         "/_internal/autocomplete/speakers",
-        { q: cleaned, locale, limit: 5 },
+        { q: cleaned, channel, locale, limit: 5 },
         shortSha,
       );
       void Promise.all([

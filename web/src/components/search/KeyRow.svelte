@@ -176,6 +176,7 @@
         id: `dlg-${i}-${ref.collection_id}-${ref.dialog_node_id ?? ref.conversation_key ?? i}`,
         kind: "dialogue",
         href: buildDialogueRefUrl(ref, {
+          channel,
           locale,
           secondaryLocale,
           textKey: keyItem.text_key,

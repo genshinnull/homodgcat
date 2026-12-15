@@ -2,6 +2,7 @@
   import { Link, router } from "@inertiajs/svelte";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
+  import EyeOff from "@lucide/svelte/icons/eye-off";
   import Tag from "@lucide/svelte/icons/tag";
 
   import AppShell from "@/components/AppShell.svelte";
@@ -15,10 +16,11 @@
     getQuestTagLabel,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import type { Locale } from "@/lib/search-url.ts";
+  import type { Channel, Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
-  let { bundle, supported_locales, locale, tag_data, all_tags }: DialogueTagPageProps = $props();
+  let { bundle, supported_locales, channel, locale, tag_data, all_tags }: DialogueTagPageProps =
+    $props();
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
@@ -30,7 +32,13 @@
 
   function switchLocale(next: Locale): void {
     if (next !== locale) {
-      router.get(buildDialogueTagUrl(tag_data.tag, next));
+      router.get(buildDialogueTagUrl(tag_data.tag, next, channel));
+    }
+  }
+
+  function switchChannel(next: Channel): void {
+    if (next !== channel) {
+      router.get(buildDialogueTagUrl(tag_data.tag, locale, next));
     }
   }
 </script>
@@ -41,11 +49,11 @@
 
 <AppShell
   {bundle}
-  channel="REL"
+  {channel}
   {locale}
   activeNav="dialogue"
-  channelLockedRel={true}
-  onChannelSwitch={() => {}}
+  requiresDialogue={true}
+  onChannelSwitch={switchChannel}
 >
   <div class="flex flex-col gap-5">
     <div class="flex flex-col gap-3 border-b border-border pb-4">
@@ -54,14 +62,14 @@
         class="flex items-center gap-1.5 text-xs text-muted-foreground"
       >
         <Link
-          href={buildDialogueIndexUrl({ tab: "chapters", locale })}
+          href={buildDialogueIndexUrl({ channel, tab: "chapters", locale })}
           class="hover:text-primary hover:underline"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
         </Link>
         <ChevronRight class="size-3.5" aria-hidden="true" />
         <Link
-          href={buildDialogueIndexUrl({ tab: "tags", locale })}
+          href={buildDialogueIndexUrl({ channel, tab: "tags", locale })}
           class="hover:text-primary hover:underline"
         >
           {t.dialogue.tabs.tags}
@@ -110,7 +118,7 @@
       <div class="flex flex-wrap items-center gap-1.5 pt-1">
         {#each all_tags as item (item.tag)}
           <Link
-            href={buildDialogueTagUrl(item.tag, locale)}
+            href={buildDialogueTagUrl(item.tag, locale, channel)}
             class={cn(
               "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors",
               item.tag === tag_data.tag
@@ -145,7 +153,7 @@
                   {q.quest_family}
                 </Badge>
                 <Link
-                  href={buildDialogueCollectionUrl(q.collection_id, { locale })}
+                  href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                   class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
                 >
                   <span lang={dataLang}>
@@ -161,7 +169,7 @@
               </div>
               {#if q.chapter_id !== null && q.chapter_id !== undefined}
                 <Link
-                  href={buildDialogueChapterUrl(q.chapter_id, locale)}
+                  href={buildDialogueChapterUrl(q.chapter_id, locale, channel)}
                   class="w-fit text-xs text-muted-foreground hover:text-primary hover:underline"
                 >
                   <span lang={dataLang}>
@@ -171,12 +179,24 @@
               {/if}
             </div>
 
-            <div class="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
+            <div class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground">
               <span>
                 {formatMessage(t.dialogue.browse.linesCount, {
                   count: numberFormatter.format(q.line_count ?? 0),
                 })}
               </span>
+              {#if (q.redacted_line_count ?? 0) > 0}
+                <span
+                  class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                >
+                  <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                  <span>
+                    {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                      count: numberFormatter.format(q.redacted_line_count ?? 0),
+                    })}
+                  </span>
+                </span>
+              {/if}
               {#if (q.subtitle_count ?? 0) > 0}
                 <span
                   class="rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px]"
@@ -187,7 +207,7 @@
                 </span>
               {/if}
               <Link
-                href={buildDialogueCollectionUrl(q.collection_id, { locale })}
+                href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                 aria-label={q.title || q.collection_id}
                 class="inline-flex size-7 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:border-primary/50 hover:text-primary"
               >
