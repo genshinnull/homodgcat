@@ -449,10 +449,10 @@ class TestSchemas:
                 assert beta_series_label(m.version.replace(".5x", ".50")) == m.version
             exp = dict(schema_models.CORE_TEXT_TABLES)
             if not is_beta:
-                exp.update(schema_models.REL_DIALOGUE_SOURCES)
+                exp.update(schema_models.DIALOGUE_SOURCES)
             for src_path, req_fields in exp.items():
                 fmap = m.sources[src_path].fields
-                opt = set(schema_models.REL_DIALOGUE_OPTIONAL_FIELDS.get(src_path, ()))
+                opt = set(schema_models.DIALOGUE_OPTIONAL_FIELDS.get(src_path, ()))
                 assert not (set(fmap) - (set(req_fields) | opt))
                 dedups = [(c.rpartition(".")[0], fmap[c]) for c in req_fields]
                 assert all(k.strip() for _, k in dedups) and len(dedups) == len(set(dedups))

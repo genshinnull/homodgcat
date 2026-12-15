@@ -13,14 +13,13 @@ from homodgcat.schemas import helpers
 from homodgcat.schemas import loader as schema_loader
 from homodgcat.schemas import models as schema_models
 from homodgcat.schemas.resolve_core import resolve_core_text_schemas
-from homodgcat.schemas.resolve_dialogue import resolve_rel_dialogue_schemas
+from homodgcat.schemas.resolve_dialogue import resolve_dialogue_schemas
 from homodgcat.schemas.solver import ResolverEnv
 from homodgcat.schemas.validator import validate_snapshot_schema
 from homodgcat.sources import timeline as source_timeline
 from homodgcat.sources.base import DIALOGUE_TREE_PATHS, SourceError
 
-_REL_PATHS: tuple[str, ...] = ("TextMap", "ExcelBinOutput", *DIALOGUE_TREE_PATHS)
-_BETA_PATHS: tuple[str, ...] = ("TextMap", "ExcelBinOutput")
+_SCHEMA_PATHS: tuple[str, ...] = ("TextMap", "ExcelBinOutput", *DIALOGUE_TREE_PATHS)
 _CHECK_ERRORS = (schema_models.SchemaError, SourceError, OSError, KeyError, ValueError)
 
 
@@ -43,10 +42,9 @@ class _PreparedResolver:
 def _resolve_worker(
     job: _ResolveJob,
 ) -> tuple[schema_models.FieldMapping, schema_models.ResolutionReport]:
-    paths = _REL_PATHS if job.version.channel == "REL" else _BETA_PATHS
     with source_timeline.git_sessions() as sessions:
         primary = source_timeline.open_reader_from_spec(
-            job.primary_spec, sessions, tree_paths=paths
+            job.primary_spec, sessions, tree_paths=_SCHEMA_PATHS
         )
         snapshot = source_timeline.Snapshot(
             job.version,
@@ -71,7 +69,7 @@ def resolve_snapshot_schema(
     should_resolve_dialogue = (
         include_dialogue
         if include_dialogue is not None
-        else (channel == "REL" and helpers.snapshot_has_dialogue_sources(snapshot))
+        else helpers.snapshot_has_dialogue_sources(snapshot)
     )
     cache = helpers.SnapshotDataCache(snapshot)
     textmap_keys, textmap_lengths = cache.textmap_keys_and_lengths(
@@ -84,7 +82,7 @@ def resolve_snapshot_schema(
     env = ResolverEnv(cache, textmap_keys, textmap_lengths, channel, cfg)
     resolve_core_text_schemas(env)
     if should_resolve_dialogue:
-        resolve_rel_dialogue_schemas(env)
+        resolve_dialogue_schemas(env)
     out_version = snapshot.version.label if version_label is None else version_label
     mapping = schema_models.FieldMapping(version=out_version, sources=env.sources_out)
     validate_snapshot_schema(
@@ -103,13 +101,30 @@ def _resolve_narrow(
     item: _PreparedResolver, config: schema_models.ResolverConfig | None
 ) -> tuple[schema_models.FieldMapping, schema_models.ResolutionReport]:
     snapshot = item.snapshot
-    narrow = source_timeline.narrow_reader(
-        snapshot.primary_reader,
-        _REL_PATHS if snapshot.version.channel == "REL" else _BETA_PATHS,
-    )
+    narrow = source_timeline.narrow_reader(snapshot.primary_reader, _SCHEMA_PATHS)
     if narrow is not snapshot.primary_reader:
         snapshot = replace(snapshot, primary_reader=narrow)
     return resolve_snapshot_schema(snapshot, config=config, version_label=item.version_label)
+
+
+def active_schema_snapshots(
+    timeline: source_timeline.SnapshotTimeline,
+) -> tuple[source_timeline.Snapshot, ...]:
+    candidates: list[source_timeline.Snapshot] = []
+    if timeline.previous_rel is not None:
+        candidates.append(timeline.previous_rel)
+    candidates.append(timeline.latest_rel)
+    if timeline.latest_beta is not None:
+        if helpers.snapshot_has_dialogue_sources(timeline.latest_beta):
+            for prev_beta in reversed(timeline.beta_snapshots[:-1]):
+                if helpers.snapshot_has_dialogue_sources(prev_beta):
+                    candidates.append(prev_beta)
+                    break
+        candidates.append(timeline.latest_beta)
+    by_label: dict[str, source_timeline.Snapshot] = {}
+    for snapshot in candidates:
+        by_label[schema_loader.mapping_version_label(snapshot.version)] = snapshot
+    return tuple(by_label.values())
 
 
 def _prepare_jobs(
@@ -118,7 +133,7 @@ def _prepare_jobs(
     config: schema_models.ResolverConfig | None,
 ) -> list[_PreparedResolver]:
     prepared: list[_PreparedResolver] = []
-    for snapshot in timeline.active_schema_snapshots():
+    for snapshot in active_schema_snapshots(timeline):
         version_label = schema_loader.mapping_version_label(snapshot.version)
         primary_spec = source_timeline.reader_to_spec(snapshot.primary_reader)
         job = (
@@ -150,7 +165,7 @@ def resolve_active_schemas(
     if spawn_cap >= 1 and len(jobs) >= 2 and len(jobs) == len(prepared):
         local_idx = max(
             range(len(prepared)),
-            key=lambda idx: (prepared[idx].snapshot.version.channel == "REL", idx),
+            key=lambda idx: (helpers.snapshot_has_dialogue_sources(prepared[idx].snapshot), idx),
         )
         worker_indices = [idx for idx in range(len(prepared)) if idx != local_idx]
         with spawn_executor(min(spawn_cap, len(worker_indices))) as executor:

@@ -24,6 +24,7 @@ _KIND_INFO: dict[schema_models.FieldKind, tuple[int, type, bool]] = {
     "str_list": (8, str, True),
     "dict": (16, dict, False),
     "dict_list": (32, dict, True),
+    "str_or_int": (64, object, False),
 }
 
 _BINOUTPUT_GROUP_DIRS: dict[str, tuple[str, int]] = {
@@ -324,22 +325,26 @@ def textmap_avg_length(
     return (total_len / count) if count else 0.0
 
 
+def snapshot_has_excel_table(snapshot: Snapshot, table_path: str) -> bool:
+    if "*" in table_path:
+        return any(
+            fnmatch.fnmatchcase(file_path, table_path)
+            for file_path in snapshot.list_files("ExcelBinOutput")
+        )
+    return snapshot.has_file(table_path)
+
+
 def snapshot_has_dialogue_sources(snapshot: Snapshot) -> bool:
-    if snapshot.version.channel != "REL":
-        return False
-    if any(
-        snapshot.has_file(table_path)
-        for table_path in schema_models.DIALOGUE_EXCEL_TABLES
-        if "*" not in table_path
-    ) or any(
-        file_path.startswith("ExcelBinOutput/TalkExcelConfigData_") and file_path.endswith(".json")
-        for file_path in snapshot.list_files("ExcelBinOutput")
+    if not (
+        snapshot_has_excel_table(snapshot, schema_models.NPC_TABLE)
+        and snapshot_has_excel_table(snapshot, schema_models.MAIN_QUEST_TABLE)
+        and snapshot_has_excel_table(snapshot, schema_models.TALK_EXCEL_TABLE)
     ):
-        return True
+        return False
     dialogue_reader = snapshot.open_dialogue_reader()
     return bool(
-        dialogue_reader.list_files("BinOutput/Talk")
-        or dialogue_reader.list_files("BinOutput/Quest")
+        list_binoutput_group_files(dialogue_reader, schema_models.BINOUTPUT_TALK_GROUP)
+        and list_binoutput_group_files(dialogue_reader, schema_models.BINOUTPUT_QUEST_GROUP)
     )
 
 
@@ -357,9 +362,9 @@ def _value_kind_mask(val: object) -> int:
     if isinstance(val, bool):
         return 0
     if isinstance(val, int):
-        return 2
+        return 66
     if isinstance(val, str):
-        return 1
+        return 65
     if isinstance(val, dict):
         return 16
     if not isinstance(val, list):
@@ -387,11 +392,16 @@ class SourceProfile:
                     masks[key] = -1 if val is None else _value_kind_mask(val)
                 elif cur == 0 or val is None:
                     continue
-                elif cur == 2:
-                    if _type(val) is not _int and not is_strict_int(val):
-                        masks[key] = 0
-                elif cur == 1:
-                    if _type(val) is not _str and not isinstance(val, _str):
+                elif cur == 66:
+                    if _type(val) is _int or is_strict_int(val):
+                        continue
+                    masks[key] = 64 if isinstance(val, _str) else 0
+                elif cur == 65:
+                    if _type(val) is _str or isinstance(val, _str):
+                        continue
+                    masks[key] = 64 if is_strict_int(val) else 0
+                elif cur == 64:
+                    if not (isinstance(val, _str) or is_strict_int(val)):
                         masks[key] = 0
                 elif cur == 16:
                     if _type(val) is not _dict and not isinstance(val, _dict):
@@ -425,6 +435,14 @@ def field_matches_kind(
     rows: Sequence[Mapping[str, object]], key: str, kind: schema_models.FieldKind
 ) -> bool:
     seen, (_, elem, is_list) = False, _KIND_INFO[kind]
+    if kind == "str_or_int":
+        for row in rows:
+            if (val := row.get(key)) is None:
+                continue
+            seen = True
+            if not (isinstance(val, str) or is_strict_int(val)):
+                return False
+        return seen
     no_bool = elem is int
     for row in rows:
         if (val := row.get(key)) is None:
@@ -516,6 +534,9 @@ class SnapshotDataCache:
             except msgspec.DecodeError:
                 continue
 
+    def has_excel_table(self, table_path: str) -> bool:
+        return table_path in self._excel_rows or snapshot_has_excel_table(self.snapshot, table_path)
+
     def excel_rows(self, table_path: str) -> list[dict[str, object]]:
         if table_path in self._excel_rows:
             return self._excel_rows[table_path]
@@ -560,6 +581,9 @@ class SnapshotDataCache:
         profile = SourceProfile(rows)
         self._source_profiles[id(rows)] = (rows, profile)
         return profile
+
+    def has_binoutput_group(self, source_group: str) -> bool:
+        return bool(self.binoutput_group_files(source_group))
 
     def binoutput_group_files(self, source_group: str) -> tuple[str, ...]:
         if source_group not in self._binoutput_files:

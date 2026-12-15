@@ -2,7 +2,7 @@ from typing import Literal
 
 import msgspec
 
-FieldKind = Literal["str", "int", "int_list", "str_list", "dict", "dict_list"]
+FieldKind = Literal["str", "int", "int_list", "str_list", "dict", "dict_list", "str_or_int"]
 ResolutionTier = Literal["tier1", "tier1+identical_twin", "tier3"]
 
 MANUAL_TEXTMAP_TABLE = "ExcelBinOutput/ManualTextMapConfigData.json"
@@ -22,7 +22,7 @@ NEW_ACTIVITY_MAIN_QUEST_TABLE = "ExcelBinOutput/NewActivityMainQuestDataExcelCon
 ANECDOTE_TABLE = "ExcelBinOutput/AnecdoteExcelConfigData.json"
 REMINDER_TABLE = "ExcelBinOutput/ReminderExcelConfigData.json"
 QUEST_CODEX_TABLE = "ExcelBinOutput/QuestCodexExcelConfigData.json"
-TALK_EXCEL_TABLE = "ExcelBinOutput/TalkExcelConfigData_*.json"
+TALK_EXCEL_TABLE = "ExcelBinOutput/TalkExcelConfigData*.json"
 
 BINOUTPUT_TALK_GROUP = "BinOutput/Talk/**/*.json"
 BINOUTPUT_TALK_COOP_GROUP = "BinOutput/Talk/Coop/*.json"
@@ -49,7 +49,15 @@ ORDINARY_TALK_EXCLUDED_DIRS: tuple[str, ...] = tuple(
     )
 )
 
-_FIELD_KINDS: tuple[FieldKind, ...] = ("str", "int", "int_list", "str_list", "dict", "dict_list")
+_FIELD_KINDS: tuple[FieldKind, ...] = (
+    "str",
+    "int",
+    "int_list",
+    "str_list",
+    "dict",
+    "dict_list",
+    "str_or_int",
+)
 _KIND_MAP: dict[str, FieldKind] = {kind: kind for kind in _FIELD_KINDS}
 
 
@@ -79,7 +87,7 @@ _CORE_TEXT_SPEC: dict[str, dict[str, FieldKind]] = {
     AVATAR_FLYCLOAK_TABLE: _spec("nameTextMapHash:int materialId:int"),
 }
 
-_REL_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
+_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
     NPC_TABLE: _spec("id:int nameTextMapHash:int"),
     GADGET_TABLE: _spec("id:int nameTextMapHash:int"),
     MAIN_QUEST_TABLE: _spec(
@@ -137,12 +145,23 @@ _REL_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
     ),
 }
 
-_REL_DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
+_DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
     CHAPTER_TABLE: _spec("groupId:int chapterImageTitleTextMapHash:int"),
+    TALK_EXCEL_TABLE: _spec(
+        "npcId:int_list beginCond:dict_list beginCond.type:str beginCond.param:str_list"
+    ),
     BINOUTPUT_TALK_COOP_GROUP: _spec("dialogList.optionIcon:str"),
-    BINOUTPUT_QUEST_GROUP: {**_DIALOG_LIST_OPTIONAL, **_spec("subQuests.showType:str")},
+    BINOUTPUT_QUEST_GROUP: {
+        **_DIALOG_LIST_OPTIONAL,
+        **_spec(
+            "subQuests.showType:str subQuests.exclusiveNpcList:int_list "
+            "talks.npcId:int_list freeStyleDic:dict"
+        ),
+    },
     BINOUTPUT_CODEX_QUEST_GROUP: _spec(
         "subQuests.items.nextItemIdList:int_list subQuests.items.cutsceneIndex:int "
+        "subQuests.items.itemType:str "
+        "subQuests.items.speakerText:dict subQuests.items.speakerText.textType:str_or_int "
         "subQuests.items.dialogs.soundType:str subQuests.items.dialogs.nextItemId:int"
     ),
     BINOUTPUT_CUTSCENE_GROUP: _spec(
@@ -153,23 +172,33 @@ _REL_DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
 CORE_TEXT_TABLES = {
     source_path: tuple(fields_spec) for source_path, fields_spec in _CORE_TEXT_SPEC.items()
 }
-REL_DIALOGUE_SOURCES = {
-    source_path: tuple(fields_spec) for source_path, fields_spec in _REL_DIALOGUE_SPEC.items()
+DIALOGUE_SOURCES = {
+    source_path: tuple(fields_spec) for source_path, fields_spec in _DIALOGUE_SPEC.items()
 }
+REL_DIALOGUE_SOURCES = DIALOGUE_SOURCES
+REQUIRED_DIALOGUE_SOURCES: frozenset[str] = frozenset(
+    {
+        NPC_TABLE,
+        MAIN_QUEST_TABLE,
+        TALK_EXCEL_TABLE,
+        BINOUTPUT_TALK_GROUP,
+        BINOUTPUT_QUEST_GROUP,
+    }
+)
+OPTIONAL_DIALOGUE_SOURCES: frozenset[str] = frozenset(DIALOGUE_SOURCES) - REQUIRED_DIALOGUE_SOURCES
 DIALOGUE_EXCEL_TABLES = tuple(
-    source_path for source_path in REL_DIALOGUE_SOURCES if source_path.startswith("ExcelBinOutput/")
+    source_path for source_path in DIALOGUE_SOURCES if source_path.startswith("ExcelBinOutput/")
 )
 DIALOGUE_BINOUTPUT_GROUPS = tuple(
-    source_path for source_path in REL_DIALOGUE_SOURCES if source_path.startswith("BinOutput/")
+    source_path for source_path in DIALOGUE_SOURCES if source_path.startswith("BinOutput/")
 )
-ALL_SCHEMA_SOURCES = {**CORE_TEXT_TABLES, **REL_DIALOGUE_SOURCES}
-REL_DIALOGUE_OPTIONAL_FIELDS = {
-    source_path: tuple(fields_spec)
-    for source_path, fields_spec in _REL_DIALOGUE_OPTIONAL_SPEC.items()
+ALL_SCHEMA_SOURCES = {**CORE_TEXT_TABLES, **DIALOGUE_SOURCES}
+DIALOGUE_OPTIONAL_FIELDS = {
+    source_path: tuple(fields_spec) for source_path, fields_spec in _DIALOGUE_OPTIONAL_SPEC.items()
 }
 ALL_FIELD_KINDS = {
     (source_path, field_name): kind
-    for spec in (_CORE_TEXT_SPEC, _REL_DIALOGUE_SPEC, _REL_DIALOGUE_OPTIONAL_SPEC)
+    for spec in (_CORE_TEXT_SPEC, _DIALOGUE_SPEC, _DIALOGUE_OPTIONAL_SPEC)
     for source_path, fields_spec in spec.items()
     for field_name, kind in fields_spec.items()
 }

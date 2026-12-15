@@ -2,10 +2,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 
-from homodgcat.core.types import QUEST_FAMILIES
+from homodgcat.core.types import QUEST_FAMILIES, is_ascii_int
 from homodgcat.schemas import helpers
 from homodgcat.schemas import models as schema_models
 from homodgcat.sources.timeline import Snapshot
+
+_ANECDOTE_COND_TYPE = "QUEST_COND_ANECDOTE_STATE_EQUALS"
+_CODEX_GENDER_ITEM_TYPE = "SingleDialogGender"
+_CODEX_SPEAKER_TEXT_TYPES: frozenset[str] = frozenset({"SpeakerPlayer", "SpeakerKnown"})
 
 
 def validate_source_fields(
@@ -118,9 +122,12 @@ class _Validator:
         *,
         loader: Callable[[str, Mapping[str, str]], list[dict[str, object]] | None] | None = None,
         track_nested: bool = False,
+        optional_sources: frozenset[str] = frozenset(),
     ) -> None:
         for source_path in sources:
             if source_path not in self.mapping.sources:
+                if source_path in optional_sources:
+                    continue
                 errors_out.append(
                     f"Missing source {source_path!r} in FieldMapping {self.mapping.version!r}"
                 )
@@ -148,7 +155,7 @@ class _Validator:
                 rows,
                 field_map,
                 required_fields=schema_models.ALL_SCHEMA_SOURCES[source_path],
-                optional_fields=schema_models.REL_DIALOGUE_OPTIONAL_FIELDS.get(source_path, ()),
+                optional_fields=schema_models.DIALOGUE_OPTIONAL_FIELDS.get(source_path, ()),
                 field_kinds=schema_models.ALL_FIELD_KINDS,
                 cache=self.cache,
                 nested_cache=group_nested,
@@ -162,7 +169,7 @@ class _Validator:
         key: str,
         parent_rows: Sequence[Mapping[str, object]] | None = None,
     ) -> Sequence[Mapping[str, object]]:
-        if (cached := self.bin_nested[source_path].get(key)) is not None:
+        if (cached := self.bin_nested.get(source_path, {}).get(key)) is not None:
             return cached
         base_rows = self.loaded[source_path] if parent_rows is None else parent_rows
         return helpers.extract_nested_rows(base_rows, [self.mapping.get_fields(source_path)[key]])
@@ -260,11 +267,53 @@ class _Validator:
             )
 
 
-def _validate_rel_dialogue_sources(
+def _validate_freestyle_dic(validator: _Validator, npc_ids: set[int]) -> None:
+    raw_key = validator.mapping.get_fields(schema_models.BINOUTPUT_QUEST_GROUP).get("freeStyleDic")
+    if not raw_key:
+        return
+    total_entries = 0
+    list_int_entries = 0
+    key_npc_hits = 0
+    non_empty_val_lists = 0
+    val_npc_hits = 0
+    for doc in validator.loaded[schema_models.BINOUTPUT_QUEST_GROUP]:
+        val = doc.get(raw_key)
+        if not isinstance(val, dict) or not val:
+            continue
+        for entry_key, entry_val in val.items():
+            total_entries += 1
+            if isinstance(entry_val, list) and all(
+                helpers.is_strict_int(item) for item in entry_val
+            ):
+                list_int_entries += 1
+                if is_ascii_int(entry_key) and int(entry_key) in npc_ids:
+                    key_npc_hits += 1
+                if entry_val:
+                    non_empty_val_lists += 1
+                    if any(item in npc_ids for item in entry_val):
+                        val_npc_hits += 1
+    key_rate = key_npc_hits / total_entries if total_entries else 0.0
+    val_rate = val_npc_hits / non_empty_val_lists if non_empty_val_lists else 0.0
+    if (
+        total_entries == 0
+        or list_int_entries != total_entries
+        or max(key_rate, val_rate) < validator.cfg.min_fk_join_rate
+    ):
+        validator.errors.append(
+            f"{schema_models.BINOUTPUT_QUEST_GROUP}.freeStyleDic -> {raw_key!r}: "
+            "dict values must be int lists referencing NPC IDs"
+        )
+
+
+def _validate_dialogue_sources(
     validator: _Validator, textmap_lengths: helpers.TextMapLengths
 ) -> None:
     struct_errors: list[str] = []
-    validator.load_batch(schema_models.DIALOGUE_EXCEL_TABLES, struct_errors)
+    validator.load_batch(
+        schema_models.DIALOGUE_EXCEL_TABLES,
+        struct_errors,
+        optional_sources=schema_models.OPTIONAL_DIALOGUE_SOURCES,
+    )
     storyboard_stems: set[int] = set()
 
     def _load_bin(source_path: str, field_map: Mapping[str, str]) -> list[dict[str, object]] | None:
@@ -293,18 +342,36 @@ def _validate_rel_dialogue_sources(
         return active
 
     validator.load_batch(
-        schema_models.DIALOGUE_BINOUTPUT_GROUPS, struct_errors, loader=_load_bin, track_nested=True
+        schema_models.DIALOGUE_BINOUTPUT_GROUPS,
+        struct_errors,
+        loader=_load_bin,
+        track_nested=True,
+        optional_sources=schema_models.OPTIONAL_DIALOGUE_SOURCES,
     )
     if struct_errors:
         validator.errors.extend(struct_errors)
         return
 
-    activity_ids = validator.ids(schema_models.NEW_ACTIVITY_TABLE, "activityId")
-    chapter_ids = validator.ids(schema_models.CHAPTER_TABLE)
+    npc_ids = validator.ids(schema_models.NPC_TABLE)
     quest_ids = validator.ids(schema_models.MAIN_QUEST_TABLE)
-    reminder_ids = validator.ids(schema_models.REMINDER_TABLE)
+    activity_ids = (
+        validator.ids(schema_models.NEW_ACTIVITY_TABLE, "activityId")
+        if schema_models.NEW_ACTIVITY_TABLE in validator.loaded
+        else set()
+    )
+    chapter_ids = (
+        validator.ids(schema_models.CHAPTER_TABLE)
+        if schema_models.CHAPTER_TABLE in validator.loaded
+        else set()
+    )
+    reminder_ids = (
+        validator.ids(schema_models.REMINDER_TABLE)
+        if schema_models.REMINDER_TABLE in validator.loaded
+        else set()
+    )
 
-    validator.tm(schema_models.GADGET_TABLE, "nameTextMapHash", min_rate=0.01)
+    if schema_models.GADGET_TABLE in validator.loaded:
+        validator.tm(schema_models.GADGET_TABLE, "nameTextMapHash", min_rate=0.01)
     for table_path, column_name in (
         (schema_models.NPC_TABLE, "nameTextMapHash"),
         (schema_models.NEW_ACTIVITY_TABLE, "nameTextMapHash"),
@@ -317,13 +384,15 @@ def _validate_rel_dialogue_sources(
         (schema_models.REMINDER_TABLE, "contentTextMapHash"),
         (schema_models.REMINDER_TABLE, "speakerTextMapHash"),
     ):
-        validator.tm(table_path, column_name)
-    validator.tm(
-        schema_models.CHAPTER_TABLE,
-        "chapterImageTitleTextMapHash",
-        min_rate=0.05,
-        optional=True,
-    )
+        if table_path in validator.loaded:
+            validator.tm(table_path, column_name)
+    if schema_models.CHAPTER_TABLE in validator.loaded:
+        validator.tm(
+            schema_models.CHAPTER_TABLE,
+            "chapterImageTitleTextMapHash",
+            min_rate=0.05,
+            optional=True,
+        )
 
     quest_fields = validator.mapping.get_fields(schema_models.MAIN_QUEST_TABLE)
     if not any(
@@ -334,8 +403,17 @@ def _validate_rel_dialogue_sources(
             f"{schema_models.MAIN_QUEST_TABLE}.type: no AQ/LQ/EQ/WQ/IQ values found"
         )
 
-    storyboard_talks = validator.nested(schema_models.BINOUTPUT_STORYBOARD_GROUP, "talks")
-    if textmap_lengths:
+    talk_excel_fields = validator.mapping.get_fields(schema_models.TALK_EXCEL_TABLE)
+    talk_storyboard_quest_ids = {
+        qid
+        for row in validator.loaded[schema_models.TALK_EXCEL_TABLE]
+        if row.get(talk_excel_fields["loadType"]) == "TALK_STORYBOARD"
+        and helpers.is_strict_int(qid := row.get(talk_excel_fields["questId"]))
+        and qid > 0
+    }
+    storyboard_targets = storyboard_stems or talk_storyboard_quest_ids
+
+    if textmap_lengths and schema_models.ANECDOTE_TABLE in validator.loaded:
         anecdote_rows = validator.loaded[schema_models.ANECDOTE_TABLE]
         anecdote_fields = validator.mapping.get_fields(schema_models.ANECDOTE_TABLE)
         title_avg_len = helpers.textmap_avg_length(
@@ -359,29 +437,10 @@ def _validate_rel_dialogue_sources(
     begin_cond_rows = validator.nested(
         schema_models.BINOUTPUT_QUEST_GROUP, "talks.beginCond", quest_talk_rows
     )
-    gadget_talks = validator.nested(schema_models.BINOUTPUT_GADGET_GROUP, "talks")
-    codex_sub_rows = validator.nested(schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests")
-    codex_title_rows = validator.nested(
-        schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests.subQuestTitle", codex_sub_rows
-    )
-    cutscene_normal_rows = validator.nested(schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal")
-    cutscene_vc_rows = validator.nested(
-        schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal.videoConfig", cutscene_normal_rows
-    )
     loc_ids = validator.ids(schema_models.LOCALIZATION_TABLE)
 
-    for source_path, field_name, target_ids, rows, divisor, is_list in (
-        (schema_models.MAIN_QUEST_TABLE, "chapterId", chapter_ids, None, 1, False),
-        (schema_models.MAIN_QUEST_TABLE, "activityId", activity_ids, None, 1, False),
+    fk_checks: list[tuple[str, str, set[int], Sequence[Mapping[str, object]] | None, int, bool]] = [
         (schema_models.MAIN_QUEST_TABLE, "suggestTrackMainQuestList", quest_ids, None, 1, True),
-        (schema_models.CHAPTER_TABLE, "beginQuestId", quest_ids, None, 100, False),
-        (schema_models.CHAPTER_TABLE, "endQuestId", quest_ids, None, 100, False),
-        (schema_models.QUEST_CODEX_TABLE, "chapterId", chapter_ids, None, 1, False),
-        (schema_models.QUEST_CODEX_TABLE, "parentQuestId", quest_ids, None, 1, False),
-        (schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE, "activityType", activity_ids, None, 1, False),
-        (schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE, "questIdList", quest_ids, None, 1, True),
-        (schema_models.ANECDOTE_TABLE, "storyboardIds", storyboard_stems, None, 1, True),
-        (schema_models.REMINDER_TABLE, "nextReminderId", reminder_ids, None, 1, False),
         (schema_models.BINOUTPUT_QUEST_GROUP, "id", quest_ids, None, 1, False),
         (
             schema_models.BINOUTPUT_QUEST_GROUP,
@@ -391,40 +450,183 @@ def _validate_rel_dialogue_sources(
             100,
             False,
         ),
-        (schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "mainQuestId", quest_ids, None, 1, False),
-        (
-            schema_models.BINOUTPUT_CUTSCENE_GROUP,
-            "normal.videoConfig.subtitleId",
-            loc_ids,
-            cutscene_vc_rows,
-            1,
-            False,
-        ),
-        (schema_models.BINOUTPUT_ACTIVITY_GROUP, "activityId", activity_ids, None, 1, False),
-        (schema_models.BINOUTPUT_GADGET_GROUP, "talks.questId", quest_ids, gadget_talks, 1, False),
-        (
-            schema_models.BINOUTPUT_STORYBOARD_GROUP,
-            "talks.questId",
-            storyboard_stems | quest_ids,
-            storyboard_talks,
-            1,
-            False,
-        ),
-    ):
+    ]
+    if chapter_ids:
+        fk_checks.extend(
+            (
+                (schema_models.MAIN_QUEST_TABLE, "chapterId", chapter_ids, None, 1, False),
+                (schema_models.CHAPTER_TABLE, "beginQuestId", quest_ids, None, 100, False),
+                (schema_models.CHAPTER_TABLE, "endQuestId", quest_ids, None, 100, False),
+            )
+        )
+    if activity_ids:
+        fk_checks.append(
+            (schema_models.MAIN_QUEST_TABLE, "activityId", activity_ids, None, 1, False)
+        )
+    if schema_models.QUEST_CODEX_TABLE in validator.loaded:
+        if chapter_ids:
+            fk_checks.append(
+                (schema_models.QUEST_CODEX_TABLE, "chapterId", chapter_ids, None, 1, False)
+            )
+        fk_checks.append(
+            (schema_models.QUEST_CODEX_TABLE, "parentQuestId", quest_ids, None, 1, False)
+        )
+    if schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE in validator.loaded:
+        if activity_ids:
+            fk_checks.append(
+                (
+                    schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE,
+                    "activityType",
+                    activity_ids,
+                    None,
+                    1,
+                    False,
+                )
+            )
+        fk_checks.append(
+            (schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE, "questIdList", quest_ids, None, 1, True)
+        )
+    if schema_models.ANECDOTE_TABLE in validator.loaded and storyboard_targets:
+        fk_checks.append(
+            (schema_models.ANECDOTE_TABLE, "storyboardIds", storyboard_targets, None, 1, True)
+        )
+    if schema_models.REMINDER_TABLE in validator.loaded:
+        fk_checks.append(
+            (schema_models.REMINDER_TABLE, "nextReminderId", reminder_ids, None, 1, False)
+        )
+    if schema_models.BINOUTPUT_ACTIVITY_GROUP in validator.loaded and activity_ids:
+        fk_checks.append(
+            (schema_models.BINOUTPUT_ACTIVITY_GROUP, "activityId", activity_ids, None, 1, False)
+        )
+    if schema_models.BINOUTPUT_GADGET_GROUP in validator.loaded:
+        gadget_talks = validator.nested(schema_models.BINOUTPUT_GADGET_GROUP, "talks")
+        fk_checks.append(
+            (
+                schema_models.BINOUTPUT_GADGET_GROUP,
+                "talks.questId",
+                quest_ids,
+                gadget_talks,
+                1,
+                False,
+            )
+        )
+    if schema_models.BINOUTPUT_STORYBOARD_GROUP in validator.loaded:
+        storyboard_talks = validator.nested(schema_models.BINOUTPUT_STORYBOARD_GROUP, "talks")
+        fk_checks.append(
+            (
+                schema_models.BINOUTPUT_STORYBOARD_GROUP,
+                "talks.questId",
+                storyboard_stems | quest_ids,
+                storyboard_talks,
+                1,
+                False,
+            )
+        )
+    if schema_models.BINOUTPUT_CODEX_QUEST_GROUP in validator.loaded:
+        fk_checks.append(
+            (schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "mainQuestId", quest_ids, None, 1, False)
+        )
+    if schema_models.BINOUTPUT_CUTSCENE_GROUP in validator.loaded:
+        cutscene_normal_rows = validator.nested(schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal")
+        cutscene_vc_rows = validator.nested(
+            schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal.videoConfig", cutscene_normal_rows
+        )
+        fk_checks.append(
+            (
+                schema_models.BINOUTPUT_CUTSCENE_GROUP,
+                "normal.videoConfig.subtitleId",
+                loc_ids,
+                cutscene_vc_rows,
+                1,
+                False,
+            )
+        )
+
+    for source_path, field_name, target_ids, rows, divisor, is_list in fk_checks:
         validator.fk(
             source_path, field_name, target_ids, rows=rows, divisor=divisor, is_list=is_list
         )
-    if "groupId" in validator.mapping.get_fields(schema_models.CHAPTER_TABLE):
-        validator.fk(schema_models.CHAPTER_TABLE, "groupId", chapter_ids)
-    validator.tm(
-        schema_models.BINOUTPUT_CODEX_QUEST_GROUP,
-        "subQuests.subQuestTitle.textId",
-        rows=codex_title_rows,
-    )
 
-    for source_path, field_name, prefix, rows in (
+    if (
+        schema_models.CHAPTER_TABLE in validator.loaded
+        and "groupId" in validator.mapping.get_fields(schema_models.CHAPTER_TABLE)
+    ):
+        validator.fk(schema_models.CHAPTER_TABLE, "groupId", chapter_ids)
+
+    if "npcId" in talk_excel_fields:
+        validator.fk(schema_models.TALK_EXCEL_TABLE, "npcId", npc_ids, is_list=True)
+    if "beginCond.type" in talk_excel_fields and "beginCond" in talk_excel_fields:
+        talk_bc_rows = validator.nested(schema_models.TALK_EXCEL_TABLE, "beginCond")
+        bc_type_key = talk_excel_fields["beginCond.type"]
+        if not any(row.get(bc_type_key) == _ANECDOTE_COND_TYPE for row in talk_bc_rows):
+            validator.errors.append(
+                f"{schema_models.TALK_EXCEL_TABLE}.beginCond.type -> {bc_type_key!r}: "
+                f"no {_ANECDOTE_COND_TYPE} values found"
+            )
+
+    quest_bin_fields = validator.mapping.get_fields(schema_models.BINOUTPUT_QUEST_GROUP)
+    if "subQuests.exclusiveNpcList" in quest_bin_fields:
+        validator.fk(
+            schema_models.BINOUTPUT_QUEST_GROUP,
+            "subQuests.exclusiveNpcList",
+            npc_ids,
+            rows=subquest_rows,
+            is_list=True,
+        )
+    if "talks.npcId" in quest_bin_fields:
+        validator.fk(
+            schema_models.BINOUTPUT_QUEST_GROUP,
+            "talks.npcId",
+            npc_ids,
+            rows=quest_talk_rows,
+            is_list=True,
+        )
+    _validate_freestyle_dic(validator, npc_ids)
+
+    if schema_models.BINOUTPUT_CODEX_QUEST_GROUP in validator.loaded:
+        codex_sub_rows = validator.nested(schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests")
+        codex_title_rows = validator.nested(
+            schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests.subQuestTitle", codex_sub_rows
+        )
+        validator.tm(
+            schema_models.BINOUTPUT_CODEX_QUEST_GROUP,
+            "subQuests.subQuestTitle.textId",
+            rows=codex_title_rows,
+        )
+        codex_fields = validator.mapping.get_fields(schema_models.BINOUTPUT_CODEX_QUEST_GROUP)
+        codex_item_rows = validator.nested(
+            schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "subQuests.items", codex_sub_rows
+        )
+        if "subQuests.items.itemType" in codex_fields:
+            item_type_key = codex_fields["subQuests.items.itemType"]
+            if not any(
+                row.get(item_type_key) == _CODEX_GENDER_ITEM_TYPE for row in codex_item_rows
+            ):
+                validator.errors.append(
+                    f"{schema_models.BINOUTPUT_CODEX_QUEST_GROUP}.subQuests.items.itemType -> "
+                    f"{item_type_key!r}: no {_CODEX_GENDER_ITEM_TYPE} values found"
+                )
+        if (
+            "subQuests.items.speakerText" in codex_fields
+            and "subQuests.items.speakerText.textType" in codex_fields
+        ):
+            codex_speaker_rows = validator.nested(
+                schema_models.BINOUTPUT_CODEX_QUEST_GROUP,
+                "subQuests.items.speakerText",
+                codex_item_rows,
+            )
+            speaker_type_key = codex_fields["subQuests.items.speakerText.textType"]
+            if not any(
+                row.get(speaker_type_key) in _CODEX_SPEAKER_TEXT_TYPES for row in codex_speaker_rows
+            ):
+                validator.errors.append(
+                    f"{schema_models.BINOUTPUT_CODEX_QUEST_GROUP}."
+                    f"subQuests.items.speakerText.textType -> {speaker_type_key!r}: "
+                    "no SpeakerPlayer/SpeakerKnown values found"
+                )
+
+    prefix_checks: list[tuple[str, str, str, Sequence[Mapping[str, object]] | None]] = [
         (schema_models.MAIN_QUEST_TABLE, "mainQuestTag", "MAINQUEST_TAG_", None),
-        (schema_models.CHAPTER_TABLE, "style", "CHAPTER_STYLE_TYPE_", None),
         (schema_models.TALK_EXCEL_TABLE, "loadType", "TALK_", None),
         (
             schema_models.BINOUTPUT_QUEST_GROUP,
@@ -439,7 +641,10 @@ def _validate_rel_dialogue_sources(
             begin_cond_rows,
         ),
         (schema_models.BINOUTPUT_QUEST_GROUP, "talks.beginCondComb", "LOGIC_", quest_talk_rows),
-    ):
+    ]
+    if schema_models.CHAPTER_TABLE in validator.loaded:
+        prefix_checks.append((schema_models.CHAPTER_TABLE, "style", "CHAPTER_STYLE_TYPE_", None))
+    for source_path, field_name, prefix, rows in prefix_checks:
         validator.prefix(source_path, field_name, prefix, rows=rows)
     validator.prefix(
         schema_models.BINOUTPUT_QUEST_GROUP,
@@ -454,6 +659,8 @@ def _validate_rel_dialogue_sources(
         schema_models.BINOUTPUT_TALK_COOP_GROUP,
         schema_models.BINOUTPUT_QUEST_GROUP,
     ):
+        if source_group not in validator.loaded:
+            continue
         dialog_rows = validator.nested(source_group, "dialogList")
         validator.tm(source_group, "dialogList.talkContentTextMapHash", rows=dialog_rows)
         validator.tm(
@@ -495,14 +702,8 @@ def validate_snapshot_schema(
         include_dialogue
         if include_dialogue is not None
         else (
-            snapshot.version.channel == "REL"
-            and (
-                any(
-                    source_path in mapping.sources
-                    for source_path in schema_models.REL_DIALOGUE_SOURCES
-                )
-                or helpers.snapshot_has_dialogue_sources(snapshot)
-            )
+            any(source_path in mapping.sources for source_path in schema_models.DIALOGUE_SOURCES)
+            or helpers.snapshot_has_dialogue_sources(snapshot)
         )
     )
     textmap_keys, textmap_lengths = data_cache.textmap_keys_and_lengths(
@@ -563,7 +764,7 @@ def validate_snapshot_schema(
         validator.tm(table_path, "nameTextMapHash")
 
     if should_validate_dialogue:
-        _validate_rel_dialogue_sources(validator, textmap_lengths)
+        _validate_dialogue_sources(validator, textmap_lengths)
 
     validator.raise_if_errors(snapshot)
     return schema_models.ValidationReport(
