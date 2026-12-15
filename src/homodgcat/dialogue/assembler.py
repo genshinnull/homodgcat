@@ -38,6 +38,8 @@ _PREFIX_TO_COLL_KIND: dict[str, ct.CollectionKind] = {
     "activity_talk": "activity_talk",
 }
 _QUEST_CONTENT_FINISH_PLOT = "QUEST_CONTENT_FINISH_PLOT"
+_EMPTY_INT_SET: frozenset[int] = frozenset()
+_EMPTY_PAIR_SET: frozenset[tuple[str, str]] = frozenset()
 
 
 @contextlib.contextmanager
@@ -61,6 +63,9 @@ def compute_dialogue_changelog(
     conversations: Sequence[dm.ConversationRecord],
     dialogue_lines: Sequence[dm.DialogueLineRecord],
     baseline: dm.DialogueBaselineSnapshot | None,
+    redacted_nodes_by_collection: Mapping[str, AbstractSet[int]] | None = None,
+    fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
+    speaker_pair_by_id: Mapping[int, tuple[str, str]] | None = None,
 ) -> tuple[
     list[dm.DialogueChangelogCollectionRecord],
     list[dm.DialogueChangelogSpeakerRecord],
@@ -79,12 +84,15 @@ def compute_dialogue_changelog(
         lines_by_conv[line.conversation_id].append(line)
 
     empty_ids: set[int] = set()
+    redacted_map = redacted_nodes_by_collection or {}
+    fallback_map = fallback_speaker_ids_by_collection or {}
+    pair_map = speaker_pair_by_id or {}
     changelog_collections: list[dm.DialogueChangelogCollectionRecord] = []
+    changelog_fallback_speakers: dict[str, list[int]] = {}
     emitted_new: list[dm.DialogueLineRecord] = []
 
     for coll in collections:
-        if not (coll_convs := convs_by_collection.get(coll.collection_id)):
-            continue
+        coll_convs = convs_by_collection.get(coll.collection_id, ())
         coll_new = [
             line
             for conv in coll_convs
@@ -92,24 +100,46 @@ def compute_dialogue_changelog(
             if line.dialog_node_id
             not in base_ids_by_ns.get(_changelog_node_namespace(conv.source_kind), empty_ids)
         ]
-        if not coll_new:
+        curr_redacted = redacted_map.get(coll.collection_id, _EMPTY_INT_SET)
+        prev_redacted = baseline.redacted_node_ids_by_collection.get(
+            coll.collection_id, _EMPTY_INT_SET
+        )
+        new_redacted_count = len(curr_redacted - prev_redacted) if curr_redacted else 0
+        if not coll_new and new_redacted_count == 0:
             continue
         is_new_collection = (
             coll.kind in ct.BOUNDED_COLLECTION_KINDS
             and coll.collection_id not in baseline.bounded_collection_ids
+            and (bool(coll_new) or not prev_redacted)
         )
         changelog_collections.append(
             dm.DialogueChangelogCollectionRecord(
                 collection_id=coll.collection_id,
                 is_new_collection=is_new_collection,
                 new_line_count=len(coll_new),
+                redacted_line_count=new_redacted_count,
             )
         )
         emitted_new.extend(coll_new)
+        if new_redacted_count > 0 and (fallback_ids := fallback_map.get(coll.collection_id)):
+            prev_meta = baseline.metadata_speakers_by_collection.get(
+                coll.collection_id, _EMPTY_PAIR_SET
+            )
+            new_fb = [
+                sid for sid in fallback_ids if not (prev_meta and pair_map.get(sid) in prev_meta)
+            ]
+            if new_fb:
+                changelog_fallback_speakers[coll.collection_id] = new_fb
 
     changelog_collections.sort(key=lambda record: record.collection_id)
     new_line_ids = tuple(sorted(line.line_id for line in emitted_new))
-    return changelog_collections, spk.build_changelog_speaker_counts(emitted_new), new_line_ids
+    return (
+        changelog_collections,
+        spk.build_changelog_speaker_counts(
+            emitted_new, fallback_speaker_ids_by_collection=changelog_fallback_speakers
+        ),
+        new_line_ids,
+    )
 
 
 def _effective_init_dialog_id(
@@ -366,6 +396,7 @@ def build_dialogue_snapshot(
     manual_textmap_en: Mapping[str, str] | None = None,
     substitutions: SubstitutionTable | None = None,
     previous_baseline: dm.DialogueBaselineSnapshot | None = None,
+    beta_provenance: dm.BetaProvenance | None = None,
 ) -> dm.DialogueBuildResult:
     with _suspend_gc():
         resolved: dict[int, _ResolvedTextHash] = {}
@@ -391,6 +422,7 @@ def build_dialogue_snapshot(
             manual_textmap_en=manual_textmap_en,
             substitutions=substitutions,
             previous_baseline=previous_baseline,
+            beta_provenance=beta_provenance,
         )
 
 
@@ -405,6 +437,7 @@ def build_preassembled_dialogue_snapshot(
     manual_textmap_en: Mapping[str, str] | None = None,
     substitutions: SubstitutionTable | None = None,
     previous_baseline: dm.DialogueBaselineSnapshot | None = None,
+    beta_provenance: dm.BetaProvenance | None = None,
 ) -> dm.DialogueBuildResult:
     with _suspend_gc():
         subtitle_resolved = (
@@ -422,6 +455,7 @@ def build_preassembled_dialogue_snapshot(
             manual_textmap_en=manual_textmap_en,
             substitutions=substitutions,
             previous_baseline=previous_baseline,
+            beta_provenance=beta_provenance,
         )
 
 
@@ -486,6 +520,220 @@ def patch_preassembled_dialogue_result(
         )
 
 
+def _attach_redacted_metadata(
+    *,
+    raw: dm.RawDialogueSnapshot,
+    resolved_by_hash: Mapping[int, _ResolvedTextHash],
+    beta_provenance: dm.BetaProvenance,
+    normalizer: spk.SpeakerNormalizer,
+    counts_by_collection: Mapping[str, tuple[int, int]],
+    ordered_chapter_quests: Mapping[int, Sequence[int]],
+    speaker_records: list[dm.SpeakerRecord],
+    dialogue_line_records: Sequence[dm.DialogueLineRecord],
+    collection_records: list[dm.DialogueCollectionRecord],
+    chapter_records: list[dm.ChapterRecord],
+    activity_records: list[dm.ActivityRecord],
+    activity_link_records: list[dm.ActivityLinkRecord],
+) -> tuple[
+    list[dm.SpeakerRecord],
+    list[dm.DialogueCollectionRecord],
+    list[dm.ChapterRecord],
+    list[dm.ActivityRecord],
+    list[dm.ActivityLinkRecord],
+    dict[str, frozenset[int]],
+    dict[str, tuple[int, ...]],
+    dict[int, tuple[str, str]],
+]:
+    valid_collections_with_lines = {
+        cid for cid, (_, line_count) in counts_by_collection.items() if line_count > 0
+    }
+    analysis = dl.analyze_redacted_beta_dialogue(
+        raw,
+        is_valid=lambda text_hash: bool(text_hash) and text_hash in resolved_by_hash,
+        beta_provenance=beta_provenance,
+        valid_collections_with_lines=valid_collections_with_lines,
+        normalizer=normalizer,
+    )
+    if not analysis.redacted_nodes_by_collection:
+        return (
+            speaker_records,
+            collection_records,
+            chapter_records,
+            activity_records,
+            activity_link_records,
+            {},
+            {},
+            {},
+        )
+
+    updated_speakers, raw_fallback_ids, id_to_pair = spk.resolve_metadata_fallback_speakers(
+        speaker_records, analysis.metadata_speakers_by_collection
+    )
+    real_speakers_by_coll: dict[str, set[int]] = defaultdict(set)
+    for line in dialogue_line_records:
+        if line.speaker_id is not None:
+            real_speakers_by_coll[line.collection_id].add(line.speaker_id)
+    filtered_fallback_ids: dict[str, tuple[int, ...]] = {}
+    for cid, sids in raw_fallback_ids.items():
+        real_sids = real_speakers_by_coll.get(cid, ())
+        remaining = tuple(sid for sid in sids if sid not in real_sids)
+        if remaining:
+            filtered_fallback_ids[cid] = remaining
+
+    redacted_counts = {
+        cid: len(node_ids) for cid, node_ids in analysis.redacted_nodes_by_collection.items()
+    }
+    updated_collections = [
+        msgspec.structs.replace(coll, redacted_line_count=redacted_counts[coll.collection_id])
+        if coll.collection_id in redacted_counts
+        else coll
+        for coll in collection_records
+    ]
+    existing_cids = {coll.collection_id for coll in updated_collections}
+
+    for anecdote_id in sorted(analysis.withheld_anecdote_ids):
+        cid = f"anecdote:{anecdote_id}"
+        if cid not in existing_cids and (r_count := redacted_counts.get(cid, 0)) > 0:
+            existing_cids.add(cid)
+            updated_collections.append(
+                dm.DialogueCollectionRecord(
+                    collection_id=cid,
+                    kind="anecdote",
+                    sort_order=anecdote_id,
+                    source_id=anecdote_id,
+                    redacted_line_count=r_count,
+                )
+            )
+    for anecdote_id in sorted(analysis.redacted_anecdote_ids):
+        cid = f"anecdote:{anecdote_id}"
+        if (
+            cid not in existing_cids
+            and (r_count := redacted_counts.get(cid, 0)) > 0
+            and (anecdote := raw.anecdotes.get(anecdote_id)) is not None
+        ):
+            existing_cids.add(cid)
+            title_pair = normalizer.resolve_hash(anecdote.title_hash)
+            desc_pair = normalizer.resolve_hash(anecdote.desc_hash)
+            updated_collections.append(
+                dm.DialogueCollectionRecord(
+                    collection_id=cid,
+                    kind="anecdote",
+                    sort_order=anecdote_id,
+                    source_id=anecdote_id,
+                    title_chs=title_pair[0],
+                    title_en=title_pair[1],
+                    desc_chs=desc_pair[0],
+                    desc_en=desc_pair[1],
+                    redacted_line_count=r_count,
+                )
+            )
+
+    updated_activities = list(activity_records)
+    updated_activity_links = list(activity_link_records)
+    existing_act_ids = {act.activity_id for act in updated_activities}
+    existing_act_links = {
+        (link.activity_id, link.target_kind, link.target_id) for link in updated_activity_links
+    }
+    activities_changed = False
+    links_changed = False
+    for activity_id in sorted(analysis.redacted_activity_ids):
+        cid = f"activity_talk:{activity_id}"
+        if (r_count := redacted_counts.get(cid, 0)) <= 0:
+            continue
+        if (raw_act := raw.activities.get(activity_id)) is None:
+            continue
+        title_pair = normalizer.resolve_hash(raw_act.name_hash)
+        if cid not in existing_cids:
+            existing_cids.add(cid)
+            updated_collections.append(
+                dm.DialogueCollectionRecord(
+                    collection_id=cid,
+                    kind="activity_talk",
+                    sort_order=activity_id,
+                    source_id=activity_id,
+                    title_chs=title_pair[0],
+                    title_en=title_pair[1],
+                    redacted_line_count=r_count,
+                )
+            )
+        if activity_id not in existing_act_ids:
+            existing_act_ids.add(activity_id)
+            updated_activities.append(
+                dm.ActivityRecord(
+                    activity_id=activity_id, name_chs=title_pair[0], name_en=title_pair[1]
+                )
+            )
+            activities_changed = True
+        link_key: tuple[int, ct.ActivityTargetKind, str] = (activity_id, "activity_talk", cid)
+        if link_key not in existing_act_links:
+            existing_act_links.add(link_key)
+            updated_activity_links.append(
+                dm.ActivityLinkRecord(
+                    activity_id=activity_id, target_kind="activity_talk", target_id=cid
+                )
+            )
+            links_changed = True
+    if activities_changed:
+        updated_activities.sort(key=lambda item: item.activity_id)
+    if links_changed:
+        updated_activity_links.sort(
+            key=lambda item: (item.activity_id, item.target_kind, item.target_id)
+        )
+
+    for cid in sorted(analysis.redacted_talk_type_collections, key=_collection_meta_sort):
+        if cid not in existing_cids and (r_count := redacted_counts.get(cid, 0)) > 0:
+            existing_cids.add(cid)
+            talk_type = cid.split(":", 1)[1]
+            updated_collections.append(
+                dm.DialogueCollectionRecord(
+                    collection_id=cid,
+                    kind="talk_type",
+                    sort_order=dm.TALK_TYPE_SORT_ORDER.get(talk_type, 99),
+                    title_chs=talk_type,
+                    title_en=talk_type,
+                    redacted_line_count=r_count,
+                )
+            )
+    if (
+        analysis.has_redacted_global_dialog
+        and "global_dialog" not in existing_cids
+        and (r_count := redacted_counts.get("global_dialog", 0)) > 0
+    ):
+        existing_cids.add("global_dialog")
+        updated_collections.append(
+            dm.DialogueCollectionRecord(
+                collection_id="global_dialog",
+                kind="global_dialog",
+                sort_order=0,
+                title_chs="GlobalDialog",
+                title_en="GlobalDialog",
+                redacted_line_count=r_count,
+            )
+        )
+
+    updated_collections.sort(key=lambda coll: _collection_meta_sort(coll.collection_id))
+    updated_chapters = [
+        msgspec.structs.replace(
+            chapter,
+            redacted_line_count=sum(
+                redacted_counts.get(f"quest:{qid}", 0)
+                for qid in ordered_chapter_quests[chapter.chapter_id]
+            ),
+        )
+        for chapter in chapter_records
+    ]
+    return (
+        updated_speakers,
+        updated_collections,
+        updated_chapters,
+        updated_activities,
+        updated_activity_links,
+        analysis.redacted_nodes_by_collection,
+        filtered_fallback_ids,
+        id_to_pair,
+    )
+
+
 def _build_snapshot_from_resolved(
     raw: dm.RawDialogueSnapshot,
     resolved_by_hash: Mapping[int, _ResolvedTextHash],
@@ -497,6 +745,7 @@ def _build_snapshot_from_resolved(
     manual_textmap_en: Mapping[str, str] | None,
     substitutions: SubstitutionTable | None,
     previous_baseline: dm.DialogueBaselineSnapshot | None,
+    beta_provenance: dm.BetaProvenance | None,
 ) -> dm.DialogueBuildResult:
     assert raw_textmap_chs is not None and raw_textmap_en is not None
     all_convs, conv_by_key = dl.deduplicate_and_link_conversations(
@@ -1079,11 +1328,42 @@ def _build_snapshot_from_resolved(
     if reminder_components:
         add_collection("reminder", "reminder", title=("Reminder", "Reminder"))
 
+    redacted_nodes_by_collection: dict[str, frozenset[int]] = {}
+    fallback_speaker_ids_by_collection: dict[str, tuple[int, ...]] = {}
+    speaker_pair_by_id: dict[int, tuple[str, str]] = {}
+    if beta_provenance is not None:
+        (
+            speaker_records,
+            collection_records,
+            chapter_records,
+            activity_records,
+            activity_link_records,
+            redacted_nodes_by_collection,
+            fallback_speaker_ids_by_collection,
+            speaker_pair_by_id,
+        ) = _attach_redacted_metadata(
+            raw=raw,
+            resolved_by_hash=resolved_by_hash,
+            beta_provenance=beta_provenance,
+            normalizer=normalizer,
+            counts_by_collection=counts_by_collection,
+            ordered_chapter_quests=ordered_chapter_quests,
+            speaker_records=speaker_records,
+            dialogue_line_records=dialogue_line_records,
+            collection_records=collection_records,
+            chapter_records=chapter_records,
+            activity_records=activity_records,
+            activity_link_records=activity_link_records,
+        )
+
     changelog_collections, changelog_speakers, changelog_new_line_ids = compute_dialogue_changelog(
         collections=collection_records,
         conversations=conversation_records,
         dialogue_lines=dialogue_line_records,
         baseline=previous_baseline,
+        redacted_nodes_by_collection=redacted_nodes_by_collection,
+        fallback_speaker_ids_by_collection=fallback_speaker_ids_by_collection,
+        speaker_pair_by_id=speaker_pair_by_id,
     )
     return dm.DialogueBuildResult(
         version=raw.version,
@@ -1098,7 +1378,10 @@ def _build_snapshot_from_resolved(
         quest_subtitles=quest_subtitle_records,
         conversations=conversation_records,
         dialogue_lines=dialogue_line_records,
-        collection_speaker_counts=spk.build_collection_speaker_counts(dialogue_line_records),
+        collection_speaker_counts=spk.build_collection_speaker_counts(
+            dialogue_line_records,
+            fallback_speaker_ids_by_collection=fallback_speaker_ids_by_collection,
+        ),
         changelog_collections=changelog_collections,
         changelog_speakers=changelog_speakers,
         changelog_new_line_ids=changelog_new_line_ids,

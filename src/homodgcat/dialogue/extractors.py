@@ -21,6 +21,9 @@ from homodgcat.text.metadata import extract_localization_subtitle_map
 logger = logging.getLogger(__name__)
 
 _BINOUTPUT_CHUNK_SIZE = 512
+_ANECDOTE_COND_TYPE = "QUEST_COND_ANECDOTE_STATE_EQUALS"
+_CODEX_GENDER_ITEM_TYPE = "SingleDialogGender"
+_CODEX_PLAYER_TEXT_TYPE = "SpeakerPlayer"
 type _SourceMappingKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 type _TalkPayload = tuple[int, str | None, tuple[dm.RawDialogNode, ...]]
 
@@ -93,7 +96,7 @@ _GET_DECODED_NODE = operator.attrgetter(
     "option_icon",
 )
 _GET_DECODED_ROLE = operator.attrgetter("role_type", "role_id")
-_GET_DECODED_TALK = operator.attrgetter("talk_id", "talk_type", "dialog_list")
+_GET_DECODED_TALK = operator.attrgetter("talk_id", "fallback_talk_id", "talk_type", "dialog_list")
 _DIALOG_NODE_SPECS: tuple[tuple[str, object, str], ...] = (
     ("node_id", _OPT_INT_TYPE, "id"),
     ("next_dialogs", _OPT_INT_TUPLE_TYPE, "nextDialogs"),
@@ -174,10 +177,16 @@ def _talk_doc_decoder(
     ) is None:
         return None
     dialog_list_type = operator.or_(types.GenericAlias(list, (node_struct,)), None)
+    fallback_talk_id_key = (
+        "talkId"
+        if talk_id_key != "talkId" and "talkId" not in {talk_type_key, dialog_list_key}
+        else None
+    )
     doc_struct = _define_dynamic_struct(
         "_DecodedTalkDoc",
         (
             ("talk_id", _OPT_INT_TYPE, talk_id_key),
+            ("fallback_talk_id", _OPT_INT_TYPE, fallback_talk_id_key),
             ("talk_type", _OPT_STR_TYPE, talk_type_key),
             ("dialog_list", dialog_list_type, dialog_list_key),
         ),
@@ -258,6 +267,48 @@ def _as_ints(value: object) -> tuple[int, ...]:
         if isinstance(value, list) and value
         else ()
     )
+
+
+def _positive_unique_ints(value: object) -> tuple[int, ...]:
+    raw_ints = _as_ints(value)
+    if not raw_ints:
+        return ()
+    return tuple(dict.fromkeys(item for item in raw_ints if item > 0))
+
+
+def _extract_freestyle_npc_ids(value: object) -> tuple[int, ...]:
+    if not isinstance(value, dict) or not value:
+        return ()
+    ids: list[int] = []
+    seen: set[int] = set()
+    for raw_key in value:
+        if isinstance(raw_key, str) and is_ascii_int(raw_key):
+            npc_id = int(raw_key)
+            if npc_id > 0 and npc_id not in seen:
+                seen.add(npc_id)
+                ids.append(npc_id)
+    return tuple(ids)
+
+
+def _extract_anecdote_cond_ids(
+    raw_conds: object, type_key: str | None, param_key: str | None
+) -> tuple[int, ...]:
+    if not isinstance(raw_conds, list) or not type_key or not param_key:
+        return ()
+    ids: list[int] = []
+    seen: set[int] = set()
+    for cond in raw_conds:
+        if (
+            isinstance(cond, dict)
+            and _as_str(cond.get(type_key)) == _ANECDOTE_COND_TYPE
+            and (params := _as_strs(cond.get(param_key)))
+            and is_ascii_int(params[0])
+        ):
+            anecdote_id = int(params[0])
+            if anecdote_id > 0 and anecdote_id not in seen:
+                seen.add(anecdote_id)
+                ids.append(anecdote_id)
+    return tuple(ids)
 
 
 def _as_strs(value: object) -> tuple[str, ...]:
@@ -425,6 +476,8 @@ def _extract_talk_excel_links(
     version_label: str,
     blob_cache: DialogueBlobCache,
 ) -> tuple[dm.RawTalkLink, ...]:
+    if sm.TALK_EXCEL_TABLE not in field_mapping.sources:
+        return ()
     excel_files = sorted(
         path
         for path in reader.list_files("ExcelBinOutput")
@@ -432,33 +485,62 @@ def _extract_talk_excel_links(
     )
     if not excel_files:
         return ()
-    keys = tuple(
+    fields = field_mapping.get_fields(sm.TALK_EXCEL_TABLE)
+    key_list: list[str] = [
         field_mapping.raw_key(sm.TALK_EXCEL_TABLE, field)
         for field in ("id", "questId", "initDialog", "loadType")
-    )
-    row_types = (_OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_STR_TYPE)
+    ]
+    type_list: list[object] = [_OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_STR_TYPE]
+    npc_id_key = fields.get("npcId")
+    npc_idx: int | None = None
+    if npc_id_key is not None:
+        npc_idx = len(key_list)
+        key_list.append(npc_id_key)
+        type_list.append(_OPT_INT_TUPLE_TYPE)
+    bc_key = fields.get("beginCond")
+    bc_type_key = fields.get("beginCond.type")
+    bc_param_key = fields.get("beginCond.param")
+    bc_idx: int | None = None
+    if bc_key is not None and bc_type_key is not None and bc_param_key is not None:
+        bc_idx = len(key_list)
+        key_list.append(bc_key)
+        type_list.append(object)
+    keys = tuple(key_list)
+    row_types = tuple(type_list)
 
     def parse_one(path: str, raw: bytes) -> tuple[tuple[dm.RawTalkLink, ...], bool]:
-        return (
-            tuple(
+        links: list[dm.RawTalkLink] = []
+        for row in _decode_typed_rows(
+            raw, keys, row_types, context=path, version_label=version_label
+        ):
+            if (talk_id := _as_int(row[0])) is None:
+                continue
+            quest_id = _nonzero_int(row[1])
+            npc_ids = _positive_unique_ints(row[npc_idx]) if npc_idx is not None else ()
+            anecdote_cond_ids = (
+                _extract_anecdote_cond_ids(row[bc_idx], bc_type_key, bc_param_key)
+                if bc_idx is not None
+                else ()
+            )
+            if quest_id is None and not npc_ids and not anecdote_cond_ids:
+                continue
+            links.append(
                 dm.RawTalkLink(
                     talk_id=talk_id,
                     init_dialog=_nonzero_int(row[2]),
                     target_id=quest_id,
                     load_type=_as_str(row[3]),
+                    npc_ids=npc_ids,
+                    anecdote_cond_ids=anecdote_cond_ids,
                 )
-                for row in _decode_typed_rows(
-                    raw, keys, row_types, context=path, version_label=version_label
-                )
-                if (talk_id := _as_int(row[0])) is not None
-                and (quest_id := _nonzero_int(row[1])) is not None
-            ),
-            True,
-        )
+            )
+        return tuple(links), True
 
     return tuple(
         talk_link
-        for _, batch in blob_cache.iter_blobs(reader, excel_files, ("talk_excel", keys), parse_one)
+        for _, batch in blob_cache.iter_blobs(
+            reader, excel_files, ("talk_excel", keys, bc_type_key, bc_param_key), parse_one
+        )
         for talk_link in batch
     )
 
@@ -473,7 +555,8 @@ def _extract_talks(
     is_coop: bool,
     paths: Sequence[str] | None = None,
 ) -> tuple[dm.RawTalk, ...]:
-    source_entry = field_mapping.sources[source_group]
+    if (source_entry := field_mapping.sources.get(source_group)) is None:
+        return ()
     fields = source_entry.fields
     required_element_keys = source_entry.required_element_keys
     sm_key = _source_mapping_key(source_entry)
@@ -481,18 +564,24 @@ def _extract_talks(
     talk_type_key = None if is_coop else fields.get("type")
     dialog_list_key = fields["dialogList"]
     decoder = _talk_doc_decoder(sm_key, talk_id_key, talk_type_key, dialog_list_key)
+    fallback_fields = {**fields, "talkId": "talkId"} if talk_id_key != "talkId" else None
 
     def parse_blob(path: str, raw: bytes) -> tuple[_TalkPayload | None, bool]:
         if decoder is not None:
             try:
-                talk_id, talk_type, dialog_list = _GET_DECODED_TALK(
+                talk_id, fallback_talk_id, talk_type, dialog_list = _GET_DECODED_TALK(
                     decoder.decode(raw.removeprefix(UTF8_BOM_BYTES))
                 )
-                if type(talk_id) is not int or not isinstance(dialog_list, list) or not dialog_list:
+                resolved_talk_id = talk_id if type(talk_id) is int else fallback_talk_id
+                if (
+                    type(resolved_talk_id) is not int
+                    or not isinstance(dialog_list, list)
+                    or not dialog_list
+                ):
                     return None, True
                 nodes = _extract_dialog_nodes(dialog_list, fields, typed=True)
                 return (
-                    ((talk_id, _as_str(talk_type) if talk_type_key else None, nodes), True)
+                    ((resolved_talk_id, _as_str(talk_type) if talk_type_key else None, nodes), True)
                     if nodes
                     else (None, True)
                 )
@@ -503,11 +592,21 @@ def _extract_talks(
                 return None, False
         if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
             return None, False
-        if not isinstance(parsed, dict) or not is_active_binoutput_doc(
-            parsed, source_group, fields, required_element_keys=required_element_keys
+        if not isinstance(parsed, dict):
+            return None, True
+        use_fallback = (
+            fallback_fields is not None
+            and _as_int(parsed.get(talk_id_key)) is None
+            and _as_int(parsed.get("talkId")) is not None
+        )
+        active_fields = (
+            fallback_fields if (use_fallback and fallback_fields is not None) else fields
+        )
+        if not is_active_binoutput_doc(
+            parsed, source_group, active_fields, required_element_keys=required_element_keys
         ):
             return None, True
-        talk_id = _as_int(parsed.get(talk_id_key))
+        talk_id = _as_int(parsed.get("talkId" if use_fallback else talk_id_key))
         raw_dialogs = parsed.get(dialog_list_key)
         nodes = (
             _extract_dialog_nodes(raw_dialogs, fields)
@@ -555,9 +654,10 @@ def _extract_global_dialog_nodes(
     version_label: str,
     blob_cache: DialogueBlobCache,
 ) -> tuple[dm.RawDialogNode, ...]:
-    if not dialogue_reader.has_file(sm.GLOBAL_DIALOG_PATH):
+    if (
+        source_entry := field_mapping.sources.get(sm.BINOUTPUT_TALK_GROUP)
+    ) is None or not dialogue_reader.has_file(sm.GLOBAL_DIALOG_PATH):
         return ()
-    source_entry = field_mapping.sources[sm.BINOUTPUT_TALK_GROUP]
     fields = source_entry.fields
     global_path = sm.GLOBAL_DIALOG_PATH
 
@@ -594,7 +694,8 @@ def _extract_quest_binoutputs(
     version_label: str,
     blob_cache: DialogueBlobCache,
 ) -> dict[int, dm.RawQuestBinOutput]:
-    source_entry = field_mapping.sources[sm.BINOUTPUT_QUEST_GROUP]
+    if (source_entry := field_mapping.sources.get(sm.BINOUTPUT_QUEST_GROUP)) is None:
+        return {}
     fields = source_entry.fields
     required_element_keys = source_entry.required_element_keys
     id_key, subquests_key, talks_key, dialog_list_key = _field_keys(
@@ -609,6 +710,7 @@ def _extract_quest_binoutputs(
         )
     )
     sub_show_key = fields.get("subQuests.showType")
+    sub_excl_npc_key = fields.get("subQuests.exclusiveNpcList")
     talk_id_key, talk_init_key, talk_next_key, bc_key, bc_comb_key, bc_type_key, bc_param_key = (
         _field_keys(
             fields,
@@ -616,6 +718,8 @@ def _extract_quest_binoutputs(
             "talks.beginCond.type talks.beginCond.param",
         )
     )
+    talk_npc_key = fields.get("talks.npcId")
+    freestyle_key = fields.get("freeStyleDic")
 
     def parse_blob(path: str, raw: bytes) -> tuple[dm.RawQuestBinOutput | None, bool]:
         if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
@@ -676,6 +780,11 @@ def _extract_quest_binoutputs(
                     step_desc_hash=_nonzero_int(raw_sub.get(sub_step_key)),
                     show_type=_as_str(raw_sub.get(sub_show_key)) if sub_show_key else None,
                     finish_conds=finish_conds,
+                    exclusive_npc_ids=(
+                        _positive_unique_ints(raw_sub.get(sub_excl_npc_key))
+                        if sub_excl_npc_key
+                        else ()
+                    ),
                 )
             )
         quest_talks = tuple(
@@ -693,10 +802,14 @@ def _extract_quest_binoutputs(
                     else ()
                 ),
                 begin_cond_comb=_as_str(raw_talk.get(bc_comb_key)),
+                npc_ids=(_positive_unique_ints(raw_talk.get(talk_npc_key)) if talk_npc_key else ()),
             )
             for raw_talk in (raw_talks if isinstance(raw_talks, list) else ())
             if isinstance(raw_talk, dict)
             and (talk_id := _as_int(raw_talk.get(talk_id_key))) is not None
+        )
+        freestyle_npc_ids = (
+            _extract_freestyle_npc_ids(parsed.get(freestyle_key)) if freestyle_key else ()
         )
         return (
             dm.RawQuestBinOutput(
@@ -704,6 +817,7 @@ def _extract_quest_binoutputs(
                 subquests=tuple(subquests),
                 talks=quest_talks,
                 dialog_list=dialog_nodes,
+                freestyle_npc_ids=freestyle_npc_ids,
             ),
             not had_duplicate,
         )
@@ -736,7 +850,8 @@ def _extract_group_links(
     blob_cache: DialogueBlobCache,
     version_label: str,
 ) -> tuple[dm.RawTalkLink, ...]:
-    source_entry = field_mapping.sources[source_group]
+    if (source_entry := field_mapping.sources.get(source_group)) is None:
+        return ()
     fields = source_entry.fields
     required_element_keys = source_entry.required_element_keys
     doc_target_key = fields[doc_target_field] if doc_target_field else None
@@ -796,7 +911,8 @@ def _extract_codex_quests(
     version_label: str,
     blob_cache: DialogueBlobCache,
 ) -> dict[int, dm.RawCodexQuest]:
-    source_entry = field_mapping.sources[sm.BINOUTPUT_CODEX_QUEST_GROUP]
+    if (source_entry := field_mapping.sources.get(sm.BINOUTPUT_CODEX_QUEST_GROUP)) is None:
+        return {}
     fields = source_entry.fields
     required_element_keys = source_entry.required_element_keys
     main_quest_key, subquests_key, title_dict_key, title_text_key, items_key = _field_keys(
@@ -810,6 +926,9 @@ def _extract_codex_quests(
     )
     next_list_key = fields.get("subQuests.items.nextItemIdList")
     cutscene_key = fields.get("subQuests.items.cutsceneIndex")
+    item_type_key = fields.get("subQuests.items.itemType")
+    speaker_text_key = fields.get("subQuests.items.speakerText")
+    speaker_text_type_key = fields.get("subQuests.items.speakerText.textType")
     sound_id_key = fields["subQuests.items.dialogs.soundId"]
     sound_type_key = fields.get("subQuests.items.dialogs.soundType")
     dialog_next_key = fields.get("subQuests.items.dialogs.nextItemId")
@@ -830,6 +949,8 @@ def _extract_codex_quests(
             return None, True
         raw_subquests = parsed.get(subquests_key)
         subquests: list[dm.RawCodexSubquest] = []
+        has_player = False
+        has_mate = False
         for raw_sub in raw_subquests if isinstance(raw_subquests, list) else ():
             if not isinstance(raw_sub, dict):
                 continue
@@ -848,6 +969,19 @@ def _extract_codex_quests(
                     or (item_id := _as_int(raw_item.get(item_id_key))) is None
                 ):
                     continue
+                if (
+                    item_type_key
+                    and _as_str(raw_item.get(item_type_key)) == _CODEX_GENDER_ITEM_TYPE
+                ):
+                    has_mate = True
+                if (
+                    speaker_text_key
+                    and speaker_text_type_key
+                    and isinstance(speaker_text := raw_item.get(speaker_text_key), dict)
+                ):
+                    raw_text_type = speaker_text.get(speaker_text_type_key)
+                    if isinstance(raw_text_type, str) and raw_text_type == _CODEX_PLAYER_TEXT_TYPE:
+                        has_player = True
                 next_ids: list[int] = []
                 if (single_next := _nonzero_int(raw_item.get(next_item_key))) is not None:
                     next_ids.append(single_next)
@@ -884,7 +1018,15 @@ def _extract_codex_quests(
                     )
                 )
             subquests.append(dm.RawCodexSubquest(title_hash=title_hash, items=tuple(items)))
-        return dm.RawCodexQuest(quest_id=quest_id, subquests=tuple(subquests)), True
+        return (
+            dm.RawCodexQuest(
+                quest_id=quest_id,
+                subquests=tuple(subquests),
+                has_player=has_player,
+                has_mate=has_mate,
+            ),
+            True,
+        )
 
     codex_quests: dict[int, dm.RawCodexQuest] = {}
     files = list_binoutput_group_files(dialogue_reader, sm.BINOUTPUT_CODEX_QUEST_GROUP)
@@ -903,7 +1045,8 @@ def _extract_cutscenes(
     version_label: str,
     blob_cache: DialogueBlobCache,
 ) -> dict[int, dm.RawCutsceneConfig]:
-    source_entry = field_mapping.sources[sm.BINOUTPUT_CUTSCENE_GROUP]
+    if (source_entry := field_mapping.sources.get(sm.BINOUTPUT_CUTSCENE_GROUP)) is None:
+        return {}
     fields = source_entry.fields
     normal_key, vc_key, sub_id_key, video_name_key = _field_keys(
         fields,
@@ -1068,6 +1211,8 @@ def extract_excel_tables(
         *,
         cached: bool = True,
     ) -> OutT:
+        if table_path not in field_mapping.sources:
+            return empty
         keys = tuple(field_mapping.raw_key(table_path, name) for name in field_names.split())
 
         def _load() -> OutT | None:
@@ -1123,7 +1268,11 @@ def extract_excel_tables(
             cached=cached,
         )
 
-    chapter_fields = field_mapping.get_fields(sm.CHAPTER_TABLE)
+    chapter_fields = (
+        field_mapping.get_fields(sm.CHAPTER_TABLE)
+        if sm.CHAPTER_TABLE in field_mapping.sources
+        else {}
+    )
     chapter_has_group = "groupId" in chapter_fields
     chapter_has_img = "chapterImageTitleTextMapHash" in chapter_fields
     chapter_field_names = (

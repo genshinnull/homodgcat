@@ -113,6 +113,7 @@ class RawSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     step_desc_hash: int | None = None
     show_type: str | None = None
     finish_conds: tuple[RawFinishCond, ...] = ()
+    exclusive_npc_ids: tuple[int, ...] = ()
 
 
 class RawQuestTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -121,6 +122,7 @@ class RawQuestTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     next_talks: tuple[int, ...] = ()
     begin_conds: tuple[RawBeginCond, ...] = ()
     begin_cond_comb: str | None = None
+    npc_ids: tuple[int, ...] = ()
 
 
 class RawQuestBinOutput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -128,6 +130,7 @@ class RawQuestBinOutput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     subquests: tuple[RawSubquest, ...] = ()
     talks: tuple[RawQuestTalkLink, ...] = ()
     dialog_list: tuple[RawDialogNode, ...] = ()
+    freestyle_npc_ids: tuple[int, ...] = ()
 
 
 class RawTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -135,6 +138,8 @@ class RawTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     init_dialog: int | None = None
     target_id: int | None = None
     load_type: str | None = None
+    npc_ids: tuple[int, ...] = ()
+    anecdote_cond_ids: tuple[int, ...] = ()
 
 
 class RawQuestCodexEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -163,6 +168,8 @@ class RawCodexSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 class RawCodexQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     quest_id: int
     subquests: tuple[RawCodexSubquest, ...] = ()
+    has_player: bool = False
+    has_mate: bool = False
 
 
 class RawCutsceneConfig(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -197,6 +204,18 @@ class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     gadget_group_links: tuple[RawTalkLink, ...] = ()
     storyboard_group_links: tuple[RawTalkLink, ...] = ()
     talk_excel_links: tuple[RawTalkLink, ...] = ()
+
+
+class BetaProvenance(msgspec.Struct, kw_only=True, frozen=True):
+    beta_only_quest_ids: frozenset[int] = frozenset()
+    beta_only_talk_ids: frozenset[int] = frozenset()
+    beta_only_node_ids: frozenset[int] = frozenset()
+    beta_only_anecdote_ids: frozenset[int] = frozenset()
+
+
+class MergedBetaRawDialogue(msgspec.Struct, kw_only=True, frozen=True):
+    raw: RawDialogueSnapshot
+    provenance: BetaProvenance
 
 
 class SpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -236,6 +255,7 @@ class ChapterRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     quest_count: int = 0
     conversation_count: int = 0
     line_count: int = 0
+    redacted_line_count: int = 0
 
 
 class DialogueCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -250,6 +270,7 @@ class DialogueCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=Fal
     desc_en: str = ""
     line_count: int = 0
     conversation_count: int = 0
+    redacted_line_count: int = 0
 
 
 class QuestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -318,6 +339,7 @@ class CollectionSpeakerCountRecord(msgspec.Struct, kw_only=True, frozen=True, gc
     collection_id: str
     speaker_id: int
     line_count: int
+    is_metadata_fallback: bool = False
     override_variants: tuple[SpeakerVariantCount, ...] = ()
     title_variants: tuple[SpeakerVariantCount, ...] = ()
 
@@ -328,6 +350,7 @@ class DialogueChangelogCollectionRecord(msgspec.Struct, kw_only=True, frozen=Tru
     new_line_count: int
     modified_line_count_chs: int = 0
     modified_line_count_en: int = 0
+    redacted_line_count: int = 0
 
 
 class DialogueChangelogSpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -336,6 +359,7 @@ class DialogueChangelogSpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, 
     new_line_count: int
     modified_line_count_chs: int = 0
     modified_line_count_en: int = 0
+    is_metadata_fallback: bool = False
     override_variants: tuple[SpeakerVariantCount, ...] = ()
     title_variants: tuple[SpeakerVariantCount, ...] = ()
 
@@ -347,6 +371,10 @@ class DialogueBaselineSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     version: str
     bounded_collection_ids: frozenset[str]
     line_keys: frozenset[BaselineLineKey]
+    redacted_node_ids_by_collection: dict[str, frozenset[int]] = msgspec.field(default_factory=dict)
+    metadata_speakers_by_collection: dict[str, frozenset[tuple[str, str]]] = msgspec.field(
+        default_factory=dict
+    )
 
 
 class DialogueSnapshotSpec(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -356,6 +384,14 @@ class DialogueSnapshotSpec(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     version_label: str
 
 
+class MultiChannelDialogueSpecs(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    rel_latest: DialogueSnapshotSpec | None = None
+    rel_previous: DialogueSnapshotSpec | None = None
+    beta_latest: DialogueSnapshotSpec | None = None
+    beta_previous: DialogueSnapshotSpec | None = None
+    beta_previous_is_rel_latest: bool = False
+
+
 class DialogueExtractionState(msgspec.Struct, kw_only=True, frozen=True):
     raw_latest: RawDialogueSnapshot
     raw_textmap_chs: dict[str, str]
@@ -363,6 +399,7 @@ class DialogueExtractionState(msgspec.Struct, kw_only=True, frozen=True):
     manual_textmap_chs: dict[str, str]
     manual_textmap_en: dict[str, str]
     previous_baseline: DialogueBaselineSnapshot | None = None
+    beta_provenance: BetaProvenance | None = None
     prebuilt_result: DialogueBuildResult | None = None
     preassembled_missing_keys: tuple[str, ...] = ()
 

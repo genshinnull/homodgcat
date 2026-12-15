@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 
 import msgspec
 
@@ -296,41 +297,147 @@ def _accumulate_counts(
     return primary_counts, override_counts, title_counts
 
 
+def resolve_metadata_fallback_speakers(
+    speakers: Sequence[dm.SpeakerRecord],
+    metadata_speakers_by_collection: Mapping[str, AbstractSet[tuple[str, str]]],
+) -> tuple[list[dm.SpeakerRecord], dict[str, tuple[int, ...]], dict[int, tuple[str, str]]]:
+    out_speakers = list(speakers)
+    pair_to_id: dict[tuple[str, str], int] = {
+        (record.name_chs, record.name_en): record.speaker_id for record in out_speakers
+    }
+    id_to_pair: dict[int, tuple[str, str]] = {
+        record.speaker_id: (record.name_chs, record.name_en) for record in out_speakers
+    }
+    if not metadata_speakers_by_collection:
+        return out_speakers, {}, id_to_pair
+
+    real_bi_chs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    real_bi_en: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for pair in pair_to_id:
+        if pair[0] and pair[1]:
+            real_bi_chs[pair[0]].append(pair)
+            real_bi_en[pair[1]].append(pair)
+
+    observed_fallback = {
+        pair
+        for pairs in metadata_speakers_by_collection.values()
+        for pair in pairs
+        if pair[0] or pair[1]
+    }
+    fb_bi_chs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    fb_bi_en: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for pair in observed_fallback:
+        if pair[0] and pair[1]:
+            fb_bi_chs[pair[0]].append(pair)
+            fb_bi_en[pair[1]].append(pair)
+
+    canonical_of: dict[tuple[str, str], tuple[str, str]] = {}
+    for pair in observed_fallback:
+        if pair in pair_to_id:
+            canonical_of[pair] = pair
+            continue
+        chs, en = pair
+        matches: list[tuple[str, str]] | None = None
+        if chs and not en:
+            matches = real_bi_chs.get(chs) or fb_bi_chs.get(chs)
+        elif en and not chs:
+            matches = real_bi_en.get(en) or fb_bi_en.get(en)
+        canonical_of[pair] = matches[0] if matches and len(matches) == 1 else pair
+
+    new_pairs = sorted(pair for pair in set(canonical_of.values()) if pair not in pair_to_id)
+    next_id = max(id_to_pair, default=0) + 1
+    for pair in new_pairs:
+        pair_to_id[pair] = next_id
+        id_to_pair[next_id] = pair
+        out_speakers.append(
+            dm.SpeakerRecord(
+                speaker_id=next_id,
+                name_chs=pair[0],
+                name_en=pair[1],
+            )
+        )
+        next_id += 1
+
+    fallback_ids_by_collection: dict[str, tuple[int, ...]] = {}
+    for collection_id, pairs in metadata_speakers_by_collection.items():
+        ids = sorted({pair_to_id[canonical_of[pair]] for pair in pairs if pair in canonical_of})
+        if ids:
+            fallback_ids_by_collection[collection_id] = tuple(ids)
+    return out_speakers, fallback_ids_by_collection, id_to_pair
+
+
 def build_collection_speaker_counts(
     lines: Iterable[dm.DialogueLineRecord],
+    *,
+    fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
 ) -> list[dm.CollectionSpeakerCountRecord]:
     primary_counts, override_counts, title_counts = _accumulate_counts(lines)
-    return sorted(
-        (
-            dm.CollectionSpeakerCountRecord(
-                collection_id=collection_id,
-                speaker_id=speaker_id,
-                line_count=count,
-                override_variants=_to_variants(override_counts.get((collection_id, speaker_id))),
-                title_variants=_to_variants(title_counts.get((collection_id, speaker_id))),
-            )
-            for collection_id, counts in primary_counts.items()
-            for speaker_id, count in counts.items()
-        ),
-        key=lambda record: (record.collection_id, -record.line_count, record.speaker_id),
+    records = [
+        dm.CollectionSpeakerCountRecord(
+            collection_id=collection_id,
+            speaker_id=speaker_id,
+            line_count=count,
+            override_variants=_to_variants(override_counts.get((collection_id, speaker_id))),
+            title_variants=_to_variants(title_counts.get((collection_id, speaker_id))),
+        )
+        for collection_id, counts in primary_counts.items()
+        for speaker_id, count in counts.items()
+    ]
+    if fallback_speaker_ids_by_collection:
+        existing = {(record.collection_id, record.speaker_id) for record in records}
+        for collection_id, speaker_ids in fallback_speaker_ids_by_collection.items():
+            for speaker_id in speaker_ids:
+                if (collection_id, speaker_id) not in existing:
+                    existing.add((collection_id, speaker_id))
+                    records.append(
+                        dm.CollectionSpeakerCountRecord(
+                            collection_id=collection_id,
+                            speaker_id=speaker_id,
+                            line_count=0,
+                            is_metadata_fallback=True,
+                        )
+                    )
+    records.sort(
+        key=lambda record: (
+            record.collection_id,
+            record.is_metadata_fallback,
+            -record.line_count,
+            record.speaker_id,
+        )
     )
+    return records
 
 
 def build_changelog_speaker_counts(
     new_lines: Iterable[dm.DialogueLineRecord],
+    *,
+    fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
 ) -> list[dm.DialogueChangelogSpeakerRecord]:
     primary_counts, override_counts, title_counts = _accumulate_counts(new_lines)
-    return sorted(
-        (
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id=collection_id,
-                speaker_id=speaker_id,
-                new_line_count=count,
-                override_variants=_to_variants(override_counts.get((collection_id, speaker_id))),
-                title_variants=_to_variants(title_counts.get((collection_id, speaker_id))),
-            )
-            for collection_id, counts in primary_counts.items()
-            for speaker_id, count in counts.items()
-        ),
-        key=lambda record: (record.collection_id, record.speaker_id),
-    )
+    records = [
+        dm.DialogueChangelogSpeakerRecord(
+            collection_id=collection_id,
+            speaker_id=speaker_id,
+            new_line_count=count,
+            override_variants=_to_variants(override_counts.get((collection_id, speaker_id))),
+            title_variants=_to_variants(title_counts.get((collection_id, speaker_id))),
+        )
+        for collection_id, counts in primary_counts.items()
+        for speaker_id, count in counts.items()
+    ]
+    if fallback_speaker_ids_by_collection:
+        existing = {(record.collection_id, record.speaker_id) for record in records}
+        for collection_id, speaker_ids in fallback_speaker_ids_by_collection.items():
+            for speaker_id in speaker_ids:
+                if (collection_id, speaker_id) not in existing:
+                    existing.add((collection_id, speaker_id))
+                    records.append(
+                        dm.DialogueChangelogSpeakerRecord(
+                            collection_id=collection_id,
+                            speaker_id=speaker_id,
+                            new_line_count=0,
+                            is_metadata_fallback=True,
+                        )
+                    )
+    records.sort(key=lambda record: (record.collection_id, record.speaker_id))
+    return records
