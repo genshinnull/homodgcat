@@ -297,6 +297,51 @@ def _accumulate_counts(
     return primary_counts, override_counts, title_counts
 
 
+def canonicalize_speaker_pairs(
+    real_pairs: AbstractSet[tuple[str, str]],
+    fallback_pairs: AbstractSet[tuple[str, str]],
+) -> tuple[dict[tuple[str, str], tuple[str, str]], dict[tuple[str, str], tuple[str, str]]]:
+    real_bi_chs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    real_bi_en: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for pair in real_pairs:
+        if pair[0] and pair[1]:
+            real_bi_chs[pair[0]].append(pair)
+            real_bi_en[pair[1]].append(pair)
+
+    real_canonical: dict[tuple[str, str], tuple[str, str]] = {}
+    for pair in real_pairs:
+        chs, en = pair
+        matches = (
+            real_bi_chs.get(chs)
+            if chs and not en
+            else real_bi_en.get(en)
+            if en and not chs
+            else None
+        )
+        real_canonical[pair] = matches[0] if matches and len(matches) == 1 else pair
+
+    fb_bi_chs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    fb_bi_en: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for pair in fallback_pairs:
+        if pair[0] and pair[1]:
+            fb_bi_chs[pair[0]].append(pair)
+            fb_bi_en[pair[1]].append(pair)
+
+    fallback_canonical: dict[tuple[str, str], tuple[str, str]] = {}
+    for pair in fallback_pairs:
+        if pair in real_canonical:
+            fallback_canonical[pair] = real_canonical[pair]
+            continue
+        chs, en = pair
+        matches = None
+        if chs and not en:
+            matches = real_bi_chs.get(chs) or fb_bi_chs.get(chs)
+        elif en and not chs:
+            matches = real_bi_en.get(en) or fb_bi_en.get(en)
+        fallback_canonical[pair] = matches[0] if matches and len(matches) == 1 else pair
+    return real_canonical, fallback_canonical
+
+
 def resolve_metadata_fallback_speakers(
     speakers: Sequence[dm.SpeakerRecord],
     metadata_speakers_by_collection: Mapping[str, AbstractSet[tuple[str, str]]],
@@ -311,38 +356,13 @@ def resolve_metadata_fallback_speakers(
     if not metadata_speakers_by_collection:
         return out_speakers, {}, id_to_pair
 
-    real_bi_chs: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    real_bi_en: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for pair in pair_to_id:
-        if pair[0] and pair[1]:
-            real_bi_chs[pair[0]].append(pair)
-            real_bi_en[pair[1]].append(pair)
-
     observed_fallback = {
         pair
         for pairs in metadata_speakers_by_collection.values()
         for pair in pairs
         if pair[0] or pair[1]
     }
-    fb_bi_chs: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    fb_bi_en: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for pair in observed_fallback:
-        if pair[0] and pair[1]:
-            fb_bi_chs[pair[0]].append(pair)
-            fb_bi_en[pair[1]].append(pair)
-
-    canonical_of: dict[tuple[str, str], tuple[str, str]] = {}
-    for pair in observed_fallback:
-        if pair in pair_to_id:
-            canonical_of[pair] = pair
-            continue
-        chs, en = pair
-        matches: list[tuple[str, str]] | None = None
-        if chs and not en:
-            matches = real_bi_chs.get(chs) or fb_bi_chs.get(chs)
-        elif en and not chs:
-            matches = real_bi_en.get(en) or fb_bi_en.get(en)
-        canonical_of[pair] = matches[0] if matches and len(matches) == 1 else pair
+    _, canonical_of = canonicalize_speaker_pairs(set(pair_to_id), observed_fallback)
 
     new_pairs = sorted(pair for pair in set(canonical_of.values()) if pair not in pair_to_id)
     next_id = max(id_to_pair, default=0) + 1

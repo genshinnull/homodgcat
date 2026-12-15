@@ -1496,3 +1496,245 @@ def test_multi_channel_pipeline_walkback_reuse_and_preassembly_parity(tmp_path: 
         assert colls_bo["quest:9001"].redacted_line_count == 1
         assert colls_bo["quest:9001"].line_count == 0
         assert res_bo.changelog_collections == []
+
+
+def test_baseline_captures_quest_dialog_real_speakers_and_canonicalizes_monolingual_fallback() -> (
+    None
+):
+    npcs = {
+        1001: dm.RawNpc(id=1001, name_hash=11),
+        1002: dm.RawNpc(id=1002, name_hash=12),
+        1003: dm.RawNpc(id=1003, name_hash=13),
+    }
+    tm_chs = {
+        "11": "安柏",
+        "12": "凯亚",
+        "13": "凯亚",
+        "20": "辅助任务",
+        "21": "内嵌任务",
+        "5001": "凯亚双语对白",
+        "5002": "安柏内嵌对白",
+    }
+    tm_en = {
+        "11": "Amber",
+        "12": "Kaeya",
+        "20": "Helper Quest",
+        "21": "Embedded Quest",
+        "5001": "Kaeya bilingual line",
+        "5002": "Amber embedded line",
+    }
+    raw_prev = dm.RawDialogueSnapshot(
+        version="7.3.50",
+        npcs=npcs,
+        quests={
+            100: dm.RawQuest(id=100, quest_type="WQ", title_hash=20),
+            200: dm.RawQuest(id=200, quest_type="WQ", title_hash=21),
+        },
+        quest_binoutputs={
+            100: dm.RawQuestBinOutput(
+                id=100,
+                talks=(dm.RawQuestTalkLink(talk_id=10001, init_dialog=1001),),
+            ),
+            200: dm.RawQuestBinOutput(
+                id=200,
+                talks=(dm.RawQuestTalkLink(talk_id=20001, npc_ids=(1001, 1003)),),
+                dialog_list=(_node(2001, 5002, role_id="1001"),),
+            ),
+        },
+        ordinary_talks=(
+            _talk(10001, "Quest/10001.json", [_node(1001, 5001, role_id="1002")]),
+            _talk(20001, "Quest/20001.json", [_node(20091, 999001, role_id="1005")]),
+        ),
+    )
+    prov_prev = dm.BetaProvenance(
+        beta_only_talk_ids=frozenset({20001}),
+        beta_only_node_ids=frozenset({20091}),
+    )
+    baseline = dl.build_dialogue_baseline(
+        raw_prev,
+        valid_text_hashes=frozenset({5001, 5002}),
+        beta_provenance=prov_prev,
+        raw_textmap_chs=tm_chs,
+        raw_textmap_en=tm_en,
+    )
+    assert baseline.metadata_speakers_by_collection == {"quest:200": frozenset({("凯亚", "Kaeya")})}
+
+    raw_curr = dm.RawDialogueSnapshot(
+        version="7.3.51",
+        npcs=npcs,
+        quests=raw_prev.quests,
+        quest_binoutputs=raw_prev.quest_binoutputs,
+        ordinary_talks=(
+            raw_prev.ordinary_talks[0],
+            _talk(
+                20001,
+                "Quest/20001.json",
+                [_node(20091, 999001, role_id="1005"), _node(20092, 999002, role_id="1005")],
+            ),
+        ),
+    )
+    prov_curr = dm.BetaProvenance(
+        beta_only_talk_ids=frozenset({20001}),
+        beta_only_node_ids=frozenset({20091, 20092}),
+    )
+    built = _assemble(
+        raw_curr,
+        tm_chs=tm_chs,
+        tm_en=tm_en,
+        doc_keys_chs=[5001, 5002],
+        doc_keys_en=[5001, 5002],
+        previous_baseline=baseline,
+        beta_provenance=prov_curr,
+    )
+    cl_colls = {c.collection_id: c for c in built.changelog_collections}
+    assert cl_colls["quest:200"].redacted_line_count == 1
+    assert not any(row.collection_id == "quest:200" for row in built.changelog_speakers)
+
+
+def test_patch_preassembled_returns_none_on_late_baseline_with_redacted_collections() -> None:
+    raw = dm.RawDialogueSnapshot(
+        version="7.3.50",
+        npcs={1001: dm.RawNpc(id=1001, name_hash=11)},
+        quests={9001: dm.RawQuest(id=9001, quest_type="WQ", title_hash=21)},
+        quest_binoutputs={
+            9001: dm.RawQuestBinOutput(
+                id=9001,
+                talks=(dm.RawQuestTalkLink(talk_id=900101, npc_ids=(1001,)),),
+            )
+        },
+        ordinary_talks=(
+            _talk(900101, "Quest/900101.json", [_node(90011, 888001, role_id="1005")]),
+        ),
+    )
+    tm_chs = {"11": "安柏", "21": "隐藏任务"}
+    tm_en = {"11": "Amber", "21": "Redacted Quest"}
+    prov = dm.BetaProvenance(
+        beta_only_quest_ids=frozenset({9001}),
+        beta_only_talk_ids=frozenset({900101}),
+        beta_only_node_ids=frozenset({90011}),
+    )
+    prebuilt = asm.build_preassembled_dialogue_snapshot(
+        raw,
+        valid_text_hashes=frozenset(),
+        raw_textmap_chs=tm_chs,
+        raw_textmap_en=tm_en,
+        previous_baseline=None,
+        beta_provenance=prov,
+    )
+    late_baseline = dm.DialogueBaselineSnapshot(
+        version="7.3",
+        bounded_collection_ids=frozenset(),
+        line_keys=frozenset(),
+    )
+    assert (
+        asm.patch_preassembled_dialogue_result(
+            prebuilt,
+            missing_keys=("888001",),
+            doc_id_by_key_chs={},
+            doc_id_by_key_en={},
+            previous_baseline=late_baseline,
+        )
+        is None
+    )
+    state = dm.DialogueExtractionState(
+        raw_latest=raw,
+        raw_textmap_chs=tm_chs,
+        raw_textmap_en=tm_en,
+        manual_textmap_chs={},
+        manual_textmap_en={},
+        previous_baseline=late_baseline,
+        beta_provenance=prov,
+        prebuilt_result=prebuilt,
+        preassembled_missing_keys=("888001",),
+    )
+    assembled = dp.assemble_dialogue_stage(
+        state,
+        substitutions=fx.default_substitutions(),
+        textmap_doc_ids={"CHS": {}, "EN": {}},
+    )
+    assert assembled.previous_version == "7.3"
+    assert assembled.changelog_collections == [
+        dm.DialogueChangelogCollectionRecord(
+            collection_id="quest:9001",
+            is_new_collection=True,
+            new_line_count=0,
+            redacted_line_count=1,
+        )
+    ]
+    assert len(assembled.changelog_speakers) == 1
+    assert assembled.changelog_speakers[0].is_metadata_fallback is True
+
+
+def test_mixed_beta_only_quest_counts_only_beta_only_nodes_and_codex_dedups_linked_talk() -> None:
+    raw = dm.RawDialogueSnapshot(
+        version="7.3.50",
+        npcs={1001: dm.RawNpc(id=1001, name_hash=11)},
+        quests={
+            9500: dm.RawQuest(id=9500, quest_type="WQ", title_hash=21),
+            9600: dm.RawQuest(id=9600, quest_type="WQ", title_hash=22),
+        },
+        quest_binoutputs={
+            9500: dm.RawQuestBinOutput(
+                id=9500,
+                talks=(dm.RawQuestTalkLink(talk_id=95001, init_dialog=9501),),
+                dialog_list=(
+                    _node(9511, 770001, role_id="1005"),
+                    _node(9512, 770002, role_id="1005"),
+                ),
+            ),
+            9600: dm.RawQuestBinOutput(
+                id=9600,
+                talks=(dm.RawQuestTalkLink(talk_id=96001),),
+            ),
+        },
+        ordinary_talks=(
+            _talk(
+                95001,
+                "Quest/95001.json",
+                [
+                    _node(9501, 5001, role_id="1001"),
+                    _node(9502, 770003, role_id="1005"),
+                    _node(9503, 770004, role_id="1005"),
+                ],
+            ),
+            _talk(96001, "Quest/96001.json", [_node(9601, 770005, role_id="1005")]),
+            _talk(
+                96002,
+                "FreeGroup/96002.json",
+                [_node(9601, 770005, role_id="1005"), _node(9602, 770006, role_id="1005")],
+                talk_type="FREE",
+            ),
+        ),
+        codex_quests={
+            9600: dm.RawCodexQuest(
+                quest_id=9600,
+                subquests=(
+                    dm.RawCodexSubquest(
+                        items=(
+                            dm.RawCodexItem(item_id=1, dialogs=(dm.RawCodexDialog(sound_id=9601),)),
+                        )
+                    ),
+                ),
+            )
+        },
+    )
+    tm_chs = {"11": "安柏", "21": "混合新任务", "22": "图鉴去重任务", "5001": "有效行"}
+    tm_en = {"11": "Amber", "21": "Mixed New Quest", "22": "Codex Dedup Quest", "5001": "Valid"}
+    prov = dm.BetaProvenance(
+        beta_only_quest_ids=frozenset({9500, 9600}),
+        beta_only_talk_ids=frozenset({95001, 96001, 96002}),
+        beta_only_node_ids=frozenset({9501, 9503, 9512, 9601, 9602}),
+    )
+    built = _assemble(
+        raw,
+        tm_chs=tm_chs,
+        tm_en=tm_en,
+        doc_keys_chs=[5001],
+        doc_keys_en=[5001],
+        beta_provenance=prov,
+    )
+    colls = {c.collection_id: c for c in built.collections}
+    assert colls["quest:9500"].line_count == 1
+    assert colls["quest:9500"].redacted_line_count == 2
+    assert colls["quest:9600"].redacted_line_count == 1
+    assert colls["talk_type:FREE"].redacted_line_count == 2

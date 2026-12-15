@@ -692,7 +692,8 @@ def build_dialogue_baseline(
     metadata_speakers_by_collection: dict[str, frozenset[tuple[str, str]]] = {}
     if beta_provenance is not None:
         normalizer: spk.SpeakerNormalizer | None = None
-        real_pairs_by_collection: dict[str, set[tuple[str, str]]] | None = None
+        real_pairs_by_collection: dict[str, set[tuple[str, str]]] = {}
+        all_real_pairs: set[tuple[str, str]] = set()
         if raw_textmap_chs is not None and raw_textmap_en is not None:
             normalizer = spk.SpeakerNormalizer(
                 raw_textmap_chs=raw_textmap_chs,
@@ -701,17 +702,40 @@ def build_dialogue_baseline(
                 manual_textmap_en=manual_textmap_en,
                 substitutions=substitutions,
             )
-            real_pairs_by_collection = _collect_real_speaker_pairs(raw, all_convs, normalizer)
+            real_pairs_by_collection, all_real_pairs = _collect_real_speaker_pairs(
+                raw, all_convs, normalizer, is_valid
+            )
         analysis = analyze_redacted_beta_dialogue(
             raw,
             is_valid=is_valid,
             beta_provenance=beta_provenance,
             valid_collections_with_lines=bounded,
             normalizer=normalizer,
-            real_speaker_pairs_by_collection=real_pairs_by_collection,
         )
         redacted_nodes_by_collection = analysis.redacted_nodes_by_collection
-        metadata_speakers_by_collection = analysis.metadata_speakers_by_collection
+        if analysis.metadata_speakers_by_collection:
+            all_fallback_pairs = {
+                pair
+                for pairs in analysis.metadata_speakers_by_collection.values()
+                for pair in pairs
+                if pair[0] or pair[1]
+            }
+            real_canon, fb_canon = spk.canonicalize_speaker_pairs(
+                all_real_pairs, all_fallback_pairs
+            )
+            for cid, pairs in analysis.metadata_speakers_by_collection.items():
+                real_in_coll = {
+                    real_canon[pair]
+                    for pair in real_pairs_by_collection.get(cid, ())
+                    if pair in real_canon
+                }
+                canonical_fb = frozenset(
+                    canon_pair
+                    for pair in pairs
+                    if pair in fb_canon and (canon_pair := fb_canon[pair]) not in real_in_coll
+                )
+                if canonical_fb:
+                    metadata_speakers_by_collection[cid] = canonical_fb
     return dm.DialogueBaselineSnapshot(
         version=raw.version,
         bounded_collection_ids=frozenset(bounded),
@@ -996,53 +1020,84 @@ def _collect_real_speaker_pairs(
     raw: dm.RawDialogueSnapshot,
     all_convs: Sequence[CanonicalConversation],
     normalizer: spk.SpeakerNormalizer,
-) -> dict[str, set[tuple[str, str]]]:
+    is_valid: Callable[[int | None], bool],
+) -> tuple[dict[str, set[tuple[str, str]]], set[tuple[str, str]]]:
     pairs_by_collection: dict[str, set[tuple[str, str]]] = defaultdict(set)
+    all_real_pairs: set[tuple[str, str]] = set()
+
+    def _record_node(
+        node: dm.RawDialogNode,
+        target_pairs: set[tuple[str, str]] | None = None,
+    ) -> None:
+        sig = spk.resolve_line_signals(
+            normalizer=normalizer,
+            npcs=raw.npcs,
+            gadgets=raw.gadgets,
+            talk_role_type=node.talk_role_type,
+            talk_role_id=node.talk_role_id,
+            role_name_hash=node.role_name_hash,
+            title_hash=node.title_hash,
+        )
+        for pair in (sig.primary, sig.override, sig.title):
+            if pair is not None:
+                all_real_pairs.add(pair)
+        if target_pairs is not None and sig.primary is not None:
+            target_pairs.add(sig.primary)
+
+    def _record_reminder(
+        rem: dm.RawReminder,
+        target_pairs: set[tuple[str, str]] | None = None,
+    ) -> None:
+        sig = spk.resolve_line_signals(
+            normalizer=normalizer,
+            npcs=raw.npcs,
+            gadgets=raw.gadgets,
+            talk_role_type=spk.TALK_ROLE_REMINDER,
+            talk_role_id=None,
+            reminder_speaker_hash=rem.speaker_hash,
+        )
+        for pair in (sig.primary, sig.override, sig.title):
+            if pair is not None:
+                all_real_pairs.add(pair)
+        if target_pairs is not None and sig.primary is not None:
+            target_pairs.add(sig.primary)
+
     for conv in all_convs:
-        if not conv.links:
-            continue
         target_cids: list[str] = []
+        quest_target_ids: list[int] = []
         for ref in conv.links:
             if ref.target_kind == "quest":
                 target_cids.append(f"quest:{ref.target_id}")
+                quest_target_ids.append(ref.target_id)
             elif ref.target_kind == "anecdote":
                 target_cids.append(f"anecdote:{ref.target_id}")
             elif ref.target_kind == "activity":
                 target_cids.append(f"activity_talk:{ref.target_id}")
-        if not target_cids:
-            continue
         conv_pairs: set[tuple[str, str]] = set()
         if conv.source_kind == "reminder":
             for rem in conv.reminders:
-                sig = spk.resolve_line_signals(
-                    normalizer=normalizer,
-                    npcs=raw.npcs,
-                    gadgets=raw.gadgets,
-                    talk_role_type=spk.TALK_ROLE_REMINDER,
-                    talk_role_id=None,
-                    reminder_speaker_hash=rem.speaker_hash,
-                )
-                if sig.primary is not None:
-                    conv_pairs.add(sig.primary)
+                _record_reminder(rem, conv_pairs if target_cids else None)
+        elif conv.source_kind == "quest_dialog" and not conv.nodes:
+            for quest_id in quest_target_ids:
+                if (qbin := raw.quest_binoutputs.get(quest_id)) is None:
+                    continue
+                for node in qbin.dialog_list:
+                    if node.id in conv.nonempty_node_ids:
+                        _record_node(node, conv_pairs if target_cids else None)
         else:
             for node in conv.nodes:
-                if node.id not in conv.nonempty_node_ids:
-                    continue
-                sig = spk.resolve_line_signals(
-                    normalizer=normalizer,
-                    npcs=raw.npcs,
-                    gadgets=raw.gadgets,
-                    talk_role_type=node.talk_role_type,
-                    talk_role_id=node.talk_role_id,
-                    role_name_hash=node.role_name_hash,
-                    title_hash=node.title_hash,
-                )
-                if sig.primary is not None:
-                    conv_pairs.add(sig.primary)
+                if node.id in conv.nonempty_node_ids:
+                    _record_node(node, conv_pairs if target_cids else None)
         if conv_pairs:
             for cid in target_cids:
                 pairs_by_collection[cid].update(conv_pairs)
-    return pairs_by_collection
+    for node in raw.global_dialog_nodes:
+        if is_valid(node.content_hash):
+            _record_node(node)
+    for rem in raw.reminders:
+        if is_valid(rem.content_hash):
+            _record_reminder(rem)
+    return pairs_by_collection, all_real_pairs
 
 
 def _resolve_npc_pairs(
@@ -1070,7 +1125,10 @@ def analyze_redacted_beta_dialogue(
 ) -> RedactedBetaAnalysis:
     beta_node_ids = beta_provenance.beta_only_node_ids
     beta_quest_ids = beta_provenance.beta_only_quest_ids
-    has_beta_quests = bool(beta_quest_ids)
+    full_beta_quest_ids = frozenset(
+        qid for qid in beta_quest_ids if f"quest:{qid}" not in valid_collections_with_lines
+    )
+    has_beta_quests = bool(full_beta_quest_ids)
 
     ordinary_by_sig: dict[tuple[int, frozenset[int]], _RedactedTalk] = {}
     talks_by_id: dict[int, list[_RedactedTalk]] = defaultdict(list)
@@ -1224,15 +1282,24 @@ def analyze_redacted_beta_dialogue(
         for quest_id in sorted(raw.codex_quests):
             if quest_id not in raw.quests:
                 continue
-            is_beta_quest = quest_id in beta_quest_ids
+            is_full_beta_quest = quest_id in full_beta_quest_ids
             for codex_sub in raw.codex_quests[quest_id].subquests:
                 for item in codex_sub.items:
                     for dlg in item.dialogs:
                         if dlg.is_reminder:
                             continue
                         if matched := talks_by_missing_node.get(dlg.sound_id):
-                            unlinked = [entry for entry in matched if not entry.links]
-                            if unlinked:
+                            already_in_quest = [
+                                entry
+                                for entry in matched
+                                if any(
+                                    ref.target_kind == "quest" and ref.target_id == quest_id
+                                    for ref in entry.links
+                                )
+                            ]
+                            if not already_in_quest and (
+                                unlinked := [entry for entry in matched if not entry.links]
+                            ):
                                 chosen = min(
                                     unlinked,
                                     key=lambda item_t: (
@@ -1247,7 +1314,7 @@ def analyze_redacted_beta_dialogue(
                         elif (
                             dlg.sound_id in redacted_gd_nodes
                             and dlg.sound_id not in claimed_redacted_gd
-                            and (dlg.sound_id in beta_node_ids or is_beta_quest)
+                            and (dlg.sound_id in beta_node_ids or is_full_beta_quest)
                         ):
                             claimed_redacted_gd.add(dlg.sound_id)
                             redacted_nodes[f"quest:{quest_id}"].add(dlg.sound_id)
@@ -1286,7 +1353,9 @@ def analyze_redacted_beta_dialogue(
         for target_kind, target_id in unique_targets:
             if target_kind == "quest":
                 effective = (
-                    entry.all_missing_ids if target_id in beta_quest_ids else entry.beta_missing_ids
+                    entry.all_missing_ids
+                    if target_id in full_beta_quest_ids
+                    else entry.beta_missing_ids
                 )
                 if not effective:
                     continue
@@ -1333,7 +1402,7 @@ def analyze_redacted_beta_dialogue(
         beta_missing = frozenset(nid for nid in all_missing if nid in beta_node_ids)
         quest_id = talk.coop_sub_id // 100
         if quest_id in raw.quests:
-            effective = all_missing if quest_id in beta_quest_ids else beta_missing
+            effective = all_missing if quest_id in full_beta_quest_ids else beta_missing
             if effective:
                 redacted_nodes[f"quest:{quest_id}"].update(effective)
                 quest_linked_talk_ids[quest_id].add(talk.talk_id)
@@ -1348,12 +1417,12 @@ def analyze_redacted_beta_dialogue(
         if quest_id not in raw.quests:
             continue
         qbin = raw.quest_binoutputs[quest_id]
-        is_beta_quest = quest_id in beta_quest_ids
+        is_full_beta_quest = quest_id in full_beta_quest_ids
         for node in qbin.dialog_list:
             if (
                 node.content_hash is not None
                 and not is_valid(node.content_hash)
-                and (node.id in beta_node_ids or is_beta_quest)
+                and (node.id in beta_node_ids or is_full_beta_quest)
             ):
                 redacted_nodes[f"quest:{quest_id}"].add(node.id)
 

@@ -500,6 +500,8 @@ def patch_preassembled_dialogue_result(
         changelog_new_line_ids = prebuilt.changelog_new_line_ids
         previous_version = prebuilt.previous_version
         if previous_baseline is not None and prebuilt.previous_version is None:
+            if any(coll.redacted_line_count > 0 for coll in prebuilt.collections):
+                return None
             changelog_collections, changelog_speakers, changelog_new_line_ids = (
                 compute_dialogue_changelog(
                     collections=prebuilt.collections,
