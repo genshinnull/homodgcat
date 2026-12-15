@@ -69,14 +69,15 @@ def create_schema(locale: Locale) -> tantivy.Schema:
     _add_u64_field(
         builder,
         "pair_first_seen_codes_latest_rel pair_first_seen_codes_latest_beta "
-        "pair_first_seen_codes_rel pair_first_seen_codes_all speaker_ids chapter_ids "
-        "activity_ids exact_value_hash exact_ruby_hash",
+        "pair_first_seen_codes_rel pair_first_seen_codes_all "
+        "exact_value_hash exact_ruby_hash",
         indexed=True,
         fast=False,
     )
     _add_text_field(
         builder,
-        "text_source scopes ref_scopes excel_scopes changelog_scopes talk_role_ids collection_ids",
+        "text_source scopes ref_scopes excel_scopes changelog_scopes "
+        "speaker_scopes talk_role_scopes collection_scopes chapter_scopes activity_scopes",
         tokenizer_name="raw",
         index_option="basic",
     )

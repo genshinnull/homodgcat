@@ -10,7 +10,9 @@ _TEXT_EMPTY_COL = "TEXT NOT NULL DEFAULT ''"
 _INT_NOT_NULL = "INTEGER NOT NULL"
 _INT_DEFAULT_ZERO = "INTEGER NOT NULL DEFAULT 0"
 _FK_DISTINCT_TEXT = "REFERENCES distinct_texts(doc_id)"
-_FK_COLLECTION = "REFERENCES dialogue_collections(collection_id)"
+_FK_COLLECTION = (
+    "FOREIGN KEY (channel, collection_id) REFERENCES dialogue_collections(channel, collection_id)"
+)
 _FK_SPEAKER = "REFERENCES speakers(speaker_id)"
 _NAME_SEARCH_COLS = (
     f"name_chs TEXT NOT NULL, name_en TEXT NOT NULL, "
@@ -77,12 +79,18 @@ TEXT_TABLES_DDL: tuple[str, ...] = (
 
 DIALOGUE_TABLES_DDL: tuple[str, ...] = (
     f"""CREATE TABLE speakers (speaker_id INTEGER PRIMARY KEY, {_NAME_SEARCH_COLS},
-        talk_role_types_json TEXT NOT NULL DEFAULT '[]',
-        talk_role_ids_json TEXT NOT NULL DEFAULT '[]', line_count {_INT_NOT_NULL},
-        override_line_count {_INT_DEFAULT_ZERO}, title_line_count {_INT_DEFAULT_ZERO},
+        in_rel {_INT_DEFAULT_ZERO}, in_beta {_INT_DEFAULT_ZERO},
+        talk_role_types_rel_json TEXT NOT NULL DEFAULT '[]',
+        talk_role_types_beta_json TEXT NOT NULL DEFAULT '[]',
+        talk_role_ids_rel_json TEXT NOT NULL DEFAULT '[]',
+        talk_role_ids_beta_json TEXT NOT NULL DEFAULT '[]',
+        line_count_rel {_INT_DEFAULT_ZERO}, line_count_beta {_INT_DEFAULT_ZERO},
+        override_line_count_rel {_INT_DEFAULT_ZERO}, override_line_count_beta {_INT_DEFAULT_ZERO},
+        title_line_count_rel {_INT_DEFAULT_ZERO}, title_line_count_beta {_INT_DEFAULT_ZERO},
         UNIQUE (name_chs, name_en))""",
-    f"CREATE TABLE activities (activity_id INTEGER PRIMARY KEY, {_NAME_SEARCH_COLS})",
-    f"""CREATE TABLE chapters (chapter_id INTEGER PRIMARY KEY,
+    f"""CREATE TABLE activities (channel {_CHANNEL_COL}, activity_id {_INT_NOT_NULL},
+        {_NAME_SEARCH_COLS}, PRIMARY KEY (channel, activity_id)) WITHOUT ROWID""",
+    f"""CREATE TABLE chapters (channel {_CHANNEL_COL}, chapter_id {_INT_NOT_NULL},
         quest_family TEXT NOT NULL CHECK (quest_family IN ('AQ', 'LQ', 'EQ', 'WQ', 'IQ')),
         chapter_style TEXT, group_id INTEGER,
         image_title_chs {_TEXT_EMPTY_COL}, image_title_en {_TEXT_EMPTY_COL},
@@ -90,104 +98,142 @@ DIALOGUE_TABLES_DDL: tuple[str, ...] = (
         num_chs {_TEXT_EMPTY_COL}, num_en {_TEXT_EMPTY_COL},
         num_chs_norm {_TEXT_EMPTY_COL}, num_en_norm {_TEXT_EMPTY_COL},
         {_TITLE_SEARCH_COLS}, quest_count {_INT_NOT_NULL},
-        conversation_count {_INT_NOT_NULL}, line_count {_INT_NOT_NULL})""",
-    f"""CREATE TABLE dialogue_collections (collection_id TEXT PRIMARY KEY,
+        conversation_count {_INT_NOT_NULL}, line_count {_INT_NOT_NULL},
+        redacted_line_count {_INT_DEFAULT_ZERO},
+        PRIMARY KEY (channel, chapter_id)) WITHOUT ROWID""",
+    f"""CREATE TABLE dialogue_collections (channel {_CHANNEL_COL}, collection_id TEXT NOT NULL,
         kind TEXT NOT NULL CHECK (kind IN ('quest', 'anecdote', 'activity_talk',
         'talk_type', 'global_dialog', 'reminder')), quest_family {_QUEST_FAMILY_COL},
         sort_order {_INT_NOT_NULL}, source_id INTEGER,
         {_TITLE_SEARCH_COLS},
         desc_chs {_TEXT_EMPTY_COL}, desc_en {_TEXT_EMPTY_COL},
-        line_count {_INT_NOT_NULL}, conversation_count {_INT_NOT_NULL}) WITHOUT ROWID""",
-    f"""CREATE TABLE activity_links (activity_id {_INT_NOT_NULL} REFERENCES activities(activity_id),
+        line_count {_INT_NOT_NULL}, conversation_count {_INT_NOT_NULL},
+        redacted_line_count {_INT_DEFAULT_ZERO},
+        PRIMARY KEY (channel, collection_id)) WITHOUT ROWID""",
+    f"""CREATE TABLE activity_links (channel {_CHANNEL_COL}, activity_id {_INT_NOT_NULL},
         target_kind TEXT NOT NULL CHECK (target_kind IN ('chapter', 'quest', 'activity_talk')),
         target_id TEXT NOT NULL,
-        PRIMARY KEY (activity_id, target_kind, target_id)) WITHOUT ROWID""",
-    f"""CREATE TABLE quests (quest_id INTEGER PRIMARY KEY,
-        collection_id TEXT NOT NULL UNIQUE {_FK_COLLECTION},
-        chapter_id INTEGER REFERENCES chapters(chapter_id),
+        PRIMARY KEY (channel, activity_id, target_kind, target_id),
+        FOREIGN KEY (channel, activity_id) REFERENCES activities(channel, activity_id))
+        WITHOUT ROWID""",
+    f"""CREATE TABLE quests (channel {_CHANNEL_COL}, quest_id {_INT_NOT_NULL},
+        collection_id TEXT NOT NULL, chapter_id INTEGER,
         chapter_seq_idx {_INT_DEFAULT_ZERO}, series INTEGER, quest_tag TEXT,
-        activity_id INTEGER REFERENCES activities(activity_id))""",
-    f"""CREATE TABLE subquests (subquest_id INTEGER PRIMARY KEY,
-        quest_id {_INT_NOT_NULL} REFERENCES quests(quest_id), sub_order {_INT_NOT_NULL},
+        activity_id INTEGER,
+        PRIMARY KEY (channel, quest_id),
+        UNIQUE (channel, collection_id),
+        {_FK_COLLECTION},
+        FOREIGN KEY (channel, chapter_id) REFERENCES chapters(channel, chapter_id),
+        FOREIGN KEY (channel, activity_id) REFERENCES activities(channel, activity_id))
+        WITHOUT ROWID""",
+    f"""CREATE TABLE subquests (channel {_CHANNEL_COL}, subquest_id {_INT_NOT_NULL},
+        quest_id {_INT_NOT_NULL}, sub_order {_INT_NOT_NULL},
         desc_chs {_TEXT_EMPTY_COL}, desc_en {_TEXT_EMPTY_COL},
-        step_desc_chs {_TEXT_EMPTY_COL}, step_desc_en {_TEXT_EMPTY_COL})""",
-    f"""CREATE TABLE quest_subtitles (quest_id {_INT_NOT_NULL} REFERENCES quests(quest_id),
-        subquest_id INTEGER REFERENCES subquests(subquest_id),
+        step_desc_chs {_TEXT_EMPTY_COL}, step_desc_en {_TEXT_EMPTY_COL},
+        PRIMARY KEY (channel, subquest_id),
+        FOREIGN KEY (channel, quest_id) REFERENCES quests(channel, quest_id)) WITHOUT ROWID""",
+    f"""CREATE TABLE quest_subtitles (channel {_CHANNEL_COL}, quest_id {_INT_NOT_NULL},
+        subquest_id INTEGER,
         cutscene_id {_INT_NOT_NULL}, subtitle_key TEXT NOT NULL, seq_idx {_INT_NOT_NULL},
         doc_id_chs INTEGER {_FK_DISTINCT_TEXT}, doc_id_en INTEGER {_FK_DISTINCT_TEXT},
-        PRIMARY KEY (quest_id, cutscene_id, subtitle_key)) WITHOUT ROWID""",
+        PRIMARY KEY (channel, quest_id, cutscene_id, subtitle_key),
+        FOREIGN KEY (channel, quest_id) REFERENCES quests(channel, quest_id),
+        FOREIGN KEY (channel, subquest_id) REFERENCES subquests(channel, subquest_id))
+        WITHOUT ROWID""",
     f"""CREATE TABLE conversations (conversation_id INTEGER PRIMARY KEY,
-        conv_key TEXT NOT NULL UNIQUE,
-        collection_id TEXT NOT NULL {_FK_COLLECTION},
-        subquest_id INTEGER REFERENCES subquests(subquest_id),
+        conv_key TEXT NOT NULL,
+        collection_id TEXT NOT NULL,
+        subquest_id INTEGER,
         source_kind TEXT NOT NULL CHECK (source_kind IN (
         'talk', 'quest_dialog', 'global_dialog', 'reminder')),
         talk_id INTEGER, talk_type TEXT, seq_idx {_INT_NOT_NULL},
-        line_count {_INT_NOT_NULL})""",
+        line_count {_INT_NOT_NULL},
+        in_rel {_INT_DEFAULT_ZERO}, in_beta {_INT_DEFAULT_ZERO})""",
     """CREATE TABLE talk_role_types (talk_role_type_id INTEGER PRIMARY KEY,
         name TEXT NOT NULL UNIQUE)""",
     f"""CREATE TABLE dialogue_lines (line_id INTEGER PRIMARY KEY,
         conversation_id {_INT_NOT_NULL} REFERENCES conversations(conversation_id),
-        collection_id TEXT NOT NULL {_FK_COLLECTION}, seq_idx {_INT_NOT_NULL},
+        collection_id TEXT NOT NULL, seq_idx {_INT_NOT_NULL},
         dialog_node_id {_INT_NOT_NULL}, text_key TEXT NOT NULL,
         doc_id_chs INTEGER {_FK_DISTINCT_TEXT}, doc_id_en INTEGER {_FK_DISTINCT_TEXT},
         speaker_id INTEGER {_FK_SPEAKER}, override_speaker_id INTEGER {_FK_SPEAKER},
         title_speaker_id INTEGER {_FK_SPEAKER},
         talk_role_type_id INTEGER REFERENCES talk_role_types(talk_role_type_id),
         talk_role_id TEXT,
-        is_choice {_INT_DEFAULT_ZERO}, next_dialog_ids_json {_TEXT_EMPTY_COL})""",
-    f"""CREATE TABLE collection_speaker_counts (collection_id TEXT NOT NULL {_FK_COLLECTION},
+        is_choice {_INT_DEFAULT_ZERO}, next_dialog_ids_json {_TEXT_EMPTY_COL},
+        in_rel {_INT_DEFAULT_ZERO}, in_beta {_INT_DEFAULT_ZERO})""",
+    f"""CREATE TABLE collection_speaker_counts (channel {_CHANNEL_COL},
+        collection_id TEXT NOT NULL,
         speaker_id {_INT_NOT_NULL} {_FK_SPEAKER}, line_count {_INT_NOT_NULL},
-        {_SPEAKER_VARIANT_COLS}, PRIMARY KEY (collection_id, speaker_id)) WITHOUT ROWID""",
-    f"""CREATE TABLE dialogue_changelog_collections (
-        collection_id TEXT PRIMARY KEY {_FK_COLLECTION},
+        is_metadata_fallback {_INT_DEFAULT_ZERO},
+        {_SPEAKER_VARIANT_COLS},
+        PRIMARY KEY (channel, collection_id, speaker_id),
+        {_FK_COLLECTION}) WITHOUT ROWID""",
+    f"""CREATE TABLE dialogue_changelog_collections (channel {_CHANNEL_COL},
+        collection_id TEXT NOT NULL,
         is_new_collection {_INT_NOT_NULL}, new_line_count {_INT_NOT_NULL},
         modified_line_count_chs {_INT_DEFAULT_ZERO},
-        modified_line_count_en {_INT_DEFAULT_ZERO}) WITHOUT ROWID""",
-    f"""CREATE TABLE dialogue_changelog_speakers (
-        collection_id TEXT NOT NULL {_FK_COLLECTION},
+        modified_line_count_en {_INT_DEFAULT_ZERO},
+        redacted_line_count {_INT_DEFAULT_ZERO},
+        PRIMARY KEY (channel, collection_id),
+        {_FK_COLLECTION}) WITHOUT ROWID""",
+    f"""CREATE TABLE dialogue_changelog_speakers (channel {_CHANNEL_COL},
+        collection_id TEXT NOT NULL,
         speaker_id {_INT_NOT_NULL} {_FK_SPEAKER}, new_line_count {_INT_NOT_NULL},
         modified_line_count_chs {_INT_DEFAULT_ZERO},
-        modified_line_count_en {_INT_DEFAULT_ZERO}, {_SPEAKER_VARIANT_COLS},
-        PRIMARY KEY (collection_id, speaker_id)) WITHOUT ROWID""",
+        modified_line_count_en {_INT_DEFAULT_ZERO},
+        is_metadata_fallback {_INT_DEFAULT_ZERO},
+        {_SPEAKER_VARIANT_COLS},
+        PRIMARY KEY (channel, collection_id, speaker_id),
+        {_FK_COLLECTION}) WITHOUT ROWID""",
 )
 
 TABLES_DDL: tuple[str, ...] = (*TEXT_TABLES_DDL, *DIALOGUE_TABLES_DDL)
 
 
-INDEXES_DDL: tuple[str, ...] = tuple(
-    f"CREATE INDEX idx_{spec}"
-    for spec in (
-        "text_records_cross_locale ON text_records (text_source, text_key, locale)",
-        (
-            "changelog_entries_group ON changelog_entries "
-            "(channel, locale, change_kind, new_doc_id, old_doc_id, text_key)"
-        ),
-        (
-            "changelog_entries_old_doc ON changelog_entries "
-            "(channel, locale, old_doc_id, new_doc_id) WHERE old_doc_id IS NOT NULL"
-        ),
-        "excel_changelogs_list ON excel_changelogs (channel, locale, change_kind, filename)",
-        (
-            "dialogue_collections_browse ON dialogue_collections "
-            "(kind, quest_family, sort_order, collection_id)"
-        ),
-        "chapters_browse ON chapters (quest_family, chapter_id)",
-        "activity_links_target ON activity_links (target_kind, target_id)",
-        (
-            "quests_chapter ON quests (chapter_id, chapter_seq_idx, quest_id) "
-            "WHERE chapter_id IS NOT NULL"
-        ),
-        "quests_tag ON quests (quest_tag, quest_id) WHERE quest_tag IS NOT NULL",
-        "subquests_quest ON subquests (quest_id, sub_order, subquest_id)",
-        "quest_subtitles_key ON quest_subtitles (subtitle_key)",
-        "quest_subtitles_quest ON quest_subtitles (quest_id, seq_idx)",
-        "conversations_collection ON conversations (collection_id, seq_idx)",
-        "dialogue_lines_conversation ON dialogue_lines (conversation_id, seq_idx)",
-        "dialogue_lines_text_key ON dialogue_lines (text_key)",
-        (
-            "dialogue_lines_pool_node ON dialogue_lines (collection_id, dialog_node_id) "
-            f"WHERE {unbounded_pool_collection_sql()}"
-        ),
-    )
+INDEXES_DDL: tuple[str, ...] = (
+    *(
+        f"CREATE INDEX idx_{spec}"
+        for spec in (
+            "text_records_cross_locale ON text_records (text_source, text_key, locale)",
+            (
+                "changelog_entries_group ON changelog_entries "
+                "(channel, locale, change_kind, new_doc_id, old_doc_id, text_key)"
+            ),
+            (
+                "changelog_entries_old_doc ON changelog_entries "
+                "(channel, locale, old_doc_id, new_doc_id) WHERE old_doc_id IS NOT NULL"
+            ),
+            "excel_changelogs_list ON excel_changelogs (channel, locale, change_kind, filename)",
+            (
+                "dialogue_collections_browse ON dialogue_collections "
+                "(channel, kind, quest_family, sort_order, collection_id)"
+            ),
+            "chapters_browse ON chapters (channel, quest_family, chapter_id)",
+            "activity_links_target ON activity_links (channel, target_kind, target_id)",
+            (
+                "quests_chapter ON quests (channel, chapter_id, chapter_seq_idx, quest_id) "
+                "WHERE chapter_id IS NOT NULL"
+            ),
+            "quests_tag ON quests (channel, quest_tag, quest_id) WHERE quest_tag IS NOT NULL",
+            "subquests_quest ON subquests (channel, quest_id, sub_order, subquest_id)",
+            "quest_subtitles_key ON quest_subtitles (channel, subtitle_key)",
+            "quest_subtitles_quest ON quest_subtitles (channel, quest_id, seq_idx)",
+            "conversations_collection ON conversations (collection_id, seq_idx, in_rel, in_beta)",
+            "dialogue_lines_conversation ON dialogue_lines (conversation_id, seq_idx)",
+            "dialogue_lines_text_key ON dialogue_lines (text_key, in_rel, in_beta)",
+            (
+                "dialogue_lines_pool_node ON dialogue_lines "
+                "(collection_id, dialog_node_id, in_rel, in_beta) "
+                f"WHERE {unbounded_pool_collection_sql()}"
+            ),
+        )
+    ),
+    *(
+        f"CREATE UNIQUE INDEX idx_{spec}"
+        for spec in (
+            "conversations_key_rel ON conversations (conv_key) WHERE in_rel = 1",
+            "conversations_key_beta ON conversations (conv_key) WHERE in_beta = 1",
+        )
+    ),
 )

@@ -15,19 +15,15 @@ from homodgcat.bundle import models as bundle_models
 from homodgcat.bundle.connection import open_readonly_sqlite
 from homodgcat.core.codec import staging_path
 from homodgcat.core.resources import resolve_build_concurrency
-from homodgcat.core.types import Channel
+from homodgcat.core.types import CHANNELS, Channel
 
 _MANIFEST_ENCODER = msgspec.json.Encoder(order="deterministic")
 _MANIFEST_DECODER = msgspec.json.Decoder(bundle_models.Manifest)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_COUNT_SQL = (
-    "SELECT (SELECT COUNT(*) FROM readable_titles), (SELECT COUNT(*) FROM excel_files), "
-    "(SELECT COUNT(*) FROM text_excel_refs), (SELECT COUNT(*) FROM chapters), "
-    "(SELECT COUNT(*) FROM quests), (SELECT COUNT(*) FROM subquests), "
-    "(SELECT COUNT(*) FROM quest_subtitles), (SELECT COUNT(*) FROM conversations), "
-    "(SELECT COUNT(*) FROM dialogue_lines), (SELECT COUNT(*) FROM speakers), "
-    "(SELECT COUNT(*) FROM activities), (SELECT COUNT(*) FROM dialogue_changelog_collections), "
-    "(SELECT COUNT(*) FROM dialogue_changelog_speakers)"
+_BASE_COUNT_SQL = (
+    "SELECT (SELECT COUNT(*) FROM readable_titles), "
+    "(SELECT COUNT(*) FROM excel_files), "
+    "(SELECT COUNT(*) FROM text_excel_refs)"
 )
 
 
@@ -217,15 +213,6 @@ def _dir_size(path: Path) -> int:
     )
 
 
-def _group_counts(conn: sqlite3.Connection, column: str, table: str) -> dict[str, int]:
-    return {
-        str(key): int(count)
-        for key, count in conn.execute(
-            f"SELECT {column}, COUNT(*) FROM {table} GROUP BY 1 ORDER BY 1"
-        )
-    }
-
-
 def _locale_group_counts(conn: sqlite3.Connection, table: str) -> dict[str, int]:
     return {
         bundle_models.CODE_TO_LOCALE[int(key)]: int(count)
@@ -233,6 +220,80 @@ def _locale_group_counts(conn: sqlite3.Connection, table: str) -> dict[str, int]
             f"SELECT locale, COUNT(*) FROM {table} GROUP BY 1 ORDER BY 1"
         )
     }
+
+
+def _read_dialogue_channel_counts(
+    conn: sqlite3.Connection, channel: Channel
+) -> bundle_models.DialogueCounts | None:
+    flag_col = "in_beta" if channel == "BETA" else "in_rel"
+    collections_by_kind = {
+        str(key): int(count)
+        for key, count in conn.execute(
+            "SELECT kind, COUNT(*) FROM dialogue_collections "
+            "WHERE channel = ? GROUP BY 1 ORDER BY 1",
+            (channel,),
+        )
+    }
+    row = conn.execute(
+        f"SELECT (SELECT COUNT(*) FROM chapters WHERE channel = :channel), "
+        f"(SELECT COUNT(*) FROM quests WHERE channel = :channel), "
+        f"(SELECT COUNT(*) FROM subquests WHERE channel = :channel), "
+        f"(SELECT COUNT(*) FROM quest_subtitles WHERE channel = :channel), "
+        f"(SELECT COUNT(*) FROM conversations WHERE {flag_col} = 1), "
+        f"(SELECT COUNT(*) FROM dialogue_lines WHERE {flag_col} = 1), "
+        f"(SELECT COUNT(*) FROM speakers WHERE {flag_col} = 1), "
+        f"(SELECT COUNT(*) FROM activities WHERE channel = :channel), "
+        f"(SELECT COUNT(*) FROM dialogue_changelog_collections WHERE channel = :channel), "
+        f"(SELECT COUNT(*) FROM dialogue_changelog_speakers WHERE channel = :channel), "
+        f"(SELECT COUNT(*) FROM dialogue_collections "
+        f"WHERE channel = :channel AND redacted_line_count > 0), "
+        f"(SELECT COALESCE(SUM(redacted_line_count), 0) "
+        f"FROM dialogue_collections WHERE channel = :channel)",
+        {"channel": channel},
+    ).fetchone()
+    assert row is not None
+    (
+        chapter_count,
+        quest_count,
+        subquest_count,
+        quest_subtitle_count,
+        conversation_count,
+        line_count,
+        speaker_count,
+        activity_count,
+        changelog_collection_count,
+        changelog_speaker_count,
+        redacted_collection_count,
+        redacted_line_count,
+    ) = map(int, row)
+    total_collections = sum(collections_by_kind.values())
+    if not (
+        total_collections
+        or chapter_count
+        or quest_count
+        or quest_subtitle_count
+        or conversation_count
+        or line_count
+        or speaker_count
+        or activity_count
+    ):
+        return None
+    return bundle_models.DialogueCounts(
+        collections=total_collections,
+        collections_by_kind=collections_by_kind,
+        chapters=chapter_count,
+        quests=quest_count,
+        subquests=subquest_count,
+        quest_subtitles=quest_subtitle_count,
+        conversations=conversation_count,
+        lines=line_count,
+        speakers=speaker_count,
+        activities=activity_count,
+        changelog_collections=changelog_collection_count,
+        changelog_speakers=changelog_speaker_count,
+        redacted_collections=redacted_collection_count,
+        redacted_lines=redacted_line_count,
+    )
 
 
 def read_sqlite_stats(
@@ -260,28 +321,11 @@ def read_sqlite_stats(
                     has_subtitle=bool(has_sub),
                 )
             )
-        distinct_by_locale, records_by_locale, collections_by_kind = (
-            _locale_group_counts(conn, "distinct_texts"),
-            _locale_group_counts(conn, "text_records"),
-            _group_counts(conn, "kind", "dialogue_collections"),
-        )
-        row = conn.execute(_COUNT_SQL).fetchone()
+        distinct_by_locale = _locale_group_counts(conn, "distinct_texts")
+        records_by_locale = _locale_group_counts(conn, "text_records")
+        row = conn.execute(_BASE_COUNT_SQL).fetchone()
         assert row is not None
-        (
-            readable_title_count,
-            excel_file_count,
-            excel_ref_count,
-            chapter_count,
-            quest_count,
-            subquest_count,
-            quest_subtitle_count,
-            conversation_count,
-            line_count,
-            speaker_count,
-            activity_count,
-            changelog_collection_count,
-            changelog_speaker_count,
-        ) = map(int, row)
+        readable_title_count, excel_file_count, excel_ref_count = map(int, row)
         changelog_counts: dict[
             str, dict[str, dict[str, dict[str, bundle_models.ChangelogCountPair]]]
         ] = {}
@@ -307,33 +351,10 @@ def read_sqlite_stats(
             excel_changelogs.setdefault(str(channel_str), {}).setdefault(locale_str, {})[
                 str(change_kind)
             ] = int(count)
-        total_collections = sum(collections_by_kind.values())
-        dialogue_counts = (
-            bundle_models.DialogueCounts(
-                collections=total_collections,
-                collections_by_kind=collections_by_kind,
-                chapters=chapter_count,
-                quests=quest_count,
-                subquests=subquest_count,
-                quest_subtitles=quest_subtitle_count,
-                conversations=conversation_count,
-                lines=line_count,
-                speakers=speaker_count,
-                activities=activity_count,
-                changelog_collections=changelog_collection_count,
-                changelog_speakers=changelog_speaker_count,
-            )
-            if (
-                total_collections
-                or chapter_count
-                or quest_count
-                or conversation_count
-                or line_count
-                or speaker_count
-                or activity_count
-            )
-            else None
-        )
+        dialogue_by_channel: dict[Channel, bundle_models.DialogueCounts] = {}
+        for ch in CHANNELS:
+            if (ch_counts := _read_dialogue_channel_counts(conn, ch)) is not None:
+                dialogue_by_channel[ch] = ch_counts
         return versions, bundle_models.BundleCounts(
             versions=len(versions),
             distinct_texts=sum(distinct_by_locale.values()),
@@ -345,7 +366,7 @@ def read_sqlite_stats(
             text_excel_refs=excel_ref_count,
             changelog=changelog_counts,
             excel_changelogs=excel_changelogs or None,
-            dialogue=dialogue_counts,
+            dialogue=dialogue_by_channel or None,
         )
 
 

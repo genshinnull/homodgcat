@@ -10,7 +10,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import override
 
-from homodgcat.core.types import CloseableMixin
+from homodgcat.core.types import CHANNELS, Channel, CloseableMixin
 
 
 def open_readonly_sqlite(
@@ -41,13 +41,13 @@ def open_readonly_sqlite(
 
 
 def load_primary_activity_maps(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection, channel: Channel
 ) -> tuple[dict[str, set[int]], dict[int, set[int]]]:
     collection_activities: dict[str, set[int]] = defaultdict(set)
     quest_activities: dict[int, set[int]] = defaultdict(set)
     chapter_quests: dict[int, list[int]] = defaultdict(list)
     for quest_id, chapter_id, activity_id in conn.execute(
-        "SELECT quest_id, chapter_id, activity_id FROM quests"
+        "SELECT quest_id, chapter_id, activity_id FROM quests WHERE channel = ?", (channel,)
     ):
         qid = int(quest_id)
         if chapter_id is not None:
@@ -57,7 +57,8 @@ def load_primary_activity_maps(
             quest_activities[qid].add(aid)
             collection_activities[f"quest:{qid}"].add(aid)
     for activity_id, target_kind, target_id in conn.execute(
-        "SELECT activity_id, target_kind, target_id FROM activity_links"
+        "SELECT activity_id, target_kind, target_id FROM activity_links WHERE channel = ?",
+        (channel,),
     ):
         aid, kind_str, target_id_str = int(activity_id), str(target_kind), str(target_id)
         if kind_str == "activity_talk":
@@ -71,6 +72,26 @@ def load_primary_activity_maps(
                 quest_activities[qid].add(aid)
                 collection_activities[f"quest:{qid}"].add(aid)
     return dict(collection_activities), dict(quest_activities)
+
+
+def _detect_dialogue_channels(conn: sqlite3.Connection) -> frozenset[Channel]:
+    present: set[Channel] = set()
+    for channel in CHANNELS:
+        flag_col = "in_beta" if channel == "BETA" else "in_rel"
+        row = conn.execute(
+            f"SELECT EXISTS(SELECT 1 FROM dialogue_collections WHERE channel = :channel) "
+            f"OR EXISTS(SELECT 1 FROM chapters WHERE channel = :channel) "
+            f"OR EXISTS(SELECT 1 FROM quests WHERE channel = :channel) "
+            f"OR EXISTS(SELECT 1 FROM activities WHERE channel = :channel) "
+            f"OR EXISTS(SELECT 1 FROM quest_subtitles WHERE channel = :channel) "
+            f"OR EXISTS(SELECT 1 FROM conversations WHERE {flag_col} = 1) "
+            f"OR EXISTS(SELECT 1 FROM dialogue_lines WHERE {flag_col} = 1) "
+            f"OR EXISTS(SELECT 1 FROM speakers WHERE {flag_col} = 1)",
+            {"channel": channel},
+        ).fetchone()
+        if row is not None and bool(row[0]):
+            present.add(channel)
+    return frozenset(present)
 
 
 class _ConnLocal(threading.local):
@@ -120,23 +141,31 @@ class SqliteConnectionPool(CloseableMixin):
                         )
                     }
                 )
-                collection_activities, quest_activities = load_primary_activity_maps(conn)
-                self.primary_activity_maps: tuple[
-                    Mapping[str, tuple[int, ...]], Mapping[int, tuple[int, ...]]
-                ] = (
-                    MappingProxyType(
-                        {
-                            key: tuple(sorted(values))
-                            for key, values in collection_activities.items()
-                        }
-                    ),
-                    MappingProxyType(
-                        {key: tuple(sorted(values)) for key, values in quest_activities.items()}
-                    ),
-                )
+                self._dialogue_channels: frozenset[Channel] = _detect_dialogue_channels(conn)
+                self.primary_activity_maps_by_channel: dict[
+                    Channel, tuple[Mapping[str, tuple[int, ...]], Mapping[int, tuple[int, ...]]]
+                ] = {}
+                for channel in CHANNELS:
+                    collection_activities, quest_activities = load_primary_activity_maps(
+                        conn, channel
+                    )
+                    self.primary_activity_maps_by_channel[channel] = (
+                        MappingProxyType(
+                            {
+                                key: tuple(sorted(values))
+                                for key, values in collection_activities.items()
+                            }
+                        ),
+                        MappingProxyType(
+                            {key: tuple(sorted(values)) for key, values in quest_activities.items()}
+                        ),
+                    )
         except Exception:
             self.close()
             raise
+
+    def has_dialogue(self, channel: Channel) -> bool:
+        return channel in self._dialogue_channels
 
     @contextmanager
     def acquire(self) -> Generator[sqlite3.Connection]:

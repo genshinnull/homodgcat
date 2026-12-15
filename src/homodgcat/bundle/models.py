@@ -184,6 +184,7 @@ class EffectiveLatestChannel(msgspec.Struct, frozen=True, kw_only=True, gc=False
     textmap: str | None = None
     readable: str | None = None
     subtitle: str | None = None
+    dialogue: str | None = None
 
 
 class EffectiveLatest(msgspec.Struct, frozen=True, kw_only=True):
@@ -204,6 +205,8 @@ class DialogueCounts(msgspec.Struct, frozen=True, kw_only=True):
     activities: int
     changelog_collections: int
     changelog_speakers: int
+    redacted_collections: int = 0
+    redacted_lines: int = 0
 
 
 class BundleCounts(msgspec.Struct, frozen=True, kw_only=True):
@@ -217,7 +220,7 @@ class BundleCounts(msgspec.Struct, frozen=True, kw_only=True):
     text_excel_refs: int
     changelog: dict[str, dict[str, dict[str, dict[str, ChangelogCountPair]]]]
     excel_changelogs: dict[str, dict[str, dict[str, int]]] | None = None
-    dialogue: DialogueCounts | None = None
+    dialogue: dict[core_types.Channel, DialogueCounts] | None = None
 
 
 class Manifest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):

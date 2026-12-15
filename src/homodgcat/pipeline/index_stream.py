@@ -13,7 +13,7 @@ from homodgcat.bundle import models as bm
 from homodgcat.bundle.connection import load_primary_activity_maps, open_readonly_sqlite
 from homodgcat.core.codec import encode_msgpack
 from homodgcat.core.tokenize import chs_alpha_sort_key, normalize_for_search
-from homodgcat.core.types import TEXT_SOURCE_RANK, Locale
+from homodgcat.core.types import CHANNELS, TEXT_SOURCE_RANK, Channel, Locale
 
 _REF_KIND_RANK_MAP = {bm.REF_KIND_DIALOGUE: 0, bm.REF_KIND_EXCEL: 1, bm.REF_KIND_NONE: 2}
 _CHS_ALPHA_PREFIX_LEN = 32
@@ -31,9 +31,9 @@ class _SharedIndexMetadata:
     excel_refs_by_key: dict[str, int | list[int]]
     has_dialogue: bool
     conversation_collection: dict[int, str]
-    collection_chapter: dict[str, int]
-    collection_activities: dict[str, set[int]]
-    subtitle_refs: dict[Locale, dict[int, list[tuple[str, int | None]]]]
+    collection_chapter: dict[Channel, dict[str, int]]
+    collection_activities: dict[Channel, dict[str, set[int]]]
+    subtitle_refs: dict[Locale, dict[int, list[tuple[Channel, str, int | None]]]]
 
 
 _worker_meta_cache: dict[str, _SharedIndexMetadata] = {}
@@ -143,9 +143,9 @@ def _load_shared_metadata(conn: sqlite3.Connection) -> _SharedIndexMetadata:
                 existing.append(packed)
 
     conversation_collection: dict[int, str] = {}
-    collection_chapter: dict[str, int] = {}
-    collection_activities: dict[str, set[int]] = {}
-    subtitle_refs: dict[Locale, dict[int, list[tuple[str, int | None]]]] = {
+    collection_chapter: dict[Channel, dict[str, int]] = {"REL": {}, "BETA": {}}
+    collection_activities: dict[Channel, dict[str, set[int]]] = {"REL": {}, "BETA": {}}
+    subtitle_refs: dict[Locale, dict[int, list[tuple[Channel, str, int | None]]]] = {
         "CHS": defaultdict(list),
         "EN": defaultdict(list),
     }
@@ -160,18 +160,24 @@ def _load_shared_metadata(conn: sqlite3.Connection) -> _SharedIndexMetadata:
                 "SELECT conversation_id, collection_id FROM conversations"
             )
         }
-        collection_chapter = {
-            str(collection_id): int(chapter_id)
-            for collection_id, chapter_id in conn.execute(
-                "SELECT collection_id, chapter_id FROM quests WHERE chapter_id IS NOT NULL"
-            )
-        }
-        collection_activities, _ = load_primary_activity_maps(conn)
-        for col_id, ch_id, doc_chs, doc_en in conn.execute(
-            "SELECT q.collection_id, q.chapter_id, qs.doc_id_chs, qs.doc_id_en "
-            "FROM quest_subtitles qs JOIN quests q ON q.quest_id = qs.quest_id"
+        for raw_ch, collection_id, chapter_id in conn.execute(
+            "SELECT channel, collection_id, chapter_id FROM quests WHERE chapter_id IS NOT NULL"
         ):
-            ref = (str(col_id), int(ch_id) if ch_id is not None else None)
+            ch: Channel = "BETA" if str(raw_ch) == "BETA" else "REL"
+            collection_chapter[ch][str(collection_id)] = int(chapter_id)
+        for ch in CHANNELS:
+            collection_activities[ch], _ = load_primary_activity_maps(conn, ch)
+        for raw_ch, col_id, ch_id, doc_chs, doc_en in conn.execute(
+            "SELECT qs.channel, q.collection_id, q.chapter_id, qs.doc_id_chs, qs.doc_id_en "
+            "FROM quest_subtitles qs "
+            "JOIN quests q ON q.channel = qs.channel AND q.quest_id = qs.quest_id"
+        ):
+            ch = "BETA" if str(raw_ch) == "BETA" else "REL"
+            ref: tuple[Channel, str, int | None] = (
+                ch,
+                str(col_id),
+                int(ch_id) if ch_id is not None else None,
+            )
             if doc_chs is not None:
                 subtitle_refs["CHS"][int(doc_chs)].append(ref)
             if doc_en is not None:
@@ -208,7 +214,7 @@ def _iter_doc_payloads_range(
     dialogue_cur = (
         conn.execute(
             f"""SELECT {doc_col}, conversation_id, speaker_id, override_speaker_id,
-                       title_speaker_id, talk_role_id
+                       title_speaker_id, talk_role_id, in_rel, in_beta
                 FROM dialogue_lines WHERE {doc_col} >= ? AND {doc_col} < ?
                 ORDER BY {doc_col} ASC""",
             doc_id_range,
@@ -299,27 +305,49 @@ def _iter_doc_payloads_range(
             while next_dialogue is not None and next_dialogue[0] < doc_id:
                 next_dialogue = next(dialogue_cur, None)
             while next_dialogue is not None and next_dialogue[0] == doc_id:
-                int_sets["speaker_ids"].update(
+                speaker_ids = tuple(
                     speaker_id for speaker_id in next_dialogue[2:5] if speaker_id is not None
                 )
-                if next_dialogue[5] is not None and (role_str := next_dialogue[5].strip()):
-                    str_sets["talk_role_ids"].add(role_str)
-                if (
-                    collection_id := meta.conversation_collection.get(next_dialogue[1])
-                ) is not None:
-                    str_sets["collection_ids"].add(collection_id)
-                    if (chapter_id := meta.collection_chapter.get(collection_id)) is not None:
-                        int_sets["chapter_ids"].add(chapter_id)
-                    int_sets["activity_ids"].update(
-                        meta.collection_activities.get(collection_id, ())
-                    )
+                role_str = (
+                    stripped
+                    if next_dialogue[5] is not None and (stripped := str(next_dialogue[5]).strip())
+                    else None
+                )
+                collection_id = meta.conversation_collection.get(next_dialogue[1])
+                channel_flags: tuple[tuple[Channel, str, object], ...] = (
+                    ("REL", "rel", next_dialogue[6]),
+                    ("BETA", "beta", next_dialogue[7]),
+                )
+                for channel, prefix, active in channel_flags:
+                    if not active:
+                        continue
+                    if speaker_ids:
+                        str_sets["speaker_scopes"].update(
+                            f"{prefix}:{speaker_id}" for speaker_id in speaker_ids
+                        )
+                    if role_str is not None:
+                        str_sets["talk_role_scopes"].add(f"{prefix}:{role_str}")
+                    if collection_id is not None:
+                        str_sets["collection_scopes"].add(f"{prefix}:{collection_id}")
+                        if (
+                            chapter_id := meta.collection_chapter[channel].get(collection_id)
+                        ) is not None:
+                            str_sets["chapter_scopes"].add(f"{prefix}:{chapter_id}")
+                        if act_ids := meta.collection_activities[channel].get(collection_id):
+                            str_sets["activity_scopes"].update(
+                                f"{prefix}:{activity_id}" for activity_id in act_ids
+                            )
                 next_dialogue = next(dialogue_cur, None)
         if text_source == "Subtitle" and (sub_refs := meta.subtitle_refs[locale].get(doc_id)):
-            for collection_id, chapter_id in sub_refs:
-                str_sets["collection_ids"].add(collection_id)
+            for channel, collection_id, chapter_id in sub_refs:
+                prefix = "beta" if channel == "BETA" else "rel"
+                str_sets["collection_scopes"].add(f"{prefix}:{collection_id}")
                 if chapter_id is not None:
-                    int_sets["chapter_ids"].add(chapter_id)
-                int_sets["activity_ids"].update(meta.collection_activities.get(collection_id, ()))
+                    str_sets["chapter_scopes"].add(f"{prefix}:{chapter_id}")
+                if act_ids := meta.collection_activities[channel].get(collection_id):
+                    str_sets["activity_scopes"].update(
+                        f"{prefix}:{activity_id}" for activity_id in act_ids
+                    )
 
         src_rank = TEXT_SOURCE_RANK[text_source]
         ref_rank = 0 if not is_textmap else (best_ranks[0] if best_ranks[0] < 3 else best_ranks[1])
