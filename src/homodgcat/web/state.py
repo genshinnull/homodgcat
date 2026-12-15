@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, closing
 from pathlib import Path
 
 import anyio
@@ -9,6 +9,7 @@ from litestar import Litestar
 from litestar.datastructures import State
 from litestar_vite import VitePlugin
 
+from homodgcat.bundle.connection import open_readonly_sqlite
 from homodgcat.bundle.manifest import read_sqlite_stats
 from homodgcat.bundle.models import SQLITE_FILENAME
 from homodgcat.core.types import Channel
@@ -49,6 +50,8 @@ class WebRuntime:
         self.bundle_info = BundleInfo.from_manifest(
             searcher.manifest,
             searcher.manifest_sha256,
+            has_rel_dialogue=searcher.dialogue.has_dialogue("REL"),
+            has_beta_dialogue=searcher.dialogue.has_dialogue("BETA"),
             dev_mode=dev_mode,
         )
         self.versions = versions
@@ -85,6 +88,16 @@ def _load_favicon_ico(settings: WebSettings) -> bytes | None:
     return None
 
 
+def _read_archive_dialogue_stats(sqlite_path: Path) -> tuple[int, int]:
+    with closing(open_readonly_sqlite(sqlite_path)) as conn:
+        row = conn.execute(
+            "SELECT (SELECT COUNT(DISTINCT collection_id) FROM dialogue_collections), "
+            "(SELECT COUNT(*) FROM speakers WHERE in_rel = 1 OR in_beta = 1)"
+        ).fetchone()
+        assert row is not None
+        return int(row[0]), int(row[1])
+
+
 def _open_runtime(settings: WebSettings) -> WebRuntime:
     searcher = BundleSearcher(
         settings.bundle_dir,
@@ -92,24 +105,33 @@ def _open_runtime(settings: WebSettings) -> WebRuntime:
         verify_checksums=settings.verify_checksums,
     )
     try:
-        version_rows, counts = read_sqlite_stats(searcher.bundle_dir / SQLITE_FILENAME)
+        sqlite_path = searcher.bundle_dir / SQLITE_FILENAME
+        version_rows, counts = read_sqlite_stats(sqlite_path)
+        dialogue_collections, dialogue_speakers = _read_archive_dialogue_stats(sqlite_path)
         versions = [VersionOption(label=row.label, channel=row.channel) for row in version_rows]
-        archive_stats = ArchiveStats.from_bundle_stats(version_rows, counts)
-        dialogue_cl_counts = (
-            searcher.dialogue.changelog_summary_counts() if counts.dialogue is not None else None
+        archive_stats = ArchiveStats.from_bundle_stats(
+            version_rows,
+            counts,
+            dialogue_collections=dialogue_collections,
+            dialogue_speakers=dialogue_speakers,
         )
+        active_channels: tuple[Channel, ...] = (
+            ("REL", "BETA") if searcher.manifest.latest_beta is not None else ("REL",)
+        )
+        dialogue_counts = counts.dialogue or {}
         patch_summaries: dict[Channel, PatchSummary] = {
-            "REL": PatchSummary.from_bundle_stats(
+            ch: PatchSummary.from_bundle_stats(
                 searcher.manifest,
                 counts,
-                "REL",
-                dialogue_cl_counts=dialogue_cl_counts,
-            ),
-        }
-        if searcher.manifest.latest_beta is not None:
-            patch_summaries["BETA"] = PatchSummary.from_bundle_stats(
-                searcher.manifest, counts, "BETA"
+                ch,
+                dialogue_cl_counts=(
+                    searcher.dialogue.changelog_summary_counts(channel=ch)
+                    if ch in dialogue_counts
+                    else None
+                ),
             )
+            for ch in active_channels
+        }
     except Exception:
         searcher.close()
         raise

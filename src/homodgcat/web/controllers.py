@@ -14,6 +14,7 @@ from litestar_vite.inertia import once, share
 from homodgcat.core.tokenize import MAX_EXACT_TERMS, MAX_SEARCH_QUERY_CHARS
 from homodgcat.core.types import (
     LOCALES,
+    Channel,
     CollectionKind,
     Locale,
     TextSource,
@@ -23,8 +24,10 @@ from homodgcat.query.autocomplete import MAX_AUTOCOMPLETE_QUERY_CHARS
 from homodgcat.query.models import (
     ActivitySummary,
     BoundedCollectionContent,
+    ChangelogSpeakerBreakdown,
     ChapterSummary,
     CollectionSummary,
+    DialogueChangelogResponse,
     DocKeysResponse,
     ExcelDiffCounts,
     ExcelDiffResponse,
@@ -140,12 +143,16 @@ def _inertia_page_content(
     }
 
 
-def _load_unbounded_pools(runtime: WebRuntime, locale: Locale) -> list[CollectionSummary]:
+def _load_unbounded_pools(
+    runtime: WebRuntime,
+    channel: Channel,
+    locale: Locale,
+) -> list[CollectionSummary]:
     dialogue = runtime.searcher.dialogue
     pools: list[CollectionSummary] = []
     for pool_kind in _UNBOUNDED_POOL_KINDS:
-        pools.extend(dialogue.list_collections(locale=locale, kind=pool_kind))
-    pools.sort(key=lambda item: (-item.line_count, item.collection_id))
+        pools.extend(dialogue.list_collections(channel=channel, locale=locale, kind=pool_kind))
+    pools.sort(key=lambda item: (-item.line_count, -item.redacted_line_count, item.collection_id))
     return pools
 
 
@@ -191,19 +198,31 @@ def _maybe_gzip(payload: bytes, *, want_gzip: bool) -> tuple[bytes, bool]:
 
 
 def _resolve_container_label(runtime: WebRuntime, state: TextSearchQueryState) -> str | None:
-    if state.channel == "BETA":
+    if not runtime.bundle_info.has_dialogue(state.channel):
         return None
     dialogue = runtime.searcher.dialogue
     try:
         if state.collection_id is not None:
-            detail = dialogue.get_collection(state.collection_id, locale=state.locale)
+            detail = dialogue.get_collection(
+                state.collection_id,
+                channel=state.channel,
+                locale=state.locale,
+            )
             return detail.collection.title or state.collection_id
         if state.chapter_id is not None:
-            chapter = dialogue.get_chapter(state.chapter_id, locale=state.locale).chapter
+            chapter = dialogue.get_chapter(
+                state.chapter_id,
+                channel=state.channel,
+                locale=state.locale,
+            ).chapter
             parts = [part for part in (chapter.num, chapter.title) if part]
             return " · ".join(parts) if parts else f"Chapter {state.chapter_id}"
         if state.activity_id is not None:
-            activity = dialogue.get_activity(state.activity_id, locale=state.locale)
+            activity = dialogue.get_activity(
+                state.activity_id,
+                channel=state.channel,
+                locale=state.locale,
+            )
             return activity.title or f"Activity {state.activity_id}"
     except KeyError, ValueError:
         return None
@@ -246,6 +265,8 @@ async def _execute_text_search(
         request.query_params.multi_items(),
         has_beta=runtime.bundle_info.has_beta,
         limits=runtime.searcher.limits,
+        has_rel_dialogue=runtime.bundle_info.has_rel_dialogue,
+        has_beta_dialogue=runtime.bundle_info.has_beta_dialogue,
         changelog_mode=changelog_mode,
     )
     state = decoded.state
@@ -255,7 +276,7 @@ async def _execute_text_search(
     active_label: str | None = None
     if (
         state.mode != "key"
-        and state.channel != "BETA"
+        and runtime.bundle_info.has_dialogue(state.channel)
         and any(v is not None for v in (state.collection_id, state.chapter_id, state.activity_id))
     ):
         label_key = _cache_key(
@@ -449,11 +470,13 @@ class PageController(Controller):
         state = decode_dialogue_index(
             request.query_params.multi_items(),
             limits=runtime.searcher.limits,
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
         )
         dialogue = runtime.searcher.dialogue
         counts = await runtime.cache.run_cached(
-            _cache_key(runtime, "dialogue_browse_counts", ()),
-            dialogue.browse_counts,
+            _cache_key(runtime, "dialogue_browse_counts", (state.channel,)),
+            lambda: dialogue.browse_counts(channel=state.channel),
         )
         quest_tags: list[QuestTagSummary] = []
         chapters: list[ChapterSummary] = []
@@ -464,8 +487,8 @@ class PageController(Controller):
 
         if state.tab == "chapters":
             chapters = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_chapters", (state.locale,)),
-                lambda: dialogue.list_chapters(locale=state.locale),
+                _cache_key(runtime, "dialogue_chapters", (state.channel, state.locale)),
+                lambda: dialogue.list_chapters(channel=state.channel, locale=state.locale),
             )
         elif state.tab == "quests":
             offset = (state.page - 1) * state.limit
@@ -474,6 +497,7 @@ class PageController(Controller):
                     runtime,
                     "dialogue_quests_page",
                     (
+                        state.channel,
                         state.locale,
                         state.quest_family,
                         state.q,
@@ -482,6 +506,7 @@ class PageController(Controller):
                     ),
                 ),
                 lambda: dialogue.list_quests(
+                    channel=state.channel,
                     locale=state.locale,
                     quest_family=state.quest_family,
                     query=state.q or None,
@@ -492,23 +517,25 @@ class PageController(Controller):
             )
         elif state.tab == "tags":
             quest_tags = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_quest_tags", ()),
-                dialogue.list_quest_tags,
+                _cache_key(runtime, "dialogue_quest_tags", (state.channel,)),
+                lambda: dialogue.list_quest_tags(channel=state.channel),
             )
         elif state.tab == "events":
             activities = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_activities", (state.locale,)),
-                lambda: dialogue.list_activities(locale=state.locale),
+                _cache_key(runtime, "dialogue_activities", (state.channel, state.locale)),
+                lambda: dialogue.list_activities(channel=state.channel, locale=state.locale),
             )
         elif state.tab == "anecdotes":
             anecdotes = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_anecdotes", (state.locale,)),
-                lambda: dialogue.list_collections(locale=state.locale, kind="anecdote"),
+                _cache_key(runtime, "dialogue_anecdotes", (state.channel, state.locale)),
+                lambda: dialogue.list_collections(
+                    channel=state.channel, locale=state.locale, kind="anecdote"
+                ),
             )
         elif state.tab == "pools":
             pools = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_pools", (state.locale,)),
-                lambda: _load_unbounded_pools(runtime, state.locale),
+                _cache_key(runtime, "dialogue_pools", (state.channel, state.locale)),
+                lambda: _load_unbounded_pools(runtime, state.channel, state.locale),
             )
 
         set_page_meta(
@@ -544,17 +571,25 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         chapter_id: FromPath[int],
+        channel: FromQuery[str | None] = None,
         locale: FromQuery[str] = "CHS",
     ) -> dict[str, object]:
         if chapter_id < 0 or chapter_id > (1 << 63) - 1:
             raise NotFoundException(f"Chapter not found: {chapter_id}")
         info = runtime.bundle_info
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        )
         resolved_locale = parse_locale(locale, errors)
         try:
             chapter_data = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_chapter", (chapter_id, resolved_locale)),
-                lambda: runtime.searcher.dialogue.get_chapter(chapter_id, locale=resolved_locale),
+                _cache_key(
+                    runtime, "dialogue_chapter", (chapter_id, resolved_channel, resolved_locale)
+                ),
+                lambda: runtime.searcher.dialogue.get_chapter(
+                    chapter_id, channel=resolved_channel, locale=resolved_locale
+                ),
             )
         except KeyError as exc:
             raise NotFoundException(str(exc)) from exc
@@ -572,6 +607,7 @@ class PageController(Controller):
                 bundle=info,
                 supported_locales=list(LOCALES),
                 versions=runtime.versions,
+                channel=resolved_channel,
                 locale=resolved_locale,
                 chapter=chapter_data,
             ),
@@ -587,17 +623,25 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         activity_id: FromPath[int],
+        channel: FromQuery[str | None] = None,
         locale: FromQuery[str] = "CHS",
     ) -> dict[str, object]:
         if activity_id < 0 or activity_id > (1 << 63) - 1:
             raise NotFoundException(f"Activity not found: {activity_id}")
         info = runtime.bundle_info
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        )
         resolved_locale = parse_locale(locale, errors)
         try:
             activity_data = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_activity", (activity_id, resolved_locale)),
-                lambda: runtime.searcher.dialogue.get_activity(activity_id, locale=resolved_locale),
+                _cache_key(
+                    runtime, "dialogue_activity", (activity_id, resolved_channel, resolved_locale)
+                ),
+                lambda: runtime.searcher.dialogue.get_activity(
+                    activity_id, channel=resolved_channel, locale=resolved_locale
+                ),
             )
         except KeyError as exc:
             raise NotFoundException(str(exc)) from exc
@@ -614,6 +658,7 @@ class PageController(Controller):
                 bundle=info,
                 supported_locales=list(LOCALES),
                 versions=runtime.versions,
+                channel=resolved_channel,
                 locale=resolved_locale,
                 activity=activity_data,
             ),
@@ -625,22 +670,28 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         tag: FromPath[str],
+        channel: FromQuery[str | None] = None,
         locale: FromQuery[str] = "CHS",
     ) -> dict[str, object]:
         info = runtime.bundle_info
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        )
         resolved_locale = parse_locale(locale, errors)
         dialogue = runtime.searcher.dialogue
         try:
             tag_data = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_tag", (tag, resolved_locale)),
-                lambda: dialogue.get_quest_tag(tag, locale=resolved_locale),
+                _cache_key(runtime, "dialogue_tag", (tag, resolved_channel, resolved_locale)),
+                lambda: dialogue.get_quest_tag(
+                    tag, channel=resolved_channel, locale=resolved_locale
+                ),
             )
         except KeyError as exc:
             raise NotFoundException(str(exc)) from exc
         all_tags = await runtime.cache.run_cached(
-            _cache_key(runtime, "dialogue_quest_tags", ()),
-            dialogue.list_quest_tags,
+            _cache_key(runtime, "dialogue_quest_tags", (resolved_channel,)),
+            lambda: dialogue.list_quest_tags(channel=resolved_channel),
         )
         set_page_meta(
             request,
@@ -654,6 +705,7 @@ class PageController(Controller):
                 bundle=info,
                 supported_locales=list(LOCALES),
                 versions=runtime.versions,
+                channel=resolved_channel,
                 locale=resolved_locale,
                 tag_data=tag_data,
                 all_tags=all_tags,
@@ -675,6 +727,8 @@ class PageController(Controller):
         state, error = decode_dialogue_collection(
             request.query_params.multi_items(),
             limits=runtime.searcher.limits,
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
         )
         dialogue = runtime.searcher.dialogue
         expect_bounded = collection_id.startswith(_BOUNDED_COLLECTION_PREFIXES)
@@ -683,10 +737,17 @@ class PageController(Controller):
                 _cache_key(
                     runtime,
                     "dialogue_collection_detail",
-                    (collection_id, state.locale, state.secondary_locale, expect_bounded),
+                    (
+                        collection_id,
+                        state.channel,
+                        state.locale,
+                        state.secondary_locale,
+                        expect_bounded,
+                    ),
                 ),
                 lambda: dialogue.get_collection(
                     collection_id,
+                    channel=state.channel,
                     locale=state.locale,
                     secondary_locale=state.secondary_locale,
                     include_speakers=expect_bounded,
@@ -699,10 +760,11 @@ class PageController(Controller):
                 _cache_key(
                     runtime,
                     "dialogue_collection_detail",
-                    (collection_id, state.locale, state.secondary_locale, True),
+                    (collection_id, state.channel, state.locale, state.secondary_locale, True),
                 ),
                 lambda: dialogue.get_collection(
                     collection_id,
+                    channel=state.channel,
                     locale=state.locale,
                     secondary_locale=state.secondary_locale,
                     include_speakers=True,
@@ -718,10 +780,17 @@ class PageController(Controller):
                 _cache_key(
                     runtime,
                     "dialogue_collection_content",
-                    (collection_id, state.locale, state.secondary_locale, state.changes),
+                    (
+                        collection_id,
+                        state.channel,
+                        state.locale,
+                        state.secondary_locale,
+                        state.changes,
+                    ),
                 ),
                 lambda: dialogue.get_collection_content(
                     collection_id,
+                    channel=state.channel,
                     locale=state.locale,
                     secondary_locale=state.secondary_locale,
                     include_changes=state.changes,
@@ -737,6 +806,7 @@ class PageController(Controller):
                             "dialogue_pool_window",
                             (
                                 collection_id,
+                                state.channel,
                                 target_node,
                                 state.radius,
                                 state.locale,
@@ -746,6 +816,7 @@ class PageController(Controller):
                         lambda: dialogue.get_pool_window(
                             collection_id,
                             target_node,
+                            channel=state.channel,
                             radius=state.radius,
                             locale=state.locale,
                             secondary_locale=state.secondary_locale,
@@ -761,6 +832,7 @@ class PageController(Controller):
                         "dialogue_pool_page",
                         (
                             collection_id,
+                            state.channel,
                             state.locale,
                             state.secondary_locale,
                             state.limit,
@@ -769,6 +841,7 @@ class PageController(Controller):
                     ),
                     lambda: dialogue.get_pool_page(
                         collection_id,
+                        channel=state.channel,
                         locale=state.locale,
                         limit=state.limit,
                         offset=offset,
@@ -808,11 +881,15 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         conversation_key: FromPath[str],
+        channel: FromQuery[str | None] = None,
         locale: FromQuery[str] = "CHS",
         secondary: FromQuery[str | None] = None,
     ) -> dict[str, object]:
         info = runtime.bundle_info
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        )
         resolved_locale = parse_locale(locale, errors)
         resolved_secondary = parse_secondary_locale(secondary, resolved_locale, errors)
         normalized_key = conversation_key.lstrip("/")
@@ -821,10 +898,11 @@ class PageController(Controller):
                 _cache_key(
                     runtime,
                     "dialogue_conversation",
-                    (normalized_key, resolved_locale, resolved_secondary),
+                    (normalized_key, resolved_channel, resolved_locale, resolved_secondary),
                 ),
                 lambda: runtime.searcher.dialogue.get_conversation(
                     normalized_key,
+                    channel=resolved_channel,
                     locale=resolved_locale,
                     secondary_locale=resolved_secondary,
                 ),
@@ -844,6 +922,7 @@ class PageController(Controller):
                 bundle=info,
                 supported_locales=list(LOCALES),
                 versions=runtime.versions,
+                channel=resolved_channel,
                 locale=resolved_locale,
                 secondary_locale=resolved_secondary,
                 data=conv_data,
@@ -1238,50 +1317,69 @@ class PageController(Controller):
             )
 
         if active_tab == "dialogue":
-            dialogue_state = decode_dialogue_changelog(request.query_params.multi_items())
+            dialogue_state = decode_dialogue_changelog(
+                request.query_params.multi_items(),
+                has_beta=info.has_beta_dialogue,
+                has_rel=info.has_rel_dialogue,
+            )
             dialogue = runtime.searcher.dialogue
-            dialogue_changelog = await runtime.cache.run_cached(
-                _cache_key(
-                    runtime,
-                    "dialogue_changelog",
-                    (
-                        dialogue_state.locale,
-                        dialogue_state.kind,
-                        dialogue_state.quest_family,
-                        dialogue_state.quest_tag,
-                        dialogue_state.change_kind,
+            dialogue_changelog: DialogueChangelogResponse | None = None
+            dialogue_speakers: list[ChangelogSpeakerBreakdown] = []
+            dialogue_quest_tags: list[QuestTagSummary] = []
+            if info.has_dialogue(dialogue_state.channel):
+                dialogue_changelog = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "dialogue_changelog",
+                        (
+                            dialogue_state.channel,
+                            dialogue_state.locale,
+                            dialogue_state.kind,
+                            dialogue_state.quest_family,
+                            dialogue_state.quest_tag,
+                            dialogue_state.change_kind,
+                        ),
                     ),
-                ),
-                lambda: dialogue.changelog(
-                    locale=dialogue_state.locale,
-                    kind=dialogue_state.kind,
-                    quest_family=dialogue_state.quest_family,
-                    quest_tag=dialogue_state.quest_tag,
-                    change_kind=dialogue_state.change_kind,
-                ),
-            )
-            dialogue_speakers = await runtime.cache.run_cached(
-                _cache_key(
-                    runtime,
-                    "dialogue_changelog_speakers",
-                    (
-                        dialogue_state.locale,
-                        dialogue_state.kind,
-                        dialogue_state.quest_family,
-                        dialogue_state.quest_tag,
+                    lambda: dialogue.changelog(
+                        channel=dialogue_state.channel,
+                        locale=dialogue_state.locale,
+                        kind=dialogue_state.kind,
+                        quest_family=dialogue_state.quest_family,
+                        quest_tag=dialogue_state.quest_tag,
+                        change_kind=dialogue_state.change_kind,
                     ),
-                ),
-                lambda: dialogue.changelog_added_speakers(
-                    locale=dialogue_state.locale,
-                    kind=dialogue_state.kind,
-                    quest_family=dialogue_state.quest_family,
-                    quest_tag=dialogue_state.quest_tag,
-                ),
-            )
-            dialogue_quest_tags = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_changelog_quest_tags", (dialogue_state.locale,)),
-                lambda: dialogue.changelog_quest_tags(locale=dialogue_state.locale),
-            )
+                )
+                dialogue_speakers = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "dialogue_changelog_speakers",
+                        (
+                            dialogue_state.channel,
+                            dialogue_state.locale,
+                            dialogue_state.kind,
+                            dialogue_state.quest_family,
+                            dialogue_state.quest_tag,
+                        ),
+                    ),
+                    lambda: dialogue.changelog_added_speakers(
+                        channel=dialogue_state.channel,
+                        locale=dialogue_state.locale,
+                        kind=dialogue_state.kind,
+                        quest_family=dialogue_state.quest_family,
+                        quest_tag=dialogue_state.quest_tag,
+                    ),
+                )
+                dialogue_quest_tags = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "dialogue_changelog_quest_tags",
+                        (dialogue_state.channel, dialogue_state.locale),
+                    ),
+                    lambda: dialogue.changelog_quest_tags(
+                        channel=dialogue_state.channel,
+                        locale=dialogue_state.locale,
+                    ),
+                )
             set_page_meta(
                 request,
                 title=f"Dialogue Changelog — {DEFAULT_SITE_TITLE}",
@@ -1295,8 +1393,10 @@ class PageController(Controller):
                     supported_locales=list(LOCALES),
                     versions=runtime.versions,
                     active_tab="dialogue",
-                    patch_summary=runtime.patch_summary("REL"),
-                    state=TextSearchQueryState.default(channel="REL", changelog="all"),
+                    patch_summary=runtime.patch_summary(dialogue_state.channel),
+                    state=TextSearchQueryState.default(
+                        channel=dialogue_state.channel, changelog="all"
+                    ),
                     response=None,
                     error=None,
                     active_container_label=None,
@@ -1359,11 +1459,15 @@ class InternalHelperController(Controller):
         self,
         runtime: NamedDependency[WebRuntime],
         q: FromQuery[str] = "",
+        channel: FromQuery[str] = "REL",
         locale: FromQuery[str] = "CHS",
         limit: FromQuery[int] = 10,
         v: FromQuery[str | None] = None,
     ) -> Response[SpeakerAutocompleteResponse]:
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
         resolved_locale: Locale = parse_locale(locale, errors)
         if errors:
             raise ValidationException(errors[0])
@@ -1375,12 +1479,14 @@ class InternalHelperController(Controller):
                 content=SpeakerAutocompleteResponse(items=[]),
                 headers=_helper_headers(runtime, v),
             )
-        key = _cache_key(runtime, "ac_speakers", (resolved_locale, cleaned_q, limit))
+        key = _cache_key(
+            runtime, "ac_speakers", (resolved_channel, resolved_locale, cleaned_q, limit)
+        )
         items = await _run_helper_cached(
             runtime,
             key,
             lambda: runtime.searcher.dialogue.autocomplete_speakers(
-                cleaned_q, locale=resolved_locale, limit=limit
+                cleaned_q, channel=resolved_channel, locale=resolved_locale, limit=limit
             ),
         )
         return Response(
@@ -1393,11 +1499,15 @@ class InternalHelperController(Controller):
         self,
         runtime: NamedDependency[WebRuntime],
         q: FromQuery[str] = "",
+        channel: FromQuery[str] = "REL",
         locale: FromQuery[str] = "CHS",
         limit: FromQuery[int] = 10,
         v: FromQuery[str | None] = None,
     ) -> Response[CollectionAutocompleteResponse]:
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
         resolved_locale: Locale = parse_locale(locale, errors)
         if errors:
             raise ValidationException(errors[0])
@@ -1409,12 +1519,14 @@ class InternalHelperController(Controller):
                 content=CollectionAutocompleteResponse(items=[]),
                 headers=_helper_headers(runtime, v),
             )
-        key = _cache_key(runtime, "ac_collections", (resolved_locale, cleaned_q, limit))
+        key = _cache_key(
+            runtime, "ac_collections", (resolved_channel, resolved_locale, cleaned_q, limit)
+        )
         items = await _run_helper_cached(
             runtime,
             key,
             lambda: runtime.searcher.dialogue.autocomplete_collections(
-                cleaned_q, locale=resolved_locale, limit=limit
+                cleaned_q, channel=resolved_channel, locale=resolved_locale, limit=limit
             ),
         )
         return Response(
@@ -1470,6 +1582,8 @@ class InternalHelperController(Controller):
                 request.query_params.multi_items(),
                 has_beta=runtime.bundle_info.has_beta,
                 limits=runtime.searcher.limits,
+                has_rel_dialogue=runtime.bundle_info.has_rel_dialogue,
+                has_beta_dialogue=runtime.bundle_info.has_beta_dialogue,
             )
         except ValueError as exc:
             raise ValidationException(str(exc)) from exc
@@ -1538,10 +1652,14 @@ class InternalHelperController(Controller):
         self,
         runtime: NamedDependency[WebRuntime],
         collection: FromQuery[str],
+        channel: FromQuery[str] = "REL",
         locale: FromQuery[str] = "CHS",
         v: FromQuery[str | None] = None,
     ) -> Response[CollectionSpeakersResponse]:
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
         resolved_locale = parse_locale(locale, errors)
         cleaned_collection = collection.strip()
         if not cleaned_collection:
@@ -1553,13 +1671,14 @@ class InternalHelperController(Controller):
         key = _cache_key(
             runtime,
             "dialogue_collection_speakers",
-            (cleaned_collection, resolved_locale),
+            (cleaned_collection, resolved_channel, resolved_locale),
         )
         try:
             items = await runtime.cache.run_cached(
                 key,
                 lambda: runtime.searcher.dialogue.get_collection_speakers(
                     cleaned_collection,
+                    channel=resolved_channel,
                     locale=resolved_locale,
                 ),
             )
@@ -1570,6 +1689,7 @@ class InternalHelperController(Controller):
         return Response(
             content=CollectionSpeakersResponse(
                 collection_id=cleaned_collection,
+                channel=resolved_channel,
                 locale=resolved_locale,
                 items=items,
             ),
@@ -1584,6 +1704,7 @@ class InternalHelperController(Controller):
         self,
         runtime: NamedDependency[WebRuntime],
         speaker: FromQuery[str],
+        channel: FromQuery[str] = "REL",
         locale: FromQuery[str] = "CHS",
         kind: FromQuery[str | None] = None,
         family: FromQuery[str | None] = None,
@@ -1591,6 +1712,9 @@ class InternalHelperController(Controller):
         v: FromQuery[str | None] = None,
     ) -> Response[ChangelogSpeakerCollectionsResponse]:
         errors: list[str] = []
+        resolved_channel = parse_channel(
+            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+        )
         resolved_locale = parse_locale(locale, errors)
         resolved_kind = parse_collection_kind(kind, errors)
         resolved_family = parse_quest_family(family, errors)
@@ -1614,13 +1738,21 @@ class InternalHelperController(Controller):
         key = _cache_key(
             runtime,
             "dialogue_cl_speaker_colls",
-            (cleaned_speaker, resolved_locale, resolved_kind, resolved_family, resolved_tag),
+            (
+                cleaned_speaker,
+                resolved_channel,
+                resolved_locale,
+                resolved_kind,
+                resolved_family,
+                resolved_tag,
+            ),
         )
         items = await _run_helper_cached(
             runtime,
             key,
             lambda: runtime.searcher.dialogue.changelog_speaker_collections(
                 cleaned_speaker,
+                channel=resolved_channel,
                 locale=resolved_locale,
                 kind=resolved_kind,
                 quest_family=resolved_family,
@@ -1630,6 +1762,7 @@ class InternalHelperController(Controller):
         return Response(
             content=ChangelogSpeakerCollectionsResponse(
                 speaker=cleaned_speaker,
+                channel=resolved_channel,
                 locale=resolved_locale,
                 items=items,
             ),

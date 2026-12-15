@@ -212,22 +212,28 @@ def parse_channel(
     raw: str | None,
     *,
     has_beta: bool,
+    has_rel: bool = True,
     errors: list[str] | None = None,
 ) -> Channel:
+    fallback: Channel = "REL" if has_rel else ("BETA" if has_beta else "REL")
     if raw is None or not raw.strip():
-        return "REL"
+        return fallback
     norm = raw.strip().upper()
     if norm == "REL":
-        return "REL"
+        if has_rel:
+            return "REL"
+        if errors is not None:
+            errors.append("REL channel is not available in this context")
+        return fallback
     if norm == "BETA":
         if has_beta:
             return "BETA"
         if errors is not None:
             errors.append("BETA channel is not available in this bundle")
-        return "REL"
+        return fallback
     if errors is not None:
         errors.append(f"Invalid channel: {raw!r}")
-    return "REL"
+    return fallback
 
 
 def parse_locale(raw: str | None, errors: list[str]) -> Locale:
@@ -374,6 +380,8 @@ def decode_text_search(
     *,
     has_beta: bool,
     limits: QueryLimits,
+    has_rel_dialogue: bool = True,
+    has_beta_dialogue: bool = False,
     changelog_mode: bool = False,
 ) -> DecodedTextSearch:
     params = _collect_params(raw)
@@ -510,9 +518,10 @@ def decode_text_search(
         value is not None
         for value in (speaker_name, talk_role_id, collection_id, chapter_id, activity_id)
     )
+    has_dialogue_for_channel = has_beta_dialogue if channel == "BETA" else has_rel_dialogue
     if mode != "key":
-        if channel == "BETA" and (has_dialogue_filter or "dialogue" in ref_kinds):
-            errors.append("Dialogue filters are not supported on the BETA channel")
+        if not has_dialogue_for_channel and (has_dialogue_filter or "dialogue" in ref_kinds):
+            errors.append(f"Dialogue filters are not available on the {channel} channel")
         if excel_filename is not None and has_dialogue_filter:
             errors.append("Cannot combine Excel filename filter with dialogue filters")
         if excel_filename is not None and ref_kinds and set(ref_kinds) != {"excel"}:
@@ -610,6 +619,8 @@ def decode_doc_keys_request(
     *,
     has_beta: bool,
     limits: QueryLimits,
+    has_rel_dialogue: bool = True,
+    has_beta_dialogue: bool = False,
 ) -> DocKeysRequest:
     params = _collect_params(raw)
     errors: list[str] = []
@@ -695,6 +706,14 @@ def decode_doc_keys_request(
     talk_role_id = _parse_bounded_str(_first_param(params, "role_id"), "role_id", errors)
     collection_id = _parse_bounded_str(_first_param(params, "collection"), "collection", errors)
 
+    has_dialogue_filter = any(
+        value is not None
+        for value in (speaker_name, talk_role_id, collection_id, chapter_id, activity_id)
+    )
+    has_dialogue_for_channel = has_beta_dialogue if channel == "BETA" else has_rel_dialogue
+    if not has_dialogue_for_channel and (has_dialogue_filter or "dialogue" in ref_kinds):
+        errors.append(f"Dialogue filters are not available on the {channel} channel")
+
     if errors:
         raise ValueError(errors[0])
 
@@ -749,9 +768,12 @@ def decode_dialogue_index(
     raw: RawQueryInput,
     *,
     limits: QueryLimits,
+    has_beta: bool = False,
+    has_rel: bool = True,
 ) -> DialogueIndexQueryState:
     params = _collect_params(raw)
     errors: list[str] = []
+    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, has_rel=has_rel)
     raw_tab = (_first_param(params, "tab") or "chapters").strip().lower()
     tab: DialogueTab = _DIALOGUE_TAB_LOOKUP.get(raw_tab, "chapters")
     locale = parse_locale(_first_param(params, "locale"), errors)
@@ -774,6 +796,7 @@ def decode_dialogue_index(
     )
     page = 1 if parsed_page is None else parsed_page
     return DialogueIndexQueryState(
+        channel=channel,
         tab=tab,
         locale=locale,
         quest_family=quest_family,
@@ -789,9 +812,12 @@ def decode_dialogue_collection(
     raw: RawQueryInput,
     *,
     limits: QueryLimits,
+    has_beta: bool = False,
+    has_rel: bool = True,
 ) -> tuple[DialogueCollectionQueryState, str | None]:
     params = _collect_params(raw)
     errors: list[str] = []
+    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, has_rel=has_rel)
     locale = parse_locale(_first_param(params, "locale"), errors)
     secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale, errors)
     changes = _parse_bool(_first_param(params, "changes"), "changes", errors)
@@ -822,6 +848,7 @@ def decode_dialogue_collection(
     )
     page = 1 if parsed_page is None else parsed_page
     state = DialogueCollectionQueryState(
+        channel=channel,
         locale=locale,
         secondary_locale=secondary_locale,
         changes=changes,
@@ -835,9 +862,15 @@ def decode_dialogue_collection(
     return state, (errors[0] if errors else None)
 
 
-def decode_dialogue_changelog(raw: RawQueryInput) -> DialogueChangelogQueryState:
+def decode_dialogue_changelog(
+    raw: RawQueryInput,
+    *,
+    has_beta: bool = False,
+    has_rel: bool = True,
+) -> DialogueChangelogQueryState:
     params = _collect_params(raw)
     errors: list[str] = []
+    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, has_rel=has_rel)
     locale = parse_locale(_first_param(params, "locale"), errors)
     raw_view = (_first_param(params, "view") or "collections").strip().lower()
     view: DialogueChangelogSubView = _DIALOGUE_CL_VIEW_LOOKUP.get(raw_view, "collections")
@@ -850,6 +883,7 @@ def decode_dialogue_changelog(raw: RawQueryInput) -> DialogueChangelogQueryState
     raw_change = _parse_optional_str(_first_param(params, "change"))
     change_kind = _CHANGE_KIND_LOOKUP.get(raw_change.lower()) if raw_change is not None else None
     return DialogueChangelogQueryState(
+        channel=channel,
         locale=locale,
         view=view,
         kind=kind,

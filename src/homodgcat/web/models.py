@@ -83,7 +83,12 @@ class BundleInfo(msgspec.Struct, frozen=True, kw_only=True):
     previous_beta_base: str | None
     effective_latest: EffectiveLatest
     has_beta: bool
+    has_rel_dialogue: bool
+    has_beta_dialogue: bool
     dev_mode: bool
+
+    def has_dialogue(self, channel: Channel) -> bool:
+        return self.has_beta_dialogue if channel == "BETA" else self.has_rel_dialogue
 
     @classmethod
     def from_manifest(
@@ -91,6 +96,8 @@ class BundleInfo(msgspec.Struct, frozen=True, kw_only=True):
         manifest: Manifest,
         manifest_sha256: str,
         *,
+        has_rel_dialogue: bool = False,
+        has_beta_dialogue: bool = False,
         dev_mode: bool = False,
     ) -> BundleInfo:
         return cls(
@@ -103,6 +110,8 @@ class BundleInfo(msgspec.Struct, frozen=True, kw_only=True):
             previous_beta_base=manifest.previous_beta_base,
             effective_latest=manifest.effective_latest,
             has_beta=manifest.latest_beta is not None,
+            has_rel_dialogue=has_rel_dialogue,
+            has_beta_dialogue=has_beta_dialogue,
             dev_mode=dev_mode,
         )
 
@@ -121,15 +130,36 @@ class ArchiveStats(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     dialogue_speakers: int
 
     @classmethod
-    def from_bundle_stats(cls, versions: list[VersionRow], counts: BundleCounts) -> ArchiveStats:
+    def from_bundle_stats(
+        cls,
+        versions: list[VersionRow],
+        counts: BundleCounts,
+        *,
+        dialogue_collections: int | None = None,
+        dialogue_speakers: int | None = None,
+    ) -> ArchiveStats:
         dialogue = counts.dialogue
+        fallback_collections = (
+            max((entry.collections for entry in dialogue.values()), default=0)
+            if dialogue is not None
+            else 0
+        )
+        fallback_speakers = (
+            max((entry.speakers for entry in dialogue.values()), default=0)
+            if dialogue is not None
+            else 0
+        )
         return cls(
             version_count=counts.versions,
             earliest_version=versions[0].label if versions else None,
             distinct_texts=counts.distinct_texts,
             excel_files=counts.excel_files,
-            dialogue_collections=dialogue.collections if dialogue is not None else 0,
-            dialogue_speakers=dialogue.speakers if dialogue is not None else 0,
+            dialogue_collections=(
+                fallback_collections if dialogue_collections is None else dialogue_collections
+            ),
+            dialogue_speakers=(
+                fallback_speakers if dialogue_speakers is None else dialogue_speakers
+            ),
         )
 
 
@@ -186,7 +216,7 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
         text_added_en, text_modified_en = _text_totals("EN")
         excel_added_chs, excel_modified_chs = _excel_totals("CHS")
         excel_added_en, excel_modified_en = _excel_totals("EN")
-        dialogue = counts.dialogue if channel == "REL" else None
+        dialogue = counts.dialogue.get(channel) if counts.dialogue is not None else None
         cl_counts = dialogue_cl_counts if dialogue is not None else None
         raw_colls = dialogue.changelog_collections if dialogue is not None else None
         raw_spks = dialogue.changelog_speakers if dialogue is not None else None
@@ -317,6 +347,7 @@ class TextSearchPageProps(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class DialogueChangelogQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+    channel: Channel
     locale: Locale
     view: DialogueChangelogSubView
     kind: CollectionKind | None
@@ -353,6 +384,7 @@ class ChangelogPageProps(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class DialogueIndexQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+    channel: Channel
     tab: DialogueTab
     locale: Locale
     quest_family: QuestFamily | None
@@ -381,6 +413,7 @@ class DialogueChapterPageProps(msgspec.Struct, frozen=True, kw_only=True):
     bundle: BundleInfo
     supported_locales: list[Locale]
     versions: list[VersionOption]
+    channel: Channel
     locale: Locale
     chapter: ChapterResponse
 
@@ -389,6 +422,7 @@ class DialogueActivityPageProps(msgspec.Struct, frozen=True, kw_only=True):
     bundle: BundleInfo
     supported_locales: list[Locale]
     versions: list[VersionOption]
+    channel: Channel
     locale: Locale
     activity: ActivityResponse
 
@@ -397,12 +431,14 @@ class DialogueTagPageProps(msgspec.Struct, frozen=True, kw_only=True):
     bundle: BundleInfo
     supported_locales: list[Locale]
     versions: list[VersionOption]
+    channel: Channel
     locale: Locale
     tag_data: QuestTagResponse
     all_tags: list[QuestTagSummary]
 
 
 class DialogueCollectionQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+    channel: Channel
     locale: Locale
     secondary_locale: Locale | None
     changes: bool
@@ -430,6 +466,7 @@ class DialogueConversationPageProps(msgspec.Struct, frozen=True, kw_only=True):
     bundle: BundleInfo
     supported_locales: list[Locale]
     versions: list[VersionOption]
+    channel: Channel
     locale: Locale
     secondary_locale: Locale | None
     data: ConversationResponse
@@ -437,12 +474,14 @@ class DialogueConversationPageProps(msgspec.Struct, frozen=True, kw_only=True):
 
 class CollectionSpeakersResponse(msgspec.Struct, frozen=True, kw_only=True):
     collection_id: str
+    channel: Channel
     locale: Locale
     items: list[CollectionSpeakerBreakdown]
 
 
 class ChangelogSpeakerCollectionsResponse(msgspec.Struct, frozen=True, kw_only=True):
     speaker: str
+    channel: Channel
     locale: Locale
     items: list[ChangelogSpeakerCollection]
 

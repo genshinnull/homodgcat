@@ -1,4 +1,5 @@
 export interface ActivityResponse {
+  channel?: "BETA" | "REL";
   activity_id: number;
   locale: "CHS" | "EN";
   title?: string;
@@ -50,6 +51,8 @@ export interface BundleInfo {
   previous_beta_base: string | null;
   effective_latest: EffectiveLatest;
   has_beta: boolean;
+  has_rel_dialogue: boolean;
+  has_beta_dialogue: boolean;
   dev_mode: boolean;
 }
 
@@ -78,6 +81,7 @@ export interface ChangelogPageProps {
 export interface ChangelogSpeakerBreakdown {
   name: string;
   new_line_count: number;
+  is_metadata_fallback?: boolean;
   override_variants?: ResolvedSpeakerVariant[];
   title_variants?: ResolvedSpeakerVariant[];
 }
@@ -94,10 +98,12 @@ export interface ChangelogSpeakerCollection {
   is_new_collection?: boolean;
   new_line_count?: number;
   modified_line_count?: number;
+  redacted_line_count?: number;
 }
 
 export interface ChangelogSpeakerCollectionsResponse {
   speaker: string;
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   items: ChangelogSpeakerCollection[];
 }
@@ -115,6 +121,7 @@ export interface ChapterQuestSummary {
   line_count?: number;
   conversation_count?: number;
   subtitle_count?: number;
+  redacted_line_count?: number;
 }
 
 export interface ChapterRef {
@@ -132,6 +139,7 @@ export interface ChapterRef {
 }
 
 export interface ChapterResponse {
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   chapter: ChapterSummary;
   quests?: ChapterQuestSummary[];
@@ -150,6 +158,7 @@ export interface ChapterSummary {
   quest_count?: number;
   conversation_count?: number;
   line_count?: number;
+  redacted_line_count?: number;
 }
 
 export interface CollectionAutocompleteResponse {
@@ -157,6 +166,7 @@ export interface CollectionAutocompleteResponse {
 }
 
 export interface CollectionDetail {
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   collection: CollectionSummary;
   is_bounded: boolean;
@@ -168,6 +178,7 @@ export interface CollectionDetail {
   changelog_new_line_count?: number;
   changelog_modified_line_count?: number;
   secondary_changelog_modified_line_count?: number;
+  changelog_redacted_line_count?: number;
   is_new_in_changelog?: boolean;
   secondary_title?: string | null;
   secondary_desc?: string | null;
@@ -194,12 +205,14 @@ export interface CollectionSearchHit {
 export interface CollectionSpeakerBreakdown {
   name: string;
   line_count: number;
+  is_metadata_fallback?: boolean;
   override_variants?: ResolvedSpeakerVariant[];
   title_variants?: ResolvedSpeakerVariant[];
 }
 
 export interface CollectionSpeakersResponse {
   collection_id: string;
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   items: CollectionSpeakerBreakdown[];
 }
@@ -219,6 +232,7 @@ export interface CollectionSummary {
   line_count?: number;
   conversation_count?: number;
   subtitle_count?: number;
+  redacted_line_count?: number;
 }
 
 export interface ConversationContextSecondary {
@@ -231,6 +245,7 @@ export interface ConversationContextSecondary {
 }
 
 export interface ConversationResponse {
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   secondary_locale?: "CHS" | "EN" | null;
   conversation: ConversationView;
@@ -264,6 +279,7 @@ export interface DialogueActivityPageProps {
   bundle: BundleInfo;
   supported_locales: ("CHS" | "EN")[];
   versions: VersionOption[];
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   activity: ActivityResponse;
 }
@@ -286,11 +302,13 @@ export interface DialogueChangelogEntry {
   activity_title?: string | null;
   new_line_count: number;
   modified_line_count: number;
+  redacted_line_count?: number;
   added_speakers?: SpeakerLineCount[];
   modified_speakers?: SpeakerLineCount[];
 }
 
 export interface DialogueChangelogQueryState {
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   view: "collections" | "speakers";
   kind: "activity_talk" | "anecdote" | "global_dialog" | "quest" | "reminder" | "talk_type" | null;
@@ -300,6 +318,7 @@ export interface DialogueChangelogQueryState {
 }
 
 export interface DialogueChangelogResponse {
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   from_version: string | null;
   to_version: string | null;
@@ -314,6 +333,7 @@ export interface DialogueChapterPageProps {
   bundle: BundleInfo;
   supported_locales: ("CHS" | "EN")[];
   versions: VersionOption[];
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   chapter: ChapterResponse;
 }
@@ -331,6 +351,7 @@ export interface DialogueCollectionPageProps {
 }
 
 export interface DialogueCollectionQueryState {
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   secondary_locale: "CHS" | "EN" | null;
   changes: boolean;
@@ -346,6 +367,7 @@ export interface DialogueConversationPageProps {
   bundle: BundleInfo;
   supported_locales: ("CHS" | "EN")[];
   versions: VersionOption[];
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   secondary_locale: "CHS" | "EN" | null;
   data: ConversationResponse;
@@ -366,6 +388,7 @@ export interface DialogueIndexPageProps {
 }
 
 export interface DialogueIndexQueryState {
+  channel: "BETA" | "REL";
   tab: "anecdotes" | "chapters" | "events" | "pools" | "quests" | "tags";
   locale: "CHS" | "EN";
   quest_family: "AQ" | "EQ" | "IQ" | "LQ" | "WQ" | null;
@@ -438,6 +461,7 @@ export interface DialogueTagPageProps {
   bundle: BundleInfo;
   supported_locales: ("CHS" | "EN")[];
   versions: VersionOption[];
+  channel: "BETA" | "REL";
   locale: "CHS" | "EN";
   tag_data: QuestTagResponse;
   all_tags: QuestTagSummary[];
@@ -481,6 +505,7 @@ export interface EffectiveLatestChannel {
   textmap?: string | null;
   readable?: string | null;
   subtitle?: string | null;
+  dialogue?: string | null;
 }
 
 export interface ExactAnd {
@@ -737,6 +762,7 @@ export interface ExcelRef {
 
 export interface FlatCollectionContent {
   content_kind: "flat";
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   secondary_locale?: "CHS" | "EN" | null;
   collection_id: string;
@@ -848,6 +874,7 @@ export interface PatchSummary {
 }
 
 export interface PoolPageResponse {
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   secondary_locale?: "CHS" | "EN" | null;
   collection_id: string;
@@ -858,6 +885,7 @@ export interface PoolPageResponse {
 }
 
 export interface PoolWindowResponse {
+  channel?: "BETA" | "REL";
   collection_id: string;
   locale: "CHS" | "EN";
   secondary_locale?: "CHS" | "EN" | null;
@@ -872,6 +900,7 @@ export interface PoolWindowResponse {
 
 export interface QuestCollectionContent {
   content_kind: "quest";
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   secondary_locale?: "CHS" | "EN" | null;
   collection_id: string;
@@ -882,6 +911,7 @@ export interface QuestCollectionContent {
 }
 
 export interface QuestListPage {
+  channel?: "BETA" | "REL";
   locale: "CHS" | "EN";
   total: number;
   limit: number | null;
@@ -900,9 +930,11 @@ export interface QuestTagQuest {
   line_count?: number;
   conversation_count?: number;
   subtitle_count?: number;
+  redacted_line_count?: number;
 }
 
 export interface QuestTagResponse {
+  channel?: "BETA" | "REL";
   tag: string;
   locale: "CHS" | "EN";
   quests?: QuestTagQuest[];
@@ -993,6 +1025,7 @@ export interface SpeakerAutocompleteResponse {
 export interface SpeakerLineCount {
   name: string;
   line_count: number;
+  is_metadata_fallback?: boolean;
 }
 
 export interface SpeakerSummary {
