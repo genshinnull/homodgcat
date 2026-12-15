@@ -13,6 +13,7 @@ from homodgcat.core import excel_localize as exl
 from homodgcat.core.diff import DiffDeleteBlock, DiffEqualBlock, DiffInsertBlock, DiffReplaceBlock
 from homodgcat.core.tokenize import MAX_SEARCH_QUERY_CHARS
 from homodgcat.core.types import (
+    ChangeKind,
     Channel,
     ExcelChangeKind,
     ExcelSearchScope,
@@ -692,10 +693,10 @@ class ExcelService:
             )
             raw_diff_blob = _as_bytes(row["diff_zstd"])
             diff_blob = exl.decode_excel_diff_blob(raw_diff_blob) if raw_diff_blob else None
-            change_by_line: dict[int, ExcelChangeKind] = {}
+            change_by_line: dict[int, ChangeKind] = {}
             if diff_blob is not None:
                 for diff_rec in diff_blob.records:
-                    if diff_rec.new_line is not None:
+                    if diff_rec.new_line is not None and diff_rec.change_kind != "removed":
                         change_by_line[diff_rec.new_line] = diff_rec.change_kind
 
             page_specs: list[
@@ -1024,18 +1025,17 @@ class ExcelService:
         *,
         channel: Channel = "REL",
         locale: Locale = "CHS",
-        change_kind: ExcelChangeKind | None = None,
+        change_kind: ChangeKind | None = None,
     ) -> m.ExcelChangelogResponse:
         from_ver, to_ver = self._validate(channel, locale)
         if change_kind is not None:
-            _validation.validate_excel_change_kind(change_kind)
+            _validation.validate_change_kind(change_kind)
         locale_code = LOCALE_TO_CODE[locale]
         kind_filter_sql = " AND change_kind = ?" if change_kind is not None else ""
         params = [channel, locale_code, *(() if change_kind is None else (change_kind,))]
         summary_sql = (
             "SELECT COALESCE(SUM(change_kind = 'added'), 0) AS added_files, "
             "COALESCE(SUM(change_kind = 'modified'), 0) AS modified_files, "
-            "COALESCE(SUM(change_kind = 'removed'), 0) AS removed_files, "
             "COALESCE(SUM(added_records), 0) AS added_records, "
             "COALESCE(SUM(modified_records), 0) AS modified_records, "
             "COALESCE(SUM(removed_records), 0) AS removed_records "
@@ -1044,8 +1044,7 @@ class ExcelService:
         entries_sql = (
             "SELECT filename, change_kind, added_records, removed_records, modified_records "
             f"FROM excel_changelogs WHERE channel = ? AND locale = ?{kind_filter_sql} "
-            "ORDER BY CASE change_kind WHEN 'modified' THEN 0 WHEN 'added' THEN 1 ELSE 2 END, "
-            "filename ASC"
+            "ORDER BY CASE change_kind WHEN 'modified' THEN 0 ELSE 1 END, filename ASC"
         )
         with self._db_conn.acquire() as conn:
             summary = _sql.query_structs(
@@ -1087,13 +1086,11 @@ class ExcelService:
         if cleaned_query is not None and len(cleaned_query) > MAX_SEARCH_QUERY_CHARS:
             raise ValueError(f"query cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
         norm_name = normalize_excel_name(filename)
-        channel_suffix = "beta" if channel == "BETA" else "rel"
         locale_code = LOCALE_TO_CODE[locale]
         locale_clause = "ec.locale IN (?, ?)" if sec_locale is not None else "ec.locale = ?"
         sql = (
             "SELECT ec.locale, ec.change_kind, ec.added_records, ec.removed_records, "
-            "ec.modified_records, ec.diff_zstd, ef.first_seen_code, "
-            f"COALESCE(ef.in_{channel_suffix}, 0) AS file_exists "
+            "ec.modified_records, ec.diff_zstd, ef.first_seen_code "
             "FROM excel_changelogs ec "
             "LEFT JOIN excel_files ef ON ef.filename = ec.filename "
             f"WHERE ec.channel = ? AND ec.filename = ? AND {locale_clause}"
@@ -1111,7 +1108,6 @@ class ExcelService:
                     f"Excel diff not found: {norm_name!r} (channel={channel}, locale={locale})"
                 )
             first_seen = self._version_label_opt(row["first_seen_code"])
-            file_exists = bool(row["file_exists"])
             raw_blob = _as_bytes(row["diff_zstd"])
             blob = exl.decode_excel_diff_blob(raw_blob) if raw_blob else None
             records = blob.records if blob else []
@@ -1166,7 +1162,6 @@ class ExcelService:
             from_version=from_ver,
             to_version=to_ver,
             first_seen=first_seen,
-            file_exists=file_exists,
             counts=msgspec.convert(row, m.ExcelDiffCounts, strict=False),
             id_field=blob.id_field if blob else None,
             total_records=total_records,

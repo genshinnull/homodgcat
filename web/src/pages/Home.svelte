@@ -83,10 +83,7 @@
   const excelModified = $derived(
     selectedLocale === "EN" ? patch_summary.excel_modified_en : patch_summary.excel_modified_chs,
   );
-  const excelRemoved = $derived(
-    selectedLocale === "EN" ? patch_summary.excel_removed_en : patch_summary.excel_removed_chs,
-  );
-  const excelTotal = $derived(excelAdded + excelModified + excelRemoved);
+  const excelTotal = $derived(excelAdded + excelModified);
 
   const textAdded = $derived(
     selectedLocale === "EN" ? patch_summary.text_added_en : patch_summary.text_added_chs,
@@ -295,7 +292,6 @@
             {formatMessage(t.portal.patchExcelDetail, {
               added: formatCount(excelAdded),
               modified: formatCount(excelModified),
-              removed: formatCount(excelRemoved),
             })}
           </p>
         </Link>

@@ -48,12 +48,10 @@ class _SnapshotTask:
 class _DiffDeltaContext(msgspec.Struct):
     channel: Channel
     old_spec: sources_timeline.SnapshotReaderSpec
-    new_spec: sources_timeline.SnapshotReaderSpec
     base_paths: tuple[str, str]
     old_overrides: dict[Locale, dict[str, str]]
     new_overrides: dict[Locale, dict[str, str]]
     old_valid_hashes: list[int]
-    new_valid_hashes: list[int]
     changed_keys: dict[Locale, list[str]]
 
 
@@ -110,10 +108,8 @@ type _StreamEntry = tuple[int, Version, int, SnapshotReader, SnapshotReader | No
 type _BootResult = tuple[dict[str, str], dict[str, str], list[tuple[str, str]], bool]
 type _ChunkResult = tuple[str, list[bundle_models.VersionRow]]
 type _LocaleDelta = tuple[set[str], dict[str, str], dict[str, str]]
-type _DiffExtra = tuple[set[int], set[int], dict[Locale, set[str]], list[str]] | None
-type _SerialDiff = tuple[
-    Channel, SnapshotReader, SnapshotReader, int, int, _ExcelSnapshotMap, _DiffExtra
-]
+type _DiffExtra = tuple[set[int], dict[Locale, set[str]], list[str]] | None
+type _SerialDiff = tuple[Channel, SnapshotReader, int, int, _ExcelSnapshotMap, _DiffExtra]
 type _AnyFuture = Future[None] | Future[_BootResult] | Future[_ChunkResult] | Future[str]
 type _StageOutput = tuple[
     text_aggregator.AggregatedTextData,
@@ -500,11 +496,6 @@ def _run_excel_diff_task(ctx_path: str, snap_path: str, subset: list[str], out_p
         }
         snap = load_msgpack(snap_path, dict[str, text_excel.ExcelSnapshotFileData])
         old_reader = sources_timeline.open_reader_from_spec(ctx.old_spec, sessions)
-        new_reader = (
-            old_reader
-            if ctx.new_spec == ctx.old_spec
-            else sources_timeline.open_reader_from_spec(ctx.new_spec, sessions)
-        )
 
         def _apply_overrides(
             overrides: Mapping[Locale, dict[str, str]],
@@ -519,13 +510,10 @@ def _run_excel_diff_task(ctx_path: str, snap_path: str, subset: list[str], out_p
         rows = text_excel.build_excel_channel_diffs(
             channel=ctx.channel,
             old_reader=old_reader,
-            new_reader=new_reader,
             old_textmaps=_apply_overrides(ctx.old_overrides),
             new_textmaps=_apply_overrides(ctx.new_overrides),
-            new_filenames=set(snap),
             new_snapshot_data=snap,
             old_valid_text_hashes=set(ctx.old_valid_hashes),
-            new_valid_text_hashes=set(ctx.new_valid_hashes),
             changed_textmap_keys={loc: set(keys) for loc, keys in ctx.changed_keys.items()},
             filenames_subset=subset,
         )
@@ -571,9 +559,9 @@ def _diff_specs_for(
     chs_data: text_aggregator.AggregatedTextData,
     rel_excel: _ExcelSnapshotMap,
     beta_excel: _ExcelSnapshotMap | None,
-) -> list[tuple[Channel, SnapshotReader, SnapshotReader, int, int, _ExcelSnapshotMap]]:
+) -> list[tuple[Channel, SnapshotReader, int, int, _ExcelSnapshotMap]]:
     return [
-        (channel, old_snap.primary_reader, new_snap.primary_reader, old_code, new_code, snap_data)
+        (channel, old_snap.primary_reader, old_code, new_code, snap_data)
         for channel, old_snap, new_snap, old_code, new_code, snap_data in zip(
             CHANNELS,
             (timeline.previous_rel, timeline.previous_beta_base),
@@ -961,13 +949,10 @@ def _run_parallel(
             dump_msgpack(
                 base_en_path, {key: texts[doc_id] for key, doc_id in base_docs["EN"].items()}
             )
-        for channel, old_src_reader, new_src_reader, old_code, new_code, snap_data in diff_specs:
+        for channel, old_src_reader, old_code, new_code, snap_data in diff_specs:
             old_reader = sources_timeline.narrow_reader(old_src_reader, _EXCEL_PATHS)
-            new_reader = sources_timeline.narrow_reader(new_src_reader, _EXCEL_PATHS)
             if base_docs is None or base_valid_hashes is None:
-                serial_specs.append(
-                    (channel, old_reader, new_reader, old_code, new_code, snap_data, None)
-                )
+                serial_specs.append((channel, old_reader, old_code, new_code, snap_data, None))
                 continue
             old_docs = _locale_docs(old_code)
             new_docs = base_docs if new_code == base_code else _locale_docs(new_code)
@@ -982,28 +967,22 @@ def _run_parallel(
             new_overrides: dict[Locale, dict[str, str]] = {"CHS": chs_delta[2], "EN": en_delta[2]}
             candidates = text_excel.plan_excel_channel_diff_filenames(
                 old_reader=old_reader,
-                new_reader=new_reader,
-                new_filenames=set(snap_data),
                 new_snapshot_data=snap_data,
                 changed_textmap_keys=changed_keys,
             )
             if not candidates:
                 continue
             old_vh = _derive_valid_hashes(base_valid_hashes, old_overrides, old_docs)
-            new_vh = _derive_valid_hashes(base_valid_hashes, new_overrides, new_docs)
             old_spec = sources_timeline.reader_to_spec(old_reader, _EXCEL_PATHS)
-            new_spec = sources_timeline.reader_to_spec(new_reader, _EXCEL_PATHS)
-            if old_spec is not None and new_spec is not None and len(candidates) >= 8:
+            if old_spec is not None and len(candidates) >= 8:
                 changed_lists = {loc: list(keys) for loc, keys in changed_keys.items()}
                 ctx = _DiffDeltaContext(
                     channel=channel,
                     old_spec=old_spec,
-                    new_spec=new_spec,
                     base_paths=(base_chs_path, base_en_path),
                     old_overrides=old_overrides,
                     new_overrides=new_overrides,
                     old_valid_hashes=list(old_vh),
-                    new_valid_hashes=list(new_vh),
                     changed_keys=changed_lists,
                 )
                 ctx_path = dump_msgpack(tmp_dir / f"ctx_{channel}.mp", ctx)
@@ -1014,11 +993,7 @@ def _run_parallel(
                     snap_file = tmp_dir / f"snap_{channel}_{shard_idx}.mp"
                     snap_path = dump_msgpack(
                         snap_file,
-                        {
-                            name: _strip_refs(snap_data[name], union_changed)
-                            for name in subset
-                            if name in snap_data
-                        },
+                        {name: _strip_refs(snap_data[name], union_changed) for name in subset},
                     )
                     diff_fut = executor.submit(
                         _run_excel_diff_task,
@@ -1034,11 +1009,10 @@ def _run_parallel(
                     (
                         channel,
                         old_reader,
-                        new_reader,
                         old_code,
                         new_code,
                         snap_data,
-                        (old_vh, new_vh, changed_keys, candidates),
+                        (old_vh, changed_keys, candidates),
                     )
                 )
         en_data = text_aggregator.finalize_from_chunk(
@@ -1286,26 +1260,22 @@ def run_text_pipeline(
                 for (
                     channel,
                     old_reader,
-                    new_reader,
                     old_code,
                     new_code,
                     snap_data,
                     extra,
                 ) in serial_specs:
-                    s_old_vh, s_new_vh, s_changed, s_candidates = extra or (None, None, None, None)
+                    s_old_vh, s_changed, s_candidates = extra or (None, None, None)
                     old_textmaps = _snapshot_textmaps(captured, old_code, texts)
                     new_textmaps = _snapshot_textmaps(captured, new_code, texts)
                     serial_diffs[channel].extend(
                         text_excel.build_excel_channel_diffs(
                             channel=channel,
                             old_reader=old_reader,
-                            new_reader=new_reader,
                             old_textmaps=old_textmaps,
                             new_textmaps=new_textmaps,
-                            new_filenames=set(snap_data),
                             new_snapshot_data=snap_data,
                             old_valid_text_hashes=s_old_vh,
-                            new_valid_text_hashes=s_new_vh,
                             changed_textmap_keys=s_changed,
                             filenames_subset=s_candidates,
                         )

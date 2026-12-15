@@ -254,9 +254,7 @@ def _prepare_excel_data(
             diff.diff_zstd,
         )
         for diff in excel_diffs
-        if not (
-            diff.channel == "REL" and diff.change_kind != "removed" and diff.filename in pruned_rel
-        )
+        if not (diff.channel == "REL" and diff.filename in pruned_rel)
     ]
     return excel_file_tuples, ref_tuples, content_tuples, diff_tuples
 
@@ -716,7 +714,7 @@ _PRUNE_SQL: tuple[str, ...] = (
     """INSERT INTO temp._prune_file_stats (file_id, in_rel, in_beta, hash_count_rel)
     SELECT file_id, MAX(in_rel), MAX(in_beta), SUM(in_rel) FROM text_excel_refs GROUP BY file_id""",
     """DELETE FROM excel_changelogs
-    WHERE channel = 'REL' AND change_kind != 'removed' AND filename IN (
+    WHERE channel = 'REL' AND filename IN (
     SELECT ef.filename FROM excel_files ef LEFT JOIN temp._prune_file_stats s
     ON s.file_id = ef.file_id WHERE ef.in_rel = 1 AND (s.file_id IS NULL OR s.in_rel = 0))""",
     """DELETE FROM excel_file_contents WHERE NOT EXISTS (

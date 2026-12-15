@@ -63,7 +63,7 @@ TEXT_TABLES_DDL: tuple[str, ...] = (
         PRIMARY KEY (file_id, channel))""",
     f"""CREATE TABLE excel_changelogs (channel {_CHANNEL_COL}, locale {_LOCALE_COL},
         filename TEXT NOT NULL,
-        change_kind TEXT NOT NULL CHECK (change_kind IN ('added', 'modified', 'removed')),
+        change_kind TEXT NOT NULL CHECK (change_kind IN ('added', 'modified')),
         added_records {_INT_DEFAULT_ZERO}, removed_records {_INT_DEFAULT_ZERO},
         modified_records {_INT_DEFAULT_ZERO}, diff_zstd BLOB NOT NULL DEFAULT X'',
         PRIMARY KEY (channel, locale, filename))""",

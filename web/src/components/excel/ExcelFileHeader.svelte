@@ -11,16 +11,8 @@
   import { onDestroy } from "svelte";
 
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
-  import type {
-    ExcelDiffCounts,
-    ExcelFileAutocompleteResponse,
-    PatchSummary,
-  } from "@/generated/types";
-  import {
-    formatByteSize,
-    getExcelGlossaryLabel,
-    splitExcelFilename,
-  } from "@/lib/excel-glossary.ts";
+  import type { ExcelDiffCounts, ExcelFileAutocompleteResponse } from "@/generated/types";
+  import { formatByteSize, splitExcelFilename } from "@/lib/excel-format.ts";
   import { buildExcelDiffUrl, buildExcelFileUrl, buildExcelIndexUrl } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
@@ -39,14 +31,12 @@
     secondaryLocale: Locale | null;
     supportedLocales: readonly Locale[];
     shortSha: string;
-    patchSummary: PatchSummary;
     activeTab: "records" | "json" | "diff";
-    fileExists: boolean;
     firstSeen: string | null;
-    totalLines: number | null;
-    recordCount: number | null;
-    hashCount: number | null;
-    byteSize: number | null;
+    totalLines: number;
+    recordCount: number;
+    hashCount: number;
+    byteSize: number;
     diffCounts: ExcelDiffCounts | null;
     recordsHref: string;
     jsonHref: string;
@@ -63,9 +53,7 @@
     secondaryLocale,
     supportedLocales,
     shortSha,
-    patchSummary,
     activeTab,
-    fileExists,
     firstSeen,
     totalLines,
     recordCount,
@@ -87,7 +75,6 @@
   const t = $derived(getMessages(uiLang));
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
   const [nameStem, nameSuffix] = $derived(splitExcelFilename(filename));
-  const glossaryLabel = $derived(getExcelGlossaryLabel(filename, uiLang));
   const counterpartLocale = $derived<Locale>(locale === "CHS" ? "EN" : "CHS");
   const directoryHref = $derived(buildExcelIndexUrl({ channel, locale }));
   const searchInTextHref = $derived(
@@ -100,11 +87,6 @@
         q: searchQuery.trim(),
       }),
     ),
-  );
-  const removedTooltip = $derived(
-    formatMessage(t.excel.file.removedDisabledNote, {
-      to: patchSummary.to_version ?? "",
-    }).trim(),
   );
 
   onDestroy(() => {
@@ -203,7 +185,6 @@
           fetchItems={fetchExcelSuggestions}
           getItemKey={(item) => item}
           getItemLabel={(item) => item}
-          getItemMeta={(item) => getExcelGlossaryLabel(item, uiLang) ?? ""}
           onSelect={handleSelectTable}
           onClear={() => {}}
         />
@@ -237,10 +218,6 @@
         </button>
       </div>
 
-      {#if glossaryLabel !== null}
-        <p class="text-sm text-muted-foreground">{glossaryLabel}</p>
-      {/if}
-
       <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
         {#if firstSeen !== null}
           <span
@@ -250,34 +227,20 @@
             {formatMessage(t.excel.file.metaDebut, { version: firstSeen })}
           </span>
         {/if}
-        {#if !fileExists}
-          <span
-            class="inline-flex items-center rounded-full border border-diff-del-border bg-diff-del px-2 py-0.5 font-medium text-diff-del-foreground"
-          >
-            {removedTooltip}
-          </span>
-        {:else}
-          {#if recordCount !== null}
-            <span class="font-mono tabular-nums">
-              {formatMessage(t.excel.file.metaRecords, { count: formatCount(recordCount) })}
-            </span>
-          {/if}
-          {#if hashCount !== null}
-            <span aria-hidden="true">·</span>
-            <span class="font-mono tabular-nums">
-              {formatMessage(t.excel.file.metaHashes, { count: formatCount(hashCount) })}
-            </span>
-          {/if}
-          {#if totalLines !== null}
-            <span aria-hidden="true">·</span>
-            <span class="font-mono tabular-nums">
-              {formatMessage(t.excel.file.metaLines, { count: formatCount(totalLines) })}
-            </span>
-          {/if}
-          {#if byteSize !== null && byteSize > 0}
-            <span aria-hidden="true">·</span>
-            <span lang="en" class="font-mono tabular-nums">{formatByteSize(byteSize)}</span>
-          {/if}
+        <span class="font-mono tabular-nums">
+          {formatMessage(t.excel.file.metaRecords, { count: formatCount(recordCount) })}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span class="font-mono tabular-nums">
+          {formatMessage(t.excel.file.metaHashes, { count: formatCount(hashCount) })}
+        </span>
+        <span aria-hidden="true">·</span>
+        <span class="font-mono tabular-nums">
+          {formatMessage(t.excel.file.metaLines, { count: formatCount(totalLines) })}
+        </span>
+        {#if byteSize > 0}
+          <span aria-hidden="true">·</span>
+          <span lang="en" class="font-mono tabular-nums">{formatByteSize(byteSize)}</span>
         {/if}
       </div>
     </div>
@@ -323,17 +286,15 @@
         {formatMessage(t.search.secondaryToggle, { locale: counterpartLocale })}
       </button>
 
-      {#if fileExists}
-        <Link
-          href={searchInTextHref}
-          prefetch
-          class="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-        >
-          <Search class="size-3.5" aria-hidden="true" />
-          <span>{t.excel.file.searchInTextSlice}</span>
-          <ArrowUpRight class="size-3.5 text-muted-foreground" aria-hidden="true" />
-        </Link>
-      {/if}
+      <Link
+        href={searchInTextHref}
+        prefetch
+        class="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+      >
+        <Search class="size-3.5" aria-hidden="true" />
+        <span>{t.excel.file.searchInTextSlice}</span>
+        <ArrowUpRight class="size-3.5 text-muted-foreground" aria-hidden="true" />
+      </Link>
     </div>
   </div>
 
@@ -341,56 +302,35 @@
     aria-label={t.excel.file.tabsAriaLabel}
     class="-mb-px flex items-center gap-1 overflow-x-auto"
   >
-    {#if fileExists}
-      <Link
-        href={recordsHref}
-        prefetch
-        aria-current={activeTab === "records" ? "page" : undefined}
-        class={cn(
-          "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-          activeTab === "records"
-            ? "border-primary font-semibold text-foreground"
-            : "border-transparent font-medium text-muted-foreground hover:text-foreground",
-        )}
-      >
-        <LayoutList class="size-4" aria-hidden="true" />
-        <span>{t.excel.file.tabRecords}</span>
-      </Link>
+    <Link
+      href={recordsHref}
+      prefetch
+      aria-current={activeTab === "records" ? "page" : undefined}
+      class={cn(
+        "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        activeTab === "records"
+          ? "border-primary font-semibold text-foreground"
+          : "border-transparent font-medium text-muted-foreground hover:text-foreground",
+      )}
+    >
+      <LayoutList class="size-4" aria-hidden="true" />
+      <span>{t.excel.file.tabRecords}</span>
+    </Link>
 
-      <Link
-        href={jsonHref}
-        prefetch
-        aria-current={activeTab === "json" ? "page" : undefined}
-        class={cn(
-          "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-          activeTab === "json"
-            ? "border-primary font-semibold text-foreground"
-            : "border-transparent font-medium text-muted-foreground hover:text-foreground",
-        )}
-      >
-        <Braces class="size-4" aria-hidden="true" />
-        <span>{t.excel.file.tabJson}</span>
-      </Link>
-    {:else}
-      <a
-        role="link"
-        aria-disabled="true"
-        title={removedTooltip}
-        class="inline-flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground/60 select-none"
-      >
-        <LayoutList class="size-4" aria-hidden="true" />
-        <span>{t.excel.file.tabRecords}</span>
-      </a>
-      <a
-        role="link"
-        aria-disabled="true"
-        title={removedTooltip}
-        class="inline-flex shrink-0 items-center gap-1.5 border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground/60 select-none"
-      >
-        <Braces class="size-4" aria-hidden="true" />
-        <span>{t.excel.file.tabJson}</span>
-      </a>
-    {/if}
+    <Link
+      href={jsonHref}
+      prefetch
+      aria-current={activeTab === "json" ? "page" : undefined}
+      class={cn(
+        "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        activeTab === "json"
+          ? "border-primary font-semibold text-foreground"
+          : "border-transparent font-medium text-muted-foreground hover:text-foreground",
+      )}
+    >
+      <Braces class="size-4" aria-hidden="true" />
+      <span>{t.excel.file.tabJson}</span>
+    </Link>
 
     {#if diffCounts !== null || activeTab === "diff"}
       <Link

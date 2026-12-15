@@ -848,7 +848,6 @@ class PageController(Controller):
                 supported_locales=list(LOCALES),
                 versions=runtime.versions,
                 state=state,
-                patch_summary=runtime.patch_summary(state.channel),
                 data=data,
             ),
         )
@@ -1034,7 +1033,6 @@ class PageController(Controller):
                 versions=runtime.versions,
                 filename=resolved_name,
                 state=state,
-                patch_summary=runtime.patch_summary(state.channel),
                 records_data=records_data,
                 file_data=file_data,
                 error=error,
@@ -1058,7 +1056,6 @@ class PageController(Controller):
         )
         excel = runtime.searcher.excel
 
-        file_meta: ExcelFileResponse | None = None
         try:
             file_meta = await runtime.cache.run_cached(
                 _cache_key(
@@ -1074,50 +1071,49 @@ class PageController(Controller):
                     limit=0,
                 ),
             )
-        except KeyError:
-            file_meta = None
+        except KeyError as exc:
+            raise NotFoundException(
+                f"Excel file not found: {norm_name!r} (channel={state.channel})"
+            ) from exc
 
         diff: ExcelDiffResponse | None = None
         counterpart_diff: ExcelDiffCounts | None = None
-        primary_missing = False
         offset = (state.page - 1) * state.limit
-        if error is None:
-            try:
-                diff = await runtime.cache.run_cached(
-                    _cache_key(
-                        runtime,
-                        "excel_diff",
-                        (
-                            norm_name,
-                            state.channel,
-                            state.locale,
-                            state.secondary_locale,
-                            state.kind,
-                            state.field,
-                            state.q,
-                            state.limit,
-                            offset,
+        if file_meta.diff is not None:
+            if error is None:
+                try:
+                    diff = await runtime.cache.run_cached(
+                        _cache_key(
+                            runtime,
+                            "excel_diff",
+                            (
+                                norm_name,
+                                state.channel,
+                                state.locale,
+                                state.secondary_locale,
+                                state.kind,
+                                state.field,
+                                state.q,
+                                state.limit,
+                                offset,
+                            ),
                         ),
-                    ),
-                    lambda: excel.get_diff(
-                        norm_name,
-                        channel=state.channel,
-                        locale=state.locale,
-                        secondary_locale=state.secondary_locale,
-                        change_kind=state.kind,
-                        field=state.field,
-                        query=state.q or None,
-                        limit=state.limit,
-                        offset=offset,
-                    ),
-                )
-            except KeyError:
-                primary_missing = True
-            except ValueError as exc:
-                error = str(exc)
+                        lambda: excel.get_diff(
+                            norm_name,
+                            channel=state.channel,
+                            locale=state.locale,
+                            secondary_locale=state.secondary_locale,
+                            change_kind=state.kind,
+                            field=state.field,
+                            query=state.q or None,
+                            limit=state.limit,
+                            offset=offset,
+                        ),
+                    )
+                except ValueError as exc:
+                    error = str(exc)
 
-        if diff is None and not primary_missing:
-            try:
+            if diff is None:
                 diff = await runtime.cache.run_cached(
                     _cache_key(
                         runtime,
@@ -1143,40 +1139,25 @@ class PageController(Controller):
                         offset=0,
                     ),
                 )
-            except KeyError:
-                primary_missing = True
-
-        if primary_missing:
+        else:
             other_locale: Locale = "EN" if state.locale == "CHS" else "CHS"
-            try:
-                other_diff_resp = await runtime.cache.run_cached(
-                    _cache_key(
-                        runtime,
-                        "excel_diff_counts",
-                        (norm_name, state.channel, other_locale),
-                    ),
-                    lambda: excel.get_diff(
-                        norm_name,
-                        channel=state.channel,
-                        locale=other_locale,
-                        limit=0,
-                    ),
-                )
-                counterpart_diff = other_diff_resp.counts
-            except KeyError:
-                counterpart_diff = None
-            if file_meta is None and counterpart_diff is None:
-                raise NotFoundException(
-                    f"Excel file not found: {norm_name!r} (channel={state.channel})"
-                )
+            other_meta = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "excel_file_meta",
+                    (norm_name, state.channel, other_locale),
+                ),
+                lambda: excel.get_file(
+                    norm_name,
+                    channel=state.channel,
+                    locale=other_locale,
+                    start_line=1,
+                    limit=0,
+                ),
+            )
+            counterpart_diff = other_meta.diff
 
-        resolved_name = (
-            diff.filename
-            if diff is not None
-            else file_meta.filename
-            if file_meta is not None
-            else norm_name
-        )
+        resolved_name = file_meta.filename
         set_page_meta(
             request,
             title=f"{resolved_name} Diff — Excel — {DEFAULT_SITE_TITLE}",
@@ -1191,7 +1172,6 @@ class PageController(Controller):
                 versions=runtime.versions,
                 filename=resolved_name,
                 state=state,
-                patch_summary=runtime.patch_summary(state.channel),
                 diff=diff,
                 file_meta=file_meta,
                 counterpart_diff=counterpart_diff,

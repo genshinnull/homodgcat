@@ -19,7 +19,6 @@
     versions,
     filename,
     state: queryState,
-    patch_summary,
     records_data,
     file_data,
     error,
@@ -34,10 +33,10 @@
   const t = $derived(getMessages(uiLang));
 
   const firstSeen = $derived(records_data?.first_seen ?? file_data?.first_seen ?? null);
-  const totalLines = $derived(records_data?.total_lines ?? file_data?.total_lines ?? null);
-  const recordCount = $derived(records_data?.total_records ?? file_data?.record_count ?? null);
-  const hashCount = $derived(records_data?.hash_count ?? file_data?.hash_count ?? null);
-  const byteSize = $derived(records_data?.byte_size ?? file_data?.byte_size ?? null);
+  const totalLines = $derived(records_data?.total_lines ?? file_data?.total_lines ?? 0);
+  const recordCount = $derived(records_data?.total_records ?? file_data?.record_count ?? 0);
+  const hashCount = $derived(records_data?.hash_count ?? file_data?.hash_count ?? 0);
+  const byteSize = $derived(records_data?.byte_size ?? file_data?.byte_size ?? 0);
   const diffCounts = $derived(records_data?.diff ?? file_data?.diff ?? null);
 
   const activeHighlightLine = $derived(
@@ -159,9 +158,7 @@
       secondaryLocale={queryState.secondary_locale}
       supportedLocales={supported_locales}
       shortSha={bundle.short_sha}
-      patchSummary={patch_summary}
-      activeTab={queryState.view === "json" ? "json" : "records"}
-      fileExists={true}
+      activeTab={queryState.view}
       {firstSeen}
       {totalLines}
       {recordCount}

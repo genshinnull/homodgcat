@@ -591,9 +591,8 @@ def _large_excel(tmp_path_factory: pytest.TempPathFactory) -> Generator[_LargeEx
         )
         for f, kind, a, r, m in (
             ("ZAddedExcel", "added", 2, 0, 0),
-            ("BRemovedExcel", "removed", 0, 3, 0),
             ("ZModifiedExcel", "modified", 0, 0, 1),
-            ("AModifiedExcel", "modified", 0, 0, 4),
+            ("AModifiedExcel", "modified", 0, 3, 4),
         )
     ]
     out = fx.shared_fixture_dir(
@@ -1943,7 +1942,6 @@ def test_excel_changelog_sorts_by_change_kind_and_filters_entries(
     assert cl_all.summary == qm.ExcelChangelogSummary(
         added_files=1,
         modified_files=2,
-        removed_files=1,
         added_records=2,
         modified_records=5,
         removed_records=3,
@@ -1952,14 +1950,19 @@ def test_excel_changelog_sorts_by_change_kind_and_filters_entries(
         ("modified", "AModifiedExcel"),
         ("modified", "ZModifiedExcel"),
         ("added", "ZAddedExcel"),
-        ("removed", "BRemovedExcel"),
     ]
     cl_add = excel_svc.changelog(change_kind="added")
     assert cl_add.summary == cl_all.summary
     assert [e.filename for e in cl_add.entries] == ["ZAddedExcel"]
-    assert [e.filename for e in excel_svc.changelog(change_kind="removed").entries] == [
-        "BRemovedExcel"
+    assert [e.filename for e in excel_svc.changelog(change_kind="modified").entries] == [
+        "AModifiedExcel",
+        "ZModifiedExcel",
     ]
+    fx.assert_raises(
+        ValueError,
+        excel_svc.changelog,
+        change_kind=cast("qm.ChangeKind", "removed".lower()),
+    )
 
 
 def test_msgspec_wire_format_for_dialogue_changelog_and_excel_diff_fields() -> None:
@@ -2247,6 +2250,14 @@ def test_excel_get_diff_hydrates_secondary_locale_branches(tmp_path: Path) -> No
         assert rec_by_id["3"]["note"].secondary is None
         assert rec_by_id["4"]["name"].secondary == qm.RemovedExcelFieldSecondary(text="Removed EN")
         assert rec_by_id["4"]["note"].secondary is None
+
+        removed_only = s.excel.get_diff(
+            "SecondaryBranchExcel", locale="CHS", change_kind="removed", secondary_locale="EN"
+        )
+        assert [(r.record_id, r.change_kind) for r in removed_only.records] == [("4", "removed")]
+        assert removed_only.records[0].fields[0].secondary == qm.RemovedExcelFieldSecondary(
+            text="Removed EN"
+        )
 
         no_sec = s.excel.get_diff("NoSecBlobExcel", locale="CHS", secondary_locale="EN")
         assert [f.secondary for f in no_sec.records[0].fields] == [
@@ -3319,7 +3330,7 @@ def test_text_lookup_key_hydrates_refs_secondary_and_history(
         lambda: d.changelog(kind=bad_kind),
         lambda: d.changelog_added_speakers(quest_family=bad_fam),
         lambda: d.autocomplete_collections("风", kind=bad_kind, limit=0),
-        lambda: x.changelog(change_kind=bad_eck),
+        lambda: x.changelog(change_kind=bad_ck),
         lambda: x.get_diff("ItemExcelConfigData", change_kind=bad_eck),
     ):
         fx.assert_raises(ValueError, call)
@@ -4398,7 +4409,7 @@ def test_excel_records_search_alignment_and_filtered_diff(
         diff_name = cl.entries[0].filename
         full_diff = ex.get_diff(diff_name, channel="REL", locale="CHS", secondary_locale="EN")
         assert full_diff.total_records == len(full_diff.records)
-        assert full_diff.file_exists is (full_diff.counts.change_kind != "removed")
+        assert full_diff.counts.change_kind in ("added", "modified")
         paged_diff = ex.get_diff(diff_name, channel="REL", locale="CHS", limit=1, offset=0)
         assert paged_diff.total_records == full_diff.total_records
         assert len(paged_diff.records) == min(1, full_diff.total_records)

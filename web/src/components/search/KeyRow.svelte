@@ -17,7 +17,6 @@
     TextSearchQueryState,
   } from "@/generated/types";
   import { buildDialogueRefUrl, getPoolLabel } from "@/lib/dialogue-url.ts";
-  import { getExcelGlossaryLabel } from "@/lib/excel-glossary.ts";
   import { buildExcelRefUrl } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
@@ -50,7 +49,6 @@
     readonly id: string;
     readonly kind: "excel";
     readonly href: string;
-    readonly glossaryLabel: string | null;
     readonly label: string;
     readonly matchCount: number;
   }
@@ -156,7 +154,6 @@
           locale,
           secondaryLocale,
         }),
-        glossaryLabel: getExcelGlossaryLabel(ref.filename, uiLang),
         label: formatMessage(t.search.results.excelRefBadge, {
           filename: ref.filename,
           line: ref.first_line,
@@ -333,13 +330,9 @@
               class="size-3 shrink-0 text-muted-foreground transition-colors group-hover:text-primary"
               aria-hidden="true"
             />
-            {#if chip.glossaryLabel !== null}
-              <span class="min-w-0 font-medium break-words text-foreground">
-                {chip.glossaryLabel}
-              </span>
-              <span class="shrink-0 text-border" aria-hidden="true">|</span>
-            {/if}
-            <span lang="en" class="min-w-0 font-mono break-all">{chip.label}</span>
+            <span lang="en" class="min-w-0 font-mono font-medium break-all text-foreground"
+              >{chip.label}</span
+            >
             {#if chip.matchCount > 1}
               <span
                 lang="en"

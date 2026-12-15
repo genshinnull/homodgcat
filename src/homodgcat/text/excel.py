@@ -932,13 +932,13 @@ def _localized_row_entries(
 
 @dataclass(frozen=True, slots=True)
 class _DiffPlan:
-    change_kind: core_types.ExcelChangeKind
+    change_kind: core_types.ChangeKind
     old_rows: list[dict[str, object]]
     new_rows: list[dict[str, object]]
     new_orig_indices: list[int]
     alignment: _RowAlignment
     col_pairs: list[_ColumnPair]
-    locator: _NewLineLocator | None
+    locator: _NewLineLocator
     locale_filters: list[tuple[core_types.Locale, set[str] | None]]
 
 
@@ -1010,9 +1010,7 @@ def _build_locale_diff_row(
     ) -> excel_localize.ExcelDiffRecord:
         is_added = side == "added"
         record_line, field_lines = (
-            locator.locate(orig_idx)
-            if (is_added and locator is not None and orig_idx is not None)
-            else (None, {})
+            locator.locate(orig_idx) if (is_added and orig_idx is not None) else (None, {})
         )
         for base in {base for base, _, _, _ in entries}:
             field_counts.setdefault(base, [0, 0, 0])[0 if is_added else 2] += 1
@@ -1141,9 +1139,7 @@ def _build_locale_diff_row(
                         entries.append((slot, mod_field))
             if not touched:
                 continue
-            record_line, field_lines = (
-                locator.locate(new_orig_indices[new_idx]) if locator is not None else (None, {})
-            )
+            record_line, field_lines = locator.locate(new_orig_indices[new_idx])
             for base, bucket_idx in touched:
                 field_counts.setdefault(base, [0, 0, 0])[bucket_idx] += 1
             fields = [
@@ -1262,80 +1258,50 @@ def _same_blob_oid(
 def plan_excel_channel_diff_filenames(
     *,
     old_reader: FileReader,
-    new_reader: FileReader,
-    new_filenames: set[str],
-    new_snapshot_data: Mapping[str, ExcelSnapshotFileData] | None,
+    new_snapshot_data: Mapping[str, ExcelSnapshotFileData],
     changed_textmap_keys: Mapping[core_types.Locale, set[str]],
 ) -> list[str]:
-    old_paths = set(old_reader.list_files("ExcelBinOutput"))
-    new_paths = set(new_reader.list_files("ExcelBinOutput"))
-    snap_map = new_snapshot_data or {}
     old_git = old_reader if isinstance(old_reader, GitSnapshotReader) else None
-    candidates = [
+    return [
         filename
-        for filename in sorted(new_filenames)
+        for filename in sorted(new_snapshot_data)
         if not (
-            _same_blob_oid(old_git, snap_map, filename)
+            _same_blob_oid(old_git, new_snapshot_data, filename)
             and all(
-                snap_map[filename].ref_positions.keys().isdisjoint(changed_textmap_keys[locale])
+                new_snapshot_data[filename]
+                .ref_positions.keys()
+                .isdisjoint(changed_textmap_keys[locale])
                 for locale in core_types.LOCALES
             )
         )
     ]
-    candidates.extend(
-        filename
-        for path in sorted(old_paths)
-        if (filename := eligible_excel_name(path))
-        and filename not in new_filenames
-        and path not in new_paths
-    )
-    candidates.sort()
-    return candidates
 
 
 def _load_new_excel_state(
     filename: str,
-    new_snap: ExcelSnapshotFileData | None,
-    new_raw: bytes | None,
-    new_hashes: set[int],
+    new_snap: ExcelSnapshotFileData,
 ) -> tuple[object, set[tuple[str, ...]], bytes] | None:
-    context = f"ExcelBinOutput/{filename}.json"
-    if new_snap is not None:
-        new_bytes = excel_localize.decompress_excel_bytes(new_snap.content_zstd)
-        new_payload = core_types.decode_json_bytes(new_bytes, context=context)
-        return (
-            (new_payload, set(new_snap.hash_paths), new_bytes) if new_payload is not None else None
-        )
-    assert new_raw is not None
-    if (new_payload := core_types.decode_json_bytes(new_raw, context=context)) is None:
-        return None
-    _, new_hash_paths = scan_excel_object_refs_detailed(new_payload, new_hashes)
-    return new_payload, new_hash_paths, excel_localize.format_canonical_excel_json(new_payload)
+    new_bytes = excel_localize.decompress_excel_bytes(new_snap.content_zstd)
+    new_payload = core_types.decode_json_bytes(new_bytes, context=f"ExcelBinOutput/{filename}.json")
+    return (new_payload, set(new_snap.hash_paths), new_bytes) if new_payload is not None else None
 
 
 def build_excel_channel_diffs(
     *,
     channel: core_types.Channel,
     old_reader: FileReader,
-    new_reader: FileReader,
     old_textmaps: Mapping[core_types.Locale, Mapping[str, str]],
     new_textmaps: Mapping[core_types.Locale, Mapping[str, str]],
-    new_filenames: set[str],
-    new_snapshot_data: Mapping[str, ExcelSnapshotFileData] | None = None,
+    new_snapshot_data: Mapping[str, ExcelSnapshotFileData],
     old_valid_text_hashes: set[int] | None = None,
-    new_valid_text_hashes: set[int] | None = None,
     changed_textmap_keys: Mapping[core_types.Locale, set[str]] | None = None,
     filenames_subset: Sequence[str] | None = None,
 ) -> list[bundle_models.ExcelDiffRow]:
-    def _resolve_valid_hashes(
-        given: set[int] | None, textmaps: Mapping[core_types.Locale, Mapping[str, str]]
-    ) -> set[int]:
-        if given is not None:
-            return given
-        return build_valid_hash_ints(textmaps["CHS"].keys() | textmaps["EN"].keys())
-
-    old_hashes = _resolve_valid_hashes(old_valid_text_hashes, old_textmaps)
-    new_hashes = _resolve_valid_hashes(new_valid_text_hashes, new_textmaps)
+    old_hashes = (
+        old_valid_text_hashes
+        if old_valid_text_hashes is not None
+        else build_valid_hash_ints(old_textmaps["CHS"].keys() | old_textmaps["EN"].keys())
+    )
     changed_keys = (
         changed_textmap_keys
         if changed_textmap_keys is not None
@@ -1343,16 +1309,12 @@ def build_excel_channel_diffs(
     )
     changed_ints = {loc: build_valid_hash_ints(changed_keys[loc]) for loc in core_types.LOCALES}
     old_paths = set(old_reader.list_files("ExcelBinOutput"))
-    new_paths = set(new_reader.list_files("ExcelBinOutput"))
-    snap_map = new_snapshot_data or {}
     filenames = (
-        list(filenames_subset)
+        [name for name in filenames_subset if name in new_snapshot_data]
         if filenames_subset is not None
         else plan_excel_channel_diff_filenames(
             old_reader=old_reader,
-            new_reader=new_reader,
-            new_filenames=new_filenames,
-            new_snapshot_data=snap_map,
+            new_snapshot_data=new_snapshot_data,
             changed_textmap_keys=changed_keys,
         )
     )
@@ -1363,30 +1325,27 @@ def build_excel_channel_diffs(
     ]
 
     def _plan_single_side(
-        change_kind: core_types.ExcelChangeKind,
+        change_kind: core_types.ChangeKind,
         payload: object,
         hash_paths: set[tuple[str, ...]],
-        new_bytes: bytes | None,
+        new_bytes: bytes,
         locale_filters: list[tuple[core_types.Locale, set[str] | None]],
     ) -> _DiffPlan:
         rows, orig_indices, dict_keys, is_dod = _extract_table_rows(payload)
         id_field, id_map = _resolve_row_ids(rows, dict_keys, hash_paths)
         ordered_paths = _order_hash_paths(hash_paths, rows)
-        locator = _NewLineLocator(new_bytes, is_dod, hash_paths) if new_bytes is not None else None
-        is_added, is_removed = change_kind == "added", change_kind == "removed"
-        pairs = [] if (is_added or is_removed) else [(idx, idx) for idx in range(len(rows))]
-        alignment = _RowAlignment(
-            id_field, True, pairs, {} if is_added else id_map, {} if is_removed else id_map
-        )
-        col_pairs = [
-            (None if is_added else path, None if is_removed else path, ".".join(path))
-            for path in ordered_paths
+        locator = _NewLineLocator(new_bytes, is_dod, hash_paths)
+        is_added = change_kind == "added"
+        pairs = [] if is_added else [(idx, idx) for idx in range(len(rows))]
+        alignment = _RowAlignment(id_field, True, pairs, {} if is_added else id_map, id_map)
+        col_pairs: list[_ColumnPair] = [
+            (None if is_added else path, path, ".".join(path)) for path in ordered_paths
         ]
         return _DiffPlan(
             change_kind,
             [] if is_added else rows,
-            [] if is_removed else rows,
-            [] if is_removed else orig_indices,
+            rows,
+            orig_indices,
             alignment,
             col_pairs,
             locator,
@@ -1397,29 +1356,17 @@ def build_excel_channel_diffs(
         filename: str,
         same_oid: bool,
         old_raw: bytes | None,
-        new_snap: ExcelSnapshotFileData | None,
-        new_raw: bytes | None,
+        new_snap: ExcelSnapshotFileData,
     ) -> _DiffPlan | None:
         if not same_oid and old_raw is None:
-            loaded = _load_new_excel_state(filename, new_snap, new_raw, new_hashes)
+            loaded = _load_new_excel_state(filename, new_snap)
             return (
                 _plan_single_side("added", *loaded, default_filters)
                 if loaded and loaded[1]
                 else None
             )
-        if new_snap is None and new_raw is None:
-            assert old_raw is not None
-            old_payload = core_types.decode_json_bytes(
-                old_raw, context=f"ExcelBinOutput/{filename}.json"
-            )
-            if old_payload is None or not (
-                old_hash_paths := scan_excel_object_refs_detailed(old_payload, old_hashes)[1]
-            ):
-                return None
-            return _plan_single_side("removed", old_payload, old_hash_paths, None, default_filters)
-        if new_snap is not None and (
-            same_oid
-            or (old_raw is not None and excel_localize.sha256_hex(old_raw) == new_snap.raw_sha256)
+        if same_oid or (
+            old_raw is not None and excel_localize.sha256_hex(old_raw) == new_snap.raw_sha256
         ):
             changed_filters: list[tuple[core_types.Locale, set[str] | None]] = []
             line_hashes: list[tuple[int, str]] | None = None
@@ -1433,25 +1380,19 @@ def build_excel_channel_diffs(
                     text_key for _, text_key in line_hashes if text_key in changed_set
                 }:
                     changed_filters.append((loc, matched_keys))
-            if (
-                not changed_filters
-                or (loaded := _load_new_excel_state(filename, new_snap, None, new_hashes)) is None
-            ):
+            if not changed_filters or (loaded := _load_new_excel_state(filename, new_snap)) is None:
                 return None
             return _plan_single_side("modified", *loaded, changed_filters)
         assert old_raw is not None
         old_payload = core_types.decode_json_bytes(
             old_raw, context=f"ExcelBinOutput/{filename}.json"
         )
-        if (
-            old_payload is None
-            or (loaded := _load_new_excel_state(filename, new_snap, new_raw, new_hashes)) is None
-        ):
+        if old_payload is None or (loaded := _load_new_excel_state(filename, new_snap)) is None:
             return None
         new_payload, new_hash_paths, new_bytes = loaded
-        _, old_hash_paths = scan_excel_object_refs_detailed(old_payload, old_hashes)
-        if not old_hash_paths and not new_hash_paths:
+        if not new_hash_paths:
             return None
+        _, old_hash_paths = scan_excel_object_refs_detailed(old_payload, old_hashes)
         old_rows, _, old_dict_keys, old_is_dod = _extract_table_rows(old_payload)
         new_rows, new_orig_indices, new_dict_keys, new_is_dod = _extract_table_rows(new_payload)
         if old_is_dod and new_is_dod and old_dict_keys is not None and new_dict_keys is not None:
@@ -1503,20 +1444,16 @@ def build_excel_channel_diffs(
     rows: list[bundle_models.ExcelDiffRow] = []
     for start in range(0, len(filenames), _BATCH_SIZE):
         batch = filenames[start : start + _BATCH_SIZE]
-        same_oids = {name for name in batch if _same_blob_oid(old_git, snap_map, name)}
+        same_oids = {name for name in batch if _same_blob_oid(old_git, new_snapshot_data, name)}
         old_raws = _read_excel_files(
             old_reader, [name for name in batch if name not in same_oids], old_paths
-        )
-        new_raws = _read_excel_files(
-            new_reader, [name for name in batch if name not in snap_map], new_paths
         )
         for filename in batch:
             same_oid = filename in same_oids
             old_raw = None if same_oid else old_raws.get(filename)
-            new_snap, new_raw = snap_map.get(filename), new_raws.get(filename)
-            if not same_oid and old_raw is None and new_snap is None and new_raw is None:
-                continue
-            if (plan := _plan_file_diff(filename, same_oid, old_raw, new_snap, new_raw)) is None:
+            if (
+                plan := _plan_file_diff(filename, same_oid, old_raw, new_snapshot_data[filename])
+            ) is None:
                 continue
             for locale, key_filter in plan.locale_filters:
                 locale_changed_ints = (

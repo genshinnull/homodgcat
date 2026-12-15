@@ -63,14 +63,8 @@
             : "EN",
   );
 
-  const excelChsTotal = $derived(
-    patch_summary.excel_added_chs +
-      patch_summary.excel_modified_chs +
-      patch_summary.excel_removed_chs,
-  );
-  const excelEnTotal = $derived(
-    patch_summary.excel_added_en + patch_summary.excel_modified_en + patch_summary.excel_removed_en,
-  );
+  const excelChsTotal = $derived(patch_summary.excel_added_chs + patch_summary.excel_modified_chs);
+  const excelEnTotal = $derived(patch_summary.excel_added_en + patch_summary.excel_modified_en);
   const excelTabTotal = $derived(displayLocale === "EN" ? excelEnTotal : excelChsTotal);
 
   const textTabTotal = $derived(

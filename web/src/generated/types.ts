@@ -507,7 +507,7 @@ export interface ExactTerm {
 
 export interface ExcelChangelogEntry {
   filename: string;
-  change_kind: "added" | "modified" | "removed";
+  change_kind: "added" | "modified";
   added_records: number;
   removed_records: number;
   modified_records: number;
@@ -530,14 +530,13 @@ export interface ExcelChangelogResponse {
 export interface ExcelChangelogSummary {
   added_files?: number;
   modified_files?: number;
-  removed_files?: number;
   added_records?: number;
   modified_records?: number;
   removed_records?: number;
 }
 
 export interface ExcelDiffCounts {
-  change_kind: "added" | "modified" | "removed";
+  change_kind: "added" | "modified";
   added_records: number;
   removed_records: number;
   modified_records: number;
@@ -549,9 +548,8 @@ export interface ExcelDiffPageProps {
   versions: VersionOption[];
   filename: string;
   state: ExcelDiffQueryState;
-  patch_summary: PatchSummary;
   diff: ExcelDiffResponse | null;
-  file_meta: ExcelFileResponse | null;
+  file_meta: ExcelFileResponse;
   counterpart_diff: ExcelDiffCounts | null;
   error: string | null;
 }
@@ -582,7 +580,6 @@ export interface ExcelDiffResponse {
   from_version: string | null;
   to_version: string | null;
   first_seen?: string | null;
-  file_exists?: boolean;
   counts: ExcelDiffCounts;
   id_field: string | null;
   total_records?: number;
@@ -615,7 +612,6 @@ export interface ExcelFilePageProps {
   versions: VersionOption[];
   filename: string;
   state: ExcelFileQueryState;
-  patch_summary: PatchSummary;
   records_data: ExcelRecordsResponse | null;
   file_data: ExcelFileResponse | null;
   error: string | null;
@@ -672,7 +668,6 @@ export interface ExcelIndexPageProps {
   supported_locales: ("CHS" | "EN")[];
   versions: VersionOption[];
   state: ExcelIndexQueryState;
-  patch_summary: PatchSummary;
   data: ExcelFileListResponse;
 }
 
@@ -712,7 +707,7 @@ export interface ExcelRecordView {
   start_line: number;
   end_line: number;
   other_field_count?: number;
-  change_kind?: "added" | "modified" | "removed" | null;
+  change_kind?: "added" | "modified" | null;
   text_fields?: ExcelRecordTextField[];
   matched_raw_lines?: ExcelRecordMatchedLine[];
   raw_json?: string;
@@ -845,10 +840,8 @@ export interface PatchSummary {
   to_version: string | null;
   excel_added_chs: number;
   excel_modified_chs: number;
-  excel_removed_chs: number;
   excel_added_en: number;
   excel_modified_en: number;
-  excel_removed_en: number;
   text_added_chs: number;
   text_modified_chs: number;
   text_added_en: number;

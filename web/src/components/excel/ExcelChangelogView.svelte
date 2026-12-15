@@ -11,22 +11,14 @@
     ExcelChangelogQueryState,
     ExcelChangelogResponse,
   } from "@/generated/types";
-  import {
-    getExcelGlossaryLabel,
-    matchesExcelDirectoryQuery,
-    splitExcelFilename,
-  } from "@/lib/excel-glossary.ts";
-  import {
-    buildExcelChangelogUrl,
-    buildExcelDiffUrl,
-    buildExcelFileUrl,
-    type ExcelChangeKind,
-  } from "@/lib/excel-url.ts";
+  import { matchesExcelFilenameQuery, splitExcelFilename } from "@/lib/excel-format.ts";
+  import { buildExcelChangelogUrl, buildExcelDiffUrl, buildExcelFileUrl } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { buildTextSearchUrl, createDefaultSearchState, type Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   type ChangelogSortKey = "total" | "modified" | "alpha";
+  type TableChangeKind = ExcelChangelogEntry["change_kind"];
 
   interface Props {
     supportedLocales: readonly Locale[];
@@ -37,7 +29,7 @@
   let { supportedLocales, state: queryState, changelog }: Props = $props();
 
   let filterText = $state("");
-  let kindFilter = $derived.by<"all" | ExcelChangeKind>(() => {
+  let kindFilter = $derived.by<"all" | TableChangeKind>(() => {
     void queryState.channel;
     void queryState.locale;
     return "all";
@@ -49,13 +41,10 @@
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
   const allEntries = $derived(changelog.entries ?? []);
   const summary = $derived(changelog.summary);
-  const totalTables = $derived(
-    (summary.added_files ?? 0) + (summary.modified_files ?? 0) + (summary.removed_files ?? 0),
-  );
-  const effectiveKindFilter = $derived.by<"all" | ExcelChangeKind>(() => {
+  const totalTables = $derived((summary.added_files ?? 0) + (summary.modified_files ?? 0));
+  const effectiveKindFilter = $derived.by<"all" | TableChangeKind>(() => {
     if (kindFilter === "added" && (summary.added_files ?? 0) === 0) return "all";
     if (kindFilter === "modified" && (summary.modified_files ?? 0) === 0) return "all";
-    if (kindFilter === "removed" && (summary.removed_files ?? 0) === 0) return "all";
     return kindFilter;
   });
 
@@ -86,7 +75,7 @@
       if (effectiveKindFilter !== "all" && entry.change_kind !== effectiveKindFilter) {
         return false;
       }
-      if (query.length > 0 && !matchesExcelDirectoryQuery(entry.filename, query)) {
+      if (query.length > 0 && !matchesExcelFilenameQuery(entry.filename, query)) {
         return false;
       }
       return true;
@@ -96,7 +85,6 @@
 
   const addedEntries = $derived(filteredEntries.filter((e) => e.change_kind === "added"));
   const modifiedEntries = $derived(filteredEntries.filter((e) => e.change_kind === "modified"));
-  const removedEntries = $derived(filteredEntries.filter((e) => e.change_kind === "removed"));
 
   function formatCount(value: number): string {
     return numberFormatter.format(value);
@@ -126,7 +114,7 @@
   sectionId: string,
   heading: string,
   rows: readonly ExcelChangelogEntry[],
-  badgeVariant: ExcelChangeKind,
+  badgeVariant: TableChangeKind,
 )}
   <section aria-labelledby={sectionId} class="flex flex-col gap-2">
     <div class="flex items-center gap-2">
@@ -136,11 +124,7 @@
       <span
         class={cn(
           "inline-flex size-2 rounded-full",
-          badgeVariant === "added"
-            ? "bg-diff-add-foreground"
-            : badgeVariant === "removed"
-              ? "bg-diff-del-foreground"
-              : "bg-diff-mod-foreground",
+          badgeVariant === "added" ? "bg-diff-add-foreground" : "bg-diff-mod-foreground",
         )}
         aria-hidden="true"
       ></span>
@@ -169,7 +153,6 @@
         <tbody class="divide-y divide-border-subtle">
           {#each rows as entry, idx (entry.filename)}
             {@const [stem, suffix] = splitExcelFilename(entry.filename)}
-            {@const subtitle = getExcelGlossaryLabel(entry.filename, uiLang)}
             {@const diffHref = buildExcelDiffUrl(entry.filename, {
               channel: queryState.channel,
               locale: queryState.locale,
@@ -188,16 +171,12 @@
                 <Link
                   href={diffHref}
                   prefetch
-                  class="group flex flex-col gap-0.5 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  class="group font-mono text-sm font-medium focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 >
-                  <span lang="en" class="font-mono text-sm font-medium group-hover:text-primary">
-                    <span class="text-foreground group-hover:text-primary">{stem}</span
-                    >{#if suffix}<span class="font-normal text-muted-foreground">{suffix}</span
-                      >{/if}
-                  </span>
-                  {#if subtitle !== null}
-                    <span class="text-xs text-muted-foreground">{subtitle}</span>
-                  {/if}
+                  <span lang="en" class="text-foreground group-hover:text-primary">{stem}</span
+                  >{#if suffix}<span lang="en" class="font-normal text-muted-foreground"
+                      >{suffix}</span
+                    >{/if}
                 </Link>
               </td>
               <td class="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
@@ -236,23 +215,21 @@
                   >
                     {t.excel.changelog.viewDiff}
                   </Link>
-                  {#if entry.change_kind !== "removed"}
-                    <Link
-                      href={fileHref}
-                      prefetch
-                      class="inline-flex h-7 items-center rounded-md border border-border-subtle bg-card px-2 text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                    >
-                      {t.excel.changelog.browseFile}
-                    </Link>
-                    <Link
-                      href={buildTextChangelogHref(entry.filename)}
-                      prefetch
-                      class="inline-flex h-7 items-center gap-0.5 rounded-md border border-border-subtle bg-card px-2 text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                    >
-                      <span>{t.excel.changelog.textChangelogLink}</span>
-                      <ArrowUpRight class="size-3" aria-hidden="true" />
-                    </Link>
-                  {/if}
+                  <Link
+                    href={fileHref}
+                    prefetch
+                    class="inline-flex h-7 items-center rounded-md border border-border-subtle bg-card px-2 text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  >
+                    {t.excel.changelog.browseFile}
+                  </Link>
+                  <Link
+                    href={buildTextChangelogHref(entry.filename)}
+                    prefetch
+                    class="inline-flex h-7 items-center gap-0.5 rounded-md border border-border-subtle bg-card px-2 text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  >
+                    <span>{t.excel.changelog.textChangelogLink}</span>
+                    <ArrowUpRight class="size-3" aria-hidden="true" />
+                  </Link>
                 </div>
               </td>
             </tr>
@@ -311,7 +288,6 @@
         {formatMessage(t.excel.changelog.kpiTableBreakdown, {
           added: formatCount(summary.added_files ?? 0),
           modified: formatCount(summary.modified_files ?? 0),
-          removed: formatCount(summary.removed_files ?? 0),
         })}
       </span>
     </div>
@@ -434,26 +410,6 @@
               })}
             </button>
           {/if}
-
-          {#if (summary.removed_files ?? 0) > 0}
-            <button
-              type="button"
-              aria-pressed={effectiveKindFilter === "removed"}
-              onclick={() => {
-                kindFilter = "removed";
-              }}
-              class={cn(
-                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                effectiveKindFilter === "removed"
-                  ? "border-diff-del-border bg-diff-del font-semibold text-diff-del-foreground"
-                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-              )}
-            >
-              {formatMessage(t.excel.changelog.kindRemoved, {
-                count: formatCount(summary.removed_files ?? 0),
-              })}
-            </button>
-          {/if}
         </div>
 
         <div class="relative inline-flex items-center">
@@ -511,17 +467,6 @@
             }),
             modifiedEntries,
             "modified",
-          )}
-        {/if}
-
-        {#if removedEntries.length > 0}
-          {@render sectionTable(
-            "excel-cl-removed-heading",
-            formatMessage(t.excel.changelog.sectionRemoved, {
-              count: formatCount(removedEntries.length),
-            }),
-            removedEntries,
-            "removed",
           )}
         {/if}
       </div>

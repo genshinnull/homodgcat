@@ -140,7 +140,7 @@ class ExcelDiffRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     channel: core_types.Channel
     locale: core_types.Locale
     filename: str
-    change_kind: core_types.ExcelChangeKind
+    change_kind: core_types.ChangeKind
     added_records: int = 0
     removed_records: int = 0
     modified_records: int = 0

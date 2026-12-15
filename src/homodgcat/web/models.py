@@ -140,10 +140,8 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     to_version: str | None
     excel_added_chs: int
     excel_modified_chs: int
-    excel_removed_chs: int
     excel_added_en: int
     excel_modified_en: int
-    excel_removed_en: int
     text_added_chs: int
     text_modified_chs: int
     text_added_en: int
@@ -178,18 +176,17 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
                     modified += mod_pair.groups
             return added, modified
 
-        def _excel_totals(locale: Locale) -> tuple[int, int, int]:
+        def _excel_totals(locale: Locale) -> tuple[int, int]:
             per_kind = (counts.excel_changelogs or {}).get(channel, {}).get(locale, {})
             return (
                 per_kind.get("added", 0),
                 per_kind.get("modified", 0),
-                per_kind.get("removed", 0),
             )
 
         text_added_chs, text_modified_chs = _text_totals("CHS")
         text_added_en, text_modified_en = _text_totals("EN")
-        excel_added_chs, excel_modified_chs, excel_removed_chs = _excel_totals("CHS")
-        excel_added_en, excel_modified_en, excel_removed_en = _excel_totals("EN")
+        excel_added_chs, excel_modified_chs = _excel_totals("CHS")
+        excel_added_en, excel_modified_en = _excel_totals("EN")
         dialogue = counts.dialogue if channel == "REL" else None
         cl_counts = dialogue_cl_counts if dialogue is not None else None
         raw_colls = dialogue.changelog_collections if dialogue is not None else None
@@ -200,10 +197,8 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
             to_version=to_version,
             excel_added_chs=excel_added_chs,
             excel_modified_chs=excel_modified_chs,
-            excel_removed_chs=excel_removed_chs,
             excel_added_en=excel_added_en,
             excel_modified_en=excel_modified_en,
-            excel_removed_en=excel_removed_en,
             text_added_chs=text_added_chs,
             text_modified_chs=text_modified_chs,
             text_added_en=text_added_en,
@@ -476,7 +471,6 @@ class ExcelIndexPageProps(msgspec.Struct, frozen=True, kw_only=True):
     supported_locales: list[Locale]
     versions: list[VersionOption]
     state: ExcelIndexQueryState
-    patch_summary: PatchSummary
     data: ExcelFileListResponse
 
 
@@ -500,7 +494,6 @@ class ExcelFilePageProps(msgspec.Struct, frozen=True, kw_only=True):
     versions: list[VersionOption]
     filename: str
     state: ExcelFileQueryState
-    patch_summary: PatchSummary
     records_data: ExcelRecordsResponse | None
     file_data: ExcelFileResponse | None
     error: str | None
@@ -523,9 +516,8 @@ class ExcelDiffPageProps(msgspec.Struct, frozen=True, kw_only=True):
     versions: list[VersionOption]
     filename: str
     state: ExcelDiffQueryState
-    patch_summary: PatchSummary
     diff: ExcelDiffResponse | None
-    file_meta: ExcelFileResponse | None
+    file_meta: ExcelFileResponse
     counterpart_diff: ExcelDiffCounts | None
     error: str | None
 

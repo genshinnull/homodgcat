@@ -14,11 +14,10 @@
   import type { ExcelFileSummary, ExcelIndexPageProps } from "@/generated/types";
   import {
     formatByteSize,
-    getExcelGlossaryLabel,
-    matchesExcelDirectoryQuery,
+    matchesExcelFilenameQuery,
     splitExcelFilename,
     versionSortKey,
-  } from "@/lib/excel-glossary.ts";
+  } from "@/lib/excel-format.ts";
   import { buildExcelDiffUrl, buildExcelFileUrl, buildExcelIndexUrl } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
@@ -35,13 +34,7 @@
 
   const INITIAL_VISIBLE_LIMIT = 100;
 
-  let {
-    bundle,
-    supported_locales,
-    state: queryState,
-    patch_summary,
-    data,
-  }: ExcelIndexPageProps = $props();
+  let { bundle, supported_locales, state: queryState, data }: ExcelIndexPageProps = $props();
 
   let searchInput = $derived(queryState.q);
   let activePill = $derived.by<DirectoryFilterPill>(() => {
@@ -61,7 +54,9 @@
   const t = $derived(getMessages(uiLang));
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
   const files = $derived(data.files ?? []);
-  const toVersion = $derived(patch_summary.to_version);
+  const toVersion = $derived(
+    queryState.channel === "BETA" ? bundle.latest_beta : bundle.latest_rel,
+  );
 
   const changedCount = $derived(
     files.filter((f) => f.diff !== null && f.diff !== undefined).length,
@@ -159,7 +154,7 @@
       if (effectivePill === "betaOnly" && !(file.in_beta && !file.in_rel)) {
         return false;
       }
-      if (q.length > 0 && !matchesExcelDirectoryQuery(file.filename, q)) {
+      if (q.length > 0 && !matchesExcelFilenameQuery(file.filename, q)) {
         return false;
       }
       return true;
@@ -181,7 +176,6 @@
   }
 
   function handleChannelSwitch(nextChannel: Channel): void {
-    activePill = "all";
     router.get(
       buildExcelIndexUrl({
         channel: nextChannel,
@@ -316,82 +310,80 @@
           {/if}
         </search>
 
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label={t.excel.directory.filterGroupLabel}
-            class="flex flex-wrap items-center gap-1"
+        <div
+          role="group"
+          aria-label={t.excel.directory.filterGroupLabel}
+          class="flex shrink-0 flex-wrap items-center gap-1"
+        >
+          <button
+            type="button"
+            aria-pressed={effectivePill === "all"}
+            onclick={() => {
+              activePill = "all";
+            }}
+            class={cn(
+              "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              effectivePill === "all"
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+            )}
           >
+            {t.excel.directory.filterAll}
+          </button>
+
+          {#if toVersion !== null && changedCount > 0}
             <button
               type="button"
-              aria-pressed={effectivePill === "all"}
+              aria-pressed={effectivePill === "changed"}
               onclick={() => {
-                activePill = "all";
+                activePill = "changed";
               }}
               class={cn(
                 "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                effectivePill === "all"
-                  ? "border-primary bg-primary text-primary-foreground"
+                effectivePill === "changed"
+                  ? "border-diff-mod-border bg-diff-mod font-semibold text-diff-mod-foreground"
                   : "border-border bg-surface-subtle text-foreground hover:bg-muted",
               )}
             >
-              {t.excel.directory.filterAll}
+              {formatMessage(t.excel.directory.filterChanged, { to: toVersion })}
             </button>
+          {/if}
 
-            {#if toVersion !== null && changedCount > 0}
-              <button
-                type="button"
-                aria-pressed={effectivePill === "changed"}
-                onclick={() => {
-                  activePill = "changed";
-                }}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                  effectivePill === "changed"
-                    ? "border-diff-mod-border bg-diff-mod font-semibold text-diff-mod-foreground"
-                    : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-                )}
-              >
-                {formatMessage(t.excel.directory.filterChanged, { to: toVersion })}
-              </button>
-            {/if}
+          {#if toVersion !== null && newCount > 0}
+            <button
+              type="button"
+              aria-pressed={effectivePill === "new"}
+              onclick={() => {
+                activePill = "new";
+              }}
+              class={cn(
+                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                effectivePill === "new"
+                  ? "border-diff-add-border bg-diff-add font-semibold text-diff-add-foreground"
+                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+              )}
+            >
+              {formatMessage(t.excel.directory.filterNew, { to: toVersion })}
+            </button>
+          {/if}
 
-            {#if toVersion !== null && newCount > 0}
-              <button
-                type="button"
-                aria-pressed={effectivePill === "new"}
-                onclick={() => {
-                  activePill = "new";
-                }}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                  effectivePill === "new"
-                    ? "border-diff-add-border bg-diff-add font-semibold text-diff-add-foreground"
-                    : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-                )}
-              >
-                {formatMessage(t.excel.directory.filterNew, { to: toVersion })}
-              </button>
-            {/if}
-
-            {#if queryState.channel === "BETA" && betaOnlyCount > 0}
-              <button
-                type="button"
-                aria-pressed={effectivePill === "betaOnly"}
-                onclick={() => {
-                  activePill = "betaOnly";
-                }}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                  effectivePill === "betaOnly"
-                    ? "border-beta-channel-border bg-beta-channel font-semibold text-beta-channel-foreground"
-                    : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-                )}
-              >
-                {t.excel.directory.filterBetaOnly}
-              </button>
-            {/if}
-          </div>
+          {#if queryState.channel === "BETA" && betaOnlyCount > 0}
+            <button
+              type="button"
+              aria-pressed={effectivePill === "betaOnly"}
+              onclick={() => {
+                activePill = "betaOnly";
+              }}
+              class={cn(
+                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                effectivePill === "betaOnly"
+                  ? "border-beta-channel-border bg-beta-channel font-semibold text-beta-channel-foreground"
+                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+              )}
+            >
+              {t.excel.directory.filterBetaOnly}
+            </button>
+          {/if}
         </div>
       </div>
 
@@ -575,7 +567,6 @@
           <tbody class="divide-y divide-border-subtle">
             {#each visibleFiles as file, idx (file.filename)}
               {@const [stem, suffix] = splitExcelFilename(file.filename)}
-              {@const subtitle = getExcelGlossaryLabel(file.filename, uiLang)}
               {@const fileHref = buildExcelFileUrl(file.filename, {
                 channel: queryState.channel,
                 locale: queryState.locale,
@@ -591,36 +582,30 @@
                 )}
               >
                 <td class="px-4 py-2.5">
-                  <div class="flex min-w-0 flex-col gap-0.5">
-                    <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-                      <Link
-                        href={fileHref}
-                        prefetch
-                        class="group min-w-0 font-mono text-sm font-medium break-all focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <Link
+                      href={fileHref}
+                      prefetch
+                      class="group min-w-0 font-mono text-sm font-medium break-all focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    >
+                      <span lang="en" class="text-foreground group-hover:text-primary">{stem}</span
+                      >{#if suffix}<span lang="en" class="font-normal text-muted-foreground"
+                          >{suffix}</span
+                        >{/if}
+                    </Link>
+                    {#if file.diff?.change_kind === "added"}
+                      <span
+                        class="inline-flex shrink-0 items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px text-[10px] font-medium text-diff-add-foreground"
                       >
-                        <span lang="en" class="text-foreground group-hover:text-primary"
-                          >{stem}</span
-                        >{#if suffix}<span lang="en" class="font-normal text-muted-foreground"
-                            >{suffix}</span
-                          >{/if}
-                      </Link>
-                      {#if file.diff?.change_kind === "added"}
-                        <span
-                          class="inline-flex shrink-0 items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px text-[10px] font-medium text-diff-add-foreground"
-                        >
-                          {t.excel.directory.newTableBadge}
-                        </span>
-                      {/if}
-                      {#if file.in_beta && !file.in_rel}
-                        <span
-                          class="inline-flex shrink-0 items-center rounded-full border border-beta-channel-border bg-beta-channel px-1.5 py-px text-[10px] font-medium text-beta-channel-foreground"
-                        >
-                          {t.excel.directory.betaOnlyBadge}
-                        </span>
-                      {/if}
-                    </div>
-                    {#if subtitle !== null}
-                      <span class="text-xs break-words text-muted-foreground">{subtitle}</span>
+                        {t.excel.directory.newTableBadge}
+                      </span>
+                    {/if}
+                    {#if file.in_beta && !file.in_rel}
+                      <span
+                        class="inline-flex shrink-0 items-center rounded-full border border-beta-channel-border bg-beta-channel px-1.5 py-px text-[10px] font-medium text-beta-channel-foreground"
+                      >
+                        {t.excel.directory.betaOnlyBadge}
+                      </span>
                     {/if}
                   </div>
                 </td>

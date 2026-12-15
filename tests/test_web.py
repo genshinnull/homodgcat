@@ -181,6 +181,10 @@ async def test_home_inertia_json_and_html_shell(
         assert "dialogue_lines" not in props["archive_stats"]
         assert props["patch_summary"]["channel"] == "REL"
         assert props["patch_summary"]["to_version"] == manifest.latest_rel
+        assert "excel_removed_chs" not in props["patch_summary"]
+        assert "excel_removed_en" not in props["patch_summary"]
+        assert props["patch_summary"]["excel_added_chs"] >= 0
+        assert props["patch_summary"]["excel_modified_chs"] >= 0
 
         beta_home = await client.get("/?channel=BETA", headers={"X-Inertia": "true"})
         assert beta_home.status_code == 200
@@ -1706,6 +1710,10 @@ def test_excel_codecs_validation() -> None:
     assert diff_state.page == 2
     assert diff_state.limit == 25
 
+    removed_diff_state, removed_diff_err = decode_excel_diff({"kind": "removed"}, has_beta=True)
+    assert removed_diff_err is None
+    assert removed_diff_state.kind == "removed"
+
     _, bad_kind_err = decode_excel_diff({"kind": "bogus"}, has_beta=True)
     assert bad_kind_err is not None
 
@@ -1727,6 +1735,7 @@ async def test_excel_pages_and_changelog(
         assert idx_resp.headers.get("x-robots-tag") == "noindex, nofollow"
         idx_body = idx_resp.json()
         assert idx_body["component"] == "ExcelIndex"
+        assert "patch_summary" not in idx_body["props"]
         files = idx_body["props"]["data"]["files"]
         assert len(files) >= 1
         sample_file = files[0]["filename"]
@@ -1753,6 +1762,7 @@ async def test_excel_pages_and_changelog(
         assert rec_body["component"] == "ExcelFile"
         rec_props = rec_body["props"]
         assert rec_props["filename"] == sample_file
+        assert "patch_summary" not in rec_props
         assert rec_props["records_data"] is not None
         assert rec_props["file_data"] is None
         assert rec_props["error"] is None
@@ -1765,6 +1775,7 @@ async def test_excel_pages_and_changelog(
         )
         assert json_resp.status_code == 200
         json_props = json_resp.json()["props"]
+        assert "patch_summary" not in json_props
         assert json_props["file_data"] is not None
         assert json_props["records_data"] is None
         assert json_props["file_data"]["highlight_line"] == 2
@@ -1822,8 +1833,12 @@ async def test_excel_pages_and_changelog(
         assert cl_props["active_tab"] == "excel"
         assert cl_props["excel_state"]["locale"] == "CHS"
         assert cl_props["excel_changelog"] is not None
+        cl_summary = cl_props["excel_changelog"]["summary"]
+        assert "removed_files" not in cl_summary
+        assert cl_summary["added_files"] >= 0 and cl_summary["modified_files"] >= 0
         entries = cl_props["excel_changelog"]["entries"]
         assert entries
+        assert all(e["change_kind"] in {"added", "modified"} for e in entries)
 
         diff_file = entries[0]["filename"]
         diff_resp = await client.get(
@@ -1833,7 +1848,12 @@ async def test_excel_pages_and_changelog(
         )
         assert diff_resp.status_code == 200
         diff_props = diff_resp.json()["props"]
+        assert "patch_summary" not in diff_props
         assert diff_props["diff"] is not None
+        assert "file_exists" not in diff_props["diff"]
+        assert diff_props["file_meta"]["filename"] == diff_file
+        assert diff_props["file_meta"]["diff"] == diff_props["diff"]["counts"]
+        assert diff_props["counterpart_diff"] is None
         assert diff_props["diff"]["secondary_locale"] == "EN"
         assert diff_props["error"] is None
 
@@ -1847,23 +1867,37 @@ async def test_excel_pages_and_changelog(
         assert bad_kind_props["error"] is not None
         assert bad_kind_props["diff"] is not None
 
-        unchanged_file = next((f["filename"] for f in files if f["diff"] is None), None)
-        if unchanged_file is not None:
-            empty_diff_resp = await client.get(
-                f"/excel/{unchanged_file}/diff",
-                headers={"X-Inertia": "true"},
-            )
-            assert empty_diff_resp.status_code == 200
-            empty_props = empty_diff_resp.json()["props"]
-            assert empty_props["diff"] is None
-            assert empty_props["file_meta"] is not None
+        unchanged_file = next(f["filename"] for f in files if f["diff"] is None)
+        empty_diff_resp = await client.get(
+            f"/excel/{unchanged_file}/diff",
+            headers={"X-Inertia": "true"},
+        )
+        assert empty_diff_resp.status_code == 200
+        empty_props = empty_diff_resp.json()["props"]
+        assert empty_props["diff"] is None
+        assert empty_props["file_meta"]["filename"] == unchanged_file
+        assert empty_props["file_meta"]["diff"] is None
+        assert empty_props["counterpart_diff"] is None
+        assert empty_props["error"] is None
 
-        assert (
-            await client.get(
-                "/excel/NoSuchExcelConfigData/diff",
-                headers={"X-Inertia": "true"},
-            )
-        ).status_code == 404
+        bad_unchanged_diff = await client.get(
+            f"/excel/{unchanged_file}/diff",
+            params={"kind": "bogus"},
+            headers={"X-Inertia": "true"},
+        )
+        assert bad_unchanged_diff.status_code == 200
+        bad_unchanged_props = bad_unchanged_diff.json()["props"]
+        assert bad_unchanged_props["error"] is not None
+        assert bad_unchanged_props["diff"] is None
+        assert bad_unchanged_props["file_meta"]["filename"] == unchanged_file
+
+        missing_diff = await client.get(
+            "/excel/NoSuchExcelConfigData/diff",
+            headers={"X-Inertia": "true"},
+        )
+        assert missing_diff.status_code == 404
+        assert missing_diff.headers.get("x-inertia") is None
+        assert '"component":"ExcelDiff"' not in missing_diff.text
         assert (
             await client.get(
                 "/excel/NoSuchExcelConfigData/diff",
@@ -1871,6 +1905,16 @@ async def test_excel_pages_and_changelog(
                 headers={"X-Inertia": "true"},
             )
         ).status_code == 404
+
+        rel_only_file = next((f["filename"] for f in files if not f["in_beta"]), None)
+        if rel_only_file is not None:
+            beta_missing_diff = await client.get(
+                f"/excel/{rel_only_file}/diff",
+                params={"channel": "BETA"},
+                headers={"X-Inertia": "true"},
+            )
+            assert beta_missing_diff.status_code == 404
+            assert beta_missing_diff.headers.get("x-inertia") is None
 
         decoded_bad = decode_text_search(
             [

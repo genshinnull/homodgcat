@@ -293,9 +293,6 @@
     if (kind === "modified") {
       return t.excel.file.statusModified;
     }
-    if (kind === "removed") {
-      return t.excel.file.statusRemoved;
-    }
     return null;
   }
 </script>
@@ -557,9 +554,7 @@
                     "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium",
                     rec.change_kind === "added"
                       ? "border-diff-add-border bg-diff-add text-diff-add-foreground"
-                      : rec.change_kind === "removed"
-                        ? "border-diff-del-border bg-diff-del text-diff-del-foreground"
-                        : "border-diff-mod-border bg-diff-mod text-diff-mod-foreground",
+                      : "border-diff-mod-border bg-diff-mod text-diff-mod-foreground",
                   )}
                 >
                   {statusLabel}

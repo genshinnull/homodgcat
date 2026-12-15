@@ -18,7 +18,6 @@
     versions,
     filename,
     state: queryState,
-    patch_summary,
     diff,
     file_meta,
     counterpart_diff,
@@ -33,13 +32,12 @@
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
 
-  const fileExists = $derived(diff !== null ? (diff.file_exists ?? true) : file_meta !== null);
-  const firstSeen = $derived(file_meta?.first_seen ?? diff?.first_seen ?? null);
-  const totalLines = $derived(file_meta?.total_lines ?? null);
-  const recordCount = $derived(file_meta?.record_count ?? null);
-  const hashCount = $derived(file_meta?.hash_count ?? null);
-  const byteSize = $derived(file_meta?.byte_size ?? null);
-  const diffCounts = $derived(diff?.counts ?? file_meta?.diff ?? null);
+  const firstSeen = $derived(file_meta.first_seen ?? null);
+  const totalLines = $derived(file_meta.total_lines);
+  const recordCount = $derived(file_meta.record_count ?? 0);
+  const hashCount = $derived(file_meta.hash_count ?? 0);
+  const byteSize = $derived(file_meta.byte_size ?? 0);
+  const diffCounts = $derived(diff?.counts ?? null);
 
   const recordsHref = $derived(
     buildExcelFileUrl(filename, {
@@ -145,9 +143,7 @@
       secondaryLocale={queryState.secondary_locale}
       supportedLocales={supported_locales}
       shortSha={bundle.short_sha}
-      patchSummary={patch_summary}
       activeTab="diff"
-      {fileExists}
       {firstSeen}
       {totalLines}
       {recordCount}
@@ -162,11 +158,10 @@
     />
 
     <ExcelDiffView
+      {bundle}
       {filename}
       state={queryState}
-      patchSummary={patch_summary}
       {diff}
-      fileMeta={file_meta}
       counterpartDiff={counterpart_diff}
       {error}
       onOpenHistory={handleOpenHistory}

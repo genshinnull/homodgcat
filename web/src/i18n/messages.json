@@ -199,8 +199,8 @@
       "zh-Hans": "{count} 张表"
     },
     "patchExcelDetail": {
-      "en": "+{added} added · ~{modified} modified · -{removed} removed",
-      "zh-Hans": "+{added} 新增 · ~{modified} 修改 · -{removed} 移除"
+      "en": "+{added} added · ~{modified} modified",
+      "zh-Hans": "+{added} 新增 · ~{modified} 修改"
     },
     "patchTextTitle": {
       "en": "Text Changelog ({locale})",
@@ -1736,8 +1736,8 @@
         "zh-Hans": "筛选 Excel 表"
       },
       "searchPlaceholder": {
-        "en": "Filter by filename or topic (e.g. Material, 圣遗物, Achievement, TCG)...",
-        "zh-Hans": "按文件名或主题筛选（如 Material、圣遗物、成就、七圣召唤）…"
+        "en": "Filter by filename (e.g. Material, Reliquary, Achievement)...",
+        "zh-Hans": "按文件名筛选（如 Material、Reliquary、Achievement）…"
       },
       "filterGroupLabel": {
         "en": "Quick filters",
@@ -1822,8 +1822,8 @@
         "zh-Hans": "没有匹配的 Excel 数据表"
       },
       "emptyBody": {
-        "en": "Try another filename, EN/ZH topic keyword, or switch back to All tables.",
-        "zh-Hans": "请尝试其他文件名或中英文主题词，或切回「全部」。"
+        "en": "Try another filename or switch back to All tables.",
+        "zh-Hans": "请尝试其他文件名，或切回「全部」。"
       },
       "showMore": {
         "en": "Show all {count} remaining tables",
@@ -1862,10 +1862,6 @@
       "tabDiff": {
         "en": "Patch Changes",
         "zh-Hans": "版本改动"
-      },
-      "removedDisabledNote": {
-        "en": "Removed in {to}",
-        "zh-Hans": "已在 {to} 移除"
       },
       "metaDebut": {
         "en": "Debut {version}",
@@ -2189,10 +2185,6 @@
         "en": "Clear filters",
         "zh-Hans": "清空筛选"
       },
-      "removedFileBanner": {
-        "en": "This table was removed in {to}. Showing the localized text records that were removed.",
-        "zh-Hans": "该数据表已在 {to} 移除，以下展示被移除的本地化文本记录。"
-      },
       "removedSecondaryNotice": {
         "en": "(Removed in {locale})",
         "zh-Hans": "（已在 {locale} 中移除）"
@@ -2208,8 +2200,8 @@
         "zh-Hans": "改动数据表"
       },
       "kpiTableBreakdown": {
-        "en": "+{added} added · ~{modified} modified · -{removed} removed",
-        "zh-Hans": "+{added} 新增 · ~{modified} 修改 · -{removed} 移除"
+        "en": "+{added} added · ~{modified} modified",
+        "zh-Hans": "+{added} 新增 · ~{modified} 修改"
       },
       "kpiAddedRecords": {
         "en": "Added records",
@@ -2224,8 +2216,8 @@
         "zh-Hans": "移除记录"
       },
       "filterPlaceholder": {
-        "en": "Filter changed tables by filename or topic...",
-        "zh-Hans": "按文件名或中英文主题筛选改动表…"
+        "en": "Filter changed tables by filename...",
+        "zh-Hans": "按文件名筛选改动表…"
       },
       "filterLabel": {
         "en": "Filter changed Excel tables",
@@ -2246,10 +2238,6 @@
       "kindModified": {
         "en": "Modified ({count})",
         "zh-Hans": "修改表（{count}）"
-      },
-      "kindRemoved": {
-        "en": "Removed ({count})",
-        "zh-Hans": "移除表（{count}）"
       },
       "sortLabel": {
         "en": "Sort changed tables",
@@ -2276,10 +2264,6 @@
       "sectionModified": {
         "en": "Modified tables ({count})",
         "zh-Hans": "修改数据表（{count}）"
-      },
-      "sectionRemoved": {
-        "en": "Removed tables ({count})",
-        "zh-Hans": "移除数据表（{count}）"
       },
       "colTable": {
         "en": "Table",

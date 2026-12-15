@@ -16,13 +16,12 @@
   import { Input } from "@/components/ui/input";
   import type {
     AddedExcelField,
+    BundleInfo,
     ExcelDiffCounts,
     ExcelDiffQueryState,
     ExcelDiffRecord,
     ExcelDiffResponse,
-    ExcelFileResponse,
     ModifiedExcelField,
-    PatchSummary,
     RemovedExcelField,
     SecondaryText,
     UnchangedExcelField,
@@ -41,22 +40,20 @@
     | ModifiedExcelField;
 
   interface Props {
+    bundle: BundleInfo;
     filename: string;
     state: ExcelDiffQueryState;
-    patchSummary: PatchSummary;
     diff: ExcelDiffResponse | null;
-    fileMeta: ExcelFileResponse | null;
     counterpartDiff: ExcelDiffCounts | null;
     error: string | null;
     onOpenHistory: (textKey: string) => void;
   }
 
   let {
+    bundle,
     filename,
     state: queryState,
-    patchSummary,
     diff,
-    fileMeta,
     counterpartDiff,
     error,
     onOpenHistory,
@@ -74,12 +71,16 @@
   );
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const counterpartLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
-  const fromVersion = $derived(diff?.from_version ?? patchSummary.from_version);
-  const toVersion = $derived(diff?.to_version ?? patchSummary.to_version);
+  const fromVersion = $derived(
+    diff?.from_version ??
+      (queryState.channel === "BETA" ? bundle.previous_beta_base : bundle.previous_rel),
+  );
+  const toVersion = $derived(
+    diff?.to_version ?? (queryState.channel === "BETA" ? bundle.latest_beta : bundle.latest_rel),
+  );
   const records = $derived(diff?.records ?? []);
   const fieldSummaries = $derived(diff?.field_summaries ?? []);
   const totalRecords = $derived(diff?.total_records ?? records.length);
-  const fileExists = $derived(diff !== null ? (diff.file_exists ?? true) : fileMeta !== null);
   const idFieldLabel = $derived(diff?.id_field ?? "id");
   const totalUnfilteredCount = $derived(
     diff !== null
@@ -329,62 +330,50 @@
   {/if}
 
   {#if diff === null}
-    {#if error === null}
-      <div
-        class="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card px-6 py-10 text-center"
-      >
-        <h2 class="text-base font-semibold text-foreground">
-          {#if fromVersion !== null && toVersion !== null}
-            {formatMessage(t.excel.diff.emptyNoChangesTitle, {
-              locale: queryState.locale,
-              from: fromVersion,
-              to: toVersion,
-            })}
-          {:else}
-            {formatMessage(t.excel.diff.emptyNoChangesNoWindow, { locale: queryState.locale })}
-          {/if}
-        </h2>
-        <p class="max-w-lg text-sm text-muted-foreground">{t.excel.diff.emptyNoChangesBody}</p>
-        <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
-          {#if counterpartDiff !== null}
-            <Link
-              href={counterpartDiffHref}
-              prefetch
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-            >
-              <span>
-                {formatMessage(t.excel.diff.switchCounterpart, {
-                  locale: counterpartLocale,
-                  added: formatCount(counterpartDiff.added_records),
-                  modified: formatCount(counterpartDiff.modified_records),
-                  removed: formatCount(counterpartDiff.removed_records),
-                })}
-              </span>
-              <ArrowRight class="size-3.5" aria-hidden="true" />
-            </Link>
-          {/if}
-          {#if fileMeta !== null}
-            <Link
-              href={browseRecordsHref}
-              prefetch
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-            >
-              <LayoutList class="size-3.5" aria-hidden="true" />
-              <span>{t.excel.diff.browseRecordsCta}</span>
-            </Link>
-          {/if}
-        </div>
+    <div
+      class="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card px-6 py-10 text-center"
+    >
+      <h2 class="text-base font-semibold text-foreground">
+        {#if fromVersion !== null && toVersion !== null}
+          {formatMessage(t.excel.diff.emptyNoChangesTitle, {
+            locale: queryState.locale,
+            from: fromVersion,
+            to: toVersion,
+          })}
+        {:else}
+          {formatMessage(t.excel.diff.emptyNoChangesNoWindow, { locale: queryState.locale })}
+        {/if}
+      </h2>
+      <p class="max-w-lg text-sm text-muted-foreground">{t.excel.diff.emptyNoChangesBody}</p>
+      <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
+        {#if counterpartDiff !== null}
+          <Link
+            href={counterpartDiffHref}
+            prefetch
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
+            <span>
+              {formatMessage(t.excel.diff.switchCounterpart, {
+                locale: counterpartLocale,
+                added: formatCount(counterpartDiff.added_records),
+                modified: formatCount(counterpartDiff.modified_records),
+                removed: formatCount(counterpartDiff.removed_records),
+              })}
+            </span>
+            <ArrowRight class="size-3.5" aria-hidden="true" />
+          </Link>
+        {/if}
+        <Link
+          href={browseRecordsHref}
+          prefetch
+          class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
+          <LayoutList class="size-3.5" aria-hidden="true" />
+          <span>{t.excel.diff.browseRecordsCta}</span>
+        </Link>
       </div>
-    {/if}
+    </div>
   {:else}
-    {#if !fileExists && toVersion !== null}
-      <div
-        class="rounded-lg border border-diff-del-border bg-diff-del/60 px-3.5 py-2.5 text-xs font-medium text-diff-del-foreground"
-      >
-        {formatMessage(t.excel.diff.removedFileBanner, { to: toVersion })}
-      </div>
-    {/if}
-
     <div class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
       <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
         <div
@@ -618,7 +607,7 @@
                 {/if}
               </div>
 
-              {#if fileExists && rec.new_line !== null && rec.new_line !== undefined}
+              {#if rec.new_line !== null && rec.new_line !== undefined}
                 <div class="flex flex-wrap items-center gap-1.5 text-xs">
                   <Link
                     href={buildRecordHref(rec.new_line)}

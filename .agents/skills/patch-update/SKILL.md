@@ -19,7 +19,7 @@ Runbook for updating upstream data snapshots, tracked repository metadata, and A
 - See `README.md` for source IDs (`rel-current`, `beta-primary`, `beta-readable`, and historical sources) and domain terms (`Active Window`, `Effective Latest`, `Text Source`).
 - Keep scope strictly to upstream data sources and tracked repository files.
 - Stop immediately and report to the user on any pull, `check`, `build`, `inspect`, or test failure—do not patch pipeline or schema failures unprompted.
-- Do not create a git commit without explicit user confirmation (offer to commit at the end of Step 7).
+- Do not create a git commit without explicit user confirmation (offer to commit at the end of Step 6).
 
 ## Workflow
 
@@ -94,20 +94,13 @@ Proceed only after the user confirms.
 
 4. Confirm `ok` is `true`, `manifest_sha256` matches `config/manifest.sha256`, and `effective_latest`, version anchors, and headline counts are consistent with Step 2. Stop and report if anything fails or looks anomalous.
 
-### 6. Excel Glossary Sync *(Optional / Deferred)*
-
-Temporarily optional while the web Excel glossary system is being redesigned—skip unless the user explicitly asks to sync glossary entries. When requested:
-
-1. Compare the web Excel glossary against the exact set of indexed Excel tables in the compiled bundle across all active channels for uncovered tables (proposing bilingual labels backed by localized rows) and unused entries.
-2. Pause with both lists and evidence for user review before applying edits and updating glossary tests.
-
-### 7. Run Repository Checks, Summarize, & Offer Commit
+### 6. Run Repository Checks, Summarize, & Offer Commit
 
 1. Run repository verification checks per `AGENTS.md` covering all modified Python and web files (note `uv run --no-sync pytest tests/test_architecture.py` enforces `config/registry.json` integrity, `README.md` latest versions, and `config/manifest.sha256` formatting).
 2. Report a concise summary:
    - Modified tracked files
    - Active Window anchors and `effective_latest` per channel/source
    - Headline bundle counts and new `manifest_sha256`
-   - Any obsolete Active Window code removed (and glossary changes, if requested)
+   - Any obsolete Active Window code removed
    - Verification check results
 3. Stop without committing and ask the user whether they would like to create a commit (using a conventional commit message matching `.pre-commit-config.yaml`).

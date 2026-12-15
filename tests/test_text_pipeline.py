@@ -694,10 +694,8 @@ def _build_sample_excel_diffs() -> tuple[
     diffs = tx_excel.build_excel_channel_diffs(
         channel="REL",
         old_reader=old_r,
-        new_reader=new_r,
         old_textmaps=old_tm,
         new_textmaps=new_tm,
-        new_filenames=set(snaps),
         new_snapshot_data=snaps,
     )
     lines = excel_loc.format_canonical_excel_json(new_rows).decode("utf-8").splitlines()
@@ -747,10 +745,38 @@ def test_excel_diff_handles_added_removed_same_raw_and_keyless_tables() -> None:
     ab = dec(added.diff_zstd)
     assert (added.change_kind, added.added_records, ab.id_field) == ("added", 1, "entryId")
     assert [r.record_id for r in ab.records] == ["10"] and ab.records[0].new_line is not None
-    rem = by_key[("CHS", "RemovedExcelConfigData")]
-    rb = dec(rem.diff_zstd)
-    assert (rem.change_kind, rem.removed_records, rb.id_field) == ("removed", 1, "entryId")
-    assert rb.records[0].record_id == "9"
+    assert ("CHS", "RemovedExcelConfigData") not in by_key
+    assert ("EN", "RemovedExcelConfigData") not in by_key
+    old_emptied = fx.MemoryReader(
+        {
+            "ExcelBinOutput/RemovedExcelConfigData.json": [{"entryId": 9, "nameTextMapHash": 1001}],
+            "ExcelBinOutput/EmptiedExcelConfigData.json": [{"entryId": 8, "nameTextMapHash": 1001}],
+        }
+    )
+    new_emptied = fx.MemoryReader(
+        {
+            "ExcelBinOutput/EmptiedExcelConfigData.json": [],
+            "ExcelBinOutput/AddedExcelConfigData.json": [{"entryId": 10, "nameTextMapHash": 1002}],
+        }
+    )
+    em_tm: dict[Locale, dict[str, str]] = {"CHS": {"1001": "甲", "1002": "乙"}, "EN": {}}
+    em_snaps = tx_excel.extract_excel_snapshot_data(new_emptied, em_tm["CHS"].keys())
+    assert set(em_snaps) == {"AddedExcelConfigData"}
+    subset_diffs = tx_excel.build_excel_channel_diffs(
+        channel="REL",
+        old_reader=old_emptied,
+        old_textmaps=em_tm,
+        new_textmaps=em_tm,
+        new_snapshot_data=em_snaps,
+        filenames_subset=[
+            "RemovedExcelConfigData",
+            "EmptiedExcelConfigData",
+            "AddedExcelConfigData",
+        ],
+    )
+    assert [(d.locale, d.filename, d.change_kind) for d in subset_diffs] == [
+        ("CHS", "AddedExcelConfigData", "added")
+    ]
     same = by_key[("CHS", "SameRawExcelConfigData")]
     sb = dec(same.diff_zstd)
     assert (same.modified_records, same.added_records, same.removed_records) == (1, 0, 0)
@@ -825,10 +851,8 @@ def test_excel_diff_proto3_default_zero_and_single_side_composite_ids() -> None:
     diffs = tx_excel.build_excel_channel_diffs(
         channel="REL",
         old_reader=old_r,
-        new_reader=new_r,
         old_textmaps=old_tm,
         new_textmaps=new_tm,
-        new_filenames=set(snaps),
         new_snapshot_data=snaps,
     )
     by_name = {d.filename: d for d in diffs if d.locale == "CHS"}
@@ -842,9 +866,7 @@ def test_excel_diff_proto3_default_zero_and_single_side_composite_ids() -> None:
     added_comp = excel_loc.decode_excel_diff_blob(by_name["CompAddedExcelConfigData"].diff_zstd)
     assert added_comp.id_field == "groupId, level"
     assert [r.record_id for r in added_comp.records] == ["1, 1", "1, 2", "2, 1", "2, 2"]
-    removed_comp = excel_loc.decode_excel_diff_blob(by_name["CompRemovedExcelConfigData"].diff_zstd)
-    assert removed_comp.id_field == "groupId, level"
-    assert [r.record_id for r in removed_comp.records] == ["1, 1", "1, 2", "2, 1", "2, 2"]
+    assert "CompRemovedExcelConfigData" not in by_name
 
 
 def test_excel_diff_alignment_guardrails_for_optional_ints_and_growing_composite_keys() -> None:
@@ -895,10 +917,8 @@ def test_excel_diff_alignment_guardrails_for_optional_ints_and_growing_composite
     diffs = tx_excel.build_excel_channel_diffs(
         channel="REL",
         old_reader=old_r,
-        new_reader=new_r,
         old_textmaps=old_tm,
         new_textmaps=new_tm,
-        new_filenames=set(snaps),
         new_snapshot_data=snaps,
     )
     by_name = {d.filename: excel_loc.decode_excel_diff_blob(d.diff_zstd) for d in diffs}
@@ -1102,7 +1122,7 @@ def test_run_text_pipeline_carried_over_rel_subtitle_serial_parallel_parity(
     assert serial.changelog_entries == parallel.changelog_entries
 
 
-def _seed_dialogue_excel_overlap_db(conn: sqlite3.Connection) -> None:
+def _seed_dialogue_excel_overlap_db(conn: sqlite3.Connection, *, single_pass: bool = False) -> None:
     v72, v7250 = encode_version("7.2"), encode_version("7.2.50")
     blob, lh = (
         excel_loc.compress_excel_bytes(b"[\n  {}\n]\n"),
@@ -1125,21 +1145,32 @@ def _seed_dialogue_excel_overlap_db(conn: sqlite3.Connection) -> None:
     er_r = [("1001", p, t, t, 4, 2, 5, 3), ("1002", p, t, t, 10, 1, 11, 1)]
     er_r += [("1001", k, t, t, 7, 4, 8, 2), ("1001", o, t, f, 3, 1, 0, 0)]
     fc_r = [(p, "REL"), (p, "BETA"), (k, "REL"), (k, "BETA"), (o, "REL")]
-    ed_r = [("REL", 0, 0, 1, b"rel-diff"), ("BETA", 0, 0, 1, b"beta-diff")]
-    sqlite_writer_mod.write_text_tables(
-        conn,
-        versions=vers,
-        distinct_texts=dts,
-        text_records=_rows(bundle_models.TextRecordRow, tr_r, **fl),
-        readable_titles=[],
-        excel_files=_rows(bundle_models.ExcelFileRow, ef_r),
-        excel_refs=_rows(bundle_models.ExcelRefRow, er_r),
-        changelog_entries=[],
-        excel_file_contents=_rows(bundle_models.ExcelFileContentRow, fc_r, **cf),
-        excel_diffs=_rows(
-            bundle_models.ExcelDiffRow, ed_r, locale="CHS", filename=k, change_kind="modified"
+    ed_rows = [
+        bundle_models.ExcelDiffRow(
+            channel="REL",
+            locale="CHS",
+            filename=k,
+            change_kind="modified",
+            modified_records=1,
+            diff_zstd=b"rel-diff",
         ),
-    )
+        bundle_models.ExcelDiffRow(
+            channel="BETA",
+            locale="CHS",
+            filename=k,
+            change_kind="modified",
+            modified_records=1,
+            diff_zstd=b"beta-diff",
+        ),
+        bundle_models.ExcelDiffRow(
+            channel="REL",
+            locale="CHS",
+            filename=o,
+            change_kind="added",
+            added_records=1,
+            diff_zstd=b"rel-only-add",
+        ),
+    ]
     cid = "quest:1"
     col = [{"collection_id": cid, "kind": "quest", "line_count": 1, "conversation_count": 1}]
     conv = [
@@ -1152,18 +1183,36 @@ def _seed_dialogue_excel_overlap_db(conn: sqlite3.Connection) -> None:
         }
     ]
     ln = _rows(dialogue_models.DialogueLineRecord, [(1, 1, cid, 0, 1, "1001", 1)])
-    dlg = _DLG_EMPTY | {"version": "7.2", "collections": col, "conversations": conv}
-    dlg["dialogue_lines"] = ln
-    sqlite_writer_mod.write_dialogue_tables(
-        conn, msgspec.convert(dlg, dialogue_models.DialogueBuildResult)
+    dlg_dict = _DLG_EMPTY | {"version": "7.2", "collections": col, "conversations": conv}
+    dlg_dict["dialogue_lines"] = ln
+    dlg = msgspec.convert(dlg_dict, dialogue_models.DialogueBuildResult)
+    sqlite_writer_mod.write_text_tables(
+        conn,
+        versions=vers,
+        distinct_texts=dts,
+        text_records=_rows(bundle_models.TextRecordRow, tr_r, **fl),
+        readable_titles=[],
+        excel_files=_rows(bundle_models.ExcelFileRow, ef_r),
+        excel_refs=_rows(bundle_models.ExcelRefRow, er_r),
+        changelog_entries=[],
+        excel_file_contents=_rows(bundle_models.ExcelFileContentRow, fc_r, **cf),
+        excel_diffs=ed_rows,
+        dialogue_result=dlg if single_pass else None,
     )
+    sqlite_writer_mod.write_dialogue_tables(conn, dlg)
 
 
-def test_prune_dialogue_excel_overlap_reconciles_rel_metrics_and_keeps_beta(tmp_path: Path) -> None:
-    conn, staging_path = sqlite_writer_mod.open_sqlite_staging(tmp_path / "prune.sqlite")
+@pytest.mark.parametrize("single_pass", [False, True])
+def test_prune_dialogue_excel_overlap_reconciles_rel_metrics_and_keeps_beta(
+    tmp_path: Path, single_pass: bool
+) -> None:
+    conn, staging_path = sqlite_writer_mod.open_sqlite_staging(
+        tmp_path / f"prune_{int(single_pass)}.sqlite"
+    )
     try:
-        _seed_dialogue_excel_overlap_db(conn)
-        assert sqlite_writer_mod.prune_dialogue_excel_overlap(conn) == (2, 3)
+        _seed_dialogue_excel_overlap_db(conn, single_pass=single_pass)
+        if not single_pass:
+            assert sqlite_writer_mod.prune_dialogue_excel_overlap(conn) == (2, 3)
         r_cols = "text_key,file_id,in_rel,in_beta,first_line_rel,match_count_rel,"
         r_sql = f"SELECT {r_cols}first_line_beta,match_count_beta FROM text_excel_refs"
         refs = {(tk, fid): tuple(rest) for tk, fid, *rest in conn.execute(r_sql)}
@@ -1178,9 +1227,14 @@ def test_prune_dialogue_excel_overlap_reconciles_rel_metrics_and_keeps_beta(tmp_
         assert {(fid, ch) for fid, ch in c_rows} == {(1, "REL"), (1, "BETA"), (2, "BETA")}
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert "excel_blobs" not in tables and "excel_diff_blobs" not in tables
-        cl_sql = "SELECT channel, diff_zstd FROM excel_changelogs WHERE filename = ?"
-        got_cl = {(r[0], bytes(r[1])) for r in conn.execute(cl_sql, ("FullRelPrunedKeepBeta",))}
-        assert got_cl == {("BETA", b"beta-diff")}
+        cl_sql = "SELECT filename, channel, diff_zstd FROM excel_changelogs"
+        got_cl = {(r[0], r[1], bytes(r[2])) for r in conn.execute(cl_sql)}
+        assert got_cl == {("FullRelPrunedKeepBeta", "BETA", b"beta-diff")}
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO excel_changelogs (channel, locale, filename, change_kind) "
+                "VALUES ('REL', 0, 'BadRemoved', 'removed')"
+            )
     finally:
         conn.close()
         staging_path.unlink(missing_ok=True)

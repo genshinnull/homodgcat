@@ -678,7 +678,7 @@ class DialogueChangelogResponse(Struct, frozen=True, kw_only=True):
 
 
 class ExcelDiffCounts(Struct, frozen=True, kw_only=True, gc=False):
-    change_kind: ExcelChangeKind
+    change_kind: ChangeKind
     added_records: int
     removed_records: int
     modified_records: int
@@ -686,7 +686,7 @@ class ExcelDiffCounts(Struct, frozen=True, kw_only=True, gc=False):
 
 class ExcelChangelogEntry(Struct, frozen=True, kw_only=True, gc=False):
     filename: str
-    change_kind: ExcelChangeKind
+    change_kind: ChangeKind
     added_records: int
     removed_records: int
     modified_records: int
@@ -760,7 +760,7 @@ class ExcelRecordView(Struct, frozen=True, kw_only=True):
     start_line: int
     end_line: int
     other_field_count: int = 0
-    change_kind: ExcelChangeKind | None = None
+    change_kind: ChangeKind | None = None
     text_fields: list[ExcelRecordTextField] = field(default_factory=list)
     matched_raw_lines: list[ExcelRecordMatchedLine] = field(default_factory=list)
     raw_json: str = ""
@@ -797,7 +797,6 @@ class ExcelDiffResponse(Struct, frozen=True, kw_only=True):
     from_version: str | None
     to_version: str | None
     first_seen: str | None = None
-    file_exists: bool = True
     counts: ExcelDiffCounts
     id_field: str | None
     total_records: int = 0
@@ -810,7 +809,6 @@ class ExcelDiffResponse(Struct, frozen=True, kw_only=True):
 class ExcelChangelogSummary(Struct, frozen=True, kw_only=True, gc=False):
     added_files: int = 0
     modified_files: int = 0
-    removed_files: int = 0
     added_records: int = 0
     modified_records: int = 0
     removed_records: int = 0
