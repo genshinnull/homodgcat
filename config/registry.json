@@ -76,6 +76,8 @@
   "beta-readable": {
     "kind": "git",
     "channel": "BETA",
-    "commits": {}
+    "commits": {
+      "7.3.50": "bf215cb1c22961d375991e859146ab663a19b24f"
+    }
   }
 }
