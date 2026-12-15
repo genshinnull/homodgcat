@@ -577,3 +577,75 @@ class TestSourcesAndConfig:
                 ("7.2", False),
                 ("7.3", True),
             ]
+
+    def test_check_sources_reports_upstream_directory_coverage(self, tmp_path: Path) -> None:
+        rel_repo = tmp_path / "rel_cov"
+        shas = fx.make_git_repo(
+            rel_repo,
+            [
+                (
+                    "REL 7.2",
+                    {
+                        _TM: '{"1":"a"}',
+                        "Readable/CHS/B1.txt": "r1",
+                        "Subtitle/CHS/S1.srt": "1\n00:00:01,000 --> 00:00:02,000\ns1\n",
+                        "ExcelBinOutput/A.json": "[]",
+                        "BinOutput/Talk/1.json": "{}",
+                    },
+                ),
+                (
+                    "REL 7.3",
+                    {
+                        _TM: '{"1":"b"}',
+                        "Readable/CHS/B1.txt": "r2",
+                        "Subtitle/CHS/S1.srt": "1\n00:00:01,000 --> 00:00:02,000\ns1\n",
+                        "ExcelBinOutput/A.json": "[1]",
+                        "BinOutput/Talk/1.json": '{"a":1}',
+                    },
+                ),
+                (
+                    "REL 7.4 unmapped",
+                    {
+                        _TM: '{"1":"c"}',
+                        "Readable/CHS/B1.txt": "r2",
+                        "Subtitle/CHS/S1.srt": "1\n00:00:01,000 --> 00:00:02,000\ns1\n",
+                        "ExcelBinOutput/A.json": "[1]",
+                        "BinOutput/Talk/1.json": '{"a":1}',
+                    },
+                ),
+            ],
+        )
+        br_repo, br_sha = _mk1(tmp_path, "br_cov", "7.3.50", {"CHS/B1 [B1].txt": "x"})
+        reg = {
+            _REL_CURRENT: _g("REL", {"7.2": shas[0], "7.3": shas[1]}),
+            "beta-primary": _g("BETA", {}),
+            _BETA_READABLE: _g("BETA", {}),
+        }
+        src = {
+            _REL_CURRENT: str(rel_repo),
+            "beta-primary": str(rel_repo),
+            _BETA_READABLE: str(br_repo),
+        }
+        rep = _chk(tmp_path, reg, src)
+        by_id = {item.id: item for item in rep.sources}
+        rel_item = by_id[_REL_CURRENT]
+        assert rel_item.latest_dirs_present == (
+            "BinOutput",
+            "ExcelBinOutput",
+            "Readable",
+            "Subtitle",
+            "TextMap",
+        )
+        assert rel_item.latest_dirs_changed == (
+            "BinOutput",
+            "ExcelBinOutput",
+            "Readable",
+            "TextMap",
+        )
+        assert len(rel_item.unmapped_commits) == 1
+        assert rel_item.unmapped_commits[0].dirs_changed == ("TextMap",)
+        br_item = by_id[_BETA_READABLE]
+        assert len(br_item.unmapped_commits) == 1
+        assert br_item.unmapped_commits[0].sha == br_sha
+        assert br_item.unmapped_commits[0].dirs_present == ("CHS",)
+        assert br_item.unmapped_commits[0].dirs_changed == ("CHS",)

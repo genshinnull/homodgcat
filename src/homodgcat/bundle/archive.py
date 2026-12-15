@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import posixpath
 import shutil
 import tarfile
 from compression import zstd
 from pathlib import Path
 
 from homodgcat.bundle import manifest as manifest_mod
-from homodgcat.bundle.models import MANIFEST_FILENAME, SQLITE_FILENAME
+from homodgcat.bundle.models import MANIFEST_FILENAME, SQLITE_FILENAME, ArchiveInspectReport
 from homodgcat.core.codec import staging_path
 from homodgcat.core.resources import resolve_build_concurrency
 
@@ -142,3 +144,100 @@ def unpack_bundle(
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+
+def _normalize_archive_member(name: str) -> str | None:
+    stripped = name.lstrip("/")
+    if name.startswith("/") or "\\" in name:
+        return None
+    normalized = posixpath.normpath(stripped)
+    if normalized in ("", ".") or normalized == ".." or normalized.startswith("../"):
+        return None
+    return normalized
+
+
+def inspect_archive(
+    archive_path: str | Path,
+    *,
+    verify_checksums: bool = True,
+    expected_manifest_sha256: str | None = None,
+) -> ArchiveInspectReport:
+    expected_norm = (
+        manifest_mod.normalize_sha256(expected_manifest_sha256)
+        if expected_manifest_sha256 is not None
+        else None
+    )
+    resolved = Path(archive_path).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Bundle archive not found: {resolved}")
+    archive_size = resolved.stat().st_size
+    with (
+        zstd.open(resolved, mode="rb") as zstd_file,
+        tarfile.open(fileobj=zstd_file, mode="r|", bufsize=_TAR_BUFSIZE) as tar_file,
+    ):
+        first = tar_file.next()
+        if first is None or not first.isfile() or first.name != MANIFEST_FILENAME:
+            got = first.name if first is not None else None
+            raise ValueError(
+                f"Expected {MANIFEST_FILENAME} as first archive member, got {got!r}: {resolved}"
+            )
+        manifest_fh = tar_file.extractfile(first)
+        if manifest_fh is None:
+            raise ValueError(f"Failed to read {MANIFEST_FILENAME} from archive: {resolved}")
+        manifest, manifest_sha256 = manifest_mod.decode_manifest_with_sha256(
+            manifest_fh.read(), expected_manifest_sha256=expected_norm
+        )
+        if not verify_checksums:
+            return ArchiveInspectReport(
+                archive_path=str(resolved),
+                manifest=manifest,
+                manifest_sha256=manifest_sha256,
+                archive_size_bytes=archive_size,
+                checksums_ok=None,
+                checksum_errors=[],
+            )
+        errors: list[str] = []
+        if SQLITE_FILENAME not in manifest.sha256:
+            errors.append(f"missing required manifest entry: {SQLITE_FILENAME}")
+        seen: set[str] = set()
+        while (member := tar_file.next()) is not None:
+            if member.isdir():
+                continue
+            rel_path = _normalize_archive_member(member.name)
+            if rel_path is None:
+                errors.append(f"path escapes bundle archive: {member.name}")
+                continue
+            if not member.isfile():
+                errors.append(f"unsupported archive member: {rel_path}")
+                continue
+            if rel_path in seen or rel_path == MANIFEST_FILENAME:
+                errors.append(f"duplicate archive member: {rel_path}")
+                continue
+            seen.add(rel_path)
+            if rel_path not in manifest.sha256:
+                errors.append(f"unexpected file: {rel_path}")
+                continue
+            member_fh = tar_file.extractfile(member)
+            if member_fh is None:
+                errors.append(f"unreadable archive member: {rel_path}")
+                continue
+            hasher = hashlib.sha256()
+            while chunk := member_fh.read(262_144):
+                hasher.update(chunk)
+            actual = hasher.hexdigest()
+            expected = manifest.sha256[rel_path]
+            if actual != expected:
+                errors.append(f"sha256 mismatch for {rel_path}: expected {expected}, got {actual}")
+        errors.extend(
+            f"missing file: {rel_path}"
+            for rel_path in sorted(manifest.sha256)
+            if rel_path not in seen
+        )
+    return ArchiveInspectReport(
+        archive_path=str(resolved),
+        manifest=manifest,
+        manifest_sha256=manifest_sha256,
+        archive_size_bytes=archive_size,
+        checksums_ok=not errors,
+        checksum_errors=errors,
+    )

@@ -149,6 +149,18 @@ def verify_manifest_sha256(actual: str, expected: str) -> None:
         )
 
 
+def decode_manifest_with_sha256(
+    raw: bytes, *, expected_manifest_sha256: str | None = None
+) -> tuple[bundle_models.Manifest, str]:
+    expected_norm = (
+        normalize_sha256(expected_manifest_sha256) if expected_manifest_sha256 is not None else None
+    )
+    actual_sha256 = hashlib.sha256(raw).hexdigest()
+    if expected_norm is not None:
+        verify_manifest_sha256(actual_sha256, expected_norm)
+    return _MANIFEST_DECODER.decode(raw), actual_sha256
+
+
 def read_manifest_with_sha256(
     bundle_dir: str | Path, *, expected_manifest_sha256: str | None = None
 ) -> tuple[bundle_models.Manifest, str]:
@@ -158,11 +170,7 @@ def read_manifest_with_sha256(
     path = Path(bundle_dir) / bundle_models.MANIFEST_FILENAME
     if not path.is_file():
         raise FileNotFoundError(f"Bundle manifest not found: {path}")
-    raw = path.read_bytes()
-    actual_sha256 = hashlib.sha256(raw).hexdigest()
-    if expected_norm is not None:
-        verify_manifest_sha256(actual_sha256, expected_norm)
-    return _MANIFEST_DECODER.decode(raw), actual_sha256
+    return decode_manifest_with_sha256(path.read_bytes(), expected_manifest_sha256=expected_norm)
 
 
 def verify_bundle_checksums(bundle_dir: str | Path, manifest: bundle_models.Manifest) -> list[str]:

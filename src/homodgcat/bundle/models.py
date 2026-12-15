@@ -242,3 +242,12 @@ class BundleInspectReport(msgspec.Struct, frozen=True, kw_only=True):
     tantivy_en_size_bytes: int
     checksums_ok: bool | None
     checksum_errors: list[str]
+
+
+class ArchiveInspectReport(msgspec.Struct, frozen=True, kw_only=True):
+    archive_path: str
+    manifest: Manifest
+    manifest_sha256: str
+    archive_size_bytes: int
+    checksums_ok: bool | None
+    checksum_errors: list[str]

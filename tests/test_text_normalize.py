@@ -6,7 +6,11 @@ import pytest
 
 from homodgcat.core.ruby import RubyAnnotation, decode_ruby_annotations
 from homodgcat.core.types import Locale
-from homodgcat.text.normalize import normalize_raw_textmap, normalize_text
+from homodgcat.text.normalize import (
+    find_unmapped_realname_ids,
+    normalize_raw_textmap,
+    normalize_text,
+)
 
 from ._fixtures import default_substitutions
 
@@ -157,3 +161,24 @@ def test_normalize_raw_textmap_sorting_and_sparse_rubies() -> None:
     assert items == [("1", "Plain"), ("3", "风起温迪"), ("4", "风起温迪"), ("5", "alphabeta")]
     assert set(rubies) == {"3", "4"} and rubies["3"] == rubies["4"]
     assert decode_ruby_annotations(rubies["3"]) == [RubyAnnotation(offset=2, text="风神", kind="S")]
+
+
+def test_unmapped_realname_detection_and_strict_mode() -> None:
+    assert find_unmapped_realname_ids("plain text", locale="EN", substitutions=_SUBSTITUTIONS) == ()
+    assert find_unmapped_realname_ids(_REAL_MIX, locale="EN", substitutions=_SUBSTITUTIONS) == ()
+    raw_bad = (
+        "{REALNAME[ID(1)]} and {REALNAME[ID(99)]} and "
+        "{REALNAME[ID(42)|HOSTONLY(true)]} and {REALNAME[ID(99)]}"
+    )
+    assert find_unmapped_realname_ids(raw_bad, locale="EN", substitutions=_SUBSTITUTIONS) == (
+        "99",
+        "42",
+    )
+    items, _ = normalize_raw_textmap(
+        {"1": _REAL_MIX}, locale="EN", substitutions=_SUBSTITUTIONS, strict_realnames=True
+    )
+    assert items == [("1", "Traveler met Wanderer and Little Guy")]
+    with pytest.raises(ValueError, match="42, 99"):
+        normalize_raw_textmap(
+            {"1": raw_bad}, locale="EN", substitutions=_SUBSTITUTIONS, strict_realnames=True
+        )

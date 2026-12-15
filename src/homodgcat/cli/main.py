@@ -22,6 +22,7 @@ from homodgcat.bundle.manifest import read_sqlite_stats
 from homodgcat.config.models import DEFAULT_SOURCES_PATH
 from homodgcat.core.logging import configure_logging
 from homodgcat.pipeline.builder import build_bundle
+from homodgcat.pipeline.checks import SubstitutionCheckReport, check_active_substitutions
 from homodgcat.schemas.models import SchemaCheckReport
 from homodgcat.schemas.resolver import check_active_schemas
 from homodgcat.sources.checker import SourceCheckReport, check_sources
@@ -32,6 +33,7 @@ from homodgcat.web.settings import default_project_root, resolve_manifest_pin
 _JSON_ENCODER = msgspec.json.Encoder(order="deterministic")
 _FILE_PATH_TYPE = click.Path(dir_okay=False, path_type=Path)
 _DIR_PATH_TYPE = click.Path(file_okay=False, path_type=Path)
+_PATH_TYPE = click.Path(path_type=Path)
 _HANDLED_ERRORS = (
     EOFError,
     OSError,
@@ -303,12 +305,41 @@ def main() -> None:
     pass
 
 
+def _serialize_manifest(bundle_manifest: models.Manifest, *, verbose: bool) -> object:
+    if verbose:
+        return bundle_manifest
+    return {
+        "built_at_utc": bundle_manifest.built_at_utc,
+        "latest_rel": bundle_manifest.latest_rel,
+        "previous_rel": bundle_manifest.previous_rel,
+        "latest_beta": bundle_manifest.latest_beta,
+        "previous_beta_base": bundle_manifest.previous_beta_base,
+        "effective_latest": bundle_manifest.effective_latest,
+        "file_count": len(bundle_manifest.sha256),
+    }
+
+
+def _format_effective_latest(bundle_manifest: models.Manifest) -> list[str]:
+    lines: list[str] = []
+    for label, channel_versions in (
+        ("effective_latest.rel: ", bundle_manifest.effective_latest.rel),
+        ("effective_latest.beta:", bundle_manifest.effective_latest.beta),
+    ):
+        if channel_versions is not None:
+            lines.append(
+                f"  {label} textmap={channel_versions.textmap or '-'} "
+                f"readable={channel_versions.readable or '-'} "
+                f"subtitle={channel_versions.subtitle or '-'}"
+            )
+    return lines
+
+
 @main.command(
     "check",
-    short_help="Verify data sources and resolve/validate active schemas.",
+    short_help="Verify sources, active schemas, and substitutions.",
     help=(
-        "Verify configured data sources against config/registry.json and "
-        "resolve/validate active-window schemas."
+        "Verify configured data sources against config/registry.json, "
+        "resolve/validate active-window schemas, and check config/substitutions.json."
     ),
 )
 @_SOURCES_OPTION
@@ -329,28 +360,47 @@ def check_cmd(
         raise click.UsageError(
             "Options --sources-only and --schemas-only are mutually exclusive.", ctx=ctx
         )
-    run_sources, run_schemas = not schemas_only, not sources_only
-    total_steps = int(run_sources) + int(run_schemas)
+    run_sources = not schemas_only
+    run_schemas = not sources_only
+    run_substitutions = not sources_only and not schemas_only
+    total_steps = int(run_sources) + int(run_schemas) + int(run_substitutions)
     step = 0
     reporter = _StageReporter(options)
     source_report: SourceCheckReport | None = None
     schema_report: SchemaCheckReport | None = None
+    substitution_report: SubstitutionCheckReport | None = None
     with _guarded(options, reporter):
         if run_sources:
             step += 1
             reporter.on_stage(step, total_steps, "Checking data sources")
             source_report = check_sources(sources_path)
-        if run_schemas and (source_report is None or source_report.ok):
-            step += 1
-            reporter.on_stage(step, total_steps, "Resolving and validating active schemas")
+        if (run_schemas or run_substitutions) and (source_report is None or source_report.ok):
             with load_timeline(sources_path) as timeline:
-                schema_report = check_active_schemas(
-                    timeline, include_diagnostics=options.verbose, max_workers=workers
-                )
-    ok = (source_report is None or source_report.ok) and (schema_report is None or schema_report.ok)
+                if run_schemas:
+                    step += 1
+                    reporter.on_stage(step, total_steps, "Resolving and validating active schemas")
+                    schema_report = check_active_schemas(
+                        timeline, include_diagnostics=options.verbose, max_workers=workers
+                    )
+                if run_substitutions:
+                    step += 1
+                    reporter.on_stage(step, total_steps, "Checking active substitutions")
+                    substitution_report = check_active_substitutions(timeline)
+    ok = (
+        (source_report is None or source_report.ok)
+        and (schema_report is None or schema_report.ok)
+        and (substitution_report is None or substitution_report.ok)
+    )
     reporter.finish(ok=ok)
     if options.as_json:
-        _echo_json({"ok": ok, "sources": source_report, "schemas": schema_report})
+        _echo_json(
+            {
+                "ok": ok,
+                "sources": source_report,
+                "schemas": schema_report,
+                "substitutions": substitution_report,
+            }
+        )
     else:
         lines: list[str] = []
         if source_report:
@@ -364,9 +414,15 @@ def check_cmd(
                 if unmapped := source.unmapped_commits:
                     shown = unmapped if options.verbose else unmapped[:5]
                     lines.append(f"  WARNING: {len(unmapped)} newer unmapped commit(s) on HEAD:")
-                    lines.extend(
-                        f"    {commit.sha} {commit.date} {commit.subject}" for commit in shown
-                    )
+                    for commit in shown:
+                        changed_tag = (
+                            f" [changed: {', '.join(commit.dirs_changed)}]"
+                            if commit.dirs_changed
+                            else ""
+                        )
+                        lines.append(
+                            f"    {commit.sha} {commit.date} {commit.subject}{changed_tag}"
+                        )
                     if (remaining := len(unmapped) - len(shown)) > 0:
                         lines.append(
                             f"    ... and {remaining} more (re-run with -v or --json for full list)"
@@ -388,6 +444,22 @@ def check_cmd(
                     f"[{'OK' if snapshot.ok else 'FAIL'}] schema {snapshot.snapshot_version} "
                     f"(mapping {snapshot.mapping_version}): {detail}"
                 )
+        if substitution_report:
+            checked_desc = ", ".join(substitution_report.checked_versions)
+            if substitution_report.ok:
+                lines.append(f"[OK] substitutions ({checked_desc}): 0 unmapped REALNAME IDs")
+            else:
+                lines.append(
+                    f"[FAIL] substitutions ({checked_desc}): "
+                    f"{len(substitution_report.unmapped_realnames)} unmapped REALNAME ID(s)"
+                )
+                for item in substitution_report.unmapped_realnames:
+                    lines.append(f"  REALNAME ID {item.id}: {item.count} occurrence(s)")
+                    for sample in item.samples:
+                        lines.append(
+                            f"    [{sample.version} {sample.locale} {sample.source} {sample.key}] "
+                            f"{sample.text}"
+                        )
         if lines:
             click.echo("\n".join(lines))
     if not ok:
@@ -444,21 +516,21 @@ def build_cmd(ctx: click.Context, sources_path: Path, out_dir: Path, workers: in
     schema_files = tuple(sorted(path.name for path in schemas_dir.glob("*.json")))
     archive_size = archive_path.stat().st_size if archive_path.is_file() else 0
     if options.as_json:
-        _echo_json(
-            {
-                "ok": True,
-                "out_dir": str(root),
-                "bundle_dir": str(bundle_dir),
-                "archive_path": str(archive_path),
-                "archive_size_bytes": archive_size,
-                "schemas_dir": str(schemas_dir),
-                "schema_files": schema_files,
-                "manifest_sha256": manifest_sha256,
-                "manifest": bundle_manifest,
-                "versions": versions,
-                "counts": counts,
-            }
-        )
+        payload: dict[str, object] = {
+            "ok": True,
+            "out_dir": str(root),
+            "bundle_dir": str(bundle_dir),
+            "archive_path": str(archive_path),
+            "archive_size_bytes": archive_size,
+            "schemas_dir": str(schemas_dir),
+            "schema_files": schema_files,
+            "manifest_sha256": manifest_sha256,
+            "manifest": _serialize_manifest(bundle_manifest, verbose=options.verbose),
+            "counts": counts,
+        }
+        if options.verbose:
+            payload["versions"] = versions
+        _echo_json(payload)
         return
     lines = [
         f"Built output at {root}",
@@ -495,16 +567,16 @@ def build_cmd(ctx: click.Context, sources_path: Path, out_dir: Path, workers: in
 
 @main.command(
     "inspect",
-    short_help="Inspect and verify a compiled bundle.",
+    short_help="Inspect and verify a bundle or .tar.zst archive.",
     help=(
-        "Inspect and verify a compiled bundle. "
+        "Inspect and verify a compiled bundle directory or .tar.zst archive. "
         "BUNDLE defaults to dist/bundle or the HOMODGCAT_BUNDLE environment variable."
     ),
 )
 @click.argument(
-    "bundle_dir",
+    "bundle_path",
     metavar="[BUNDLE]",
-    type=_DIR_PATH_TYPE,
+    type=_PATH_TYPE,
     default=Path("dist/bundle"),
     envvar="HOMODGCAT_BUNDLE",
     required=False,
@@ -519,22 +591,88 @@ def build_cmd(ctx: click.Context, sources_path: Path, out_dir: Path, workers: in
 @click.pass_context
 def inspect_cmd(
     ctx: click.Context,
-    bundle_dir: Path,
+    bundle_path: Path,
     no_verify: bool,
     expected_manifest_sha256: str | None,
 ) -> None:
     options = _init_options(ctx)
+    arc_report: models.ArchiveInspectReport | None = None
+    report: models.BundleInspectReport | None = None
     with _guarded(options):
-        report = manifest.inspect_bundle(
-            bundle_dir,
-            verify_checksums=not no_verify,
-            expected_manifest_sha256=expected_manifest_sha256,
-        )
+        if bundle_path.is_file():
+            arc_report = archive.inspect_archive(
+                bundle_path,
+                verify_checksums=not no_verify,
+                expected_manifest_sha256=expected_manifest_sha256,
+            )
+        else:
+            report = manifest.inspect_bundle(
+                bundle_path,
+                verify_checksums=not no_verify,
+                expected_manifest_sha256=expected_manifest_sha256,
+            )
+    if arc_report is not None:
+        ok = arc_report.checksums_ok is not False
+        if options.as_json:
+            _echo_json(
+                {
+                    "ok": ok,
+                    "archive_path": arc_report.archive_path,
+                    "manifest": _serialize_manifest(arc_report.manifest, verbose=options.verbose),
+                    "manifest_sha256": arc_report.manifest_sha256,
+                    "archive_size_bytes": arc_report.archive_size_bytes,
+                    "checksums_ok": arc_report.checksums_ok,
+                    "checksum_errors": arc_report.checksum_errors,
+                }
+            )
+        else:
+            bundle_manifest = arc_report.manifest
+            checksum_status = (
+                "skipped"
+                if arc_report.checksums_ok is None
+                else f"OK ({len(bundle_manifest.sha256)} files verified)"
+                if arc_report.checksums_ok
+                else "FAILED"
+            )
+            lines = [
+                f"Archive: {arc_report.archive_path}",
+                f"  manifest_sha256: {arc_report.manifest_sha256}",
+                f"  built_at_utc:    {bundle_manifest.built_at_utc}",
+                (
+                    f"  versions:        "
+                    f"(latest_rel={bundle_manifest.latest_rel or '-'}, "
+                    f"previous_rel={bundle_manifest.previous_rel or '-'}, "
+                    f"latest_beta={bundle_manifest.latest_beta or '-'}, "
+                    f"previous_beta_base={bundle_manifest.previous_beta_base or '-'})"
+                ),
+                *_format_effective_latest(bundle_manifest),
+                f"  size:            {_format_bytes(arc_report.archive_size_bytes)}",
+                f"  checksums:       {checksum_status}",
+                *(f"    - {error}" for error in arc_report.checksum_errors),
+            ]
+            click.echo("\n".join(lines))
+        if not ok:
+            raise click.exceptions.Exit(1)
+        return
+    assert report is not None
     ok = report.checksums_ok is not False
     if options.as_json:
-        _echo_json(
-            {"ok": ok, **{field: getattr(report, field) for field in report.__struct_fields__}}
-        )
+        inspect_payload: dict[str, object] = {
+            "ok": ok,
+            "bundle_dir": report.bundle_dir,
+            "manifest": _serialize_manifest(report.manifest, verbose=options.verbose),
+            "manifest_sha256": report.manifest_sha256,
+            "counts": report.counts,
+            "total_size_bytes": report.total_size_bytes,
+            "sqlite_size_bytes": report.sqlite_size_bytes,
+            "tantivy_chs_size_bytes": report.tantivy_chs_size_bytes,
+            "tantivy_en_size_bytes": report.tantivy_en_size_bytes,
+            "checksums_ok": report.checksums_ok,
+            "checksum_errors": report.checksum_errors,
+        }
+        if options.verbose:
+            inspect_payload["versions"] = report.versions
+        _echo_json(inspect_payload)
     else:
         bundle_manifest = report.manifest
         counts = report.counts
@@ -556,17 +694,8 @@ def inspect_cmd(
                 f"latest_beta={bundle_manifest.latest_beta or '-'}, "
                 f"previous_beta_base={bundle_manifest.previous_beta_base or '-'})"
             ),
+            *_format_effective_latest(bundle_manifest),
         ]
-        for label, channel_versions in (
-            ("effective_latest.rel: ", bundle_manifest.effective_latest.rel),
-            ("effective_latest.beta:", bundle_manifest.effective_latest.beta),
-        ):
-            if channel_versions is not None:
-                lines.append(
-                    f"  {label} textmap={channel_versions.textmap or '-'} "
-                    f"readable={channel_versions.readable or '-'} "
-                    f"subtitle={channel_versions.subtitle or '-'}"
-                )
         if counts is not None:
             locale_summary = _format_counts(counts.distinct_texts_by_locale)
             lines.append(

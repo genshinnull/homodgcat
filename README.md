@@ -17,9 +17,9 @@ uv run homodgcat unpack bundle.tar.zst dist/bundle --manifest-sha256 "$(cat conf
 
 # Or build a bundle from local upstream repos
 cp sources.example.json sources.json                                   # gitignored; local read-only repo paths
-uv run homodgcat check                                                 # verify sources, commits, and schemas
+uv run homodgcat check                                                 # verify sources, commits, schemas, and substitutions
 uv run homodgcat build                                                 # writes dist/{bundle/,bundle.tar.zst,schemas/}
-uv run homodgcat inspect [--manifest-sha256 <sha256>]                  # verify bundle manifest and checksums
+uv run homodgcat inspect [BUNDLE] [--manifest-sha256 <sha256>]         # verify bundle dir or .tar.zst archive
 
 # Serve web UI
 pnpm --dir web install && pnpm --dir web run build                     # build frontend assets

@@ -329,7 +329,11 @@ def _stream_into_aggregator(
         raw_map: Mapping[str, str],
     ) -> tuple[list[tuple[str, str]], dict[str, str]]:
         return normalize_raw_textmap(
-            raw_map, locale=locale, manual_textmap=manual_textmap, substitutions=substitutions
+            raw_map,
+            locale=locale,
+            manual_textmap=manual_textmap,
+            substitutions=substitutions,
+            strict_realnames=True,
         )
 
     for (

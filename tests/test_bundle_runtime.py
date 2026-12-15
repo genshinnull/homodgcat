@@ -293,6 +293,52 @@ class TestBundleRuntime:
             FileNotFoundError, manifest_mod.read_sqlite_stats, tmp_path / "missing.sqlite"
         )
 
+    def test_inspect_archive_verify_skip_and_errors(
+        self, compiled_bundle_rel_beta: _BundlePair, tmp_path: Path
+    ) -> None:
+        bdir, m = compiled_bundle_rel_beta
+        ap = _pack(bdir, tmp_path / "bundle.tar.zst", level=1, nb_workers=1)
+        expected_sha = manifest_mod.compute_file_sha256(bdir / "manifest.json")
+
+        rep = archive_mod.inspect_archive(ap, expected_manifest_sha256=expected_sha)
+        assert rep.archive_path == str(ap.resolve())
+        assert rep.manifest == m and rep.manifest_sha256 == expected_sha
+        assert rep.archive_size_bytes == ap.stat().st_size
+        assert rep.checksums_ok is True and rep.checksum_errors == []
+
+        fast = archive_mod.inspect_archive(
+            ap, verify_checksums=False, expected_manifest_sha256=expected_sha
+        )
+        assert fast.checksums_ok is None and fast.checksum_errors == []
+
+        fx.assert_raises(
+            ValueError,
+            archive_mod.inspect_archive,
+            ap,
+            verify_checksums=False,
+            expected_manifest_sha256="0" * 64,
+            match="sha256 mismatch",
+        )
+        fx.assert_raises(
+            FileNotFoundError, archive_mod.inspect_archive, tmp_path / "missing.tar.zst"
+        )
+
+        tampered = shutil.copytree(bdir, tmp_path / "tampered_arc_src")
+        (tampered / "data.sqlite").write_bytes((tampered / "data.sqlite").read_bytes() + b"x")
+        tampered_ap = _pack(tampered, tmp_path / "tampered.tar.zst", level=1, nb_workers=1)
+        bad_rep = archive_mod.inspect_archive(tampered_ap, expected_manifest_sha256=expected_sha)
+        assert bad_rep.checksums_ok is False
+        assert any("sha256 mismatch for data.sqlite" in err for err in bad_rep.checksum_errors)
+
+        bad_first = tmp_path / "bad_first.tar.zst"
+        with zstd.open(bad_first, mode="wb") as zf, tarfile.open(fileobj=zf, mode="w|") as tf:
+            info = tarfile.TarInfo("data.sqlite")
+            info.size = 4
+            tf.addfile(info, io.BytesIO(b"1234"))
+        fx.assert_raises(
+            ValueError, archive_mod.inspect_archive, bad_first, match="first archive member"
+        )
+
     def test_pack_and_unpack_round_trip_and_overwrite_guard(
         self, compiled_bundle_rel_beta: _BundlePair, tmp_path: Path
     ) -> None:

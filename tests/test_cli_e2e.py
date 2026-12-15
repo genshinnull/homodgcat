@@ -50,12 +50,21 @@ def _jerr(runner: CliRunner, args: Sequence[str], code: int, err_type: str) -> N
     assert (p["ok"], p["error_type"]) == (False, err_type)
 
 
-def _assert_stats(p: dict[str, object]) -> None:
-    mf, vers, cnts = p["manifest"], p["versions"], p["counts"]
-    assert isinstance(mf, dict) and isinstance(vers, list) and isinstance(cnts, dict)
+def _assert_stats(p: dict[str, object], *, verbose: bool = False) -> None:
+    mf, cnts = p["manifest"], p["counts"]
+    assert isinstance(mf, dict) and isinstance(cnts, dict)
     assert "versions" not in mf and "counts" not in mf
-    assert [v["label"] for v in vers] == ["0.9", "7.1", "7.2", "7.2.50", "7.2.51"]
     assert cnts["versions"] == 5 and cnts["distinct_texts"] > 0
+    if verbose:
+        vers = p["versions"]
+        assert isinstance(vers, list)
+        assert [v["label"] for v in vers] == ["0.9", "7.1", "7.2", "7.2.50", "7.2.51"]
+        assert isinstance(mf["sha256"], dict) and mf["sha256"]
+        assert "file_count" not in mf
+    else:
+        assert "versions" not in p
+        assert "sha256" not in mf
+        assert isinstance(mf["file_count"], int) and mf["file_count"] > 0
 
 
 def _write_rel_ws(ws: Path, repo: Path, commits: dict[str, str]) -> None:
@@ -123,15 +132,24 @@ class TestCliEndToEnd:
         exp_out = [
             *("[OK] rel-current", "latest=7.2", "[OK] schema 7.1 (mapping 7.1):"),
             *("[OK] schema 7.2 (mapping 7.2):", "[OK] schema 7.2.51 (mapping 7.2.5x):"),
+            "[OK] substitutions (7.2, 7.2.51): 0 unmapped REALNAME IDs",
         ]
         assert all(s in txt.stdout for s in exp_out) and "Done in " in txt.stderr
-        assert "[1/2] Checking data sources..." in txt.stderr
-        assert "[2/2] Resolving and validating active schemas..." in txt.stderr
+        assert "[1/3] Checking data sources..." in txt.stderr
+        assert "[2/3] Resolving and validating active schemas..." in txt.stderr
+        assert "[3/3] Checking active substitutions..." in txt.stderr
 
         rcj = _run(r, ["check", "--json"])
         assert rcj.stderr == ""
         p = json.loads(rcj.stdout)
-        assert (p["ok"], p["sources"]["ok"], p["schemas"]["ok"]) == (True, True, True)
+        assert (
+            p["ok"],
+            p["sources"]["ok"],
+            p["schemas"]["ok"],
+            p["substitutions"]["ok"],
+        ) == (True, True, True, True)
+        assert p["substitutions"]["checked_versions"] == ["7.2", "7.2.51"]
+        assert p["substitutions"]["unmapped_realnames"] == []
         snaps = p["schemas"]["snapshots"]
         assert [s["snapshot_version"] for s in snaps] == ["7.1", "7.2", "7.2.51"]
         assert [s["mapping_version"] for s in snaps] == ["7.1", "7.2", "7.2.5x"]
@@ -143,7 +161,7 @@ class TestCliEndToEnd:
         rq = _run(r, ["--json", "-q", "check", "--schemas-only"])
         pq = json.loads(rq.stdout)
         assert rq.stderr == "" and pq["ok"] is True and pq["sources"] is None
-        assert pq["schemas"]["ok"] is True
+        assert pq["schemas"]["ok"] is True and pq["substitutions"] is None
         ro = str(schema_cli_workspace.sources_rel_only_path)
         rr = _run(r, ["check", "--sources-only", "--sources", ro])
         assert "[SKIP] beta-primary" in rr.stdout and "[SKIP] beta-readable" in rr.stdout
@@ -210,7 +228,9 @@ class TestCliEndToEnd:
             "Done in ",
         ):
             assert s in rbv.stderr
-        assert json.loads(rbv.stdout)["ok"] is True
+        bpv = json.loads(rbv.stdout)
+        assert bpv["ok"] is True
+        _assert_stats(bpv, verbose=True)
         rrb = _run(r, ["build", "-o", str(out_root), "-q"])
         rebuilt_sha = compute_file_sha256(bdir / "manifest.json")
         assert (
@@ -223,6 +243,37 @@ class TestCliEndToEnd:
         assert bdir.is_dir() and arc.is_file() and inspect_bundle(str(bdir)).checksums_ok is True
         sfiles = [out_root / f"schemas/field_mappings_{v}.json" for v in ("7.1", "7.2", "7.2.5x")]
         assert all(p.is_file() for p in sfiles)
+        arc_nv = json.loads(
+            _run(
+                r,
+                ["inspect", str(arc), "--no-verify", "--manifest-sha256", rebuilt_sha, "--json"],
+            ).stdout
+        )
+        assert (
+            arc_nv["ok"],
+            arc_nv["checksums_ok"],
+            arc_nv["manifest_sha256"],
+            arc_nv["manifest"]["file_count"],
+        ) == (True, None, rebuilt_sha, mf["file_count"])
+        assert "sha256" not in arc_nv["manifest"]
+        arc_full = json.loads(
+            _run(r, ["inspect", str(arc), "--manifest-sha256", rebuilt_sha, "-v", "--json"]).stdout
+        )
+        assert (arc_full["ok"], arc_full["checksums_ok"], arc_full["checksum_errors"]) == (
+            True,
+            True,
+            [],
+        )
+        assert len(arc_full["manifest"]["sha256"]) == mf["file_count"]
+        arc_txt = _run(r, ["inspect", str(arc), "--manifest-sha256", rebuilt_sha])
+        assert f"Archive: {arc.resolve()}" in arc_txt.stdout
+        assert "checksums:       OK" in arc_txt.stdout
+        _jerr(
+            r,
+            ["inspect", str(arc), "--no-verify", "--manifest-sha256", "0" * 64, "--json"],
+            1,
+            "ValueError",
+        )
         dest = tmp_path / "unpacked_bundle"
         ru = _run(r, ["unpack", str(arc), str(dest), "--manifest-sha256", rebuilt_sha, "--json"])
         assert ru.stderr == ""
@@ -230,7 +281,7 @@ class TestCliEndToEnd:
         assert (up["ok"], up["manifest_sha256"], up["files_verified"]) == (
             True,
             rebuilt_sha,
-            len(mf["sha256"]),
+            mf["file_count"],
         )
         assert inspect_bundle(dest).checksums_ok is True
         _jerr(
@@ -328,6 +379,12 @@ class TestCliEndToEnd:
             expected_sha,
         )
         _assert_stats(p)
+        pv = json.loads(
+            _run(
+                r, ["inspect", str(bdir), "--manifest-sha256", expected_sha, "-v", "--json"]
+            ).stdout
+        )
+        _assert_stats(pv, verbose=True)
         _jerr(
             r,
             ["inspect", str(bdir), "--manifest-sha256", "0" * 64, "--json"],
@@ -378,7 +435,9 @@ class TestCliEndToEnd:
         assert bt.stderr == ""
         pb = json.loads(_run(r, ["inspect", str(tamp), "--json"], code=1).stdout)
         assert pb["ok"] is False and pb["checksums_ok"] is False
-        assert pb["counts"] is None and pb["versions"] == [] and pb["checksum_errors"]
+        assert pb["counts"] is None and "versions" not in pb and pb["checksum_errors"]
+        pbv = json.loads(_run(r, ["inspect", str(tamp), "-v", "--json"], code=1).stdout)
+        assert pbv["versions"] == []
         _run(r, ["inspect", str(tamp), "--no-verify"])
         shutil.copytree(bdir, corrupt)
         (corrupt / "data.sqlite").write_bytes(b"not-a-sqlite-database")
@@ -405,7 +464,7 @@ class TestCliEndToEnd:
         cli_m = importlib.import_module("homodgcat.cli.main")
         monkeypatch.setattr(cli_m, "read_sqlite_stats", _forbid)
         out_root = tmp_path / "bg_stats_out"
-        p = json.loads(_run(r, ["build", "--out", str(out_root), "--json"]).stdout)
+        p = json.loads(_run(r, ["build", "--out", str(out_root), "-v", "--json"]).stdout)
         assert p["ok"] is True
         exp_v, exp_c = read_sqlite_stats(out_root / "bundle/data.sqlite")
         assert [v["label"] for v in p["versions"]] == [v.label for v in exp_v]
@@ -459,12 +518,16 @@ class TestCliEndToEnd:
         p1 = json.loads(
             _run(
                 r,
-                ["build", "--out", str(out1), "--workers", "1", "--json"],
+                ["build", "--out", str(out1), "--workers", "1", "-v", "--json"],
                 env={"HOMODGCAT_WORKERS": "3"},
             ).stdout
         )
         p3 = json.loads(
-            _run(r, ["build", "--out", str(out3), "--json"], env={"HOMODGCAT_WORKERS": "3"}).stdout
+            _run(
+                r,
+                ["build", "--out", str(out3), "-v", "--json"],
+                env={"HOMODGCAT_WORKERS": "3"},
+            ).stdout
         )
         assert p1["ok"] is True and p3["ok"] is True
         assert p1["counts"]["dialogue"] is not None
@@ -502,3 +565,39 @@ class TestCliEndToEnd:
             collect_bundle_checksums(out1 / "bundle", max_workers=0)
         with pytest.raises(ValueError, match="nb_workers must be >= 0"):
             stage_bundle_archive(out1 / "bundle", tmp_path / "bad.tar.zst", nb_workers=-1)
+
+    def test_check_and_build_reject_unmapped_realname_ids(
+        self, schema_cli_workspace: _Workspace, tmp_path: Path, monkeypatch: _MonkeyPatch
+    ) -> None:
+        r = CliRunner()
+        ws_copy = tmp_path / "realname_ws"
+        shutil.copytree(schema_cli_workspace.root, ws_copy)
+        sub_path = ws_copy / "config/substitutions.json"
+        sub_data = json.loads(sub_path.read_text(encoding="utf-8"))
+        sub_data["placeholders"]["realnames"] = {"2": {"CHS": "小家伙", "EN": "Little Guy"}}
+        write_json(sub_path, sub_data)
+        monkeypatch.chdir(ws_copy)
+
+        res_txt = _run(r, ["check"], code=1)
+        assert "[FAIL] substitutions (7.2, 7.2.51): 1 unmapped REALNAME ID(s)" in res_txt.stdout
+        assert "REALNAME ID 1:" in res_txt.stdout
+
+        res_json = _run(r, ["check", "--json"], code=1)
+        payload = json.loads(res_json.stdout)
+        assert (payload["ok"], payload["sources"]["ok"], payload["schemas"]["ok"]) == (
+            False,
+            True,
+            True,
+        )
+        sub_rep = payload["substitutions"]
+        assert sub_rep["ok"] is False and len(sub_rep["unmapped_realnames"]) == 1
+        item = sub_rep["unmapped_realnames"][0]
+        assert item["id"] == "1" and item["count"] >= 2
+        locales = {sample["locale"] for sample in item["samples"]}
+        assert locales == {"CHS", "EN"}
+
+        build_err = json.loads(
+            _run(r, ["build", "--out", str(tmp_path / "rn_out"), "--json"], code=1).stdout
+        )
+        assert (build_err["ok"], build_err["error_type"]) == (False, "ValueError")
+        assert "REALNAME" in build_err["error"] and "1" in build_err["error"]

@@ -8,11 +8,22 @@ from homodgcat.core.types import Channel
 from homodgcat.sources.base import SourceError
 from homodgcat.sources.git_reader import GitRepoSession, run_git_text
 
+_PRIMARY_COVERAGE_DIRS: tuple[str, ...] = (
+    "BinOutput",
+    "ExcelBinOutput",
+    "Readable",
+    "Subtitle",
+    "TextMap",
+)
+_SUPPLEMENTARY_COVERAGE_DIRS: tuple[str, ...] = ("CHS", "EN", "Readable")
+
 
 class UnmappedCommit(msgspec.Struct, kw_only=True, frozen=True):
     sha: str
     date: str
     subject: str
+    dirs_present: tuple[str, ...] = ()
+    dirs_changed: tuple[str, ...] = ()
 
 
 class SourceCheckItem(msgspec.Struct, kw_only=True, frozen=True):
@@ -23,6 +34,8 @@ class SourceCheckItem(msgspec.Struct, kw_only=True, frozen=True):
     ok: bool
     mapped_count: int
     latest_mapped_version: str | None = None
+    latest_dirs_present: tuple[str, ...] = ()
+    latest_dirs_changed: tuple[str, ...] = ()
     unmapped_commits: tuple[UnmappedCommit, ...] = ()
     errors: tuple[str, ...] = ()
 
@@ -33,8 +46,42 @@ class SourceCheckReport(msgspec.Struct, kw_only=True, frozen=True):
     unconfigured: tuple[str, ...] = ()
 
 
+def _watched_dirs(source_id: str) -> tuple[str, ...]:
+    return (
+        _SUPPLEMENTARY_COVERAGE_DIRS
+        if source_id == config_models.BETA_READABLE_SOURCE_ID
+        else _PRIMARY_COVERAGE_DIRS
+    )
+
+
+def _git_dirs_present(repo: Path, sha: str, watched: tuple[str, ...]) -> tuple[str, ...]:
+    proc = run_git_text(repo, ("ls-tree", "--name-only", sha, "--", *watched))
+    if proc.returncode != 0:
+        return ()
+    found = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    return tuple(name for name in watched if name in found)
+
+
+def _git_dirs_changed(
+    repo: Path, sha: str, base_sha: str | None, watched: tuple[str, ...]
+) -> tuple[str, ...]:
+    compare_base = base_sha
+    if compare_base is None:
+        parent = run_git_text(repo, ("rev-parse", "--verify", f"{sha}^"))
+        if parent.returncode != 0:
+            return _git_dirs_present(repo, sha, watched)
+        compare_base = parent.stdout.strip()
+    proc = run_git_text(
+        repo, ("diff-tree", "--no-commit-id", "--name-only", compare_base, sha, "--", *watched)
+    )
+    if proc.returncode != 0:
+        return ()
+    found = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    return tuple(name for name in watched if name in found)
+
+
 def _find_unmapped(
-    repo: Path, latest_sha: str | None, mapped: set[str]
+    repo: Path, latest_sha: str | None, mapped: set[str], watched: tuple[str, ...]
 ) -> tuple[tuple[UnmappedCommit, ...], str | None]:
     head = run_git_text(repo, ("rev-parse", "--verify", "HEAD^{commit}"))
     if head.returncode != 0:
@@ -50,8 +97,15 @@ def _find_unmapped(
     log = run_git_text(repo, args)
     if log.returncode != 0:
         return (), f"git log failed in {repo}: {log.stderr.strip()}"
+    diff_base = latest_sha if is_ancestor else None
     unmapped = tuple(
-        UnmappedCommit(sha=parts[0], date=parts[1], subject=parts[2])
+        UnmappedCommit(
+            sha=parts[0],
+            date=parts[1],
+            subject=parts[2],
+            dirs_present=_git_dirs_present(repo, parts[0], watched),
+            dirs_changed=_git_dirs_changed(repo, parts[0], diff_base, watched),
+        )
         for line in log.stdout.splitlines()
         if line.strip() and len(parts := line.split("\t", 2)) == 3 and parts[0] not in mapped
     )
@@ -61,6 +115,9 @@ def _find_unmapped(
 def _check_one(source_config: config_models.ResolvedSourceConfig) -> SourceCheckItem:
     errors: list[str] = []
     unmapped: tuple[UnmappedCommit, ...] = ()
+    watched = _watched_dirs(source_config.id)
+    latest_dirs_present: tuple[str, ...] = ()
+    latest_dirs_changed: tuple[str, ...] = ()
     latest_version = (
         source_config.version.label
         if source_config.kind == "directory" and source_config.version
@@ -69,8 +126,12 @@ def _check_one(source_config: config_models.ResolvedSourceConfig) -> SourceCheck
     if not source_config.path.is_dir():
         label = "Directory" if source_config.kind == "directory" else "Git repository path"
         errors.append(f"{label} does not exist: {source_config.path}")
+    elif source_config.kind == "directory":
+        latest_dirs_present = tuple(
+            name for name in watched if (source_config.path / name).is_dir()
+        )
     elif source_config.kind == "git":
-        mapped, latest_sha = set[str](), None
+        mapped, latest_sha, prev_sha = set[str](), None, None
         with GitRepoSession(source_config.path) as session:
             if not source_config.commits:
                 try:
@@ -89,8 +150,14 @@ def _check_one(source_config: config_models.ResolvedSourceConfig) -> SourceCheck
                             errors.append(f"Version {version.label} ({sha}): {exc}")
                 for version, sha in source_config.commits.items():
                     if sha in verified_commits:
+                        prev_sha = latest_sha
                         latest_sha, latest_version = verified_commits[sha], version.label
                         mapped.add(latest_sha)
+        if not errors and latest_sha is not None:
+            latest_dirs_present = _git_dirs_present(source_config.path, latest_sha, watched)
+            latest_dirs_changed = _git_dirs_changed(
+                source_config.path, latest_sha, prev_sha, watched
+            )
         if (
             not errors
             and (
@@ -99,7 +166,7 @@ def _check_one(source_config: config_models.ResolvedSourceConfig) -> SourceCheck
             )
             and (latest_sha is not None or not source_config.commits)
         ):
-            unmapped, log_err = _find_unmapped(source_config.path, latest_sha, mapped)
+            unmapped, log_err = _find_unmapped(source_config.path, latest_sha, mapped, watched)
             if log_err:
                 errors.append(log_err)
     return SourceCheckItem(
@@ -110,6 +177,8 @@ def _check_one(source_config: config_models.ResolvedSourceConfig) -> SourceCheck
         ok=not errors,
         mapped_count=1 if source_config.kind == "directory" else len(source_config.commits),
         latest_mapped_version=latest_version,
+        latest_dirs_present=latest_dirs_present,
+        latest_dirs_changed=latest_dirs_changed,
         unmapped_commits=unmapped,
         errors=tuple(errors),
     )

@@ -107,10 +107,30 @@ def _replace_gender_pair(match: re.Match[str]) -> str:
     return f"({single})" if (single := male or female) else ""
 
 
+def find_unmapped_realname_ids(
+    raw_text: str,
+    *,
+    locale: Locale,
+    substitutions: SubstitutionTable,
+) -> tuple[str, ...]:
+    if "{REALNAME[" not in raw_text:
+        return ()
+    missing: list[str] = []
+    seen: set[str] = set()
+    for match in _REALNAME_TAG_RE.finditer(raw_text):
+        realname_id = match.group(1)
+        if realname_id not in seen and substitutions.realname(realname_id, locale) is None:
+            seen.add(realname_id)
+            missing.append(realname_id)
+    return tuple(missing)
+
+
 def _build_replacers(
     locale: Locale,
     manual_textmap: Mapping[str, str] | None,
     substitutions: SubstitutionTable | None,
+    *,
+    on_unmapped_realname: Callable[[str], None] | None = None,
 ) -> _Replacers:
     manual_get = (manual_textmap or {}).get
 
@@ -123,15 +143,18 @@ def _build_replacers(
 
     if substitutions is None:
         return _replace_sexpro, None, None
+
+    def _replace_realname(match: re.Match[str]) -> str:
+        realname_id = match.group(1)
+        if (resolved := substitutions.realname(realname_id, locale)) is None:
+            if on_unmapped_realname is not None:
+                on_unmapped_realname(realname_id)
+            return match.group(0)
+        return resolved
+
     return (
         _replace_sexpro,
-        (
-            lambda match: (
-                match.group(0)
-                if (resolved := substitutions.realname(match.group(1), locale)) is None
-                else resolved
-            )
-        ),
+        _replace_realname,
         substitutions.nickname(locale),
     )
 
@@ -230,10 +253,19 @@ def normalize_raw_textmap(
     locale: Locale,
     manual_textmap: Mapping[str, str] | None = None,
     substitutions: SubstitutionTable | None = None,
+    strict_realnames: bool = False,
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
     if not raw_textmap:
         return [], {}
-    replacers = _build_replacers(locale, manual_textmap, substitutions)
+    unmapped_realnames: set[str] | None = (
+        set() if (strict_realnames and substitutions is not None) else None
+    )
+    replacers = _build_replacers(
+        locale,
+        manual_textmap,
+        substitutions,
+        on_unmapped_realname=unmapped_realnames.add if unmapped_realnames is not None else None,
+    )
     items: list[tuple[str, str]] = []
     rubies: dict[str, str] = {}
     for text_key, raw_value in raw_textmap.items():
@@ -245,5 +277,10 @@ def normalize_raw_textmap(
             items.append((text_key, normalized[0]))
             if normalized[2]:
                 rubies[text_key] = normalized[2]
+    if unmapped_realnames:
+        ids = ", ".join(sorted(unmapped_realnames, key=int))
+        raise ValueError(
+            f"Unmapped REALNAME placeholder ID(s) missing from config/substitutions.json: {ids}"
+        )
     items.sort(key=itemgetter(0))
     return items, rubies
