@@ -3,7 +3,8 @@ from __future__ import annotations
 import contextlib
 import itertools
 import sqlite3
-from collections.abc import Generator, Iterable, Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from operator import attrgetter
 from pathlib import Path
 from typing import cast
@@ -15,7 +16,12 @@ from homodgcat.core.codec import staging_path
 from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
 from homodgcat.core.resources import resolve_build_concurrency
 from homodgcat.core.tokenize import normalize_for_search
-from homodgcat.dialogue.models import DialogueBuildResult
+from homodgcat.core.types import CHANNELS, Channel
+from homodgcat.dialogue.models import (
+    DialogueBuildResult,
+    DialogueLineRecord,
+    SpeakerRecord,
+)
 from homodgcat.pipeline.schema_sql import INDEXES_DDL, TABLES_DDL
 
 type _SqlValue = int | str | bytes | None
@@ -23,12 +29,47 @@ type _SqlRow = tuple[_SqlValue, ...]
 type _DialogueLookup = tuple[
     dict[str, int], set[tuple[str, int]], dict[str, int], set[tuple[str, int]]
 ]
+type _DialogueInput = Mapping[Channel, DialogueBuildResult] | DialogueBuildResult | None
+type _ConvHeader = tuple[
+    str,
+    str,
+    int | None,
+    str,
+    int | None,
+    str | None,
+    int,
+    int,
+]
+type _LinePayload = tuple[
+    str,
+    int,
+    int,
+    str,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    str | None,
+    str | None,
+    int,
+    str,
+]
 
 _MULTI_INSERT_ROWS = 500
 _SQLITE_STAGING_CACHE_KB = -1_048_576
 _SQLITE_INDEX_CACHE_KB = -8_192
 _SQLITE_MMAP_BYTES = 1_073_741_824
 _JSON_ENCODER = msgspec.json.Encoder()
+_EMPTY_LOOKUP: _DialogueLookup = ({}, set(), {}, set())
+
+
+def _normalize_dialogue_input(dialogue: _DialogueInput) -> dict[Channel, DialogueBuildResult]:
+    if dialogue is None:
+        return {}
+    if isinstance(dialogue, DialogueBuildResult):
+        return {"REL": dialogue}
+    return {ch: dialogue[ch] for ch in CHANNELS if ch in dialogue}
 
 
 def _norm_pair(chs: str, en: str) -> tuple[str, str, str, str]:
@@ -48,6 +89,23 @@ def _variant_cols(
         bm.encode_speaker_variants(override_variants),
         bm.encode_speaker_variants(title_variants),
     )
+
+
+def _remap_variants(
+    variants: Sequence[bm.SpeakerVariantCount],
+    speaker_map: Mapping[int, int],
+) -> tuple[bm.SpeakerVariantCount, ...]:
+    if not variants:
+        return ()
+    remapped = [
+        bm.SpeakerVariantCount(
+            speaker_id=speaker_map[item.speaker_id],
+            line_count=item.line_count,
+        )
+        for item in variants
+    ]
+    remapped.sort(key=lambda item: (-item.line_count, item.speaker_id))
+    return tuple(remapped)
 
 
 def _as_sql_rows(structs: Iterable[msgspec.Struct]) -> Iterator[_SqlRow]:
@@ -139,78 +197,115 @@ def _prepare_excel_data(
     excel_refs: Iterable[bm.ExcelRefRow],
     excel_file_contents: Iterable[bm.ExcelFileContentRow],
     excel_diffs: Iterable[bm.ExcelDiffRow],
-    dialogue_text_keys: set[str],
+    dialogue_text_keys_by_channel: Mapping[Channel, set[str]],
 ) -> tuple[
     list[_SqlRow], list[tuple[str, int, int, int, int, int, int, int]], list[_SqlRow], list[_SqlRow]
 ]:
     excel_file_list = list(excel_files)
     raw_refs = list(excel_refs)
     file_id_map = {excel_file.filename: excel_file.file_id for excel_file in excel_file_list}
-    pruned = bool(dialogue_text_keys) and any(
-        ref.in_rel and ref.text_key in dialogue_text_keys for ref in raw_refs
+    rel_dlg_keys = dialogue_text_keys_by_channel.get("REL", set())
+    beta_dlg_keys = dialogue_text_keys_by_channel.get("BETA", set())
+    pruned_rel = bool(rel_dlg_keys) and any(
+        ref.in_rel and ref.text_key in rel_dlg_keys for ref in raw_refs
     )
+    pruned_beta = bool(beta_dlg_keys) and any(
+        ref.in_beta and ref.text_key in beta_dlg_keys for ref in raw_refs
+    )
+    pruned_any = pruned_rel or pruned_beta
 
     rel_counts: dict[int, int] = {}
-    beta_ids: set[int] = set()
+    beta_counts: dict[int, int] = {}
     ref_tuples: list[tuple[str, int, int, int, int, int, int, int]] = []
     for ref in raw_refs:
         file_id = file_id_map[ref.filename]
-        in_rel = ref.in_rel and (not pruned or ref.text_key not in dialogue_text_keys)
-        if pruned and not in_rel and not ref.in_beta:
+        in_rel = ref.in_rel and (not pruned_rel or ref.text_key not in rel_dlg_keys)
+        in_beta = ref.in_beta and (not pruned_beta or ref.text_key not in beta_dlg_keys)
+        if pruned_any and not in_rel and not in_beta:
             continue
         if in_rel:
             rel_counts[file_id] = rel_counts.get(file_id, 0) + 1
-        if ref.in_beta:
-            beta_ids.add(file_id)
+        if in_beta:
+            beta_counts[file_id] = beta_counts.get(file_id, 0) + 1
         first_line_rel, match_count_rel = (
-            (ref.first_line_rel, ref.match_count_rel) if (in_rel or not pruned) else (0, 0)
+            (ref.first_line_rel, ref.match_count_rel) if (in_rel or not pruned_rel) else (0, 0)
+        )
+        first_line_beta, match_count_beta = (
+            (ref.first_line_beta, ref.match_count_beta) if (in_beta or not pruned_beta) else (0, 0)
         )
         ref_tuples.append(
             (
                 ref.text_key,
                 file_id,
                 int(in_rel),
-                int(ref.in_beta),
+                int(in_beta),
                 first_line_rel,
                 match_count_rel,
-                ref.first_line_beta,
-                ref.match_count_beta,
+                first_line_beta,
+                match_count_beta,
             )
         )
     ref_tuples.sort()
 
     rel_ids = set(rel_counts)
-    pruned_rel = (
+    beta_ids = set(beta_counts)
+    pruned_rel_names = (
         {
             excel_file.filename
             for excel_file in excel_file_list
             if excel_file.in_rel and excel_file.file_id not in rel_ids
         }
-        if pruned
+        if pruned_rel
+        else set()
+    )
+    pruned_beta_names = (
+        {
+            excel_file.filename
+            for excel_file in excel_file_list
+            if excel_file.in_beta and excel_file.file_id not in beta_ids
+        }
+        if pruned_beta
         else set()
     )
     excel_file_tuples: list[_SqlRow] = []
     for excel_file in excel_file_list:
-        in_rel, in_beta = (
-            (excel_file.file_id in rel_ids, excel_file.file_id in beta_ids)
-            if pruned
-            else (excel_file.in_rel, excel_file.in_beta)
-        )
-        if pruned and not in_rel and not in_beta:
+        in_rel = (excel_file.file_id in rel_ids) if pruned_any else excel_file.in_rel
+        in_beta = (excel_file.file_id in beta_ids) if pruned_any else excel_file.in_beta
+        if pruned_any and not in_rel and not in_beta:
             continue
         line_count_rel = (
-            (excel_file.line_count_rel if in_rel else 0) if pruned else excel_file.line_count_rel
+            (excel_file.line_count_rel if in_rel else 0)
+            if pruned_any
+            else excel_file.line_count_rel
+        )
+        line_count_beta = (
+            (excel_file.line_count_beta if in_beta else 0)
+            if pruned_any
+            else excel_file.line_count_beta
         )
         hash_count_rel = (
-            rel_counts.get(excel_file.file_id, 0) if pruned else excel_file.hash_count_rel
+            rel_counts.get(excel_file.file_id, 0) if pruned_any else excel_file.hash_count_rel
+        )
+        hash_count_beta = (
+            beta_counts.get(excel_file.file_id, 0) if pruned_any else excel_file.hash_count_beta
         )
         record_count_rel = (
             (excel_file.record_count_rel if in_rel else 0)
-            if pruned
+            if pruned_any
             else excel_file.record_count_rel
         )
+        record_count_beta = (
+            (excel_file.record_count_beta if in_beta else 0)
+            if pruned_any
+            else excel_file.record_count_beta
+        )
         byte_size_rel = (
-            (excel_file.byte_size_rel if in_rel else 0) if pruned else excel_file.byte_size_rel
+            (excel_file.byte_size_rel if in_rel else 0) if pruned_any else excel_file.byte_size_rel
+        )
+        byte_size_beta = (
+            (excel_file.byte_size_beta if in_beta else 0)
+            if pruned_any
+            else excel_file.byte_size_beta
         )
         excel_file_tuples.append(
             (
@@ -221,13 +316,13 @@ def _prepare_excel_data(
                 int(in_rel),
                 int(in_beta),
                 line_count_rel,
-                excel_file.line_count_beta,
+                line_count_beta,
                 hash_count_rel,
-                excel_file.hash_count_beta,
+                hash_count_beta,
                 record_count_rel,
-                excel_file.record_count_beta,
+                record_count_beta,
                 byte_size_rel,
-                excel_file.byte_size_beta,
+                byte_size_beta,
             )
         )
     content_tuples: list[_SqlRow] = [
@@ -239,7 +334,7 @@ def _prepare_excel_data(
         )
         for content in excel_file_contents
         if (file_id := file_id_map.get(content.filename)) is not None
-        and (not pruned or file_id in (rel_ids if content.channel == "REL" else beta_ids))
+        and (not pruned_any or file_id in (rel_ids if content.channel == "REL" else beta_ids))
     ]
     locale_to_code = bm.LOCALE_TO_CODE
     diff_tuples: list[_SqlRow] = [
@@ -254,12 +349,15 @@ def _prepare_excel_data(
             diff.diff_zstd,
         )
         for diff in excel_diffs
-        if not (diff.channel == "REL" and diff.filename in pruned_rel)
+        if not (
+            (diff.channel == "REL" and diff.filename in pruned_rel_names)
+            or (diff.channel == "BETA" and diff.filename in pruned_beta_names)
+        )
     ]
     return excel_file_tuples, ref_tuples, content_tuples, diff_tuples
 
 
-def _build_dialogue_lookup(
+def _build_channel_dialogue_lookup(
     dialogue_result: DialogueBuildResult | None, *, need_pairs: bool
 ) -> tuple[set[str], _DialogueLookup]:
     keys: set[str] = set()
@@ -284,11 +382,21 @@ def _build_dialogue_lookup(
     return keys, (chs_primary, chs_extra, en_primary, en_extra)
 
 
+def _has_dialogue_ref(
+    lookup: _DialogueLookup, locale_code: int, text_key: str, doc_id: int
+) -> bool:
+    chs_primary, chs_extra, en_primary, en_extra = lookup
+    primary, extra = (
+        (chs_primary, chs_extra) if locale_code == bm.LOCALE_CHS else (en_primary, en_extra)
+    )
+    return primary.get(text_key) == doc_id or (bool(extra) and (text_key, doc_id) in extra)
+
+
 def _insert_text_records(
     conn: sqlite3.Connection,
     records: Iterable[bm.TextRecordRow],
     populate: bool,
-    dialogue_lookup: _DialogueLookup,
+    dialogue_lookups: Mapping[Channel, _DialogueLookup],
     excel_keys: tuple[set[str], set[str]],
 ) -> None:
     ordered_records = sorted(records, key=attrgetter("doc_id"))
@@ -308,9 +416,10 @@ def _insert_text_records(
         bulk=True,
     )
 
-    chs_primary, chs_extra, en_primary, en_extra = dialogue_lookup
+    rel_lookup = dialogue_lookups.get("REL", _EMPTY_LOOKUP)
+    beta_lookup = dialogue_lookups.get("BETA", _EMPTY_LOOKUP)
     locale_get, source_get = bm.LOCALE_TO_CODE.get, bm.TEXT_SOURCE_TO_CODE.get
-    chs_get, en_get, span_get = chs_primary.get, en_primary.get, span_ids.__getitem__
+    span_get = span_ids.__getitem__
     in_rel_excel, in_beta_excel = excel_keys[0].__contains__, excel_keys[1].__contains__
     ref_other, ref_none = bm.REF_KIND_OTHER, bm.REF_KIND_NONE
     ref_excel, ref_dialogue = bm.REF_KIND_EXCEL, bm.REF_KIND_DIALOGUE
@@ -335,21 +444,21 @@ def _insert_text_records(
             ):
                 text_key, doc_id = record.text_key, record.doc_id
                 if record.in_latest_rel:
-                    first_get, extra = (
-                        (chs_get, chs_extra) if locale_code == bm.LOCALE_CHS else (en_get, en_extra)
-                    )
-                    is_dialogue = first_get(text_key) == doc_id or (
-                        bool(extra) and (text_key, doc_id) in extra
-                    )
                     ref_kind_rel = (
                         ref_dialogue
-                        if is_dialogue
+                        if _has_dialogue_ref(rel_lookup, locale_code, text_key, doc_id)
                         else ref_excel
                         if in_rel_excel(text_key)
                         else ref_none
                     )
                 if record.in_latest_beta:
-                    ref_kind_beta = ref_excel if in_beta_excel(text_key) else ref_none
+                    ref_kind_beta = (
+                        ref_dialogue
+                        if _has_dialogue_ref(beta_lookup, locale_code, text_key, doc_id)
+                        else ref_excel
+                        if in_beta_excel(text_key)
+                        else ref_none
+                    )
             extend(
                 (
                     record.doc_id,
@@ -415,19 +524,28 @@ def write_text_tables(
     changelog_entries: Iterable[bm.ChangelogEntryRow],
     excel_file_contents: Iterable[bm.ExcelFileContentRow] = (),
     excel_diffs: Iterable[bm.ExcelDiffRow] = (),
-    dialogue_result: DialogueBuildResult | None = None,
+    dialogue_result: _DialogueInput = None,
     populate_ref_kinds: bool | None = None,
 ) -> None:
-    should_populate = (
-        dialogue_result is not None if populate_ref_kinds is None else populate_ref_kinds
-    )
-    dialogue_keys, dialogue_lookup = _build_dialogue_lookup(
-        dialogue_result, need_pairs=should_populate
-    )
+    by_channel = _normalize_dialogue_input(dialogue_result)
+    should_populate = bool(by_channel) if populate_ref_kinds is None else populate_ref_kinds
+    dialogue_keys_by_channel: dict[Channel, set[str]] = {}
+    dialogue_lookups: dict[Channel, _DialogueLookup] = {}
+    for channel in CHANNELS:
+        keys, lookup = _build_channel_dialogue_lookup(
+            by_channel.get(channel), need_pairs=should_populate
+        )
+        dialogue_keys_by_channel[channel] = keys
+        dialogue_lookups[channel] = lookup
     excel_file_tuples, ref_tuples, content_tuples, diff_tuples = _prepare_excel_data(
-        excel_files, excel_refs, excel_file_contents, excel_diffs, dialogue_keys
+        excel_files,
+        excel_refs,
+        excel_file_contents,
+        excel_diffs,
+        dialogue_keys_by_channel,
     )
-    dialogue_keys.clear()
+    for keys in dialogue_keys_by_channel.values():
+        keys.clear()
     excel_rel_keys = {row[0] for row in ref_tuples if row[2]} if should_populate else set()
     excel_beta_keys = {row[0] for row in ref_tuples if row[3]} if should_populate else set()
 
@@ -462,13 +580,16 @@ def write_text_tables(
                 conn,
                 text_records,
                 should_populate,
-                dialogue_lookup,
+                dialogue_lookups,
                 (excel_rel_keys, excel_beta_keys),
             )
         finally:
             conn.execute("PRAGMA ignore_check_constraints = OFF")
-        for lookup in (*dialogue_lookup, excel_rel_keys, excel_beta_keys):
-            lookup.clear()
+        for lookup in dialogue_lookups.values():
+            for bucket in lookup:
+                bucket.clear()
+        excel_rel_keys.clear()
+        excel_beta_keys.clear()
         for table, rows, bulk in (
             ("excel_files", excel_file_tuples, False),
             ("text_excel_refs", ref_tuples, True),
@@ -529,31 +650,217 @@ def write_text_tables(
             _backfill_changelog_diffs(conn)
 
 
-def write_dialogue_tables(conn: sqlite3.Connection, dialogue: DialogueBuildResult) -> None:
+def _speaker_is_active(speaker: SpeakerRecord | None) -> int:
+    if speaker is None:
+        return 0
+    return int(
+        speaker.line_count > 0 or speaker.override_line_count > 0 or speaker.title_line_count > 0
+    )
+
+
+def _merge_speakers(
+    by_channel: Mapping[Channel, DialogueBuildResult],
+) -> tuple[list[_SqlRow], dict[Channel, dict[int, int]]]:
     encode = _JSON_ENCODER.encode
-    with _transaction(conn):
-        _insert_rows(
-            conn,
-            "speakers",
-            (
-                (
-                    speaker.speaker_id,
-                    *_norm_pair(speaker.name_chs, speaker.name_en),
-                    encode(speaker.talk_role_types).decode(),
-                    encode(speaker.talk_role_ids).decode(),
-                    speaker.line_count,
-                    speaker.override_line_count,
-                    speaker.title_line_count,
-                )
-                for speaker in dialogue.speakers
-            ),
+    ordered_keys: list[tuple[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    per_key: dict[tuple[str, str], dict[Channel, SpeakerRecord]] = {}
+    for channel in CHANNELS:
+        if (result := by_channel.get(channel)) is None:
+            continue
+        sorted_speakers = sorted(
+            result.speakers,
+            key=lambda item: (item.speaker_id, item.name_chs, item.name_en),
         )
+        for speaker in sorted_speakers:
+            key = (speaker.name_chs, speaker.name_en)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                ordered_keys.append(key)
+            per_key.setdefault(key, {})[channel] = speaker
+
+    speaker_rows: list[_SqlRow] = []
+    speaker_maps: dict[Channel, dict[int, int]] = {ch: {} for ch in by_channel}
+    for unified_id, key in enumerate(ordered_keys, start=1):
+        entry = per_key[key]
+        rel_spk = entry.get("REL")
+        beta_spk = entry.get("BETA")
+        if rel_spk is not None:
+            speaker_maps["REL"][rel_spk.speaker_id] = unified_id
+        if beta_spk is not None:
+            speaker_maps["BETA"][beta_spk.speaker_id] = unified_id
+        speaker_rows.append(
+            (
+                unified_id,
+                *_norm_pair(key[0], key[1]),
+                _speaker_is_active(rel_spk),
+                _speaker_is_active(beta_spk),
+                encode(rel_spk.talk_role_types).decode() if rel_spk is not None else "[]",
+                encode(beta_spk.talk_role_types).decode() if beta_spk is not None else "[]",
+                encode(rel_spk.talk_role_ids).decode() if rel_spk is not None else "[]",
+                encode(beta_spk.talk_role_ids).decode() if beta_spk is not None else "[]",
+                rel_spk.line_count if rel_spk is not None else 0,
+                beta_spk.line_count if beta_spk is not None else 0,
+                rel_spk.override_line_count if rel_spk is not None else 0,
+                beta_spk.override_line_count if beta_spk is not None else 0,
+                rel_spk.title_line_count if rel_spk is not None else 0,
+                beta_spk.title_line_count if beta_spk is not None else 0,
+            )
+        )
+    return speaker_rows, speaker_maps
+
+
+def _line_payload(
+    line: DialogueLineRecord,
+    speaker_map: Mapping[int, int],
+) -> _LinePayload:
+    return (
+        line.collection_id,
+        line.seq_idx,
+        line.dialog_node_id,
+        line.text_key,
+        line.doc_id_chs,
+        line.doc_id_en,
+        speaker_map[line.speaker_id] if line.speaker_id is not None else None,
+        speaker_map[line.override_speaker_id] if line.override_speaker_id is not None else None,
+        speaker_map[line.title_speaker_id] if line.title_speaker_id is not None else None,
+        line.talk_role_type,
+        line.talk_role_id,
+        int(line.is_choice),
+        "+"
+        if line.next_dialog_ids_json == f"[{line.dialog_node_id + 1}]"
+        else line.next_dialog_ids_json,
+    )
+
+
+def _dedup_conversations_and_lines(
+    by_channel: Mapping[Channel, DialogueBuildResult],
+    speaker_maps: Mapping[Channel, Mapping[int, int]],
+) -> tuple[
+    list[tuple[int, _ConvHeader, int, int]],
+    list[tuple[int, int, _LinePayload, int, int]],
+    dict[Channel, list[int]],
+]:
+    unified_convs: list[tuple[int, _ConvHeader, int, int]] = []
+    unified_lines: list[tuple[int, int, _LinePayload, int, int]] = []
+    rel_conv_index: dict[str, tuple[int, _ConvHeader, int, int]] = {}
+    remapped_new_line_ids: dict[Channel, list[int]] = {}
+
+    if (rel_result := by_channel.get("REL")) is not None:
+        rel_speaker_map = speaker_maps["REL"]
+        rel_new_set = set(rel_result.changelog_new_line_ids)
+        rel_new_ids: list[int] = []
+        rel_lines_by_conv: dict[int, list[DialogueLineRecord]] = defaultdict(list)
+        for line in rel_result.dialogue_lines:
+            rel_lines_by_conv[line.conversation_id].append(line)
+        for conv in rel_result.conversations:
+            conv_idx = len(unified_convs)
+            conv_id = conv_idx + 1
+            header: _ConvHeader = (
+                conv.conv_key,
+                conv.collection_id,
+                conv.subquest_id,
+                conv.source_kind,
+                conv.talk_id,
+                conv.talk_type,
+                conv.seq_idx,
+                conv.line_count,
+            )
+            unified_convs.append((conv_id, header, 1, 0))
+            line_start = len(unified_lines)
+            for line in rel_lines_by_conv.get(conv.conversation_id, ()):
+                line_id = len(unified_lines) + 1
+                unified_lines.append((line_id, conv_id, _line_payload(line, rel_speaker_map), 1, 0))
+                if line.line_id in rel_new_set:
+                    rel_new_ids.append(line_id)
+            line_end = len(unified_lines)
+            rel_conv_index[conv.conv_key] = (conv_idx, header, line_start, line_end)
+        remapped_new_line_ids["REL"] = rel_new_ids
+
+    if (beta_result := by_channel.get("BETA")) is not None:
+        beta_speaker_map = speaker_maps["BETA"]
+        beta_new_set = set(beta_result.changelog_new_line_ids)
+        beta_new_ids: list[int] = []
+        beta_lines_by_conv: dict[int, list[DialogueLineRecord]] = defaultdict(list)
+        for line in beta_result.dialogue_lines:
+            beta_lines_by_conv[line.conversation_id].append(line)
+        for conv in beta_result.conversations:
+            header = (
+                conv.conv_key,
+                conv.collection_id,
+                conv.subquest_id,
+                conv.source_kind,
+                conv.talk_id,
+                conv.talk_type,
+                conv.seq_idx,
+                conv.line_count,
+            )
+            local_lines = beta_lines_by_conv.get(conv.conversation_id, ())
+            payloads = [_line_payload(line, beta_speaker_map) for line in local_lines]
+            rel_match = rel_conv_index.get(conv.conv_key)
+            if (
+                rel_match is not None
+                and rel_match[1] == header
+                and (rel_match[3] - rel_match[2]) == len(payloads)
+                and all(
+                    unified_lines[rel_match[2] + idx][2] == payload
+                    for idx, payload in enumerate(payloads)
+                )
+            ):
+                rel_conv_idx, _, line_start, _ = rel_match
+                rel_conv_id, rel_header, rel_in_rel, _ = unified_convs[rel_conv_idx]
+                unified_convs[rel_conv_idx] = (rel_conv_id, rel_header, rel_in_rel, 1)
+                for idx, line in enumerate(local_lines):
+                    u_idx = line_start + idx
+                    u_line_id, u_conv_id, u_payload, u_in_rel, _ = unified_lines[u_idx]
+                    unified_lines[u_idx] = (u_line_id, u_conv_id, u_payload, u_in_rel, 1)
+                    if line.line_id in beta_new_set:
+                        beta_new_ids.append(u_line_id)
+            else:
+                conv_id = len(unified_convs) + 1
+                unified_convs.append((conv_id, header, 0, 1))
+                for line, payload in zip(local_lines, payloads, strict=True):
+                    line_id = len(unified_lines) + 1
+                    unified_lines.append((line_id, conv_id, payload, 0, 1))
+                    if line.line_id in beta_new_set:
+                        beta_new_ids.append(line_id)
+        remapped_new_line_ids["BETA"] = beta_new_ids
+
+    return unified_convs, unified_lines, remapped_new_line_ids
+
+
+def write_dialogue_tables(
+    conn: sqlite3.Connection,
+    dialogue: Mapping[Channel, DialogueBuildResult] | DialogueBuildResult,
+) -> dict[Channel, list[int]]:
+    by_channel = _normalize_dialogue_input(dialogue)
+    if not by_channel:
+        return {}
+    speaker_rows, speaker_maps = _merge_speakers(by_channel)
+    unified_convs, unified_lines, remapped_new_line_ids = _dedup_conversations_and_lines(
+        by_channel, speaker_maps
+    )
+
+    role_type_counts: dict[str, int] = {}
+    for _, _, payload, _, _ in unified_lines:
+        if (role_type := payload[9]) is not None:
+            role_type_counts[role_type] = role_type_counts.get(role_type, 0) + 1
+    ordered_role_types = sorted(role_type_counts.items(), key=lambda item: (-item[1], item[0]))
+    role_type_ids = {name: idx for idx, (name, _) in enumerate(ordered_role_types)}
+
+    ordered_channels: tuple[Channel, ...] = tuple(ch for ch in ("BETA", "REL") if ch in by_channel)
+
+    with _transaction(conn):
+        _insert_rows(conn, "speakers", speaker_rows)
         _insert_rows(
             conn,
             "activities",
             (
-                (activity.activity_id, *_norm_pair(activity.name_chs, activity.name_en))
-                for activity in dialogue.activities
+                (channel, activity.activity_id, *_norm_pair(activity.name_chs, activity.name_en))
+                for channel in ordered_channels
+                for activity in sorted(
+                    by_channel[channel].activities, key=attrgetter("activity_id")
+                )
             ),
         )
         _insert_rows(
@@ -561,6 +868,7 @@ def write_dialogue_tables(conn: sqlite3.Connection, dialogue: DialogueBuildResul
             "chapters",
             (
                 (
+                    channel,
                     chapter.chapter_id,
                     chapter.quest_family,
                     chapter.chapter_style,
@@ -571,8 +879,10 @@ def write_dialogue_tables(conn: sqlite3.Connection, dialogue: DialogueBuildResul
                     chapter.quest_count,
                     chapter.conversation_count,
                     chapter.line_count,
+                    chapter.redacted_line_count,
                 )
-                for chapter in sorted(dialogue.chapters, key=attrgetter("chapter_id"))
+                for channel in ordered_channels
+                for chapter in sorted(by_channel[channel].chapters, key=attrgetter("chapter_id"))
             ),
         )
         _insert_rows(
@@ -580,6 +890,7 @@ def write_dialogue_tables(conn: sqlite3.Connection, dialogue: DialogueBuildResul
             "dialogue_collections",
             (
                 (
+                    channel,
                     coll.collection_id,
                     coll.kind,
                     coll.quest_family,
@@ -590,52 +901,110 @@ def write_dialogue_tables(conn: sqlite3.Connection, dialogue: DialogueBuildResul
                     coll.desc_en,
                     coll.line_count,
                     coll.conversation_count,
+                    coll.redacted_line_count,
                 )
-                for coll in sorted(dialogue.collections, key=attrgetter("collection_id"))
+                for channel in ordered_channels
+                for coll in sorted(by_channel[channel].collections, key=attrgetter("collection_id"))
             ),
         )
-        sorted_links = sorted(
-            dialogue.activity_links, key=attrgetter("activity_id", "target_kind", "target_id")
+        _insert_rows(
+            conn,
+            "activity_links",
+            (
+                (channel, link.activity_id, link.target_kind, link.target_id)
+                for channel in ordered_channels
+                for link in sorted(
+                    by_channel[channel].activity_links,
+                    key=attrgetter("activity_id", "target_kind", "target_id"),
+                )
+            ),
         )
-        sorted_subtitles = sorted(
-            dialogue.quest_subtitles, key=attrgetter("quest_id", "cutscene_id", "subtitle_key")
+        _insert_rows(
+            conn,
+            "quests",
+            (
+                (
+                    channel,
+                    quest.quest_id,
+                    quest.collection_id,
+                    quest.chapter_id,
+                    quest.chapter_seq_idx,
+                    quest.series,
+                    quest.quest_tag,
+                    quest.activity_id,
+                )
+                for channel in ordered_channels
+                for quest in sorted(by_channel[channel].quests, key=attrgetter("quest_id"))
+            ),
         )
-        sorted_changelog_collections = sorted(
-            dialogue.changelog_collections, key=attrgetter("collection_id")
+        _insert_rows(
+            conn,
+            "subquests",
+            (
+                (
+                    channel,
+                    sq.subquest_id,
+                    sq.quest_id,
+                    sq.sub_order,
+                    sq.desc_chs,
+                    sq.desc_en,
+                    sq.step_desc_chs,
+                    sq.step_desc_en,
+                )
+                for channel in ordered_channels
+                for sq in sorted(by_channel[channel].subquests, key=attrgetter("subquest_id"))
+            ),
+            bulk=True,
         )
-        for table, structs, bulk in (
-            ("activity_links", sorted_links, False),
-            ("quests", dialogue.quests, False),
-            ("subquests", dialogue.subquests, True),
-            ("quest_subtitles", sorted_subtitles, False),
-            ("dialogue_changelog_collections", sorted_changelog_collections, False),
-        ):
-            _insert_rows(conn, table, _as_sql_rows(structs), bulk=bulk)
+        _insert_rows(
+            conn,
+            "quest_subtitles",
+            (
+                (
+                    channel,
+                    qs.quest_id,
+                    qs.subquest_id,
+                    qs.cutscene_id,
+                    qs.subtitle_key,
+                    qs.seq_idx,
+                    qs.doc_id_chs,
+                    qs.doc_id_en,
+                )
+                for channel in ordered_channels
+                for qs in sorted(
+                    by_channel[channel].quest_subtitles,
+                    key=attrgetter("quest_id", "cutscene_id", "subtitle_key"),
+                )
+            ),
+        )
+        _insert_rows(
+            conn,
+            "dialogue_changelog_collections",
+            (
+                (
+                    channel,
+                    entry.collection_id,
+                    int(entry.is_new_collection),
+                    entry.new_line_count,
+                    entry.modified_line_count_chs,
+                    entry.modified_line_count_en,
+                    entry.redacted_line_count,
+                )
+                for channel in ordered_channels
+                for entry in sorted(
+                    by_channel[channel].changelog_collections, key=attrgetter("collection_id")
+                )
+            ),
+        )
         _insert_rows(
             conn,
             "conversations",
             (
-                (
-                    conv.conversation_id,
-                    conv.conv_key,
-                    conv.collection_id,
-                    conv.subquest_id,
-                    conv.source_kind,
-                    conv.talk_id,
-                    conv.talk_type,
-                    conv.seq_idx,
-                    conv.line_count,
-                )
-                for conv in dialogue.conversations
+                (conv_id, *header, in_rel, in_beta)
+                for conv_id, header, in_rel, in_beta in unified_convs
             ),
             bulk=True,
         )
-        role_type_counts: dict[str, int] = {}
-        for line in dialogue.dialogue_lines:
-            if (role_type := line.talk_role_type) is not None:
-                role_type_counts[role_type] = role_type_counts.get(role_type, 0) + 1
-        ordered_role_types = sorted(role_type_counts.items(), key=lambda item: (-item[1], item[0]))
-        role_type_ids = {name: idx for idx, (name, _) in enumerate(ordered_role_types)}
         _insert_rows(
             conn,
             "talk_role_types",
@@ -646,63 +1015,114 @@ def write_dialogue_tables(conn: sqlite3.Connection, dialogue: DialogueBuildResul
             "dialogue_lines",
             (
                 (
-                    line.line_id,
-                    line.conversation_id,
-                    line.collection_id,
-                    line.seq_idx,
-                    line.dialog_node_id,
-                    line.text_key,
-                    line.doc_id_chs,
-                    line.doc_id_en,
-                    line.speaker_id,
-                    line.override_speaker_id,
-                    line.title_speaker_id,
-                    role_type_ids[line.talk_role_type] if line.talk_role_type is not None else None,
-                    line.talk_role_id,
-                    int(line.is_choice),
-                    "+"
-                    if line.next_dialog_ids_json == f"[{line.dialog_node_id + 1}]"
-                    else line.next_dialog_ids_json,
+                    line_id,
+                    conv_id,
+                    payload[0],
+                    payload[1],
+                    payload[2],
+                    payload[3],
+                    payload[4],
+                    payload[5],
+                    payload[6],
+                    payload[7],
+                    payload[8],
+                    role_type_ids[payload[9]] if payload[9] is not None else None,
+                    payload[10],
+                    payload[11],
+                    payload[12],
+                    in_rel,
+                    in_beta,
                 )
-                for line in dialogue.dialogue_lines
+                for line_id, conv_id, payload, in_rel, in_beta in unified_lines
             ),
             bulk=True,
-        )
-        sorted_speaker_counts = sorted(
-            dialogue.collection_speaker_counts, key=attrgetter("collection_id", "speaker_id")
         )
         _insert_rows(
             conn,
             "collection_speaker_counts",
             (
                 (
-                    item.collection_id,
-                    item.speaker_id,
-                    item.line_count,
-                    *_variant_cols(item.override_variants, item.title_variants),
+                    channel,
+                    collection_id,
+                    remapped_speaker_id,
+                    line_count,
+                    is_metadata_fallback,
+                    override_json,
+                    title_json,
                 )
-                for item in sorted_speaker_counts
+                for channel in ordered_channels
+                for (
+                    collection_id,
+                    remapped_speaker_id,
+                    line_count,
+                    is_metadata_fallback,
+                    override_json,
+                    title_json,
+                ) in sorted(
+                    (
+                        (
+                            item.collection_id,
+                            speaker_maps[channel][item.speaker_id],
+                            item.line_count,
+                            int(item.is_metadata_fallback),
+                            *_variant_cols(
+                                _remap_variants(item.override_variants, speaker_maps[channel]),
+                                _remap_variants(item.title_variants, speaker_maps[channel]),
+                            ),
+                        )
+                        for item in by_channel[channel].collection_speaker_counts
+                    ),
+                    key=lambda row: (row[0], row[1]),
+                )
             ),
             bulk=True,
-        )
-        sorted_changelog_speakers = sorted(
-            dialogue.changelog_speakers, key=attrgetter("collection_id", "speaker_id")
         )
         _insert_rows(
             conn,
             "dialogue_changelog_speakers",
             (
                 (
-                    item.collection_id,
-                    item.speaker_id,
-                    item.new_line_count,
-                    item.modified_line_count_chs,
-                    item.modified_line_count_en,
-                    *_variant_cols(item.override_variants, item.title_variants),
+                    channel,
+                    collection_id,
+                    remapped_speaker_id,
+                    new_line_count,
+                    modified_chs,
+                    modified_en,
+                    is_metadata_fallback,
+                    override_json,
+                    title_json,
                 )
-                for item in sorted_changelog_speakers
+                for channel in ordered_channels
+                for (
+                    collection_id,
+                    remapped_speaker_id,
+                    new_line_count,
+                    modified_chs,
+                    modified_en,
+                    is_metadata_fallback,
+                    override_json,
+                    title_json,
+                ) in sorted(
+                    (
+                        (
+                            item.collection_id,
+                            speaker_maps[channel][item.speaker_id],
+                            item.new_line_count,
+                            item.modified_line_count_chs,
+                            item.modified_line_count_en,
+                            int(item.is_metadata_fallback),
+                            *_variant_cols(
+                                _remap_variants(item.override_variants, speaker_maps[channel]),
+                                _remap_variants(item.title_variants, speaker_maps[channel]),
+                            ),
+                        )
+                        for item in by_channel[channel].changelog_speakers
+                    ),
+                    key=lambda row: (row[0], row[1]),
+                )
             ),
         )
+    return remapped_new_line_ids
 
 
 _PRUNE_SQL: tuple[str, ...] = (
@@ -710,13 +1130,21 @@ _PRUNE_SQL: tuple[str, ...] = (
     "DROP TABLE IF EXISTS temp._prune_file_stats",
     """CREATE TEMP TABLE _prune_file_stats (
     file_id INTEGER PRIMARY KEY, in_rel INTEGER NOT NULL,
-    in_beta INTEGER NOT NULL, hash_count_rel INTEGER NOT NULL)""",
-    """INSERT INTO temp._prune_file_stats (file_id, in_rel, in_beta, hash_count_rel)
-    SELECT file_id, MAX(in_rel), MAX(in_beta), SUM(in_rel) FROM text_excel_refs GROUP BY file_id""",
+    in_beta INTEGER NOT NULL, hash_count_rel INTEGER NOT NULL,
+    hash_count_beta INTEGER NOT NULL)""",
+    """INSERT INTO temp._prune_file_stats (
+    file_id, in_rel, in_beta, hash_count_rel, hash_count_beta)
+    SELECT file_id, MAX(in_rel), MAX(in_beta), SUM(in_rel), SUM(in_beta)
+    FROM text_excel_refs GROUP BY file_id""",
     """DELETE FROM excel_changelogs
-    WHERE channel = 'REL' AND filename IN (
-    SELECT ef.filename FROM excel_files ef LEFT JOIN temp._prune_file_stats s
-    ON s.file_id = ef.file_id WHERE ef.in_rel = 1 AND (s.file_id IS NULL OR s.in_rel = 0))""",
+    WHERE (channel = 'REL' AND filename IN (
+        SELECT ef.filename FROM excel_files ef LEFT JOIN temp._prune_file_stats s
+        ON s.file_id = ef.file_id
+        WHERE ef.in_rel = 1 AND (s.file_id IS NULL OR s.in_rel = 0)))
+    OR (channel = 'BETA' AND filename IN (
+        SELECT ef.filename FROM excel_files ef LEFT JOIN temp._prune_file_stats s
+        ON s.file_id = ef.file_id
+        WHERE ef.in_beta = 1 AND (s.file_id IS NULL OR s.in_beta = 0)))""",
     """DELETE FROM excel_file_contents WHERE NOT EXISTS (
     SELECT 1 FROM temp._prune_file_stats s WHERE s.file_id = excel_file_contents.file_id AND (
     (excel_file_contents.channel = 'REL' AND s.in_rel = 1)
@@ -725,73 +1153,100 @@ _PRUNE_SQL: tuple[str, ...] = (
     SELECT 1 FROM temp._prune_file_stats s WHERE s.file_id = excel_files.file_id)""",
     """UPDATE excel_files SET in_rel = s.in_rel, in_beta = s.in_beta,
     line_count_rel = CASE WHEN s.in_rel = 1 THEN excel_files.line_count_rel ELSE 0 END,
+    line_count_beta = CASE WHEN s.in_beta = 1 THEN excel_files.line_count_beta ELSE 0 END,
     hash_count_rel = s.hash_count_rel,
+    hash_count_beta = s.hash_count_beta,
     record_count_rel = CASE WHEN s.in_rel = 1 THEN excel_files.record_count_rel ELSE 0 END,
-    byte_size_rel = CASE WHEN s.in_rel = 1 THEN excel_files.byte_size_rel ELSE 0 END
+    record_count_beta = CASE WHEN s.in_beta = 1 THEN excel_files.record_count_beta ELSE 0 END,
+    byte_size_rel = CASE WHEN s.in_rel = 1 THEN excel_files.byte_size_rel ELSE 0 END,
+    byte_size_beta = CASE WHEN s.in_beta = 1 THEN excel_files.byte_size_beta ELSE 0 END
     FROM temp._prune_file_stats AS s
     WHERE excel_files.file_id = s.file_id AND (excel_files.in_rel != s.in_rel
     OR excel_files.in_beta != s.in_beta OR excel_files.hash_count_rel != s.hash_count_rel
+    OR excel_files.hash_count_beta != s.hash_count_beta
     OR (s.in_rel = 0 AND (excel_files.line_count_rel != 0
-    OR excel_files.record_count_rel != 0 OR excel_files.byte_size_rel != 0)))""",
+    OR excel_files.record_count_rel != 0 OR excel_files.byte_size_rel != 0))
+    OR (s.in_beta = 0 AND (excel_files.line_count_beta != 0
+    OR excel_files.record_count_beta != 0 OR excel_files.byte_size_beta != 0)))""",
     "DROP TABLE temp._prune_file_stats",
 )
-_BACKFILL_REF_KINDS_SQL = f"""UPDATE text_records SET
-ref_kind_rel = CASE WHEN text_source = {bm.TEXT_SOURCE_TEXTMAP} AND in_latest_rel = 1 THEN CASE
-  WHEN EXISTS (SELECT 1 FROM dialogue_lines dl WHERE dl.text_key = text_records.text_key AND (
-    (text_records.locale = {bm.LOCALE_CHS} AND dl.doc_id_chs = text_records.doc_id)
-    OR (text_records.locale = {bm.LOCALE_EN} AND dl.doc_id_en = text_records.doc_id)))
-    THEN {bm.REF_KIND_DIALOGUE}
-  WHEN EXISTS (SELECT 1 FROM text_excel_refs er
-    WHERE er.text_key = text_records.text_key AND er.in_rel = 1) THEN {bm.REF_KIND_EXCEL}
-  ELSE {bm.REF_KIND_NONE} END ELSE {bm.REF_KIND_OTHER} END,
-ref_kind_beta = CASE WHEN text_source = {bm.TEXT_SOURCE_TEXTMAP} AND in_latest_beta = 1 THEN CASE
-  WHEN EXISTS (SELECT 1 FROM text_excel_refs er
-    WHERE er.text_key = text_records.text_key AND er.in_beta = 1) THEN {bm.REF_KIND_EXCEL}
-  ELSE {bm.REF_KIND_NONE} END ELSE {bm.REF_KIND_OTHER} END
-WHERE text_source = {bm.TEXT_SOURCE_TEXTMAP} AND (in_latest_rel = 1 OR in_latest_beta = 1)"""
 
 
-_BACKFILL_DIALOGUE_MOD_COLLECTIONS_SQL = f"""INSERT INTO dialogue_changelog_collections (
-    collection_id, is_new_collection, new_line_count,
-    modified_line_count_chs, modified_line_count_en)
-SELECT dl.collection_id, 0, 0,
+def _ref_kind_case_sql(channel: Channel) -> str:
+    latest_col = "in_latest_beta" if channel == "BETA" else "in_latest_rel"
+    flag_col = "in_beta" if channel == "BETA" else "in_rel"
+    return (
+        f"CASE WHEN text_source = {bm.TEXT_SOURCE_TEXTMAP} AND {latest_col} = 1 THEN CASE\n"
+        f"  WHEN EXISTS (SELECT 1 FROM dialogue_lines dl "
+        f"WHERE dl.text_key = text_records.text_key AND dl.{flag_col} = 1 AND (\n"
+        f"    (text_records.locale = {bm.LOCALE_CHS} AND dl.doc_id_chs = text_records.doc_id)\n"
+        f"    OR (text_records.locale = {bm.LOCALE_EN} AND dl.doc_id_en = text_records.doc_id)))\n"
+        f"    THEN {bm.REF_KIND_DIALOGUE}\n"
+        f"  WHEN EXISTS (SELECT 1 FROM text_excel_refs er\n"
+        f"    WHERE er.text_key = text_records.text_key AND er.{flag_col} = 1) "
+        f"THEN {bm.REF_KIND_EXCEL}\n"
+        f"  ELSE {bm.REF_KIND_NONE} END ELSE {bm.REF_KIND_OTHER} END"
+    )
+
+
+_BACKFILL_REF_KINDS_SQL = (
+    "UPDATE text_records SET\n"
+    f"ref_kind_rel = {_ref_kind_case_sql('REL')},\n"
+    f"ref_kind_beta = {_ref_kind_case_sql('BETA')}\n"
+    f"WHERE text_source = {bm.TEXT_SOURCE_TEXTMAP} AND (in_latest_rel = 1 OR in_latest_beta = 1)"
+)
+
+
+def _backfill_dialogue_mod_collections_sql(channel: Channel) -> str:
+    flag_col = "in_beta" if channel == "BETA" else "in_rel"
+    return f"""INSERT INTO dialogue_changelog_collections (
+    channel, collection_id, is_new_collection, new_line_count,
+    modified_line_count_chs, modified_line_count_en, redacted_line_count)
+SELECT :channel, dl.collection_id, 0, 0,
     SUM(CASE WHEN cl.locale = {bm.LOCALE_CHS} THEN 1 ELSE 0 END),
-    SUM(CASE WHEN cl.locale = {bm.LOCALE_EN} THEN 1 ELSE 0 END)
+    SUM(CASE WHEN cl.locale = {bm.LOCALE_EN} THEN 1 ELSE 0 END),
+    0
 FROM changelog_entries cl
-JOIN dialogue_lines dl ON dl.text_key = cl.text_key AND (
+JOIN dialogue_lines dl ON dl.text_key = cl.text_key AND dl.{flag_col} = 1 AND (
     (cl.locale = {bm.LOCALE_CHS} AND dl.doc_id_chs = cl.new_doc_id)
     OR (cl.locale = {bm.LOCALE_EN} AND dl.doc_id_en = cl.new_doc_id))
-WHERE cl.channel = 'REL' AND cl.locale IN ({bm.LOCALE_CHS}, {bm.LOCALE_EN})
+WHERE cl.channel = :channel AND cl.locale IN ({bm.LOCALE_CHS}, {bm.LOCALE_EN})
     AND cl.text_source = {bm.TEXT_SOURCE_TEXTMAP} AND cl.change_kind = 'modified'
     AND dl.line_id NOT IN (SELECT line_id FROM temp._dialogue_changelog_new_lines)
     AND NOT EXISTS (
         SELECT 1 FROM dialogue_changelog_collections dcc
-        WHERE dcc.collection_id = dl.collection_id AND dcc.is_new_collection = 1)
+        WHERE dcc.channel = :channel AND dcc.collection_id = dl.collection_id
+            AND dcc.is_new_collection = 1)
 GROUP BY dl.collection_id
-ON CONFLICT(collection_id) DO UPDATE SET
+ON CONFLICT(channel, collection_id) DO UPDATE SET
     modified_line_count_chs = excluded.modified_line_count_chs,
     modified_line_count_en = excluded.modified_line_count_en"""
-_BACKFILL_DIALOGUE_MOD_SPEAKERS_SQL = f"""INSERT INTO dialogue_changelog_speakers (
-    collection_id, speaker_id, new_line_count,
-    modified_line_count_chs, modified_line_count_en,
+
+
+def _backfill_dialogue_mod_speakers_sql(channel: Channel) -> str:
+    flag_col = "in_beta" if channel == "BETA" else "in_rel"
+    return f"""INSERT INTO dialogue_changelog_speakers (
+    channel, collection_id, speaker_id, new_line_count,
+    modified_line_count_chs, modified_line_count_en, is_metadata_fallback,
     override_variants_json, title_variants_json)
-SELECT dl.collection_id, dl.speaker_id, 0,
+SELECT :channel, dl.collection_id, dl.speaker_id, 0,
     SUM(CASE WHEN cl.locale = {bm.LOCALE_CHS} THEN 1 ELSE 0 END),
     SUM(CASE WHEN cl.locale = {bm.LOCALE_EN} THEN 1 ELSE 0 END),
-    '', ''
+    0, '', ''
 FROM changelog_entries cl
-JOIN dialogue_lines dl ON dl.text_key = cl.text_key AND (
+JOIN dialogue_lines dl ON dl.text_key = cl.text_key AND dl.{flag_col} = 1 AND (
     (cl.locale = {bm.LOCALE_CHS} AND dl.doc_id_chs = cl.new_doc_id)
     OR (cl.locale = {bm.LOCALE_EN} AND dl.doc_id_en = cl.new_doc_id))
-WHERE cl.channel = 'REL' AND cl.locale IN ({bm.LOCALE_CHS}, {bm.LOCALE_EN})
+WHERE cl.channel = :channel AND cl.locale IN ({bm.LOCALE_CHS}, {bm.LOCALE_EN})
     AND cl.text_source = {bm.TEXT_SOURCE_TEXTMAP} AND cl.change_kind = 'modified'
     AND dl.speaker_id IS NOT NULL
     AND dl.line_id NOT IN (SELECT line_id FROM temp._dialogue_changelog_new_lines)
     AND NOT EXISTS (
         SELECT 1 FROM dialogue_changelog_collections dcc
-        WHERE dcc.collection_id = dl.collection_id AND dcc.is_new_collection = 1)
+        WHERE dcc.channel = :channel AND dcc.collection_id = dl.collection_id
+            AND dcc.is_new_collection = 1)
 GROUP BY dl.collection_id, dl.speaker_id
-ON CONFLICT(collection_id, speaker_id) DO UPDATE SET
+ON CONFLICT(channel, collection_id, speaker_id) DO UPDATE SET
     modified_line_count_chs = excluded.modified_line_count_chs,
     modified_line_count_en = excluded.modified_line_count_en"""
 
@@ -799,11 +1254,18 @@ ON CONFLICT(collection_id, speaker_id) DO UPDATE SET
 def prune_dialogue_excel_overlap(conn: sqlite3.Connection) -> tuple[int, int]:
     if conn.execute("SELECT 1 FROM dialogue_lines LIMIT 1").fetchone() is not None:
         with _transaction(conn):
-            cursor = conn.execute(
-                """UPDATE text_excel_refs SET in_rel = 0, first_line_rel = 0, match_count_rel = 0
-                WHERE in_rel = 1 AND text_key IN (SELECT DISTINCT text_key FROM dialogue_lines)"""
-            )
-            if cursor.rowcount:
+            updated = 0
+            for flag_col, first_col, match_col in (
+                ("in_rel", "first_line_rel", "match_count_rel"),
+                ("in_beta", "first_line_beta", "match_count_beta"),
+            ):
+                cursor = conn.execute(
+                    f"UPDATE text_excel_refs SET {flag_col} = 0, {first_col} = 0, {match_col} = 0 "
+                    f"WHERE {flag_col} = 1 AND text_key IN ("
+                    f"SELECT DISTINCT text_key FROM dialogue_lines WHERE {flag_col} = 1)"
+                )
+                updated += cursor.rowcount
+            if updated:
                 for sql in _PRUNE_SQL:
                     conn.execute(sql)
     excel_file_row = conn.execute("SELECT COUNT(*) FROM excel_files").fetchone()
@@ -814,6 +1276,43 @@ def prune_dialogue_excel_overlap(conn: sqlite3.Connection) -> tuple[int, int]:
     )
 
 
+def _normalize_new_line_ids(
+    changelog_new_line_ids: Mapping[Channel, Sequence[int]] | Sequence[int],
+) -> dict[Channel, Sequence[int]]:
+    if isinstance(changelog_new_line_ids, Sequence):
+        return {"REL": changelog_new_line_ids}
+    return {ch: changelog_new_line_ids[ch] for ch in CHANNELS if ch in changelog_new_line_ids}
+
+
+def backfill_dialogue_changelog_modified(
+    conn: sqlite3.Connection,
+    changelog_new_line_ids: Mapping[Channel, Sequence[int]] | Sequence[int] = (),
+) -> None:
+    new_ids_map = _normalize_new_line_ids(changelog_new_line_ids)
+    conn.execute("DROP TABLE IF EXISTS temp._dialogue_changelog_new_lines")
+    conn.execute("CREATE TEMP TABLE _dialogue_changelog_new_lines (line_id INTEGER PRIMARY KEY)")
+    try:
+        for channel in CHANNELS:
+            flag_col = "in_beta" if channel == "BETA" else "in_rel"
+            if (
+                conn.execute(
+                    f"SELECT 1 FROM dialogue_lines WHERE {flag_col} = 1 LIMIT 1"
+                ).fetchone()
+                is None
+            ):
+                continue
+            conn.execute("DELETE FROM temp._dialogue_changelog_new_lines")
+            if new_ids := new_ids_map.get(channel):
+                conn.executemany(
+                    "INSERT INTO temp._dialogue_changelog_new_lines (line_id) VALUES (?)",
+                    ((line_id,) for line_id in new_ids),
+                )
+            conn.execute(_backfill_dialogue_mod_collections_sql(channel), {"channel": channel})
+            conn.execute(_backfill_dialogue_mod_speakers_sql(channel), {"channel": channel})
+    finally:
+        conn.execute("DROP TABLE IF EXISTS temp._dialogue_changelog_new_lines")
+
+
 def finalize_sqlite(
     conn: sqlite3.Connection,
     tmp_path: Path,
@@ -821,7 +1320,7 @@ def finalize_sqlite(
     *,
     prune_overlap: bool = True,
     ref_kinds_populated: bool = False,
-    changelog_new_line_ids: Sequence[int] = (),
+    changelog_new_line_ids: Mapping[Channel, Sequence[int]] | Sequence[int] = (),
     threads: int | None = None,
 ) -> Path:
     if threads is not None and threads < 0:
@@ -847,18 +1346,7 @@ def finalize_sqlite(
         with _transaction(conn):
             if not ref_kinds_populated:
                 conn.execute(_BACKFILL_REF_KINDS_SQL)
-            conn.execute("DROP TABLE IF EXISTS temp._dialogue_changelog_new_lines")
-            conn.execute(
-                "CREATE TEMP TABLE _dialogue_changelog_new_lines (line_id INTEGER PRIMARY KEY)"
-            )
-            if changelog_new_line_ids:
-                conn.executemany(
-                    "INSERT INTO temp._dialogue_changelog_new_lines (line_id) VALUES (?)",
-                    ((line_id,) for line_id in changelog_new_line_ids),
-                )
-            conn.execute(_BACKFILL_DIALOGUE_MOD_COLLECTIONS_SQL)
-            conn.execute(_BACKFILL_DIALOGUE_MOD_SPEAKERS_SQL)
-            conn.execute("DROP TABLE IF EXISTS temp._dialogue_changelog_new_lines")
+            backfill_dialogue_changelog_modified(conn, changelog_new_line_ids)
         if fk_violations := conn.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError(f"SQLite foreign key integrity check failed: {fk_violations[:5]}")
 

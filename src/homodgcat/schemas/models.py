@@ -175,7 +175,6 @@ CORE_TEXT_TABLES = {
 DIALOGUE_SOURCES = {
     source_path: tuple(fields_spec) for source_path, fields_spec in _DIALOGUE_SPEC.items()
 }
-REL_DIALOGUE_SOURCES = DIALOGUE_SOURCES
 REQUIRED_DIALOGUE_SOURCES: frozenset[str] = frozenset(
     {
         NPC_TABLE,

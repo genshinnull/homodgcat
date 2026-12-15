@@ -471,7 +471,9 @@ def _autocomplete_searcher(tmp_path_factory: pytest.TempPathFactory) -> Generato
                 (9, "编号路人", "Role Holder", "[5555]", 10, 0, 0),
             )
             conn.executemany(
-                "INSERT INTO speakers VALUES (?,?,?,?,?,'[]',?,?,?,?)",
+                "INSERT INTO speakers (speaker_id,name_chs,name_en,name_chs_norm,name_en_norm,"
+                "in_rel,talk_role_ids_rel_json,line_count_rel,override_line_count_rel,"
+                "title_line_count_rel) VALUES (?,?,?,?,?,1,?,?,?,?)",
                 [(i, c, e, c.lower(), e.lower(), r, lc, ol, tl) for i, c, e, r, lc, ol, tl in spks],
             )
             cols = (
@@ -484,23 +486,23 @@ def _autocomplete_searcher(tmp_path_factory: pytest.TempPathFactory) -> Generato
                 ("anecdote:100", "anecdote", None, 100, 100, "序", "ExactID"),
             )
             conn.executemany(
-                "INSERT INTO dialogue_collections (collection_id,kind,quest_family,sort_order,"
-                "source_id,title_chs,title_en,title_chs_norm,title_en_norm,"
+                "INSERT INTO dialogue_collections (channel,collection_id,kind,quest_family,"
+                "sort_order,source_id,title_chs,title_en,title_chs_norm,title_en_norm,"
                 "line_count,conversation_count) "
-                "VALUES (?,?,?,?,?,?,?,?,?,1,1)",
+                "VALUES ('REL',?,?,?,?,?,?,?,?,?,1,1)",
                 [
                     (cid, k, qf, o, sid, tc, te, tc.lower(), te.lower())
                     for cid, k, qf, o, sid, tc, te in cols
                 ],
             )
             conn.executescript(
-                "INSERT INTO chapters (chapter_id,quest_family,title_chs,title_en,"
+                "INSERT INTO chapters (channel,chapter_id,quest_family,title_chs,title_en,"
                 "title_chs_norm,title_en_norm,quest_count,conversation_count,line_count) VALUES "
-                "(1,'AQ','父章节','Parent Chapter','父章节','parent chapter',1,1,1);"
-                "INSERT INTO quests (quest_id,collection_id,chapter_id,chapter_seq_idx) VALUES "
-                "(999,'quest:999',1,0);"
-                "INSERT INTO activities VALUES (888,'无对话活动','No Talk Event','无对话活动',"
-                "'no talk event');"
+                "('REL',1,'AQ','父章节','Parent Chapter','父章节','parent chapter',1,1,1);"
+                "INSERT INTO quests (channel,quest_id,collection_id,chapter_id,chapter_seq_idx) "
+                "VALUES ('REL',999,'quest:999',1,0);"
+                "INSERT INTO activities VALUES ('REL',888,'无对话活动','No Talk Event',"
+                "'无对话活动','no talk event');"
             )
             xln = _ss("AlphaItemConfig|Item|ItemExcelConfigData|ZetaConfig|BetaOnlyConfig")
             conn.executemany(

@@ -30,9 +30,12 @@ TM_RICH_NORMALIZE, TM_HIGHLIGHT, TM_MTM_HERO_M, TM_MTM_HERO_F = 100_008, 100_009
 TM_DOC_EXCLUSIVE, TM_DOC_WEAPON, TM_WEAPON_NAME = 101_110, 101_111, 101_112
 TM_RELIQUARY_NAME, TM_COSTUME_NAME, TM_FLYCLOAK_NAME = 101_113, 101_114, 101_115
 NPC_AMBER, NPC_KAEYA, NPC_PAIMON, GADGET_SIGN = 2001, 2002, 2003, 3001
+NPC_BETA_ONLY, NPC_BETA_META = 2004, 2005
 TM_NPC_AMBER, TM_NPC_KAEYA, TM_NPC_PAIMON, TM_GADGET_SIGN = 101_201, 101_202, 101_203, 101_204
+TM_NPC_BETA_ONLY, TM_NPC_BETA_META = 101_208, 101_209
 TM_OVERRIDE_MYSTERY, TM_TITLE_KNIGHT, TM_SPEAKER_REMINDER = 101_205, 101_206, 101_207
 CHAPTER_ID, MQ_AQ_START, MQ_AQ_END, MQ_WQ_SOLO, MQ_COOP = 1001, 101, 102, 201, 301
+MQ_BETA_NEW, MQ_BETA_REDACTED = 401, 402
 ACTIVITY_ID, ANECDOTE_EXISTING_ID, ANECDOTE_NEW_ID = 5001, 7001, 7002
 STORYBOARD_EXISTING_ID, STORYBOARD_NEW_ID = 8001, 8002
 TM_DL_AQ_1, TM_DL_AQ_2, TM_DL_AQ_CHOICE_A, TM_DL_AQ_CHOICE_B = 101_401, 101_402, 101_403, 101_404
@@ -41,11 +44,14 @@ TM_DL_WQ_1, TM_DL_COOP_1, TM_DL_ACT_1, TM_DL_ANEC_OLD = 101_408, 101_409, 101_41
 TM_DL_ANEC_NEW, TM_DL_UNLINKED, TM_DL_GLOBAL_1, TM_DL_GLOBAL_2 = 101_412, 101_413, 101_414, 101_415
 TM_DL_GLOBAL_SOLO, TM_DL_REM_1, TM_DL_REM_2, TM_DL_REM_SOLO = 101_416, 101_417, 101_418, 101_419
 TM_DL_GADGET_LINK, TM_CH_TITLE, TM_CH_NUM, TM_SQ_DESC = 101_420, 101_301, 101_302, 101_311
+TM_DL_BETA_MOD_REF, TM_DL_BETA_REDACTED_HASH = 101_421, 999_991
 TM_SQ_STEP, TM_ACT_NAME, TM_MQ_WQ_TITLE = 101_312, 101_313, 101_307
 TM_MQ_AQ_START_TITLE, TM_MQ_AQ_START_DESC, TM_MQ_WQ_DESC = 101_303, 101_304, 101_308
 TM_MQ_AQ_END_TITLE, TM_MQ_AQ_END_DESC, TM_MQ_COOP_TITLE = 101_305, 101_306, 101_309
 TM_MQ_COOP_DESC, TM_ANEC_OLD_TITLE, TM_ANEC_OLD_DESC = 101_310, 101_314, 101_315
 TM_ANEC_NEW_TITLE, TM_ANEC_NEW_DESC = 101_316, 101_317
+TM_MQ_BETA_NEW_TITLE, TM_MQ_BETA_NEW_DESC = 101_318, 101_319
+TM_MQ_BETA_RED_TITLE, TM_MQ_BETA_RED_DESC = 101_320, 101_321
 
 _STABLE_CHS = "风起之地{RUBY#S风神}温迪的<i>低语</i>"
 _STABLE_EN = "Windrise whisper of Venti{RUBY#DAnemo} in <i>breeze</i>"
@@ -281,7 +287,7 @@ def canonical_field_mapping(
 ) -> sm.FieldMapping:
     tables = dict(sm.CORE_TEXT_TABLES)
     if include_dialogue:
-        tables.update(sm.REL_DIALOGUE_SOURCES)
+        tables.update(sm.DIALOGUE_SOURCES)
     sources: dict[str, sm.SourceFieldMapping] = {}
     for src, fields in tables.items():
         fmap = {c: c.rpartition(".")[2] for c in fields}
@@ -486,11 +492,182 @@ def _build_dialogue_files(*, is_prev: bool, pad: bool) -> dict[str, str]:
     return files
 
 
+def _extend_beta_dialogue_files(files: dict[str, str], *, version: str, pad: bool) -> None:
+    _ = pad
+    npcs = json.loads(files[sm.NPC_TABLE])
+    npcs.extend(
+        [
+            {"id": NPC_BETA_ONLY, "nameTextMapHash": TM_NPC_BETA_ONLY},
+            {"id": NPC_BETA_META, "nameTextMapHash": TM_NPC_BETA_META},
+        ]
+    )
+    files[sm.NPC_TABLE] = _j(npcs)
+
+    quests = json.loads(files[sm.MAIN_QUEST_TABLE])
+    quests.append(
+        {
+            "id": MQ_BETA_NEW,
+            "chapterId": 0,
+            "series": 0,
+            "type": "WQ",
+            "mainQuestTag": "MAINQUEST_TAG_NONE",
+            "activityId": 0,
+            "suggestTrackMainQuestList": [],
+            "titleTextMapHash": TM_MQ_BETA_NEW_TITLE,
+            "descTextMapHash": TM_MQ_BETA_NEW_DESC,
+        }
+    )
+    if version == "7.2.51":
+        quests.append(
+            {
+                "id": MQ_BETA_REDACTED,
+                "chapterId": 0,
+                "series": 0,
+                "type": "WQ",
+                "mainQuestTag": "MAINQUEST_TAG_NONE",
+                "activityId": 0,
+                "suggestTrackMainQuestList": [],
+                "titleTextMapHash": TM_MQ_BETA_RED_TITLE,
+                "descTextMapHash": TM_MQ_BETA_RED_DESC,
+            }
+        )
+    files[sm.MAIN_QUEST_TABLE] = _j(quests)
+
+    tk_path = "ExcelBinOutput/TalkExcelConfigData_Main.json"
+    tk_rows = json.loads(files[tk_path])
+    tk_rows.append(
+        {
+            "id": 40101,
+            "questId": MQ_BETA_NEW,
+            "initDialog": 54001,
+            "loadType": "TALK_NORMAL_QUEST",
+        }
+    )
+    if version == "7.2.51":
+        tk_rows.append(
+            {
+                "id": 40201,
+                "questId": MQ_BETA_REDACTED,
+                "initDialog": 54021,
+                "loadType": "TALK_NORMAL_QUEST",
+            }
+        )
+    files[tk_path] = _j(tk_rows)
+
+    beta_next = [54002] if version == "7.2.51" else []
+    beta_nodes = [_dn(54001, TM_DL_BETA_MOD_REF, beta_next, str(NPC_BETA_ONLY))]
+    if version == "7.2.51":
+        beta_nodes.append(_dn(54002, TM_ADDED_BETA, role=str(NPC_BETA_ONLY)))
+    files["BinOutput/Talk/Quest/40101.json"] = _j(
+        {"talkId": 40101, "type": "QUEST", "dialogList": beta_nodes}
+    )
+    files[f"BinOutput/Quest/{MQ_BETA_NEW}.json"] = _j(
+        {
+            "id": MQ_BETA_NEW,
+            "subQuests": [
+                {
+                    "subId": MQ_BETA_NEW * 100 + 1,
+                    "order": 1,
+                    "descTextMapHash": TM_SQ_DESC,
+                    "stepDescTextMapHash": TM_SQ_STEP,
+                    "finishCond": [{"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [40101, 0]}],
+                }
+            ],
+            "talks": [
+                {
+                    "id": 40101,
+                    "initDialog": 54001,
+                    "nextTalks": [],
+                    "beginCondComb": "LOGIC_AND",
+                    "beginCond": [
+                        {
+                            "type": "QUEST_COND_STATE_EQUAL",
+                            "param": [str(MQ_BETA_NEW * 100 + 1), "2"],
+                        }
+                    ],
+                    "npcId": [NPC_BETA_ONLY],
+                }
+            ],
+            "dialogList": [],
+        }
+    )
+    if version == "7.2.51":
+        red_node = _dn(54021, TM_DL_BETA_REDACTED_HASH, role=str(NPC_PAIMON))
+        files["BinOutput/Talk/Quest/40201.json"] = _j(
+            {"talkId": 40201, "type": "QUEST", "dialogList": [red_node]}
+        )
+        files[f"BinOutput/Quest/{MQ_BETA_REDACTED}.json"] = _j(
+            {
+                "id": MQ_BETA_REDACTED,
+                "subQuests": [
+                    {
+                        "subId": MQ_BETA_REDACTED * 100 + 1,
+                        "order": 1,
+                        "descTextMapHash": TM_SQ_DESC,
+                        "stepDescTextMapHash": TM_SQ_STEP,
+                        "finishCond": [
+                            {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [40201, 0]}
+                        ],
+                    }
+                ],
+                "talks": [
+                    {
+                        "id": 40201,
+                        "initDialog": 54021,
+                        "nextTalks": [],
+                        "beginCondComb": "LOGIC_AND",
+                        "beginCond": [
+                            {
+                                "type": "QUEST_COND_STATE_EQUAL",
+                                "param": [str(MQ_BETA_REDACTED * 100 + 1), "2"],
+                            }
+                        ],
+                        "npcId": [NPC_BETA_META],
+                    }
+                ],
+                "dialogList": [],
+            }
+        )
+
+
 def build_snapshot_files(
     version: str, *, include_dialogue: bool = True, pad_for_schema_cli: bool = False
 ) -> dict[str, str]:
     chs, en = _base_textmaps(version)
     is_prev, is_beta, p = version == "7.1", version.startswith("7.2.5"), "ART/UI/Readable"
+    if is_beta and include_dialogue:
+        chs[str(TM_NPC_BETA_ONLY)], en[str(TM_NPC_BETA_ONLY)] = "测试先驱", "Beta Vanguard"
+        chs[str(TM_NPC_BETA_META)], en[str(TM_NPC_BETA_META)] = "隐秘观察者", "Hidden Observer"
+        chs[str(TM_MQ_BETA_NEW_TITLE)], en[str(TM_MQ_BETA_NEW_TITLE)] = (
+            "测试新章",
+            "Beta New Chapter",
+        )
+        chs[str(TM_MQ_BETA_NEW_DESC)], en[str(TM_MQ_BETA_NEW_DESC)] = (
+            "测试服新增任务说明。",
+            "Beta added quest description.",
+        )
+        chs[str(TM_MQ_BETA_RED_TITLE)], en[str(TM_MQ_BETA_RED_TITLE)] = (
+            "保密章节",
+            "Redacted Chapter",
+        )
+        chs[str(TM_MQ_BETA_RED_DESC)], en[str(TM_MQ_BETA_RED_DESC)] = (
+            "保密任务说明。",
+            "Redacted quest description.",
+        )
+        if version == "7.2.50":
+            chs[str(TM_DL_BETA_MOD_REF)], en[str(TM_DL_BETA_MOD_REF)] = (
+                "测试改动前文本",
+                "Beta pre-edit text",
+            )
+        else:
+            chs[str(TM_DL_BETA_MOD_REF)], en[str(TM_DL_BETA_MOD_REF)] = (
+                "测试改动后文本",
+                "Beta post-edit text",
+            )
+            chs[str(TM_DL_WQ_1)], en[str(TM_DL_WQ_1)] = (
+                "测试服修订：野外遗迹发现古老铭文。",
+                "Beta revised: Ancient runes discovered in the ruins.",
+            )
     loc: list[tuple[object, ...]] = [
         (50001, f"{p}/CHS/BookWind_CHS.txt", f"{p}/EN/BookWind_EN.txt"),
         (50002, f"{p}/CHS/WeaponSkyward_CHS.txt", f"{p}/EN/WeaponSkyward_EN.txt"),
@@ -505,6 +682,8 @@ def build_snapshot_files(
             doc.append((61000 + i, [51000 + i], 90000 + i))
     cust = [(1, TM_STABLE_RUBY, TM_STABLE_RUBY), (2, TM_SHARED_EXCEL, TM_MODIFIED)]
     cust.append((3, TM_HIGHLIGHT, TM_HIGHLIGHT))
+    if is_beta and include_dialogue and version == "7.2.51":
+        cust.append((4, TM_ADDED_BETA, TM_ADDED_BETA))
     mtm = [("HERO_M", TM_MTM_HERO_M), ("HERO_F", TM_MTM_HERO_F)]
     rel_r, cos_r = [(75510, TM_RELIQUARY_NAME, 60001)], [(200101, TM_COSTUME_NAME, 60001)]
     fly_r, wpn_r = [(140001, TM_FLYCLOAK_NAME, 60001)], [(11401, TM_WEAPON_NAME, 60002)]
@@ -533,8 +712,10 @@ def build_snapshot_files(
         files["Readable/EN/BookWind_EN.txt"] = f"First verse of wind.\nSecond {e2} line."
         files["Readable/CHS/WeaponSkyward_CHS.txt"] = "天空之刃曾守护高塔。"
         files["Readable/EN/WeaponSkyward_EN.txt"] = "Skyward Blade once guarded the spire."
-    if include_dialogue and not is_beta:
+    if include_dialogue:
         files.update(_build_dialogue_files(is_prev=is_prev, pad=pad_for_schema_cli))
+        if is_beta:
+            _extend_beta_dialogue_files(files, version=version, pad=pad_for_schema_cli)
     return files
 
 
@@ -556,7 +737,11 @@ class SyntheticWorkspace:
 
 
 def build_synthetic_workspace(
-    root: Path, *, pad_for_schema_cli: bool = False
+    root: Path,
+    *,
+    pad_for_schema_cli: bool = False,
+    rel_dialogue: bool = True,
+    beta_dialogue: bool = False,
 ) -> SyntheticWorkspace:
     repos, cbt3 = root / "repos", root / "repos/cbt3"
     write_json(cbt3 / "TextMap/TextMapCHS.json", {str(TM_STABLE_RUBY): _STABLE_CHS})
@@ -576,8 +761,8 @@ def build_synthetic_workspace(
         ]
         return r, dict(zip(vers, make_git_repo(r, cs), strict=True))
 
-    rel_r, rel_s = _mk("rel-current", "REL", ("7.1", "7.2"), True)
-    beta_r, beta_s = _mk("beta-primary", "BETA", ("7.2.50", "7.2.51"), False)
+    rel_r, rel_s = _mk("rel-current", "REL", ("7.1", "7.2"), rel_dialogue)
+    beta_r, beta_s = _mk("beta-primary", "BETA", ("7.2.50", "7.2.51"), beta_dialogue)
     br_r = repos / "beta-readable"
     br_f = {
         "CHS/风之测试书 [BetaBook_CHS].txt": "<!-- LANG:CHS -->\n测试服风之书内容",
@@ -597,8 +782,9 @@ def build_synthetic_workspace(
     dlg_overrides = {
         sm.CHAPTER_TABLE: {"groupId": "groupId"},
         sm.BINOUTPUT_CODEX_QUEST_GROUP: {"subQuests.items.cutsceneIndex": "cutsceneIndex"},
+        sm.BINOUTPUT_QUEST_GROUP: {"talks.npcId": "npcId"},
     }
-    for v, dlg in (("7.1", True), ("7.2", True), ("7.2.5x", False)):
+    for v, dlg in (("7.1", rel_dialogue), ("7.2", rel_dialogue), ("7.2.5x", beta_dialogue)):
         fm = canonical_field_mapping(
             v, include_dialogue=dlg, overrides=dlg_overrides if dlg else None
         )

@@ -1,0 +1,1432 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from litestar import Litestar
+from litestar.testing import AsyncTestClient
+
+from homodgcat import query as q
+from homodgcat.bundle import models as bm
+from homodgcat.bundle.connection import SqliteConnectionPool
+from homodgcat.bundle.manifest import inspect_bundle, read_sqlite_stats
+from homodgcat.cli import main as cli_main
+from homodgcat.core.types import Channel
+from homodgcat.core.version import encode_version
+from homodgcat.dialogue import models as dm
+from homodgcat.pipeline import sqlite_writer as sw
+from homodgcat.pipeline.builder import build_bundle, build_bundle_from_pipeline_result
+from homodgcat.web.app import create_app
+from homodgcat.web.settings import WebSettings
+
+from . import _fixtures as fx
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+WEB_ROOT = REPO_ROOT / "web"
+
+
+def _make_stub_web_app(bundle_dir: Path, tmp_path: Path) -> Litestar:
+    web_root = tmp_path / "web"
+    templates_dir = web_root / "templates"
+    templates_dir.mkdir(parents=True)
+    (templates_dir / "base.html.j2").write_text(
+        (WEB_ROOT / "templates" / "base.html.j2").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    public_dir = web_root / "public"
+    public_dir.mkdir()
+    for name, body in (
+        ("favicon.ico", b"\x00\x00\x01\x00ico-stub"),
+        ("favicon.png", b"\x89PNG\r\n\x1a\npng-stub"),
+        ("apple-touch-icon.png", b"\x89PNG\r\n\x1a\napple-stub"),
+    ):
+        (public_dir / name).write_bytes(body)
+    assets_dir = web_root / "dist"
+    (assets_dir / "assets").mkdir(parents=True)
+    for name, body in (
+        ("favicon.ico", b"\x00\x00\x01\x00ico-stub"),
+        ("favicon.png", b"\x89PNG\r\n\x1a\npng-stub"),
+        ("apple-touch-icon.png", b"\x89PNG\r\n\x1a\napple-stub"),
+    ):
+        (assets_dir / name).write_bytes(body)
+    (assets_dir / "assets" / "main-test1234.js").write_text("console.log('ok');", encoding="utf-8")
+    (assets_dir / "assets" / "main-test1234.css").write_text("body {}", encoding="utf-8")
+    (assets_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "src/main.ts": {
+                    "file": "assets/main-test1234.js",
+                    "css": ["assets/main-test1234.css"],
+                    "isEntry": True,
+                    "src": "src/main.ts",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    settings = WebSettings(
+        bundle_dir=bundle_dir,
+        web_root=web_root,
+        bundle_output_dir=assets_dir,
+        asset_url="/static/",
+        dev_mode=False,
+        debug=False,
+        log_json=False,
+        cache_max_entries=64,
+    )
+    return create_app(settings=settings, enable_vite=True)
+
+
+def _dump_sqlite_text(db_path: Path) -> list[str]:
+    with closing(sqlite3.connect(db_path)) as conn:
+        return list(conn.iterdump())
+
+
+def _build_dual_channel_synthetic_inputs() -> tuple[
+    fx.TextPipelineResult, dict[Channel, dm.DialogueBuildResult]
+]:
+    v71 = encode_version("7.1")
+    v72 = encode_version("7.2")
+    v7250 = encode_version("7.2.50")
+    v7251 = encode_version("7.2.51")
+    versions = [
+        bm.VersionRow(
+            code=v71,
+            label="7.1",
+            channel="REL",
+            seq_idx=0,
+            has_textmap=True,
+            has_readable=False,
+            has_subtitle=False,
+        ),
+        bm.VersionRow(
+            code=v72,
+            label="7.2",
+            channel="REL",
+            seq_idx=1,
+            has_textmap=True,
+            has_readable=False,
+            has_subtitle=False,
+        ),
+        bm.VersionRow(
+            code=v7250,
+            label="7.2.50",
+            channel="BETA",
+            seq_idx=2,
+            has_textmap=True,
+            has_readable=False,
+            has_subtitle=False,
+        ),
+        bm.VersionRow(
+            code=v7251,
+            label="7.2.51",
+            channel="BETA",
+            seq_idx=3,
+            has_textmap=True,
+            has_readable=False,
+            has_subtitle=False,
+        ),
+    ]
+    distinct_texts = [
+        bm.DistinctTextRow(
+            doc_id=1,
+            locale="CHS",
+            text_source="TextMap",
+            text="共享不变台词",
+            value_first_seen_code=v71,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=2,
+            locale="EN",
+            text_source="TextMap",
+            text="Shared unchanged line",
+            value_first_seen_code=v71,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=3,
+            locale="CHS",
+            text_source="TextMap",
+            text="旧版可改台词",
+            value_first_seen_code=v71,
+            in_latest_rel=False,
+            in_latest_beta=False,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=4,
+            locale="CHS",
+            text_source="TextMap",
+            text="正式服改动台词",
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=False,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=5,
+            locale="CHS",
+            text_source="TextMap",
+            text="测试服改动台词",
+            value_first_seen_code=v7251,
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.DistinctTextRow(
+            doc_id=6,
+            locale="EN",
+            text_source="TextMap",
+            text="Modified EN old",
+            value_first_seen_code=v71,
+            in_latest_rel=True,
+            in_latest_beta=False,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=7,
+            locale="EN",
+            text_source="TextMap",
+            text="Modified EN beta",
+            value_first_seen_code=v7251,
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.DistinctTextRow(
+            doc_id=8,
+            locale="CHS",
+            text_source="TextMap",
+            text="测试服独有新台词",
+            value_first_seen_code=v7251,
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.DistinctTextRow(
+            doc_id=9,
+            locale="EN",
+            text_source="TextMap",
+            text="Beta only new line",
+            value_first_seen_code=v7251,
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.DistinctTextRow(
+            doc_id=10,
+            locale="CHS",
+            text_source="TextMap",
+            text="纯表格条目",
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=11,
+            locale="CHS",
+            text_source="TextMap",
+            text="无引用条目",
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=12,
+            locale="CHS",
+            text_source="TextMap",
+            text="正式服独有台词",
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+    ]
+    text_records = [
+        bm.TextRecordRow(
+            doc_id=1,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_shared",
+            pair_first_seen_code=v71,
+            spans_rel="7.1-7.2",
+            spans_all="7.1-7.2.51",
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.TextRecordRow(
+            doc_id=2,
+            locale="EN",
+            text_source="TextMap",
+            text_key="k_shared",
+            pair_first_seen_code=v71,
+            spans_rel="7.1-7.2",
+            spans_all="7.1-7.2.51",
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.TextRecordRow(
+            doc_id=3,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_mod",
+            pair_first_seen_code=v71,
+            spans_rel="7.1",
+            spans_all="7.1",
+            in_latest_rel=False,
+            in_latest_beta=False,
+            has_rel=True,
+        ),
+        bm.TextRecordRow(
+            doc_id=4,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_mod",
+            pair_first_seen_code=v72,
+            spans_rel="7.2",
+            spans_all="7.2-7.2.50",
+            in_latest_rel=True,
+            in_latest_beta=False,
+            has_rel=True,
+        ),
+        bm.TextRecordRow(
+            doc_id=5,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_mod",
+            pair_first_seen_code=v7251,
+            spans_rel="",
+            spans_all="7.2.51",
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.TextRecordRow(
+            doc_id=6,
+            locale="EN",
+            text_source="TextMap",
+            text_key="k_mod",
+            pair_first_seen_code=v71,
+            spans_rel="7.1-7.2",
+            spans_all="7.1-7.2.50",
+            in_latest_rel=True,
+            in_latest_beta=False,
+            has_rel=True,
+        ),
+        bm.TextRecordRow(
+            doc_id=7,
+            locale="EN",
+            text_source="TextMap",
+            text_key="k_mod",
+            pair_first_seen_code=v7251,
+            spans_rel="",
+            spans_all="7.2.51",
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.TextRecordRow(
+            doc_id=8,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_beta_only",
+            pair_first_seen_code=v7251,
+            spans_rel="",
+            spans_all="7.2.51",
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.TextRecordRow(
+            doc_id=9,
+            locale="EN",
+            text_source="TextMap",
+            text_key="k_beta_only",
+            pair_first_seen_code=v7251,
+            spans_rel="",
+            spans_all="7.2.51",
+            in_latest_rel=False,
+            in_latest_beta=True,
+            has_rel=False,
+        ),
+        bm.TextRecordRow(
+            doc_id=10,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_excel_only",
+            pair_first_seen_code=v72,
+            spans_rel="7.2",
+            spans_all="7.2-7.2.51",
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.TextRecordRow(
+            doc_id=11,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_unreferenced",
+            pair_first_seen_code=v72,
+            spans_rel="7.2",
+            spans_all="7.2-7.2.51",
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.TextRecordRow(
+            doc_id=12,
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_rel_only",
+            pair_first_seen_code=v72,
+            spans_rel="7.2",
+            spans_all="7.2-7.2.51",
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+    ]
+    excel_files = [
+        bm.ExcelFileRow(
+            file_id=1,
+            filename="KeepBoth",
+            in_rel=True,
+            in_beta=True,
+            line_count_rel=10,
+            line_count_beta=12,
+            hash_count_rel=2,
+            hash_count_beta=2,
+            record_count_rel=2,
+            record_count_beta=2,
+            byte_size_rel=100,
+            byte_size_beta=120,
+        ),
+        bm.ExcelFileRow(
+            file_id=2,
+            filename="PruneBetaKeepRel",
+            in_rel=True,
+            in_beta=True,
+            line_count_rel=8,
+            line_count_beta=9,
+            hash_count_rel=1,
+            hash_count_beta=1,
+            record_count_rel=1,
+            record_count_beta=1,
+            byte_size_rel=80,
+            byte_size_beta=90,
+        ),
+        bm.ExcelFileRow(
+            file_id=3,
+            filename="PruneBoth",
+            in_rel=True,
+            in_beta=True,
+            line_count_rel=5,
+            line_count_beta=6,
+            hash_count_rel=1,
+            hash_count_beta=1,
+            record_count_rel=1,
+            record_count_beta=1,
+            byte_size_rel=50,
+            byte_size_beta=60,
+        ),
+        bm.ExcelFileRow(
+            file_id=4,
+            filename="PruneRelKeepBeta",
+            in_rel=True,
+            in_beta=True,
+            line_count_rel=7,
+            line_count_beta=8,
+            hash_count_rel=1,
+            hash_count_beta=1,
+            record_count_rel=1,
+            record_count_beta=1,
+            byte_size_rel=70,
+            byte_size_beta=80,
+        ),
+    ]
+    excel_refs = [
+        bm.ExcelRefRow(
+            text_key="k_excel_only",
+            filename="KeepBoth",
+            in_rel=True,
+            in_beta=True,
+            first_line_rel=1,
+            match_count_rel=1,
+            first_line_beta=2,
+            match_count_beta=1,
+        ),
+        bm.ExcelRefRow(
+            text_key="k_shared",
+            filename="KeepBoth",
+            in_rel=True,
+            in_beta=True,
+            first_line_rel=3,
+            match_count_rel=1,
+            first_line_beta=4,
+            match_count_beta=1,
+        ),
+        bm.ExcelRefRow(
+            text_key="k_excel_only",
+            filename="PruneBetaKeepRel",
+            in_rel=True,
+            in_beta=False,
+            first_line_rel=1,
+            match_count_rel=1,
+        ),
+        bm.ExcelRefRow(
+            text_key="k_beta_only",
+            filename="PruneBetaKeepRel",
+            in_rel=False,
+            in_beta=True,
+            first_line_beta=2,
+            match_count_beta=1,
+        ),
+        bm.ExcelRefRow(
+            text_key="k_shared",
+            filename="PruneBoth",
+            in_rel=True,
+            in_beta=True,
+            first_line_rel=1,
+            match_count_rel=1,
+            first_line_beta=1,
+            match_count_beta=1,
+        ),
+        bm.ExcelRefRow(
+            text_key="k_rel_only",
+            filename="PruneRelKeepBeta",
+            in_rel=True,
+            in_beta=True,
+            first_line_rel=1,
+            match_count_rel=1,
+            first_line_beta=2,
+            match_count_beta=1,
+        ),
+    ]
+    excel_contents = [
+        bm.ExcelFileContentRow(
+            filename=fn,
+            channel=ch,
+            line_count=1,
+            byte_size=4,
+            content_zstd=b"c",
+            line_hashes_zstd=b"h",
+        )
+        for fn in ("KeepBoth", "PruneBetaKeepRel", "PruneBoth", "PruneRelKeepBeta")
+        for ch in ("REL", "BETA")
+    ]
+    excel_diffs = [
+        bm.ExcelDiffRow(
+            channel="BETA",
+            locale="CHS",
+            filename="PruneBetaKeepRel",
+            change_kind="modified",
+            modified_records=1,
+            diff_zstd=b"beta-pruned",
+        ),
+        bm.ExcelDiffRow(
+            channel="REL",
+            locale="CHS",
+            filename="PruneBetaKeepRel",
+            change_kind="modified",
+            modified_records=1,
+            diff_zstd=b"rel-kept",
+        ),
+        bm.ExcelDiffRow(
+            channel="REL",
+            locale="CHS",
+            filename="PruneRelKeepBeta",
+            change_kind="modified",
+            modified_records=1,
+            diff_zstd=b"rel-pruned",
+        ),
+        bm.ExcelDiffRow(
+            channel="BETA",
+            locale="CHS",
+            filename="PruneRelKeepBeta",
+            change_kind="modified",
+            modified_records=1,
+            diff_zstd=b"beta-kept",
+        ),
+        bm.ExcelDiffRow(
+            channel="BETA",
+            locale="CHS",
+            filename="PruneBoth",
+            change_kind="added",
+            added_records=1,
+            diff_zstd=b"both-pruned",
+        ),
+    ]
+    changelog_entries = [
+        bm.ChangelogEntryRow(
+            channel="REL",
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_mod",
+            change_kind="modified",
+            old_doc_id=3,
+            new_doc_id=4,
+        ),
+        bm.ChangelogEntryRow(
+            channel="BETA",
+            locale="CHS",
+            text_source="TextMap",
+            text_key="k_mod",
+            change_kind="modified",
+            old_doc_id=4,
+            new_doc_id=5,
+        ),
+        bm.ChangelogEntryRow(
+            channel="BETA",
+            locale="EN",
+            text_source="TextMap",
+            text_key="k_mod",
+            change_kind="modified",
+            old_doc_id=6,
+            new_doc_id=7,
+        ),
+    ]
+    text_result = fx.TextPipelineResult(
+        versions=versions,
+        distinct_texts=distinct_texts,
+        text_records=text_records,
+        readable_titles=[],
+        excel_files=excel_files,
+        excel_refs=excel_refs,
+        excel_file_contents=excel_contents,
+        excel_diffs=excel_diffs,
+        changelog_entries=changelog_entries,
+        latest_rel_code=v72,
+        previous_rel_code=v71,
+        latest_beta_code=v7251,
+        previous_beta_base_code=v7250,
+        effective_latest_rel={"TextMap": v72, "Readable": None, "Subtitle": None},
+        effective_latest_beta={"TextMap": v7251, "Readable": None, "Subtitle": None},
+    )
+
+    rel_dlg = dm.DialogueBuildResult(
+        version="7.2",
+        previous_version="7.1",
+        speakers=[
+            dm.SpeakerRecord(
+                speaker_id=1,
+                name_chs="安柏",
+                name_en="Amber",
+                talk_role_types=("TALK_ROLE_NPC",),
+                talk_role_ids=(2001,),
+                line_count=2,
+            ),
+            dm.SpeakerRecord(
+                speaker_id=2,
+                name_chs="正式服专属",
+                name_en="Rel Exclusive",
+                talk_role_types=("TALK_ROLE_NPC",),
+                talk_role_ids=(2099,),
+                line_count=1,
+            ),
+            dm.SpeakerRecord(
+                speaker_id=3,
+                name_chs="神秘面具",
+                name_en="Mystery Mask",
+                override_line_count=1,
+            ),
+        ],
+        activities=[],
+        activity_links=[],
+        chapters=[],
+        collections=[
+            dm.DialogueCollectionRecord(
+                collection_id="quest:1",
+                kind="quest",
+                quest_family="AQ",
+                sort_order=1,
+                source_id=1,
+                title_chs="共享任务",
+                title_en="Shared Quest",
+                line_count=3,
+                conversation_count=2,
+            )
+        ],
+        quests=[dm.QuestRecord(quest_id=1, collection_id="quest:1")],
+        subquests=[],
+        quest_subtitles=[],
+        conversations=[
+            dm.ConversationRecord(
+                conversation_id=10,
+                conv_key="quest:1/talk:10:1:0",
+                collection_id="quest:1",
+                source_kind="talk",
+                talk_id=10,
+                talk_type="QUEST",
+                seq_idx=0,
+                line_count=1,
+            ),
+            dm.ConversationRecord(
+                conversation_id=20,
+                conv_key="quest:1/talk:20:2:0",
+                collection_id="quest:1",
+                source_kind="talk",
+                talk_id=20,
+                talk_type="QUEST",
+                seq_idx=1,
+                line_count=2,
+            ),
+        ],
+        dialogue_lines=[
+            dm.DialogueLineRecord(
+                line_id=101,
+                conversation_id=10,
+                collection_id="quest:1",
+                seq_idx=0,
+                dialog_node_id=1001,
+                text_key="k_shared",
+                doc_id_chs=1,
+                doc_id_en=2,
+                speaker_id=1,
+                override_speaker_id=3,
+                talk_role_type="TALK_ROLE_NPC",
+                talk_role_id="2001",
+                next_dialog_ids_json="[1002]",
+            ),
+            dm.DialogueLineRecord(
+                line_id=102,
+                conversation_id=20,
+                collection_id="quest:1",
+                seq_idx=0,
+                dialog_node_id=2001,
+                text_key="k_mod",
+                doc_id_chs=4,
+                doc_id_en=6,
+                speaker_id=1,
+                talk_role_type="TALK_ROLE_NPC",
+                talk_role_id="2001",
+            ),
+            dm.DialogueLineRecord(
+                line_id=103,
+                conversation_id=20,
+                collection_id="quest:1",
+                seq_idx=1,
+                dialog_node_id=2002,
+                text_key="k_rel_only",
+                doc_id_chs=12,
+                doc_id_en=None,
+                speaker_id=2,
+                talk_role_type="TALK_ROLE_NPC",
+                talk_role_id="2099",
+            ),
+        ],
+        collection_speaker_counts=[
+            dm.CollectionSpeakerCountRecord(
+                collection_id="quest:1",
+                speaker_id=1,
+                line_count=2,
+                override_variants=(bm.SpeakerVariantCount(speaker_id=3, line_count=1),),
+            ),
+            dm.CollectionSpeakerCountRecord(
+                collection_id="quest:1",
+                speaker_id=2,
+                line_count=1,
+            ),
+        ],
+        changelog_collections=[],
+        changelog_speakers=[],
+        changelog_new_line_ids=(103,),
+    )
+
+    beta_dlg = dm.DialogueBuildResult(
+        version="7.2.51",
+        previous_version="7.2.50",
+        speakers=[
+            dm.SpeakerRecord(
+                speaker_id=7,
+                name_chs="测试先驱",
+                name_en="Beta Vanguard",
+                talk_role_types=("TALK_ROLE_NPC",),
+                talk_role_ids=(2004,),
+                line_count=1,
+            ),
+            dm.SpeakerRecord(
+                speaker_id=8,
+                name_chs="神秘面具",
+                name_en="Mystery Mask",
+                override_line_count=1,
+            ),
+            dm.SpeakerRecord(
+                speaker_id=9,
+                name_chs="安柏",
+                name_en="Amber",
+                talk_role_types=("TALK_ROLE_NPC",),
+                talk_role_ids=(2001,),
+                line_count=2,
+            ),
+            dm.SpeakerRecord(
+                speaker_id=10,
+                name_chs="隐秘观察者",
+                name_en="Hidden Observer",
+                line_count=0,
+                override_line_count=0,
+                title_line_count=0,
+            ),
+            dm.SpeakerRecord(
+                speaker_id=11,
+                name_chs="正式服专属",
+                name_en="Rel Exclusive",
+                line_count=0,
+                override_line_count=0,
+                title_line_count=0,
+            ),
+        ],
+        activities=[],
+        activity_links=[],
+        chapters=[],
+        collections=[
+            dm.DialogueCollectionRecord(
+                collection_id="quest:1",
+                kind="quest",
+                quest_family="AQ",
+                sort_order=1,
+                source_id=1,
+                title_chs="共享任务",
+                title_en="Shared Quest",
+                line_count=2,
+                conversation_count=2,
+            ),
+            dm.DialogueCollectionRecord(
+                collection_id="quest:2",
+                kind="quest",
+                quest_family="WQ",
+                sort_order=2,
+                source_id=2,
+                title_chs="测试服新增任务",
+                title_en="Beta Added Quest",
+                line_count=1,
+                conversation_count=1,
+                redacted_line_count=3,
+            ),
+        ],
+        quests=[
+            dm.QuestRecord(quest_id=1, collection_id="quest:1"),
+            dm.QuestRecord(quest_id=2, collection_id="quest:2"),
+        ],
+        subquests=[],
+        quest_subtitles=[],
+        conversations=[
+            dm.ConversationRecord(
+                conversation_id=30,
+                conv_key="quest:1/talk:10:1:0",
+                collection_id="quest:1",
+                source_kind="talk",
+                talk_id=10,
+                talk_type="QUEST",
+                seq_idx=0,
+                line_count=1,
+            ),
+            dm.ConversationRecord(
+                conversation_id=40,
+                conv_key="quest:1/talk:20:2:0",
+                collection_id="quest:1",
+                source_kind="talk",
+                talk_id=20,
+                talk_type="QUEST",
+                seq_idx=1,
+                line_count=1,
+            ),
+            dm.ConversationRecord(
+                conversation_id=50,
+                conv_key="quest:2/talk:50:1:0",
+                collection_id="quest:2",
+                source_kind="talk",
+                talk_id=50,
+                talk_type="QUEST",
+                seq_idx=0,
+                line_count=1,
+            ),
+        ],
+        dialogue_lines=[
+            dm.DialogueLineRecord(
+                line_id=201,
+                conversation_id=30,
+                collection_id="quest:1",
+                seq_idx=0,
+                dialog_node_id=1001,
+                text_key="k_shared",
+                doc_id_chs=1,
+                doc_id_en=2,
+                speaker_id=9,
+                override_speaker_id=8,
+                talk_role_type="TALK_ROLE_NPC",
+                talk_role_id="2001",
+                next_dialog_ids_json="[1002]",
+            ),
+            dm.DialogueLineRecord(
+                line_id=202,
+                conversation_id=40,
+                collection_id="quest:1",
+                seq_idx=0,
+                dialog_node_id=2001,
+                text_key="k_mod",
+                doc_id_chs=5,
+                doc_id_en=7,
+                speaker_id=9,
+                talk_role_type="TALK_ROLE_NPC",
+                talk_role_id="2001",
+            ),
+            dm.DialogueLineRecord(
+                line_id=203,
+                conversation_id=50,
+                collection_id="quest:2",
+                seq_idx=0,
+                dialog_node_id=3001,
+                text_key="k_beta_only",
+                doc_id_chs=8,
+                doc_id_en=9,
+                speaker_id=7,
+                talk_role_type="TALK_ROLE_PLAYER",
+            ),
+        ],
+        collection_speaker_counts=[
+            dm.CollectionSpeakerCountRecord(
+                collection_id="quest:1",
+                speaker_id=9,
+                line_count=2,
+                override_variants=(bm.SpeakerVariantCount(speaker_id=8, line_count=1),),
+            ),
+            dm.CollectionSpeakerCountRecord(
+                collection_id="quest:2",
+                speaker_id=7,
+                line_count=1,
+            ),
+            dm.CollectionSpeakerCountRecord(
+                collection_id="quest:2",
+                speaker_id=10,
+                line_count=0,
+                is_metadata_fallback=True,
+            ),
+            dm.CollectionSpeakerCountRecord(
+                collection_id="quest:2",
+                speaker_id=11,
+                line_count=0,
+                is_metadata_fallback=True,
+            ),
+        ],
+        changelog_collections=[
+            dm.DialogueChangelogCollectionRecord(
+                collection_id="quest:2",
+                is_new_collection=True,
+                new_line_count=1,
+                redacted_line_count=3,
+            )
+        ],
+        changelog_speakers=[
+            dm.DialogueChangelogSpeakerRecord(
+                collection_id="quest:2",
+                speaker_id=7,
+                new_line_count=1,
+            ),
+            dm.DialogueChangelogSpeakerRecord(
+                collection_id="quest:2",
+                speaker_id=10,
+                new_line_count=0,
+                is_metadata_fallback=True,
+            ),
+        ],
+        changelog_new_line_ids=(203,),
+    )
+    return text_result, {"REL": rel_dlg, "BETA": beta_dlg}
+
+
+@pytest.mark.parametrize("single_pass", [False, True])
+def test_hybrid_sqlite_dedup_pruning_ref_kinds_and_mod_backfill(
+    tmp_path: Path, single_pass: bool
+) -> None:
+    text_result, by_channel = _build_dual_channel_synthetic_inputs()
+    db_path = tmp_path / f"dual_{int(single_pass)}.sqlite"
+    conn, staging = sw.open_sqlite_staging(db_path)
+    sw.write_text_tables(
+        conn,
+        versions=text_result.versions,
+        distinct_texts=text_result.distinct_texts,
+        text_records=text_result.text_records,
+        readable_titles=text_result.readable_titles,
+        excel_files=text_result.excel_files,
+        excel_refs=text_result.excel_refs,
+        excel_file_contents=text_result.excel_file_contents,
+        excel_diffs=text_result.excel_diffs,
+        changelog_entries=text_result.changelog_entries,
+        dialogue_result=by_channel if single_pass else None,
+        populate_ref_kinds=bool(single_pass),
+    )
+    remapped_new_ids = sw.write_dialogue_tables(conn, by_channel)
+    assert set(remapped_new_ids) == {"REL", "BETA"}
+    sw.finalize_sqlite(
+        conn,
+        staging,
+        db_path,
+        prune_overlap=not single_pass,
+        ref_kinds_populated=single_pass,
+        changelog_new_line_ids=remapped_new_ids,
+        threads=1,
+    )
+
+    with closing(sqlite3.connect(db_path)) as check_conn:
+        assert check_conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+        speakers = {
+            (str(chs), str(en)): (
+                int(sid),
+                int(in_rel),
+                int(in_beta),
+                int(lc_rel),
+                int(lc_beta),
+                int(ov_rel),
+                int(ov_beta),
+            )
+            for sid, chs, en, in_rel, in_beta, lc_rel, lc_beta, ov_rel, ov_beta in (
+                check_conn.execute(
+                    "SELECT speaker_id, name_chs, name_en, in_rel, in_beta, "
+                    "line_count_rel, line_count_beta, "
+                    "override_line_count_rel, override_line_count_beta FROM speakers"
+                )
+            )
+        }
+        assert speakers[("安柏", "Amber")][1:] == (1, 1, 2, 2, 0, 0)
+        assert speakers[("正式服专属", "Rel Exclusive")][1:] == (1, 0, 1, 0, 0, 0)
+        assert speakers[("神秘面具", "Mystery Mask")][1:] == (1, 1, 0, 0, 1, 1)
+        assert speakers[("测试先驱", "Beta Vanguard")][1:] == (0, 1, 0, 1, 0, 0)
+        assert speakers[("隐秘观察者", "Hidden Observer")][1:] == (0, 0, 0, 0, 0, 0)
+
+        amber_id = speakers[("安柏", "Amber")][0]
+        mask_id = speakers[("神秘面具", "Mystery Mask")][0]
+        beta_var_row = check_conn.execute(
+            "SELECT override_variants_json FROM collection_speaker_counts "
+            "WHERE channel = 'BETA' AND collection_id = 'quest:1' AND speaker_id = ?",
+            (amber_id,),
+        ).fetchone()
+        assert beta_var_row is not None
+        assert bm.decode_speaker_variants(str(beta_var_row[0])) == (
+            bm.SpeakerVariantCount(speaker_id=mask_id, line_count=1),
+        )
+
+        convs = check_conn.execute(
+            "SELECT conv_key, in_rel, in_beta, line_count FROM conversations "
+            "ORDER BY conversation_id"
+        ).fetchall()
+        assert convs == [
+            ("quest:1/talk:10:1:0", 1, 1, 1),
+            ("quest:1/talk:20:2:0", 1, 0, 2),
+            ("quest:1/talk:20:2:0", 0, 1, 1),
+            ("quest:2/talk:50:1:0", 0, 1, 1),
+        ]
+
+        lines = check_conn.execute(
+            "SELECT text_key, in_rel, in_beta, next_dialog_ids_json FROM dialogue_lines "
+            "ORDER BY line_id"
+        ).fetchall()
+        assert lines == [
+            ("k_shared", 1, 1, "+"),
+            ("k_mod", 1, 0, ""),
+            ("k_rel_only", 1, 0, ""),
+            ("k_mod", 0, 1, ""),
+            ("k_beta_only", 0, 1, ""),
+        ]
+
+        excel_files_rows = {
+            str(fn): (int(ir), int(ib), int(hr), int(hb), int(lr), int(lb))
+            for fn, ir, ib, hr, hb, lr, lb in check_conn.execute(
+                "SELECT filename, in_rel, in_beta, hash_count_rel, hash_count_beta, "
+                "line_count_rel, line_count_beta FROM excel_files"
+            )
+        }
+        assert excel_files_rows == {
+            "KeepBoth": (1, 1, 1, 1, 10, 12),
+            "PruneBetaKeepRel": (1, 0, 1, 0, 8, 0),
+            "PruneRelKeepBeta": (0, 1, 0, 1, 0, 8),
+        }
+
+        excel_diffs = {
+            (str(ch), str(fn))
+            for ch, fn in check_conn.execute("SELECT channel, filename FROM excel_changelogs")
+        }
+        assert excel_diffs == {
+            ("REL", "PruneBetaKeepRel"),
+            ("BETA", "PruneRelKeepBeta"),
+        }
+
+        ref_kinds = {
+            (int(doc_id), str(tk)): (int(rr), int(rb))
+            for doc_id, tk, rr, rb in check_conn.execute(
+                "SELECT doc_id, text_key, ref_kind_rel, ref_kind_beta FROM text_records"
+            )
+        }
+        assert ref_kinds[(1, "k_shared")] == (bm.REF_KIND_DIALOGUE, bm.REF_KIND_DIALOGUE)
+        assert ref_kinds[(4, "k_mod")] == (bm.REF_KIND_DIALOGUE, bm.REF_KIND_OTHER)
+        assert ref_kinds[(5, "k_mod")] == (bm.REF_KIND_OTHER, bm.REF_KIND_DIALOGUE)
+        assert ref_kinds[(8, "k_beta_only")] == (bm.REF_KIND_OTHER, bm.REF_KIND_DIALOGUE)
+        assert ref_kinds[(10, "k_excel_only")] == (bm.REF_KIND_EXCEL, bm.REF_KIND_EXCEL)
+        assert ref_kinds[(11, "k_unreferenced")] == (bm.REF_KIND_NONE, bm.REF_KIND_NONE)
+        assert ref_kinds[(12, "k_rel_only")] == (bm.REF_KIND_DIALOGUE, bm.REF_KIND_EXCEL)
+
+        cl_colls = {
+            (str(ch), str(cid)): (int(is_new), int(nl), int(mc), int(me), int(rc))
+            for ch, cid, is_new, nl, mc, me, rc in check_conn.execute(
+                "SELECT channel, collection_id, is_new_collection, new_line_count, "
+                "modified_line_count_chs, modified_line_count_en, redacted_line_count "
+                "FROM dialogue_changelog_collections"
+            )
+        }
+        assert cl_colls == {
+            ("REL", "quest:1"): (0, 0, 1, 0, 0),
+            ("BETA", "quest:1"): (0, 0, 1, 1, 0),
+            ("BETA", "quest:2"): (1, 1, 0, 0, 3),
+        }
+
+        cl_spks = {
+            (str(ch), str(cid), int(sid)): (int(nl), int(mc), int(me), int(fb))
+            for ch, cid, sid, nl, mc, me, fb in check_conn.execute(
+                "SELECT channel, collection_id, speaker_id, new_line_count, "
+                "modified_line_count_chs, modified_line_count_en, is_metadata_fallback "
+                "FROM dialogue_changelog_speakers"
+            )
+        }
+        vanguard_id = speakers[("测试先驱", "Beta Vanguard")][0]
+        hidden_id = speakers[("隐秘观察者", "Hidden Observer")][0]
+        assert cl_spks == {
+            ("REL", "quest:1", amber_id): (0, 1, 0, 0),
+            ("BETA", "quest:1", amber_id): (0, 1, 1, 0),
+            ("BETA", "quest:2", vanguard_id): (1, 0, 0, 0),
+            ("BETA", "quest:2", hidden_id): (0, 0, 0, 1),
+        }
+
+    _, stats = read_sqlite_stats(db_path)
+    assert stats.dialogue is not None and set(stats.dialogue) == {"REL", "BETA"}
+    assert (stats.dialogue["REL"].lines, stats.dialogue["REL"].speakers) == (3, 3)
+    assert (
+        stats.dialogue["BETA"].lines,
+        stats.dialogue["BETA"].speakers,
+        stats.dialogue["BETA"].redacted_collections,
+        stats.dialogue["BETA"].redacted_lines,
+    ) == (3, 3, 1, 3)
+
+
+def test_single_pass_and_deferred_sqlite_dumps_are_identical(tmp_path: Path) -> None:
+    text_result, by_channel = _build_dual_channel_synthetic_inputs()
+    out_single = tmp_path / "single"
+    out_deferred = tmp_path / "deferred"
+    build_bundle_from_pipeline_result(
+        text_result,
+        out_single,
+        dialogue=by_channel,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=2,
+        built_at_utc="2026-01-01T00:00:00Z",
+    )
+    build_bundle_from_pipeline_result(
+        text_result,
+        out_deferred,
+        dialogue_builder=lambda _tm, _sub: by_channel,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=1,
+        built_at_utc="2026-01-01T00:00:00Z",
+    )
+    assert _dump_sqlite_text(out_single / "data.sqlite") == _dump_sqlite_text(
+        out_deferred / "data.sqlite"
+    )
+
+
+def test_dual_channel_build_bundle_worker_parity_tantivy_and_redaction(tmp_path: Path) -> None:
+    ws = fx.build_synthetic_workspace(
+        tmp_path / "dual_ws",
+        pad_for_schema_cli=True,
+        rel_dialogue=True,
+        beta_dialogue=True,
+    )
+    out_w1 = tmp_path / "out_w1"
+    out_async = tmp_path / "out_async"
+    manifest_w1 = build_bundle(
+        out_dir=out_w1,
+        sources_path=ws.sources_path,
+        registry_path=ws.registry_path,
+        substitutions_path=ws.substitutions_path,
+        schemas_dir=None,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=1,
+    )
+    manifest_async = build_bundle(
+        out_dir=out_async,
+        sources_path=ws.sources_path,
+        registry_path=ws.registry_path,
+        substitutions_path=ws.substitutions_path,
+        schemas_dir=None,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=3,
+        async_dialogue_min_docs=1,
+    )
+    assert manifest_w1.effective_latest.rel.dialogue == "7.2"
+    assert manifest_w1.effective_latest.beta is not None
+    assert manifest_w1.effective_latest.beta.dialogue == "7.2.51"
+    assert manifest_async.effective_latest == manifest_w1.effective_latest
+    assert _dump_sqlite_text(out_w1 / "data.sqlite") == _dump_sqlite_text(out_async / "data.sqlite")
+
+    with SqliteConnectionPool(out_w1 / "data.sqlite") as pool:
+        assert pool.has_dialogue("REL") is True
+        assert pool.has_dialogue("BETA") is True
+        with pool.acquire() as conn:
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+            shared_convs = conn.execute(
+                "SELECT COUNT(*) FROM conversations WHERE in_rel = 1 AND in_beta = 1"
+            ).fetchone()
+            split_rel = conn.execute(
+                "SELECT COUNT(*) FROM conversations WHERE in_rel = 1 AND in_beta = 0"
+            ).fetchone()
+            beta_only_convs = conn.execute(
+                "SELECT COUNT(*) FROM conversations WHERE in_rel = 0 AND in_beta = 1"
+            ).fetchone()
+            assert shared_convs is not None and int(shared_convs[0]) > 0
+            assert split_rel is not None and int(split_rel[0]) > 0
+            assert beta_only_convs is not None and int(beta_only_convs[0]) > 0
+
+    _, counts = read_sqlite_stats(out_w1 / "data.sqlite")
+    assert counts.dialogue is not None and set(counts.dialogue) == {"REL", "BETA"}
+    assert counts.dialogue["REL"].redacted_collections == 0
+    assert counts.dialogue["REL"].redacted_lines == 0
+    assert counts.dialogue["BETA"].redacted_collections == 1
+    assert counts.dialogue["BETA"].redacted_lines == 1
+
+    with q.BundleSearcher(out_w1, manifest_sha256=None) as searcher:
+        beta_vanguard = searcher.dialogue.autocomplete_speakers(
+            "Beta Vanguard", locale="EN", channel="BETA"
+        )
+        assert [hit.name for hit in beta_vanguard] == ["Beta Vanguard"]
+        assert (
+            searcher.dialogue.autocomplete_speakers("Beta Vanguard", locale="EN", channel="REL")
+            == []
+        )
+        assert (
+            searcher.dialogue.autocomplete_speakers("Hidden Observer", locale="EN", channel="BETA")
+            == []
+        )
+
+        beta_hits = searcher.text.search(
+            q.SearchRequest(
+                locale="EN",
+                channel="BETA",
+                collection_id=f"quest:{fx.MQ_BETA_NEW}",
+            )
+        )
+        assert beta_hits.total >= 2
+        assert (
+            searcher.text.search(
+                q.SearchRequest(
+                    locale="EN",
+                    channel="REL",
+                    collection_id=f"quest:{fx.MQ_BETA_NEW}",
+                )
+            ).total
+            == 0
+        )
+
+        beta_quest_meta = searcher.dialogue.get_collection(
+            f"quest:{fx.MQ_BETA_REDACTED}", locale="EN", channel="BETA"
+        )
+        assert beta_quest_meta.collection.line_count == 0
+        assert beta_quest_meta.collection.redacted_line_count == 1
+        redacted_speakers = searcher.dialogue.get_collection_speakers(
+            f"quest:{fx.MQ_BETA_REDACTED}", locale="EN", channel="BETA"
+        )
+        assert [(s.name, s.line_count, s.is_metadata_fallback) for s in redacted_speakers] == [
+            ("Hidden Observer", 0, True)
+        ]
+
+        beta_cl = searcher.dialogue.changelog(locale="EN", channel="BETA")
+        assert (beta_cl.from_version, beta_cl.to_version) == ("7.2.50", "7.2.51")
+        by_cid = {entry.collection.collection_id: entry for entry in beta_cl.entries}
+        assert f"quest:{fx.MQ_BETA_NEW}" in by_cid
+        assert by_cid[f"quest:{fx.MQ_BETA_NEW}"].new_line_count == 1
+        assert by_cid[f"quest:{fx.MQ_BETA_NEW}"].modified_line_count == 1
+        assert f"quest:{fx.MQ_BETA_REDACTED}" in by_cid
+        assert by_cid[f"quest:{fx.MQ_BETA_REDACTED}"].redacted_line_count == 1
+
+
+@pytest.mark.parametrize(
+    ("rel_dialogue", "beta_dialogue", "expected_rel_ver", "expected_beta_ver"),
+    [
+        (True, False, "7.2", None),
+        (False, True, None, "7.2.51"),
+        (False, False, None, None),
+    ],
+)
+def test_symmetric_graceful_degradation_through_build_bundle(
+    tmp_path: Path,
+    rel_dialogue: bool,
+    beta_dialogue: bool,
+    expected_rel_ver: str | None,
+    expected_beta_ver: str | None,
+) -> None:
+    ws = fx.build_synthetic_workspace(
+        tmp_path / f"deg_{int(rel_dialogue)}_{int(beta_dialogue)}",
+        rel_dialogue=rel_dialogue,
+        beta_dialogue=beta_dialogue,
+    )
+    out_dir = tmp_path / f"bundle_{int(rel_dialogue)}_{int(beta_dialogue)}"
+    manifest = build_bundle(
+        out_dir=out_dir,
+        sources_path=ws.sources_path,
+        registry_path=ws.registry_path,
+        substitutions_path=ws.substitutions_path,
+        schemas_dir=ws.schemas_dir,
+        heap_size=15_000_000,
+        num_threads=1,
+    )
+    assert manifest.effective_latest.rel.dialogue == expected_rel_ver
+    assert manifest.effective_latest.beta is not None
+    assert manifest.effective_latest.beta.dialogue == expected_beta_ver
+
+    _, counts = read_sqlite_stats(out_dir / "data.sqlite")
+    expected_channels: set[Channel] = set()
+    if rel_dialogue:
+        expected_channels.add("REL")
+    if beta_dialogue:
+        expected_channels.add("BETA")
+    if expected_channels:
+        assert counts.dialogue is not None and set(counts.dialogue) == expected_channels
+    else:
+        assert counts.dialogue is None
+
+    with SqliteConnectionPool(out_dir / "data.sqlite") as pool:
+        assert pool.has_dialogue("REL") is rel_dialogue
+        assert pool.has_dialogue("BETA") is beta_dialogue
+        with pool.acquire() as conn:
+            assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    if beta_dialogue and not rel_dialogue:
+        with q.BundleSearcher(out_dir, manifest_sha256=None) as searcher:
+            beta_cols = searcher.dialogue.list_collections(locale="EN", channel="BETA")
+            assert any(c.collection_id == f"quest:{fx.MQ_BETA_NEW}" for c in beta_cols)
+            assert searcher.dialogue.list_collections(locale="EN", channel="REL") == []
+            beta_text = searcher.text.search(
+                q.SearchRequest(locale="EN", channel="BETA", ref_kinds=["dialogue"])
+            )
+            assert beta_text.total > 0
+            fx.assert_raises(
+                ValueError,
+                searcher.text.search,
+                q.SearchRequest(locale="EN", channel="REL", ref_kinds=["dialogue"]),
+            )
+
+
+@pytest.mark.anyio
+async def test_cli_and_web_end_to_end_on_real_dual_channel_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = fx.build_synthetic_workspace(
+        tmp_path / "cli_web_dual_ws",
+        pad_for_schema_cli=True,
+        rel_dialogue=True,
+        beta_dialogue=True,
+    )
+    monkeypatch.chdir(ws.root)
+    runner = CliRunner()
+
+    chk = runner.invoke(cli_main, ["check", "--json"])
+    assert chk.exit_code == 0, chk.output
+    chk_payload = json.loads(chk.stdout)
+    assert chk_payload["ok"] is True
+    assert chk_payload["schemas"]["ok"] is True
+    snap_by_ver = {s["snapshot_version"]: s for s in chk_payload["schemas"]["snapshots"]}
+    assert snap_by_ver["7.2"]["tables"] >= 20
+    assert snap_by_ver["7.2.51"]["tables"] >= 20
+
+    out_root = tmp_path / "dist_dual"
+    bld = runner.invoke(cli_main, ["build", "--out", str(out_root), "--json"])
+    assert bld.exit_code == 0, bld.output
+    bld_payload = json.loads(bld.stdout)
+    assert bld_payload["ok"] is True
+    assert bld_payload["manifest"]["effective_latest"]["rel"]["dialogue"] == "7.2"
+    assert bld_payload["manifest"]["effective_latest"]["beta"]["dialogue"] == "7.2.51"
+    assert set(bld_payload["counts"]["dialogue"]) == {"REL", "BETA"}
+    assert bld_payload["counts"]["dialogue"]["BETA"]["redacted_collections"] == 1
+    assert bld_payload["counts"]["dialogue"]["BETA"]["redacted_lines"] == 1
+
+    bundle_dir = out_root / "bundle"
+    assert inspect_bundle(bundle_dir).checksums_ok is True
+    insp_txt = runner.invoke(cli_main, ["inspect", str(bundle_dir)])
+    assert insp_txt.exit_code == 0, insp_txt.output
+    assert "dialogue=7.2" in insp_txt.stdout
+    assert "dialogue=7.2.51" in insp_txt.stdout
+    assert "dialogue.rel:" in insp_txt.stdout
+    assert "dialogue.beta:" in insp_txt.stdout
+    assert "redacted_collections=1, redacted_lines=1" in insp_txt.stdout
+
+    insp_json = json.loads(runner.invoke(cli_main, ["inspect", str(bundle_dir), "--json"]).stdout)
+    assert insp_json["ok"] is True
+    assert set(insp_json["counts"]["dialogue"]) == {"REL", "BETA"}
+
+    app = _make_stub_web_app(bundle_dir, tmp_path)
+    async with AsyncTestClient(app=app) as client:
+        beta_home = await client.get("/?channel=BETA", headers={"X-Inertia": "true"})
+        assert beta_home.status_code == 200
+        bh_props = beta_home.json()["props"]
+        assert bh_props["bundle"]["has_rel_dialogue"] is True
+        assert bh_props["bundle"]["has_beta_dialogue"] is True
+        assert bh_props["patch_summary"]["dialogue_collections"] is not None
+        assert bh_props["patch_summary"]["dialogue_collections"] >= 2
+
+        beta_dlg = await client.get("/dialogue?channel=BETA", headers={"X-Inertia": "true"})
+        assert beta_dlg.status_code == 200
+        assert beta_dlg.json()["props"]["state"]["channel"] == "BETA"
+
+        beta_only_ok = await client.get(
+            f"/dialogue/collections/quest:{fx.MQ_BETA_NEW}",
+            params={"channel": "BETA"},
+            headers={"X-Inertia": "true"},
+        )
+        assert beta_only_ok.status_code == 200
+        assert beta_only_ok.json()["props"]["state"]["channel"] == "BETA"
+
+        beta_only_rel_404 = await client.get(
+            f"/dialogue/collections/quest:{fx.MQ_BETA_NEW}",
+            params={"channel": "REL"},
+            headers={"X-Inertia": "true"},
+        )
+        assert beta_only_rel_404.status_code == 404
+
+        beta_redacted = await client.get(
+            f"/dialogue/collections/quest:{fx.MQ_BETA_REDACTED}",
+            params={"channel": "BETA"},
+            headers={"X-Inertia": "true"},
+        )
+        assert beta_redacted.status_code == 200
+        red_props = beta_redacted.json()["props"]
+        assert red_props["detail"]["collection"]["redacted_line_count"] == 1
+
+        beta_cl_resp = await client.get(
+            "/changelog/dialogue",
+            params={"channel": "BETA", "locale": "EN"},
+            headers={"X-Inertia": "true"},
+        )
+        assert beta_cl_resp.status_code == 200
+        assert beta_cl_resp.json()["props"]["state"]["channel"] == "BETA"
+
+        beta_text_resp = await client.get(
+            "/text",
+            params={"channel": "BETA", "refs": "dialogue"},
+            headers={"X-Inertia": "true"},
+        )
+        assert beta_text_resp.status_code == 200
+        assert beta_text_resp.json()["props"]["response"]["total"] > 0

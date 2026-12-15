@@ -984,11 +984,12 @@ def test_async_dialogue_worker_path_parity(
     async_db, sync_db = async_dir / "data.sqlite", sync_dir / "data.sqlite"
     _, async_counts = read_sqlite_stats(async_db)
     _, sync_counts = read_sqlite_stats(sync_db)
-    assert async_counts.dialogue is not None and async_counts.dialogue.lines > 0
-    assert async_counts.dialogue.quests > 0
+    assert async_counts.dialogue is not None and "REL" in async_counts.dialogue
+    assert async_counts.dialogue["REL"].lines > 0
+    assert async_counts.dialogue["REL"].quests > 0
     assert async_counts.dialogue == sync_counts.dialogue and _dump(async_db) == _dump(sync_db)
     with closing(sqlite3.connect(sync_db)) as conn:
-        loaded_doc_ids = dp.read_latest_rel_textmap_doc_ids(conn)
+        loaded_doc_ids = dp.read_channel_doc_ids(conn, "REL", bm.TEXT_SOURCE_TEXTMAP)
     assert set(loaded_doc_ids) == {"CHS", "EN"}
     assert (
         str(fx.TM_DL_AQ_1) in loaded_doc_ids["CHS"] and str(fx.TM_DL_AQ_1) in loaded_doc_ids["EN"]

@@ -5,7 +5,7 @@ import gc
 import multiprocessing
 import shutil
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -19,23 +19,26 @@ from homodgcat.config.loader import load_substitutions
 from homodgcat.core.codec import dump_msgpack, load_msgpack, staging_path
 from homodgcat.core.logging import configure_worker_logging, current_log_level
 from homodgcat.core.resources import BuildConcurrency, resolve_build_concurrency
-from homodgcat.core.types import Locale, TextSource
-from homodgcat.core.version import format_version
+from homodgcat.core.types import CHANNELS, Channel, Locale, TextSource
+from homodgcat.core.version import Version, format_version, parse_version
 from homodgcat.dialogue import pipeline as dp
 from homodgcat.dialogue.assembler import patch_preassembled_dialogue_result
-from homodgcat.dialogue.models import DialogueBuildResult, DialogueSnapshotSpec
+from homodgcat.dialogue.models import DialogueBuildResult, MultiChannelDialogueSpecs
 from homodgcat.pipeline import sqlite_writer as sw
 from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
+from homodgcat.schemas.helpers import snapshot_has_dialogue_sources
 from homodgcat.schemas.loader import load_mapping_for_version
-from homodgcat.schemas.models import REL_DIALOGUE_SOURCES
+from homodgcat.schemas.models import DIALOGUE_SOURCES
 from homodgcat.schemas.resolver import resolve_active_schemas
-from homodgcat.sources.timeline import load_timeline
+from homodgcat.sources.timeline import SnapshotTimeline, load_timeline
 from homodgcat.text.models import TextPipelineResult
 from homodgcat.text.pipeline import run_text_pipeline
 
+type ChannelDocIds = Mapping[Channel, Mapping[Locale, Mapping[str, int]]]
+type DialogueInput = Mapping[Channel, DialogueBuildResult] | DialogueBuildResult | None
 type DialogueBuilderHook = Callable[
-    [dict[Locale, dict[str, int]], dict[Locale, dict[str, int]]],
-    DialogueBuildResult | None,
+    [ChannelDocIds, ChannelDocIds],
+    dict[Channel, DialogueBuildResult],
 ]
 type StageCallback = Callable[[int, int, str], None]
 type StatsCallback = Callable[[list[bm.VersionRow], bm.BundleCounts], None]
@@ -45,9 +48,13 @@ _DEFAULT_TANTIVY_HEAP_SIZE = 512_000_000
 _DEFAULT_TANTIVY_NUM_THREADS = 0
 
 
-class _PreassembledDialoguePayload(msgspec.Struct, kw_only=True, frozen=True):
+class _PreassembledChannelPayload(msgspec.Struct, kw_only=True, frozen=True):
     prebuilt_result: DialogueBuildResult
     missing_keys: tuple[str, ...]
+
+
+class _PreassembledDialoguePayload(msgspec.Struct, kw_only=True, frozen=True):
+    channels: dict[Channel, _PreassembledChannelPayload]
 
 
 def _make_staging_dir(target: Path) -> Path:
@@ -63,29 +70,30 @@ def _emit(on_stage: StageCallback | None, step: int, total: int, label: str) -> 
 
 
 def _extract_dialogue_stage_worker(
-    latest_spec: DialogueSnapshotSpec,
-    previous_spec: DialogueSnapshotSpec | None,
+    specs: MultiChannelDialogueSpecs,
     schemas_dir: str,
     substitutions: cm.SubstitutionTable,
     out_path: str,
     max_workers: int,
 ) -> str:
-    state = dp.extract_dialogue_stage_from_specs(
-        latest_spec,
-        previous_spec,
+    stages = dp.extract_all_dialogue_stages_from_specs(
+        specs,
         schemas=Path(schemas_dir),
         substitutions=substitutions,
         preassemble=True,
         max_workers=max_workers,
     )
-    if state.prebuilt_result is None:
-        raise RuntimeError("Preassembled dialogue extraction returned no prebuilt_result")
-    return dump_msgpack(
-        out_path,
-        _PreassembledDialoguePayload(
-            prebuilt_result=state.prebuilt_result, missing_keys=state.preassembled_missing_keys
-        ),
-    )
+    channels: dict[Channel, _PreassembledChannelPayload] = {}
+    for channel, state in stages.items():
+        if state.prebuilt_result is None:
+            raise RuntimeError(
+                f"Preassembled dialogue extraction returned no prebuilt_result for {channel}"
+            )
+        channels[channel] = _PreassembledChannelPayload(
+            prebuilt_result=state.prebuilt_result,
+            missing_keys=state.preassembled_missing_keys,
+        )
+    return dump_msgpack(out_path, _PreassembledDialoguePayload(channels=channels))
 
 
 def _format_version_opt(code: int | None) -> str | None:
@@ -94,11 +102,122 @@ def _format_version_opt(code: int | None) -> str | None:
 
 def _effective_channel(
     version_codes: Mapping[TextSource, int | None],
+    *,
+    dialogue_version: str | None = None,
 ) -> bm.EffectiveLatestChannel:
     return bm.EffectiveLatestChannel(
         textmap=_format_version_opt(version_codes.get("TextMap")),
         readable=_format_version_opt(version_codes.get("Readable")),
         subtitle=_format_version_opt(version_codes.get("Subtitle")),
+        dialogue=dialogue_version,
+    )
+
+
+def _has_dialogue_content(dialogue: DialogueBuildResult) -> bool:
+    return bool(
+        dialogue.collections
+        or dialogue.chapters
+        or dialogue.quests
+        or dialogue.quest_subtitles
+        or dialogue.conversations
+        or dialogue.dialogue_lines
+        or dialogue.speakers
+        or dialogue.activities
+    )
+
+
+def _normalize_dialogue_input(dialogue: DialogueInput) -> dict[Channel, DialogueBuildResult]:
+    if dialogue is None:
+        return {}
+    if isinstance(dialogue, DialogueBuildResult):
+        return {"REL": dialogue}
+    return {ch: dialogue[ch] for ch in CHANNELS if ch in dialogue}
+
+
+def _extract_result_doc_ids(
+    result: TextPipelineResult,
+    channels: Sequence[Channel],
+) -> tuple[
+    dict[Channel, dict[Locale, dict[str, int]]],
+    dict[Channel, dict[Locale, dict[str, int]]],
+]:
+    tm_by_channel: dict[Channel, dict[Locale, dict[str, int]]] = {}
+    sub_by_channel: dict[Channel, dict[Locale, dict[str, int]]] = {}
+    scan_rel = False
+    scan_beta = False
+    for ch in channels:
+        if ch == "REL" and result.latest_rel_textmap_doc_ids is not None:
+            tm_by_channel["REL"] = result.latest_rel_textmap_doc_ids
+            sub_by_channel["REL"] = result.latest_rel_subtitle_doc_ids or {"CHS": {}, "EN": {}}
+        else:
+            tm_by_channel[ch] = {"CHS": {}, "EN": {}}
+            sub_by_channel[ch] = {"CHS": {}, "EN": {}}
+            if ch == "REL":
+                scan_rel = True
+            else:
+                scan_beta = True
+    if scan_rel or scan_beta:
+        for record in result.text_records:
+            src = record.text_source
+            if src not in ("TextMap", "Subtitle"):
+                continue
+            target = tm_by_channel if src == "TextMap" else sub_by_channel
+            if scan_rel and record.in_latest_rel:
+                target["REL"][record.locale][record.text_key] = record.doc_id
+            if scan_beta and record.in_latest_beta:
+                target["BETA"][record.locale][record.text_key] = record.doc_id
+    return tm_by_channel, sub_by_channel
+
+
+def _has_dialogue_schema(schemas_root: Path, version: Version) -> bool:
+    try:
+        mapping = load_mapping_for_version(schemas_root, version)
+    except FileNotFoundError:
+        return False
+    return any(src in mapping.sources for src in DIALOGUE_SOURCES)
+
+
+def _resolve_filtered_dialogue_specs(
+    timeline: SnapshotTimeline, schemas_root: Path
+) -> tuple[MultiChannelDialogueSpecs, tuple[Channel, ...]]:
+    raw_specs = dp.resolve_dialogue_channel_specs(timeline)
+    rel_has_dlg = snapshot_has_dialogue_sources(timeline.latest_rel) and _has_dialogue_schema(
+        schemas_root, timeline.latest_rel.version
+    )
+    beta_has_dlg = (
+        timeline.latest_beta is not None
+        and snapshot_has_dialogue_sources(timeline.latest_beta)
+        and _has_dialogue_schema(schemas_root, timeline.latest_beta.version)
+    )
+    rel_latest = raw_specs.rel_latest if rel_has_dlg else None
+    rel_previous = (
+        raw_specs.rel_previous
+        if rel_has_dlg
+        and raw_specs.rel_previous is not None
+        and _has_dialogue_schema(schemas_root, parse_version(raw_specs.rel_previous.version_label))
+        else None
+    )
+    beta_latest = raw_specs.beta_latest if beta_has_dlg else None
+    beta_previous = (
+        raw_specs.beta_previous
+        if beta_has_dlg
+        and raw_specs.beta_previous is not None
+        and _has_dialogue_schema(schemas_root, parse_version(raw_specs.beta_previous.version_label))
+        else None
+    )
+    beta_prev_is_rel = raw_specs.beta_previous_is_rel_latest and rel_has_dlg and beta_has_dlg
+    active_channels = tuple(
+        ch for ch, enabled in (("REL", rel_has_dlg), ("BETA", beta_has_dlg)) if enabled
+    )
+    return (
+        MultiChannelDialogueSpecs(
+            rel_latest=rel_latest,
+            rel_previous=rel_previous,
+            beta_latest=beta_latest,
+            beta_previous=beta_previous,
+            beta_previous_is_rel_latest=beta_prev_is_rel,
+        ),
+        active_channels,
     )
 
 
@@ -106,8 +225,9 @@ def _build_bundle_from_pipeline_result(
     result: TextPipelineResult,
     out_dir: str | Path,
     *,
-    dialogue: DialogueBuildResult | None = None,
+    dialogue: DialogueInput = None,
     dialogue_builder: DialogueBuilderHook | None = None,
+    dialogue_channels: Sequence[Channel] = (),
     pack_path: str | Path | None = None,
     heap_size: int = _DEFAULT_TANTIVY_HEAP_SIZE,
     num_threads: int = _DEFAULT_TANTIVY_NUM_THREADS,
@@ -134,40 +254,34 @@ def _build_bundle_from_pipeline_result(
         _format_version_opt(result.latest_beta_code),
         _format_version_opt(result.previous_beta_base_code),
     )
-    effective_latest = bm.EffectiveLatest(
-        rel=_effective_channel(result.effective_latest_rel),
-        beta=(
-            _effective_channel(result.effective_latest_beta)
-            if result.latest_beta_code is not None
-            else None
-        ),
+    effective_latest_rel = dict(result.effective_latest_rel)
+    effective_latest_beta = dict(result.effective_latest_beta)
+    has_beta_version = result.latest_beta_code is not None
+    dialogue_by_channel = _normalize_dialogue_input(dialogue)
+    target_channels: tuple[Channel, ...] = (
+        tuple(dialogue_channels)
+        if dialogue_channels
+        else tuple(ch for ch in CHANNELS if ch == "REL" or has_beta_version)
     )
 
     try:
-        has_dialogue = dialogue is not None or dialogue_builder is not None
+        has_dialogue = bool(dialogue_by_channel) or dialogue_builder is not None
         _emit(
             on_stage,
             stage_offset + 1,
             total,
             "Writing SQLite and dialogue" if has_dialogue else "Writing SQLite",
         )
-        if (
-            not should_defer
-            and dialogue is None
-            and dialogue_builder is not None
-            and result.latest_rel_textmap_doc_ids is not None
-        ):
-            dialogue = dialogue_builder(
-                result.latest_rel_textmap_doc_ids,
-                result.latest_rel_subtitle_doc_ids or {"CHS": {}, "EN": {}},
-            )
+        if not should_defer and not dialogue_by_channel and dialogue_builder is not None:
+            tm_doc_ids, sub_doc_ids = _extract_result_doc_ids(result, target_channels)
+            dialogue_by_channel = dialogue_builder(tm_doc_ids, sub_doc_ids)
             dialogue_builder = None
-        deferred = dialogue_builder if dialogue is None else None
+        deferred = dialogue_builder if not dialogue_by_channel else None
         single_pass = deferred is None
 
         conn, tmp_path = sw.open_sqlite_staging(sqlite_path)
         dialogue_pruned = False
-        changelog_new_line_ids: tuple[int, ...] = ()
+        changelog_new_line_ids: dict[Channel, list[int]] = {}
         try:
             sw.write_text_tables(
                 conn,
@@ -180,21 +294,45 @@ def _build_bundle_from_pipeline_result(
                 excel_file_contents=result.excel_file_contents,
                 excel_diffs=result.excel_diffs,
                 changelog_entries=result.changelog_entries,
-                dialogue_result=dialogue if single_pass else None,
+                dialogue_result=dialogue_by_channel if single_pass else None,
                 populate_ref_kinds=True if single_pass else None,
             )
             del result
             gc.collect()
             if deferred is not None:
                 conn.execute("PRAGMA shrink_memory")
-                dialogue = deferred(
-                    dp.read_latest_rel_textmap_doc_ids(conn),
-                    dp.read_latest_rel_subtitle_doc_ids(conn),
-                )
-            if dialogue is not None:
-                changelog_new_line_ids = dialogue.changelog_new_line_ids
-                sw.write_dialogue_tables(conn, dialogue)
-                del dialogue
+                tm_doc_ids = {
+                    ch: dp.read_channel_doc_ids(conn, ch, bm.TEXT_SOURCE_TEXTMAP)
+                    for ch in target_channels
+                }
+                sub_doc_ids = {
+                    ch: dp.read_channel_doc_ids(conn, ch, bm.TEXT_SOURCE_SUBTITLE)
+                    for ch in target_channels
+                }
+                dialogue_by_channel = deferred(tm_doc_ids, sub_doc_ids)
+            rel_dialogue_ver = (
+                version_labels[0]
+                if (rel_dlg := dialogue_by_channel.get("REL")) is not None
+                and _has_dialogue_content(rel_dlg)
+                else None
+            )
+            beta_dialogue_ver = (
+                version_labels[2]
+                if (beta_dlg := dialogue_by_channel.get("BETA")) is not None
+                and _has_dialogue_content(beta_dlg)
+                else None
+            )
+            effective_latest = bm.EffectiveLatest(
+                rel=_effective_channel(effective_latest_rel, dialogue_version=rel_dialogue_ver),
+                beta=(
+                    _effective_channel(effective_latest_beta, dialogue_version=beta_dialogue_ver)
+                    if has_beta_version
+                    else None
+                ),
+            )
+            if dialogue_by_channel:
+                changelog_new_line_ids = sw.write_dialogue_tables(conn, dialogue_by_channel)
+                del dialogue_by_channel
                 gc.collect()
                 if not single_pass:
                     sw.prune_dialogue_excel_overlap(conn)
@@ -307,7 +445,7 @@ def build_bundle_from_pipeline_result(
     result: TextPipelineResult,
     out_dir: str | Path,
     *,
-    dialogue: DialogueBuildResult | None = None,
+    dialogue: DialogueInput = None,
     dialogue_builder: DialogueBuilderHook | None = None,
     pack_path: str | Path | None = None,
     heap_size: int = _DEFAULT_TANTIVY_HEAP_SIZE,
@@ -386,15 +524,16 @@ def build_bundle(
                 _emit(on_stage, 2, total, "Loading schemas")
                 schemas_root = Path(schemas_dir)
 
-            field_mapping = load_mapping_for_version(schemas_root, timeline.latest_rel.version)
+            filtered_specs, active_dialogue_channels = _resolve_filtered_dialogue_specs(
+                timeline, schemas_root
+            )
             dialogue_builder: DialogueBuilderHook | None = None
-            overlap_specs: tuple[DialogueSnapshotSpec, DialogueSnapshotSpec | None] | None = None
-            if any(src in field_mapping.sources for src in REL_DIALOGUE_SOURCES):
-                latest_spec = dp.snapshot_to_dialogue_spec(timeline.latest_rel)
-                prev_spec = (
-                    dp.snapshot_to_dialogue_spec(timeline.previous_rel)
-                    if timeline.previous_rel is not None
-                    else None
+            overlap_specs: MultiChannelDialogueSpecs | None = None
+            if active_dialogue_channels:
+                can_spec_extract = (
+                    "REL" not in active_dialogue_channels or filtered_specs.rel_latest is not None
+                ) and (
+                    "BETA" not in active_dialogue_channels or filtered_specs.beta_latest is not None
                 )
                 allow_overlap = concurrency.dialogue_overlap or (
                     workers is None and async_dialogue_min_docs <= 1
@@ -409,17 +548,13 @@ def build_bundle(
                         )
                     )
                 )
-                if (
-                    latest_spec is not None
-                    and (timeline.previous_rel is None or prev_spec is not None)
-                    and want_overlap
-                ):
-                    overlap_specs = (latest_spec, prev_spec)
+                if can_spec_extract and want_overlap:
+                    overlap_specs = filtered_specs
 
                 def _build_dialogue(
-                    doc_ids: dict[Locale, dict[str, int]],
-                    sub_doc_ids: dict[Locale, dict[str, int]],
-                ) -> DialogueBuildResult:
+                    doc_ids_by_channel: ChannelDocIds,
+                    sub_doc_ids_by_channel: ChannelDocIds,
+                ) -> dict[Channel, DialogueBuildResult]:
                     nonlocal dialogue_future, dialogue_pool
                     try:
                         if dialogue_future is not None:
@@ -433,27 +568,58 @@ def build_bundle(
                             payload = load_msgpack(
                                 stage_path, _PreassembledDialoguePayload, unlink=True
                             )
-                            patched = patch_preassembled_dialogue_result(
-                                payload.prebuilt_result,
-                                missing_keys=payload.missing_keys,
-                                doc_id_by_key_chs=doc_ids["CHS"],
-                                doc_id_by_key_en=doc_ids["EN"],
-                                subtitle_doc_id_by_key_chs=sub_doc_ids["CHS"],
-                                subtitle_doc_id_by_key_en=sub_doc_ids["EN"],
-                            )
+                            patched_by_channel: dict[Channel, DialogueBuildResult] = {}
+                            all_patched = True
+                            for ch in active_dialogue_channels:
+                                ch_payload = payload.channels.get(ch)
+                                if ch_payload is None:
+                                    all_patched = False
+                                    break
+                                tm_ids = doc_ids_by_channel[ch]
+                                sub_ids = sub_doc_ids_by_channel[ch]
+                                patched = patch_preassembled_dialogue_result(
+                                    ch_payload.prebuilt_result,
+                                    missing_keys=ch_payload.missing_keys,
+                                    doc_id_by_key_chs=tm_ids["CHS"],
+                                    doc_id_by_key_en=tm_ids["EN"],
+                                    subtitle_doc_id_by_key_chs=sub_ids["CHS"],
+                                    subtitle_doc_id_by_key_en=sub_ids["EN"],
+                                )
+                                if patched is None:
+                                    all_patched = False
+                                    break
+                                patched_by_channel[ch] = patched
                             del payload
-                            if patched is not None:
-                                return patched
-                        return dp.run_dialogue_pipeline(
-                            timeline,
-                            schemas=schemas_root,
-                            substitutions=substitutions,
-                            doc_id_by_key_chs=doc_ids["CHS"],
-                            doc_id_by_key_en=doc_ids["EN"],
-                            subtitle_doc_id_by_key_chs=sub_doc_ids["CHS"],
-                            subtitle_doc_id_by_key_en=sub_doc_ids["EN"],
-                            max_workers=concurrency.dialogue_workers,
-                        )
+                            if all_patched:
+                                return patched_by_channel
+                        if can_spec_extract:
+                            stages = dp.extract_all_dialogue_stages_from_specs(
+                                filtered_specs,
+                                schemas=schemas_root,
+                                substitutions=substitutions,
+                                max_workers=concurrency.dialogue_workers,
+                            )
+                        else:
+                            all_stages = dp.extract_all_dialogue_stages(
+                                timeline,
+                                schemas=schemas_root,
+                                substitutions=substitutions,
+                                max_workers=concurrency.dialogue_workers,
+                            )
+                            stages = {
+                                ch: all_stages[ch]
+                                for ch in active_dialogue_channels
+                                if ch in all_stages
+                            }
+                        return {
+                            ch: dp.assemble_dialogue_stage(
+                                state,
+                                substitutions=substitutions,
+                                textmap_doc_ids=doc_ids_by_channel[ch],
+                                subtitle_doc_ids=sub_doc_ids_by_channel[ch],
+                            )
+                            for ch, state in stages.items()
+                        }
                     finally:
                         timeline.close()
 
@@ -475,8 +641,7 @@ def build_bundle(
                 )
                 dialogue_future = pool.submit(
                     _extract_dialogue_stage_worker,
-                    overlap_specs[0],
-                    overlap_specs[1],
+                    overlap_specs,
                     str(schemas_root.resolve()),
                     substitutions,
                     str(Path(stage_tmp) / "dialogue_stage.msgpack"),
@@ -498,6 +663,7 @@ def build_bundle(
                 _run_text(),
                 out_dir,
                 dialogue_builder=dialogue_builder,
+                dialogue_channels=active_dialogue_channels,
                 pack_path=pack_path,
                 heap_size=heap_size,
                 num_threads=num_threads,

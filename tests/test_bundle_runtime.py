@@ -173,9 +173,11 @@ class TestBundleRuntime:
         assert got_m == exp_m and rep.counts is not None
         assert rep.counts.versions == 5 and rep.counts.distinct_texts > 0
         dlg = rep.counts.dialogue
-        assert dlg is not None and dlg.collections == sum(dlg.collections_by_kind.values())
-        assert dlg.quests > 0 and "quest" in dlg.collections_by_kind
-        assert dlg.lines > 0 and dlg.speakers > 0
+        assert dlg is not None and "REL" in dlg
+        rel_dlg = dlg["REL"]
+        assert rel_dlg.collections == sum(rel_dlg.collections_by_kind.values())
+        assert rel_dlg.quests > 0 and "quest" in rel_dlg.collections_by_kind
+        assert rel_dlg.lines > 0 and rel_dlg.speakers > 0
         assert rep.sqlite_size_bytes > 0 and rep.tantivy_chs_size_bytes > 0
         assert rep.tantivy_en_size_bytes > 0 and rep.total_size_bytes > rep.sqlite_size_bytes
         nc = manifest_mod.inspect_bundle(bdir, verify_checksums=False, include_counts=False)
@@ -591,7 +593,9 @@ class TestBundleRuntime:
                 for stmt in ("CREATE TABLE forbidden_write (id INTEGER)", "DELETE FROM versions"):
                     fx.assert_raises(sqlite3.OperationalError, conn.execute, stmt)
                 old_conn = conn
-            ca, mqa = bc.primary_activity_maps
+            ca, mqa = bc.primary_activity_maps_by_channel["REL"]
+            assert bc.has_dialogue("REL") is True
+            assert bc.has_dialogue("BETA") is False
             assert fx.ACTIVITY_ID in mqa.get(fx.MQ_AQ_START, ())
             assert f"activity_talk:{fx.ACTIVITY_ID}" in ca
             assert f"quest:{fx.MQ_AQ_START}" in ca
