@@ -26,7 +26,13 @@ def _parse_bool_env(name: str, *, default: bool) -> bool:
     raise ValueError(msg)
 
 
-def _parse_int_env(name: str, *, default: int, minimum: int = 0) -> int:
+def _parse_int_env(
+    name: str,
+    *,
+    default: int,
+    minimum: int = 0,
+    maximum: int | None = None,
+) -> int:
     raw = os.getenv(name)
     if raw is None:
         return default
@@ -37,6 +43,9 @@ def _parse_int_env(name: str, *, default: int, minimum: int = 0) -> int:
         raise ValueError(msg) from exc
     if value < minimum:
         msg = f"Environment variable {name} must be >= {minimum}, got {value}"
+        raise ValueError(msg)
+    if maximum is not None and value > maximum:
+        msg = f"Environment variable {name} must be <= {maximum}, got {value}"
         raise ValueError(msg)
     return value
 
@@ -54,20 +63,31 @@ def default_project_root() -> Path:
 def resolve_manifest_pin(
     project_root: Path,
     *,
-    explicit_sha256: str | None,
-    dev_mode: bool,
-    allow_unpinned: bool,
+    explicit_sha256: str | None = None,
+    require_pin: bool = False,
+    allow_unpinned: bool = False,
     pin_path: Path | None = None,
 ) -> str | None:
-    if allow_unpinned and explicit_sha256 is not None:
-        msg = "Cannot specify both manifest_sha256 and allow_unpinned"
+    if allow_unpinned and (explicit_sha256 is not None or require_pin):
+        msg = "Cannot combine allow_unpinned with require_pin or explicit manifest_sha256"
         raise ValueError(msg)
     if explicit_sha256 is not None:
         return normalize_sha256(explicit_sha256)
-    if allow_unpinned or dev_mode:
+    if allow_unpinned or not require_pin:
         return None
     resolved_pin = (project_root / DEFAULT_MANIFEST_PIN_PATH) if pin_path is None else pin_path
     return load_manifest_pin(resolved_pin)
+
+
+def ensure_built_frontend_assets(bundle_output_dir: Path) -> Path:
+    manifest_path = bundle_output_dir / "manifest.json"
+    if not manifest_path.is_file():
+        msg = (
+            f"Built frontend assets not found at {manifest_path}. "
+            "Run 'homodgcat build web' first, or use 'homodgcat dev' for live development."
+        )
+        raise FileNotFoundError(msg)
+    return manifest_path
 
 
 class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
@@ -80,7 +100,7 @@ class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
     bundle_output_dir: Path
     asset_url: str = "/static/"
     vite_port: int = 5173
-    vite_set_environment: bool = True
+    vite_set_environment: bool = False
     trusted_proxies: str | None = "127.0.0.1,::1"
     cache_max_entries: int = 256
     max_concurrency: int = 8
@@ -103,17 +123,27 @@ def load_web_settings() -> WebSettings:
     debug = _parse_bool_env("HOMODGCAT_DEBUG", default=dev_mode)
     log_json = _parse_bool_env("HOMODGCAT_LOG_JSON", default=not dev_mode)
     allow_unpinned = _parse_bool_env("HOMODGCAT_ALLOW_UNPINNED", default=False)
+    require_pin = _parse_bool_env("HOMODGCAT_REQUIRE_PIN", default=False)
     explicit_sha256 = os.getenv("HOMODGCAT_MANIFEST_SHA256")
+    if allow_unpinned and require_pin:
+        msg = "Cannot combine allow_unpinned with require_pin or explicit manifest_sha256"
+        raise ValueError(msg)
     manifest_sha256 = resolve_manifest_pin(
         project_root,
         explicit_sha256=explicit_sha256,
-        dev_mode=dev_mode,
+        require_pin=require_pin and not dev_mode,
         allow_unpinned=allow_unpinned,
     )
     verify_checksums = _parse_bool_env("HOMODGCAT_VERIFY_CHECKSUMS", default=False)
-    asset_url = os.getenv("ASSET_URL", "/static/")
-    vite_port = _parse_int_env("VITE_PORT", default=5173, minimum=1)
-    vite_set_environment = _parse_bool_env("HOMODGCAT_VITE_SET_ENVIRONMENT", default=True)
+    asset_url = os.getenv("ASSET_URL", "/static/").strip()
+    if not asset_url or not asset_url.startswith(("/", "http://", "https://")):
+        msg = (
+            f"Invalid ASSET_URL {asset_url!r}: expected a root-relative path ('/...') "
+            "or http(s) URL"
+        )
+        raise ValueError(msg)
+    vite_port = _parse_int_env("VITE_PORT", default=5173, minimum=1, maximum=65535)
+    vite_set_environment = _parse_bool_env("HOMODGCAT_VITE_SET_ENVIRONMENT", default=dev_mode)
     trusted_proxies_raw = os.getenv("LITESTAR_TRUSTED_PROXIES")
     trusted_proxies = (
         "127.0.0.1,::1" if trusted_proxies_raw is None else (trusted_proxies_raw or None)

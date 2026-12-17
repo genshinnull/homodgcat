@@ -56,16 +56,22 @@ def _hash_files(paths: Sequence[Path], *, max_workers: int | None = None) -> lis
 def iter_bundle_data_files(bundle_dir: str | Path) -> list[tuple[str, Path]]:
     root = Path(bundle_dir)
     files = [sqlite_file] if (sqlite_file := root / bundle_models.SQLITE_FILENAME).is_file() else []
-    if (tantivy_dir := root / bundle_models.TANTIVY_DIRNAME).is_dir():
-        files.extend(
-            child
-            for child in tantivy_dir.rglob("*")
-            if child.is_file() and not is_ignored_bundle_file(child)
-        )
+    for subdir_name in (bundle_models.TANTIVY_DIRNAME, bundle_models.SCHEMAS_DIRNAME):
+        if (subdir := root / subdir_name).is_dir():
+            files.extend(
+                child
+                for child in subdir.rglob("*")
+                if child.is_file() and not is_ignored_bundle_file(child)
+            )
     return sorted(
         ((file_path.relative_to(root).as_posix(), file_path) for file_path in files),
         key=lambda item: item[0],
     )
+
+
+def manifest_schema_files(manifest: bundle_models.Manifest) -> list[str]:
+    prefix = f"{bundle_models.SCHEMAS_DIRNAME}/"
+    return sorted(key.removeprefix(prefix) for key in manifest.sha256 if key.startswith(prefix))
 
 
 def collect_bundle_checksums(
@@ -174,13 +180,26 @@ def verify_bundle_checksums(bundle_dir: str | Path, manifest: bundle_models.Mani
     errors: list[str] = []
     if bundle_models.SQLITE_FILENAME not in manifest.sha256:
         errors.append(f"missing required manifest entry: {bundle_models.SQLITE_FILENAME}")
+    reported_symlinks: set[str] = set()
     pending: list[tuple[str, str, Path]] = []
     for rel_path, expected in sorted(manifest.sha256.items()):
-        file_path = None if Path(rel_path).is_absolute() else (root / rel_path).resolve()
-        if file_path is None or not file_path.is_relative_to(root):
+        rel_obj = Path(rel_path)
+        if rel_obj.is_absolute() or ".." in rel_obj.parts:
+            errors.append(f"path escapes bundle directory: {rel_path}")
+            continue
+        raw_path = root / rel_obj
+        if raw_path.is_symlink():
+            errors.append(f"symlink not allowed in bundle: {rel_path}")
+            reported_symlinks.add(rel_path)
+            continue
+        file_path = raw_path.resolve()
+        if not file_path.is_relative_to(root):
             errors.append(f"path escapes bundle directory: {rel_path}")
         elif not file_path.is_file():
             errors.append(f"missing file: {rel_path}")
+        elif file_path != raw_path:
+            errors.append(f"symlink not allowed in bundle: {rel_path}")
+            reported_symlinks.add(rel_path)
         else:
             pending.append((rel_path, expected, file_path))
     for (rel_path, expected, _), actual in zip(
@@ -190,12 +209,14 @@ def verify_bundle_checksums(bundle_dir: str | Path, manifest: bundle_models.Mani
             errors.append(f"sha256 mismatch for {rel_path}: expected {expected}, got {actual}")
     if root.is_dir():
         known = set(manifest.sha256) | {bundle_models.MANIFEST_FILENAME}
-        extras = sorted(
-            child.relative_to(root).as_posix()
-            for child in root.rglob("*")
-            if child.is_file() and not is_ignored_bundle_file(child)
-        )
-        errors.extend(f"unexpected file: {extra}" for extra in extras if extra not in known)
+        for child in sorted(root.rglob("*")):
+            rel = child.relative_to(root).as_posix()
+            if child.is_symlink():
+                if rel not in reported_symlinks:
+                    errors.append(f"symlink not allowed in bundle: {rel}")
+                    reported_symlinks.add(rel)
+            elif child.is_file() and not is_ignored_bundle_file(child) and rel not in known:
+                errors.append(f"unexpected file: {rel}")
     return errors
 
 
@@ -370,6 +391,49 @@ def read_sqlite_stats(
         )
 
 
+def build_bundle_inspect_report(
+    bundle_dir: str | Path,
+    *,
+    manifest: bundle_models.Manifest,
+    manifest_sha256: str,
+    versions: list[bundle_models.VersionRow],
+    counts: bundle_models.BundleCounts | None,
+    checksums_ok: bool | None,
+    checksum_errors: list[str],
+) -> bundle_models.BundleInspectReport:
+    resolved_dir = Path(bundle_dir).resolve()
+    sqlite_size, tantivy_chs_size, tantivy_en_size, schemas_size = (
+        _dir_size(path)
+        for path in (
+            resolved_dir / bundle_models.SQLITE_FILENAME,
+            resolved_dir / bundle_models.TANTIVY_DIRNAME / "chs",
+            resolved_dir / bundle_models.TANTIVY_DIRNAME / "en",
+            resolved_dir / bundle_models.SCHEMAS_DIRNAME,
+        )
+    )
+    return bundle_models.BundleInspectReport(
+        bundle_dir=str(resolved_dir),
+        manifest=manifest,
+        manifest_sha256=manifest_sha256,
+        versions=versions,
+        counts=counts,
+        schema_files=manifest_schema_files(manifest),
+        total_size_bytes=(
+            sqlite_size
+            + tantivy_chs_size
+            + tantivy_en_size
+            + schemas_size
+            + _dir_size(resolved_dir / bundle_models.MANIFEST_FILENAME)
+        ),
+        sqlite_size_bytes=sqlite_size,
+        tantivy_chs_size_bytes=tantivy_chs_size,
+        tantivy_en_size_bytes=tantivy_en_size,
+        schemas_size_bytes=schemas_size,
+        checksums_ok=checksums_ok,
+        checksum_errors=checksum_errors,
+    )
+
+
 def inspect_bundle(
     bundle_dir: str | Path,
     *,
@@ -388,29 +452,12 @@ def inspect_bundle(
         if (include_counts and checksums_ok is not False)
         else ([], None)
     )
-    sqlite_size, tantivy_chs_size, tantivy_en_size = (
-        _dir_size(path)
-        for path in (
-            resolved_dir / bundle_models.SQLITE_FILENAME,
-            resolved_dir / bundle_models.TANTIVY_DIRNAME / "chs",
-            resolved_dir / bundle_models.TANTIVY_DIRNAME / "en",
-        )
-    )
-    return bundle_models.BundleInspectReport(
-        bundle_dir=str(resolved_dir),
+    return build_bundle_inspect_report(
+        resolved_dir,
         manifest=manifest,
         manifest_sha256=manifest_sha256,
         versions=versions,
         counts=counts,
-        total_size_bytes=(
-            sqlite_size
-            + tantivy_chs_size
-            + tantivy_en_size
-            + _dir_size(resolved_dir / bundle_models.MANIFEST_FILENAME)
-        ),
-        sqlite_size_bytes=sqlite_size,
-        tantivy_chs_size_bytes=tantivy_chs_size,
-        tantivy_en_size_bytes=tantivy_en_size,
         checksums_ok=checksums_ok,
         checksum_errors=checksum_errors,
     )

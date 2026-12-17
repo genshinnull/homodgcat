@@ -221,6 +221,22 @@ def _resolve_filtered_dialogue_specs(
     )
 
 
+def _copy_embedded_schemas(schemas_source: Path | None, staging_dir: Path) -> None:
+    if schemas_source is None or not schemas_source.is_dir():
+        return
+    json_files = sorted(
+        path
+        for path in schemas_source.glob("*.json")
+        if path.is_file() and not path.is_symlink() and not mf.is_ignored_bundle_file(path)
+    )
+    if not json_files:
+        return
+    target_dir = staging_dir / bm.SCHEMAS_DIRNAME
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for src_path in json_files:
+        shutil.copyfile(src_path, target_dir / src_path.name)
+
+
 def _build_bundle_from_pipeline_result(
     result: TextPipelineResult,
     out_dir: str | Path,
@@ -239,6 +255,7 @@ def _build_bundle_from_pipeline_result(
     on_stats: StatsCallback | None = None,
     stage_offset: int = 0,
     stage_total: int | None = None,
+    schemas_embed_dir: Path | None = None,
     schemas_swap: tuple[Path, Path] | None = None,
 ) -> bm.Manifest:
     resolved = concurrency if concurrency is not None else resolve_build_concurrency(workers)
@@ -364,6 +381,7 @@ def _build_bundle_from_pipeline_result(
                 max_workers=resolved.tantivy_workers,
             )
             _emit(on_stage, stage_offset + 3, total, "Writing manifest and checksums")
+            _copy_embedded_schemas(schemas_embed_dir, staging_dir)
             manifest = mf.build_manifest(
                 bundle_dir=staging_dir,
                 latest_rel=version_labels[0],
@@ -399,6 +417,7 @@ def _build_bundle_from_pipeline_result(
                     max_workers=resolved.tantivy_workers,
                 )
                 _emit(on_stage, stage_offset + 3, total, "Writing manifest and checksums")
+                _copy_embedded_schemas(schemas_embed_dir, staging_dir)
                 manifest = mf.build_manifest(
                     bundle_dir=staging_dir,
                     latest_rel=version_labels[0],
@@ -488,6 +507,15 @@ def build_bundle(
 ) -> bm.Manifest:
     if schemas_dir is not None and schemas_out_dir is not None:
         raise ValueError("schemas_dir and schemas_out_dir cannot both be specified")
+    if schemas_out_dir is not None:
+        resolved_schemas_out = Path(schemas_out_dir).resolve()
+        resolved_out = Path(out_dir).resolve()
+        if resolved_schemas_out == resolved_out or resolved_schemas_out.is_relative_to(
+            resolved_out
+        ):
+            raise ValueError(
+                f"schemas_out_dir cannot be inside or equal to out_dir: {resolved_schemas_out}"
+            )
     if async_dialogue_min_docs < 0:
         raise ValueError("async_dialogue_min_docs must be non-negative")
     concurrency = resolve_build_concurrency(workers)
@@ -673,6 +701,7 @@ def build_bundle(
                 on_stats=on_stats,
                 stage_offset=3,
                 stage_total=total,
+                schemas_embed_dir=schemas_root,
                 schemas_swap=schemas_swap,
             )
             schemas_staging = None

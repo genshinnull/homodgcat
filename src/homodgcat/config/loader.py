@@ -4,6 +4,7 @@ from pathlib import Path
 import msgspec
 
 from homodgcat.config import models as config_models
+from homodgcat.core.codec import staging_path
 from homodgcat.core.types import Channel
 from homodgcat.core.version import Version, parse_version
 
@@ -194,3 +195,25 @@ def load_manifest_pin(
             f"Invalid manifest pin in {pin_path}: expected 64 hex characters, got {cleaned!r}"
         )
     return cleaned.lower()
+
+
+def write_manifest_pin(
+    digest: str,
+    path: str | Path = config_models.DEFAULT_MANIFEST_PIN_PATH,
+) -> Path:
+    cleaned = digest.strip()
+    if _MANIFEST_SHA256_RE.fullmatch(cleaned) is None:
+        raise config_models.ConfigError(
+            f"Invalid manifest pin digest: expected 64 hex characters, got {digest!r}"
+        )
+    normalized = cleaned.lower()
+    pin_path = Path(path).expanduser()
+    pin_path.parent.mkdir(parents=True, exist_ok=True)
+    staged = staging_path(pin_path, "pin")
+    try:
+        staged.write_text(f"{normalized}\n", encoding="utf-8")
+        staged.replace(pin_path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return pin_path

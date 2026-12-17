@@ -180,6 +180,20 @@ class TestBundleRuntime:
         assert rel_dlg.lines > 0 and rel_dlg.speakers > 0
         assert rep.sqlite_size_bytes > 0 and rep.tantivy_chs_size_bytes > 0
         assert rep.tantivy_en_size_bytes > 0 and rep.total_size_bytes > rep.sqlite_size_bytes
+        assert rep.schema_files and rep.schemas_size_bytes > 0
+        assert all(f"schemas/{name}" in m.sha256 for name in rep.schema_files)
+        packed = archive_mod.pack_bundle(bdir, tmp_path / "packed_with_schemas.tar.zst", level=1)
+        arc_rep = archive_mod.inspect_archive(packed)
+        assert arc_rep.checksums_ok is True and arc_rep.schema_files == rep.schema_files
+        legacy_no_schemas = shutil.copytree(bdir, tmp_path / "legacy_no_schemas")
+        shutil.rmtree(legacy_no_schemas / "schemas")
+        legacy_sha = {k: v for k, v in m.sha256.items() if not k.startswith("schemas/")}
+        manifest_mod.write_manifest(
+            legacy_no_schemas, msgspec.structs.replace(m, sha256=legacy_sha)
+        )
+        legacy_rep = manifest_mod.inspect_bundle(legacy_no_schemas)
+        assert legacy_rep.checksums_ok is True
+        assert legacy_rep.schema_files == [] and legacy_rep.schemas_size_bytes == 0
         nc = manifest_mod.inspect_bundle(bdir, verify_checksums=False, include_counts=False)
         assert nc.versions == [] and nc.counts is None
         cdir = shutil.copytree(bdir, tmp_path / "with_ignored")
@@ -508,11 +522,157 @@ class TestBundleRuntime:
             [(ti("manifest.json"), legacy_mf_b), (ti("bundle.sqlite"), b"x")],
             ValueError,
         )
-        _bad_tar(tmp_path, "traversal", [(ti("../escape.txt"), b"evil")], tarfile.FilterError)
-        _bad_tar(tmp_path, "symlink", [(sym, b"")], tarfile.FilterError)
+        _bad_tar(tmp_path, "traversal", [(ti("../escape.txt"), b"evil")], ValueError)
+        _bad_tar(tmp_path, "symlink", [(sym, b"")], ValueError)
         assert not (tmp_path / "escape.txt").exists()
+
+        bad_second_sym = tarfile.TarInfo("data.sqlite")
+        bad_second_sym.type, bad_second_sym.linkname = tarfile.SYMTYPE, "manifest.json"
+        pin_first_arc = tmp_path / "pin_before_extract.tar.zst"
+        with (
+            zstd.open(pin_first_arc, mode="wb") as zf,
+            tarfile.open(fileobj=zf, mode="w|") as tf,
+        ):
+            m_info = ti("manifest.json")
+            m_info.size = len(mf_b)
+            tf.addfile(m_info, io.BytesIO(mf_b))
+            tf.addfile(bad_second_sym)
+        fx.assert_raises(
+            ValueError,
+            archive_mod.unpack_bundle,
+            pin_first_arc,
+            tmp_path / "pin_first_out",
+            expected_manifest_sha256="0" * 64,
+            match="sha256 mismatch",
+        )
+        assert not (tmp_path / "pin_first_out").exists()
+        fx.assert_raises(
+            ValueError,
+            archive_mod.unpack_bundle,
+            pin_first_arc,
+            tmp_path / "sym_out",
+            match="Unsupported archive member",
+        )
+
+        dangling_sym = tarfile.TarInfo("dangling_link")
+        dangling_sym.type, dangling_sym.linkname = tarfile.SYMTYPE, "nonexistent"
+        hardlink_info = tarfile.TarInfo("hardlink.bin")
+        hardlink_info.type, hardlink_info.linkname = tarfile.LNKTYPE, "manifest.json"
+        _bad_tar(
+            tmp_path,
+            "internal_symlink",
+            [(ti("manifest.json"), mf_b), (dangling_sym, b"")],
+            ValueError,
+        )
+        _bad_tar(
+            tmp_path,
+            "hardlink",
+            [(ti("manifest.json"), mf_b), (hardlink_info, b"")],
+            ValueError,
+        )
+        _bad_tar(
+            tmp_path,
+            "leading_slash",
+            [(ti("manifest.json"), mf_b), (ti("/data.sqlite"), b"x")],
+            ValueError,
+        )
+        _bad_tar(
+            tmp_path,
+            "dotdot_member",
+            [(ti("manifest.json"), mf_b), (ti("foo/../data.sqlite"), b"x")],
+            ValueError,
+        )
+        _bad_tar(
+            tmp_path,
+            "dup_manifest",
+            [(ti("manifest.json"), mf_b), (ti("manifest.json"), mf_b)],
+            ValueError,
+        )
+        _bad_tar(
+            tmp_path,
+            "ignored_member",
+            [(ti("manifest.json"), mf_b), (ti(".DS_Store"), b"mac")],
+            ValueError,
+        )
+
+        dir_escape = tarfile.TarInfo("../../evil_dir/")
+        dir_escape.type = tarfile.DIRTYPE
+        dir_escape_arc = tmp_path / "dir_escape.tar.zst"
+        with (
+            zstd.open(dir_escape_arc, mode="wb") as zf,
+            tarfile.open(fileobj=zf, mode="w|") as tf,
+        ):
+            m_info = ti("manifest.json")
+            m_info.size = len(mf_b)
+            tf.addfile(m_info, io.BytesIO(mf_b))
+            tf.addfile(dir_escape)
+        esc_arc_rep = archive_mod.inspect_archive(dir_escape_arc)
+        assert esc_arc_rep.checksums_ok is False
+        assert any("path escapes bundle archive" in e for e in esc_arc_rep.checksum_errors)
+        fx.assert_raises(
+            ValueError,
+            archive_mod.unpack_bundle,
+            dir_escape_arc,
+            tmp_path / "dir_escape_out",
+            match="escapes bundle archive",
+        )
+
+        sym_bundle = shutil.copytree(src_dir, tmp_path / "sym_bundle")
+        (sym_bundle / "dangling_link").symlink_to("missing_target")
+        sym_errors = manifest_mod.verify_bundle_checksums(sym_bundle, m)
+        assert any("symlink not allowed in bundle: dangling_link" in e for e in sym_errors)
+
+        sym_data = shutil.copytree(src_dir, tmp_path / "sym_data_bundle")
+        real_sqlite = tmp_path / "real_data.sqlite"
+        shutil.copyfile(sym_data / "data.sqlite", real_sqlite)
+        (sym_data / "data.sqlite").unlink()
+        (sym_data / "data.sqlite").symlink_to(real_sqlite)
+        sym_data_errors = manifest_mod.verify_bundle_checksums(sym_data, m)
+        assert any("symlink not allowed in bundle: data.sqlite" in e for e in sym_data_errors)
+        fx.assert_raises(
+            ValueError,
+            archive_mod.pack_bundle,
+            sym_data,
+            tmp_path / "sym_pack.tar.zst",
+            match="Symlink not allowed",
+        )
+
+        fx.assert_raises(
+            ValueError,
+            archive_mod.pack_bundle,
+            src_dir,
+            src_dir / "inside.tar.zst",
+            match="inside bundle directory",
+        )
+        bad_mf_dir = shutil.copytree(src_dir, tmp_path / "bad_mf_pack")
+        (bad_mf_dir / "manifest.json").write_text("{not-json", encoding="utf-8")
+        existing_arc = tmp_path / "existing.tar.zst"
+        existing_arc.write_bytes(b"preserve-me")
+        fx.assert_raises(
+            ValueError,
+            archive_mod.pack_bundle,
+            bad_mf_dir,
+            existing_arc,
+            verify_checksums=False,
+        )
+        assert existing_arc.read_bytes() == b"preserve-me"
+
         ap = tmp_path / "pinned.tar.zst"
         _pack(src_dir, ap, level=1, nb_workers=1)
+        broken_target = tmp_path / "broken_symlink_target"
+        broken_target.symlink_to(tmp_path / "does_not_exist")
+        fx.assert_raises(
+            FileExistsError, archive_mod.unpack_bundle, ap, broken_target, overwrite=False
+        )
+        archive_mod.unpack_bundle(ap, broken_target, overwrite=True)
+        assert broken_target.is_dir() and not broken_target.is_symlink()
+        assert not list(tmp_path.glob(".broken_symlink_target.old.*"))
+
+        file_target = tmp_path / "regular_file_target"
+        file_target.write_text("not a dir", encoding="utf-8")
+        archive_mod.unpack_bundle(ap, file_target, overwrite=True)
+        assert file_target.is_dir()
+        assert not list(tmp_path.glob(".regular_file_target.old.*"))
         expected_sha = manifest_mod.compute_file_sha256(src_dir / "manifest.json")
         bad_dest = tmp_path / "pinned_bad"
         fx.assert_raises(

@@ -1247,9 +1247,9 @@ def test_cli_inspect_text_and_json_multi_channel_dialogue(tmp_path: Path) -> Non
     assert expected_beta in text_result.output
     assert "dialogue.rel:" in text_result.output
     assert "dialogue.beta:" in text_result.output
-    assert "redacted_collections=3, redacted_lines=10" in text_result.output
+    assert "redacted=3 (10 lines)" in text_result.output
     rel_line = next(line for line in text_result.output.splitlines() if "dialogue.rel:" in line)
-    assert "redacted_collections" not in rel_line
+    assert "redacted=" not in rel_line
 
     json_result = runner.invoke(cli_main, ["inspect", str(bundle_dir), "--json"])
     assert json_result.exit_code == 0, json_result.output

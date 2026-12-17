@@ -9,6 +9,8 @@ from homodgcat.core import types as core_types
 MANIFEST_FILENAME = "manifest.json"
 SQLITE_FILENAME = "data.sqlite"
 TANTIVY_DIRNAME = "tantivy"
+SCHEMAS_DIRNAME = "schemas"
+DEFAULT_BUNDLE_URL = "https://storage.homodgcat.wiki/bundle.tar.zst"
 
 REF_KIND_OTHER = 0
 REF_KIND_NONE = 1
@@ -239,10 +241,12 @@ class BundleInspectReport(msgspec.Struct, frozen=True, kw_only=True):
     manifest_sha256: str
     versions: list[VersionRow] = msgspec.field(default_factory=list)
     counts: BundleCounts | None = None
+    schema_files: list[str] = msgspec.field(default_factory=list)
     total_size_bytes: int
     sqlite_size_bytes: int
     tantivy_chs_size_bytes: int
     tantivy_en_size_bytes: int
+    schemas_size_bytes: int = 0
     checksums_ok: bool | None
     checksum_errors: list[str]
 
@@ -251,6 +255,7 @@ class ArchiveInspectReport(msgspec.Struct, frozen=True, kw_only=True):
     archive_path: str
     manifest: Manifest
     manifest_sha256: str
+    schema_files: list[str] = msgspec.field(default_factory=list)
     archive_size_bytes: int
     checksums_ok: bool | None
     checksum_errors: list[str]

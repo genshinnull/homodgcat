@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 import json
 import logging
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -54,16 +56,32 @@ from homodgcat.web.models import (
 )
 from homodgcat.web.runner import (
     APP_IMPORT_PATH,
+    DevOptions,
     ServeOptions,
+    WebBuildOptions,
+    WebBuildResult,
+    build_dev_env,
+    build_litestar_assets_build_args,
+    build_litestar_dev_args,
     build_litestar_run_args,
     build_serve_env,
+    build_web_build_env,
+    default_dev_reload_paths,
+    ensure_web_dependencies,
+    run_dev_server,
+    run_web_build,
 )
 from homodgcat.web.settings import (
     WebSettings,
+    ensure_built_frontend_assets,
     load_web_settings,
     resolve_manifest_pin,
 )
-from homodgcat.web.typegen import default_types_output_path, render_typescript_types
+from homodgcat.web.typegen import (
+    default_types_output_path,
+    render_typescript_types,
+    sync_typescript_types,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_ROOT = REPO_ROOT / "web"
@@ -414,10 +432,19 @@ def test_load_web_settings_reads_homodgcat_bundle_env(
     monkeypatch.setenv("HOMODGCAT_BUNDLE", str(custom_bundle))
     monkeypatch.setenv("HOMODGCAT_DEV_MODE", "0")
     monkeypatch.setenv("VITE_DEV_MODE", "bogus")
+    monkeypatch.delenv("HOMODGCAT_REQUIRE_PIN", raising=False)
+    monkeypatch.delenv("HOMODGCAT_MANIFEST_SHA256", raising=False)
     settings = load_web_settings()
     assert settings.bundle_dir == custom_bundle.resolve()
     assert settings.dev_mode is False
-    assert settings.manifest_sha256 == load_manifest_pin(REPO_ROOT / "config" / "manifest.sha256")
+    assert settings.vite_set_environment is False
+    assert settings.manifest_sha256 is None
+
+    monkeypatch.setenv("HOMODGCAT_REQUIRE_PIN", "1")
+    pinned_settings = load_web_settings()
+    assert pinned_settings.manifest_sha256 == load_manifest_pin(
+        REPO_ROOT / "config" / "manifest.sha256"
+    )
 
 
 def test_resolve_manifest_pin_precedence(tmp_path: Path) -> None:
@@ -431,7 +458,7 @@ def test_resolve_manifest_pin_precedence(tmp_path: Path) -> None:
         resolve_manifest_pin(
             tmp_path,
             explicit_sha256=None,
-            dev_mode=False,
+            require_pin=True,
             allow_unpinned=False,
         )
         == pin_sha
@@ -440,7 +467,7 @@ def test_resolve_manifest_pin_precedence(tmp_path: Path) -> None:
         resolve_manifest_pin(
             tmp_path,
             explicit_sha256=None,
-            dev_mode=True,
+            require_pin=False,
             allow_unpinned=False,
         )
         is None
@@ -449,7 +476,7 @@ def test_resolve_manifest_pin_precedence(tmp_path: Path) -> None:
         resolve_manifest_pin(
             tmp_path,
             explicit_sha256=None,
-            dev_mode=False,
+            require_pin=False,
             allow_unpinned=True,
         )
         is None
@@ -458,7 +485,7 @@ def test_resolve_manifest_pin_precedence(tmp_path: Path) -> None:
         resolve_manifest_pin(
             tmp_path,
             explicit_sha256=override_sha.upper(),
-            dev_mode=True,
+            require_pin=True,
             allow_unpinned=False,
         )
         == override_sha
@@ -467,12 +494,21 @@ def test_resolve_manifest_pin_precedence(tmp_path: Path) -> None:
         resolve_manifest_pin(
             tmp_path,
             explicit_sha256=override_sha,
-            dev_mode=False,
+            require_pin=False,
+            allow_unpinned=True,
+        )
+    with pytest.raises(ValueError, match="allow_unpinned"):
+        resolve_manifest_pin(
+            tmp_path,
+            explicit_sha256=None,
+            require_pin=True,
             allow_unpinned=True,
         )
 
 
-def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
+def test_serve_runner_env_and_args_builders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     prod = ServeOptions(bundle_dir=tmp_path)
     prod_env = build_serve_env(prod)
     assert prod_env["LITESTAR_APP"] == APP_IMPORT_PATH
@@ -480,6 +516,7 @@ def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
     assert prod_env["HOMODGCAT_DEV_MODE"] == "0"
     assert prod_env["HOMODGCAT_DEBUG"] == "0"
     assert prod_env["HOMODGCAT_VITE_SET_ENVIRONMENT"] == "0"
+    assert prod_env["HOMODGCAT_REQUIRE_PIN"] == "0"
     assert prod_env["HOMODGCAT_ALLOW_UNPINNED"] == "0"
     assert prod_env["HOMODGCAT_VERIFY_CHECKSUMS"] == "0"
     assert prod_env["HOMODGCAT_MANIFEST_SHA256"] is None
@@ -497,28 +534,38 @@ def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
         "31536000",
     ]
 
-    dev = ServeOptions(
+    dev = DevOptions(
         bundle_dir=tmp_path,
         host="0.0.0.0",
         port=9000,
-        workers=2,
-        dev=True,
+        vite_port=5179,
+        reload=True,
         manifest_sha256="a" * 64,
-        allow_unpinned=False,
         verify_checksums=True,
         log_level="DEBUG",
         log_json=True,
     )
-    dev_env = build_serve_env(dev)
+    dev_env = build_dev_env(dev)
     assert dev_env["HOMODGCAT_DEV_MODE"] == "1"
     assert dev_env["HOMODGCAT_DEBUG"] == "1"
     assert dev_env["HOMODGCAT_VITE_SET_ENVIRONMENT"] == "1"
-    assert dev_env["HOMODGCAT_ALLOW_UNPINNED"] == "0"
+    assert dev_env["HOMODGCAT_REQUIRE_PIN"] == "0"
     assert dev_env["HOMODGCAT_VERIFY_CHECKSUMS"] == "1"
     assert dev_env["HOMODGCAT_MANIFEST_SHA256"] == "a" * 64
+    assert dev_env["HOMODGCAT_SKIP_TYPEGEN"] == "1"
+    assert dev_env["VITE_PORT"] == "5179"
+    assert dev_env["VITE_ENABLED"] is None and dev_env["VITE_PROXY_MODE"] is None
     assert dev_env["HOMODGCAT_LOG_LEVEL"] == "DEBUG"
     assert dev_env["HOMODGCAT_LOG_JSON"] == "1"
-    assert build_litestar_run_args(dev) == [
+    assert build_dev_env(DevOptions(bundle_dir=tmp_path))["VITE_PORT"] is None
+    assert prod_env["VITE_ENABLED"] is None and prod_env["VITE_PROXY_MODE"] is None
+
+    reload_paths = default_dev_reload_paths(REPO_ROOT)
+    assert reload_paths == (
+        (REPO_ROOT / "src" / "homodgcat").resolve(),
+        (REPO_ROOT / "web" / "templates").resolve(),
+    )
+    assert build_litestar_dev_args(dev, reload_paths=reload_paths) == [
         "--app",
         APP_IMPORT_PATH,
         "run",
@@ -527,23 +574,86 @@ def test_serve_runner_env_and_args_builders(tmp_path: Path) -> None:
         "--port",
         "9000",
         "--workers",
-        "2",
+        "1",
         "--static-path-expires",
         "0",
-        "--reload",
         "--debug",
+        "--reload",
+        "--reload-paths",
+        str((REPO_ROOT / "src" / "homodgcat").resolve()),
+        "--reload-paths",
+        str((REPO_ROOT / "web" / "templates").resolve()),
     ]
+    no_reload_dev = DevOptions(bundle_dir=tmp_path, reload=False)
+    assert "--reload" not in build_litestar_dev_args(no_reload_dev, reload_paths=reload_paths)
+
+    build_opts = WebBuildOptions(asset_url="/assets/", verbose=True)
+    build_env = build_web_build_env(
+        build_opts, web_root=WEB_ROOT, bundle_output_dir=WEB_ROOT / "dist"
+    )
+    assert build_env["HOMODGCAT_DEV_MODE"] == "0"
+    assert build_env["HOMODGCAT_VITE_SET_ENVIRONMENT"] == "1"
+    assert build_env["HOMODGCAT_SKIP_TYPEGEN"] == "1"
+    assert build_env["ASSET_URL"] == "/assets/"
+    assert build_litestar_assets_build_args(build_opts) == [
+        "--app",
+        APP_IMPORT_PATH,
+        "assets",
+        "build",
+        "--verbose",
+    ]
+
+    with pytest.raises(FileNotFoundError, match="homodgcat build web"):
+        ensure_built_frontend_assets(tmp_path / "missing_dist")
+    dist_ok = tmp_path / "built_dist"
+    dist_ok.mkdir()
+    (dist_ok / "manifest.json").write_text("{}", encoding="utf-8")
+    assert ensure_built_frontend_assets(dist_ok) == dist_ok / "manifest.json"
 
     ro_settings = WebSettings(
         bundle_dir=tmp_path,
         web_root=WEB_ROOT,
         bundle_output_dir=WEB_ROOT / "dist",
-        vite_set_environment=False,
     )
+    assert ro_settings.vite_set_environment is False
     assert build_vite_config(ro_settings).set_environment is False
 
+    monkeypatch.setenv("VITE_ENABLED", "0")
+    monkeypatch.setenv("VITE_PROXY_MODE", "proxy")
+    prod_vite_cfg = build_vite_config(ro_settings)
+    assert prod_vite_cfg.enabled is True
+    assert prod_vite_cfg.proxy_mode is None
+    dev_settings = WebSettings(
+        bundle_dir=tmp_path,
+        web_root=WEB_ROOT,
+        bundle_output_dir=WEB_ROOT / "dist",
+        dev_mode=True,
+    )
+    dev_vite_cfg = build_vite_config(dev_settings)
+    assert dev_vite_cfg.enabled is True
+    assert dev_vite_cfg.proxy_mode == "vite"
 
-def test_cli_serve_invokes_runner_and_enforces_pin(
+    monkeypatch.setenv("HOMODGCAT_DEV_MODE", "1")
+    monkeypatch.setenv("HOMODGCAT_ALLOW_UNPINNED", "1")
+    monkeypatch.setenv("HOMODGCAT_REQUIRE_PIN", "1")
+    with pytest.raises(ValueError, match="Cannot combine allow_unpinned"):
+        load_web_settings()
+    monkeypatch.delenv("HOMODGCAT_ALLOW_UNPINNED", raising=False)
+    monkeypatch.delenv("HOMODGCAT_REQUIRE_PIN", raising=False)
+
+    monkeypatch.setenv("VITE_PORT", "70000")
+    with pytest.raises(ValueError, match="<= 65535"):
+        load_web_settings()
+    monkeypatch.delenv("VITE_PORT", raising=False)
+
+    for bad_asset_url in ("", "static/"):
+        monkeypatch.setenv("ASSET_URL", bad_asset_url)
+        with pytest.raises(ValueError, match="Invalid ASSET_URL"):
+            load_web_settings()
+    monkeypatch.delenv("ASSET_URL", raising=False)
+
+
+def test_cli_serve_and_dev_invoke_runners_and_enforce_pin(
     compiled_bundle_rel_only: tuple[Path, Manifest],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -551,31 +661,46 @@ def test_cli_serve_invokes_runner_and_enforces_pin(
     bundle_dir, _ = compiled_bundle_rel_only
     bundle_sha = compute_file_sha256(bundle_dir / MANIFEST_FILENAME)
     cli_main_module = importlib.import_module("homodgcat.cli.main")
-    captured: list[ServeOptions] = []
-    monkeypatch.setattr(cli_main_module, "run_web_server", captured.append)
+    captured_serve: list[ServeOptions] = []
+    captured_dev: list[DevOptions] = []
+    captured_build: list[WebBuildOptions] = []
+    monkeypatch.setattr(cli_main_module, "run_web_server", captured_serve.append)
+    monkeypatch.setattr(cli_main_module, "run_dev_server", captured_dev.append)
 
+    def _fake_web_build(opts: WebBuildOptions) -> WebBuildResult:
+        captured_build.append(opts)
+        return WebBuildResult(
+            assets_dir=str(tmp_path / "web/dist"),
+            manifest_path=str(tmp_path / "web/dist/manifest.json"),
+            types_path=str(tmp_path / "web/src/generated/types.ts"),
+            types_updated=True,
+            installed_deps=False,
+            entry_count=1,
+            asset_count=4,
+            total_size_bytes=4096,
+        )
+
+    monkeypatch.setattr(cli_main_module, "run_web_build", _fake_web_build)
     runner = CliRunner()
-    res = runner.invoke(
+
+    local_res = runner.invoke(
         cli_group,
-        ["serve", str(bundle_dir), "--port", "8081", "--dev", "--no-reload", "--verify-checksums"],
+        ["serve", str(bundle_dir), "--port", "8081", "--workers", "2", "--verify-checksums"],
     )
-    assert res.exit_code == 0, res.output
-    assert len(captured) == 1
-    assert captured[0] == ServeOptions(
+    assert local_res.exit_code == 0, local_res.output
+    assert captured_serve[-1] == ServeOptions(
         bundle_dir=bundle_dir.resolve(),
         host="127.0.0.1",
         port=8081,
-        workers=1,
-        dev=True,
-        reload=False,
+        workers=2,
         manifest_sha256=None,
-        allow_unpinned=False,
+        require_pin=False,
         verify_checksums=True,
         log_level=None,
         log_json=None,
     )
 
-    mismatch = runner.invoke(cli_group, ["serve", str(bundle_dir), "--json"])
+    mismatch = runner.invoke(cli_group, ["serve", str(bundle_dir), "--pin", "--json"])
     assert mismatch.exit_code == 1
     mismatch_err = json.loads(mismatch.stdout)
     assert mismatch_err["ok"] is False
@@ -586,41 +711,231 @@ def test_cli_serve_invokes_runner_and_enforces_pin(
         ["serve", str(bundle_dir), "--manifest-sha256", bundle_sha],
     )
     assert pinned.exit_code == 0, pinned.output
-    assert captured[-1].manifest_sha256 == bundle_sha
-    assert captured[-1].allow_unpinned is False
+    assert captured_serve[-1].manifest_sha256 == bundle_sha
+    assert captured_serve[-1].require_pin is False
 
-    unpinned = runner.invoke(cli_group, ["serve", str(bundle_dir), "--no-pin"])
-    assert unpinned.exit_code == 0, unpinned.output
-    assert captured[-1].manifest_sha256 is None
-    assert captured[-1].allow_unpinned is True
+    monkeypatch.setenv("HOMODGCAT_MANIFEST_SHA256", bundle_sha)
+    env_override_with_pin = runner.invoke(cli_group, ["serve", str(bundle_dir), "--pin"])
+    assert env_override_with_pin.exit_code == 0, env_override_with_pin.output
+    assert captured_serve[-1].manifest_sha256 == bundle_sha
+    assert captured_serve[-1].require_pin is True
+    monkeypatch.delenv("HOMODGCAT_MANIFEST_SHA256", raising=False)
 
-    monkeypatch.setenv("HOMODGCAT_MANIFEST_SHA256", "0" * 64)
-    unpinned_over_env = runner.invoke(cli_group, ["serve", str(bundle_dir), "--no-pin"])
-    assert unpinned_over_env.exit_code == 0, unpinned_over_env.output
-    assert captured[-1].manifest_sha256 is None
-    assert captured[-1].allow_unpinned is True
+    monkeypatch.setenv("HOMODGCAT_REQUIRE_PIN", "1")
+    monkeypatch.setenv("HOMODGCAT_VERIFY_CHECKSUMS", "1")
+    cli_override_env_pin = runner.invoke(
+        cli_group,
+        ["serve", str(bundle_dir), "--manifest-sha256", bundle_sha],
+    )
+    assert cli_override_env_pin.exit_code == 0, cli_override_env_pin.output
+    assert captured_serve[-1].manifest_sha256 == bundle_sha
+    assert captured_serve[-1].verify_checksums is True
+    monkeypatch.delenv("HOMODGCAT_REQUIRE_PIN", raising=False)
+    monkeypatch.delenv("HOMODGCAT_VERIFY_CHECKSUMS", raising=False)
 
     conflict = runner.invoke(
         cli_group,
-        ["serve", str(bundle_dir), "--no-pin", "--manifest-sha256", bundle_sha],
+        ["serve", str(bundle_dir), "--pin", "--manifest-sha256", bundle_sha],
     )
     assert conflict.exit_code == 2
 
-    missing = runner.invoke(cli_group, ["serve", str(tmp_path / "missing"), "--no-pin", "--json"])
+    missing = runner.invoke(cli_group, ["serve", str(tmp_path / "missing"), "--json"])
     assert missing.exit_code == 1
     err = json.loads(missing.stdout)
     assert err["ok"] is False
     assert err["error_type"] == "FileNotFoundError"
 
+    monkeypatch.setenv("HOMODGCAT_VERIFY_CHECKSUMS", "1")
+    dev_env_chk = runner.invoke(cli_group, ["dev", str(bundle_dir), "--no-reload"])
+    assert dev_env_chk.exit_code == 0, dev_env_chk.output
+    assert captured_dev[-1].verify_checksums is True
+    monkeypatch.delenv("HOMODGCAT_VERIFY_CHECKSUMS", raising=False)
 
-def test_generated_typescript_types_are_in_sync() -> None:
-    generated_path = default_types_output_path(REPO_ROOT)
-    assert generated_path.is_file(), f"Missing generated types file: {generated_path}"
-    expected = render_typescript_types(WEB_EXPORTED_TYPES)
-    actual = generated_path.read_text(encoding="utf-8")
-    assert actual == expected, (
-        "web/src/generated/types.ts is out of sync; run `pnpm --dir web run generate-types`"
+    dev_res = runner.invoke(
+        cli_group,
+        [
+            "dev",
+            str(bundle_dir),
+            "--port",
+            "8082",
+            "--vite-port",
+            "5180",
+            "--no-reload",
+            "--verify-checksums",
+        ],
     )
+    assert dev_res.exit_code == 0, dev_res.output
+    assert captured_dev[-1] == DevOptions(
+        bundle_dir=bundle_dir.resolve(),
+        host="127.0.0.1",
+        port=8082,
+        vite_port=5180,
+        reload=False,
+        manifest_sha256=None,
+        verify_checksums=True,
+        log_level=None,
+        log_json=None,
+    )
+
+    wb_json = runner.invoke(
+        cli_group,
+        ["build", "web", "--asset-url", "/cdn/", "--json"],
+    )
+    assert wb_json.exit_code == 0, wb_json.output
+    wb_payload = json.loads(wb_json.stdout)
+    assert wb_payload["ok"] is True and wb_payload["types_updated"] is True
+    assert captured_build[-1].asset_url == "/cdn/"
+    assert captured_build[-1].capture_output is True
+
+
+def test_typegen_sync_is_atomic_and_write_if_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert default_types_output_path(REPO_ROOT) == REPO_ROOT / "web/src/generated/types.ts"
+    custom_web = tmp_path / "custom_web"
+    monkeypatch.setenv("HOMODGCAT_WEB_ROOT", str(custom_web))
+    assert default_types_output_path() == custom_web.resolve() / "src/generated/types.ts"
+    monkeypatch.delenv("HOMODGCAT_WEB_ROOT", raising=False)
+
+    target = tmp_path / "generated" / "types.ts"
+    written_path, changed_first = sync_typescript_types(target, WEB_EXPORTED_TYPES)
+    assert written_path == target and changed_first is True
+    assert target.read_text(encoding="utf-8") == render_typescript_types(WEB_EXPORTED_TYPES)
+    mtime_first = target.stat().st_mtime_ns
+    written_again, changed_second = sync_typescript_types(target, WEB_EXPORTED_TYPES)
+    assert written_again == target and changed_second is False
+    assert target.stat().st_mtime_ns == mtime_first
+
+    skip_web = tmp_path / "skip_web"
+    skip_proc = subprocess.run(
+        [sys.executable, "-m", "homodgcat.web.typegen"],
+        env={
+            **os.environ,
+            "HOMODGCAT_WEB_ROOT": str(skip_web),
+            "HOMODGCAT_SKIP_TYPEGEN": "1",
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert skip_proc.returncode == 0, skip_proc.stderr
+    assert not (skip_web / "src/generated/types.ts").exists()
+
+
+@pytest.mark.anyio
+async def test_dev_typegen_runs_in_lifespan_and_readonly_prod_serves(
+    compiled_bundle_rel_only: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_dir, _ = compiled_bundle_rel_only
+    dev_web, dev_assets = _make_stub_web_env(tmp_path / "dev_ro")
+    (dev_web / "src").mkdir()
+    dev_settings = WebSettings(
+        bundle_dir=bundle_dir,
+        web_root=dev_web,
+        bundle_output_dir=dev_assets,
+        dev_mode=True,
+        debug=True,
+        log_json=False,
+    )
+    dev_app = create_app(settings=dev_settings, enable_vite=True)
+    gen_file = dev_web / "src/generated/types.ts"
+    assert not gen_file.exists()
+    async with AsyncTestClient(app=dev_app) as client:
+        assert gen_file.is_file()
+        assert (await client.get("/health")).status_code == 200
+
+    ro_web, ro_assets = _make_stub_web_env(tmp_path / "prod_ro")
+    monkeypatch.setenv("HOMODGCAT_BUNDLE", str(bundle_dir))
+    monkeypatch.setenv("HOMODGCAT_WEB_ROOT", str(ro_web))
+    monkeypatch.setenv("HOMODGCAT_ASSETS_DIR", str(ro_assets))
+    monkeypatch.setenv("HOMODGCAT_DEV_MODE", "0")
+    monkeypatch.setenv("HOMODGCAT_LOG_JSON", "0")
+    ro_web.chmod(0o555)
+    try:
+        ro_app = create_app(load_web_settings())
+        async with AsyncTestClient(app=ro_app) as ro_client:
+            resp = await ro_client.get("/health")
+            assert resp.status_code == 200
+            assert not (ro_web / ".litestar.json").exists()
+    finally:
+        ro_web.chmod(0o755)
+
+
+def test_runner_build_and_dev_cleanup_and_dep_checks(
+    compiled_bundle_rel_only: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_dir, _ = compiled_bundle_rel_only
+    runner_mod = importlib.import_module("homodgcat.web.runner")
+    web_root, assets_dir = _make_stub_web_env(tmp_path / "runner_ws")
+    (web_root / "src").mkdir()
+    (web_root / "node_modules").mkdir()
+
+    install_calls: list[bool] = []
+    build_calls: list[tuple[list[str], bool]] = []
+
+    def _fake_subprocess_run(
+        args: list[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        capture_output: bool = False,
+        text: bool = False,
+        encoding: str | None = None,
+        check: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (cwd, env, text, encoding, check)
+        if args[0] == "/fake/pnpm":
+            install_calls.append(capture_output)
+            (web_root / "node_modules" / ".modules.yaml").write_text("ok: true\n", encoding="utf-8")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        build_calls.append((args, capture_output))
+        (web_root / ".litestar.json").write_text('{"assetUrl":"/static/"}', encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(runner_mod, "ensure_pnpm_available", lambda: "/fake/pnpm")
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+
+    assert ensure_web_dependencies(web_root, capture_output=True) is True
+    assert install_calls == [True]
+    assert ensure_web_dependencies(web_root, capture_output=True) is False
+
+    (web_root / "node_modules" / ".modules.yaml").unlink()
+    result = run_web_build(
+        WebBuildOptions(web_root=web_root, bundle_output_dir=assets_dir, quiet=True)
+    )
+    assert result.installed_deps is True
+    assert install_calls == [True, True]
+    assert build_calls and build_calls[-1][1] is True
+    assert not (web_root / ".litestar.json").exists()
+
+    (assets_dir / "hot").write_text("http://127.0.0.1:9999", encoding="utf-8")
+    (assets_dir / "hot.hmr").write_text("http://127.0.0.1:9999", encoding="utf-8")
+    seen_hot_at_start: list[bool] = []
+
+    def _fake_litestar_main(
+        *,
+        args: list[str],
+        prog_name: str,
+        standalone_mode: bool,
+    ) -> None:
+        _ = (args, prog_name, standalone_mode)
+        seen_hot_at_start.append((assets_dir / "hot").exists())
+        (assets_dir / "hot").write_text("http://127.0.0.1:5173", encoding="utf-8")
+        (web_root / ".litestar.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setenv("HOMODGCAT_WEB_ROOT", str(web_root))
+    monkeypatch.setenv("HOMODGCAT_ASSETS_DIR", str(assets_dir))
+    monkeypatch.setattr(runner_mod.litestar_group, "main", _fake_litestar_main)
+    run_dev_server(DevOptions(bundle_dir=bundle_dir, reload=False))
+    assert seen_hot_at_start == [False]
+    assert not (assets_dir / "hot").exists()
+    assert not (assets_dir / "hot.hmr").exists()
+    assert not (web_root / ".litestar.json").exists()
 
 
 def test_typegen_renders_recursive_unions_and_optional_fields() -> None:

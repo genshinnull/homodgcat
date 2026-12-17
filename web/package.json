@@ -4,16 +4,21 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
+    "typegen": "node -e \"if(process.env.HOMODGCAT_SKIP_TYPEGEN!=='1'){const{execFileSync}=await import('node:child_process');execFileSync('uv',['run','--no-sync','--project','..','python','-m','homodgcat.web.typegen'],{stdio:'inherit'})}\"",
+    "prepare": "pnpm run typegen",
+    "predev": "pnpm run typegen",
     "dev": "vite",
+    "prebuild": "pnpm run typegen",
     "build": "svelte-check --tsconfig ./tsconfig.json --tsgo && vite build",
     "preview": "vite preview",
+    "precheck": "pnpm run typegen",
     "check": "svelte-check --tsconfig ./tsconfig.json --tsgo",
     "lint": "eslint --max-warnings 0 .",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
+    "pretest": "pnpm run typegen",
     "test": "vitest run",
-    "audit": "pnpm audit",
-    "generate-types": "uv run --project .. python -m homodgcat.web.typegen"
+    "audit": "pnpm audit"
   },
   "dependencies": {
     "@inertiajs/svelte": "^3.11.0",

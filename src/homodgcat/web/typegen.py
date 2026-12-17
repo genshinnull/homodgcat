@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
 
 import msgspec
 
+from homodgcat.core.codec import staging_path
 from homodgcat.web.models import WEB_EXPORTED_TYPES
 from homodgcat.web.settings import default_project_root
 
@@ -160,19 +162,44 @@ def render_typescript_types(exported_types: Sequence[object]) -> str:
 
 
 def default_types_output_path(project_root: Path | None = None) -> Path:
-    root = default_project_root() if project_root is None else project_root
-    return root / "web" / "src" / "generated" / "types.ts"
+    if project_root is None:
+        if env_web_root := os.getenv("HOMODGCAT_WEB_ROOT"):
+            return Path(env_web_root).resolve() / "src" / "generated" / "types.ts"
+        return default_project_root() / "web" / "src" / "generated" / "types.ts"
+    return project_root / "web" / "src" / "generated" / "types.ts"
+
+
+def sync_typescript_types(
+    output_path: Path | None = None,
+    exported_types: Sequence[object] = WEB_EXPORTED_TYPES,
+) -> tuple[Path, bool]:
+    target = default_types_output_path() if output_path is None else output_path
+    rendered = render_typescript_types(exported_types).encode("utf-8")
+    if target.is_file():
+        try:
+            if target.read_bytes() == rendered:
+                return target, False
+        except OSError:
+            pass
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = staging_path(target, "types")
+    try:
+        staged.write_bytes(rendered)
+        staged.replace(target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return target, True
 
 
 def write_typescript_types(
     output_path: Path | None = None,
     exported_types: Sequence[object] = WEB_EXPORTED_TYPES,
 ) -> Path:
-    target = default_types_output_path() if output_path is None else output_path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(render_typescript_types(exported_types), encoding="utf-8")
+    target, _ = sync_typescript_types(output_path=output_path, exported_types=exported_types)
     return target
 
 
 if __name__ == "__main__":
-    write_typescript_types()
+    if os.getenv("HOMODGCAT_SKIP_TYPEGEN") != "1":
+        sync_typescript_types()

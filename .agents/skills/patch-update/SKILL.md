@@ -18,7 +18,7 @@ Runbook for updating upstream data snapshots, tracked repository metadata, and A
 - Follow `AGENTS.md`: never mutate upstream repos configured in `sources.json` except `git pull --ff-only`, pass `--json` to `homodgcat` CLI commands, and preserve all repository verification checks.
 - See `README.md` for source IDs (`rel-current`, `beta-primary`, `beta-readable`, and historical sources) and domain terms (`Active Window`, `Effective Latest`, `Text Source`).
 - Keep scope strictly to upstream data sources and tracked repository files.
-- Stop immediately and report to the user on any pull, `check`, `build`, `inspect`, or test failure—do not patch pipeline or schema failures unprompted.
+- Stop immediately and report to the user on any pull, `check`, `build bundle`, `pin`, `pack`, `inspect`, or test failure—do not patch pipeline or schema failures unprompted.
 - Do not create a git commit without explicit user confirmation (offer to commit at the end of Step 6).
 
 ## Workflow
@@ -37,7 +37,7 @@ Runbook for updating upstream data snapshots, tracked repository metadata, and A
 
 ### 2. Inspect Unmapped Commits & Upstream Coverage
 
-1. Run `uv run homodgcat check --sources-only --json` once to list `unmapped_commits` along with per-commit and latest upstream directory coverage (`dirs_present` and `dirs_changed` across `TextMap`, `Readable`, `Subtitle`, `ExcelBinOutput`, `BinOutput`, or `CHS`/`EN`/`Readable` for `beta-readable`).
+1. Run `uv run homodgcat check --only sources --json` once to list `unmapped_commits` along with per-commit (`dirs_present`, `dirs_changed`) and latest upstream (`latest_dirs_present`, `latest_dirs_changed`) directory coverage across `TextMap`, `Readable`, `Subtitle`, `ExcelBinOutput`, `BinOutput`, or `CHS`/`EN`/`Readable` for `beta-readable`.
 2. Use read-only git commands (`git log`, `git diff --stat`, `git ls-tree`) only if deeper commit inspection is needed—never `git checkout`.
 3. Determine target `config/registry.json` updates:
    - **New `REL` patch**: add the new version under `rel-current`, and retire any `BETA` entries whose version is less than or equal to the new `latest_rel` (every remaining `beta-primary` version must be strictly greater than `latest_rel`).
@@ -66,33 +66,35 @@ Proceed only after the user confirms.
    ```
 
    - **Unmapped `REALNAME` IDs (`substitutions.ok` is `false`)**: pause and present each reported ID in `substitutions.unmapped_realnames` with proposed bilingual (`CHS`/`EN`) labels matching the style of existing entries in `config/substitutions.json`, backed by the reported sample strings (and any additional upstream context if needed). After user confirmation, update `config/substitutions.json` and re-run `uv run homodgcat check --json`.
-   - **Source or schema failure (`sources.ok` or `schemas.ok` is `false`)**: stop immediately and report the full failure output. Routine obfuscated key rotations resolve automatically via Tier 1 heuristics, so schema failures indicate structural drift or a newly obfuscated `tier3` key (`uv run homodgcat check --schemas-only -v --json` surfaces per-field tiers and diagnostics).
+   - **Source or schema failure (`sources.ok` or `schemas.ok` is `false`)**: stop immediately and report the full failure output. Routine obfuscated key rotations resolve automatically via Tier 1 heuristics, so schema failures indicate structural drift or a newly obfuscated `tier3` key (`uv run homodgcat check --only schemas -v --json` surfaces per-field tiers and diagnostics).
 3. **Prune obsolete Active Window code**: whenever the `Active Window` (`previous_rel`, `latest_rel`, `latest_beta`, `previous_beta_base`) shifted, audit **Active Window-scoped code only** for version-specific branches, fallbacks, or compatibility logic that only served versions now outside the `Active Window`—do not remove compatibility logic needed by full-history text extraction over earlier archived versions.
    - If obsolete logic is found, pause and present the proposed deletions with evidence (why each piece is no longer needed in the current `Active Window`). After removing approved code, re-run `uv run homodgcat check --json` to confirm it still passes.
    - If no obsolete logic is found, proceed directly to Step 5.
 
-### 5. Build, Pin Manifest, & Verify
+### 5. Build, Pin, Pack, & Verify
 
-1. Build the bundle, archive, and schema artifacts (see `README.md` for memory requirements; `build` also enforces `{REALNAME[ID(...)]}` coverage across all versions):
-
-   ```bash
-   uv run homodgcat build --json
-   ```
-
-2. Pin `config/manifest.sha256` deterministically with a single trailing newline:
+1. Compile the self-contained bundle (`dist/bundle/`, including embedded `schemas/`; see `README.md` for memory requirements; `build bundle` also enforces `{REALNAME[ID(...)]}` coverage across all versions):
 
    ```bash
-   shasum -a 256 dist/bundle/manifest.json | awk '{print $1}' > config/manifest.sha256
+   uv run homodgcat build bundle --json
    ```
 
-3. Verify the pinned hash against both the unpacked bundle and the packed archive (pass `--no-verify` after a fresh local `build` to skip redundantly re-hashing every data file; omit `--no-verify` for external or untrusted artifacts):
+2. Review `effective_latest`, version anchors, `schema_files`, and headline counts from the build summary. Stop and report if anything looks anomalous.
+3. Pin `config/manifest.sha256` and pack `dist/bundle.tar.zst`:
 
    ```bash
-   uv run homodgcat inspect --no-verify --json --manifest-sha256 "$(cat config/manifest.sha256)" dist/bundle
-   uv run homodgcat inspect --no-verify --json --manifest-sha256 "$(cat config/manifest.sha256)" dist/bundle.tar.zst
+   uv run homodgcat pin --json
+   uv run homodgcat pack --json
    ```
 
-4. Confirm `ok` is `true`, `manifest_sha256` matches `config/manifest.sha256`, and `effective_latest`, version anchors, and headline counts are consistent with Step 2. Stop and report if anything fails or looks anomalous.
+4. Verify both the unpacked bundle and the packed archive against `config/manifest.sha256` (pass `--no-verify` on `dist/bundle` after a fresh local build to skip re-hashing every data file; on `.tar.zst`, `--no-verify` checks only `manifest.json`, so omit `--no-verify` to verify the full compressed stream):
+
+   ```bash
+   uv run homodgcat inspect --no-verify --pin --json dist/bundle
+   uv run homodgcat inspect --no-verify --pin --json dist/bundle.tar.zst
+   ```
+
+5. Confirm `ok` is `true` and `pin_status` is `"matched"` on both outputs.
 
 ### 6. Run Repository Checks, Summarize, & Offer Commit
 

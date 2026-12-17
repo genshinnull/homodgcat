@@ -5,6 +5,7 @@ import msgspec
 from homodgcat.config import models as config_models
 from homodgcat.config.loader import load_registry, load_sources_config
 from homodgcat.core.types import Channel
+from homodgcat.core.version import Version
 from homodgcat.sources.base import SourceError
 from homodgcat.sources.git_reader import GitRepoSession, run_git_text
 
@@ -33,6 +34,7 @@ class SourceCheckItem(msgspec.Struct, kw_only=True, frozen=True):
     channel: Channel
     ok: bool
     mapped_count: int
+    supplementary: bool = False
     latest_mapped_version: str | None = None
     latest_dirs_present: tuple[str, ...] = ()
     latest_dirs_changed: tuple[str, ...] = ()
@@ -44,6 +46,13 @@ class SourceCheckReport(msgspec.Struct, kw_only=True, frozen=True):
     ok: bool
     sources: tuple[SourceCheckItem, ...]
     unconfigured: tuple[str, ...] = ()
+    distinct_versions: int = 0
+    rel_versions: int = 0
+    beta_versions: int = 0
+    latest_rel: str | None = None
+    previous_rel: str | None = None
+    latest_beta: str | None = None
+    previous_beta_base: str | None = None
 
 
 def _watched_dirs(source_id: str) -> tuple[str, ...]:
@@ -176,11 +185,43 @@ def _check_one(source_config: config_models.ResolvedSourceConfig) -> SourceCheck
         channel=source_config.channel,
         ok=not errors,
         mapped_count=1 if source_config.kind == "directory" else len(source_config.commits),
+        supplementary=source_config.id == config_models.BETA_READABLE_SOURCE_ID,
         latest_mapped_version=latest_version,
         latest_dirs_present=latest_dirs_present,
         latest_dirs_changed=latest_dirs_changed,
         unmapped_commits=unmapped,
         errors=tuple(errors),
+    )
+
+
+def _summarize_configured_versions(
+    configs: tuple[config_models.ResolvedSourceConfig, ...],
+) -> tuple[int, int, str | None, str | None, str | None, str | None]:
+    rel_versions: list[Version] = []
+    beta_versions: list[Version] = []
+    for cfg in configs:
+        if cfg.id == config_models.BETA_READABLE_SOURCE_ID:
+            continue
+        versions = (cfg.version,) if cfg.version is not None else tuple(cfg.commits)
+        if cfg.channel == "REL":
+            rel_versions.extend(versions)
+        else:
+            beta_versions.extend(versions)
+    rel_sorted = sorted(set(rel_versions))
+    beta_sorted = sorted(set(beta_versions))
+    latest_rel = rel_sorted[-1].label if rel_sorted else None
+    previous_rel = rel_sorted[-2].label if len(rel_sorted) >= 2 else None
+    latest_beta = beta_sorted[-1].label if beta_sorted else None
+    previous_beta_base = (
+        beta_sorted[-2].label if len(beta_sorted) >= 2 else (latest_rel if beta_sorted else None)
+    )
+    return (
+        len(rel_sorted),
+        len(beta_sorted),
+        latest_rel,
+        previous_rel,
+        latest_beta,
+        previous_beta_base,
     )
 
 
@@ -194,6 +235,23 @@ def check_sources(
     configured = {config.id for config in configs}
     items = tuple(_check_one(config) for config in configs)
     unconfigured = tuple(source_id for source_id in registry.entries if source_id not in configured)
+    (
+        rel_count,
+        beta_count,
+        latest_rel,
+        previous_rel,
+        latest_beta,
+        previous_beta_base,
+    ) = _summarize_configured_versions(configs)
     return SourceCheckReport(
-        ok=all(item.ok for item in items), sources=items, unconfigured=unconfigured
+        ok=all(item.ok for item in items),
+        sources=items,
+        unconfigured=unconfigured,
+        distinct_versions=rel_count + beta_count,
+        rel_versions=rel_count,
+        beta_versions=beta_count,
+        latest_rel=latest_rel,
+        previous_rel=previous_rel,
+        latest_beta=latest_beta,
+        previous_beta_base=previous_beta_base,
     )

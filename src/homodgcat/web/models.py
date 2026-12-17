@@ -6,7 +6,13 @@ import msgspec
 from litestar import Request
 from litestar.datastructures import State
 
-from homodgcat.bundle.models import BundleCounts, EffectiveLatest, Manifest, VersionRow
+from homodgcat.bundle.models import (
+    DEFAULT_BUNDLE_URL,
+    BundleCounts,
+    EffectiveLatest,
+    Manifest,
+    VersionRow,
+)
 from homodgcat.core.types import (
     ChangeKind,
     ChangelogFilter,
@@ -58,7 +64,7 @@ from homodgcat.query.models import (
 DEFAULT_SITE_TITLE = "HomoDGCat"
 DEFAULT_SITE_DESCRIPTION = "Genshin Impact in-game text archive"
 GITHUB_REPO_URL = "https://github.com/genshinnull/homodgcat"
-BUNDLE_DOWNLOAD_URL = "https://storage.homodgcat.wiki/bundle.tar.zst"
+BUNDLE_DOWNLOAD_URL = DEFAULT_BUNDLE_URL
 
 type SearchInputMode = Literal["fuzzy", "exact", "key"]
 type ChangelogTab = Literal["excel", "text", "dialogue"]

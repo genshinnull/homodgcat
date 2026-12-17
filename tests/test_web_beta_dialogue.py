@@ -37,7 +37,7 @@ from homodgcat.web.codec import (
 )
 from homodgcat.web.models import WEB_EXPORTED_TYPES, BundleInfo
 from homodgcat.web.settings import WebSettings
-from homodgcat.web.typegen import default_types_output_path, render_typescript_types
+from homodgcat.web.typegen import render_typescript_types, sync_typescript_types
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_ROOT = REPO_ROOT / "web"
@@ -991,10 +991,10 @@ def _build_fixture_bundle(
     return bundle_dir, short_sha
 
 
-def test_generated_typescript_types_match_web_models() -> None:
-    generated_path = default_types_output_path(REPO_ROOT)
-    assert generated_path.is_file()
+def test_generated_typescript_types_match_web_models(tmp_path: Path) -> None:
     expected = render_typescript_types(WEB_EXPORTED_TYPES)
+    generated_path, updated = sync_typescript_types(tmp_path / "types.ts", WEB_EXPORTED_TYPES)
+    assert updated is True and generated_path.is_file()
     actual = generated_path.read_text(encoding="utf-8")
     assert actual == expected
     assert "has_rel_dialogue: boolean;" in actual

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -1352,8 +1353,8 @@ async def test_cli_and_web_end_to_end_on_real_dual_channel_bundle(
     assert snap_by_ver["7.2"]["tables"] >= 20
     assert snap_by_ver["7.2.51"]["tables"] >= 20
 
-    out_root = tmp_path / "dist_dual"
-    bld = runner.invoke(cli_main, ["build", "--out", str(out_root), "--json"])
+    bundle_dir = tmp_path / "dist_dual" / "bundle"
+    bld = runner.invoke(cli_main, ["build", "bundle", "--out", str(bundle_dir), "--json"])
     assert bld.exit_code == 0, bld.output
     bld_payload = json.loads(bld.stdout)
     assert bld_payload["ok"] is True
@@ -1363,7 +1364,6 @@ async def test_cli_and_web_end_to_end_on_real_dual_channel_bundle(
     assert bld_payload["counts"]["dialogue"]["BETA"]["redacted_collections"] == 1
     assert bld_payload["counts"]["dialogue"]["BETA"]["redacted_lines"] == 1
 
-    bundle_dir = out_root / "bundle"
     assert inspect_bundle(bundle_dir).checksums_ok is True
     insp_txt = runner.invoke(cli_main, ["inspect", str(bundle_dir)])
     assert insp_txt.exit_code == 0, insp_txt.output
@@ -1371,7 +1371,7 @@ async def test_cli_and_web_end_to_end_on_real_dual_channel_bundle(
     assert "dialogue=7.2.51" in insp_txt.stdout
     assert "dialogue.rel:" in insp_txt.stdout
     assert "dialogue.beta:" in insp_txt.stdout
-    assert "redacted_collections=1, redacted_lines=1" in insp_txt.stdout
+    assert "redacted=1 (1 line)" in insp_txt.stdout
 
     insp_json = json.loads(runner.invoke(cli_main, ["inspect", str(bundle_dir), "--json"]).stdout)
     assert insp_json["ok"] is True
@@ -1430,3 +1430,33 @@ async def test_cli_and_web_end_to_end_on_real_dual_channel_bundle(
         )
         assert beta_text_resp.status_code == 200
         assert beta_text_resp.json()["props"]["response"]["total"] > 0
+
+
+def test_build_bundle_rejects_nested_schemas_out_dir_and_skips_appledouble(
+    synthetic_workspace: fx.SyntheticWorkspace,
+    compiled_bundle_rel_only: tuple[Path, bm.Manifest],
+    tmp_path: Path,
+) -> None:
+    out_dir = tmp_path / "nested_bundle"
+    with pytest.raises(ValueError, match="schemas_out_dir cannot be inside"):
+        build_bundle(
+            out_dir=out_dir,
+            sources_path=synthetic_workspace.sources_rel_only_path,
+            registry_path=synthetic_workspace.registry_path,
+            substitutions_path=synthetic_workspace.substitutions_path,
+            schemas_out_dir=out_dir / "schemas",
+        )
+
+    schemas_in = shutil.copytree(compiled_bundle_rel_only[0] / "schemas", tmp_path / "schemas_junk")
+    (schemas_in / "._field_mappings_7.2.json").write_bytes(b"appledouble")
+    clean_out = tmp_path / "clean_bundle"
+    manifest = build_bundle(
+        out_dir=clean_out,
+        sources_path=synthetic_workspace.sources_rel_only_path,
+        registry_path=synthetic_workspace.registry_path,
+        substitutions_path=synthetic_workspace.substitutions_path,
+        schemas_dir=schemas_in,
+    )
+    assert "schemas/field_mappings_7.2.json" in manifest.sha256
+    assert not (clean_out / "schemas" / "._field_mappings_7.2.json").exists()
+    assert inspect_bundle(clean_out).checksums_ok is True

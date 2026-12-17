@@ -149,7 +149,7 @@ def build_vite_config(
 ) -> ViteConfig:
     return ViteConfig(
         mode="template",
-        enabled=enabled,
+        enabled=True if enabled is None else enabled,
         dev_mode=settings.dev_mode,
         paths=PathConfig(
             root=settings.web_root,
@@ -160,8 +160,10 @@ def build_vite_config(
         ),
         runtime=RuntimeConfig(
             port=settings.vite_port,
+            proxy_mode="vite" if settings.dev_mode else None,
             executor="pnpm",
             start_dev_server=settings.dev_mode,
+            health_check=False,
             set_environment=settings.vite_set_environment,
             set_static_folders=True,
             trusted_proxies=settings.trusted_proxies,
@@ -331,7 +333,12 @@ def create_app(
         ],
         dependencies={"runtime": Provide(provide_runtime)},
         exception_handlers={NotFoundException: _build_not_found_handler(resolved.asset_url)},
-        lifespan=[build_runtime_lifespan(resolved)],
+        lifespan=[
+            build_runtime_lifespan(
+                resolved,
+                sync_types=resolved.dev_mode and enable_vite is not False,
+            )
+        ],
         middleware=[
             RobotsHeaderMiddleware(asset_prefix),
             NormalizeVaryMiddleware(),

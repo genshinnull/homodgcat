@@ -5,39 +5,64 @@ import os
 import sqlite3
 import tarfile
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator
 from compression import zstd
 from contextlib import contextmanager
 from dataclasses import dataclass
+from http.client import HTTPException
 from importlib import metadata
 from pathlib import Path
 from typing import Protocol, overload, override
+from urllib.error import URLError
 
 import click
 import msgspec
 from click.core import ParameterSource
+from litestar_vite.exceptions import LitestarViteError
 
-from homodgcat.bundle import archive, manifest, models
+from homodgcat.bundle import archive, fetch, manifest, models
 from homodgcat.bundle.manifest import read_sqlite_stats
-from homodgcat.config.models import DEFAULT_SOURCES_PATH
+from homodgcat.cli import formatting as fmt
+from homodgcat.config.loader import (
+    load_manifest_pin,
+    load_registry,
+    load_substitutions,
+    write_manifest_pin,
+)
+from homodgcat.config.models import (
+    DEFAULT_MANIFEST_PIN_PATH,
+    DEFAULT_SOURCES_PATH,
+    ConfigError,
+)
 from homodgcat.core.logging import configure_logging
-from homodgcat.core.types import Channel
 from homodgcat.pipeline.builder import build_bundle
 from homodgcat.pipeline.checks import SubstitutionCheckReport, check_active_substitutions
 from homodgcat.schemas.models import SchemaCheckReport
 from homodgcat.schemas.resolver import check_active_schemas
 from homodgcat.sources.checker import SourceCheckReport, check_sources
 from homodgcat.sources.timeline import load_timeline
-from homodgcat.web.runner import ServeOptions, run_web_server
+from homodgcat.web.runner import (
+    DevOptions,
+    ServeOptions,
+    WebBuildOptions,
+    run_dev_server,
+    run_web_build,
+    run_web_server,
+)
 from homodgcat.web.settings import default_project_root, resolve_manifest_pin
 
 _JSON_ENCODER = msgspec.json.Encoder(order="deterministic")
 _FILE_PATH_TYPE = click.Path(dir_okay=False, path_type=Path)
 _DIR_PATH_TYPE = click.Path(file_okay=False, path_type=Path)
 _PATH_TYPE = click.Path(path_type=Path)
+_DEFAULT_BUNDLE_DIR = Path("dist/bundle")
+_CHECK_SECTIONS: tuple[str, ...] = ("sources", "schemas", "substitutions")
 _HANDLED_ERRORS = (
     EOFError,
+    HTTPException,
+    LitestarViteError,
     OSError,
+    URLError,
     ValueError,
     KeyError,
     RuntimeError,
@@ -83,6 +108,38 @@ class _StageReporter:
             click.echo(f"{'Done' if ok else 'Failed'} in {now - self._started_at:.2f}s", err=True)
 
 
+class _DownloadProgressReporter:
+    __slots__ = ("_done", "_last_reported", "_quiet")
+
+    def __init__(self, options: _CliOptions) -> None:
+        self._quiet = options.quiet or (options.as_json and not options.verbose)
+        self._last_reported = -1
+        self._done = False
+
+    def on_progress(self, downloaded: int, total: int | None) -> None:
+        if self._quiet or downloaded <= 0:
+            return
+        if total is not None and total > 0:
+            pct = min(100, int((downloaded * 100) / total))
+            bucket = pct // 10
+            if downloaded >= total:
+                if self._done:
+                    return
+                self._done = True
+                self._last_reported = bucket
+            elif bucket <= self._last_reported:
+                return
+            else:
+                self._last_reported = bucket
+            click.echo(
+                f"  downloaded {fmt.format_bytes(downloaded)} / {fmt.format_bytes(total)} ({pct}%)",
+                err=True,
+            )
+        elif self._last_reported < 0 or downloaded - self._last_reported >= 16 * 1024 * 1024:
+            self._last_reported = downloaded
+            click.echo(f"  downloaded {fmt.format_bytes(downloaded)}", err=True)
+
+
 class _JsonError(click.ClickException):
     exit_code = 1
 
@@ -113,7 +170,9 @@ class _JsonGroup(click.Group):
         parent: click.Context | None = None,
         **extra: object,
     ) -> click.Context:
-        want_json = "--json" in (args[: args.index("--")] if "--" in args else args)
+        want_json = "--json" in (args[: args.index("--")] if "--" in args else args) or bool(
+            parent is not None and parent.meta.get("json_errors")
+        )
         try:
             ctx = super().make_context(info_name, args, parent=parent, **extra)
         except click.ClickException as exc:
@@ -209,35 +268,167 @@ def _init_options(ctx: click.Context) -> _CliOptions:
     return options
 
 
-def _format_bytes(size: int) -> str:
-    value = float(size)
-    for unit in ("B", "KiB", "MiB"):
-        if value < 1024.0:
-            return f"{value:.2f} {unit}" if unit != "B" else f"{size:,} B"
-        value /= 1024.0
-    return f"{value:.2f} GiB"
-
-
-def _format_counts(counts: Mapping[str, int]) -> str:
-    return ", ".join(f"{key}={value:,}" for key, value in counts.items())
-
-
-def _format_nested_counts(nested: Mapping[str, Mapping[str, Mapping[str, int]]]) -> list[str]:
-    return [
-        f"{channel}: "
-        + "; ".join(
-            f"{locale}({_format_counts(dict(sorted(counts.items())))})"
-            for locale, counts in by_locale.items()
-        )
-        for channel, by_locale in nested.items()
-    ]
-
-
 def _version_banner() -> str:
     try:
         return metadata.version("homodgcat")
     except metadata.PackageNotFoundError:
         return "0.0.0"
+
+
+def _find_enclosing_workspace(start: Path) -> Path | None:
+    for candidate in (start, *start.parents):
+        if (candidate / "config").is_dir() and (candidate / "web").is_dir():
+            return candidate
+    return None
+
+
+def _default_pin_path() -> Path:
+    cwd = Path.cwd()
+    cwd_pin = cwd / DEFAULT_MANIFEST_PIN_PATH
+    if cwd_pin.exists() or cwd_pin.is_symlink():
+        return cwd_pin
+    if (workspace := _find_enclosing_workspace(cwd.resolve())) is not None:
+        ws_pin = workspace / DEFAULT_MANIFEST_PIN_PATH
+        if ws_pin.exists() or ws_pin.is_symlink():
+            return ws_pin
+    return default_project_root() / DEFAULT_MANIFEST_PIN_PATH
+
+
+def _default_pin_out_path() -> Path:
+    cwd = Path.cwd().resolve()
+    if (cwd / "config").is_dir():
+        return cwd / DEFAULT_MANIFEST_PIN_PATH
+    if (workspace := _find_enclosing_workspace(cwd)) is not None:
+        return workspace / DEFAULT_MANIFEST_PIN_PATH
+    return cwd / DEFAULT_MANIFEST_PIN_PATH
+
+
+def _evaluate_pin_status(actual_sha256: str) -> tuple[fmt.PinStatus, str | None]:
+    pin_path = _default_pin_path()
+    if not pin_path.exists() and not pin_path.is_symlink():
+        return "unpinned", None
+    try:
+        pinned = load_manifest_pin(pin_path)
+    except ConfigError:
+        return "invalid", None
+    return ("matched" if actual_sha256 == pinned else "mismatch"), pinned
+
+
+def _resolve_opt_in_pin(
+    ctx: click.Context,
+    *,
+    require_pin: bool,
+    expected_manifest_sha256: str | None,
+    allow_env_override: bool,
+) -> str | None:
+    pin_source = ctx.get_parameter_source("expected_manifest_sha256")
+    req_source = ctx.get_parameter_source("require_pin")
+    if (
+        require_pin
+        and req_source == ParameterSource.COMMANDLINE
+        and expected_manifest_sha256 is not None
+        and pin_source == ParameterSource.COMMANDLINE
+    ):
+        raise click.UsageError(
+            "Options --pin and --manifest-sha256 are mutually exclusive.", ctx=ctx
+        )
+    effective_explicit = (
+        None
+        if (require_pin and not allow_env_override and pin_source == ParameterSource.ENVIRONMENT)
+        else expected_manifest_sha256
+    )
+    pin_path = _default_pin_path()
+    try:
+        return resolve_manifest_pin(
+            default_project_root(),
+            explicit_sha256=effective_explicit,
+            require_pin=require_pin,
+            allow_unpinned=False,
+            pin_path=pin_path,
+        )
+    except ConfigError as exc:
+        if not pin_path.exists() and not pin_path.is_symlink():
+            raise ConfigError(
+                f"{exc} (pass --manifest-sha256 <SHA256> to verify against an explicit pin)"
+            ) from exc
+        raise
+
+
+def _resolve_default_pin(
+    ctx: click.Context,
+    *,
+    no_pin: bool,
+    expected_manifest_sha256: str | None,
+) -> str | None:
+    pin_source = ctx.get_parameter_source("expected_manifest_sha256")
+    if no_pin:
+        if expected_manifest_sha256 is not None and pin_source == ParameterSource.COMMANDLINE:
+            raise click.UsageError(
+                "Options --no-pin and --manifest-sha256 are mutually exclusive.", ctx=ctx
+            )
+        return None
+    pin_path = _default_pin_path()
+    try:
+        return resolve_manifest_pin(
+            default_project_root(),
+            explicit_sha256=expected_manifest_sha256,
+            require_pin=True,
+            allow_unpinned=False,
+            pin_path=pin_path,
+        )
+    except ConfigError as exc:
+        if not pin_path.exists() and not pin_path.is_symlink():
+            raise ConfigError(
+                f"{exc} (pass --manifest-sha256 <SHA256> to verify a specific bundle, "
+                "or --no-pin to skip pin verification)"
+            ) from exc
+        raise
+
+
+def _ensure_sources_exist(
+    sources_path: Path,
+    *,
+    command_label: str,
+    validate_substitutions: bool = True,
+) -> None:
+    load_registry()
+    if validate_substitutions:
+        load_substitutions()
+    resolved = sources_path.expanduser()
+    if not resolved.is_file():
+        raise ConfigError(
+            f"Local sources config not found: {resolved}. "
+            f"'homodgcat {command_label}' requires upstream repos configured in sources.json. "
+            "Copy sources.example.json to sources.json to build locally, "
+            "or run 'homodgcat fetch' to download the official pre-built bundle."
+        )
+
+
+def _parse_check_sections(ctx: click.Context, raw_values: tuple[str, ...]) -> set[str]:
+    if not raw_values:
+        return set(_CHECK_SECTIONS)
+    selected: set[str] = set()
+    for raw in raw_values:
+        for token in raw.split(","):
+            cleaned = token.strip().lower()
+            if not cleaned:
+                continue
+            if cleaned not in _CHECK_SECTIONS:
+                allowed = ", ".join(_CHECK_SECTIONS)
+                raise click.BadParameter(
+                    f"Invalid check section {cleaned!r}; expected one of: {allowed}",
+                    ctx=ctx,
+                    param_hint="'--only'",
+                )
+            selected.add(cleaned)
+    if not selected:
+        allowed = ", ".join(_CHECK_SECTIONS)
+        raise click.BadParameter(
+            f"Expected at least one check section ({allowed}).",
+            ctx=ctx,
+            param_hint="'--only'",
+        )
+    return selected
 
 
 _SOURCES_OPTION = click.option(
@@ -306,112 +497,36 @@ def main() -> None:
     pass
 
 
-def _serialize_manifest(bundle_manifest: models.Manifest, *, verbose: bool) -> object:
-    if verbose:
-        return bundle_manifest
-    return {
-        "built_at_utc": bundle_manifest.built_at_utc,
-        "latest_rel": bundle_manifest.latest_rel,
-        "previous_rel": bundle_manifest.previous_rel,
-        "latest_beta": bundle_manifest.latest_beta,
-        "previous_beta_base": bundle_manifest.previous_beta_base,
-        "effective_latest": bundle_manifest.effective_latest,
-        "file_count": len(bundle_manifest.sha256),
-    }
-
-
-def _format_effective_latest(bundle_manifest: models.Manifest) -> list[str]:
-    lines: list[str] = []
-    for label, channel_versions in (
-        ("effective_latest.rel: ", bundle_manifest.effective_latest.rel),
-        ("effective_latest.beta:", bundle_manifest.effective_latest.beta),
-    ):
-        if channel_versions is not None:
-            lines.append(
-                f"  {label} textmap={channel_versions.textmap or '-'} "
-                f"readable={channel_versions.readable or '-'} "
-                f"subtitle={channel_versions.subtitle or '-'} "
-                f"dialogue={channel_versions.dialogue or '-'}"
-            )
-    return lines
-
-
-def _format_dialogue_counts(
-    dialogue_by_channel: Mapping[Channel, models.DialogueCounts] | None,
-    *,
-    detailed: bool,
-) -> list[str]:
-    if not dialogue_by_channel:
-        return []
-    lines: list[str] = []
-    for channel, dialogue_counts in dialogue_by_channel.items():
-        label = f"  dialogue.{channel.lower()}:".ljust(19)
-        redacted_part = (
-            f", redacted_collections={dialogue_counts.redacted_collections:,}, "
-            f"redacted_lines={dialogue_counts.redacted_lines:,}"
-            if dialogue_counts.redacted_collections or dialogue_counts.redacted_lines
-            else ""
-        )
-        if detailed:
-            lines.append(
-                f"{label}collections={dialogue_counts.collections:,}, "
-                f"chapters={dialogue_counts.chapters:,}, "
-                f"quests={dialogue_counts.quests:,}, subquests={dialogue_counts.subquests:,}, "
-                f"subtitles={dialogue_counts.quest_subtitles:,}, "
-                f"conversations={dialogue_counts.conversations:,}, "
-                f"lines={dialogue_counts.lines:,}, speakers={dialogue_counts.speakers:,}, "
-                f"activities={dialogue_counts.activities:,}, "
-                f"changelog_collections={dialogue_counts.changelog_collections:,}, "
-                f"changelog_speakers={dialogue_counts.changelog_speakers:,}"
-                f"{redacted_part}"
-            )
-            if dialogue_counts.collections_by_kind:
-                lines.append(
-                    f"    by_kind:       {_format_counts(dialogue_counts.collections_by_kind)}"
-                )
-        else:
-            lines.append(
-                f"{label}collections={dialogue_counts.collections:,}, "
-                f"chapters={dialogue_counts.chapters:,}, quests={dialogue_counts.quests:,}, "
-                f"subtitles={dialogue_counts.quest_subtitles:,}, "
-                f"conversations={dialogue_counts.conversations:,}, "
-                f"lines={dialogue_counts.lines:,}, speakers={dialogue_counts.speakers:,}, "
-                f"activities={dialogue_counts.activities:,}, "
-                f"changelog_collections={dialogue_counts.changelog_collections:,}"
-                f"{redacted_part}"
-            )
-    return lines
-
-
 @main.command(
     "check",
-    short_help="Verify sources, active schemas, and substitutions.",
+    short_help="Validate upstream sources, active schemas, and substitutions.",
     help=(
-        "Verify configured data sources against config/registry.json, "
-        "resolve/validate active-window schemas, and check config/substitutions.json."
+        "Read-only pre-build check verifying config/registry.json, local upstream repos in "
+        "sources.json, Active Window schemas, and config/substitutions.json."
     ),
 )
 @_SOURCES_OPTION
 @_WORKERS_OPTION
-@click.option("--sources-only", is_flag=True, help="Only verify data sources.")
-@click.option("--schemas-only", is_flag=True, help="Only validate active schemas.")
+@click.option(
+    "--only",
+    "only_sections",
+    multiple=True,
+    metavar="SECTION",
+    help="Run selected checks only (sources, schemas, substitutions; repeatable/comma-separated).",
+)
 @_common_options
 @click.pass_context
 def check_cmd(
     ctx: click.Context,
     sources_path: Path,
     workers: int | None,
-    sources_only: bool,
-    schemas_only: bool,
+    only_sections: tuple[str, ...],
 ) -> None:
     options = _init_options(ctx)
-    if sources_only and schemas_only:
-        raise click.UsageError(
-            "Options --sources-only and --schemas-only are mutually exclusive.", ctx=ctx
-        )
-    run_sources = not schemas_only
-    run_schemas = not sources_only
-    run_substitutions = not sources_only and not schemas_only
+    selected = _parse_check_sections(ctx, only_sections)
+    run_sources = "sources" in selected
+    run_schemas = "schemas" in selected
+    run_substitutions = "substitutions" in selected
     total_steps = int(run_sources) + int(run_schemas) + int(run_substitutions)
     step = 0
     reporter = _StageReporter(options)
@@ -419,6 +534,11 @@ def check_cmd(
     schema_report: SchemaCheckReport | None = None
     substitution_report: SubstitutionCheckReport | None = None
     with _guarded(options, reporter):
+        _ensure_sources_exist(
+            sources_path,
+            command_label="check",
+            validate_substitutions=run_substitutions,
+        )
         if run_sources:
             step += 1
             reporter.on_stage(step, total_steps, "Checking data sources")
@@ -451,76 +571,36 @@ def check_cmd(
             }
         )
     else:
-        lines: list[str] = []
-        if source_report:
-            for source in source_report.sources:
-                lines.append(
-                    f"[{'OK' if source.ok else 'FAIL'}] {source.id} "
-                    f"({source.kind}, {source.channel}) "
-                    f"mapped={source.mapped_count} latest={source.latest_mapped_version or '-'}"
-                )
-                lines.extend(f"  ERROR: {error}" for error in source.errors)
-                if unmapped := source.unmapped_commits:
-                    shown = unmapped if options.verbose else unmapped[:5]
-                    lines.append(f"  WARNING: {len(unmapped)} newer unmapped commit(s) on HEAD:")
-                    for commit in shown:
-                        changed_tag = (
-                            f" [changed: {', '.join(commit.dirs_changed)}]"
-                            if commit.dirs_changed
-                            else ""
-                        )
-                        lines.append(
-                            f"    {commit.sha} {commit.date} {commit.subject}{changed_tag}"
-                        )
-                    if (remaining := len(unmapped) - len(shown)) > 0:
-                        lines.append(
-                            f"    ... and {remaining} more (re-run with -v or --json for full list)"
-                        )
-            lines.extend(
-                f"[SKIP] {source_id} (not configured or disabled in {sources_path.name})"
-                for source_id in source_report.unconfigured
-            )
-        if schema_report:
-            for snapshot in schema_report.snapshots:
-                tier_summary = _format_counts(snapshot.tiers)
-                detail = (
-                    f"{snapshot.tables} tables, {snapshot.fields} fields"
-                    f"{f' ({tier_summary})' if tier_summary else ''}"
-                    if snapshot.ok
-                    else (snapshot.error or "unknown schema error")
-                )
-                lines.append(
-                    f"[{'OK' if snapshot.ok else 'FAIL'}] schema {snapshot.snapshot_version} "
-                    f"(mapping {snapshot.mapping_version}): {detail}"
-                )
-        if substitution_report:
-            checked_desc = ", ".join(substitution_report.checked_versions)
-            if substitution_report.ok:
-                lines.append(f"[OK] substitutions ({checked_desc}): 0 unmapped REALNAME IDs")
-            else:
-                lines.append(
-                    f"[FAIL] substitutions ({checked_desc}): "
-                    f"{len(substitution_report.unmapped_realnames)} unmapped REALNAME ID(s)"
-                )
-                for item in substitution_report.unmapped_realnames:
-                    lines.append(f"  REALNAME ID {item.id}: {item.count} occurrence(s)")
-                    for sample in item.samples:
-                        lines.append(
-                            f"    [{sample.version} {sample.locale} {sample.source} {sample.key}] "
-                            f"{sample.text}"
-                        )
-        if lines:
-            click.echo("\n".join(lines))
+        rendered = fmt.format_check_report(
+            source_report=source_report,
+            schema_report=schema_report,
+            substitution_report=substitution_report,
+            sources_name=sources_path.name,
+            verbose=options.verbose,
+        )
+        if rendered:
+            click.echo(rendered)
     if not ok:
         raise click.exceptions.Exit(1)
 
 
-@main.command(
+@main.group(
     "build",
-    short_help="Build bundle, .tar.zst archive, and schema artifacts.",
+    cls=_JsonGroup,
+    short_help="Build a data bundle or web frontend assets.",
+    help="Build compiled data bundles (build bundle) or frontend web assets (build web).",
+)
+@_common_options
+def build_group() -> None:
+    pass
+
+
+@build_group.command(
+    "bundle",
+    short_help="Compile self-contained data bundle (SQLite, Tantivy, schemas).",
     help=(
-        "Build the compiled bundle (data.sqlite, tantivy/, manifest.json), "
-        "a .tar.zst archive, and resolved schema artifacts."
+        "Compile upstream game data into a self-contained bundle directory "
+        "(data.sqlite, tantivy/, schemas/, manifest.json)."
     ),
 )
 @_SOURCES_OPTION
@@ -529,28 +609,31 @@ def check_cmd(
     "--out",
     "out_dir",
     type=_DIR_PATH_TYPE,
-    default=Path("dist"),
+    default=_DEFAULT_BUNDLE_DIR,
     show_default=True,
-    help="Output directory (writes bundle/, bundle.tar.zst, schemas/).",
+    help="Target bundle directory.",
 )
 @_WORKERS_OPTION
 @_common_options
 @click.pass_context
-def build_cmd(ctx: click.Context, sources_path: Path, out_dir: Path, workers: int | None) -> None:
+def build_bundle_cmd(
+    ctx: click.Context,
+    sources_path: Path,
+    out_dir: Path,
+    workers: int | None,
+) -> None:
     options = _init_options(ctx)
-    root = out_dir.resolve()
-    bundle_dir = root / "bundle"
-    archive_path = root / "bundle.tar.zst"
-    schemas_dir = root / "schemas"
+    bundle_dir = out_dir.resolve()
     reporter = _StageReporter(options)
     captured_stats: list[tuple[list[models.VersionRow], models.BundleCounts]] = []
     with _guarded(options, reporter):
+        _ensure_sources_exist(sources_path, command_label="build bundle")
         bundle_manifest = build_bundle(
             out_dir=bundle_dir,
             sources_path=sources_path,
             schemas_dir=None,
-            schemas_out_dir=schemas_dir,
-            pack_path=archive_path,
+            schemas_out_dir=None,
+            pack_path=None,
             workers=workers,
             on_stage=reporter.on_stage,
             on_stats=lambda versions, counts: captured_stats.append((versions, counts)),
@@ -561,231 +644,209 @@ def build_cmd(ctx: click.Context, sources_path: Path, out_dir: Path, workers: in
             if captured_stats
             else read_sqlite_stats(bundle_dir / models.SQLITE_FILENAME)
         )
+        report = manifest.build_bundle_inspect_report(
+            bundle_dir,
+            manifest=bundle_manifest,
+            manifest_sha256=manifest_sha256,
+            versions=versions,
+            counts=counts,
+            checksums_ok=True,
+            checksum_errors=[],
+        )
+        pin_status, pinned_sha256 = _evaluate_pin_status(manifest_sha256)
     reporter.finish(ok=True)
-    schema_files = tuple(sorted(path.name for path in schemas_dir.glob("*.json")))
-    archive_size = archive_path.stat().st_size if archive_path.is_file() else 0
     if options.as_json:
-        payload: dict[str, object] = {
-            "ok": True,
-            "out_dir": str(root),
-            "bundle_dir": str(bundle_dir),
-            "archive_path": str(archive_path),
-            "archive_size_bytes": archive_size,
-            "schemas_dir": str(schemas_dir),
-            "schema_files": schema_files,
-            "manifest_sha256": manifest_sha256,
-            "manifest": _serialize_manifest(bundle_manifest, verbose=options.verbose),
-            "counts": counts,
-        }
-        if options.verbose:
-            payload["versions"] = versions
-        _echo_json(payload)
+        _echo_json(
+            fmt.serialize_bundle_report(
+                report,
+                ok=True,
+                pin_status=pin_status,
+                pinned_sha256=pinned_sha256,
+                include_checksums=False,
+                verbose=options.verbose,
+            )
+        )
         return
-    lines = [
-        f"Built output at {root}",
-        f"  bundle:          {bundle_dir}",
-        f"  archive:         {archive_path} ({_format_bytes(archive_size)})",
-        (
-            f"  schemas:         {schemas_dir} "
-            f"({len(schema_files)} file{'s' if len(schema_files) != 1 else ''})"
-        ),
-        f"  manifest_sha256: {manifest_sha256}",
-        (
-            f"  versions:        {counts.versions} ("
-            f"latest_rel={bundle_manifest.latest_rel or '-'}, "
-            f"latest_beta={bundle_manifest.latest_beta or '-'})"
-        ),
-        (
-            f"  texts:           distinct={counts.distinct_texts:,}, "
-            f"records={counts.text_records:,}, "
-            f"readable_titles={counts.readable_titles:,}, excel_files={counts.excel_files:,}, "
-            f"excel_refs={counts.text_excel_refs:,}"
-        ),
-    ]
-    lines.extend(_format_dialogue_counts(counts.dialogue, detailed=False))
-    click.echo("\n".join(lines))
+    click.echo(
+        fmt.format_bundle_report(
+            report,
+            header="Built bundle",
+            pin_status=pin_status,
+            include_checksums=False,
+            verbose=options.verbose,
+        )
+    )
+
+
+@build_group.command(
+    "web",
+    short_help="Sync generated TS types and build frontend assets.",
+    help=(
+        "Sync generated TypeScript types, install missing web dependencies if needed, "
+        "and build production frontend assets via Litestar Vite."
+    ),
+)
+@click.option(
+    "--asset-url",
+    "asset_url",
+    default=None,
+    help="Override public static asset URL prefix (defaults to ASSET_URL or /static/).",
+)
+@_common_options
+@click.pass_context
+def build_web_cmd(ctx: click.Context, asset_url: str | None) -> None:
+    options = _init_options(ctx)
+    reporter = _StageReporter(options)
+    with _guarded(options, reporter):
+        reporter.on_stage(1, 1, "Building web assets")
+        result = run_web_build(
+            WebBuildOptions(
+                asset_url=asset_url,
+                quiet=options.quiet,
+                verbose=options.verbose,
+                capture_output=options.as_json,
+            )
+        )
+    reporter.finish(ok=True)
+    if options.as_json:
+        _echo_json(
+            {
+                "ok": True,
+                "assets_dir": result.assets_dir,
+                "manifest_path": result.manifest_path,
+                "types_path": result.types_path,
+                "types_updated": result.types_updated,
+                "installed_deps": result.installed_deps,
+                "entry_count": result.entry_count,
+                "asset_count": result.asset_count,
+                "total_size_bytes": result.total_size_bytes,
+            }
+        )
+        return
+    types_state = "updated" if result.types_updated else "unchanged"
+    click.echo(
+        f"Built web assets at {result.assets_dir}\n"
+        f"  manifest: {result.manifest_path} ({result.entry_count} entries)\n"
+        f"  files:    {result.asset_count} ({fmt.format_bytes(result.total_size_bytes)})\n"
+        f"  types:    {types_state}"
+    )
 
 
 @main.command(
-    "inspect",
-    short_help="Inspect and verify a bundle or .tar.zst archive.",
+    "pack",
+    short_help="Pack a compiled bundle directory into a .tar.zst archive.",
     help=(
-        "Inspect and verify a compiled bundle directory or .tar.zst archive. "
-        "BUNDLE defaults to dist/bundle or the HOMODGCAT_BUNDLE environment variable."
+        "Pack a compiled bundle directory into a deterministic .tar.zst archive. "
+        "BUNDLE defaults to dist/bundle or HOMODGCAT_BUNDLE; ARCHIVE defaults to <BUNDLE>.tar.zst."
     ),
 )
 @click.argument(
-    "bundle_path",
+    "bundle_dir",
     metavar="[BUNDLE]",
-    type=_PATH_TYPE,
-    default=Path("dist/bundle"),
+    type=_DIR_PATH_TYPE,
+    default=_DEFAULT_BUNDLE_DIR,
     envvar="HOMODGCAT_BUNDLE",
     required=False,
 )
-@click.option(
-    "--no-verify",
-    is_flag=True,
-    help="Skip data-file SHA-256 verification (manifest_sha256 pin still enforced).",
+@click.argument(
+    "archive_path",
+    metavar="[ARCHIVE]",
+    type=_FILE_PATH_TYPE,
+    default=None,
+    required=False,
 )
-@_MANIFEST_SHA256_OPTION
+@_WORKERS_OPTION
+@click.option(
+    "--level",
+    type=click.IntRange(1, 22),
+    default=9,
+    show_default=True,
+    help="Zstandard compression level.",
+)
+@click.option(
+    "--verify",
+    "verify_checksums",
+    is_flag=True,
+    help="Verify bundle file SHA-256 checksums before packing.",
+)
 @_common_options
 @click.pass_context
-def inspect_cmd(
+def pack_cmd(
     ctx: click.Context,
-    bundle_path: Path,
-    no_verify: bool,
-    expected_manifest_sha256: str | None,
+    bundle_dir: Path,
+    archive_path: Path | None,
+    workers: int | None,
+    level: int,
+    verify_checksums: bool,
 ) -> None:
     options = _init_options(ctx)
-    arc_report: models.ArchiveInspectReport | None = None
-    report: models.BundleInspectReport | None = None
-    with _guarded(options):
-        if bundle_path.is_file():
-            arc_report = archive.inspect_archive(
-                bundle_path,
-                verify_checksums=not no_verify,
-                expected_manifest_sha256=expected_manifest_sha256,
-            )
-        else:
-            report = manifest.inspect_bundle(
-                bundle_path,
-                verify_checksums=not no_verify,
-                expected_manifest_sha256=expected_manifest_sha256,
-            )
-    if arc_report is not None:
-        ok = arc_report.checksums_ok is not False
-        if options.as_json:
-            _echo_json(
-                {
-                    "ok": ok,
-                    "archive_path": arc_report.archive_path,
-                    "manifest": _serialize_manifest(arc_report.manifest, verbose=options.verbose),
-                    "manifest_sha256": arc_report.manifest_sha256,
-                    "archive_size_bytes": arc_report.archive_size_bytes,
-                    "checksums_ok": arc_report.checksums_ok,
-                    "checksum_errors": arc_report.checksum_errors,
-                }
-            )
-        else:
-            bundle_manifest = arc_report.manifest
-            checksum_status = (
-                "skipped"
-                if arc_report.checksums_ok is None
-                else f"OK ({len(bundle_manifest.sha256)} files verified)"
-                if arc_report.checksums_ok
-                else "FAILED"
-            )
-            lines = [
-                f"Archive: {arc_report.archive_path}",
-                f"  manifest_sha256: {arc_report.manifest_sha256}",
-                f"  built_at_utc:    {bundle_manifest.built_at_utc}",
-                (
-                    f"  versions:        "
-                    f"(latest_rel={bundle_manifest.latest_rel or '-'}, "
-                    f"previous_rel={bundle_manifest.previous_rel or '-'}, "
-                    f"latest_beta={bundle_manifest.latest_beta or '-'}, "
-                    f"previous_beta_base={bundle_manifest.previous_beta_base or '-'})"
-                ),
-                *_format_effective_latest(bundle_manifest),
-                f"  size:            {_format_bytes(arc_report.archive_size_bytes)}",
-                f"  checksums:       {checksum_status}",
-                *(f"    - {error}" for error in arc_report.checksum_errors),
-            ]
-            click.echo("\n".join(lines))
-        if not ok:
-            raise click.exceptions.Exit(1)
-        return
-    assert report is not None
-    ok = report.checksums_ok is not False
+    resolved_bundle = bundle_dir.resolve()
+    target_archive = (
+        resolved_bundle.parent / f"{resolved_bundle.name}.tar.zst"
+        if archive_path is None
+        else archive_path.resolve()
+    )
+    reporter = _StageReporter(options)
+    with _guarded(options, reporter):
+        reporter.on_stage(1, 1, "Packing .tar.zst archive")
+        packed_path = archive.pack_bundle(
+            resolved_bundle,
+            target_archive,
+            level=level,
+            nb_workers=workers,
+            verify_checksums=verify_checksums,
+        )
+        bundle_manifest, manifest_sha256 = manifest.read_manifest_with_sha256(resolved_bundle)
+        archive_size = packed_path.stat().st_size
+        schema_files = manifest.manifest_schema_files(bundle_manifest)
+        pin_status, pinned_sha256 = _evaluate_pin_status(manifest_sha256)
+    reporter.finish(ok=True)
     if options.as_json:
-        inspect_payload: dict[str, object] = {
-            "ok": ok,
-            "bundle_dir": report.bundle_dir,
-            "manifest": _serialize_manifest(report.manifest, verbose=options.verbose),
-            "manifest_sha256": report.manifest_sha256,
-            "counts": report.counts,
-            "total_size_bytes": report.total_size_bytes,
-            "sqlite_size_bytes": report.sqlite_size_bytes,
-            "tantivy_chs_size_bytes": report.tantivy_chs_size_bytes,
-            "tantivy_en_size_bytes": report.tantivy_en_size_bytes,
-            "checksums_ok": report.checksums_ok,
-            "checksum_errors": report.checksum_errors,
-        }
-        if options.verbose:
-            inspect_payload["versions"] = report.versions
-        _echo_json(inspect_payload)
-    else:
-        bundle_manifest = report.manifest
-        counts = report.counts
-        checksum_status = (
-            "skipped"
-            if report.checksums_ok is None
-            else f"OK ({len(bundle_manifest.sha256)} files verified)"
-            if report.checksums_ok
-            else "FAILED"
+        _echo_json(
+            {
+                "ok": True,
+                "bundle_dir": str(resolved_bundle),
+                "archive_path": str(packed_path),
+                "archive_size_bytes": archive_size,
+                "manifest_sha256": manifest_sha256,
+                "pin_status": pin_status,
+                "pinned_sha256": pinned_sha256,
+                "file_count": len(bundle_manifest.sha256),
+                "schema_files": schema_files,
+            }
         )
-        lines = [
-            f"Bundle: {report.bundle_dir}",
-            f"  manifest_sha256: {report.manifest_sha256}",
-            f"  built_at_utc:    {bundle_manifest.built_at_utc}",
-            (
-                f"  versions:        {f'{counts.versions} ' if counts is not None else ''}"
-                f"(latest_rel={bundle_manifest.latest_rel or '-'}, "
-                f"previous_rel={bundle_manifest.previous_rel or '-'}, "
-                f"latest_beta={bundle_manifest.latest_beta or '-'}, "
-                f"previous_beta_base={bundle_manifest.previous_beta_base or '-'})"
-            ),
-            *_format_effective_latest(bundle_manifest),
-        ]
-        if counts is not None:
-            locale_summary = _format_counts(counts.distinct_texts_by_locale)
-            lines.append(
-                f"  counts:          distinct_texts={counts.distinct_texts:,}"
-                f"{f' ({locale_summary})' if locale_summary else ''}, "
-                f"text_records={counts.text_records:,}, "
-                f"readable_titles={counts.readable_titles:,}, "
-                f"excel_files={counts.excel_files:,}, "
-                f"text_excel_refs={counts.text_excel_refs:,}"
-            )
-            flat_changelog: dict[str, dict[str, dict[str, int]]] = {}
-            for channel, by_locale in counts.changelog.items():
-                for locale, by_source in by_locale.items():
-                    totals: dict[str, int] = {}
-                    for by_kind in by_source.values():
-                        for change_kind, pair_counts in by_kind.items():
-                            totals[change_kind] = totals.get(change_kind, 0) + pair_counts.keys
-                    flat_changelog.setdefault(channel, {})[locale] = totals
-            if changelog_parts := _format_nested_counts(flat_changelog):
-                lines.append(f"  changelog:       {' | '.join(changelog_parts)}")
-            if counts.excel_changelogs and (
-                excel_parts := _format_nested_counts(counts.excel_changelogs)
-            ):
-                lines.append(f"  excel_changelogs: {' | '.join(excel_parts)}")
-            lines.extend(_format_dialogue_counts(counts.dialogue, detailed=True))
-        lines.append(
-            f"  sizes:           total={_format_bytes(report.total_size_bytes)} "
-            f"(sqlite={_format_bytes(report.sqlite_size_bytes)}, "
-            f"tantivy_chs={_format_bytes(report.tantivy_chs_size_bytes)}, "
-            f"tantivy_en={_format_bytes(report.tantivy_en_size_bytes)})"
-        )
-        lines.append(f"  checksums:       {checksum_status}")
-        lines.extend(f"    - {error}" for error in report.checksum_errors)
-        click.echo("\n".join(lines))
-    if not ok:
-        raise click.exceptions.Exit(1)
+        return
+    click.echo(
+        f"Packed archive at {packed_path}\n"
+        f"  bundle:          {resolved_bundle}\n"
+        f"  manifest_sha256: {manifest_sha256} (pin: {pin_status})\n"
+        f"  size:            {fmt.format_bytes(archive_size)} ({len(bundle_manifest.sha256)} files)"
+    )
 
 
 @main.command(
     "unpack",
     short_help="Unpack and verify a .tar.zst bundle archive.",
     help=(
-        "Unpack a .tar.zst bundle archive into DEST and verify its manifest "
-        "and file SHA-256 checksums."
+        "Unpack a .tar.zst bundle archive into DEST (defaults to dist/bundle), "
+        "verifying config/manifest.sha256 (unless --no-pin) and file SHA-256 checksums."
     ),
 )
 @click.argument("archive_path", metavar="ARCHIVE", type=_FILE_PATH_TYPE)
-@click.argument("target_dir", metavar="DEST", type=_DIR_PATH_TYPE)
+@click.argument(
+    "target_dir",
+    metavar="[DEST]",
+    type=_DIR_PATH_TYPE,
+    default=_DEFAULT_BUNDLE_DIR,
+    required=False,
+)
 @click.option("--overwrite", is_flag=True, help="Replace DEST if it already exists.")
+@click.option(
+    "--no-pin",
+    "no_pin",
+    is_flag=True,
+    help="Skip config/manifest.sha256 pin verification.",
+)
 @_MANIFEST_SHA256_OPTION
 @_common_options
 @click.pass_context
@@ -794,26 +855,31 @@ def unpack_cmd(
     archive_path: Path,
     target_dir: Path,
     overwrite: bool,
+    no_pin: bool,
     expected_manifest_sha256: str | None,
 ) -> None:
     options = _init_options(ctx)
     reporter = _StageReporter(options)
     with _guarded(options, reporter):
+        effective_pin = _resolve_default_pin(
+            ctx, no_pin=no_pin, expected_manifest_sha256=expected_manifest_sha256
+        )
         reporter.on_stage(1, 1, "Unpacking and verifying archive")
         extracted_dir = archive.unpack_bundle(
             archive_path,
             target_dir,
             overwrite=overwrite,
-            expected_manifest_sha256=expected_manifest_sha256,
+            expected_manifest_sha256=effective_pin,
         )
         report = manifest.inspect_bundle(
             extracted_dir,
             verify_checksums=False,
             include_counts=False,
-            expected_manifest_sha256=expected_manifest_sha256,
+            expected_manifest_sha256=effective_pin,
         )
     reporter.finish(ok=True)
     bundle_manifest = report.manifest
+    pin_enforced = effective_pin is not None
     if options.as_json:
         _echo_json(
             {
@@ -821,17 +887,20 @@ def unpack_cmd(
                 "archive_path": str(archive_path.resolve()),
                 "target_dir": str(extracted_dir),
                 "manifest_sha256": report.manifest_sha256,
+                "pin_enforced": pin_enforced,
                 "latest_rel": bundle_manifest.latest_rel,
                 "latest_beta": bundle_manifest.latest_beta,
+                "schema_files": report.schema_files,
                 "files_verified": len(bundle_manifest.sha256),
                 "total_size_bytes": report.total_size_bytes,
             }
         )
         return
-    formatted_size = _format_bytes(report.total_size_bytes)
+    formatted_size = fmt.format_bytes(report.total_size_bytes)
+    pin_note = "" if pin_enforced else " (unpinned)"
     click.echo(
         f"Unpacked bundle to {extracted_dir}\n"
-        f"  manifest_sha256: {report.manifest_sha256}\n"
+        f"  manifest_sha256: {report.manifest_sha256}{pin_note}\n"
         f"  versions:        latest_rel={bundle_manifest.latest_rel or '-'}, "
         f"latest_beta={bundle_manifest.latest_beta or '-'}\n"
         f"  size:            {formatted_size} ({len(bundle_manifest.sha256)} files verified)"
@@ -839,18 +908,334 @@ def unpack_cmd(
 
 
 @main.command(
-    "serve",
-    short_help="Start the Litestar + Granian web server.",
+    "fetch",
+    short_help="Download, verify, and unpack the official pre-built bundle.",
     help=(
-        "Start the Litestar + Granian web server for a compiled bundle. "
-        "BUNDLE defaults to dist/bundle or the HOMODGCAT_BUNDLE environment variable."
+        "Download the official .tar.zst bundle, verify config/manifest.sha256 "
+        "(unless --no-pin) and file SHA-256 checksums, and unpack into DEST "
+        "(defaults to dist/bundle). Skips downloading if DEST already matches the pin."
+    ),
+)
+@click.argument(
+    "target_dir",
+    metavar="[DEST]",
+    type=_DIR_PATH_TYPE,
+    default=_DEFAULT_BUNDLE_DIR,
+    required=False,
+)
+@click.option(
+    "--url",
+    "bundle_url",
+    default=models.DEFAULT_BUNDLE_URL,
+    show_default=True,
+    envvar="HOMODGCAT_BUNDLE_URL",
+    show_envvar=True,
+    help="Bundle archive download URL.",
+)
+@click.option("--overwrite", is_flag=True, help="Replace DEST if it contains a different bundle.")
+@click.option("--force", is_flag=True, help="Re-download even if DEST already matches the pin.")
+@click.option(
+    "--keep-archive",
+    "keep_archive_path",
+    type=_FILE_PATH_TYPE,
+    default=None,
+    help="Save the verified .tar.zst archive to this path after unpacking.",
+)
+@click.option(
+    "--no-pin",
+    "no_pin",
+    is_flag=True,
+    help="Skip config/manifest.sha256 pin verification.",
+)
+@_MANIFEST_SHA256_OPTION
+@_common_options
+@click.pass_context
+def fetch_cmd(
+    ctx: click.Context,
+    target_dir: Path,
+    bundle_url: str,
+    overwrite: bool,
+    force: bool,
+    keep_archive_path: Path | None,
+    no_pin: bool,
+    expected_manifest_sha256: str | None,
+) -> None:
+    options = _init_options(ctx)
+    reporter = _StageReporter(options)
+    progress = _DownloadProgressReporter(options)
+    with _guarded(options, reporter):
+        effective_pin = _resolve_default_pin(
+            ctx, no_pin=no_pin, expected_manifest_sha256=expected_manifest_sha256
+        )
+        result = fetch.fetch_bundle(
+            target_dir,
+            url=bundle_url,
+            expected_manifest_sha256=effective_pin,
+            overwrite=overwrite,
+            force=force,
+            keep_archive_path=keep_archive_path,
+            on_download_start=lambda: reporter.on_stage(1, 1, f"Fetching bundle from {bundle_url}"),
+            on_progress=progress.on_progress,
+        )
+    reporter.finish(ok=True)
+    pin_enforced = effective_pin is not None
+    if options.as_json:
+        _echo_json(
+            {
+                "ok": True,
+                "url": result.url,
+                "target_dir": result.target_dir,
+                "manifest_sha256": result.manifest_sha256,
+                "pin_enforced": pin_enforced,
+                "latest_rel": result.latest_rel,
+                "latest_beta": result.latest_beta,
+                "schema_files": result.schema_files,
+                "files_verified": result.files_verified,
+                "total_size_bytes": result.total_size_bytes,
+                "downloaded": result.downloaded,
+                "archive_path": result.archive_path,
+                "archive_size_bytes": result.archive_size_bytes,
+            }
+        )
+        return
+    header = "Fetched bundle to" if result.downloaded else "Bundle already up to date at"
+    pin_note = "" if pin_enforced else " (unpinned)"
+    lines = [
+        f"{header} {result.target_dir}",
+        f"  manifest_sha256: {result.manifest_sha256}{pin_note}",
+        (
+            f"  versions:        latest_rel={result.latest_rel or '-'}, "
+            f"latest_beta={result.latest_beta or '-'}"
+        ),
+        (
+            f"  size:            {fmt.format_bytes(result.total_size_bytes)} "
+            f"({result.files_verified} files verified)"
+        ),
+    ]
+    if result.archive_path is not None and result.archive_size_bytes is not None:
+        arc_size = fmt.format_bytes(result.archive_size_bytes)
+        lines.append(f"  archive:         {result.archive_path} ({arc_size})")
+    click.echo("\n".join(lines))
+
+
+@main.command(
+    "inspect",
+    short_help="Inspect and verify a bundle directory or .tar.zst archive.",
+    help=(
+        "Inspect and verify a compiled bundle directory or .tar.zst archive. "
+        "BUNDLE defaults to dist/bundle or HOMODGCAT_BUNDLE. Reports pin status against "
+        "config/manifest.sha256 and enforces it when --pin or --manifest-sha256 is set."
+    ),
+)
+@click.argument(
+    "bundle_path",
+    metavar="[BUNDLE]",
+    type=_PATH_TYPE,
+    default=_DEFAULT_BUNDLE_DIR,
+    envvar="HOMODGCAT_BUNDLE",
+    required=False,
+)
+@click.option(
+    "--no-verify",
+    is_flag=True,
+    help="Skip data-file SHA-256 verification (manifest pin still enforced if requested).",
+)
+@click.option(
+    "--pin",
+    "require_pin",
+    is_flag=True,
+    help="Require manifest SHA-256 to match config/manifest.sha256.",
+)
+@_MANIFEST_SHA256_OPTION
+@_common_options
+@click.pass_context
+def inspect_cmd(
+    ctx: click.Context,
+    bundle_path: Path,
+    no_verify: bool,
+    require_pin: bool,
+    expected_manifest_sha256: str | None,
+) -> None:
+    options = _init_options(ctx)
+    arc_report: models.ArchiveInspectReport | None = None
+    report: models.BundleInspectReport | None = None
+    pin_status: fmt.PinStatus = "unpinned"
+    pinned_sha256: str | None = None
+    with _guarded(options):
+        effective_pin = _resolve_opt_in_pin(
+            ctx,
+            require_pin=require_pin,
+            expected_manifest_sha256=expected_manifest_sha256,
+            allow_env_override=False,
+        )
+        if not bundle_path.exists():
+            raise FileNotFoundError(f"Bundle or archive not found: {bundle_path}")
+        if bundle_path.is_file():
+            arc_report = archive.inspect_archive(
+                bundle_path,
+                verify_checksums=not no_verify,
+                expected_manifest_sha256=effective_pin,
+            )
+            pin_status, pinned_sha256 = _evaluate_pin_status(arc_report.manifest_sha256)
+        else:
+            report = manifest.inspect_bundle(
+                bundle_path,
+                verify_checksums=not no_verify,
+                expected_manifest_sha256=effective_pin,
+            )
+            pin_status, pinned_sha256 = _evaluate_pin_status(report.manifest_sha256)
+    if arc_report is not None:
+        ok = arc_report.checksums_ok is not False
+        if options.as_json:
+            _echo_json(
+                fmt.serialize_archive_report(
+                    arc_report,
+                    ok=ok,
+                    pin_status=pin_status,
+                    pinned_sha256=pinned_sha256,
+                    verbose=options.verbose,
+                )
+            )
+        else:
+            click.echo(fmt.format_archive_report(arc_report, pin_status=pin_status))
+        if not ok:
+            raise click.exceptions.Exit(1)
+        return
+    assert report is not None
+    ok = report.checksums_ok is not False
+    if options.as_json:
+        _echo_json(
+            fmt.serialize_bundle_report(
+                report,
+                ok=ok,
+                pin_status=pin_status,
+                pinned_sha256=pinned_sha256,
+                include_checksums=True,
+                verbose=options.verbose,
+            )
+        )
+    else:
+        click.echo(
+            fmt.format_bundle_report(
+                report,
+                header="Bundle",
+                pin_status=pin_status,
+                include_checksums=True,
+                verbose=options.verbose,
+            )
+        )
+    if not ok:
+        raise click.exceptions.Exit(1)
+
+
+@main.command(
+    "pin",
+    short_help="Write config/manifest.sha256 from a bundle or archive.",
+    help=(
+        "Compute the SHA-256 digest of manifest.json from a compiled bundle directory or "
+        ".tar.zst archive and write it atomically to config/manifest.sha256. "
+        "BUNDLE defaults to dist/bundle or HOMODGCAT_BUNDLE."
+    ),
+)
+@click.argument(
+    "bundle_path",
+    metavar="[BUNDLE]",
+    type=_PATH_TYPE,
+    default=_DEFAULT_BUNDLE_DIR,
+    envvar="HOMODGCAT_BUNDLE",
+    required=False,
+)
+@click.option(
+    "-o",
+    "--out",
+    "pin_out_path",
+    type=_FILE_PATH_TYPE,
+    default=None,
+    help="Pin file path to write (defaults to config/manifest.sha256).",
+)
+@click.option(
+    "--verify",
+    "verify_checksums",
+    is_flag=True,
+    help="Verify bundle file SHA-256 checksums before writing the pin.",
+)
+@_common_options
+@click.pass_context
+def pin_cmd(
+    ctx: click.Context,
+    bundle_path: Path,
+    pin_out_path: Path | None,
+    verify_checksums: bool,
+) -> None:
+    options = _init_options(ctx)
+    resolved_target = bundle_path.resolve()
+    resolved_pin = (
+        _default_pin_out_path().resolve() if pin_out_path is None else pin_out_path.resolve()
+    )
+    with _guarded(options):
+        if not resolved_target.exists():
+            raise FileNotFoundError(f"Bundle or archive not found: {resolved_target}")
+        if resolved_target.is_file():
+            arc_report = archive.inspect_archive(
+                resolved_target,
+                verify_checksums=verify_checksums,
+            )
+            if arc_report.checksums_ok is False:
+                err_text = "; ".join(arc_report.checksum_errors[:5])
+                raise ValueError(f"Bundle checksum verification failed: {err_text}")
+            manifest_sha256 = arc_report.manifest_sha256
+        else:
+            bundle_report = manifest.inspect_bundle(
+                resolved_target,
+                verify_checksums=verify_checksums,
+                include_counts=False,
+            )
+            if bundle_report.checksums_ok is False:
+                err_text = "; ".join(bundle_report.checksum_errors[:5])
+                raise ValueError(f"Bundle checksum verification failed: {err_text}")
+            manifest_sha256 = bundle_report.manifest_sha256
+        previous_sha256: str | None = None
+        if resolved_pin.is_file():
+            try:
+                previous_sha256 = load_manifest_pin(resolved_pin)
+            except ConfigError:
+                previous_sha256 = None
+        write_manifest_pin(manifest_sha256, resolved_pin)
+        changed = previous_sha256 != manifest_sha256
+    if options.as_json:
+        _echo_json(
+            {
+                "ok": True,
+                "source": str(resolved_target),
+                "pin_path": str(resolved_pin),
+                "manifest_sha256": manifest_sha256,
+                "previous_sha256": previous_sha256,
+                "changed": changed,
+            }
+        )
+        return
+    status = "updated" if changed else "unchanged"
+    click.echo(
+        f"Pinned {resolved_pin} ({status})\n"
+        f"  source:          {resolved_target}\n"
+        f"  manifest_sha256: {manifest_sha256}"
+    )
+
+
+@main.command(
+    "serve",
+    short_help="Start the production/built-assets web server.",
+    help=(
+        "Start the Litestar + Granian web server for a compiled bundle and built web assets. "
+        "BUNDLE defaults to dist/bundle or HOMODGCAT_BUNDLE. Pass --pin to enforce "
+        "config/manifest.sha256 (recommended for production)."
     ),
 )
 @click.argument(
     "bundle_dir",
     metavar="[BUNDLE]",
     type=_DIR_PATH_TYPE,
-    default=Path("dist/bundle"),
+    default=_DEFAULT_BUNDLE_DIR,
     envvar="HOMODGCAT_BUNDLE",
     required=False,
 )
@@ -883,25 +1268,18 @@ def unpack_cmd(
     help="Number of Granian worker processes.",
 )
 @click.option(
-    "--dev",
+    "--pin",
+    "require_pin",
     is_flag=True,
-    help="Run with Vite HMR dev server, auto-reload, and human-readable logs.",
-)
-@click.option(
-    "--reload/--no-reload",
-    "reload",
-    default=None,
-    help="Override auto-reload (defaults to enabled with --dev).",
-)
-@click.option(
-    "--no-pin",
-    "allow_unpinned",
-    is_flag=True,
-    help="Bypass config/manifest.sha256 and HOMODGCAT_MANIFEST_SHA256 pin checks in non-dev mode.",
+    envvar="HOMODGCAT_REQUIRE_PIN",
+    show_envvar=True,
+    help="Require bundle manifest SHA-256 to match config/manifest.sha256.",
 )
 @click.option(
     "--verify-checksums",
     is_flag=True,
+    envvar="HOMODGCAT_VERIFY_CHECKSUMS",
+    show_envvar=True,
     help="Verify bundle file SHA-256 checksums on startup.",
 )
 @_MANIFEST_SHA256_OPTION
@@ -913,29 +1291,20 @@ def serve_cmd(
     host: str,
     port: int,
     workers: int,
-    dev: bool,
-    reload: bool | None,
-    allow_unpinned: bool,
+    require_pin: bool,
     verify_checksums: bool,
     expected_manifest_sha256: str | None,
 ) -> None:
     options = _init_options(ctx)
-    pin_source = ctx.get_parameter_source("expected_manifest_sha256")
-    if allow_unpinned:
-        if expected_manifest_sha256 is not None and pin_source == ParameterSource.COMMANDLINE:
-            raise click.UsageError(
-                "Options --no-pin and --manifest-sha256 are mutually exclusive.", ctx=ctx
-            )
-        expected_manifest_sha256 = None
     resolved_bundle = bundle_dir.resolve()
     log_level = "DEBUG" if options.verbose else "ERROR" if options.quiet else None
     log_json = True if options.as_json else None
     with _guarded(options):
-        effective_pin = resolve_manifest_pin(
-            default_project_root(),
-            explicit_sha256=expected_manifest_sha256,
-            dev_mode=dev,
-            allow_unpinned=allow_unpinned,
+        effective_pin = _resolve_opt_in_pin(
+            ctx,
+            require_pin=require_pin,
+            expected_manifest_sha256=expected_manifest_sha256,
+            allow_env_override=True,
         )
         manifest.read_manifest_with_sha256(
             resolved_bundle,
@@ -947,10 +1316,102 @@ def serve_cmd(
                 host=host,
                 port=port,
                 workers=workers,
-                dev=dev,
-                reload=reload,
                 manifest_sha256=effective_pin,
-                allow_unpinned=allow_unpinned,
+                require_pin=require_pin,
+                verify_checksums=verify_checksums,
+                log_level=log_level,
+                log_json=log_json,
+            )
+        )
+
+
+@main.command(
+    "dev",
+    short_help="Start the local dev server (Vite HMR + Python reload).",
+    help=(
+        "Start the single-worker development server with Vite HMR and scoped Python auto-reload. "
+        "BUNDLE defaults to dist/bundle or HOMODGCAT_BUNDLE. Automatically syncs generated "
+        "TypeScript types and installs missing web/node_modules."
+    ),
+)
+@click.argument(
+    "bundle_dir",
+    metavar="[BUNDLE]",
+    type=_DIR_PATH_TYPE,
+    default=_DEFAULT_BUNDLE_DIR,
+    envvar="HOMODGCAT_BUNDLE",
+    required=False,
+)
+@click.option(
+    "--host",
+    default="127.0.0.1",
+    show_default=True,
+    envvar="HOMODGCAT_HOST",
+    show_envvar=True,
+    help="Bind address.",
+)
+@click.option(
+    "-p",
+    "--port",
+    type=click.IntRange(1, 65535),
+    default=8000,
+    show_default=True,
+    envvar="HOMODGCAT_PORT",
+    show_envvar=True,
+    help="Bind port.",
+)
+@click.option(
+    "--vite-port",
+    type=click.IntRange(1, 65535),
+    default=None,
+    envvar="VITE_PORT",
+    show_envvar=True,
+    help="Vite HMR dev server port (defaults to auto-selected free port).",
+)
+@click.option(
+    "--reload/--no-reload",
+    "reload",
+    default=True,
+    show_default=True,
+    help="Auto-reload Python backend on changes under src/homodgcat and web/templates.",
+)
+@click.option(
+    "--verify-checksums",
+    is_flag=True,
+    envvar="HOMODGCAT_VERIFY_CHECKSUMS",
+    show_envvar=True,
+    help="Verify bundle file SHA-256 checksums on startup.",
+)
+@_MANIFEST_SHA256_OPTION
+@_common_options(json_help="Output structured JSON for startup errors and server logs.")
+@click.pass_context
+def dev_cmd(
+    ctx: click.Context,
+    bundle_dir: Path,
+    host: str,
+    port: int,
+    vite_port: int | None,
+    reload: bool,
+    verify_checksums: bool,
+    expected_manifest_sha256: str | None,
+) -> None:
+    options = _init_options(ctx)
+    resolved_bundle = bundle_dir.resolve()
+    log_level = "DEBUG" if options.verbose else "ERROR" if options.quiet else None
+    log_json = True if options.as_json else None
+    with _guarded(options):
+        manifest.read_manifest_with_sha256(
+            resolved_bundle,
+            expected_manifest_sha256=expected_manifest_sha256,
+        )
+        run_dev_server(
+            DevOptions(
+                bundle_dir=resolved_bundle,
+                host=host,
+                port=port,
+                vite_port=vite_port,
+                reload=reload,
+                manifest_sha256=expected_manifest_sha256,
                 verify_checksums=verify_checksums,
                 log_level=log_level,
                 log_json=log_json,

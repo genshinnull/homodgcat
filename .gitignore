@@ -25,7 +25,6 @@ dist/
 # Frontend dependencies & build outputs
 web/node_modules/
 web/dist/
+web/src/generated/
 web/.svelte-check/
 web/.litestar.json
-web/hot
-web/hot.hmr

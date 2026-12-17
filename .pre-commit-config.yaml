@@ -39,7 +39,7 @@ repos:
         name: svelte-check
         entry: pnpm --dir web run check
         language: system
-        files: ^web/
+        files: ^(web/|src/homodgcat/(web/(models|typegen)|query/models)\.py$)
         pass_filenames: false
       - id: vitest
         name: vitest

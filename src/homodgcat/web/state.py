@@ -17,6 +17,7 @@ from homodgcat.query import BundleSearcher
 from homodgcat.web.cache import QueryCache
 from homodgcat.web.models import ArchiveStats, BundleInfo, PatchSummary, VersionOption
 from homodgcat.web.settings import WebSettings
+from homodgcat.web.typegen import sync_typescript_types
 
 RUNTIME_STATE_KEY = "web_runtime"
 
@@ -153,9 +154,16 @@ def _open_runtime(settings: WebSettings) -> WebRuntime:
 
 def build_runtime_lifespan(
     settings: WebSettings,
+    *,
+    sync_types: bool = False,
 ) -> Callable[[Litestar], AbstractAsyncContextManager[None]]:
     @asynccontextmanager
     async def _lifespan(app: Litestar) -> AsyncGenerator[None]:
+        if sync_types and (settings.web_root / "src").is_dir():
+            await anyio.to_thread.run_sync(
+                sync_typescript_types,
+                settings.web_root / "src" / "generated" / "types.ts",
+            )
         runtime = await anyio.to_thread.run_sync(_open_runtime, settings)
         app.state[RUNTIME_STATE_KEY] = runtime
         try:
