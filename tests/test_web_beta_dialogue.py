@@ -1012,6 +1012,11 @@ def test_generated_typescript_types_match_web_models(tmp_path: Path) -> None:
     assert actual == expected
     assert "has_rel_dialogue: boolean;" in actual
     assert "has_beta_dialogue: boolean;" in actual
+    assert "redacted_talk_count?: number;" in actual
+    assert "secondary_speaker_name?: string | null;" in actual
+    assert "export interface RedactedTalksPageResponse" in actual
+    assert "redacted_page?: RedactedTalksPageResponse | null;" in actual
+    assert 'view?: "conversations" | "redacted";' in actual
 
 
 def test_channel_codec_and_bundle_info_helpers() -> None:
@@ -1045,6 +1050,17 @@ def test_channel_codec_and_bundle_info_helpers() -> None:
     )
     assert coll_err is None
     assert coll_state.channel == "BETA"
+    assert coll_state.view == "conversations"
+    coll_redacted, coll_redacted_err = decode_dialogue_collection(
+        {"channel": "BETA", "view": "REDACTED"}, limits=limits, has_beta=True, has_rel=True
+    )
+    assert coll_redacted_err is None
+    assert coll_redacted.view == "redacted"
+    coll_bad_view, coll_bad_view_err = decode_dialogue_collection(
+        {"channel": "BETA", "view": "unknown"}, limits=limits, has_beta=True, has_rel=True
+    )
+    assert coll_bad_view_err is None
+    assert coll_bad_view.view == "conversations"
     cl_state = decode_dialogue_changelog({"channel": "BETA"}, has_beta=True, has_rel=True)
     assert cl_state.channel == "BETA"
 
@@ -1585,12 +1601,29 @@ async def test_degraded_beta_dialogue_bundle_behavior(tmp_path: Path) -> None:
         )
         assert dk_err.status_code == 400
 
-        ac_beta_empty = await client.get(
+        ac_beta_spk_err = await client.get(
             "/_internal/autocomplete/speakers",
             params={"q": "Rel", "channel": "BETA", "locale": "EN"},
         )
-        assert ac_beta_empty.status_code == 200
-        assert ac_beta_empty.json()["items"] == []
+        assert ac_beta_spk_err.status_code == 400
+
+        ac_beta_coll_err = await client.get(
+            "/_internal/autocomplete/collections",
+            params={"q": "Rel", "channel": "BETA", "locale": "EN"},
+        )
+        assert ac_beta_coll_err.status_code == 400
+
+        cs_beta_err = await client.get(
+            "/_internal/dialogue/collection-speakers",
+            params={"collection": "quest:100", "channel": "BETA", "locale": "EN"},
+        )
+        assert cs_beta_err.status_code == 400
+
+        csc_beta_err = await client.get(
+            "/_internal/dialogue/changelog-speaker-collections",
+            params={"speaker": "RelSpeaker", "channel": "BETA", "locale": "EN"},
+        )
+        assert csc_beta_err.status_code == 400
 
 
 @pytest.mark.anyio
@@ -1655,6 +1688,23 @@ async def test_degraded_rel_dialogue_and_no_dialogue_bundles(tmp_path: Path) -> 
         assert txt_beta_ok.json()["props"]["error"] is None
         assert txt_beta_ok.json()["props"]["response"]["total"] == 3
 
+        ac_rel_err = await client.get(
+            "/_internal/autocomplete/speakers",
+            params={"q": "Beta", "channel": "REL", "locale": "EN"},
+        )
+        assert ac_rel_err.status_code == 400
+        ac_rel_coll_err = await client.get(
+            "/_internal/autocomplete/collections",
+            params={"q": "Beta", "channel": "REL", "locale": "EN"},
+        )
+        assert ac_rel_coll_err.status_code == 400
+        ac_beta_ok = await client.get(
+            "/_internal/autocomplete/speakers",
+            params={"q": "Beta", "channel": "BETA", "locale": "EN"},
+        )
+        assert ac_beta_ok.status_code == 200
+        assert [item["name"] for item in ac_beta_ok.json()["items"]] == ["BetaHero"]
+
     no_dlg_dir, _ = _build_fixture_bundle(
         tmp_path / "bundle_no_dlg",
         has_beta=True,
@@ -1691,3 +1741,233 @@ async def test_degraded_rel_dialogue_and_no_dialogue_bundles(tmp_path: Path) -> 
             params={"q": "Rel", "channel": "BETA"},
         )
         assert bad_ac.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_web_redacted_talks_view_quest_search_and_changelog_tag_scoping(
+    tmp_path: Path,
+) -> None:
+    bundle_dir, _ = _build_fixture_bundle(
+        tmp_path / "bundle",
+        has_beta=True,
+        rel_dialogue=True,
+        beta_dialogue=True,
+    )
+    sqlite_path = bundle_dir / SQLITE_FILENAME
+    conn = sqlite3.connect(sqlite_path)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO dialogue_collections VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (
+                "BETA",
+                "reminder",
+                "reminder",
+                None,
+                1000,
+                None,
+                "Reminder",
+                "Reminder",
+                normalize_for_search("Reminder"),
+                normalize_for_search("Reminder"),
+                "",
+                "",
+                0,
+                0,
+                0,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO dialogue_collections VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (
+                "BETA",
+                "quest:300",
+                "quest",
+                "WQ",
+                300,
+                300,
+                "世界任务测试",
+                "Beta World Quest",
+                normalize_for_search("世界任务测试"),
+                normalize_for_search("Beta World Quest"),
+                "",
+                "",
+                0,
+                0,
+                2,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO quests VALUES "
+            "('BETA', 300, 'quest:300', NULL, 0, NULL, 'BetaWorldTag', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO dialogue_changelog_collections VALUES "
+            "('BETA', 'quest:300', 1, 0, 0, 0, 0, 2)"
+        )
+        conn.executemany(
+            "INSERT INTO redacted_talks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, "BETA", "global_dialog", 0, None, "global_dialog", None, 1, 0, 1),
+                (2, "BETA", "global_dialog", 1, None, "global_dialog", None, 1, 0, 1),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO redacted_lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (1, 0, 0, 910001, "rk_1", "", "测试服主角", "BetaHero"),
+                (2, 0, 0, 910002, "rk_2", "", "共享向导", "SharedGuide"),
+            ],
+        )
+        conn.commit()
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        conn.close()
+
+    app = _build_test_app(bundle_dir, tmp_path / "webenv")
+    inertia = {"X-Inertia": "true"}
+
+    async with AsyncTestClient(app=app) as client:
+        conv_view = await client.get(
+            "/dialogue/collections/global_dialog",
+            params={"channel": "BETA", "locale": "EN", "secondary": "CHS"},
+            headers=inertia,
+        )
+        assert conv_view.status_code == 200
+        conv_props = conv_view.json()["props"]
+        assert conv_props["state"]["view"] == "conversations"
+        assert conv_props["detail"]["redacted_talk_count"] == 2
+        assert conv_props["pool_page"]["total_conversations"] == 1
+        assert conv_props["pool_page"]["redacted_talks"] == []
+        assert conv_props["redacted_page"] is None
+
+        redacted_p1 = await client.get(
+            "/dialogue/collections/global_dialog",
+            params={
+                "channel": "BETA",
+                "locale": "EN",
+                "secondary": "CHS",
+                "view": "redacted",
+                "limit": "1",
+                "page": "1",
+            },
+            headers=inertia,
+        )
+        assert redacted_p1.status_code == 200
+        rp1_props = redacted_p1.json()["props"]
+        assert rp1_props["state"]["view"] == "redacted"
+        assert rp1_props["pool_page"] is None
+        assert rp1_props["pool_window"] is None
+        assert rp1_props["redacted_page"]["total_talks"] == 2
+        assert rp1_props["redacted_page"]["offset"] == 0
+        assert len(rp1_props["redacted_page"]["talks"]) == 1
+        line1 = rp1_props["redacted_page"]["talks"][0]["lines"][0]
+        assert line1["speaker_name"] == "BetaHero"
+        assert line1["secondary_speaker_name"] == "测试服主角"
+
+        redacted_p2 = await client.get(
+            "/dialogue/collections/global_dialog",
+            params={
+                "channel": "BETA",
+                "locale": "EN",
+                "secondary": "CHS",
+                "view": "redacted",
+                "limit": "1",
+                "page": "2",
+            },
+            headers=inertia,
+        )
+        assert redacted_p2.status_code == 200
+        rp2_props = redacted_p2.json()["props"]
+        assert rp2_props["redacted_page"]["offset"] == 1
+        line2 = rp2_props["redacted_page"]["talks"][0]["lines"][0]
+        assert line2["speaker_name"] == "SharedGuide"
+        assert line2["secondary_speaker_name"] == "共享向导"
+
+        empty_redacted_pool = await client.get(
+            "/dialogue/collections/reminder",
+            params={"channel": "BETA", "locale": "EN", "view": "redacted"},
+            headers=inertia,
+        )
+        assert empty_redacted_pool.status_code == 200
+        erp_props = empty_redacted_pool.json()["props"]
+        assert erp_props["state"]["view"] == "conversations"
+        assert erp_props["redacted_page"] is None
+        assert erp_props["pool_page"] is not None
+
+        bounded_redacted = await client.get(
+            "/dialogue/collections/quest:200",
+            params={"channel": "BETA", "locale": "EN", "view": "redacted"},
+            headers=inertia,
+        )
+        assert bounded_redacted.status_code == 200
+        br_props = bounded_redacted.json()["props"]
+        assert br_props["state"]["view"] == "conversations"
+        assert br_props["redacted_page"] is None
+        assert br_props["bounded_content"] is not None
+
+        q_prefixed = await client.get(
+            "/dialogue",
+            params={"channel": "BETA", "tab": "quests", "locale": "EN", "q": "quest:200"},
+            headers=inertia,
+        )
+        assert q_prefixed.status_code == 200
+        assert [
+            q["collection_id"] for q in q_prefixed.json()["props"]["quests_page"]["quests"]
+        ] == ["quest:200"]
+
+        q_prefixed_upper = await client.get(
+            "/dialogue",
+            params={"channel": "BETA", "tab": "quests", "locale": "EN", "q": "QUEST:200"},
+            headers=inertia,
+        )
+        assert q_prefixed_upper.status_code == 200
+        assert [
+            q["collection_id"] for q in q_prefixed_upper.json()["props"]["quests_page"]["quests"]
+        ] == ["quest:200"]
+
+        tag_html = await client.get(
+            "/dialogue/tags/BetaMixedTag",
+            params={"channel": "BETA", "locale": "EN"},
+        )
+        assert tag_html.status_code == 200
+        assert "<title>BetaMixedTag — Dialogue — HomoDGCat</title>" in tag_html.text
+
+        q_chapter_num = await client.get(
+            "/dialogue",
+            params={"channel": "BETA", "tab": "quests", "locale": "EN", "q": "Chapter II"},
+            headers=inertia,
+        )
+        assert q_chapter_num.status_code == 200
+        assert [
+            q["collection_id"] for q in q_chapter_num.json()["props"]["quests_page"]["quests"]
+        ] == ["quest:200", "quest:201"]
+
+        cl_all = await client.get(
+            "/changelog/dialogue",
+            params={"channel": "BETA", "locale": "EN"},
+            headers=inertia,
+        )
+        cl_aq = await client.get(
+            "/changelog/dialogue",
+            params={"channel": "BETA", "locale": "EN", "family": "AQ"},
+            headers=inertia,
+        )
+        cl_wq = await client.get(
+            "/changelog/dialogue",
+            params={"channel": "BETA", "locale": "EN", "family": "WQ"},
+            headers=inertia,
+        )
+        assert cl_all.status_code == 200 and cl_aq.status_code == 200 and cl_wq.status_code == 200
+        assert {t["tag"] for t in cl_all.json()["props"]["dialogue_quest_tags"]} == {
+            "BetaMixedTag",
+            "BetaRedactedTag",
+            "BetaWorldTag",
+        }
+        assert {t["tag"] for t in cl_aq.json()["props"]["dialogue_quest_tags"]} == {
+            "BetaMixedTag",
+            "BetaRedactedTag",
+        }
+        assert {t["tag"] for t in cl_wq.json()["props"]["dialogue_quest_tags"]} == {"BetaWorldTag"}

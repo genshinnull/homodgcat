@@ -15,8 +15,8 @@
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
+  import { SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
-  import { Input } from "@/components/ui/input";
   import type {
     BundleInfo,
     SearchResponse,
@@ -237,7 +237,7 @@
       <div
         role="group"
         aria-label={t.search.modeAriaLabel}
-        class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+        class="inline-flex h-8 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
       >
         {#each availableModes as modeOption (modeOption)}
           <button
@@ -245,7 +245,7 @@
             aria-pressed={queryState.mode === modeOption}
             onclick={() => handleModeSwitch(modeOption)}
             class={cn(
-              "inline-flex h-7 items-center rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              "inline-flex h-full items-center rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
               queryState.mode === modeOption
                 ? "bg-primary font-semibold text-primary-foreground"
                 : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -279,13 +279,11 @@
 
         {#if queryState.mode === "fuzzy"}
           <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <Input
-              type="search"
+            <SearchInput
               name="q"
               bind:value={qDraft}
               maxlength={maxQueryChars}
-              enterkeyhint="search"
-              aria-label={t.search.fuzzyInputLabel}
+              ariaLabel={t.search.fuzzyInputLabel}
               placeholder={t.search.fuzzyPlaceholder}
               class="min-w-0 flex-1"
             />
@@ -294,7 +292,7 @@
                 name="op"
                 aria-label={`${t.search.fuzzyOpAnd} / ${t.search.fuzzyOpOr}`}
                 bind:value={opDraft}
-                class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
               >
                 <option value="and">{t.search.fuzzyOpAnd}</option>
                 <option value="or">{t.search.fuzzyOpOr}</option>
@@ -328,13 +326,11 @@
           </div>
         {:else}
           <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <Input
-              type="search"
+            <SearchInput
               name="key"
               bind:value={keyDraft}
               maxlength={maxQueryChars}
-              enterkeyhint="search"
-              aria-label={t.search.keyInputLabel}
+              ariaLabel={t.search.keyInputLabel}
               placeholder={t.search.keyPlaceholder}
               class="min-w-0 flex-1"
             />
@@ -363,7 +359,7 @@
   {#if error !== null}
     <div
       role="alert"
-      class="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+      class="flex items-start gap-2.5 rounded-xl border border-diff-del-border bg-diff-del px-4 py-3 text-sm text-diff-del-foreground"
     >
       <CircleX class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
       <p class="min-w-0 flex-1">{error}</p>
@@ -372,7 +368,7 @@
 
   {#if error === null && response === null && queryState.mode === "key"}
     <div
-      class="flex flex-col items-center justify-center gap-2 rounded-xl border border-border bg-card px-6 py-10 text-center"
+      class="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
     >
       <Hash class="size-6 text-muted-foreground" aria-hidden="true" />
       <p class="max-w-md text-sm text-muted-foreground">{t.search.keyEmptyPrompt}</p>
@@ -394,7 +390,7 @@
 
     {#if shownHits.length === 0}
       <div
-        class="flex flex-col items-center justify-center gap-3 rounded-xl border border-border bg-card px-6 py-10 text-center"
+        class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
       >
         <SearchX class="size-6 text-muted-foreground" aria-hidden="true" />
         <div class="flex flex-col gap-1">

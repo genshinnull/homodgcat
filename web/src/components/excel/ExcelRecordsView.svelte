@@ -3,6 +3,7 @@
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Braces from "@lucide/svelte/icons/braces";
   import Check from "@lucide/svelte/icons/check";
+  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import CircleX from "@lucide/svelte/icons/circle-x";
   import Clock from "@lucide/svelte/icons/clock";
   import Copy from "@lucide/svelte/icons/copy";
@@ -14,6 +15,7 @@
 
   import BilingualText from "@/components/search/BilingualText.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
+  import { SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import { Input } from "@/components/ui/input";
   import type {
@@ -275,24 +277,20 @@
     <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
       <search class="min-w-0 flex-1">
         <form onsubmit={submitFilter} class="flex flex-col gap-2 sm:flex-row sm:items-center">
-          <div class="relative flex min-w-0 flex-1 items-center">
-            <Input
-              type="search"
-              bind:value={filterInput}
-              aria-label={t.excel.file.filterLabel}
-              placeholder={t.excel.file.filterPlaceholderText}
-              enterkeyhint="search"
-              class="min-w-0 flex-1"
-            />
-          </div>
+          <SearchInput
+            bind:value={filterInput}
+            ariaLabel={t.excel.file.filterLabel}
+            placeholder={t.excel.file.filterPlaceholderText}
+            class="min-w-0 flex-1"
+          />
 
           <div class="flex shrink-0 items-center gap-1.5">
-            <Button type="submit" size="sm">
+            <Button type="submit">
               <Search class="size-3.5" aria-hidden="true" />
               <span>{t.excel.file.filterSubmit}</span>
             </Button>
-            {#if isFiltered || filterInput.trim().length > 0}
-              <Button type="button" variant="outline" size="sm" onclick={handleClearFilter}>
+            {#if isFiltered}
+              <Button type="button" variant="outline" onclick={handleClearFilter}>
                 <X class="size-3.5" aria-hidden="true" />
                 <span>{t.excel.file.filterClear}</span>
               </Button>
@@ -311,7 +309,7 @@
           placeholder={t.excel.file.jumpPlaceholderRecords}
           class="w-40"
         />
-        <Button type="submit" variant="outline" size="sm">
+        <Button type="submit" variant="outline">
           <Crosshair class="size-3.5" aria-hidden="true" />
           <span>{t.excel.file.jumpSubmit}</span>
         </Button>
@@ -584,7 +582,9 @@
                       <Link
                         href={buildJsonLineHref(fld.line)}
                         prefetch
-                        class="font-mono text-xs text-muted-foreground transition-colors hover:text-primary hover:underline"
+                        aria-label={`L${fld.line} — ${t.excel.file.tabJson}`}
+                        title={`L${fld.line} — ${t.excel.file.tabJson}`}
+                        class="font-mono text-xs text-muted-foreground transition-colors hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         L{fld.line}
                       </Link>
@@ -704,13 +704,17 @@
                 expandedRawJson = { ...expandedRawJson, [rawKey]: nextOpen };
               }
             }}
-            class="group border-t border-border-subtle bg-surface-subtle/60"
+            class="details-disclosure border-t border-border-subtle bg-surface-subtle/60"
           >
             <summary
-              class="flex cursor-pointer list-none items-center justify-between gap-2 px-4 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+              class="flex cursor-pointer items-center justify-between gap-2 px-4 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
             >
               <span class="inline-flex items-center gap-1.5">
-                <Braces class="size-3.5" aria-hidden="true" />
+                <ChevronRight
+                  class="details-disclosure-chevron size-3.5 shrink-0 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <Braces class="size-3.5 shrink-0" aria-hidden="true" />
                 <span>
                   {#if (rec.other_field_count ?? 0) > 0}
                     {formatMessage(t.excel.file.rawJsonToggle, {

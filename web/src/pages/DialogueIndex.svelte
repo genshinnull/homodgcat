@@ -9,14 +9,22 @@
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import Search from "@lucide/svelte/icons/search";
   import Tag from "@lucide/svelte/icons/tag";
-  import X from "@lucide/svelte/icons/x";
+  import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
   import DialogueQuickJump from "@/components/dialogue/DialogueQuickJump.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
+  import { LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type { DialogueIndexPageProps, DialogueIndexQueryState } from "@/generated/types";
+  import {
+    countDialogueChanges,
+    matchesActivityQuery,
+    matchesAnecdoteQuery,
+    matchesChapterQuery,
+    prepareFilterQuery,
+  } from "@/lib/dialogue-filter.ts";
   import {
     buildDialogueActivityUrl,
     buildDialogueChapterUrl,
@@ -47,6 +55,7 @@
     "CHAPTER_STYLE_TYPE_COOP_QUEST",
     "CHAPTER_STYLE_TYPE_TRIBAL",
   ];
+  const URL_SYNC_DEBOUNCE_MS = 250;
 
   let {
     bundle,
@@ -79,6 +88,8 @@
   let selectedStyle = $derived<string | null>(queryState.chapter_style);
   let questSearchInput = $derived(queryState.q);
 
+  let urlSyncTimer: ReturnType<typeof setTimeout> | null = null;
+
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
   const dataLang = $derived(queryState.locale === "CHS" ? "zh-Hans" : "en");
@@ -86,27 +97,27 @@
   const toVersion = $derived(
     queryState.channel === "BETA" ? bundle.latest_beta : bundle.latest_rel,
   );
-  const tabChangedCount = $derived(filter_counts?.changed ?? 0);
-  const tabNewCount = $derived(filter_counts?.new ?? 0);
-  const effectiveChange = $derived.by<DialogueChangeFilter>(() => {
-    if (queryState.tab === "quests") {
-      return queryState.change ?? "all";
-    }
-    if (selectedChange === "changed" && (toVersion === null || tabChangedCount === 0)) {
-      return "all";
-    }
-    if (selectedChange === "new" && (toVersion === null || tabNewCount === 0)) {
-      return "all";
-    }
-    return selectedChange;
-  });
-  const showChangeFilterGroup = $derived(
-    toVersion !== null && (tabChangedCount > 0 || tabNewCount > 0 || effectiveChange !== "all"),
-  );
+  const quickJumpQuestTags = $derived(quest_tags.map((item) => item.tag));
 
   function formatCount(n: number): string {
     return numberFormatter.format(n);
   }
+
+  function clearPendingUrlSync(): void {
+    if (urlSyncTimer !== null) {
+      clearTimeout(urlSyncTimer);
+      urlSyncTimer = null;
+    }
+  }
+
+  const urlSyncCleanupAttachment: Attachment = () => {
+    void queryState.channel;
+    void queryState.tab;
+    void queryState.locale;
+    return () => {
+      clearPendingUrlSync();
+    };
+  };
 
   const aqArcs = $derived.by<readonly string[]>(() => {
     const out: string[] = [];
@@ -118,12 +129,10 @@
     return out;
   });
 
-  const filteredChapters = $derived.by(() => {
-    const q = localFilter.trim().toLowerCase();
+  const preparedLocalFilter = $derived(prepareFilterQuery(localFilter));
+
+  const baseFilteredChapters = $derived.by(() => {
     return chapters.filter((ch) => {
-      if (!matchesDialogueChangeFilter(ch.changelog_status, effectiveChange)) {
-        return false;
-      }
       if (selectedChapterFamily !== null && ch.quest_family !== selectedChapterFamily) {
         return false;
       }
@@ -141,15 +150,59 @@
       ) {
         return false;
       }
-      if (q.length > 0) {
-        const hay = `${ch.num} ${ch.title} ${ch.image_title} ${ch.chapter_id}`.toLowerCase();
-        if (!hay.includes(q)) {
-          return false;
-        }
-      }
-      return true;
+      return matchesChapterQuery(ch, preparedLocalFilter);
     });
   });
+
+  const baseFilteredActivities = $derived(
+    activities.filter((act) => matchesActivityQuery(act, preparedLocalFilter)),
+  );
+
+  const baseFilteredAnecdotes = $derived(
+    anecdotes.filter((item) => matchesAnecdoteQuery(item, preparedLocalFilter)),
+  );
+
+  const activeChangeCounts = $derived.by(() => {
+    if (queryState.tab === "quests") {
+      return {
+        changed: filter_counts?.changed ?? 0,
+        new: filter_counts?.new ?? 0,
+      };
+    }
+    if (queryState.tab === "chapters") {
+      return countDialogueChanges(baseFilteredChapters);
+    }
+    if (queryState.tab === "events") {
+      return countDialogueChanges(baseFilteredActivities);
+    }
+    if (queryState.tab === "anecdotes") {
+      return countDialogueChanges(baseFilteredAnecdotes);
+    }
+    if (queryState.tab === "tags") {
+      return countDialogueChanges(quest_tags);
+    }
+    return countDialogueChanges(pools);
+  });
+  const tabChangedCount = $derived(activeChangeCounts.changed);
+  const tabNewCount = $derived(activeChangeCounts.new);
+  const effectiveChange = $derived.by<DialogueChangeFilter>(() => {
+    if (toVersion === null) {
+      return "all";
+    }
+    if (queryState.tab === "quests") {
+      return queryState.change ?? "all";
+    }
+    return selectedChange;
+  });
+  const showChangeFilterGroup = $derived(
+    toVersion !== null && (tabChangedCount > 0 || tabNewCount > 0 || effectiveChange !== "all"),
+  );
+
+  const filteredChapters = $derived(
+    baseFilteredChapters.filter((ch) =>
+      matchesDialogueChangeFilter(ch.changelog_status, effectiveChange),
+    ),
+  );
 
   const filteredQuestTags = $derived(
     quest_tags.filter((tagItem) =>
@@ -157,39 +210,43 @@
     ),
   );
 
-  const filteredActivities = $derived.by(() => {
-    const q = localFilter.trim().toLowerCase();
-    return activities.filter((act) => {
-      if (!matchesDialogueChangeFilter(act.changelog_status, effectiveChange)) {
-        return false;
-      }
-      if (q.length === 0) {
-        return true;
-      }
-      return (act.title ?? "").toLowerCase().includes(q) || String(act.activity_id).includes(q);
-    });
-  });
+  const filteredActivities = $derived(
+    baseFilteredActivities.filter((act) =>
+      matchesDialogueChangeFilter(act.changelog_status, effectiveChange),
+    ),
+  );
 
-  const filteredAnecdotes = $derived.by(() => {
-    const q = localFilter.trim().toLowerCase();
-    return anecdotes.filter((item) => {
-      if (!matchesDialogueChangeFilter(item.changelog_status, effectiveChange)) {
-        return false;
-      }
-      if (q.length === 0) {
-        return true;
-      }
-      return (
-        (item.title ?? "").toLowerCase().includes(q) ||
-        item.collection_id.toLowerCase().includes(q) ||
-        String(item.source_id ?? "").includes(q)
-      );
-    });
-  });
+  const filteredAnecdotes = $derived(
+    baseFilteredAnecdotes.filter((item) =>
+      matchesDialogueChangeFilter(item.changelog_status, effectiveChange),
+    ),
+  );
 
   const filteredPools = $derived(
     pools.filter((pool) => matchesDialogueChangeFilter(pool.changelog_status, effectiveChange)),
   );
+
+  const hasActiveChapterFilters = $derived(
+    localFilter.trim().length > 0 ||
+      selectedChapterFamily !== null ||
+      selectedArc !== null ||
+      selectedStyle !== null ||
+      effectiveChange !== "all",
+  );
+  const hasActiveQuestFilters = $derived(
+    queryState.q.trim().length > 0 ||
+      questSearchInput.trim().length > 0 ||
+      queryState.quest_family !== null ||
+      effectiveChange !== "all",
+  );
+  const hasActiveTagFilters = $derived(effectiveChange !== "all");
+  const hasActiveEventFilters = $derived(
+    localFilter.trim().length > 0 || effectiveChange !== "all",
+  );
+  const hasActiveAnecdoteFilters = $derived(
+    localFilter.trim().length > 0 || effectiveChange !== "all",
+  );
+  const hasActivePoolFilters = $derived(effectiveChange !== "all");
 
   const tabItems = $derived<
     readonly { readonly id: DialogueTab; readonly label: string; readonly count: number }[]
@@ -209,7 +266,7 @@
   const questRangeText = $derived.by(() => {
     const items = quests_page?.quests ?? [];
     if (quests_page === null || quests_page.total === 0) {
-      return formatMessage(t.dialogue.browse.summaryCount, { count: 0 });
+      return formatMessage(t.dialogue.browse.summaryCount, { count: formatCount(0) });
     }
     const start = quests_page.offset + 1;
     const end = quests_page.offset + items.length;
@@ -243,6 +300,19 @@
     replaceInertiaUrlState(nextUrl, nextState);
   }
 
+  function syncClientTabUrlImmediate(nextChange: DialogueChangeFilter = selectedChange): void {
+    clearPendingUrlSync();
+    syncClientTabUrl(nextChange);
+  }
+
+  function scheduleSyncClientTabUrl(): void {
+    clearPendingUrlSync();
+    urlSyncTimer = setTimeout(() => {
+      urlSyncTimer = null;
+      syncClientTabUrl();
+    }, URL_SYNC_DEBOUNCE_MS);
+  }
+
   function selectChangeFilter(nextChange: DialogueChangeFilter): void {
     if (queryState.tab === "quests") {
       if (nextChange === (queryState.change ?? "all")) {
@@ -252,13 +322,14 @@
       return;
     }
     selectedChange = nextChange;
-    syncClientTabUrl(nextChange);
+    syncClientTabUrlImmediate(nextChange);
   }
 
   function switchChannel(next: Channel): void {
     if (next === queryState.channel) {
       return;
     }
+    clearPendingUrlSync();
     router.get(
       buildDialogueIndexUrl({
         ...queryState,
@@ -270,11 +341,11 @@
         arc: queryState.tab === "chapters" && selectedChapterFamily === "AQ" ? selectedArc : null,
         q:
           queryState.tab === "quests"
-            ? queryState.q
+            ? questSearchInput.trim()
             : queryState.tab === "chapters" ||
                 queryState.tab === "events" ||
                 queryState.tab === "anecdotes"
-              ? localFilter
+              ? localFilter.trim()
               : "",
         change: effectiveChange,
         page: 1,
@@ -286,6 +357,7 @@
     if (next === queryState.locale) {
       return;
     }
+    clearPendingUrlSync();
     router.get(
       buildDialogueIndexUrl({
         ...queryState,
@@ -297,11 +369,11 @@
         arc: null,
         q:
           queryState.tab === "quests"
-            ? queryState.q
+            ? questSearchInput.trim()
             : queryState.tab === "chapters" ||
                 queryState.tab === "events" ||
                 queryState.tab === "anecdotes"
-              ? localFilter
+              ? localFilter.trim()
               : "",
         change: effectiveChange,
         page: 1,
@@ -310,6 +382,7 @@
   }
 
   function navigateQuests(overrides: Partial<DialogueIndexPageProps["state"]>): void {
+    clearPendingUrlSync();
     router.get(
       buildDialogueIndexUrl({
         ...queryState,
@@ -329,6 +402,30 @@
     if (queryState.q.length > 0) {
       navigateQuests({ q: "", page: 1 });
     }
+  }
+
+  function clearChapterFilters(): void {
+    localFilter = "";
+    selectedChapterFamily = null;
+    selectedArc = null;
+    selectedStyle = null;
+    selectedChange = "all";
+    syncClientTabUrlImmediate("all");
+  }
+
+  function clearQuestFilters(): void {
+    questSearchInput = "";
+    navigateQuests({ q: "", quest_family: null, change: "all", page: 1 });
+  }
+
+  function clearClientSearchAndChange(): void {
+    localFilter = "";
+    selectedChange = "all";
+    syncClientTabUrlImmediate("all");
+  }
+
+  function clearChangeOnly(): void {
+    selectChangeFilter("all");
   }
 </script>
 
@@ -353,7 +450,7 @@
         {t.dialogue.browse.filterAll}
       </button>
 
-      {#if toVersion !== null && tabChangedCount > 0}
+      {#if toVersion !== null && (tabChangedCount > 0 || effectiveChange === "changed")}
         <button
           type="button"
           aria-pressed={effectiveChange === "changed"}
@@ -376,7 +473,7 @@
         </button>
       {/if}
 
-      {#if toVersion !== null && tabNewCount > 0}
+      {#if toVersion !== null && (tabNewCount > 0 || effectiveChange === "new")}
         <button
           type="button"
           aria-pressed={effectiveChange === "new"}
@@ -418,6 +515,19 @@
   {/if}
 {/snippet}
 
+{#snippet renderEmptyState(hasActiveFilters: boolean, onClear: () => void)}
+  <div
+    class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+  >
+    <p>{t.dialogue.browse.emptyResults}</p>
+    {#if hasActiveFilters}
+      <Button variant="outline" size="sm" onclick={onClear}>
+        {t.dialogue.browse.clearFilters}
+      </Button>
+    {/if}
+  </div>
+{/snippet}
+
 <svelte:head>
   <title>{t.dialogue.pageTitle} — {t.siteName}</title>
 </svelte:head>
@@ -430,39 +540,30 @@
   requiresDialogue={true}
   onChannelSwitch={switchChannel}
 >
-  <div class="flex flex-col gap-4">
+  <div {@attach urlSyncCleanupAttachment} class="flex flex-col gap-4">
     <div class="flex flex-col gap-3">
-      <div class="flex min-h-8.5 flex-wrap items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold tracking-tight">{t.dialogue.heading}</h1>
+      <div
+        class="flex min-h-8.5 flex-wrap items-center justify-between gap-2.5 sm:flex-nowrap sm:gap-3"
+      >
+        <h1 class="shrink-0 text-xl font-semibold tracking-tight">{t.dialogue.heading}</h1>
 
-        <div
-          role="group"
-          aria-label={t.search.dataLocaleLabel}
-          class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-        >
-          {#each supported_locales as loc (loc)}
-            <button
-              type="button"
-              aria-pressed={queryState.locale === loc}
-              onclick={() => switchLocale(loc)}
-              class={cn(
-                "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                queryState.locale === loc
-                  ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              <span lang="en">{loc}</span>
-            </button>
-          {/each}
+        <div class="flex w-full items-center gap-2 sm:w-auto sm:justify-end">
+          <DialogueQuickJump
+            channel={queryState.channel}
+            locale={queryState.locale}
+            shortSha={bundle.short_sha}
+            compact={true}
+            enableSlashShortcut={true}
+            questTags={quickJumpQuestTags}
+            class="min-w-0 flex-1 sm:w-72 sm:flex-none md:w-80 lg:w-96"
+          />
+          <LocaleSwitcher
+            locales={supported_locales}
+            value={queryState.locale}
+            onSelect={switchLocale}
+          />
         </div>
       </div>
-
-      <DialogueQuickJump
-        channel={queryState.channel}
-        locale={queryState.locale}
-        shortSha={bundle.short_sha}
-      />
 
       <nav
         aria-label={t.dialogue.tabsAriaLabel}
@@ -511,84 +612,61 @@
 
     {#if queryState.tab === "chapters"}
       <section class="flex flex-col gap-4">
-        <div class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex flex-wrap items-center gap-1.5">
+        <search class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <SearchInput
+              bind:value={localFilter}
+              oninput={() => scheduleSyncClientTabUrl()}
+              onclear={() => syncClientTabUrlImmediate()}
+              placeholder={t.dialogue.browse.filterChaptersPlaceholder}
+              ariaLabel={t.dialogue.browse.filterChaptersPlaceholder}
+              surface="background"
+              class="flex-1"
+            />
+            {@render renderChangeFilterPills()}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
+            <button
+              type="button"
+              aria-pressed={selectedChapterFamily === null}
+              onclick={() => {
+                selectedChapterFamily = null;
+                selectedArc = null;
+                selectedStyle = null;
+                syncClientTabUrlImmediate();
+              }}
+              class={cn(
+                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                selectedChapterFamily === null
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+              )}
+            >
+              {t.dialogue.families.all}
+            </button>
+            {#each CHAPTER_FAMILIES as fam (fam)}
               <button
                 type="button"
-                aria-pressed={selectedChapterFamily === null}
+                aria-pressed={selectedChapterFamily === fam}
                 onclick={() => {
-                  selectedChapterFamily = null;
+                  selectedChapterFamily = fam;
                   selectedArc = null;
                   selectedStyle = null;
-                  syncClientTabUrl();
+                  syncClientTabUrlImmediate();
                 }}
                 class={cn(
-                  "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors",
-                  selectedChapterFamily === null
+                  "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  selectedChapterFamily === fam
                     ? "border-primary bg-primary text-primary-foreground"
                     : "border-border bg-surface-subtle text-foreground hover:bg-muted",
                 )}
               >
-                {t.dialogue.families.all}
+                <span>{getQuestFamilyLabel(fam, t)}</span>
+                <span lang="en" class="font-mono text-[10px] opacity-75">{fam}</span>
               </button>
-              {#each CHAPTER_FAMILIES as fam (fam)}
-                <button
-                  type="button"
-                  aria-pressed={selectedChapterFamily === fam}
-                  onclick={() => {
-                    selectedChapterFamily = fam;
-                    selectedArc = null;
-                    selectedStyle = null;
-                    syncClientTabUrl();
-                  }}
-                  class={cn(
-                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors",
-                    selectedChapterFamily === fam
-                      ? "border-primary bg-primary text-primary-foreground"
-                      : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-                  )}
-                >
-                  <span>{getQuestFamilyLabel(fam, t)}</span>
-                  <span lang="en" class="font-mono text-[10px] opacity-75">{fam}</span>
-                </button>
-              {/each}
-            </div>
-
-            <div class="relative w-full sm:w-64">
-              <Search
-                class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-                aria-hidden="true"
-              />
-              <input
-                type="search"
-                bind:value={localFilter}
-                oninput={() => syncClientTabUrl()}
-                aria-label={t.dialogue.browse.filterChaptersPlaceholder}
-                placeholder={t.dialogue.browse.filterChaptersPlaceholder}
-                class="h-8 w-full rounded-md border border-input bg-background pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-              />
-              {#if localFilter.length > 0}
-                <button
-                  type="button"
-                  onclick={() => {
-                    localFilter = "";
-                    syncClientTabUrl();
-                  }}
-                  aria-label={t.controls.clearInput}
-                  class="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-                >
-                  <X class="size-3" aria-hidden="true" />
-                </button>
-              {/if}
-            </div>
+            {/each}
           </div>
-
-          {#if showChangeFilterGroup}
-            <div class="flex flex-wrap items-center gap-2 border-t border-border-subtle pt-2.5">
-              {@render renderChangeFilterPills()}
-            </div>
-          {/if}
 
           {#if selectedChapterFamily === "AQ" && aqArcs.length > 0}
             <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
@@ -597,10 +675,10 @@
                 aria-pressed={selectedArc === null}
                 onclick={() => {
                   selectedArc = null;
-                  syncClientTabUrl();
+                  syncClientTabUrlImmediate();
                 }}
                 class={cn(
-                  "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors",
+                  "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                   selectedArc === null
                     ? "border-primary/50 bg-accent font-semibold text-accent-foreground"
                     : "border-border-subtle bg-surface-subtle text-muted-foreground hover:text-foreground",
@@ -614,10 +692,10 @@
                   aria-pressed={selectedArc === arcName}
                   onclick={() => {
                     selectedArc = selectedArc === arcName ? null : arcName;
-                    syncClientTabUrl();
+                    syncClientTabUrlImmediate();
                   }}
                   class={cn(
-                    "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors",
+                    "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                     selectedArc === arcName
                       ? "border-primary/50 bg-accent font-semibold text-accent-foreground"
                       : "border-border-subtle bg-surface-subtle text-muted-foreground hover:text-foreground",
@@ -634,10 +712,10 @@
                 aria-pressed={selectedStyle === null}
                 onclick={() => {
                   selectedStyle = null;
-                  syncClientTabUrl();
+                  syncClientTabUrlImmediate();
                 }}
                 class={cn(
-                  "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors",
+                  "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                   selectedStyle === null
                     ? "border-primary/50 bg-accent font-semibold text-accent-foreground"
                     : "border-border-subtle bg-surface-subtle text-muted-foreground hover:text-foreground",
@@ -651,10 +729,10 @@
                   aria-pressed={selectedStyle === styleKey}
                   onclick={() => {
                     selectedStyle = selectedStyle === styleKey ? null : styleKey;
-                    syncClientTabUrl();
+                    syncClientTabUrlImmediate();
                   }}
                   class={cn(
-                    "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors",
+                    "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                     selectedStyle === styleKey
                       ? "border-primary/50 bg-accent font-semibold text-accent-foreground"
                       : "border-border-subtle bg-surface-subtle text-muted-foreground hover:text-foreground",
@@ -665,7 +743,7 @@
               {/each}
             </div>
           {/if}
-        </div>
+        </search>
 
         <div class="text-xs text-muted-foreground">
           {formatMessage(t.dialogue.browse.summaryCount, {
@@ -674,11 +752,7 @@
         </div>
 
         {#if filteredChapters.length === 0}
-          <div
-            class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-          >
-            {t.dialogue.browse.emptyResults}
-          </div>
+          {@render renderEmptyState(hasActiveChapterFilters, clearChapterFilters)}
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredChapters as ch (ch.chapter_id)}
@@ -694,17 +768,10 @@
                       {ch.quest_family}
                     </Badge>
                     {#if ch.image_title}
-                      <span
-                        lang={dataLang}
-                        class="rounded-md border border-border-subtle bg-surface-subtle px-1.5 py-0.5 text-[11px] text-muted-foreground"
-                      >
-                        {ch.image_title}
-                      </span>
+                      <Badge variant="outline" lang={dataLang}>{ch.image_title}</Badge>
                     {/if}
                     {#if styleBadge !== null}
-                      <span class="text-[11px] text-muted-foreground">
-                        {styleBadge}
-                      </span>
+                      <Badge variant="outline">{styleBadge}</Badge>
                     {/if}
                     {@render renderStatusBadge(ch.changelog_status)}
                   </div>
@@ -758,14 +825,34 @@
       </section>
     {:else if queryState.tab === "quests"}
       <section class="flex flex-col gap-4">
-        <div class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
-          <div class="flex flex-wrap items-center gap-1.5">
+        <search class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <form onsubmit={handleQuestSearchSubmit} class="flex min-w-0 flex-1 items-center gap-2">
+              <SearchInput
+                bind:value={questSearchInput}
+                onclear={clearQuestSearch}
+                clearLabel={t.dialogue.browse.clearQuestSearch}
+                placeholder={t.dialogue.browse.filterQuestsPlaceholder}
+                ariaLabel={t.dialogue.browse.filterQuestsPlaceholder}
+                surface="background"
+                class="flex-1"
+              />
+              <Button type="submit" variant="default" size="default">
+                <Search class="size-3.5" aria-hidden="true" />
+                <span>{t.search.submit}</span>
+              </Button>
+            </form>
+
+            {@render renderChangeFilterPills()}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
             <button
               type="button"
               aria-pressed={queryState.quest_family === null}
               onclick={() => navigateQuests({ quest_family: null, page: 1 })}
               class={cn(
-                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors",
+                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                 queryState.quest_family === null
                   ? "border-primary bg-primary text-primary-foreground"
                   : "border-border bg-surface-subtle text-foreground hover:bg-muted",
@@ -779,7 +866,7 @@
                 aria-pressed={queryState.quest_family === fam}
                 onclick={() => navigateQuests({ quest_family: fam, page: 1 })}
                 class={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors",
+                  "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                   queryState.quest_family === fam
                     ? "border-primary bg-primary text-primary-foreground"
                     : "border-border bg-surface-subtle text-foreground hover:bg-muted",
@@ -790,60 +877,22 @@
               </button>
             {/each}
           </div>
-
-          <div
-            class="flex flex-col gap-2.5 border-t border-border-subtle pt-2.5 lg:flex-row lg:items-center"
-          >
-            <form
-              onsubmit={handleQuestSearchSubmit}
-              class="flex min-w-0 flex-1 items-center gap-1.5"
-            >
-              <div class="relative min-w-0 flex-1">
-                <Search
-                  class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
-                  bind:value={questSearchInput}
-                  aria-label={t.dialogue.browse.filterQuestsPlaceholder}
-                  placeholder={t.dialogue.browse.filterQuestsPlaceholder}
-                  class="h-8 w-full rounded-md border border-input bg-background pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-                />
-                {#if questSearchInput.length > 0 || queryState.q.length > 0}
-                  <button
-                    type="button"
-                    onclick={clearQuestSearch}
-                    aria-label={t.dialogue.browse.clearQuestSearch}
-                    title={t.dialogue.browse.clearQuestSearch}
-                    class="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-                  >
-                    <X class="size-3" aria-hidden="true" />
-                  </button>
-                {/if}
-              </div>
-              <Button type="submit" size="sm" variant="secondary">
-                {t.search.submit}
-              </Button>
-            </form>
-
-            {@render renderChangeFilterPills()}
-          </div>
-        </div>
+        </search>
 
         <div class="text-xs text-muted-foreground">{questRangeText}</div>
 
         {#if quests_page === null || (quests_page.quests?.length ?? 0) === 0}
-          <div
-            class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-          >
-            {t.dialogue.browse.emptyResults}
-          </div>
+          {@render renderEmptyState(hasActiveQuestFilters, clearQuestFilters)}
         {:else}
           <div
             class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
           >
             {#each quests_page.quests ?? [] as quest (quest.collection_id)}
+              {@const questTitle =
+                quest.title ||
+                formatMessage(t.dialogue.browse.untitledCollection, {
+                  id: quest.collection_id,
+                })}
               <div
                 class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
               >
@@ -861,12 +910,7 @@
                       })}
                       class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                     >
-                      <span lang={dataLang}>
-                        {quest.title ||
-                          formatMessage(t.dialogue.browse.untitledCollection, {
-                            id: quest.collection_id,
-                          })}
-                      </span>
+                      <span lang={quest.title ? dataLang : undefined}>{questTitle}</span>
                     </Link>
                     <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                       {quest.collection_id}
@@ -882,7 +926,7 @@
                           queryState.locale,
                           queryState.channel,
                         )}
-                        class="hover:text-primary hover:underline"
+                        class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <span lang={dataLang}>
                           {[quest.chapter_num, quest.chapter_title].filter(Boolean).join(" ")}
@@ -896,7 +940,7 @@
                           queryState.locale,
                           queryState.channel,
                         )}
-                        class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                        class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <Tag class="size-3" aria-hidden="true" />
                         <span>{getQuestTagLabel(quest.quest_tag, t)}</span>
@@ -942,10 +986,12 @@
                       channel: queryState.channel,
                       locale: queryState.locale,
                     })}
-                    aria-label={quest.title || quest.collection_id}
-                    class="inline-flex size-7 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                    title={`${t.changelog.dialogue.openReader} — ${questTitle}`}
+                    aria-label={`${t.changelog.dialogue.openReader}: ${questTitle}`}
+                    class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:px-2.5"
                   >
-                    <ArrowRight class="size-3.5" aria-hidden="true" />
+                    <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
+                    <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
                   </Link>
                 </div>
               </div>
@@ -963,19 +1009,23 @@
       </section>
     {:else if queryState.tab === "tags"}
       <section class="flex flex-col gap-4">
-        <div class="flex flex-wrap items-center justify-between gap-3">
+        <div
+          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5"
+        >
           <p class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
             {t.dialogue.browse.tagsIntro}
           </p>
           {@render renderChangeFilterPills()}
         </div>
 
+        <div class="text-xs text-muted-foreground">
+          {formatMessage(t.dialogue.browse.summaryCount, {
+            count: formatCount(filteredQuestTags.length),
+          })}
+        </div>
+
         {#if filteredQuestTags.length === 0}
-          <div
-            class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-          >
-            {t.dialogue.browse.emptyResults}
-          </div>
+          {@render renderEmptyState(hasActiveTagFilters, clearChangeOnly)}
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredQuestTags as tagItem (tagItem.tag)}
@@ -1028,50 +1078,29 @@
       </section>
     {:else if queryState.tab === "events"}
       <section class="flex flex-col gap-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-2.5">
-            <span class="text-xs text-muted-foreground">
-              {formatMessage(t.dialogue.browse.summaryCount, {
-                count: formatCount(filteredActivities.length),
-              })}
-            </span>
+        <search class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <SearchInput
+              bind:value={localFilter}
+              oninput={() => scheduleSyncClientTabUrl()}
+              onclear={() => syncClientTabUrlImmediate()}
+              placeholder={t.dialogue.browse.filterEventsPlaceholder}
+              ariaLabel={t.dialogue.browse.filterEventsPlaceholder}
+              surface="background"
+              class="flex-1"
+            />
             {@render renderChangeFilterPills()}
           </div>
-          <div class="relative w-full sm:w-72">
-            <Search
-              class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              bind:value={localFilter}
-              oninput={() => syncClientTabUrl()}
-              aria-label={t.dialogue.browse.filterEventsPlaceholder}
-              placeholder={t.dialogue.browse.filterEventsPlaceholder}
-              class="h-8 w-full rounded-md border border-input bg-card pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-            />
-            {#if localFilter.length > 0}
-              <button
-                type="button"
-                onclick={() => {
-                  localFilter = "";
-                  syncClientTabUrl();
-                }}
-                aria-label={t.controls.clearInput}
-                class="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <X class="size-3" aria-hidden="true" />
-              </button>
-            {/if}
-          </div>
+        </search>
+
+        <div class="text-xs text-muted-foreground">
+          {formatMessage(t.dialogue.browse.summaryCount, {
+            count: formatCount(filteredActivities.length),
+          })}
         </div>
 
         {#if filteredActivities.length === 0}
-          <div
-            class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-          >
-            {t.dialogue.browse.emptyResults}
-          </div>
+          {@render renderEmptyState(hasActiveEventFilters, clearClientSearchAndChange)}
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredActivities as act (act.activity_id)}
@@ -1117,51 +1146,29 @@
       </section>
     {:else if queryState.tab === "anecdotes"}
       <section class="flex flex-col gap-4">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span>
-              {formatMessage(t.dialogue.browse.summaryCount, {
-                count: formatCount(filteredAnecdotes.length),
-              })}
-            </span>
-            <Badge variant="outline">{getCollectionKindLabel("anecdote", t)}</Badge>
+        <search class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <SearchInput
+              bind:value={localFilter}
+              oninput={() => scheduleSyncClientTabUrl()}
+              onclear={() => syncClientTabUrlImmediate()}
+              placeholder={t.dialogue.browse.filterAnecdotesPlaceholder}
+              ariaLabel={t.dialogue.browse.filterAnecdotesPlaceholder}
+              surface="background"
+              class="flex-1"
+            />
             {@render renderChangeFilterPills()}
           </div>
-          <div class="relative w-full sm:w-72">
-            <Search
-              class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              bind:value={localFilter}
-              oninput={() => syncClientTabUrl()}
-              aria-label={t.dialogue.browse.filterAnecdotesPlaceholder}
-              placeholder={t.dialogue.browse.filterAnecdotesPlaceholder}
-              class="h-8 w-full rounded-md border border-input bg-card pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-            />
-            {#if localFilter.length > 0}
-              <button
-                type="button"
-                onclick={() => {
-                  localFilter = "";
-                  syncClientTabUrl();
-                }}
-                aria-label={t.controls.clearInput}
-                class="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <X class="size-3" aria-hidden="true" />
-              </button>
-            {/if}
-          </div>
+        </search>
+
+        <div class="text-xs text-muted-foreground">
+          {formatMessage(t.dialogue.browse.summaryCount, {
+            count: formatCount(filteredAnecdotes.length),
+          })}
         </div>
 
         {#if filteredAnecdotes.length === 0}
-          <div
-            class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-          >
-            {t.dialogue.browse.emptyResults}
-          </div>
+          {@render renderEmptyState(hasActiveAnecdoteFilters, clearClientSearchAndChange)}
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredAnecdotes as item (item.collection_id)}
@@ -1182,7 +1189,7 @@
                     {@render renderStatusBadge(item.changelog_status)}
                   </div>
                   <h2
-                    lang={dataLang}
+                    lang={item.title ? dataLang : undefined}
                     class="text-sm font-semibold text-foreground group-hover:text-primary"
                   >
                     {item.title ||
@@ -1224,7 +1231,7 @@
     {:else}
       <section class="flex flex-col gap-4">
         <div
-          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border-subtle bg-surface-subtle px-4 py-3"
+          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5"
         >
           <p class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
             {t.dialogue.browse.poolsIntro}
@@ -1232,12 +1239,14 @@
           {@render renderChangeFilterPills()}
         </div>
 
+        <div class="text-xs text-muted-foreground">
+          {formatMessage(t.dialogue.browse.summaryCount, {
+            count: formatCount(filteredPools.length),
+          })}
+        </div>
+
         {#if filteredPools.length === 0}
-          <div
-            class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
-          >
-            {t.dialogue.browse.emptyResults}
-          </div>
+          {@render renderEmptyState(hasActivePoolFilters, clearChangeOnly)}
         {:else}
           <div class="grid gap-3 sm:grid-cols-2">
             {#each filteredPools as pool (pool.collection_id)}

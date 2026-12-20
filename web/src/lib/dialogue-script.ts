@@ -846,6 +846,80 @@ export function matchesSpeakerQuery(
   return false;
 }
 
+const VOICE_TAKE_SUFFIX_RE = /^(?:\d+[a-z]?|[a-z])$/i;
+
+export const DEFAULT_REDACTED_AUTO_EXPAND_LIMIT = 3;
+
+function extractVoiceStemToken(stem: string): string {
+  const tokens = stem.split("_").filter((tok) => tok.length > 0);
+  if (tokens.length === 0) {
+    return "";
+  }
+  let idx = tokens.length - 1;
+  while (idx > 0 && VOICE_TAKE_SUFFIX_RE.test(tokens[idx]!)) {
+    idx -= 1;
+  }
+  if (idx > 0 && tokens[idx]!.toLowerCase() === "modal") {
+    idx -= 1;
+  }
+  return tokens[idx]!;
+}
+
+export function parseVoiceCueToken(sourceFile: string): readonly [string, string] {
+  const parts = sourceFile
+    .replaceAll("/", "\\")
+    .split("\\")
+    .filter((part) => part.length > 0);
+  if (parts.length === 0) {
+    return ["", ""];
+  }
+  const filename = parts[parts.length - 1]!;
+  const stem = filename.toLowerCase().endsWith(".wem") ? filename.slice(0, -4) : filename;
+  if (parts.length === 1) {
+    return ["", extractVoiceStemToken(stem)];
+  }
+  if (parts.length === 2) {
+    const voiceDir = parts[0]!;
+    const tokens = stem.split("_").filter((tok) => tok.length > 0);
+    if (tokens.length >= 2 && tokens[0]!.toLowerCase() === "vo") {
+      return [voiceDir, tokens[1]!];
+    }
+    return [voiceDir, stem];
+  }
+  const parent = parts[parts.length - 2]!;
+  const parentLower = parent.toLowerCase();
+  if (parentLower === "vo_npc") {
+    return [parent, extractVoiceStemToken(stem)];
+  }
+  if (parentLower.startsWith("npc_")) {
+    const grandParent = parts[parts.length - 3]!;
+    const voiceDir = grandParent.toLowerCase() === "vo_npc" ? grandParent : parent;
+    return [voiceDir, extractVoiceStemToken(stem)];
+  }
+  if (parentLower === "vo_cs") {
+    return [parent, extractVoiceStemToken(stem)];
+  }
+  if (parentLower.startsWith("vo_") && parent.length > 3) {
+    return [parent, parent.slice(3)];
+  }
+  return [parent, extractVoiceStemToken(stem)];
+}
+
+export function redactedTalkMatchesVoiceCue(
+  talk: Pick<RedactedTalkView, "lines">,
+  cue: Pick<RedactedVoiceCueView, "voice_dir" | "voice_token">,
+): boolean {
+  for (const line of talk.lines ?? []) {
+    for (const voice of line.voices ?? []) {
+      const [dir, token] = parseVoiceCueToken(voice.source_file);
+      if (dir === cue.voice_dir && token === cue.voice_token) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function formatVoiceCueLabel(
   cue: Pick<RedactedVoiceCueView, "voice_dir" | "voice_token">,
 ): string {
@@ -869,6 +943,14 @@ export function shouldAutoExpandRedactedTalk(
   talk: Pick<RedactedTalkView, "voiced_line_count" | "has_unredacted_speakers">,
 ): boolean {
   return (talk.voiced_line_count ?? 0) > 0 || Boolean(talk.has_unredacted_speakers);
+}
+
+export function shouldInitiallyExpandRedactedTalk(
+  talk: Pick<RedactedTalkView, "voiced_line_count" | "has_unredacted_speakers">,
+  totalTalkCount: number,
+  maxAutoExpandCount = DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+): boolean {
+  return totalTalkCount <= maxAutoExpandCount && shouldAutoExpandRedactedTalk(talk);
 }
 
 export function computeSpeakerVoicedBarPercents(

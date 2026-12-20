@@ -1,17 +1,18 @@
 <script lang="ts">
   import { Link, router } from "@inertiajs/svelte";
-  import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+  import BookOpen from "@lucide/svelte/icons/book-open";
   import Calendar from "@lucide/svelte/icons/calendar";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import Search from "@lucide/svelte/icons/search";
   import Tag from "@lucide/svelte/icons/tag";
   import Users from "@lucide/svelte/icons/users";
-  import X from "@lucide/svelte/icons/x";
 
   import AppShell from "@/components/AppShell.svelte";
+  import { LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
+  import { Button } from "@/components/ui/button";
   import type { DialogueChapterPageProps } from "@/generated/types";
   import { matchesSpeakerQuery } from "@/lib/dialogue-script.ts";
   import {
@@ -31,7 +32,6 @@
     type Channel,
     type Locale,
   } from "@/lib/search-url.ts";
-  import { cn } from "@/lib/utils.ts";
 
   let {
     bundle,
@@ -41,14 +41,19 @@
     chapter: data,
   }: DialogueChapterPageProps = $props();
 
-  let speakerQuery = $state("");
+  const ch = $derived(data.chapter);
+  let speakerQuery = $derived.by(() => {
+    void locale;
+    void channel;
+    void ch.chapter_id;
+    return "";
+  });
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
   const dataLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
 
-  const ch = $derived(data.chapter);
   const quests = $derived(data.quests ?? []);
   const speakers = $derived(data.speakers ?? []);
   const activities = $derived(data.activities ?? []);
@@ -107,7 +112,7 @@
       >
         <Link
           href={buildDialogueIndexUrl({ channel, tab: "chapters", locale })}
-          class="hover:text-primary hover:underline"
+          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
         </Link>
@@ -119,7 +124,7 @@
             locale,
             quest_family: ch.quest_family,
           })}
-          class="hover:text-primary hover:underline"
+          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {getQuestFamilyLabel(ch.quest_family, t)}
         </Link>
@@ -181,31 +186,11 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label={t.search.dataLocaleLabel}
-            class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-          >
-            {#each supported_locales as loc (loc)}
-              <button
-                type="button"
-                aria-pressed={locale === loc}
-                onclick={() => switchLocale(loc)}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors",
-                  locale === loc
-                    ? "bg-primary font-semibold text-primary-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <span lang="en">{loc}</span>
-              </button>
-            {/each}
-          </div>
+          <LocaleSwitcher locales={supported_locales} value={locale} onSelect={switchLocale} />
 
           <Link
             href={chapterSearchUrl}
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle"
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <Search class="size-3.5" aria-hidden="true" />
             <span>{t.dialogue.chapterPage.searchInChapter}</span>
@@ -221,7 +206,7 @@
           {#each activities as act (act.activity_id)}
             <Link
               href={buildDialogueActivityUrl(act.activity_id, locale, channel)}
-              class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground hover:border-primary/50 hover:text-primary"
+              class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
             >
               <Calendar class="size-3" aria-hidden="true" />
               <span lang={act.title ? dataLang : undefined}>
@@ -244,6 +229,11 @@
           class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
         >
           {#each quests as q, idx (q.collection_id)}
+            {@const questTitle =
+              q.title ||
+              formatMessage(t.dialogue.browse.untitledCollection, {
+                id: q.collection_id,
+              })}
             <div
               class="flex flex-col gap-2 px-4 py-3.5 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
             >
@@ -252,14 +242,9 @@
                   <span class="font-mono text-xs text-muted-foreground">{idx + 1}.</span>
                   <Link
                     href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
-                    class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
+                    class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                   >
-                    <span lang={dataLang}>
-                      {q.title ||
-                        formatMessage(t.dialogue.browse.untitledCollection, {
-                          id: q.collection_id,
-                        })}
-                    </span>
+                    <span lang={q.title ? dataLang : undefined}>{questTitle}</span>
                   </Link>
                   <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                     {q.collection_id}
@@ -274,7 +259,7 @@
                   <div>
                     <Link
                       href={buildDialogueTagUrl(q.quest_tag, locale, channel)}
-                      class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                      class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                     >
                       <Tag class="size-3" aria-hidden="true" />
                       <span>{getQuestTagLabel(q.quest_tag, t)}</span>
@@ -315,10 +300,12 @@
                 {/if}
                 <Link
                   href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
-                  aria-label={q.title || q.collection_id}
-                  class="inline-flex size-7 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:border-primary/50 hover:text-primary"
+                  title={`${t.changelog.dialogue.openReader} — ${questTitle}`}
+                  aria-label={`${t.changelog.dialogue.openReader}: ${questTitle}`}
+                  class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:px-2.5"
                 >
-                  <ArrowRight class="size-3.5" aria-hidden="true" />
+                  <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
+                  <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
                 </Link>
               </div>
             </div>
@@ -336,99 +323,100 @@
           </h2>
         </div>
 
-        <div class="relative flex items-center">
-          <Search
-            class="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            bind:value={speakerQuery}
-            aria-label={t.dialogue.reader.filterSpeakersPlaceholder}
-            placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
-            class="h-8 w-full rounded-md border border-input bg-background pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-          {#if speakerQuery.length > 0}
-            <button
-              type="button"
-              onclick={() => {
-                speakerQuery = "";
-              }}
-              aria-label={t.controls.clearInput}
-              class="absolute right-1.5 inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              <X class="size-3" aria-hidden="true" />
-            </button>
-          {/if}
-        </div>
+        <SearchInput
+          bind:value={speakerQuery}
+          placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
+          ariaLabel={t.dialogue.reader.filterSpeakersPlaceholder}
+          surface="background"
+          class="w-full"
+        />
 
-        <ul class="flex max-h-[32rem] flex-col gap-1 overflow-y-auto">
-          {#each filteredSpeakers as sp (sp.name)}
-            {@const isFallback = Boolean(sp.is_metadata_fallback)}
-            {#if isFallback}
-              <li
-                title={t.dialogue.reader.metadataFallbackTooltip}
-                class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs"
+        {#if filteredSpeakers.length === 0}
+          <div
+            class="flex flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-surface-subtle/40 px-4 py-6 text-center text-xs text-muted-foreground"
+          >
+            <p>{t.dialogue.browse.emptyResults}</p>
+            {#if speakerQuery.trim().length > 0}
+              <Button
+                variant="outline"
+                size="xs"
+                onclick={() => {
+                  speakerQuery = "";
+                }}
               >
-                <span lang={dataLang} class="truncate font-medium text-foreground">
-                  {sp.name}
-                </span>
-                <span
-                  class="shrink-0 rounded-full border border-warning-border/80 bg-warning/70 px-1.5 py-px text-[10px] font-medium text-warning-foreground"
-                >
-                  {t.dialogue.reader.metadataFallbackBadge}
-                </span>
-              </li>
-            {:else}
-              {@const overrides = sp.override_variants ?? []}
-              {@const titles = sp.title_variants ?? []}
-              <li>
-                <Link
-                  href={buildTextSearchUrl(
-                    createDefaultSearchState({
-                      channel,
-                      locale,
-                      chapter_id: ch.chapter_id,
-                      speaker_name: sp.name,
-                    }),
-                  )}
-                  class="group flex flex-col gap-0.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-surface-subtle"
-                >
-                  <div class="flex items-center justify-between gap-2 text-xs">
-                    <span
-                      lang={dataLang}
-                      class="truncate font-medium text-foreground group-hover:text-primary"
-                    >
-                      {sp.name}
-                    </span>
-                    <span
-                      class="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground"
-                    >
-                      <span>{numberFormatter.format(sp.line_count)}</span>
-                      <ArrowUpRight
-                        class="size-3 opacity-60 group-hover:text-primary group-hover:opacity-100"
-                        aria-hidden="true"
-                      />
-                    </span>
-                  </div>
-                  {#if overrides.length > 0 || titles.length > 0}
-                    <div
-                      lang={dataLang}
-                      class="flex flex-wrap gap-x-1.5 text-[10px] text-muted-foreground"
-                    >
-                      {#each overrides as ov (ov.name)}
-                        <span>→ {ov.name}</span>
-                      {/each}
-                      {#each titles as tl (tl.name)}
-                        <span class="opacity-80">{formatTitleVariant(tl.name)}</span>
-                      {/each}
-                    </div>
-                  {/if}
-                </Link>
-              </li>
+                {t.dialogue.browse.clearFilters}
+              </Button>
             {/if}
-          {/each}
-        </ul>
+          </div>
+        {:else}
+          <ul class="flex max-h-[32rem] flex-col gap-1 overflow-y-auto">
+            {#each filteredSpeakers as sp (sp.name)}
+              {@const isFallback = Boolean(sp.is_metadata_fallback)}
+              {#if isFallback}
+                <li
+                  title={t.dialogue.reader.metadataFallbackTooltip}
+                  class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <span lang={dataLang} class="truncate font-medium text-foreground">
+                    {sp.name}
+                  </span>
+                  <span
+                    class="shrink-0 rounded-full border border-warning-border/80 bg-warning/70 px-1.5 py-px text-[10px] font-medium text-warning-foreground"
+                  >
+                    {t.dialogue.reader.metadataFallbackBadge}
+                  </span>
+                </li>
+              {:else}
+                {@const overrides = sp.override_variants ?? []}
+                {@const titles = sp.title_variants ?? []}
+                <li>
+                  <Link
+                    href={buildTextSearchUrl(
+                      createDefaultSearchState({
+                        channel,
+                        locale,
+                        chapter_id: ch.chapter_id,
+                        speaker_name: sp.name,
+                      }),
+                    )}
+                    class="group flex flex-col gap-0.5 rounded-lg px-2.5 py-1.5 transition-colors hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  >
+                    <div class="flex items-center justify-between gap-2 text-xs">
+                      <span
+                        lang={dataLang}
+                        class="truncate font-medium text-foreground group-hover:text-primary"
+                      >
+                        {sp.name}
+                      </span>
+                      <span
+                        class="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground"
+                      >
+                        <span>{numberFormatter.format(sp.line_count)}</span>
+                        <ArrowUpRight
+                          class="size-3 opacity-60 group-hover:text-primary group-hover:opacity-100"
+                          aria-hidden="true"
+                        />
+                      </span>
+                    </div>
+                    {#if overrides.length > 0 || titles.length > 0}
+                      <div
+                        lang={dataLang}
+                        class="flex flex-wrap gap-x-1.5 text-[10px] text-muted-foreground"
+                      >
+                        {#each overrides as ov (ov.name)}
+                          <span>→ {ov.name}</span>
+                        {/each}
+                        {#each titles as tl (tl.name)}
+                          <span class="opacity-80">{formatTitleVariant(tl.name)}</span>
+                        {/each}
+                      </div>
+                    {/if}
+                  </Link>
+                </li>
+              {/if}
+            {/each}
+          </ul>
+        {/if}
       </aside>
     </div>
   </div>

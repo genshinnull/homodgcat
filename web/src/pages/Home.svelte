@@ -10,9 +10,9 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
 
   import AppShell from "@/components/AppShell.svelte";
+  import { LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
-  import { Input } from "@/components/ui/input";
   import type { HomePageProps } from "@/generated/types";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
@@ -236,36 +236,19 @@
             <input type="hidden" name="channel" value="BETA" />
           {/if}
 
-          <div
-            role="group"
-            aria-label={t.search.dataLocaleLabel}
-            class="inline-flex shrink-0 items-center gap-0.5 self-start rounded-lg border border-border bg-surface-subtle p-0.5 sm:self-auto"
-          >
-            {#each supported_locales as loc (loc)}
-              <button
-                type="button"
-                aria-pressed={selectedLocale === loc}
-                onclick={() => {
-                  manualLocale = loc;
-                }}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                  selectedLocale === loc
-                    ? "bg-primary font-semibold text-primary-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <span lang="en">{loc}</span>
-              </button>
-            {/each}
-          </div>
+          <LocaleSwitcher
+            locales={supported_locales}
+            value={selectedLocale}
+            onSelect={(loc) => {
+              manualLocale = loc;
+            }}
+            class="self-start sm:self-auto"
+          />
 
-          <Input
-            type="search"
+          <SearchInput
             name="q"
             bind:value={queryText}
-            enterkeyhint="search"
-            aria-label={t.portal.searchLabel}
+            ariaLabel={t.portal.searchLabel}
             placeholder={t.portal.searchPlaceholder}
             class="min-w-0 flex-1"
           />
@@ -348,12 +331,14 @@
           <div class="font-mono text-xl font-semibold text-foreground">
             {formatMessage(t.portal.patchExcelCount, { count: formatCount(excelTotal) })}
           </div>
-          <p class="text-xs text-muted-foreground">
-            {formatMessage(t.portal.patchExcelDetail, {
-              added: formatCount(excelAdded),
-              modified: formatCount(excelModified),
-            })}
-          </p>
+          <div class="flex min-h-5 items-center text-xs text-muted-foreground">
+            <p>
+              {formatMessage(t.portal.patchExcelDetail, {
+                added: formatCount(excelAdded),
+                modified: formatCount(excelModified),
+              })}
+            </p>
+          </div>
         </Link>
 
         <Link
@@ -378,7 +363,7 @@
           <div class="font-mono text-xl font-semibold text-foreground">
             {formatMessage(t.portal.patchTextCount, { count: formatCount(textTotal) })}
           </div>
-          <div class="flex flex-col gap-2">
+          <div class="flex min-h-5 flex-wrap items-center justify-between gap-x-2 gap-y-1">
             <p class="text-xs text-muted-foreground">
               {formatMessage(t.portal.patchTextDetail, {
                 added: formatCount(textAdded),
@@ -386,10 +371,10 @@
               })}
             </p>
             {#if laggingTextItems.length > 0}
-              <div class="flex flex-wrap items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1">
                 {#each laggingTextItems as item (item.source)}
                   <span
-                    class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-0.5 text-[11px] leading-tight font-medium text-warning-foreground tabular-nums"
+                    class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] leading-4 font-medium text-warning-foreground tabular-nums"
                   >
                     <TriangleAlert class="size-3 shrink-0" aria-hidden="true" />
                     <span>
@@ -431,26 +416,30 @@
                 count: formatCount(dialogueCollections),
               })}
             </div>
-            <p class="text-xs text-muted-foreground">
-              {formatMessage(t.portal.patchDialogueDetail, {
-                speakers: formatCount(dialogueSpeakers),
-              })}
-            </p>
+            <div class="flex min-h-5 items-center text-xs text-muted-foreground">
+              <p>
+                {formatMessage(t.portal.patchDialogueDetail, {
+                  speakers: formatCount(dialogueSpeakers),
+                })}
+              </p>
+            </div>
           {:else}
             <div class="font-mono text-xl font-semibold text-muted-foreground">
               {t.portal.patchDialogueUnavailable}
             </div>
-            <p class="text-xs text-muted-foreground">
-              {#if otherChannelHasDialogue}
-                {formatMessage(t.portal.patchDialogueUnavailableDetail, {
-                  channel: t.channels[otherChannel],
-                  from: otherChannelFromVersion ?? "—",
-                  to: otherChannelToVersion ?? "—",
-                })}
-              {:else}
-                {t.portal.patchDialogueUnavailableNone}
-              {/if}
-            </p>
+            <div class="flex min-h-5 items-center text-xs text-muted-foreground">
+              <p>
+                {#if otherChannelHasDialogue}
+                  {formatMessage(t.portal.patchDialogueUnavailableDetail, {
+                    channel: t.channels[otherChannel],
+                    from: otherChannelFromVersion ?? "—",
+                    to: otherChannelToVersion ?? "—",
+                  })}
+                {:else}
+                  {t.portal.patchDialogueUnavailableNone}
+                {/if}
+              </p>
+            </div>
           {/if}
         </Link>
       </div>

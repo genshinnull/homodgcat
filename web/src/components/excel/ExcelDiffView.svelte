@@ -12,8 +12,8 @@
   import BilingualText from "@/components/search/BilingualText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
+  import { DiffViewToggle, SearchInput, type DiffViewMode } from "@/components/shared";
   import { Button } from "@/components/ui/button";
-  import { Input } from "@/components/ui/input";
   import type {
     AddedExcelField,
     BundleInfo,
@@ -65,7 +65,7 @@
   }: Props = $props();
 
   let searchInput = $derived(queryState.q);
-  let viewMode = $state<"diff" | "latest">("diff");
+  let viewMode = $state<DiffViewMode>("diff");
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
@@ -284,42 +284,12 @@
     </p>
 
     {#if hasAnyModified}
-      <div
-        role="group"
-        aria-label={t.search.results.diffViewLabel}
-        class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-      >
-        <button
-          type="button"
-          aria-pressed={viewMode === "diff"}
-          onclick={() => {
-            viewMode = "diff";
-          }}
-          class={cn(
-            "inline-flex h-6 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-            viewMode === "diff"
-              ? "bg-primary font-semibold text-primary-foreground"
-              : "text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          {t.search.results.diffViewInline}
-        </button>
-        <button
-          type="button"
-          aria-pressed={viewMode === "latest"}
-          onclick={() => {
-            viewMode = "latest";
-          }}
-          class={cn(
-            "inline-flex h-6 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-            viewMode === "latest"
-              ? "bg-primary font-semibold text-primary-foreground"
-              : "text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          {t.search.results.diffViewLatest}
-        </button>
-      </div>
+      <DiffViewToggle
+        value={viewMode}
+        onchange={(next) => {
+          viewMode = next;
+        }}
+      />
     {/if}
   </div>
 
@@ -456,15 +426,13 @@
 
         <search class="w-full lg:w-80">
           <form onsubmit={submitFilter} class="flex items-center gap-1.5">
-            <Input
-              type="search"
+            <SearchInput
               bind:value={searchInput}
-              aria-label={t.excel.diff.filterLabel}
+              ariaLabel={t.excel.diff.filterLabel}
               placeholder={t.excel.diff.filterPlaceholder}
-              enterkeyhint="search"
               class="min-w-0 flex-1"
             />
-            <Button type="submit" size="sm">
+            <Button type="submit">
               <Search class="size-3.5" aria-hidden="true" />
               <span>{t.excel.file.filterSubmit}</span>
             </Button>
@@ -472,7 +440,7 @@
               <Button
                 type="button"
                 variant="outline"
-                size="sm"
+                size="icon"
                 onclick={clearAllFilters}
                 aria-label={t.excel.diff.clearDiffFilters}
                 title={t.excel.diff.clearDiffFilters}
@@ -663,7 +631,13 @@
                       <button
                         type="button"
                         onclick={() => onOpenHistory(ctx.text_key)}
-                        class="font-mono text-[11px] text-muted-foreground hover:text-primary hover:underline"
+                        aria-label={formatMessage(t.excel.file.jsonOpenHashHistory, {
+                          hash: ctx.text_key,
+                        })}
+                        title={formatMessage(t.excel.file.jsonOpenHashHistory, {
+                          hash: ctx.text_key,
+                        })}
+                        class="font-mono text-[11px] text-muted-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <span lang="en">#{ctx.text_key}</span>
                       </button>

@@ -18,7 +18,7 @@
   import Funnel from "@lucide/svelte/icons/funnel";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
 
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { buildTextSearchUrl, createDefaultSearchState } from "@/lib/search-url.ts";
@@ -51,6 +51,16 @@
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
+
+  function setTriggerExpanded(trigger: HTMLElement | null, expanded: boolean): void {
+    if (trigger !== null && trigger.isConnected) {
+      trigger.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+  }
+
+  onDestroy(() => {
+    setTriggerExpanded(activeTrigger, false);
+  });
 
   const targetLang = $derived(target?.locale === "CHS" ? "zh-Hans" : "en");
   const primarySearchName = $derived(
@@ -135,9 +145,9 @@
   }
 
   function focusFirstAction(el: HTMLElement): void {
-    const first = el.querySelector<HTMLElement>(
-      "[data-popover-action], a[href], button:not([disabled])",
-    );
+    const first =
+      el.querySelector<HTMLElement>("[data-popover-action]") ??
+      el.querySelector<HTMLElement>("a[href], button:not([disabled])");
     first?.focus({ preventScroll: true });
   }
 
@@ -146,6 +156,7 @@
     const el = popoverEl as AnchorablePopoverElement | null;
     activeTrigger = null;
     lastClosedTrigger = null;
+    setTriggerExpanded(prevTrigger, false);
     if (el !== null && el.matches(":popover-open")) {
       el.hidePopover();
     }
@@ -175,6 +186,7 @@
     }
     lastClosedTrigger = null;
     if (wasOpen) {
+      setTriggerExpanded(activeTrigger, false);
       el.hidePopover();
     }
     target = nextTarget;
@@ -189,6 +201,7 @@
       if (useAnchor) {
         try {
           current.showPopover({ source: triggerEl });
+          setTriggerExpanded(triggerEl, true);
           focusFirstAction(current);
           return;
         } catch {
@@ -198,6 +211,7 @@
       positionFallback(triggerEl, current);
       current.showPopover();
       positionFallback(triggerEl, current);
+      setTriggerExpanded(triggerEl, true);
       focusFirstAction(current);
     });
   }
@@ -205,11 +219,38 @@
   function handleToggle(event: ToggleEvent): void {
     if (event.newState === "closed") {
       if (activeTrigger !== null) {
+        setTriggerExpanded(activeTrigger, false);
         lastClosedTrigger = activeTrigger;
         lastClosedAt = typeof performance !== "undefined" ? performance.now() : 0;
         activeTrigger = null;
       }
     }
+  }
+
+  function handleFallbackViewportChange(): void {
+    if (
+      isAnchored ||
+      activeTrigger === null ||
+      popoverEl === null ||
+      !popoverEl.matches(":popover-open")
+    ) {
+      return;
+    }
+    if (!activeTrigger.isConnected) {
+      close(false);
+      return;
+    }
+    const rect = activeTrigger.getBoundingClientRect();
+    if (
+      rect.bottom < 0 ||
+      rect.top > window.innerHeight ||
+      rect.right < 0 ||
+      rect.left > window.innerWidth
+    ) {
+      close(false);
+      return;
+    }
+    positionFallback(activeTrigger, popoverEl);
   }
 
   function handlePopoverKeydown(event: KeyboardEvent): void {
@@ -219,6 +260,8 @@
     }
   }
 </script>
+
+<svelte:window onscroll={handleFallbackViewportChange} onresize={handleFallbackViewportChange} />
 
 <div
   bind:this={popoverEl}
@@ -257,7 +300,7 @@
         onclick={() => close(true)}
         aria-label={t.dialogue.reader.speakerMenu.close}
         title={t.dialogue.reader.speakerMenu.close}
-        class="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
+        class="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
       >
         <X class="size-3.5" aria-hidden="true" />
       </button>
@@ -299,7 +342,7 @@
           <Link
             href={buildSpeakerUrl(extraOverrideName)}
             onclick={() => close(false)}
-            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <Search class="size-3 shrink-0" aria-hidden="true" />
             <span lang={targetLang} class="truncate">
@@ -316,7 +359,7 @@
           <Link
             href={buildSpeakerUrl(extraTitleName)}
             onclick={() => close(false)}
-            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <Search class="size-3 shrink-0" aria-hidden="true" />
             <span lang={targetLang} class="truncate">

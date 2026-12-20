@@ -3516,6 +3516,16 @@ def test_dialogue_polish_dag_grouping_tags_and_first_seen(tmp_path: Path) -> Non
         ]
         assert d.list_quests(locale="CHS", query="²").total == 0
         assert d.list_quests(locale="CHS", query="99999999999999999999").total == 0
+        assert [
+            item.collection_id for item in d.list_quests(locale="CHS", query="quest:501").quests
+        ] == ["quest:501"]
+        assert [
+            item.collection_id for item in d.list_quests(locale="CHS", query="QUEST:503").quests
+        ] == ["quest:503"]
+        assert [
+            item.collection_id
+            for item in d.list_quests(locale="EN", query="Long Days Prologue").quests
+        ] == ["quest:501", "quest:503"]
 
         counts = d.browse_counts()
         assert counts.quest_tags == 2
@@ -3572,3 +3582,7 @@ def test_dialogue_polish_dag_grouping_tags_and_first_seen(tmp_path: Path) -> Non
         )
         cl_tags = d.changelog_quest_tags(locale="EN")
         assert [(t.tag, t.quest_count) for t in cl_tags] == [("MAINQUEST_TAG_SNEZ_QUEEN", 2)]
+        assert [
+            (t.tag, t.quest_count) for t in d.changelog_quest_tags(locale="EN", quest_family="WQ")
+        ] == [("MAINQUEST_TAG_SNEZ_QUEEN", 2)]
+        assert d.changelog_quest_tags(locale="EN", quest_family="AQ") == []

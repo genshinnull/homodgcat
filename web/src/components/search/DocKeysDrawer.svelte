@@ -10,6 +10,7 @@
 <script lang="ts">
   import CircleX from "@lucide/svelte/icons/circle-x";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
   import X from "@lucide/svelte/icons/x";
   import { onDestroy } from "svelte";
   import type { Attachment } from "svelte/attachments";
@@ -419,9 +420,9 @@
 
   <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border px-5 py-4">
     <div class="flex min-w-0 flex-1 flex-col gap-1.5">
-      <h1 id="doc-keys-drawer-title" class="text-base font-semibold tracking-tight">
+      <h2 id="doc-keys-drawer-title" class="text-base font-semibold tracking-tight">
         {t.search.keysDrawer.title}
-      </h1>
+      </h2>
 
       {#if target !== null}
         <div class="flex flex-wrap items-center gap-1.5">
@@ -544,7 +545,8 @@
               <span class="min-w-0">{t.search.keysDrawer.error}</span>
             </div>
             <Button type="button" variant="outline" size="xs" onclick={() => void fetchNextBatch()}>
-              {t.search.keysDrawer.retry}
+              <RotateCw class="size-3" aria-hidden="true" />
+              <span>{t.controls.retry}</span>
             </Button>
           </div>
         {:else if isInitialLoading}

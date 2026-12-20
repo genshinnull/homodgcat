@@ -1,10 +1,13 @@
 <script lang="ts">
   import { Link, router } from "@inertiajs/svelte";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
-  import X from "@lucide/svelte/icons/x";
+  import FileDiff from "@lucide/svelte/icons/file-diff";
+  import Sparkles from "@lucide/svelte/icons/sparkles";
+  import Table2 from "@lucide/svelte/icons/table-2";
 
+  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
-  import { Input } from "@/components/ui/input";
   import type {
     ExcelChangelogEntry,
     ExcelChangelogQueryState,
@@ -89,6 +92,10 @@
     return numberFormatter.format(value);
   }
 
+  function stripCountSuffix(template: string): string {
+    return template.replace(/\s*[（(]\{count\}[）)]$/, "");
+  }
+
   function handleLocaleSwitch(nextLocale: Locale): void {
     if (nextLocale === queryState.locale) {
       return;
@@ -100,41 +107,49 @@
 {#snippet sectionTable(
   sectionId: string,
   heading: string,
+  caption: string,
   rows: readonly ExcelChangelogEntry[],
   badgeVariant: TableChangeKind,
 )}
-  <section aria-labelledby={sectionId} class="flex flex-col gap-2">
+  <section class="flex flex-col gap-3">
     <div class="flex items-center gap-2">
-      <h2 id={sectionId} class="text-sm font-semibold tracking-tight text-foreground">
+      {#if badgeVariant === "added"}
+        <Sparkles class="size-4 text-diff-add-foreground" aria-hidden="true" />
+      {:else}
+        <FileDiff class="size-4 text-diff-mod-foreground" aria-hidden="true" />
+      {/if}
+      <h2 id={sectionId} class="text-base font-semibold tracking-tight text-foreground">
         {heading}
       </h2>
-      <span
-        class={cn(
-          "inline-flex size-2 rounded-full",
-          badgeVariant === "added" ? "bg-diff-add-foreground" : "bg-diff-mod-foreground",
-        )}
-        aria-hidden="true"
-      ></span>
+      <Badge variant="secondary" class="font-mono">
+        {formatCount(rows.length)}
+      </Badge>
     </div>
 
-    <div class="overflow-x-auto rounded-xl border border-border bg-card">
+    <div
+      role="region"
+      aria-labelledby={sectionId}
+      class="overflow-x-auto rounded-xl border border-border bg-card"
+    >
       <table class="w-full border-collapse text-left text-sm">
-        <caption class="sr-only">{heading}</caption>
+        <caption class="sr-only">{caption}</caption>
         <thead>
           <tr
             class="border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground"
           >
-            <th scope="col" class="px-4 py-2.5">{t.excel.changelog.colTable}</th>
-            <th scope="col" class="px-3 py-2.5 text-right font-mono"
+            <th scope="col" class="px-4 py-2.5 whitespace-nowrap">{t.excel.changelog.colTable}</th>
+            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap"
               >{t.excel.changelog.colAdded}</th
             >
-            <th scope="col" class="px-3 py-2.5 text-right font-mono"
+            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap"
               >{t.excel.changelog.colModified}</th
             >
-            <th scope="col" class="px-3 py-2.5 text-right font-mono"
+            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap"
               >{t.excel.changelog.colRemoved}</th
             >
-            <th scope="col" class="px-4 py-2.5 text-right">{t.excel.changelog.colLinks}</th>
+            <th scope="col" class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4"
+              >{t.excel.changelog.colLinks}</th
+            >
           </tr>
         </thead>
         <tbody class="divide-y divide-border-subtle">
@@ -166,48 +181,54 @@
                     >{/if}
                 </Link>
               </td>
-              <td class="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+              <td class="px-3 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums">
                 {#if entry.added_records > 0}
                   <span class="font-medium text-diff-add-foreground">
                     +{formatCount(entry.added_records)}
                   </span>
                 {:else}
-                  <span class="text-muted-foreground/50">0</span>
+                  <span class="text-muted-foreground">0</span>
                 {/if}
               </td>
-              <td class="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+              <td class="px-3 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums">
                 {#if entry.modified_records > 0}
                   <span class="font-medium text-diff-mod-foreground">
                     ~{formatCount(entry.modified_records)}
                   </span>
                 {:else}
-                  <span class="text-muted-foreground/50">0</span>
+                  <span class="text-muted-foreground">0</span>
                 {/if}
               </td>
-              <td class="px-3 py-2.5 text-right font-mono text-xs tabular-nums">
+              <td class="px-3 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums">
                 {#if entry.removed_records > 0}
                   <span class="font-medium text-diff-del-foreground">
                     -{formatCount(entry.removed_records)}
                   </span>
                 {:else}
-                  <span class="text-muted-foreground/50">0</span>
+                  <span class="text-muted-foreground">0</span>
                 {/if}
               </td>
-              <td class="px-4 py-2.5 text-right">
+              <td class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
                 <div class="inline-flex items-center justify-end gap-1.5 text-xs">
                   <Link
                     href={diffHref}
                     prefetch
-                    class="inline-flex h-7 items-center rounded-md border border-border bg-surface-subtle px-2 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                    aria-label={`${t.excel.changelog.viewDiff} — ${entry.filename}`}
+                    title={`${t.excel.changelog.viewDiff} — ${entry.filename}`}
+                    class="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border border-border bg-surface-subtle font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:w-auto sm:px-2"
                   >
-                    {t.excel.changelog.viewDiff}
+                    <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
+                    <span class="hidden sm:inline">{t.excel.changelog.viewDiff}</span>
                   </Link>
                   <Link
                     href={fileHref}
                     prefetch
-                    class="inline-flex h-7 items-center rounded-md border border-border-subtle bg-card px-2 text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                    aria-label={`${t.excel.changelog.browseFile} — ${entry.filename}`}
+                    title={`${t.excel.changelog.browseFile} — ${entry.filename}`}
+                    class="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border border-border-subtle bg-card font-medium whitespace-nowrap text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:w-auto sm:px-2"
                   >
-                    {t.excel.changelog.browseFile}
+                    <Table2 class="size-3.5 shrink-0" aria-hidden="true" />
+                    <span class="hidden sm:inline">{t.excel.changelog.browseFile}</span>
                   </Link>
                 </div>
               </td>
@@ -220,41 +241,6 @@
 {/snippet}
 
 <div class="flex flex-col gap-4">
-  <div class="flex flex-wrap items-center justify-between gap-2">
-    <p class="text-sm text-muted-foreground">
-      {#if changelog.from_version !== null && changelog.to_version !== null}
-        {formatMessage(t.excel.changelog.subtitle, {
-          from: changelog.from_version,
-          to: changelog.to_version,
-        })}
-      {:else}
-        {t.excel.diff.subtitleNoWindow}
-      {/if}
-    </p>
-
-    <div
-      role="group"
-      aria-label={t.search.dataLocaleLabel}
-      class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-    >
-      {#each supportedLocales as loc (loc)}
-        <button
-          type="button"
-          aria-pressed={queryState.locale === loc}
-          onclick={() => handleLocaleSwitch(loc)}
-          class={cn(
-            "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-            queryState.locale === loc
-              ? "bg-primary font-semibold text-primary-foreground"
-              : "text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          <span lang="en">{loc}</span>
-        </button>
-      {/each}
-    </div>
-  </div>
-
   <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
     <div class="flex flex-col gap-1 rounded-xl border border-border bg-card p-3.5">
       <span class="text-xs font-medium text-muted-foreground">
@@ -298,41 +284,33 @@
 
   {#if allEntries.length === 0}
     <div
-      class="rounded-xl border border-dashed border-border bg-card px-6 py-10 text-center text-sm text-muted-foreground"
+      class="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
     >
-      {formatMessage(t.excel.changelog.emptyNoEntries, { locale: queryState.locale })}
+      <p>{formatMessage(t.excel.changelog.emptyNoEntries, { locale: queryState.locale })}</p>
+      <LocaleSwitcher
+        locales={supportedLocales}
+        value={queryState.locale}
+        onSelect={handleLocaleSwitch}
+      />
     </div>
   {:else}
     <div
       class="flex flex-col gap-2.5 rounded-xl border border-border bg-card p-3.5 lg:flex-row lg:items-center lg:justify-between"
     >
-      <div class="relative flex min-w-0 flex-1 items-center gap-2">
-        <Input
-          type="search"
+      <search class="min-w-0 flex-1">
+        <SearchInput
           bind:value={filterText}
-          aria-label={t.excel.changelog.filterLabel}
+          ariaLabel={t.excel.changelog.filterLabel}
           placeholder={t.excel.changelog.filterPlaceholder}
-          class="min-w-0 flex-1"
+          class="w-full"
         />
-        {#if filterText.trim().length > 0}
-          <button
-            type="button"
-            onclick={() => {
-              filterText = "";
-            }}
-            aria-label={t.controls.clearInput}
-            class="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-surface-subtle text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
-            <X class="size-3.5" aria-hidden="true" />
-          </button>
-        {/if}
-      </div>
+      </search>
 
       <div class="flex flex-wrap items-center gap-2">
         <div
           role="group"
           aria-label={t.excel.changelog.kindGroupLabel}
-          class="flex flex-wrap items-center gap-1"
+          class="flex flex-wrap items-center gap-1.5"
         >
           <button
             type="button"
@@ -395,7 +373,7 @@
           <select
             aria-label={t.excel.changelog.sortLabel}
             bind:value={sortKey}
-            class="archival-select h-8 rounded-md border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+            class="archival-select h-8 rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
           >
             <option value="total">{t.excel.changelog.sortOptions.total}</option>
             <option value="modified">{t.excel.changelog.sortOptions.modified}</option>
@@ -406,12 +384,18 @@
             aria-hidden="true"
           />
         </div>
+
+        <LocaleSwitcher
+          locales={supportedLocales}
+          value={queryState.locale}
+          onSelect={handleLocaleSwitch}
+        />
       </div>
     </div>
 
     {#if filteredEntries.length === 0}
       <div
-        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card px-6 py-10 text-center text-sm text-muted-foreground"
+        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
       >
         <p>{t.excel.changelog.emptyFiltered}</p>
         <Button
@@ -430,6 +414,7 @@
         {#if addedEntries.length > 0}
           {@render sectionTable(
             "excel-cl-added-heading",
+            stripCountSuffix(t.excel.changelog.sectionNew),
             formatMessage(t.excel.changelog.sectionNew, {
               count: formatCount(addedEntries.length),
             }),
@@ -441,6 +426,7 @@
         {#if modifiedEntries.length > 0}
           {@render sectionTable(
             "excel-cl-modified-heading",
+            stripCountSuffix(t.excel.changelog.sectionModified),
             formatMessage(t.excel.changelog.sectionModified, {
               count: formatCount(modifiedEntries.length),
             }),

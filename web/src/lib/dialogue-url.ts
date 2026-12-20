@@ -2,6 +2,7 @@ import type {
   CollectionDetail,
   CollectionSummary,
   DialogueChangelogQueryState,
+  DialogueCollectionQueryState,
   DialogueIndexQueryState,
   DialogueLineRef,
   PoolPageResponse,
@@ -14,6 +15,7 @@ export type QuestFamily = NonNullable<CollectionSummary["quest_family"]>;
 export type DialogueTab = DialogueIndexQueryState["tab"];
 export type DialogueChangeFilter = NonNullable<DialogueIndexQueryState["change"]>;
 export type DialogueChangelogSubView = DialogueChangelogQueryState["view"];
+export type DialogueCollectionView = NonNullable<DialogueCollectionQueryState["view"]>;
 export type ChangeKind = NonNullable<DialogueChangelogQueryState["change_kind"]>;
 
 const DEFAULT_DIALOGUE_PAGE_SIZE = 50;
@@ -126,6 +128,7 @@ interface CollectionUrlOptions {
   readonly channel?: Channel;
   readonly locale?: Locale;
   readonly secondaryLocale?: Locale | null;
+  readonly view?: DialogueCollectionView;
   readonly changes?: boolean;
   readonly speaker?: string | null;
   readonly conv?: string | null;
@@ -142,6 +145,9 @@ export function buildDialogueCollectionUrl(
 ): string {
   const params = new URLSearchParams();
   appendCommonParams(params, options);
+  if (options.view === "redacted") {
+    params.set("view", "redacted");
+  }
   if (options.changes) {
     params.set("changes", "1");
   }

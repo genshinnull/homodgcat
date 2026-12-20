@@ -1379,7 +1379,7 @@
       <div class="flex flex-wrap items-center gap-2">
         <div
           class={cn(
-            "flex min-w-0 flex-1 basis-56 items-center gap-1 rounded-lg border bg-surface-subtle px-2 py-0.5 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30",
+            "flex h-8 min-w-0 flex-1 basis-56 items-center gap-1 rounded-lg border bg-surface-subtle px-2 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30",
             searchError !== null ? "border-diff-del-border" : "border-border",
           )}
         >
@@ -1405,7 +1405,7 @@
             aria-describedby={searchError !== null ? "excel-json-regex-error" : undefined}
             spellcheck="false"
             autocomplete="off"
-            class="h-7 min-w-0 flex-1 bg-transparent font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none"
+            class="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none"
           />
 
           {#if findInput.length > 0}
@@ -1496,7 +1496,7 @@
             placeholder={t.excel.file.jumpPlaceholderJson}
             class="w-32"
           />
-          <Button type="submit" variant="outline" size="sm" disabled={activeContent === null}>
+          <Button type="submit" variant="outline" disabled={activeContent === null}>
             <Crosshair class="size-3.5" aria-hidden="true" />
             <span>{t.excel.file.jumpSubmit}</span>
           </Button>

@@ -38,6 +38,7 @@ from homodgcat.query.models import (
     PoolWindowResponse,
     QuestListPage,
     QuestTagSummary,
+    RedactedTalksPageResponse,
     SearchResponse,
 )
 from homodgcat.web.codec import (
@@ -221,6 +222,7 @@ def _resolve_container_label(runtime: WebRuntime, state: TextSearchQueryState) -
                 state.collection_id,
                 channel=state.channel,
                 locale=state.locale,
+                include_speakers=False,
             )
             return detail.collection.title or state.collection_id
         if state.chapter_id is not None:
@@ -719,7 +721,7 @@ class PageController(Controller):
         )
         set_page_meta(
             request,
-            title=f"{tag} — Dialogue — {DEFAULT_SITE_TITLE}",
+            title=f"{tag_data.tag} — Dialogue — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
         return _inertia_page_content(
@@ -798,8 +800,11 @@ class PageController(Controller):
         bounded_content: BoundedCollectionContent | None = None
         pool_page: PoolPageResponse | None = None
         pool_window: PoolWindowResponse | None = None
+        redacted_page: RedactedTalksPageResponse | None = None
 
         if detail.is_bounded:
+            if state.view != "conversations":
+                state = msgspec.structs.replace(state, view="conversations")
             bounded_content = await runtime.cache.run_cached(
                 _cache_key(
                     runtime,
@@ -820,7 +825,33 @@ class PageController(Controller):
                     include_changes=state.changes,
                 ),
             )
+        elif state.view == "redacted" and detail.collection.redacted_line_count > 0:
+            offset = (state.page - 1) * state.limit
+            redacted_page = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_redacted_talks_page",
+                    (
+                        collection_id,
+                        state.channel,
+                        state.locale,
+                        state.secondary_locale,
+                        state.limit,
+                        offset,
+                    ),
+                ),
+                lambda: dialogue.get_redacted_talks_page(
+                    collection_id,
+                    channel=state.channel,
+                    locale=state.locale,
+                    limit=state.limit,
+                    offset=offset,
+                    secondary_locale=state.secondary_locale,
+                ),
+            )
         else:
+            if state.view != "conversations":
+                state = msgspec.structs.replace(state, view="conversations")
             if state.node is not None:
                 target_node = state.node
                 try:
@@ -895,6 +926,7 @@ class PageController(Controller):
                 bounded_content=bounded_content,
                 pool_page=pool_page,
                 pool_window=pool_window,
+                redacted_page=redacted_page,
                 error=error,
             ),
         )
@@ -1401,11 +1433,16 @@ class PageController(Controller):
                     _cache_key(
                         runtime,
                         "dialogue_changelog_quest_tags",
-                        (dialogue_state.channel, dialogue_state.locale),
+                        (
+                            dialogue_state.channel,
+                            dialogue_state.locale,
+                            dialogue_state.quest_family,
+                        ),
                     ),
                     lambda: dialogue.changelog_quest_tags(
                         channel=dialogue_state.channel,
                         locale=dialogue_state.locale,
+                        quest_family=dialogue_state.quest_family,
                     ),
                 )
             set_page_meta(
@@ -1492,9 +1529,13 @@ class InternalHelperController(Controller):
         limit: FromQuery[int] = 10,
         v: FromQuery[str | None] = None,
     ) -> Response[SpeakerAutocompleteResponse]:
+        info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            channel,
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
+            errors=errors,
         )
         resolved_locale: Locale = parse_locale(locale, errors)
         if errors:
@@ -1532,9 +1573,13 @@ class InternalHelperController(Controller):
         limit: FromQuery[int] = 10,
         v: FromQuery[str | None] = None,
     ) -> Response[CollectionAutocompleteResponse]:
+        info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            channel,
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
+            errors=errors,
         )
         resolved_locale: Locale = parse_locale(locale, errors)
         if errors:
@@ -1684,9 +1729,13 @@ class InternalHelperController(Controller):
         locale: FromQuery[str] = "CHS",
         v: FromQuery[str | None] = None,
     ) -> Response[CollectionSpeakersResponse]:
+        info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            channel,
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
+            errors=errors,
         )
         resolved_locale = parse_locale(locale, errors)
         cleaned_collection = collection.strip()
@@ -1739,9 +1788,13 @@ class InternalHelperController(Controller):
         tag: FromQuery[str | None] = None,
         v: FromQuery[str | None] = None,
     ) -> Response[ChangelogSpeakerCollectionsResponse]:
+        info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            channel,
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
+            errors=errors,
         )
         resolved_locale = parse_locale(locale, errors)
         resolved_kind = parse_collection_kind(kind, errors)

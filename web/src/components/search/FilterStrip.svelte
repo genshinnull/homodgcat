@@ -8,6 +8,7 @@
   import X from "@lucide/svelte/icons/x";
 
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
+  import { LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type {
     BundleInfo,
@@ -19,6 +20,7 @@
     TextSearchQueryState,
     VersionOption,
   } from "@/generated/types";
+  import { getPoolLabel } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
     buildHelperUrl,
@@ -54,7 +56,6 @@
     readonly onRemove: () => void;
   }
 
-  const LOCALES: readonly Locale[] = ["CHS", "EN"];
   const CHANGELOG_OPTIONS: readonly ChangelogFilter[] = ["all", "added", "modified"];
   const TEXT_SOURCES: readonly TextSource[] = ["TextMap", "Readable", "Subtitle"];
   const REF_KINDS: readonly RefKind[] = ["dialogue", "excel", "none"];
@@ -149,9 +150,30 @@
       (queryState.talk_role_id !== null ? `#${queryState.talk_role_id}` : ""),
   );
 
+  function isPoolCollectionId(id: string): boolean {
+    return id.startsWith("talk_type:") || id === "global_dialog" || id === "reminder";
+  }
+
+  function isPoolHit(item: CollectionSearchHit): boolean {
+    return (
+      item.collection_kind === "talk_type" ||
+      item.collection_kind === "global_dialog" ||
+      item.collection_kind === "reminder" ||
+      (item.collection_id !== null &&
+        item.collection_id !== undefined &&
+        isPoolCollectionId(item.collection_id))
+    );
+  }
+
+  const isActivePool = $derived(
+    queryState.collection_id !== null && isPoolCollectionId(queryState.collection_id),
+  );
+
   const containerFallbackLabel = $derived.by(() => {
     if (queryState.collection_id !== null) {
-      return queryState.collection_id;
+      return isPoolCollectionId(queryState.collection_id)
+        ? getPoolLabel(queryState.collection_id, t)
+        : queryState.collection_id;
     }
     if (queryState.chapter_id !== null) {
       return `${t.search.filters.matchKinds.chapter} #${queryState.chapter_id}`;
@@ -162,7 +184,11 @@
     return "";
   });
 
-  const containerDisplayValue = $derived(activeContainerLabel ?? containerFallbackLabel);
+  const containerDisplayValue = $derived(
+    isActivePool && queryState.collection_id !== null
+      ? getPoolLabel(queryState.collection_id, t)
+      : (activeContainerLabel ?? containerFallbackLabel),
+  );
 
   const activeChips = $derived.by<readonly FilterChip[]>(() => {
     const chips: FilterChip[] = [];
@@ -257,7 +283,7 @@
         id: "container",
         prefix: t.search.filters.container,
         value: containerDisplayValue,
-        valueLang: activeContainerLabel !== null ? dataLang : undefined,
+        valueLang: isActivePool ? undefined : activeContainerLabel !== null ? dataLang : undefined,
         label: `${t.search.filters.container}${colonSep}${containerDisplayValue}`,
         onRemove: () => {
           onNavigate({
@@ -548,37 +574,63 @@
   }
 
   function getCollectionLabel(item: CollectionSearchHit): string {
-    const parts: string[] = [];
-    if (item.num && item.num.length > 0) {
-      parts.push(item.num);
+    if (item.match_kind === "chapter") {
+      const label = [item.num, item.title]
+        .filter((part): part is string => Boolean(part && part.trim().length > 0))
+        .join(" ");
+      if (label.length > 0) {
+        return label;
+      }
+      if (item.chapter_id !== undefined && item.chapter_id !== null) {
+        return formatMessage(t.dialogue.browse.untitledChapter, { id: item.chapter_id });
+      }
+      return "";
     }
-    if (item.title && item.title.length > 0) {
-      parts.push(item.title);
+    if (item.match_kind === "activity") {
+      if (item.title && item.title.trim().length > 0) {
+        return item.title.trim();
+      }
+      if (item.activity_id !== undefined && item.activity_id !== null) {
+        return formatMessage(t.dialogue.browse.untitledActivity, { id: item.activity_id });
+      }
+      return "";
     }
-    if (parts.length > 0) {
-      return parts.join(" · ");
+    const targetId = item.collection_id ?? item.direct_collection_id ?? null;
+    if (targetId !== null && isPoolHit(item)) {
+      return getPoolLabel(targetId, t);
     }
-    if (item.collection_id) {
-      return item.collection_id;
+    if (item.title && item.title.trim().length > 0) {
+      return item.title.trim();
     }
-    if (item.chapter_id !== undefined && item.chapter_id !== null) {
-      return `#${item.chapter_id}`;
-    }
-    if (item.activity_id !== undefined && item.activity_id !== null) {
-      return `#${item.activity_id}`;
+    if (targetId !== null) {
+      return formatMessage(t.dialogue.browse.untitledCollection, { id: targetId });
     }
     return "";
   }
 
   function getCollectionMeta(item: CollectionSearchHit): string {
-    const parts: string[] = [t.search.filters.matchKinds[item.match_kind]];
-    if (item.quest_family) {
+    if (item.match_kind === "chapter") {
+      return item.quest_family
+        ? `${t.search.filters.matchKinds.chapter} · ${item.quest_family}`
+        : t.search.filters.matchKinds.chapter;
+    }
+    if (item.match_kind === "activity") {
+      return t.search.filters.matchKinds.activity;
+    }
+    const parts: string[] = [];
+    if (item.collection_kind === "anecdote") {
+      parts.push(t.dialogue.collectionKinds.anecdote);
+    } else if (item.collection_kind === "activity_talk") {
+      parts.push(t.dialogue.collectionKinds.activity_talk);
+    } else if (item.quest_family) {
       parts.push(item.quest_family);
+    } else if (!isPoolHit(item)) {
+      parts.push(t.search.filters.matchKinds.collection);
     }
     if (item.parent_title) {
       parts.push(item.parent_title);
     }
-    return parts.join(" · ");
+    return parts.join(" · ") || item.collection_id || t.search.filters.matchKinds.collection;
   }
 
   function handleSelectCollection(item: CollectionSearchHit): void {
@@ -681,47 +733,19 @@
 
 <div class="flex flex-col gap-2.5">
   <div class="flex flex-wrap items-center gap-2">
-    <div
-      role="group"
-      aria-label={t.search.dataLocaleLabel}
-      class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-    >
-      {#each LOCALES as loc (loc)}
-        <button
-          type="button"
-          aria-pressed={queryState.locale === loc}
-          onclick={() => handleLocaleChange(loc)}
-          class={cn(
-            "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-            queryState.locale === loc
-              ? "bg-primary font-semibold text-primary-foreground"
-              : "text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          <span lang="en">{loc}</span>
-        </button>
-      {/each}
-    </div>
+    <LocaleSwitcher value={queryState.locale} onSelect={handleLocaleChange} />
 
-    <button
-      type="button"
-      aria-pressed={queryState.secondary_locale !== null}
+    <SecondaryLocaleToggle
+      counterpartLocale={otherLocale}
+      active={queryState.secondary_locale !== null}
       onclick={handleToggleSecondary}
-      class={cn(
-        "inline-flex h-8 items-center rounded-lg border px-2.5 font-mono text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-        queryState.secondary_locale !== null
-          ? "border-primary/40 bg-accent text-accent-foreground"
-          : "border-border bg-card text-foreground hover:bg-muted",
-      )}
-    >
-      {formatMessage(t.search.secondaryToggle, { locale: otherLocale })}
-    </button>
+    />
 
     {#if changelogMode}
       <div
         role="group"
         aria-label={t.changelog.dialogue.changeFilterAriaLabel}
-        class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+        class="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
       >
         {#each CHANGELOG_OPTIONS as option (option)}
           <button
@@ -729,7 +753,7 @@
             aria-pressed={(queryState.changelog ?? "all") === option}
             onclick={() => handleChangelogChange(option)}
             class={cn(
-              "inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              "inline-flex h-full items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
               (queryState.changelog ?? "all") === option
                 ? "bg-primary font-semibold text-primary-foreground"
                 : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -946,7 +970,7 @@
                     id="filter-version-min"
                     value={queryState.first_seen_min ?? ""}
                     onchange={handleVersionMinChange}
-                    class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2 font-mono text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                    class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2.5 font-mono text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
                   >
                     <option value="">{t.search.filters.anyVersion}</option>
                     {#each availableVersions as ver (`${ver.channel}-${ver.label}`)}
@@ -969,7 +993,7 @@
                     id="filter-version-max"
                     value={queryState.first_seen_max ?? ""}
                     onchange={handleVersionMaxChange}
-                    class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2 font-mono text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+                    class="archival-select h-8 w-full rounded-lg border border-input bg-card pr-7 pl-2.5 font-mono text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
                   >
                     <option value="">{t.search.filters.anyVersion}</option>
                     {#each availableVersions as ver (`${ver.channel}-${ver.label}`)}

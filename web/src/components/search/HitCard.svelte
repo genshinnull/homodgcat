@@ -9,13 +9,13 @@
   import type { DocKeysTarget } from "@/components/search/DocKeysDrawer.svelte";
   import type { HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
   import KeyRow from "@/components/search/KeyRow.svelte";
+  import { DiffViewToggle, type DiffViewMode } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type { SearchHit, TextSearchQueryState } from "@/generated/types";
   import { buildDuplicateNodeRefKeys } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { collectSharedSecondary } from "@/lib/text-render.ts";
-  import { cn } from "@/lib/utils.ts";
 
   interface Props {
     hit: SearchHit;
@@ -26,7 +26,7 @@
 
   let { hit, state: queryState, onOpenHistory, onOpenKeys }: Props = $props();
 
-  let diffViewMode = $state<"diff" | "latest">("diff");
+  let diffViewMode = $state<DiffViewMode>("diff");
   let copiedId = $state<string | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
@@ -174,42 +174,12 @@
     {#if hasAnyModifiedDiff || queryState.secondary_locale === null}
       <div class="flex shrink-0 items-center gap-1.5">
         {#if hasAnyModifiedDiff}
-          <div
-            role="group"
-            aria-label={t.search.results.diffViewLabel}
-            class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-          >
-            <button
-              type="button"
-              aria-pressed={diffViewMode === "diff"}
-              onclick={() => {
-                diffViewMode = "diff";
-              }}
-              class={cn(
-                "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                diffViewMode === "diff"
-                  ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              {t.search.results.diffViewInline}
-            </button>
-            <button
-              type="button"
-              aria-pressed={diffViewMode === "latest"}
-              onclick={() => {
-                diffViewMode = "latest";
-              }}
-              class={cn(
-                "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                diffViewMode === "latest"
-                  ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
-              )}
-            >
-              {t.search.results.diffViewLatest}
-            </button>
-          </div>
+          <DiffViewToggle
+            value={diffViewMode}
+            onchange={(next) => {
+              diffViewMode = next;
+            }}
+          />
         {/if}
 
         {#if queryState.secondary_locale === null}
@@ -220,7 +190,7 @@
             title={copiedId === "text:primary"
               ? t.search.results.copiedText
               : t.search.results.copyText}
-            class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+            class="inline-flex size-7 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             {#if copiedId === "text:primary"}
               <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />

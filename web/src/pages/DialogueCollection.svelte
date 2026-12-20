@@ -39,6 +39,12 @@
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
+  import {
+    DiffViewToggle,
+    LocaleSwitcher,
+    SecondaryLocaleToggle,
+    type DiffViewMode,
+  } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type {
@@ -55,6 +61,7 @@
     flattenBoundedScript,
     formatVoiceCueLabel,
     getSubquestPrimaryLabel,
+    redactedTalkMatchesVoiceCue,
     resolveLineChangeKind,
     resolveSubtitleChangeKind,
     scrollElementIntoViewAsync,
@@ -75,6 +82,7 @@
     resolveFullConvKey,
     resolvePoolEmptyState,
     shouldResetPoolPageOnViewSwitch,
+    type DialogueCollectionView,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
@@ -94,6 +102,7 @@
     bounded_content,
     pool_page,
     pool_window,
+    redacted_page = null,
     error,
   }: DialogueCollectionPageProps = $props();
 
@@ -107,6 +116,12 @@
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const channelVersion = $derived(channel === "BETA" ? bundle.latest_beta : bundle.latest_rel);
   const redactedLineCount = $derived(collection.redacted_line_count ?? 0);
+  const activeView = $derived<DialogueCollectionView>(
+    !detail.is_bounded && queryState.view === "redacted" && redactedLineCount > 0
+      ? "redacted"
+      : "conversations",
+  );
+  const redactedTalkCount = $derived(detail.redacted_talk_count ?? redacted_page?.total_talks ?? 0);
   const lineCount = $derived(collection.line_count ?? 0);
   const voicedLineCount = $derived(detail.voiced_line_count ?? 0);
   const redactedVoicedLineCount = $derived(detail.redacted_voiced_line_count ?? 0);
@@ -127,7 +142,7 @@
   const urlNode = $derived(queryState.node);
 
   let showTechIds = $state(false);
-  let diffDisplayMode = $state<"diff" | "latest">("diff");
+  let diffDisplayMode = $state<DiffViewMode>("diff");
   let desktopPanelOpen = $derived(secondaryLocale === null);
   let mobilePanelOpen = $state(false);
   let selectedSpeakers = $derived.by<string[]>(() => {
@@ -433,9 +448,32 @@
   const poolConversations = $derived<readonly ConversationView[]>(
     pool_window !== null ? (pool_window.conversations ?? []) : (pool_page?.conversations ?? []),
   );
-  const poolRedactedTalks = $derived<readonly RedactedTalkView[]>(pool_page?.redacted_talks ?? []);
+  const poolRedactedTalks = $derived<readonly RedactedTalkView[]>(redacted_page?.talks ?? []);
+  let activeVoiceCueKey = $derived.by<string | null>(() => {
+    void channel;
+    void collectionId;
+    void activeView;
+    void queryState.page;
+    return null;
+  });
+  const activeVoiceCue = $derived(
+    activeVoiceCueKey === null
+      ? null
+      : (redactedVoiceCues.find(
+          (cue) => `${cue.voice_dir}:${cue.voice_token}` === activeVoiceCueKey,
+        ) ?? null),
+  );
+  const visiblePoolRedactedTalks = $derived<readonly RedactedTalkView[]>(
+    activeVoiceCue === null
+      ? poolRedactedTalks
+      : poolRedactedTalks.filter((talk) => redactedTalkMatchesVoiceCue(talk, activeVoiceCue)),
+  );
   const resetPoolPageOnViewSwitch = $derived(
-    shouldResetPoolPageOnViewSwitch(detail.is_bounded, queryState.changes, queryState.node),
+    shouldResetPoolPageOnViewSwitch(
+      detail.is_bounded,
+      activeView === "conversations" && queryState.changes,
+      queryState.node,
+    ),
   );
   const poolEmptyState = $derived(
     resolvePoolEmptyState({
@@ -541,6 +579,8 @@
       }),
     ),
   );
+
+  const rootDialogueHref = $derived(buildDialogueIndexUrl({ channel, locale }));
 
   const parentTabHref = $derived.by(() => {
     if (!detail.is_bounded) {
@@ -701,7 +741,7 @@
 
   const runInitialLanding: Attachment<HTMLElement> = (node) => {
     scriptContainer = node;
-    const landingKey = `${channel}:${collectionId}:${urlChanges}:${urlConv ?? ""}:${urlNode ?? ""}`;
+    const landingKey = `${channel}:${collectionId}:${activeView}:${urlChanges}:${urlConv ?? ""}:${urlNode ?? ""}`;
     if (landingKey === lastLandedKey) {
       return () => {
         if (scriptContainer === node) {
@@ -887,6 +927,7 @@
     overrides: Partial<{
       locale: Locale;
       secondaryLocale: Locale | null;
+      view: DialogueCollectionView;
       changes: boolean;
       node: number | null;
       page: number;
@@ -904,8 +945,19 @@
             ? "EN"
             : "CHS"
           : secondaryLocale;
+    const nextView = overrides.view ?? activeView;
+    const viewChanged = nextView !== activeView;
+    const nextChanges = nextView === "redacted" ? false : (overrides.changes ?? queryState.changes);
+    const nextNode =
+      nextView === "redacted"
+        ? null
+        : overrides.node !== undefined
+          ? overrides.node
+          : queryState.node;
+    const nextPage = viewChanged ? (overrides.page ?? 1) : (overrides.page ?? queryState.page);
     const localeChanged = nextLocale !== locale;
-    const keepPosition = overrides.node === undefined && overrides.page === undefined;
+    const keepPosition =
+      !viewChanged && overrides.node === undefined && overrides.page === undefined;
     const currentHash =
       keepPosition && typeof window !== "undefined" && window.location.hash.length > 1
         ? window.location.hash
@@ -924,12 +976,13 @@
         channel,
         locale: nextLocale,
         secondaryLocale: nextSecondary,
-        changes: overrides.changes ?? queryState.changes,
+        view: nextView,
+        changes: nextChanges,
         speaker: nextSpeaker,
         conv: keepPosition ? queryState.conv : null,
-        node: overrides.node !== undefined ? overrides.node : queryState.node,
+        node: nextNode,
         radius: queryState.radius,
-        page: overrides.page ?? queryState.page,
+        page: nextPage,
         limit: queryState.limit,
         hash: currentHash,
       }),
@@ -945,18 +998,26 @@
     if (next === channel) {
       return;
     }
-    const keepChanges = queryState.changes && Boolean(detail.other_channel_has_changelog);
+    const nextView: DialogueCollectionView = next === "BETA" ? activeView : "conversations";
+    const keepChanges =
+      nextView === "conversations" &&
+      queryState.changes &&
+      Boolean(detail.other_channel_has_changelog);
     router.get(
       buildDialogueCollectionUrl(collectionId, {
         channel: next,
         locale,
         secondaryLocale,
+        view: nextView,
         changes: keepChanges,
         speaker: urlSpeaker,
         conv: queryState.conv,
-        node: queryState.node,
+        node: nextView === "redacted" ? null : queryState.node,
         radius: queryState.radius,
-        page: !detail.is_bounded && queryState.changes ? 1 : queryState.page,
+        page:
+          (!detail.is_bounded && queryState.changes) || nextView !== activeView
+            ? 1
+            : queryState.page,
         limit: queryState.limit,
       }),
     );
@@ -1045,7 +1106,7 @@
   </div>
 {/snippet}
 
-{#snippet renderRedactedVoiceCuesCard(showJumpLink: boolean)}
+{#snippet renderRedactedVoiceCuesCard(interactive: boolean)}
   {#if redactedVoiceCues.length > 0}
     <section
       aria-label={t.dialogue.redacted.voiceCuesTitle}
@@ -1068,14 +1129,6 @@
             </span>
           {/if}
         </div>
-        {#if showJumpLink}
-          <a
-            href="#redacted-talks"
-            class="text-xs font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-          >
-            {t.dialogue.redacted.jumpToRedactedTalks}
-          </a>
-        {/if}
       </div>
 
       <p class="text-[11px] leading-relaxed text-muted-foreground">
@@ -1084,15 +1137,45 @@
 
       <div class="flex flex-wrap items-center gap-1.5">
         {#each redactedVoiceCues as cue (`${cue.voice_dir}:${cue.voice_token}`)}
-          <span
-            title={cue.sample_file}
-            class="inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-mono text-[11px] text-foreground tabular-nums"
-          >
-            <code lang="en">{formatVoiceCueLabel(cue)}</code>
-            <span class="text-muted-foreground">
-              ({numberFormatter.format(cue.voiced_line_count)})
+          {@const cueKey = `${cue.voice_dir}:${cue.voice_token}`}
+          {@const cueCountLabel =
+            uiLang === "zh-Hans"
+              ? `（${numberFormatter.format(cue.voiced_line_count)}）`
+              : `(${numberFormatter.format(cue.voiced_line_count)})`}
+          {#if interactive}
+            {@const isSelected = activeVoiceCueKey === cueKey}
+            <button
+              type="button"
+              aria-pressed={isSelected}
+              title={cue.sample_file}
+              onclick={() => {
+                activeVoiceCueKey = isSelected ? null : cueKey;
+              }}
+              class={cn(
+                "inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                uiLang === "zh-Hans" ? "gap-0" : "gap-1",
+                isSelected
+                  ? "border-primary bg-primary text-primary-foreground"
+                  : "border-border bg-surface-subtle text-foreground hover:border-primary/50 hover:bg-muted",
+              )}
+            >
+              <code lang="en">{formatVoiceCueLabel(cue)}</code>
+              <span class={isSelected ? "opacity-85" : "text-muted-foreground"}>
+                {cueCountLabel}
+              </span>
+            </button>
+          {:else}
+            <span
+              title={cue.sample_file}
+              class={cn(
+                "inline-flex items-center rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-mono text-[11px] text-foreground tabular-nums",
+                uiLang === "zh-Hans" ? "gap-0" : "gap-1",
+              )}
+            >
+              <code lang="en">{formatVoiceCueLabel(cue)}</code>
+              <span class="text-muted-foreground">{cueCountLabel}</span>
             </span>
-          </span>
+          {/if}
         {/each}
         {#if redactedUnvoicedLineCount > 0}
           <span
@@ -1104,6 +1187,28 @@
           </span>
         {/if}
       </div>
+
+      {#if interactive && activeVoiceCue !== null}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2 text-xs"
+        >
+          <span class="font-medium text-foreground">
+            {formatMessage(t.dialogue.redacted.cueFilterActive, {
+              cue: formatVoiceCueLabel(activeVoiceCue),
+            })}
+          </span>
+          <Button
+            variant="outline"
+            size="xs"
+            onclick={() => {
+              activeVoiceCueKey = null;
+            }}
+          >
+            <X class="size-3" aria-hidden="true" />
+            <span>{t.dialogue.redacted.clearCueFilter}</span>
+          </Button>
+        </div>
+      {/if}
     </section>
   {/if}
 {/snippet}
@@ -1116,7 +1221,7 @@
     id={domId}
     tabindex="-1"
     class={cn(
-      "flex scroll-mt-32 flex-col gap-2 rounded-xl border bg-surface-subtle/80 p-3.5 transition-colors outline-none",
+      "flex scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] flex-col gap-2 rounded-xl border bg-surface-subtle/80 p-3.5 transition-colors outline-none",
       queryState.changes && subChangeKind === "modified"
         ? "border-diff-mod-border bg-diff-mod/25"
         : queryState.changes && subChangeKind === "added"
@@ -1161,7 +1266,7 @@
           title={copiedId === `sub:${domId}`
             ? t.search.results.copiedText
             : t.dialogue.reader.copyLine}
-          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {#if copiedId === `sub:${domId}`}
             <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
@@ -1176,7 +1281,7 @@
           title={copiedId === `sublink:${domId}`
             ? t.dialogue.reader.copiedPermalink
             : t.dialogue.reader.copyPermalink}
-          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {#if copiedId === `sublink:${domId}`}
             <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
@@ -1197,7 +1302,7 @@
           }}
           aria-label={t.search.results.historyButton}
           title={t.search.results.historyButton}
-          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground hover:bg-muted hover:text-foreground"
+          class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           <Clock class="size-3" aria-hidden="true" />
         </button>
@@ -1205,8 +1310,11 @@
     </header>
 
     {#if secondaryLocale !== null}
-      <div class="grid gap-3 md:grid-cols-2 md:gap-4">
-        <div lang={primaryLang} class="text-sm leading-relaxed whitespace-pre-wrap text-foreground">
+      <div class="grid gap-3 md:grid-cols-2 md:gap-0">
+        <div
+          lang={primaryLang}
+          class="text-sm leading-relaxed whitespace-pre-wrap text-foreground md:pr-4"
+        >
           {#if queryState.changes && diffDisplayMode === "diff" && sub.change?.kind === "modified" && (sub.change.diff?.length ?? 0) > 0}
             <DiffView blocks={sub.change.diff ?? []} text={sub.text} lang={primaryLang} />
           {:else}
@@ -1263,21 +1371,27 @@
   <span class="sr-only" role="status" aria-live="polite">{liveAnnouncement}</span>
 
   <div
-    class={cn("flex flex-col gap-5", detail.is_bounded && visibleLines.length > 0 ? "lg:pr-8" : "")}
+    class={cn(
+      "flex flex-col gap-5",
+      detail.is_bounded && visibleLines.length > 0 ? "lg:pr-8 2xl:pr-0" : "",
+    )}
   >
     <header class="flex flex-col gap-3 border-b border-border pb-4">
       <nav
         aria-label={t.dialogue.breadcrumbAriaLabel}
         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
       >
-        <Link href={parentTabHref} class="hover:text-primary hover:underline">
+        <Link
+          href={rootDialogueHref}
+          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        >
           {t.dialogue.chapterPage.breadcrumbRoot}
         </Link>
         {#if detail.chapter !== null && detail.chapter !== undefined}
           <ChevronRight class="size-3.5" aria-hidden="true" />
           <Link
             href={buildDialogueChapterUrl(detail.chapter.chapter_id, locale, channel)}
-            class="hover:text-primary hover:underline"
+            class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <span lang={detail.chapter.title || detail.chapter.num ? primaryLang : undefined}>
               {[detail.chapter.num, detail.chapter.title].filter(Boolean).join(" ") ||
@@ -1294,12 +1408,18 @@
           </Link>
         {:else if !detail.is_bounded}
           <ChevronRight class="size-3.5" aria-hidden="true" />
-          <Link href={parentTabHref} class="hover:text-primary hover:underline">
+          <Link
+            href={parentTabHref}
+            class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
             {t.dialogue.tabs.pools}
           </Link>
         {:else}
           <ChevronRight class="size-3.5" aria-hidden="true" />
-          <Link href={parentTabHref} class="hover:text-primary hover:underline">
+          <Link
+            href={parentTabHref}
+            class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          >
             {getCollectionKindLabel(collection.kind, t)}
           </Link>
         {/if}
@@ -1321,7 +1441,7 @@
             {#if collection.quest_tag}
               <Link
                 href={buildDialogueTagUrl(collection.quest_tag, locale, channel)}
-                class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
               >
                 <Tag class="size-3" aria-hidden="true" />
                 <span>{getQuestTagLabel(collection.quest_tag, t)}</span>
@@ -1392,7 +1512,7 @@
             {#if detail.is_bounded && voicedLineCount > 0}
               <span aria-hidden="true">·</span>
               <span
-                title={t.dialogue.voice.scriptedTooltip}
+                title={t.dialogue.voice.voicedBadgeTooltip}
                 class="inline-flex items-center gap-1 font-mono tabular-nums"
               >
                 <Volume2 class="size-3 shrink-0 opacity-80" aria-hidden="true" />
@@ -1424,52 +1544,25 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label={t.search.dataLocaleLabel}
-            class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-          >
-            {#each supported_locales as loc (loc)}
-              <button
-                type="button"
-                aria-pressed={locale === loc}
-                onclick={() => {
-                  if (loc !== locale) {
-                    navigateCollection({
-                      locale: loc,
-                      ...(resetPoolPageOnViewSwitch ? { page: 1 } : {}),
-                    });
-                  }
-                }}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors",
-                  locale === loc
-                    ? "bg-primary font-semibold text-primary-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <span lang="en">{loc}</span>
-              </button>
-            {/each}
-          </div>
+          <LocaleSwitcher
+            locales={supported_locales}
+            value={locale}
+            onSelect={(loc) =>
+              navigateCollection({
+                locale: loc,
+                ...(resetPoolPageOnViewSwitch ? { page: 1 } : {}),
+              })}
+          />
 
-          <button
-            type="button"
-            aria-pressed={secondaryLocale !== null}
+          <SecondaryLocaleToggle
+            {counterpartLocale}
+            active={secondaryLocale !== null}
             onclick={() =>
               navigateCollection({
                 secondaryLocale: secondaryLocale === null ? counterpartLocale : null,
                 ...(resetPoolPageOnViewSwitch ? { page: 1 } : {}),
               })}
-            class={cn(
-              "inline-flex h-8 items-center rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-              secondaryLocale !== null
-                ? "border-primary bg-primary text-primary-foreground"
-                : "border-border bg-card text-foreground hover:bg-muted",
-            )}
-          >
-            {formatMessage(t.search.secondaryToggle, { locale: counterpartLocale })}
-          </button>
+          />
 
           <button
             type="button"
@@ -1478,7 +1571,7 @@
               showTechIds = !showTechIds;
             }}
             class={cn(
-              "inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors",
+              "inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
               showTechIds
                 ? "border-primary/50 bg-accent text-accent-foreground"
                 : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -1488,14 +1581,16 @@
             <span>{t.dialogue.reader.showTechIds}</span>
           </button>
 
-          {#if canToggleChanges && !queryState.changes}
+          {#if canToggleChanges && (!queryState.changes || activeView === "redacted")}
             <button
               type="button"
               onclick={() =>
                 navigateCollection(
-                  detail.is_bounded ? { changes: true } : { changes: true, node: null, page: 1 },
+                  detail.is_bounded
+                    ? { changes: true }
+                    : { view: "conversations", changes: true, node: null, page: 1 },
                 )}
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-diff-mod-border bg-diff-mod px-2.5 text-xs font-medium text-diff-mod-foreground transition-colors hover:opacity-90"
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-diff-mod-border bg-diff-mod px-2.5 text-xs font-medium text-diff-mod-foreground transition-colors hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
             >
               <FileDiff class="size-3.5" aria-hidden="true" />
               <span>
@@ -1509,7 +1604,7 @@
           {#if hasSearchableContent}
             <Link
               href={collectionSearchUrl}
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle"
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
             >
               <Search class="size-3.5" aria-hidden="true" />
               <span>{t.dialogue.reader.searchInCollection}</span>
@@ -1523,7 +1618,7 @@
               onclick={() => {
                 desktopPanelOpen = !desktopPanelOpen;
               }}
-              class="hidden h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted xl:inline-flex"
+              class="hidden h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring xl:inline-flex"
             >
               <PanelRightOpen class="size-3.5" aria-hidden="true" />
               <span>
@@ -1539,7 +1634,7 @@
               onclick={() => {
                 mobilePanelOpen = true;
               }}
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted xl:hidden"
+              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring xl:hidden"
             >
               <PanelRightOpen class="size-3.5" aria-hidden="true" />
               <span>
@@ -1558,7 +1653,7 @@
             {#each detail.activities ?? [] as act (act.activity_id)}
               <Link
                 href={buildDialogueActivityUrl(act.activity_id, locale, channel)}
-                class="inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 text-foreground hover:border-primary/50 hover:text-primary"
+                class="inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
               >
                 <Calendar class="size-3" aria-hidden="true" />
                 <span lang={act.title ? primaryLang : undefined}>
@@ -1578,7 +1673,7 @@
                     locale,
                     secondaryLocale,
                   })}
-                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground hover:border-primary/50 hover:text-primary"
+                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                 >
                   <ArrowLeft class="size-3" aria-hidden="true" />
                   <span>{t.dialogue.reader.prevQuest}</span>
@@ -1591,7 +1686,7 @@
                     locale,
                     secondaryLocale,
                   })}
-                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground hover:border-primary/50 hover:text-primary"
+                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                 >
                   <span>{t.dialogue.reader.nextQuest}</span>
                   <ArrowRight class="size-3" aria-hidden="true" />
@@ -1609,8 +1704,8 @@
           {#if queryState.changes || selectedSpeakers.length > 0 || visibleLines.length > 0}
             <div
               class={cn(
-                "sticky top-0 z-20 flex flex-col gap-1.5 pt-1 md:top-[3.35rem]",
-                !queryState.changes && selectedSpeakers.length === 0 ? "lg:static lg:pt-0" : "",
+                "sticky top-0 z-20 flex flex-col gap-1.5 pt-1 lg:top-[var(--sticky-header-offset)]",
+                !queryState.changes && selectedSpeakers.length === 0 ? "lg:contents" : "",
               )}
             >
               {#if selectedSpeakers.length > 0}
@@ -1624,7 +1719,7 @@
                         type="button"
                         aria-label={formatMessage(t.search.filters.chipRemove, { label: spName })}
                         onclick={() => toggleSpeakerSelection(spName)}
-                        class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground hover:border-primary/50"
+                        class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground transition-colors hover:border-primary/50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <span
                           class="size-2 rounded-full bg-[var(--dot-color)]"
@@ -1648,7 +1743,7 @@
                         )}
                         title={t.dialogue.reader.speakerMenu.searchAllText}
                         aria-label={t.dialogue.reader.speakerMenu.searchAllText}
-                        class="inline-flex h-6 items-center gap-1 rounded-md border border-border-subtle bg-surface-subtle px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+                        class="inline-flex h-6 items-center gap-1 rounded-md border border-border-subtle bg-surface-subtle px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <Search class="size-3" aria-hidden="true" />
                         <span class="hidden sm:inline">
@@ -1775,42 +1870,12 @@
                       <span>{t.dialogue.reader.changesFilterConvs}</span>
                     </label>
 
-                    <div
-                      role="group"
-                      aria-label={t.search.results.diffViewLabel}
-                      class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-                    >
-                      <button
-                        type="button"
-                        aria-pressed={diffDisplayMode === "diff"}
-                        onclick={() => {
-                          diffDisplayMode = "diff";
-                        }}
-                        class={cn(
-                          "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
-                          diffDisplayMode === "diff"
-                            ? "bg-primary font-semibold text-primary-foreground"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {t.search.results.diffViewInline}
-                      </button>
-                      <button
-                        type="button"
-                        aria-pressed={diffDisplayMode === "latest"}
-                        onclick={() => {
-                          diffDisplayMode = "latest";
-                        }}
-                        class={cn(
-                          "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
-                          diffDisplayMode === "latest"
-                            ? "bg-primary font-semibold text-primary-foreground"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {t.search.results.diffViewLatest}
-                      </button>
-                    </div>
+                    <DiffViewToggle
+                      value={diffDisplayMode}
+                      onchange={(next) => {
+                        diffDisplayMode = next;
+                      }}
+                    />
 
                     <Button
                       variant="outline"
@@ -1937,7 +2002,7 @@
                     <div
                       id={`subquest-${sq.subquest_id}`}
                       tabindex="-1"
-                      class="flex scroll-mt-36 flex-wrap items-baseline justify-between gap-2 pb-0.5 text-muted-foreground outline-none"
+                      class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-wrap items-baseline justify-between gap-2 pb-0.5 text-muted-foreground outline-none"
                     >
                       <div class="flex min-w-0 flex-wrap items-baseline gap-2">
                         <span class="font-mono text-xs font-medium text-muted-foreground/70">
@@ -1963,7 +2028,7 @@
                   <section
                     id={`subquest-${sq.subquest_id}`}
                     tabindex="-1"
-                    class="flex scroll-mt-36 flex-col gap-2.5 outline-none"
+                    class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
                   >
                     <div
                       class="flex flex-wrap items-baseline justify-between gap-2 border-b border-border-subtle pb-1.5"
@@ -2027,8 +2092,10 @@
                       <RedactedTalksSection
                         talks={sqRedacted}
                         {locale}
+                        {secondaryLocale}
                         {showTechIds}
                         {copiedId}
+                        framed={true}
                         onCopyText={(id, value) => void copyText(id, value)}
                       />
                     {/if}
@@ -2090,20 +2157,16 @@
               {/if}
 
               {#if unattachedRedacted.length > 0}
-                <section class="flex flex-col gap-2.5">
-                  <h2
-                    class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
-                  >
-                    {t.dialogue.redacted.unattachedRedactedHeading}
-                  </h2>
-                  <RedactedTalksSection
-                    talks={unattachedRedacted}
-                    {locale}
-                    {showTechIds}
-                    {copiedId}
-                    onCopyText={(id, value) => void copyText(id, value)}
-                  />
-                </section>
+                <RedactedTalksSection
+                  talks={unattachedRedacted}
+                  {locale}
+                  {secondaryLocale}
+                  {showTechIds}
+                  {copiedId}
+                  heading={t.dialogue.redacted.unattachedRedactedHeading}
+                  framed={true}
+                  onCopyText={(id, value) => void copyText(id, value)}
+                />
               {/if}
             {:else}
               {@const flatConvs = (bounded_content.conversations ?? []).filter((c) =>
@@ -2156,8 +2219,10 @@
                   <RedactedTalksSection
                     talks={flatRedacted}
                     {locale}
+                    {secondaryLocale}
                     {showTechIds}
                     {copiedId}
+                    framed={true}
                     onCopyText={(id, value) => void copyText(id, value)}
                   />
                 {/if}
@@ -2199,218 +2264,69 @@
       </div>
     {:else}
       <div class="flex flex-col gap-4">
-        {#if queryState.changes}
-          <div
-            class="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-diff-mod-border bg-card/95 px-3.5 py-2.5 text-xs shadow-sm backdrop-blur-md md:top-[3.35rem]"
-          >
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="inline-flex items-center gap-1.5 font-semibold text-foreground">
-                <FileDiff class="size-4 text-diff-mod-foreground" aria-hidden="true" />
-                <span>{t.dialogue.reader.changesBarTitle}</span>
-              </span>
-              {#if (detail.changelog_new_line_count ?? 0) > 0}
-                <span
-                  class="rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-[11px] font-medium text-diff-add-foreground"
-                >
-                  {formatMessage(t.changelog.dialogue.addedLinesShort, {
-                    count: numberFormatter.format(detail.changelog_new_line_count ?? 0),
-                  })}
-                </span>
-              {:else if secondaryLocale !== null && (detail.secondary_changelog_new_line_count ?? 0) > 0}
-                <span
-                  class="rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-[11px] font-medium text-diff-add-foreground"
-                >
-                  {secondaryLocale}
-                  {formatMessage(t.changelog.dialogue.addedLinesShort, {
-                    count: numberFormatter.format(detail.secondary_changelog_new_line_count ?? 0),
-                  })}
-                </span>
-              {/if}
-              {#if (detail.changelog_modified_line_count ?? 0) > 0}
-                <span
-                  class="rounded-full border border-diff-mod-border bg-diff-mod px-2 py-0.5 text-[11px] font-medium text-diff-mod-foreground"
-                >
-                  {formatMessage(t.changelog.dialogue.modifiedLinesShort, {
-                    count: numberFormatter.format(detail.changelog_modified_line_count ?? 0),
-                  })}
-                </span>
-              {/if}
-              {#if secondaryLocale !== null && (detail.secondary_changelog_modified_line_count ?? 0) > 0}
-                <span
-                  class="rounded-full border border-diff-mod-border bg-diff-mod px-2 py-0.5 text-[11px] font-medium text-diff-mod-foreground"
-                >
-                  {secondaryLocale}
-                  {formatMessage(t.changelog.dialogue.modifiedLinesShort, {
-                    count: numberFormatter.format(
-                      detail.secondary_changelog_modified_line_count ?? 0,
-                    ),
-                  })}
-                </span>
-              {/if}
-              {#if pool_page !== null && pool_page.changes_only}
-                <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
-                  {formatMessage(t.dialogue.reader.poolChangedConvsCount, {
-                    count: numberFormatter.format(pool_page.total_conversations),
-                  })}
-                </span>
-              {/if}
-            </div>
-
-            <div class="flex flex-wrap items-center gap-2">
-              <div
-                role="group"
-                aria-label={t.search.results.diffViewLabel}
-                class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-              >
-                <button
-                  type="button"
-                  aria-pressed={diffDisplayMode === "diff"}
-                  onclick={() => {
-                    diffDisplayMode = "diff";
-                  }}
-                  class={cn(
-                    "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
-                    diffDisplayMode === "diff"
-                      ? "bg-primary font-semibold text-primary-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {t.search.results.diffViewInline}
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={diffDisplayMode === "latest"}
-                  onclick={() => {
-                    diffDisplayMode = "latest";
-                  }}
-                  class={cn(
-                    "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
-                    diffDisplayMode === "latest"
-                      ? "bg-primary font-semibold text-primary-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {t.search.results.diffViewLatest}
-                </button>
-              </div>
-
-              <Button
-                variant="outline"
-                size="xs"
-                onclick={() => navigateCollection({ changes: false, page: 1 })}
-              >
-                <X class="size-3" aria-hidden="true" />
-                <span>{t.dialogue.reader.exitChangesMode}</span>
-              </Button>
-            </div>
-          </div>
-        {/if}
-
         {#if redactedLineCount > 0}
-          <div
-            role="status"
-            class="flex items-start gap-2.5 rounded-xl border border-warning-border bg-warning/70 px-4 py-3 text-xs leading-relaxed text-warning-foreground"
+          <nav
+            aria-label={t.dialogue.redacted.tabsAriaLabel}
+            class="inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
           >
-            <EyeOff class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-            <p class="min-w-0 flex-1">
-              {formatMessage(t.dialogue.reader.redactedBannerPool, {
-                count: numberFormatter.format(redactedLineCount),
+            <Link
+              href={buildDialogueCollectionUrl(collectionId, {
+                channel,
+                locale,
+                secondaryLocale,
+                limit: queryState.limit,
               })}
-            </p>
-          </div>
-          {@render renderRedactedVoiceCuesCard(poolRedactedTalks.length > 0)}
+              aria-current={activeView === "conversations" ? "page" : undefined}
+              class={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                activeView === "conversations"
+                  ? "bg-primary font-semibold text-primary-foreground"
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+              )}
+            >
+              <span>{t.dialogue.redacted.tabConversations}</span>
+              <span class="font-mono text-[11px] tabular-nums opacity-85">
+                {numberFormatter.format(collection.conversation_count ?? 0)}
+              </span>
+            </Link>
+            <Link
+              href={buildDialogueCollectionUrl(collectionId, {
+                channel,
+                locale,
+                secondaryLocale,
+                view: "redacted",
+                limit: queryState.limit,
+              })}
+              aria-current={activeView === "redacted" ? "page" : undefined}
+              class={cn(
+                "inline-flex h-7 items-center gap-1.5 rounded-md border px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                activeView === "redacted"
+                  ? "border-warning-border bg-warning font-semibold text-warning-foreground"
+                  : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
+              )}
+            >
+              <EyeOff class="size-3.5 shrink-0" aria-hidden="true" />
+              <span>{t.dialogue.redacted.tabRedacted}</span>
+              <span class="font-mono text-[11px] tabular-nums opacity-85">
+                {redactedTalkCount > 0
+                  ? formatMessage(t.dialogue.redacted.talksSummary, {
+                      talks: numberFormatter.format(redactedTalkCount),
+                      lines: numberFormatter.format(redactedLineCount),
+                    })
+                  : formatMessage(t.dialogue.reader.redactedBadge, {
+                      count: numberFormatter.format(redactedLineCount),
+                    })}
+              </span>
+            </Link>
+          </nav>
         {/if}
 
-        <div
-          class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5"
-        >
-          <form onsubmit={handlePoolJumpSubmit} class="flex flex-wrap items-center gap-2">
-            <label for="pool-node-jump" class="text-xs font-medium text-muted-foreground">
-              {t.dialogue.reader.poolJumpLabel}
-            </label>
-            <input
-              id="pool-node-jump"
-              type="text"
-              inputmode="numeric"
-              bind:value={poolJumpInput}
-              placeholder={t.dialogue.reader.poolJumpPlaceholder}
-              class="h-8 w-44 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-            />
-            <Button type="submit" size="sm" variant="secondary">
-              {t.dialogue.reader.poolJumpSubmit}
-            </Button>
-          </form>
+        {#if activeView === "redacted"}
+          {@render renderRedactedVoiceCuesCard(true)}
 
-          {#if pool_window !== null}
-            <div class="flex flex-wrap items-center gap-1.5">
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={poolEarlierHref === null}
-                onclick={() => {
-                  if (poolEarlierHref !== null) {
-                    router.get(poolEarlierHref);
-                  }
-                }}
-              >
-                <ChevronLeft class="size-3.5" aria-hidden="true" />
-                <span>{t.dialogue.reader.poolWindowEarlier}</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={poolLaterHref === null}
-                onclick={() => {
-                  if (poolLaterHref !== null) {
-                    router.get(poolLaterHref);
-                  }
-                }}
-              >
-                <span>{t.dialogue.reader.poolWindowLater}</span>
-                <ChevronRight class="size-3.5" aria-hidden="true" />
-              </Button>
-              <Link
-                href={buildDialogueCollectionUrl(collectionId, {
-                  channel,
-                  locale,
-                  secondaryLocale,
-                  changes: queryState.changes,
-                })}
-                class="inline-flex h-7 items-center rounded-md border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground hover:bg-muted"
-              >
-                {t.dialogue.reader.poolBackToPages}
-              </Link>
-            </div>
-          {/if}
-        </div>
-
-        {#if localizedPoolError !== null}
-          <div
-            role="alert"
-            class="flex items-start gap-2 rounded-lg border border-diff-del-border bg-diff-del px-3.5 py-2.5 text-xs text-diff-del-foreground"
-          >
-            <CircleX class="size-4 shrink-0" aria-hidden="true" />
-            <p class="min-w-0 flex-1">{localizedPoolError}</p>
-          </div>
-        {/if}
-
-        {#if pool_window !== null}
-          <div
-            class="rounded-lg border border-primary/30 bg-accent/35 px-3.5 py-2 text-xs text-foreground"
-          >
-            {formatMessage(t.dialogue.reader.poolWindowBanner, {
-              node: pool_window.target_dialog_node_id,
-              start: numberFormatter.format(pool_window.start_seq_idx + 1),
-              end: numberFormatter.format(pool_window.end_seq_idx + 1),
-              total: numberFormatter.format(pool_window.total_conversations),
-            })}
-          </div>
-        {/if}
-
-        <div class="flex items-start gap-5">
-          <div {@attach runInitialLanding} class="flex min-w-0 flex-1 flex-col gap-3">
-            {#if poolEmptyState !== "non_empty"}
-              {#if poolEmptyState === "out_of_range" && pool_page !== null}
+          <div class="flex items-start gap-5">
+            <div {@attach runInitialLanding} class="flex min-w-0 flex-1 flex-col gap-3">
+              {#if redacted_page !== null && poolRedactedTalks.length === 0 && redacted_page.total_talks > 0 && queryState.page > 1}
                 <div
                   class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
                 >
@@ -2420,8 +2336,8 @@
                     })}
                   </p>
                   <p class="max-w-md text-xs text-muted-foreground">
-                    {formatMessage(t.dialogue.reader.poolPageOutOfRangeBody, {
-                      total: numberFormatter.format(pool_page.total_conversations),
+                    {formatMessage(t.dialogue.redacted.poolRedactedHeading, {
+                      count: numberFormatter.format(redacted_page.total_talks),
                     })}
                   </p>
                   <Link
@@ -2429,7 +2345,7 @@
                       channel,
                       locale,
                       secondaryLocale,
-                      changes: queryState.changes,
+                      view: "redacted",
                       page: 1,
                       limit: queryState.limit,
                     })}
@@ -2439,102 +2355,405 @@
                     {t.dialogue.reader.poolBackToFirstPage}
                   </Link>
                 </div>
-              {:else if poolEmptyState === "no_changes"}
-                {@render renderNoChangesBanner()}
-              {:else if poolRedactedTalks.length === 0 && !isFullyRedacted}
+              {:else if poolRedactedTalks.length === 0}
                 <div
-                  class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+                  class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
                 >
-                  {t.dialogue.reader.noDialogueContent}
+                  <p class="text-sm text-muted-foreground">
+                    {t.dialogue.redacted.poolRedactedEmpty}
+                  </p>
+                  <Link
+                    href={buildDialogueCollectionUrl(collectionId, {
+                      channel,
+                      locale,
+                      secondaryLocale,
+                      limit: queryState.limit,
+                    })}
+                    class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    {t.dialogue.redacted.backToConversations}
+                  </Link>
                 </div>
+              {:else if activeVoiceCue !== null && visiblePoolRedactedTalks.length === 0}
+                <div
+                  class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
+                >
+                  <p class="text-sm text-muted-foreground">
+                    {t.dialogue.browse.emptyResults}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onclick={() => {
+                      activeVoiceCueKey = null;
+                    }}
+                  >
+                    <X class="size-3.5" aria-hidden="true" />
+                    <span>{t.dialogue.redacted.clearCueFilter}</span>
+                  </Button>
+                </div>
+              {:else}
+                <section
+                  id="redacted-talks"
+                  class="flex scroll-mt-[calc(var(--sticky-header-offset)+2rem)] flex-col gap-2.5"
+                >
+                  <RedactedTalksSection
+                    talks={visiblePoolRedactedTalks}
+                    {locale}
+                    {secondaryLocale}
+                    {showTechIds}
+                    {copiedId}
+                    heading={formatMessage(t.dialogue.redacted.poolRedactedHeading, {
+                      count: numberFormatter.format(
+                        activeVoiceCue !== null
+                          ? visiblePoolRedactedTalks.length
+                          : (redacted_page?.total_talks ?? visiblePoolRedactedTalks.length),
+                      ),
+                    })}
+                    onCopyText={(id, value) => void copyText(id, value)}
+                  />
+                </section>
               {/if}
-            {:else}
-              {#each poolConversations as conv (conv.conversation_key)}
-                <PlayscriptConversation
-                  {channel}
-                  conversation={conv}
-                  {locale}
-                  {secondaryLocale}
-                  {showTechIds}
-                  changesMode={queryState.changes}
-                  {diffDisplayMode}
-                  showConversationHeader={true}
-                  highlightedLineKey={effectiveHighlightedLineKey}
-                  duplicateNodeIds={poolDuplicateNodeIds}
-                  onOpenHistory={(target) => {
-                    historyTarget = target;
-                  }}
-                  onOpenSpeakerMenu={openSpeakerMenu}
-                  onOpenVoiceMenu={openVoiceMenu}
-                  onJumpToNode={(convKey, nodeId) => {
-                    void scrollToLine(convKey, nodeId, {
-                      highlight: true,
-                      focus: true,
-                      source: "jump",
-                    });
-                  }}
-                  onCopyPermalink={handleCopyPermalink}
-                  onCopyLine={(id, text) => void copyText(id, text)}
-                  {copiedId}
-                />
-              {/each}
-            {/if}
 
-            {#if pool_page !== null}
-              <PaginationBar
-                page={queryState.page}
-                total={pool_page.total_conversations}
-                limit={queryState.limit}
-                buildPageUrl={(targetPage) =>
-                  buildDialogueCollectionUrl(collectionId, {
+              {#if redacted_page !== null}
+                <PaginationBar
+                  page={queryState.page}
+                  total={redacted_page.total_talks}
+                  limit={queryState.limit}
+                  buildPageUrl={(targetPage) =>
+                    buildDialogueCollectionUrl(collectionId, {
+                      channel,
+                      locale,
+                      secondaryLocale,
+                      view: "redacted",
+                      page: targetPage,
+                      limit: queryState.limit,
+                    })}
+                />
+              {/if}
+            </div>
+
+            {#if (detail.speaker_count ?? 0) > 0}
+              <PoolSpeakersPanel
+                {channel}
+                {collectionId}
+                {locale}
+                shortSha={bundle.short_sha}
+                totalSpeakerCount={detail.speaker_count ?? 0}
+                desktopOpen={desktopPanelOpen}
+                mobileOpen={mobilePanelOpen}
+                onCloseDesktop={() => {
+                  desktopPanelOpen = false;
+                }}
+                onCloseMobile={() => {
+                  mobilePanelOpen = false;
+                }}
+              />
+            {/if}
+          </div>
+        {:else}
+          {#if queryState.changes}
+            <div
+              class="sticky top-0 z-20 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-diff-mod-border bg-card/95 px-3.5 py-2.5 text-xs shadow-sm backdrop-blur-md lg:top-[var(--sticky-header-offset)]"
+            >
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                  <FileDiff class="size-4 text-diff-mod-foreground" aria-hidden="true" />
+                  <span>{t.dialogue.reader.changesBarTitle}</span>
+                </span>
+                {#if (detail.changelog_new_line_count ?? 0) > 0}
+                  <span
+                    class="rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-[11px] font-medium text-diff-add-foreground"
+                  >
+                    {formatMessage(t.changelog.dialogue.addedLinesShort, {
+                      count: numberFormatter.format(detail.changelog_new_line_count ?? 0),
+                    })}
+                  </span>
+                {:else if secondaryLocale !== null && (detail.secondary_changelog_new_line_count ?? 0) > 0}
+                  <span
+                    class="rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-[11px] font-medium text-diff-add-foreground"
+                  >
+                    {secondaryLocale}
+                    {formatMessage(t.changelog.dialogue.addedLinesShort, {
+                      count: numberFormatter.format(detail.secondary_changelog_new_line_count ?? 0),
+                    })}
+                  </span>
+                {/if}
+                {#if (detail.changelog_modified_line_count ?? 0) > 0}
+                  <span
+                    class="rounded-full border border-diff-mod-border bg-diff-mod px-2 py-0.5 text-[11px] font-medium text-diff-mod-foreground"
+                  >
+                    {formatMessage(t.changelog.dialogue.modifiedLinesShort, {
+                      count: numberFormatter.format(detail.changelog_modified_line_count ?? 0),
+                    })}
+                  </span>
+                {/if}
+                {#if secondaryLocale !== null && (detail.secondary_changelog_modified_line_count ?? 0) > 0}
+                  <span
+                    class="rounded-full border border-diff-mod-border bg-diff-mod px-2 py-0.5 text-[11px] font-medium text-diff-mod-foreground"
+                  >
+                    {secondaryLocale}
+                    {formatMessage(t.changelog.dialogue.modifiedLinesShort, {
+                      count: numberFormatter.format(
+                        detail.secondary_changelog_modified_line_count ?? 0,
+                      ),
+                    })}
+                  </span>
+                {/if}
+                {#if pool_page !== null && pool_page.changes_only}
+                  <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
+                    {formatMessage(t.dialogue.reader.poolChangedConvsCount, {
+                      count: numberFormatter.format(pool_page.total_conversations),
+                    })}
+                  </span>
+                {/if}
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <DiffViewToggle
+                  value={diffDisplayMode}
+                  onchange={(next) => {
+                    diffDisplayMode = next;
+                  }}
+                />
+
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onclick={() => navigateCollection({ changes: false, page: 1 })}
+                >
+                  <X class="size-3" aria-hidden="true" />
+                  <span>{t.dialogue.reader.exitChangesMode}</span>
+                </Button>
+              </div>
+            </div>
+          {/if}
+
+          {#if redactedLineCount > 0}
+            <div
+              role="status"
+              class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-warning-border bg-warning/65 px-3.5 py-2.5 text-xs text-warning-foreground"
+            >
+              <div class="flex min-w-0 flex-1 items-center gap-2">
+                <EyeOff class="size-4 shrink-0" aria-hidden="true" />
+                <p class="min-w-0 leading-relaxed">
+                  {formatMessage(t.dialogue.reader.redactedBannerPool, {
+                    count: numberFormatter.format(redactedLineCount),
+                  })}
+                </p>
+              </div>
+              <Link
+                href={buildDialogueCollectionUrl(collectionId, {
+                  channel,
+                  locale,
+                  secondaryLocale,
+                  view: "redacted",
+                  limit: queryState.limit,
+                })}
+                class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-warning-border bg-card/85 px-2.5 text-xs font-medium text-warning-foreground transition-colors hover:bg-card focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+              >
+                <span>{t.dialogue.redacted.viewRedactedCta}</span>
+                <ArrowRight class="size-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+          {/if}
+
+          <div
+            class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5"
+          >
+            <form onsubmit={handlePoolJumpSubmit} class="flex flex-wrap items-center gap-2">
+              <label for="pool-node-jump" class="text-xs font-medium text-muted-foreground">
+                {t.dialogue.reader.poolJumpLabel}
+              </label>
+              <input
+                id="pool-node-jump"
+                type="text"
+                inputmode="numeric"
+                bind:value={poolJumpInput}
+                placeholder={t.dialogue.reader.poolJumpPlaceholder}
+                class="h-8 w-44 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+              />
+              <Button type="submit" variant="default">
+                {t.dialogue.reader.poolJumpSubmit}
+              </Button>
+            </form>
+
+            {#if pool_window !== null}
+              <div class="flex flex-wrap items-center gap-1.5">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={poolEarlierHref === null}
+                  onclick={() => {
+                    if (poolEarlierHref !== null) {
+                      router.get(poolEarlierHref);
+                    }
+                  }}
+                >
+                  <ChevronLeft class="size-3.5" aria-hidden="true" />
+                  <span>{t.dialogue.reader.poolWindowEarlier}</span>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={poolLaterHref === null}
+                  onclick={() => {
+                    if (poolLaterHref !== null) {
+                      router.get(poolLaterHref);
+                    }
+                  }}
+                >
+                  <span>{t.dialogue.reader.poolWindowLater}</span>
+                  <ChevronRight class="size-3.5" aria-hidden="true" />
+                </Button>
+                <Link
+                  href={buildDialogueCollectionUrl(collectionId, {
                     channel,
                     locale,
                     secondaryLocale,
                     changes: queryState.changes,
-                    page: targetPage,
-                    limit: queryState.limit,
                   })}
-              />
-            {/if}
-
-            {#if poolRedactedTalks.length > 0}
-              <section id="redacted-talks" class="mt-2 flex scroll-mt-24 flex-col gap-2.5">
-                <h2
-                  class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
+                  class="inline-flex h-7 items-center rounded-md border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                 >
-                  {formatMessage(t.dialogue.redacted.poolRedactedHeading, {
-                    count: numberFormatter.format(poolRedactedTalks.length),
-                  })}
-                </h2>
-                <RedactedTalksSection
-                  talks={poolRedactedTalks}
-                  {locale}
-                  {showTechIds}
-                  {copiedId}
-                  onCopyText={(id, value) => void copyText(id, value)}
-                />
-              </section>
+                  {t.dialogue.reader.poolBackToPages}
+                </Link>
+              </div>
             {/if}
           </div>
 
-          {#if (detail.speaker_count ?? 0) > 0}
-            <PoolSpeakersPanel
-              {channel}
-              {collectionId}
-              {locale}
-              shortSha={bundle.short_sha}
-              totalSpeakerCount={detail.speaker_count ?? 0}
-              desktopOpen={desktopPanelOpen}
-              mobileOpen={mobilePanelOpen}
-              onCloseDesktop={() => {
-                desktopPanelOpen = false;
-              }}
-              onCloseMobile={() => {
-                mobilePanelOpen = false;
-              }}
-            />
+          {#if localizedPoolError !== null}
+            <div
+              role="alert"
+              class="flex items-start gap-2 rounded-lg border border-diff-del-border bg-diff-del px-3.5 py-2.5 text-xs text-diff-del-foreground"
+            >
+              <CircleX class="size-4 shrink-0" aria-hidden="true" />
+              <p class="min-w-0 flex-1">{localizedPoolError}</p>
+            </div>
           {/if}
-        </div>
+
+          {#if pool_window !== null}
+            <div
+              class="rounded-lg border border-primary/30 bg-accent/35 px-3.5 py-2 text-xs text-foreground"
+            >
+              {formatMessage(t.dialogue.reader.poolWindowBanner, {
+                node: pool_window.target_dialog_node_id,
+                start: numberFormatter.format(pool_window.start_seq_idx + 1),
+                end: numberFormatter.format(pool_window.end_seq_idx + 1),
+                total: numberFormatter.format(pool_window.total_conversations),
+              })}
+            </div>
+          {/if}
+
+          <div class="flex items-start gap-5">
+            <div {@attach runInitialLanding} class="flex min-w-0 flex-1 flex-col gap-3">
+              {#if poolEmptyState !== "non_empty"}
+                {#if poolEmptyState === "out_of_range" && pool_page !== null}
+                  <div
+                    class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
+                  >
+                    <p class="text-sm font-semibold text-foreground">
+                      {formatMessage(t.dialogue.reader.poolPageOutOfRangeTitle, {
+                        page: numberFormatter.format(queryState.page),
+                      })}
+                    </p>
+                    <p class="max-w-md text-xs text-muted-foreground">
+                      {formatMessage(t.dialogue.reader.poolPageOutOfRangeBody, {
+                        total: numberFormatter.format(pool_page.total_conversations),
+                      })}
+                    </p>
+                    <Link
+                      href={buildDialogueCollectionUrl(collectionId, {
+                        channel,
+                        locale,
+                        secondaryLocale,
+                        changes: queryState.changes,
+                        page: 1,
+                        limit: queryState.limit,
+                      })}
+                      prefetch
+                      class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    >
+                      {t.dialogue.reader.poolBackToFirstPage}
+                    </Link>
+                  </div>
+                {:else if poolEmptyState === "no_changes"}
+                  {@render renderNoChangesBanner()}
+                {:else if !isFullyRedacted}
+                  <div
+                    class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+                  >
+                    {t.dialogue.reader.noDialogueContent}
+                  </div>
+                {/if}
+              {:else}
+                {#each poolConversations as conv (conv.conversation_key)}
+                  <PlayscriptConversation
+                    {channel}
+                    conversation={conv}
+                    {locale}
+                    {secondaryLocale}
+                    {showTechIds}
+                    changesMode={queryState.changes}
+                    {diffDisplayMode}
+                    showConversationHeader={true}
+                    highlightedLineKey={effectiveHighlightedLineKey}
+                    duplicateNodeIds={poolDuplicateNodeIds}
+                    onOpenHistory={(target) => {
+                      historyTarget = target;
+                    }}
+                    onOpenSpeakerMenu={openSpeakerMenu}
+                    onOpenVoiceMenu={openVoiceMenu}
+                    onJumpToNode={(convKey, nodeId) => {
+                      void scrollToLine(convKey, nodeId, {
+                        highlight: true,
+                        focus: true,
+                        source: "jump",
+                      });
+                    }}
+                    onCopyPermalink={handleCopyPermalink}
+                    onCopyLine={(id, text) => void copyText(id, text)}
+                    {copiedId}
+                  />
+                {/each}
+              {/if}
+
+              {#if pool_page !== null}
+                <PaginationBar
+                  page={queryState.page}
+                  total={pool_page.total_conversations}
+                  limit={queryState.limit}
+                  buildPageUrl={(targetPage) =>
+                    buildDialogueCollectionUrl(collectionId, {
+                      channel,
+                      locale,
+                      secondaryLocale,
+                      changes: queryState.changes,
+                      page: targetPage,
+                      limit: queryState.limit,
+                    })}
+                />
+              {/if}
+            </div>
+
+            {#if (detail.speaker_count ?? 0) > 0}
+              <PoolSpeakersPanel
+                {channel}
+                {collectionId}
+                {locale}
+                shortSha={bundle.short_sha}
+                totalSpeakerCount={detail.speaker_count ?? 0}
+                desktopOpen={desktopPanelOpen}
+                mobileOpen={mobilePanelOpen}
+                onCloseDesktop={() => {
+                  desktopPanelOpen = false;
+                }}
+                onCloseMobile={() => {
+                  mobilePanelOpen = false;
+                }}
+              />
+            {/if}
+          </div>
+        {/if}
       </div>
     {/if}
   </div>

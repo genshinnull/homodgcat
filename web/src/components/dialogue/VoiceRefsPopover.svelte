@@ -13,7 +13,7 @@
   import Copy from "@lucide/svelte/icons/copy";
   import Volume2 from "@lucide/svelte/icons/volume-2";
   import X from "@lucide/svelte/icons/x";
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
 
   import { getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
 
@@ -40,9 +40,16 @@
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
-  const hasTravelerSplit = $derived(
-    target !== null && target.voices.some((v) => v.gender === 1 || v.gender === 2),
-  );
+
+  function setTriggerExpanded(trigger: HTMLElement | null, expanded: boolean): void {
+    if (trigger !== null && trigger.isConnected) {
+      trigger.setAttribute("aria-expanded", expanded ? "true" : "false");
+    }
+  }
+
+  onDestroy(() => {
+    setTriggerExpanded(activeTrigger, false);
+  });
 
   function travelerLabel(gender: number | undefined): string | null {
     if (gender === 2) {
@@ -86,7 +93,9 @@
   }
 
   function focusFirstAction(el: HTMLElement): void {
-    const first = el.querySelector<HTMLElement>("[data-popover-action], button:not([disabled])");
+    const first =
+      el.querySelector<HTMLElement>("[data-popover-action]") ??
+      el.querySelector<HTMLElement>("button:not([disabled])");
     first?.focus({ preventScroll: true });
   }
 
@@ -95,6 +104,7 @@
     const el = popoverEl as AnchorablePopoverElement | null;
     activeTrigger = null;
     lastClosedTrigger = null;
+    setTriggerExpanded(prevTrigger, false);
     if (el !== null && el.matches(":popover-open")) {
       el.hidePopover();
     }
@@ -124,6 +134,7 @@
     }
     lastClosedTrigger = null;
     if (wasOpen) {
+      setTriggerExpanded(activeTrigger, false);
       el.hidePopover();
     }
     target = nextTarget;
@@ -138,6 +149,7 @@
       if (useAnchor) {
         try {
           current.showPopover({ source: triggerEl });
+          setTriggerExpanded(triggerEl, true);
           focusFirstAction(current);
           return;
         } catch {
@@ -147,6 +159,7 @@
       positionFallback(triggerEl, current);
       current.showPopover();
       positionFallback(triggerEl, current);
+      setTriggerExpanded(triggerEl, true);
       focusFirstAction(current);
     });
   }
@@ -154,11 +167,38 @@
   function handleToggle(event: ToggleEvent): void {
     if (event.newState === "closed") {
       if (activeTrigger !== null) {
+        setTriggerExpanded(activeTrigger, false);
         lastClosedTrigger = activeTrigger;
         lastClosedAt = typeof performance !== "undefined" ? performance.now() : 0;
         activeTrigger = null;
       }
     }
+  }
+
+  function handleFallbackViewportChange(): void {
+    if (
+      isAnchored ||
+      activeTrigger === null ||
+      popoverEl === null ||
+      !popoverEl.matches(":popover-open")
+    ) {
+      return;
+    }
+    if (!activeTrigger.isConnected) {
+      close(false);
+      return;
+    }
+    const rect = activeTrigger.getBoundingClientRect();
+    if (
+      rect.bottom < 0 ||
+      rect.top > window.innerHeight ||
+      rect.right < 0 ||
+      rect.left > window.innerWidth
+    ) {
+      close(false);
+      return;
+    }
+    positionFallback(activeTrigger, popoverEl);
   }
 
   function handlePopoverKeydown(event: KeyboardEvent): void {
@@ -168,6 +208,8 @@
     }
   }
 </script>
+
+<svelte:window onscroll={handleFallbackViewportChange} onresize={handleFallbackViewportChange} />
 
 <div
   bind:this={popoverEl}
@@ -183,18 +225,13 @@
   class="voice-refs-popover w-96 max-w-[calc(100vw-1rem)] rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
 >
   {#if target !== null}
-    <div class="flex items-start justify-between gap-2 border-b border-border-subtle pb-2">
-      <div class="flex min-w-0 flex-col gap-0.5">
-        <div class="flex items-center gap-1.5 text-xs font-semibold text-foreground">
-          <Volume2 class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-          <span>{t.dialogue.voice.popoverTitle}</span>
-          <code lang="en" class="font-mono text-[11px] font-normal text-muted-foreground">
-            #{target.dialogNodeId}
-          </code>
-        </div>
-        <p class="text-[11px] leading-snug text-muted-foreground">
-          {t.dialogue.voice.scriptedTooltip}
-        </p>
+    <div class="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
+      <div class="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground">
+        <Volume2 class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+        <span class="truncate">{t.dialogue.voice.popoverTitle}</span>
+        <code lang="en" class="shrink-0 font-mono text-[11px] font-normal text-muted-foreground">
+          #{target.dialogNodeId}
+        </code>
       </div>
       <button
         type="button"
@@ -249,11 +286,5 @@
         </li>
       {/each}
     </ul>
-
-    {#if hasTravelerSplit}
-      <p class="mt-2 border-t border-border-subtle pt-1.5 text-[10px] text-muted-foreground">
-        {t.dialogue.voice.travelerChoiceTooltip}
-      </p>
-    {/if}
   {/if}
 </div>

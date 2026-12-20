@@ -6,11 +6,15 @@
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import Volume2 from "@lucide/svelte/icons/volume-2";
+  import { untrack } from "svelte";
 
+  import { Button } from "@/components/ui/button";
   import type { RedactedLineView, RedactedTalkView } from "@/generated/types";
   import {
+    DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
     scrollElementIntoViewAsync,
     shouldAutoExpandRedactedTalk,
+    shouldInitiallyExpandRedactedTalk,
   } from "@/lib/dialogue-script.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
@@ -19,12 +23,26 @@
   interface Props {
     talks: readonly RedactedTalkView[];
     locale: Locale;
+    secondaryLocale?: Locale | null;
     showTechIds: boolean;
     copiedId: string | null;
     onCopyText: (id: string, value: string) => void;
+    heading?: string;
+    framed?: boolean;
+    autoExpandLimit?: number;
   }
 
-  let { talks, locale, showTechIds, copiedId, onCopyText }: Props = $props();
+  let {
+    talks,
+    locale,
+    secondaryLocale = null,
+    showTechIds,
+    copiedId,
+    onCopyText,
+    heading,
+    framed = false,
+    autoExpandLimit = DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+  }: Props = $props();
 
   let containerEl = $state<HTMLElement | null>(null);
   let highlightedKey = $state<string | null>(null);
@@ -32,7 +50,38 @@
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
+  const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
+  const totalRedactedLines = $derived(
+    talks.reduce((acc, talk) => acc + (talk.line_count ?? talk.lines?.length ?? 0), 0),
+  );
+  const talksSignature = $derived(talks.map((talk) => talk.redacted_talk_id).join(","));
+
+  let openTalkIds = $derived.by<readonly number[]>(() => {
+    void talksSignature;
+    void autoExpandLimit;
+    return untrack(() =>
+      talks
+        .filter((talk) => shouldInitiallyExpandRedactedTalk(talk, talks.length, autoExpandLimit))
+        .map((talk) => talk.redacted_talk_id),
+    );
+  });
+
+  const openIds = $derived(new Set(openTalkIds));
+  const allExpanded = $derived(
+    talks.length > 0 && talks.every((talk) => openIds.has(talk.redacted_talk_id)),
+  );
+
+  function handleTalkToggle(talkId: number, isOpen: boolean): void {
+    if (openIds.has(talkId) === isOpen) {
+      return;
+    }
+    openTalkIds = isOpen ? [...openTalkIds, talkId] : openTalkIds.filter((id) => id !== talkId);
+  }
+
+  function toggleExpandAll(): void {
+    openTalkIds = allExpanded ? [] : talks.map((talk) => talk.redacted_talk_id);
+  }
 
   function formatTalkLabel(talk: RedactedTalkView): string {
     if (talk.talk_id !== null && talk.talk_id !== undefined) {
@@ -99,24 +148,26 @@
   }
 </script>
 
-{#if talks.length > 0}
-  <div bind:this={containerEl} class="flex flex-col gap-2.5">
+{#snippet renderTalkList()}
+  <div class="flex flex-col gap-2.5">
     {#each talks as talk (talk.redacted_talk_id)}
-      {@const autoExpand = shouldAutoExpandRedactedTalk(talk)}
+      {@const hasHelpfulMeta = shouldAutoExpandRedactedTalk(talk)}
+      {@const isOpen = openIds.has(talk.redacted_talk_id)}
       {@const talkLines = talk.lines ?? []}
       {@const talkLineCount = talk.line_count ?? talkLines.length}
       {@const talkVoicedCount = talk.voiced_line_count ?? 0}
-      {@const showLineTextKey = showTechIds || !autoExpand}
+      {@const showLineTextKey = showTechIds || !hasHelpfulMeta}
       <details
-        open={autoExpand}
-        class="redacted-disclosure overflow-hidden rounded-xl border border-warning-border/70 bg-card/75"
+        open={isOpen}
+        ontoggle={(event) => handleTalkToggle(talk.redacted_talk_id, event.currentTarget.open)}
+        class="details-disclosure overflow-hidden rounded-xl border border-warning-border/70 bg-card/75"
       >
         <summary
           class="flex cursor-pointer flex-wrap items-center justify-between gap-2 bg-warning/25 px-3.5 py-2.5 text-xs transition-colors select-none hover:bg-warning/40 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           <span class="flex min-w-0 flex-wrap items-center gap-1.5">
             <ChevronRight
-              class="redacted-disclosure-chevron size-3.5 shrink-0 text-warning-foreground"
+              class="details-disclosure-chevron size-3.5 shrink-0 text-warning-foreground"
               aria-hidden="true"
             />
             <EyeOff class="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
@@ -132,7 +183,7 @@
             </span>
             {#if talkVoicedCount > 0}
               <span
-                title={t.dialogue.voice.scriptedTooltip}
+                title={t.dialogue.voice.voicedBadgeTooltip}
                 class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-card px-2 py-px font-mono text-[11px] text-muted-foreground tabular-nums"
               >
                 <Volume2 class="size-3 shrink-0" aria-hidden="true" />
@@ -157,6 +208,9 @@
               {@const voices = line.voices ?? []}
               {@const branchTargets = resolveBranchTargets(talkLines, idx)}
               {@const backEdges = line.back_edge_ids ?? []}
+              {@const hasPrimarySpeaker = Boolean(line.speaker_name)}
+              {@const hasSecondarySpeaker =
+                secondaryLocale !== null && Boolean(line.secondary_speaker_name)}
               {@const isHighlighted =
                 highlightedKey === `${talk.redacted_talk_id}:${line.dialog_node_id}`}
               <li
@@ -164,7 +218,7 @@
                 data-redacted-talk-id={String(talk.redacted_talk_id)}
                 data-redacted-node-id={String(line.dialog_node_id)}
                 class={cn(
-                  "flex scroll-mt-32 flex-col gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors outline-none",
+                  "flex scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] flex-col gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors outline-none",
                   clampedDepth > 0 ? "border-l-2 border-warning-border/65 pl-3" : "",
                   clampedDepth === 2
                     ? "ml-3"
@@ -185,12 +239,22 @@
                   >
                     #{line.dialog_node_id}
                   </code>
-                  {#if talk.has_unredacted_speakers && line.speaker_name}
+                  {#if talk.has_unredacted_speakers && (hasPrimarySpeaker || hasSecondarySpeaker)}
                     <span
-                      lang={primaryLang}
-                      class="inline-flex items-center rounded-md border border-border bg-surface-subtle px-1.5 py-px text-[11px] font-semibold text-foreground"
+                      class="inline-flex flex-wrap items-center gap-1 rounded-md border border-border bg-surface-subtle px-1.5 py-px text-[11px] font-semibold text-foreground"
                     >
-                      {line.speaker_name}
+                      {#if line.speaker_name}
+                        <span lang={primaryLang}>{line.speaker_name}</span>
+                      {/if}
+                      {#if hasSecondarySpeaker && line.secondary_speaker_name && line.secondary_speaker_name !== line.speaker_name}
+                        {#if line.speaker_name}
+                          <span class="font-normal text-muted-foreground" aria-hidden="true">/</span
+                          >
+                        {/if}
+                        <span lang={secondaryLang} class="font-medium text-muted-foreground">
+                          {line.secondary_speaker_name}
+                        </span>
+                      {/if}
                     </span>
                   {/if}
                   <span class="text-xs text-muted-foreground italic">
@@ -285,4 +349,55 @@
       </details>
     {/each}
   </div>
+{/snippet}
+
+{#if talks.length > 0}
+  {#if framed}
+    <div
+      bind:this={containerEl}
+      class="flex flex-col gap-2.5 rounded-xl border border-dashed border-warning-border/75 bg-warning/15 p-3"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+          <EyeOff class="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
+          <h3 class="text-xs font-semibold text-warning-foreground">
+            {heading ?? t.dialogue.redacted.sectionHeading}
+          </h3>
+          <span
+            class="inline-flex items-center rounded-full border border-warning-border/80 bg-warning/60 px-2 py-px font-mono text-[11px] font-medium text-warning-foreground tabular-nums"
+          >
+            {formatMessage(t.dialogue.redacted.talksSummary, {
+              talks: numberFormatter.format(talks.length),
+              lines: numberFormatter.format(totalRedactedLines),
+            })}
+          </span>
+        </div>
+        <Button variant="outline" size="xs" onclick={toggleExpandAll}>
+          {allExpanded ? t.dialogue.redacted.collapseAll : t.dialogue.redacted.expandAll}
+        </Button>
+      </div>
+      {@render renderTalkList()}
+    </div>
+  {:else}
+    <div bind:this={containerEl} class="flex flex-col gap-2.5">
+      <div
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-1.5"
+      >
+        {#if heading !== undefined}
+          <h2 class="text-sm font-semibold text-foreground">{heading}</h2>
+        {:else}
+          <span class="text-xs font-medium text-muted-foreground tabular-nums">
+            {formatMessage(t.dialogue.redacted.talksSummary, {
+              talks: numberFormatter.format(talks.length),
+              lines: numberFormatter.format(totalRedactedLines),
+            })}
+          </span>
+        {/if}
+        <Button variant="outline" size="xs" onclick={toggleExpandAll}>
+          {allExpanded ? t.dialogue.redacted.collapseAll : t.dialogue.redacted.expandAll}
+        </Button>
+      </div>
+      {@render renderTalkList()}
+    </div>
+  {/if}
 {/if}

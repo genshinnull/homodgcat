@@ -878,7 +878,12 @@ def _hydrate_redacted_talks(
     channel: Channel,
     collection_id: str,
     loc_suffix: str,
+    sec_suffix: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> list[m.RedactedTalkView]:
+    if limit == 0:
+        return []
     talk_sql = (
         "SELECT redacted_talk_id, collection_id, seq_idx, subquest_id, source_kind, "
         "talk_id, line_count, voiced_line_count, has_unredacted_speakers "
@@ -886,13 +891,20 @@ def _hydrate_redacted_talks(
         "WHERE channel = ? AND collection_id = ? "
         "ORDER BY seq_idx ASC, redacted_talk_id ASC"
     )
-    talk_rows = _sql.query_dicts(conn, talk_sql, (channel, collection_id))
+    talk_params: list[object] = [channel, collection_id]
+    if limit is not None or offset > 0:
+        talk_sql += " LIMIT ? OFFSET ?"
+        talk_params.extend((-1 if limit is None else limit, offset))
+    talk_rows = _sql.query_dicts(conn, talk_sql, talk_params)
     if not talk_rows:
         return []
     talk_ids = [_validation.as_int(row["redacted_talk_id"]) for row in talk_rows]
+    sec_speaker_col = (
+        f", speaker_{sec_suffix} AS secondary_speaker_name" if sec_suffix is not None else ""
+    )
     line_sql = (
         f"SELECT redacted_talk_id, seq_idx, source_ns, dialog_node_id, text_key, "
-        f"next_dialog_ids_json, speaker_{loc_suffix} AS speaker_name "
+        f"next_dialog_ids_json, speaker_{loc_suffix} AS speaker_name{sec_speaker_col} "
         "FROM redacted_lines "
         "WHERE redacted_talk_id IN ({ph}) "
         "ORDER BY redacted_talk_id ASC, seq_idx ASC"
@@ -909,6 +921,8 @@ def _hydrate_redacted_talks(
         ns = _validation.as_int(row["source_ns"])
         nid = _validation.as_int(row["dialog_node_id"])
         row["speaker_name"] = str(row["speaker_name"]) or None
+        if sec_suffix is not None:
+            row["secondary_speaker_name"] = str(row["secondary_speaker_name"]) or None
         row["voices"] = voice_map.get((ns, nid), [])
         by_talk[tid].append(row)
 
@@ -1485,8 +1499,11 @@ class DialogueService:
                 params.append(like_pat)
                 sub_clauses.append(f"ch.title_{loc_suffix}_norm LIKE ? ESCAPE '\\'")
                 params.append(like_pat)
-            if is_ascii_int(raw_q):
-                quest_id_val = int(raw_q)
+                sub_clauses.append(f"ch.num_{loc_suffix}_norm LIKE ? ESCAPE '\\'")
+                params.append(like_pat)
+            raw_quest_id = raw_q[6:].strip() if raw_q.lower().startswith("quest:") else raw_q
+            if is_ascii_int(raw_quest_id):
+                quest_id_val = int(raw_quest_id)
                 if quest_id_val <= (1 << 63) - 1:
                     sub_clauses.append("q.quest_id = ?")
                     params.append(quest_id_val)
@@ -1760,8 +1777,14 @@ class DialogueService:
                 other_channel_has_changelog = other_row is not None
 
             redacted_voice_cues: list[m.RedactedVoiceCueView] = []
+            redacted_talk_count = 0
             redacted_voiced_line_count = 0
             if collection.redacted_line_count > 0:
+                redacted_talk_count = _sql.scalar_int(
+                    conn,
+                    "SELECT COUNT(*) FROM redacted_talks WHERE channel = ? AND collection_id = ?",
+                    (resolved_channel, collection_id),
+                )
                 redacted_voice_cues = _hydrate_redacted_voice_cues(
                     conn, channel=resolved_channel, collection_id=collection_id
                 )
@@ -1806,6 +1829,7 @@ class DialogueService:
             subtitle_count=subtitle_count,
             speaker_count=speaker_count,
             voiced_line_count=voiced_line_count,
+            redacted_talk_count=redacted_talk_count,
             redacted_voiced_line_count=redacted_voiced_line_count,
             changelog_new_line_count=changelog_new,
             changelog_modified_line_count=changelog_mod,
@@ -1885,6 +1909,7 @@ class DialogueService:
                     channel=resolved_channel,
                     collection_id=collection_id,
                     loc_suffix=loc_suffix,
+                    sec_suffix=sec_suffix,
                 )
                 if redacted_line_count > 0
                 else []
@@ -2068,16 +2093,6 @@ class DialogueService:
                 if redacted_line_count > 0
                 else []
             )
-            redacted_talks = (
-                _hydrate_redacted_talks(
-                    conn,
-                    channel=resolved_channel,
-                    collection_id=collection_id,
-                    loc_suffix=loc_suffix,
-                )
-                if redacted_line_count > 0 and offset == 0
-                else []
-            )
         return m.PoolPageResponse(
             channel=resolved_channel,
             locale=locale,
@@ -2088,8 +2103,66 @@ class DialogueService:
             offset=offset,
             changes_only=changes_only,
             conversations=convs,
-            redacted_talks=redacted_talks,
+            redacted_talks=[],
             redacted_voice_cues=redacted_voice_cues,
+        )
+
+    def get_redacted_talks_page(
+        self,
+        collection_id: str,
+        *,
+        channel: Channel = "REL",
+        locale: Locale = "CHS",
+        limit: int | None = 50,
+        offset: int = 0,
+        secondary_locale: Locale | None = None,
+    ) -> m.RedactedTalksPageResponse:
+        resolved_channel = self._validate_channel(channel)
+        loc_suffix = _validation.locale_suffix(locale)
+        sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
+        sec_suffix = _validation.locale_suffix(sec_locale) if sec_locale is not None else None
+        _validation.validate_bound(offset, None, name="offset")
+        _validation.validate_limit(limit, self._limits.max_collection_limit, name="limit")
+        with self._db_conn.acquire() as conn:
+            row = conn.execute(
+                "SELECT redacted_line_count FROM dialogue_collections "
+                "WHERE channel = ? AND collection_id = ?",
+                (resolved_channel, collection_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Dialogue collection not found: {collection_id!r}")
+            redacted_line_count = _validation.as_int(row[0])
+            if redacted_line_count == 0:
+                total_talks = 0
+                talks: list[m.RedactedTalkView] = []
+            else:
+                total_talks = _sql.scalar_int(
+                    conn,
+                    "SELECT COUNT(*) FROM redacted_talks WHERE channel = ? AND collection_id = ?",
+                    (resolved_channel, collection_id),
+                )
+                talks = (
+                    []
+                    if limit == 0 or total_talks == 0
+                    else _hydrate_redacted_talks(
+                        conn,
+                        channel=resolved_channel,
+                        collection_id=collection_id,
+                        loc_suffix=loc_suffix,
+                        sec_suffix=sec_suffix,
+                        limit=limit,
+                        offset=offset,
+                    )
+                )
+        return m.RedactedTalksPageResponse(
+            channel=resolved_channel,
+            locale=locale,
+            secondary_locale=sec_locale,
+            collection_id=collection_id,
+            total_talks=total_talks,
+            limit=limit,
+            offset=offset,
+            talks=talks,
         )
 
     def get_pool_window(
@@ -2537,10 +2610,24 @@ class DialogueService:
         return items
 
     def changelog_quest_tags(
-        self, *, channel: Channel = "REL", locale: Locale = "CHS"
+        self,
+        *,
+        channel: Channel = "REL",
+        locale: Locale = "CHS",
+        quest_family: QuestFamily | None = None,
     ) -> list[m.QuestTagSummary]:
         resolved_channel = self._validate_channel(channel)
         loc_suffix = _validation.locale_suffix(locale)
+        clauses: list[str] = [
+            "dcc.channel = ?",
+            "q.quest_tag IS NOT NULL",
+            _active_cl_sql("dcc", loc_suffix),
+        ]
+        params: list[object] = [resolved_channel]
+        if quest_family is not None:
+            _validation.validate_quest_family(quest_family)
+            clauses.append("dc.quest_family = ?")
+            params.append(quest_family)
         sql = (
             "SELECT q.quest_tag AS tag, COUNT(*) AS quest_count, "
             "COALESCE(SUM(dc.line_count), 0) AS line_count, "
@@ -2549,12 +2636,11 @@ class DialogueService:
             "JOIN dialogue_collections dc ON dc.channel = dcc.channel "
             "AND dc.collection_id = dcc.collection_id "
             "JOIN quests q ON q.channel = dcc.channel AND q.collection_id = dcc.collection_id "
-            "WHERE dcc.channel = ? AND q.quest_tag IS NOT NULL "
-            f"AND {_active_cl_sql('dcc', loc_suffix)} "
+            f"WHERE {' AND '.join(clauses)} "
             "GROUP BY q.quest_tag ORDER BY quest_count DESC, q.quest_tag ASC"
         )
         with self._db_conn.acquire() as conn:
-            rows = _sql.query_dicts(conn, sql, (resolved_channel,))
+            rows = _sql.query_dicts(conn, sql, params)
         return [
             m.QuestTagSummary(
                 tag=str(row["tag"]),

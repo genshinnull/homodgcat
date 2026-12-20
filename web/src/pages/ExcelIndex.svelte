@@ -5,12 +5,11 @@
   import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Info from "@lucide/svelte/icons/info";
-  import Search from "@lucide/svelte/icons/search";
-  import X from "@lucide/svelte/icons/x";
+  import Table2 from "@lucide/svelte/icons/table-2";
 
   import AppShell from "@/components/AppShell.svelte";
+  import { LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
-  import { Input } from "@/components/ui/input";
   import type { ExcelFileSummary, ExcelIndexPageProps } from "@/generated/types";
   import {
     formatByteSize,
@@ -20,12 +19,7 @@
   } from "@/lib/excel-format.ts";
   import { buildExcelDiffUrl, buildExcelFileUrl, buildExcelIndexUrl } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import {
-    buildTextSearchUrl,
-    createDefaultSearchState,
-    type Channel,
-    type Locale,
-  } from "@/lib/search-url.ts";
+  import type { Channel, Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   type DirectoryFilterPill = "all" | "changed" | "new";
@@ -223,16 +217,6 @@
     searchInput = "";
     activePill = "all";
   }
-
-  function buildSearchInTextHref(filename: string): string {
-    return buildTextSearchUrl(
-      createDefaultSearchState({
-        channel: queryState.channel,
-        locale: queryState.locale,
-        excel_filename: filename,
-      }),
-    );
-  }
 </script>
 
 <svelte:head>
@@ -275,57 +259,28 @@
         </p>
       </div>
 
-      <div
-        role="group"
-        aria-label={t.search.dataLocaleLabel}
-        class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-      >
-        {#each supported_locales as loc (loc)}
-          <button
-            type="button"
-            aria-pressed={queryState.locale === loc}
-            onclick={() => handleLocaleSwitch(loc)}
-            class={cn(
-              "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-              queryState.locale === loc
-                ? "bg-primary font-semibold text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            <span lang="en">{loc}</span>
-          </button>
-        {/each}
-      </div>
+      <LocaleSwitcher
+        locales={supported_locales}
+        value={queryState.locale}
+        onSelect={handleLocaleSwitch}
+      />
     </div>
 
     <div class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
       <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
-        <search class="flex min-w-0 flex-1 items-center gap-2">
-          <Input
-            type="search"
+        <search class="min-w-0 flex-1">
+          <SearchInput
             bind:value={searchInput}
-            aria-label={t.excel.directory.searchLabel}
+            ariaLabel={t.excel.directory.searchLabel}
             placeholder={t.excel.directory.searchPlaceholder}
-            class="min-w-0 flex-1"
+            class="w-full"
           />
-          {#if searchInput.trim().length > 0}
-            <button
-              type="button"
-              onclick={() => {
-                searchInput = "";
-              }}
-              aria-label={t.controls.clearInput}
-              class="inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-surface-subtle text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-            >
-              <X class="size-3.5" aria-hidden="true" />
-            </button>
-          {/if}
         </search>
 
         <div
           role="group"
           aria-label={t.excel.directory.filterGroupLabel}
-          class="flex shrink-0 flex-wrap items-center gap-1"
+          class="flex shrink-0 flex-wrap items-center gap-1.5"
         >
           <button
             type="button"
@@ -334,13 +289,16 @@
               activePill = "all";
             }}
             class={cn(
-              "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
               effectivePill === "all"
                 ? "border-primary bg-primary text-primary-foreground"
                 : "border-border bg-surface-subtle text-foreground hover:bg-muted",
             )}
           >
-            {t.excel.directory.filterAll}
+            <span>{t.excel.directory.filterAll}</span>
+            <span class="font-mono text-[11px] tabular-nums opacity-80">
+              {formatCount(files.length)}
+            </span>
           </button>
 
           {#if toVersion !== null && changedCount > 0}
@@ -351,15 +309,20 @@
                 activePill = "changed";
               }}
               class={cn(
-                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                 effectivePill === "changed"
                   ? "border-diff-mod-border bg-diff-mod font-semibold text-diff-mod-foreground"
                   : "border-border bg-surface-subtle text-foreground hover:bg-muted",
               )}
             >
-              {queryState.channel === "BETA"
-                ? t.excel.directory.filterBetaChanged
-                : formatMessage(t.excel.directory.filterChanged, { to: toVersion })}
+              <span>
+                {queryState.channel === "BETA"
+                  ? t.excel.directory.filterBetaChanged
+                  : formatMessage(t.excel.directory.filterChanged, { to: toVersion })}
+              </span>
+              <span class="font-mono text-[11px] tabular-nums opacity-80">
+                {formatCount(changedCount)}
+              </span>
             </button>
           {/if}
 
@@ -371,15 +334,20 @@
                 activePill = "new";
               }}
               class={cn(
-                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                 effectivePill === "new"
                   ? "border-diff-add-border bg-diff-add font-semibold text-diff-add-foreground"
                   : "border-border bg-surface-subtle text-foreground hover:bg-muted",
               )}
             >
-              {queryState.channel === "BETA"
-                ? t.excel.directory.filterBetaNew
-                : formatMessage(t.excel.directory.filterNew, { to: toVersion })}
+              <span>
+                {queryState.channel === "BETA"
+                  ? t.excel.directory.filterBetaNew
+                  : formatMessage(t.excel.directory.filterNew, { to: toVersion })}
+              </span>
+              <span class="font-mono text-[11px] tabular-nums opacity-80">
+                {formatCount(newCount)}
+              </span>
             </button>
           {/if}
         </div>
@@ -399,7 +367,7 @@
 
     {#if filteredFiles.length === 0}
       <div
-        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card px-6 py-10 text-center"
+        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
       >
         <h2 class="text-base font-semibold text-foreground">{t.excel.directory.emptyTitle}</h2>
         <p class="max-w-md text-sm text-muted-foreground">{t.excel.directory.emptyBody}</p>
@@ -427,7 +395,7 @@
             <col class="w-24" />
             <col class="hidden w-20 sm:table-column" />
             <col class="w-32 sm:w-36" />
-            <col class="w-22 sm:w-24" />
+            <col class="w-22 sm:w-46" />
           </colgroup>
           <thead>
             <tr
@@ -557,7 +525,7 @@
                 </button>
               </th>
 
-              <th scope="col" class="px-3 py-2.5 text-right whitespace-nowrap sm:px-4">
+              <th scope="col" class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
                 {t.excel.directory.columns.actions}
               </th>
             </tr>
@@ -658,31 +626,33 @@
                       {/if}
                     </Link>
                   {:else}
-                    <span class="text-muted-foreground/50">{t.excel.directory.noChangesDash}</span>
+                    <span class="text-muted-foreground">{t.excel.directory.noChangesDash}</span>
                   {/if}
                 </td>
 
-                <td class="px-3 py-2.5 text-right whitespace-nowrap sm:px-4">
-                  <div class="inline-flex items-center justify-end gap-1.5">
+                <td class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
+                  <div class="inline-flex items-center justify-end gap-1.5 text-xs">
                     {#if file.diff !== null && file.diff !== undefined}
                       <Link
                         href={diffHref}
                         prefetch
-                        aria-label={t.excel.directory.openDiff}
-                        title={t.excel.directory.openDiff}
-                        class="inline-flex size-7 items-center justify-center rounded-md border border-border bg-surface-subtle text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                        aria-label={`${t.excel.directory.openDiff} — ${file.filename}`}
+                        title={`${t.excel.directory.openDiff} — ${file.filename}`}
+                        class="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border border-border bg-surface-subtle font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:w-auto sm:px-2"
                       >
-                        <FileDiff class="size-3.5" aria-hidden="true" />
+                        <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
+                        <span class="hidden sm:inline">{t.excel.directory.openDiff}</span>
                       </Link>
                     {/if}
                     <Link
-                      href={buildSearchInTextHref(file.filename)}
+                      href={fileHref}
                       prefetch
-                      aria-label={t.excel.file.searchInTextSlice}
-                      title={t.excel.file.searchInTextSlice}
-                      class="inline-flex size-7 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                      aria-label={`${t.excel.directory.browseFile} — ${file.filename}`}
+                      title={`${t.excel.directory.browseFile} — ${file.filename}`}
+                      class="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border border-border-subtle bg-card font-medium whitespace-nowrap text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:w-auto sm:px-2"
                     >
-                      <Search class="size-3.5" aria-hidden="true" />
+                      <Table2 class="size-3.5 shrink-0" aria-hidden="true" />
+                      <span class="hidden sm:inline">{t.excel.directory.browseFile}</span>
                     </Link>
                   </div>
                 </td>

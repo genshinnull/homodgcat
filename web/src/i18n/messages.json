@@ -49,10 +49,6 @@
     "dialogueUnavailableTooltip": {
       "en": "Dialogue is unavailable on {channel}",
       "zh-Hans": "{channel}无可用对话数据"
-    },
-    "betaBanner": {
-      "en": "Viewing BETA {version}",
-      "zh-Hans": "当前查看测试服 {version}"
     }
   },
   "controls": {
@@ -71,6 +67,10 @@
     "clearInput": {
       "en": "Clear input",
       "zh-Hans": "清空输入"
+    },
+    "retry": {
+      "en": "Retry",
+      "zh-Hans": "重试"
     }
   },
   "footer": {
@@ -859,10 +859,6 @@
         "en": "Key-text debut {version}",
         "zh-Hans": "键值首发 {version}"
       },
-      "retry": {
-        "en": "Retry",
-        "zh-Hans": "重试"
-      },
       "snapshotText": {
         "en": "Snapshot Text",
         "zh-Hans": "版本全文"
@@ -920,10 +916,6 @@
       "error": {
         "en": "Could not load more keys.",
         "zh-Hans": "无法加载更多键名。"
-      },
-      "retry": {
-        "en": "Retry",
-        "zh-Hans": "重试"
       }
     }
   },
@@ -1008,6 +1000,10 @@
       "openInContextDiff": {
         "en": "Open diff view",
         "zh-Hans": "查看文内改动"
+      },
+      "openInContextDiffShort": {
+        "en": "Diff",
+        "zh-Hans": "查看改动"
       },
       "openReader": {
         "en": "Read dialogue",
@@ -1120,6 +1116,10 @@
       "en": "Jump to chapter, quest, event, Travelers' Tales, or speaker...",
       "zh-Hans": "快速跳转章节、任务、活动、游逸旅闻或角色…"
     },
+    "omniboxShortPlaceholder": {
+      "en": "Quick jump to any item or speaker...",
+      "zh-Hans": "快速跳转任意条目或角色…"
+    },
     "omniboxClear": {
       "en": "Clear quick jump",
       "zh-Hans": "清空快速跳转"
@@ -1127,6 +1127,14 @@
     "omniboxCollectionsGroup": {
       "en": "Chapters, Quests & Events",
       "zh-Hans": "章节、任务与活动"
+    },
+    "omniboxTagsGroup": {
+      "en": "Quest Tags",
+      "zh-Hans": "任务标签"
+    },
+    "omniboxPoolsGroup": {
+      "en": "World & Other",
+      "zh-Hans": "大世界与其他"
     },
     "omniboxSpeakersGroup": {
       "en": "Speakers (Search in Text)",
@@ -1350,15 +1358,19 @@
         "zh-Hans": "全部地区与篇章"
       },
       "filterChaptersPlaceholder": {
-        "en": "Filter chapters by title or number...",
-        "zh-Hans": "按章节名或编号筛选…"
+        "en": "Filter chapters by title, number, or ID...",
+        "zh-Hans": "按章节名、编号或 ID 筛选…"
       },
       "filterQuestsPlaceholder": {
-        "en": "Search quests by title, chapter, or quest ID...",
-        "zh-Hans": "按任务名、章节名或任务 ID 搜索…"
+        "en": "Filter quests by title, chapter, or quest:ID...",
+        "zh-Hans": "按任务名、章节名或 quest:ID 筛选…"
+      },
+      "filterTagQuestsPlaceholder": {
+        "en": "Filter quests by title, chapter, or quest:ID...",
+        "zh-Hans": "按任务名、章节名或 quest:ID 筛选…"
       },
       "filterEventsPlaceholder": {
-        "en": "Filter events by name or ID...",
+        "en": "Filter events by title or ID...",
         "zh-Hans": "按活动名称或 ID 筛选…"
       },
       "filterAnecdotesPlaceholder": {
@@ -1416,6 +1428,10 @@
       "clearQuestSearch": {
         "en": "Clear quest search",
         "zh-Hans": "清空任务搜索"
+      },
+      "clearFilters": {
+        "en": "Clear filters",
+        "zh-Hans": "清空筛选"
       },
       "tagsIntro": {
         "en": "Quest tags classify themed quest groups across families, including quests without an assigned chapter. Select a tag to browse its quests.",
@@ -1800,12 +1816,12 @@
         "zh-Hans": "该合集在此版本中有 {count} 句对话文本被隐藏，无法读取正文。"
       },
       "redactedBannerPartial": {
-        "en": "{count} additional lines in this collection are redacted in this snapshot and omitted from the script below.",
-        "zh-Hans": "该合集在此版本中另有 {count} 句对话文本被隐藏，未显示在下方剧本中。"
+        "en": "{count} additional dialogue lines in this collection have redacted text in this snapshot; available speaker metadata and voice file cues are preserved.",
+        "zh-Hans": "该合集在此版本中另有 {count} 句对话文本被隐藏，已保留可用的角色元数据与配音文件线索。"
       },
       "redactedBannerPool": {
-        "en": "{count} lines in this pool are redacted in this snapshot and omitted from the conversations below.",
-        "zh-Hans": "该对话池在此版本中有 {count} 句对话文本被隐藏，未显示在下方对话中。"
+        "en": "{count} dialogue lines in this pool have redacted text in this snapshot; available talk placeholders and voice file cues are listed under Redacted.",
+        "zh-Hans": "该对话池在此版本中有 {count} 句对话文本被隐藏，可用的占位记录与配音文件线索收录在「隐藏对话」中。"
       },
       "metadataFallbackBadge": {
         "en": "Metadata",
@@ -1818,8 +1834,12 @@
     },
     "voice": {
       "scriptedTooltip": {
-        "en": "Scripted voiceover; per-language recording availability may vary",
-        "zh-Hans": "剧本已配置配音；各语种实际录制情况可能有所差异"
+        "en": "Voiced",
+        "zh-Hans": "有配音"
+      },
+      "voicedBadgeTooltip": {
+        "en": "Voiced lines",
+        "zh-Hans": "有配音"
       },
       "voicedLinesSr": {
         "en": "voiced lines",
@@ -1859,6 +1879,54 @@
       }
     },
     "redacted": {
+      "tabsAriaLabel": {
+        "en": "Pool view",
+        "zh-Hans": "对话池视图"
+      },
+      "tabConversations": {
+        "en": "Conversations",
+        "zh-Hans": "正常对话"
+      },
+      "tabRedacted": {
+        "en": "Redacted",
+        "zh-Hans": "隐藏对话"
+      },
+      "viewRedactedCta": {
+        "en": "View redacted talks",
+        "zh-Hans": "查看隐藏对话"
+      },
+      "backToConversations": {
+        "en": "Back to conversations",
+        "zh-Hans": "返回正常对话"
+      },
+      "sectionHeading": {
+        "en": "Redacted in BETA",
+        "zh-Hans": "测试服隐藏对话"
+      },
+      "talksSummary": {
+        "en": "{talks} talks · {lines} lines",
+        "zh-Hans": "{talks} 段 · {lines} 句"
+      },
+      "expandAll": {
+        "en": "Expand all",
+        "zh-Hans": "全部展开"
+      },
+      "collapseAll": {
+        "en": "Collapse all",
+        "zh-Hans": "全部收起"
+      },
+      "clearCueFilter": {
+        "en": "Show all cues",
+        "zh-Hans": "显示全部线索"
+      },
+      "cueFilterActive": {
+        "en": "Filtered by voice cue {cue}",
+        "zh-Hans": "已按配音线索 {cue} 筛选"
+      },
+      "poolRedactedEmpty": {
+        "en": "No redacted talks in this pool for this snapshot.",
+        "zh-Hans": "该对话池在此版本中没有隐藏对话。"
+      },
       "voiceCuesTitle": {
         "en": "Voice File Cues",
         "zh-Hans": "测试服配音线索"
@@ -1869,15 +1937,11 @@
       },
       "unvoicedCuePill": {
         "en": "Unvoiced ({count})",
-        "zh-Hans": "无配音 ({count})"
+        "zh-Hans": "无配音（{count}）"
       },
       "voicedRatio": {
         "en": "{voiced} / {total} voiced",
         "zh-Hans": "{voiced} / {total} 句有配音"
-      },
-      "jumpToRedactedTalks": {
-        "en": "Jump to redacted talks",
-        "zh-Hans": "跳转至隐藏对话"
       },
       "linePlaceholder": {
         "en": "[Redacted in BETA]",
@@ -1892,8 +1956,8 @@
         "zh-Hans": "其他隐藏对话"
       },
       "poolRedactedHeading": {
-        "en": "Redacted Talks in BETA ({count})",
-        "zh-Hans": "测试服隐藏对话（{count}）"
+        "en": "Redacted Talks in BETA ({count} talks)",
+        "zh-Hans": "测试服隐藏对话（{count} 段）"
       },
       "branchTargetsLabel": {
         "en": "Next: {targets}",
@@ -2009,6 +2073,10 @@
         "en": "Diff",
         "zh-Hans": "差异"
       },
+      "browseFile": {
+        "en": "Browse",
+        "zh-Hans": "浏览"
+      },
       "noChangesDash": {
         "en": "—",
         "zh-Hans": "—"
@@ -2108,7 +2176,7 @@
         "zh-Hans": "跳转 L行号 或 #ID…"
       },
       "jumpSubmit": {
-        "en": "Go",
+        "en": "Jump",
         "zh-Hans": "跳转"
       },
       "pageSizeLabel": {
@@ -2455,10 +2523,6 @@
       }
     },
     "changelog": {
-      "subtitle": {
-        "en": "Localized text changes ({from} → {to})",
-        "zh-Hans": "本地化文本改动（{from} → {to}）"
-      },
       "kpiChangedTables": {
         "en": "Changed tables",
         "zh-Hans": "改动数据表"
@@ -2517,8 +2581,8 @@
           "zh-Hans": "修改最多（~）"
         },
         "alpha": {
-          "en": "A–Z",
-          "zh-Hans": "文件名 A–Z"
+          "en": "A → Z",
+          "zh-Hans": "文件名 A → Z"
         }
       },
       "sectionNew": {
@@ -2546,8 +2610,8 @@
         "zh-Hans": "-移除"
       },
       "colLinks": {
-        "en": "Links",
-        "zh-Hans": "快捷入口"
+        "en": "Actions",
+        "zh-Hans": "操作"
       },
       "viewDiff": {
         "en": "Diff",

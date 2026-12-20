@@ -17,6 +17,7 @@
   import KeyHistoryDrawer, {
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
+  import { LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import type { DialogueConversationPageProps } from "@/generated/types";
   import { scrollElementIntoViewAsync } from "@/lib/dialogue-script.ts";
@@ -241,7 +242,7 @@
       >
         <Link
           href={buildDialogueIndexUrl({ channel, tab: parentTab, locale })}
-          class="hover:text-primary hover:underline"
+          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
         </Link>
@@ -249,7 +250,7 @@
           <ChevronRight class="size-3.5" aria-hidden="true" />
           <Link
             href={buildDialogueChapterUrl(data.chapter_id, locale, channel)}
-            class="hover:text-primary hover:underline"
+            class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <span lang={data.chapter_title || data.chapter_num ? primaryLang : undefined}>
               {[data.chapter_num, data.chapter_title].filter(Boolean).join(" ") ||
@@ -268,7 +269,7 @@
           <ChevronRight class="size-3.5" aria-hidden="true" />
           <Link
             href={buildDialogueActivityUrl(data.activity_id, locale, channel)}
-            class="hover:text-primary hover:underline"
+            class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <span lang={data.activity_title ? primaryLang : undefined}>
               {data.activity_title ||
@@ -278,8 +279,12 @@
         {/if}
         <ChevronRight class="size-3.5" aria-hidden="true" />
         <Link
-          href={buildDialogueCollectionUrl(conv.collection_id, { channel, locale })}
-          class="hover:text-primary hover:underline"
+          href={buildDialogueCollectionUrl(conv.collection_id, {
+            channel,
+            locale,
+            secondaryLocale: secondary_locale,
+          })}
+          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <span lang={isPool ? undefined : primaryLang}>{collectionTitle}</span>
         </Link>
@@ -322,48 +327,21 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label={t.search.dataLocaleLabel}
-            class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-          >
-            {#each supported_locales as loc (loc)}
-              <button
-                type="button"
-                aria-pressed={locale === loc}
-                onclick={() => {
-                  if (loc !== locale) {
-                    const nextSec =
-                      secondary_locale !== null ? (loc === "CHS" ? "EN" : "CHS") : null;
-                    navigateLocale(loc, nextSec);
-                  }
-                }}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors",
-                  locale === loc
-                    ? "bg-primary font-semibold text-primary-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <span lang="en">{loc}</span>
-              </button>
-            {/each}
-          </div>
+          <LocaleSwitcher
+            locales={supported_locales}
+            value={locale}
+            onSelect={(loc) => {
+              const nextSec = secondary_locale !== null ? (loc === "CHS" ? "EN" : "CHS") : null;
+              navigateLocale(loc, nextSec);
+            }}
+          />
 
-          <button
-            type="button"
-            aria-pressed={secondary_locale !== null}
+          <SecondaryLocaleToggle
+            {counterpartLocale}
+            active={secondary_locale !== null}
             onclick={() =>
               navigateLocale(locale, secondary_locale === null ? counterpartLocale : null)}
-            class={cn(
-              "inline-flex h-8 items-center rounded-lg border px-2.5 text-xs font-medium transition-colors",
-              secondary_locale !== null
-                ? "border-primary bg-primary text-primary-foreground"
-                : "border-border bg-card text-foreground hover:bg-muted",
-            )}
-          >
-            {formatMessage(t.search.secondaryToggle, { locale: counterpartLocale })}
-          </button>
+          />
 
           <button
             type="button"
@@ -372,7 +350,7 @@
               showTechIds = !showTechIds;
             }}
             class={cn(
-              "inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors",
+              "inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
               showTechIds
                 ? "border-primary/50 bg-accent text-accent-foreground"
                 : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -384,7 +362,7 @@
 
           <Link
             href={parentCollectionHref}
-            class="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-primary hover:border-primary/50 hover:bg-accent/40"
+            class="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <span>
               {isPool

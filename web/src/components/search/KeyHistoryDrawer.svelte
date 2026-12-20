@@ -16,6 +16,7 @@
   import Clock from "@lucide/svelte/icons/clock";
   import Copy from "@lucide/svelte/icons/copy";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
   import X from "@lucide/svelte/icons/x";
   import { onDestroy } from "svelte";
   import type { Attachment } from "svelte/attachments";
@@ -24,6 +25,7 @@
   import BilingualDiff from "@/components/search/BilingualDiff.svelte";
   import BilingualText from "@/components/search/BilingualText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
+  import { DiffViewToggle, SecondaryLocaleToggle, type DiffViewMode } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type {
@@ -79,7 +81,7 @@
   );
 
   let showSecondary = $derived(target !== null && target.secondaryLocale !== null);
-  let viewMode = $derived.by<"diff" | "latest">(() => {
+  let viewMode = $derived.by<DiffViewMode>(() => {
     void targetKey;
     return "diff";
   });
@@ -695,9 +697,9 @@
 
   <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border px-5 py-4">
     <div class="flex min-w-0 flex-col gap-1.5">
-      <h1 id="key-history-drawer-title" class="text-base font-semibold tracking-tight">
+      <h2 id="key-history-drawer-title" class="text-base font-semibold tracking-tight">
         {t.search.historyDrawer.title}
-      </h1>
+      </h2>
       {#if target !== null}
         <div class="flex flex-wrap items-center gap-1.5">
           <Badge variant="secondary" class="font-mono" lang="en">{target.textSource}</Badge>
@@ -729,64 +731,26 @@
 
     <div class="flex shrink-0 flex-wrap items-center gap-2">
       {#if counterpartLocale !== null}
-        <button
-          type="button"
-          aria-pressed={showSecondary}
+        <SecondaryLocaleToggle
+          {counterpartLocale}
+          active={showSecondary}
+          size="sm"
+          loading={showSecondary && isLoading && activeData !== null}
           onclick={() => {
             fetchErrorUrl = null;
             showSecondary = !showSecondary;
           }}
-          class={cn(
-            "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-            showSecondary
-              ? "border-primary bg-primary text-primary-foreground"
-              : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-          )}
-        >
-          {#if showSecondary && isLoading && activeData !== null}
-            <LoaderCircle class="size-3 animate-spin" aria-hidden="true" />
-          {/if}
-          <span>{formatMessage(t.search.secondaryToggle, { locale: counterpartLocale })}</span>
-        </button>
+        />
       {/if}
 
       {#if hasAnyVisibleDiff}
-        <div
-          role="group"
-          aria-label={t.search.results.diffViewLabel}
-          class="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-        >
-          <button
-            type="button"
-            aria-pressed={viewMode === "diff"}
-            onclick={() => {
-              viewMode = "diff";
-            }}
-            class={cn(
-              "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-              viewMode === "diff"
-                ? "bg-primary font-semibold text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            {t.search.results.diffViewInline}
-          </button>
-          <button
-            type="button"
-            aria-pressed={viewMode === "latest"}
-            onclick={() => {
-              viewMode = "latest";
-            }}
-            class={cn(
-              "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-              viewMode === "latest"
-                ? "bg-primary font-semibold text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            {t.search.historyDrawer.snapshotText}
-          </button>
-        </div>
+        <DiffViewToggle
+          value={viewMode}
+          latestLabel={t.search.historyDrawer.snapshotText}
+          onchange={(next) => {
+            viewMode = next;
+          }}
+        />
       {/if}
 
       <form method="dialog" class="shrink-0">
@@ -822,7 +786,8 @@
           <span class="min-w-0">{t.search.historyDrawer.error}</span>
         </div>
         <Button type="button" variant="outline" size="xs" onclick={handleRetry}>
-          {t.search.historyDrawer.retry}
+          <RotateCw class="size-3" aria-hidden="true" />
+          <span>{t.controls.retry}</span>
         </Button>
       </div>
     {:else if activeData !== null}
@@ -836,7 +801,8 @@
             <span class="min-w-0">{t.search.historyDrawer.error}</span>
           </div>
           <Button type="button" variant="outline" size="xs" onclick={handleRetry}>
-            {t.search.historyDrawer.retry}
+            <RotateCw class="size-3" aria-hidden="true" />
+            <span>{t.controls.retry}</span>
           </Button>
         </div>
       {/if}

@@ -15,6 +15,7 @@
     secondaryLocale?: Locale | null;
     accentColor?: string | null;
     showMutedDot?: boolean;
+    hideNarratorFallback?: boolean;
     onOpenSpeakerMenu?: (trigger: HTMLElement, target: SpeakerMenuTarget) => void;
   }
 
@@ -28,6 +29,7 @@
     secondaryLocale = null,
     accentColor = null,
     showMutedDot = false,
+    hideNarratorFallback = false,
     onOpenSpeakerMenu,
   }: Props = $props();
 
@@ -115,6 +117,8 @@
       <button
         type="button"
         title={tooltip}
+        aria-haspopup="dialog"
+        aria-expanded="false"
         aria-label={formatMessage(t.dialogue.reader.speakerMenu.ariaLabel, {
           name: signals.displayName,
         })}
@@ -139,7 +143,7 @@
       {@render speakerContent(signals, false)}
     </div>
   {/if}
-{:else}
+{:else if !hideNarratorFallback}
   <div class="text-xs text-muted-foreground italic">
     {t.dialogue.reader.narratorLabel}
   </div>

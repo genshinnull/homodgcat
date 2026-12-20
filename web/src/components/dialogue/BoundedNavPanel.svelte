@@ -2,12 +2,12 @@
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import ListTree from "@lucide/svelte/icons/list-tree";
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
-  import Search from "@lucide/svelte/icons/search";
   import Users from "@lucide/svelte/icons/users";
   import Volume2 from "@lucide/svelte/icons/volume-2";
   import X from "@lucide/svelte/icons/x";
   import type { Attachment } from "svelte/attachments";
 
+  import { SearchInput } from "@/components/shared";
   import type { CollectionSpeakerBreakdown } from "@/generated/types";
   import { matchesSpeakerQuery, type SubquestOutlineItem } from "@/lib/dialogue-script.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
@@ -207,31 +207,11 @@
       class="flex min-h-0 flex-1 flex-col"
     >
       <div class="flex flex-col gap-2 border-b border-border-subtle px-3 py-2.5">
-        <div class="relative flex items-center">
-          <Search
-            class="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            bind:value={filterQuery}
-            aria-label={t.dialogue.reader.filterSpeakersPlaceholder}
-            placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
-            class="h-8 w-full rounded-md border border-input bg-background pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-          {#if filterQuery.length > 0}
-            <button
-              type="button"
-              onclick={() => {
-                filterQuery = "";
-              }}
-              aria-label={t.controls.clearInput}
-              class="absolute right-1.5 inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              <X class="size-3" aria-hidden="true" />
-            </button>
-          {/if}
-        </div>
+        <SearchInput
+          bind:value={filterQuery}
+          ariaLabel={t.dialogue.reader.filterSpeakersPlaceholder}
+          placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
+        />
 
         {#if selectedSpeakers.length > 0}
           <div
@@ -246,7 +226,7 @@
             <button
               type="button"
               onclick={onClearSpeakers}
-              class="shrink-0 text-[11px] font-medium text-primary hover:underline"
+              class="shrink-0 text-[11px] font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
               {formatMessage(t.dialogue.reader.clearSpeakerSelection, {
                 count: selectedSpeakers.length,
@@ -330,7 +310,7 @@
                         <span>{numberFormatter.format(sp.line_count)}</span>
                         {#if (sp.voiced_line_count ?? 0) > 0}
                           <span
-                            title={t.dialogue.voice.scriptedTooltip}
+                            title={t.dialogue.voice.voicedBadgeTooltip}
                             class="inline-flex items-center gap-0.5 text-[10px] text-muted-foreground/80"
                           >
                             <Volume2 class="size-2.5 shrink-0" aria-hidden="true" />
@@ -447,7 +427,7 @@
 {#if desktopOpen}
   <aside
     aria-label={t.dialogue.reader.navPanelAriaLabel}
-    class="sticky top-16 hidden max-h-[calc(100dvh-5rem)] w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs xl:flex"
+    class="sticky top-[calc(var(--sticky-header-offset)+0.75rem)] hidden max-h-[calc(100dvh-var(--sticky-header-offset)-1.5rem)] w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs xl:flex"
   >
     {@render panelBody(false)}
   </aside>

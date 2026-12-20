@@ -11,6 +11,7 @@
   import { onDestroy } from "svelte";
 
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
+  import { LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
   import type { ExcelDiffCounts, ExcelFileAutocompleteResponse } from "@/generated/types";
   import { formatByteSize, splitExcelFilename } from "@/lib/excel-format.ts";
   import { buildExcelDiffUrl, buildExcelFileUrl, buildExcelIndexUrl } from "@/lib/excel-url.ts";
@@ -246,45 +247,13 @@
     </div>
 
     <div class="flex shrink-0 flex-wrap items-center gap-2">
-      <div
-        role="group"
-        aria-label={t.search.dataLocaleLabel}
-        class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-      >
-        {#each supportedLocales as loc (loc)}
-          <button
-            type="button"
-            aria-pressed={locale === loc}
-            onclick={() => {
-              if (locale !== loc) {
-                onLocaleSwitch(loc);
-              }
-            }}
-            class={cn(
-              "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-              locale === loc
-                ? "bg-primary font-semibold text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            <span lang="en">{loc}</span>
-          </button>
-        {/each}
-      </div>
+      <LocaleSwitcher locales={supportedLocales} value={locale} onSelect={onLocaleSwitch} />
 
-      <button
-        type="button"
-        aria-pressed={secondaryLocale !== null}
+      <SecondaryLocaleToggle
+        {counterpartLocale}
+        active={secondaryLocale !== null}
         onclick={onSecondaryToggle}
-        class={cn(
-          "inline-flex h-8 items-center rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-          secondaryLocale !== null
-            ? "border-primary bg-primary text-primary-foreground"
-            : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-        )}
-      >
-        {formatMessage(t.search.secondaryToggle, { locale: counterpartLocale })}
-      </button>
+      />
 
       <Link
         href={searchInTextHref}

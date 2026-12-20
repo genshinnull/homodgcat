@@ -207,6 +207,24 @@ describe("dialogue-url", () => {
       }),
     ).toBe("/dialogue/collections/quest:77017?channel=BETA&locale=EN&changes=1");
     expect(
+      buildDialogueCollectionUrl("talk_type:FREE", {
+        channel: "BETA",
+        view: "conversations",
+      }),
+    ).toBe("/dialogue/collections/talk_type:FREE?channel=BETA");
+    expect(
+      buildDialogueCollectionUrl("talk_type:FREE", {
+        channel: "BETA",
+        locale: "EN",
+        secondaryLocale: "CHS",
+        view: "redacted",
+        page: 2,
+        limit: 25,
+      }),
+    ).toBe(
+      "/dialogue/collections/talk_type:FREE?channel=BETA&locale=EN&secondary=1&view=redacted&page=2&limit=25",
+    );
+    expect(
       buildDialogueConversationUrl("global_dialog/1000", { locale: "EN", hash: "node-1000" }),
     ).toBe("/dialogue/conversations/global_dialog/1000?locale=EN#node-1000");
     expect(

@@ -1135,6 +1135,7 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
 
         q100_detail = dlg.get_collection("quest:100", channel="BETA", locale="EN")
         assert q100_detail.voiced_line_count == 2
+        assert q100_detail.redacted_talk_count == 0
         assert q100_detail.speakers == [
             CollectionSpeakerBreakdown(name="Amber", line_count=3, voiced_line_count=2)
         ]
@@ -1170,6 +1171,8 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
         assert amber_colls[0].new_line_count == 2
         assert amber_colls[0].new_voiced_line_count == 1
 
+        q77015_detail = dlg.get_collection("quest:77015", channel="BETA", locale="EN")
+        assert q77015_detail.redacted_talk_count == 1
         q77015_content = dlg.get_collection_content("quest:77015", channel="BETA", locale="EN")
         assert isinstance(q77015_content, QuestCollectionContent)
         assert len(q77015_content.subquests) == 1
@@ -1178,18 +1181,34 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
         assert rt77015.talk_id == 7701501
         assert rt77015.has_unredacted_speakers is True
         assert [ln.speaker_name for ln in rt77015.lines] == ["Vlast", "Traveler", "Paimon"]
+        assert [ln.secondary_speaker_name for ln in rt77015.lines] == [None, None, None]
+        q77015_bilingual = dlg.get_collection_content(
+            "quest:77015", channel="BETA", locale="EN", secondary_locale="CHS"
+        )
+        assert isinstance(q77015_bilingual, QuestCollectionContent)
+        rt77015_bi = q77015_bilingual.subquests[0].redacted_talks[0]
+        assert [ln.speaker_name for ln in rt77015_bi.lines] == ["Vlast", "Traveler", "Paimon"]
+        assert [ln.secondary_speaker_name for ln in rt77015_bi.lines] == [
+            "弗拉斯特",
+            "旅行者",
+            "派蒙",
+        ]
         assert dlg.get_collection_speakers("quest:77015", channel="BETA", locale="EN") == []
 
-        q76142_content = dlg.get_collection_content("quest:76142", channel="BETA", locale="EN")
+        q76142_content = dlg.get_collection_content(
+            "quest:76142", channel="BETA", locale="EN", secondary_locale="CHS"
+        )
         assert isinstance(q76142_content, QuestCollectionContent)
         assert len(q76142_content.unattached_redacted_talks) == 1
         rt76142 = q76142_content.unattached_redacted_talks[0]
         assert rt76142.has_unredacted_speakers is False
         assert rt76142.voiced_line_count == 0
         assert [ln.speaker_name for ln in rt76142.lines] == [None, None]
+        assert [ln.secondary_speaker_name for ln in rt76142.lines] == [None, None]
 
         anec_detail = dlg.get_collection("anecdote:110501", channel="BETA", locale="EN")
         assert anec_detail.collection.redacted_line_count == 3
+        assert anec_detail.redacted_talk_count == 1
         assert anec_detail.redacted_voiced_line_count == 2
         assert anec_detail.redacted_voice_cues == [
             RedactedVoiceCueView(
@@ -1225,6 +1244,7 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
 
         rem_detail = dlg.get_collection("reminder", channel="BETA", locale="EN")
         assert rem_detail.collection.redacted_line_count == 2
+        assert rem_detail.redacted_talk_count == 1
         assert rem_detail.redacted_voiced_line_count == 1
         assert rem_detail.redacted_voice_cues == [
             RedactedVoiceCueView(
@@ -1236,13 +1256,37 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
         ]
         rem_pool = dlg.get_pool_page("reminder", channel="BETA", locale="EN")
         assert rem_pool.total_conversations == 0
-        assert len(rem_pool.redacted_talks) == 1
-        assert rem_pool.redacted_talks[0].source_kind == "reminder"
-        assert rem_pool.redacted_talks[0].line_count == 2
-        assert rem_pool.redacted_talks[0].voiced_line_count == 1
-        assert [ln.dialog_node_id for ln in rem_pool.redacted_talks[0].lines] == [88001, 88002]
-        assert len(rem_pool.redacted_talks[0].lines[0].voices) == 1
-        assert rem_pool.redacted_talks[0].lines[1].voices == []
+        assert rem_pool.redacted_talks == []
+
+        rem_redacted = dlg.get_redacted_talks_page("reminder", channel="BETA", locale="EN")
+        assert rem_redacted.channel == "BETA"
+        assert rem_redacted.locale == "EN"
+        assert rem_redacted.secondary_locale is None
+        assert rem_redacted.collection_id == "reminder"
+        assert rem_redacted.total_talks == 1
+        assert len(rem_redacted.talks) == 1
+        assert rem_redacted.talks[0].source_kind == "reminder"
+        assert rem_redacted.talks[0].line_count == 2
+        assert rem_redacted.talks[0].voiced_line_count == 1
+        assert [ln.dialog_node_id for ln in rem_redacted.talks[0].lines] == [88001, 88002]
+        assert len(rem_redacted.talks[0].lines[0].voices) == 1
+        assert rem_redacted.talks[0].lines[1].voices == []
+
+        q77015_redacted = dlg.get_redacted_talks_page(
+            "quest:77015", channel="BETA", locale="EN", secondary_locale="CHS"
+        )
+        assert q77015_redacted.total_talks == 1
+        assert q77015_redacted.secondary_locale == "CHS"
+        assert [ln.secondary_speaker_name for ln in q77015_redacted.talks[0].lines] == [
+            "弗拉斯特",
+            "旅行者",
+            "派蒙",
+        ]
+        assert dlg.get_redacted_talks_page("reminder", channel="BETA", limit=0).talks == []
+        assert dlg.get_redacted_talks_page("reminder", channel="BETA", offset=1).talks == []
+        q100_redacted = dlg.get_redacted_talks_page("quest:100", channel="BETA")
+        assert q100_redacted.total_talks == 0
+        assert q100_redacted.talks == []
 
 
 def test_other_channel_has_changelog_matches_readable_updates(tmp_path: Path) -> None:

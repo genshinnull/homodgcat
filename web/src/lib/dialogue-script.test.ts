@@ -17,8 +17,11 @@ import {
   groupConversationLines,
   matchesSpeakerQuery,
   NEUTRAL_MINIMAP_BAND_COLOR,
+  parseVoiceCueToken,
   prepareConversationLines,
+  redactedTalkMatchesVoiceCue,
   shouldAutoExpandRedactedTalk,
+  shouldInitiallyExpandRedactedTalk,
 } from "@/lib/dialogue-script.ts";
 
 function makeLine(overrides: Partial<DialogueLineView>): DialogueLineView {
@@ -531,6 +534,63 @@ describe("dialogue-script", () => {
       totalPct: 50,
       voicedOfBarPct: 2,
     });
+  });
+
+  it("parses voice cue tokens and filters redacted talks accurately", () => {
+    expect(parseVoiceCueToken("VO_LQ\\VO_kinich\\vo_KLQ001_1_kinich_01.wem")).toEqual([
+      "VO_kinich",
+      "kinich",
+    ]);
+    expect(parseVoiceCueToken("VO_WQ/VO_NPC/NPC_natlan/vo_WQ001_1_nervousthin_02a.wem")).toEqual([
+      "VO_NPC",
+      "nervousthin",
+    ]);
+    expect(parseVoiceCueToken("VO_AQ\\VO_CS\\vo_AQ001_paimon_modal_01.wem")).toEqual([
+      "VO_CS",
+      "paimon",
+    ]);
+    expect(parseVoiceCueToken("VO_COOP\\vo_noelle_01.wem")).toEqual(["VO_COOP", "noelle"]);
+    expect(parseVoiceCueToken("standalone_hero_03.wem")).toEqual(["", "hero"]);
+    expect(parseVoiceCueToken("")).toEqual(["", ""]);
+
+    const talk = {
+      lines: [
+        {
+          seq_idx: 0,
+          source_ns: 0,
+          dialog_node_id: 1001,
+          text_key: "1001",
+          voices: [{ source_file: "VO_LQ\\VO_kinich\\vo_KLQ001_1_kinich_01.wem" }],
+        },
+      ],
+    };
+    expect(
+      redactedTalkMatchesVoiceCue(talk, { voice_dir: "VO_kinich", voice_token: "kinich" }),
+    ).toBe(true);
+    expect(
+      redactedTalkMatchesVoiceCue(talk, { voice_dir: "VO_NPC", voice_token: "nervousthin" }),
+    ).toBe(false);
+  });
+
+  it("applies smart collapse threshold on redacted talks when there are more than 3 talks", () => {
+    expect(
+      shouldInitiallyExpandRedactedTalk(
+        { voiced_line_count: 10, has_unredacted_speakers: false },
+        3,
+      ),
+    ).toBe(true);
+    expect(
+      shouldInitiallyExpandRedactedTalk(
+        { voiced_line_count: 10, has_unredacted_speakers: true },
+        4,
+      ),
+    ).toBe(false);
+    expect(
+      shouldInitiallyExpandRedactedTalk(
+        { voiced_line_count: 0, has_unredacted_speakers: false },
+        2,
+      ),
+    ).toBe(false);
   });
 
   it("marks subquests containing only redacted talks as active in the outline", () => {

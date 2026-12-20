@@ -78,6 +78,29 @@
     ),
   );
 
+  function resolveStickyHeaderOffset(): number {
+    if (typeof window === "undefined" || window.innerWidth < 1024) {
+      return 0;
+    }
+    if (typeof document !== "undefined") {
+      const rootStyle = window.getComputedStyle(document.documentElement);
+      const raw = rootStyle.getPropertyValue("--sticky-header-offset").trim();
+      if (raw.endsWith("rem")) {
+        const rem = Number.parseFloat(raw);
+        const rootPx = Number.parseFloat(rootStyle.fontSize) || 16;
+        if (!Number.isNaN(rem)) {
+          return rem * rootPx;
+        }
+      } else if (raw.endsWith("px")) {
+        const px = Number.parseFloat(raw);
+        if (!Number.isNaN(px)) {
+          return px;
+        }
+      }
+    }
+    return 53;
+  }
+
   function syncViewportLens(): void {
     rafId = null;
     if (typeof window === "undefined" || scriptContainer === null) {
@@ -85,7 +108,7 @@
     }
     const rect = scriptContainer.getBoundingClientRect();
     const totalHeight = Math.max(1, rect.height);
-    const headerOffset = window.innerWidth >= 768 ? 56 : 0;
+    const headerOffset = resolveStickyHeaderOffset();
     const viewportHeight = Math.max(80, window.innerHeight - headerOffset);
     const heightFrac = Math.max(0.04, Math.min(1, viewportHeight / totalHeight));
     const scrolledInto = Math.max(0, headerOffset - rect.top);
@@ -191,7 +214,7 @@
   <aside
     {@attach bindLensSync}
     aria-label={t.dialogue.reader.minimapAriaLabel}
-    class="fixed top-20 right-2.5 bottom-6 z-20 hidden select-none lg:flex lg:items-stretch"
+    class="fixed top-[calc(var(--sticky-header-offset)+1rem)] right-2.5 bottom-6 z-20 hidden select-none lg:flex lg:items-stretch"
   >
     {#if hoverFrac !== null && hoverTooltipText.length > 0}
       <div
@@ -296,7 +319,7 @@
     class={cn(
       "select-none lg:hidden",
       stickyMobile
-        ? "sticky top-0 z-20 -mx-4 border-b border-border bg-background/95 px-4 py-1.5 backdrop-blur-xs sm:-mx-6 sm:px-6 md:top-[3.35rem]"
+        ? "sticky top-0 z-20 -mx-4 border-b border-border bg-background/95 px-4 py-1.5 backdrop-blur-xs sm:-mx-6 sm:px-6 lg:top-[var(--sticky-header-offset)]"
         : "rounded-xl border border-border bg-background/95 px-2.5 py-1.5 shadow-xs backdrop-blur-xs",
     )}
   >

@@ -349,6 +349,7 @@ class RedactedLineView(Struct, frozen=True, kw_only=True):
     branch_depth: int = 0
     back_edge_ids: list[int] = field(default_factory=list)
     speaker_name: str | None = None
+    secondary_speaker_name: str | None = None
     voices: list[DialogueVoiceRefView] = field(default_factory=list)
 
 
@@ -568,6 +569,7 @@ class CollectionDetail(Struct, frozen=True, kw_only=True):
     subtitle_count: int = 0
     speaker_count: int = 0
     voiced_line_count: int = 0
+    redacted_talk_count: int = 0
     redacted_voiced_line_count: int = 0
     changelog_new_line_count: int = 0
     changelog_modified_line_count: int = 0
@@ -664,6 +666,17 @@ class PoolWindowResponse(Struct, frozen=True, kw_only=True):
     end_seq_idx: int
     total_conversations: int
     conversations: list[ConversationView] = field(default_factory=list)
+
+
+class RedactedTalksPageResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
+    locale: Locale
+    secondary_locale: Locale | None = None
+    collection_id: str
+    total_talks: int
+    limit: int | None = None
+    offset: int = 0
+    talks: list[RedactedTalkView] = field(default_factory=list)
 
 
 class ActivityResponse(Struct, frozen=True, kw_only=True):
@@ -1012,6 +1025,7 @@ __all__ = [
     "QuestTagSummary",
     "RedactedLineView",
     "RedactedTalkView",
+    "RedactedTalksPageResponse",
     "RedactedVoiceCueView",
     "RefKind",
     "RemovedExcelField",

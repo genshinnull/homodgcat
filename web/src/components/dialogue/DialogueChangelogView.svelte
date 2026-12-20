@@ -1,6 +1,5 @@
 <script lang="ts">
   import { Link, router } from "@inertiajs/svelte";
-  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
@@ -9,13 +8,13 @@
   import Globe from "@lucide/svelte/icons/globe";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
-  import Search from "@lucide/svelte/icons/search";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import Tag from "@lucide/svelte/icons/tag";
   import Users from "@lucide/svelte/icons/users";
   import Volume2 from "@lucide/svelte/icons/volume-2";
-  import X from "@lucide/svelte/icons/x";
 
+  import { LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type {
@@ -94,7 +93,11 @@
     questTags = [],
   }: Props = $props();
 
-  let speakerSearch = $state("");
+  let speakerSearch = $derived.by(() => {
+    void clState.locale;
+    void clState.channel;
+    return "";
+  });
   let expandedEntrySpeakers = $state<Record<string, boolean>>({});
   let expandedSpeaker = $derived.by<string | null>(() => {
     void clState.channel;
@@ -117,6 +120,10 @@
     return numberFormatter.format(n);
   }
 
+  function formatOptionWithDetail(label: string, detail: string): string {
+    return uiLang === "zh-Hans" ? `${label}（${detail}）` : `${label} (${detail})`;
+  }
+
   const grouped = $derived(groupChangelogEntries(changelog.entries ?? []));
   const rankedSpeakers = $derived.by<readonly RankedChangelogSpeaker[]>(() => {
     let rank = 0;
@@ -137,6 +144,13 @@
       1,
       ...rankedSpeakers.map((entry) => (entry.isMetadataOnly ? 0 : entry.speaker.new_line_count)),
     ),
+  );
+
+  const hasActiveCollectionFilters = $derived(
+    clState.kind !== null ||
+      clState.quest_family !== null ||
+      clState.quest_tag !== null ||
+      clState.change_kind !== null,
   );
 
   const filterScopeKey = $derived(
@@ -330,6 +344,37 @@
   </div>
 {/snippet}
 
+{#snippet renderDiffAction(href: string)}
+  <Link
+    {href}
+    title={t.changelog.dialogue.openInContextDiff}
+    class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium whitespace-nowrap text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+  >
+    <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
+    <span>{t.changelog.dialogue.openInContextDiffShort}</span>
+  </Link>
+{/snippet}
+
+{#snippet renderReaderAction(href: string, label: string = t.changelog.dialogue.openReader)}
+  <Link
+    {href}
+    class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+  >
+    <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
+    <span>{label}</span>
+  </Link>
+{/snippet}
+
+{#snippet renderPoolAction(href: string)}
+  <Link
+    {href}
+    class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+  >
+    <Globe class="size-3.5 shrink-0" aria-hidden="true" />
+    <span>{t.changelog.dialogue.openPool}</span>
+  </Link>
+{/snippet}
+
 {#snippet renderTopSpeakers(entry: DialogueChangelogEntry)}
   {@const allChips = buildEntrySpeakerChips(entry)}
   {#if allChips.length > 0}
@@ -387,7 +432,7 @@
       <div
         role="tablist"
         aria-label={t.changelog.dialogue.viewsAriaLabel}
-        class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+        class="inline-flex h-8 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
       >
         {#each ["collections", "speakers"] as const as viewId (viewId)}
           {@const active = clState.view === viewId}
@@ -400,7 +445,7 @@
             onkeydown={handleViewTabKeydown}
             onclick={() => navigateChangelog({ view: viewId as DialogueChangelogSubView })}
             class={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              "inline-flex h-full items-center gap-1.5 rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
               active
                 ? "bg-primary font-semibold text-primary-foreground"
                 : "text-muted-foreground hover:bg-muted hover:text-foreground",
@@ -423,31 +468,11 @@
         {/each}
       </div>
 
-      <div
-        role="group"
-        aria-label={t.search.dataLocaleLabel}
-        class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-      >
-        {#each supportedLocales as loc (loc)}
-          <button
-            type="button"
-            aria-pressed={clState.locale === loc}
-            onclick={() => {
-              if (loc !== clState.locale) {
-                navigateChangelog({ locale: loc });
-              }
-            }}
-            class={cn(
-              "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors",
-              clState.locale === loc
-                ? "bg-primary font-semibold text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            <span lang="en">{loc}</span>
-          </button>
-        {/each}
-      </div>
+      <LocaleSwitcher
+        locales={supportedLocales}
+        value={clState.locale}
+        onSelect={(loc) => navigateChangelog({ locale: loc })}
+      />
     </div>
 
     <div class="flex flex-wrap items-center gap-2 border-t border-border-subtle pt-2.5">
@@ -463,12 +488,12 @@
               quest_tag: val !== null && val !== "quest" ? null : clState.quest_tag,
             });
           }}
-          class="archival-select h-8 rounded-md border border-input bg-background px-2.5 pr-7 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+          class="archival-select h-8 rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           <option value="">{t.changelog.dialogue.allKinds}</option>
           {#each COLLECTION_KINDS as kind (kind)}
             <option value={kind}>
-              {getCollectionKindLabel(kind, t)} ({kind})
+              {formatOptionWithDetail(getCollectionKindLabel(kind, t), kind)}
             </option>
           {/each}
         </select>
@@ -487,12 +512,12 @@
               const val = (event.currentTarget.value || null) as QuestFamily | null;
               navigateChangelog({ quest_family: val });
             }}
-            class="archival-select h-8 rounded-md border border-input bg-background px-2.5 pr-7 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+            class="archival-select h-8 rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <option value="">{t.changelog.dialogue.allFamilies}</option>
             {#each QUEST_FAMILIES as fam (fam)}
               <option value={fam}>
-                {getQuestFamilyLabel(fam, t)} ({fam})
+                {formatOptionWithDetail(getQuestFamilyLabel(fam, t), fam)}
               </option>
             {/each}
           </select>
@@ -514,17 +539,20 @@
                 const val = event.currentTarget.value || null;
                 navigateChangelog({ quest_tag: val });
               }}
-              class="archival-select h-8 max-w-full rounded-md border border-input bg-background px-2.5 pr-7 text-xs text-foreground outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+              class="archival-select h-8 max-w-full rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
             >
               <option value="">{t.changelog.dialogue.allTags}</option>
               {#if activeTagMissing && activeTag !== null}
                 <option value={activeTag}>
-                  {getQuestTagLabel(activeTag, t)} (0)
+                  {formatOptionWithDetail(getQuestTagLabel(activeTag, t), formatCount(0))}
                 </option>
               {/if}
               {#each questTags as tagItem (tagItem.tag)}
                 <option value={tagItem.tag}>
-                  {getQuestTagLabel(tagItem.tag, t)} ({formatCount(tagItem.quest_count)})
+                  {formatOptionWithDetail(
+                    getQuestTagLabel(tagItem.tag, t),
+                    formatCount(tagItem.quest_count),
+                  )}
                 </option>
               {/each}
             </select>
@@ -540,7 +568,7 @@
         <div
           role="group"
           aria-label={t.changelog.dialogue.changeFilterAriaLabel}
-          class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+          class="inline-flex h-8 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
         >
           {#each [null, "added", "modified"] as const as ck (ck ?? "all")}
             <button
@@ -548,10 +576,10 @@
               aria-pressed={clState.change_kind === ck}
               onclick={() => navigateChangelog({ change_kind: ck as ChangeKind | null })}
               class={cn(
-                "inline-flex h-6 items-center rounded-md px-2 text-xs transition-colors",
+                "inline-flex h-full items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                 clState.change_kind === ck
                   ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:text-foreground",
+                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
             >
               {ck === null
@@ -575,9 +603,24 @@
     >
       {#if (changelog.entries?.length ?? 0) === 0}
         <div
-          class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+          class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
         >
-          {t.changelog.dialogue.emptyCollections}
+          <p>{t.changelog.dialogue.emptyCollections}</p>
+          {#if hasActiveCollectionFilters}
+            <Button
+              variant="outline"
+              size="sm"
+              onclick={() =>
+                navigateChangelog({
+                  kind: null,
+                  quest_family: null,
+                  quest_tag: null,
+                  change_kind: null,
+                })}
+            >
+              {t.dialogue.browse.clearFilters}
+            </Button>
+          {/if}
         </div>
       {:else}
         {#if grouped.updatedBounded.length > 0}
@@ -610,9 +653,13 @@
                           locale: clState.locale,
                           changes: hasReadableDiff,
                         })}
-                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
+                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
-                        <span lang={dataLang}>{getCollectionDisplayTitle(coll, t)}</span>
+                        <span
+                          lang={coll.title && coll.title.trim().length > 0 ? dataLang : undefined}
+                        >
+                          {getCollectionDisplayTitle(coll, t)}
+                        </span>
                       </Link>
                       <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                         {coll.collection_id}
@@ -627,7 +674,7 @@
                               clState.locale,
                               clState.channel,
                             )}
-                            class="w-fit hover:text-primary hover:underline"
+                            class="w-fit hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                           >
                             <span lang={dataLang}>
                               {[coll.chapter_num, coll.chapter_title].filter(Boolean).join(" ")}
@@ -641,7 +688,7 @@
                               clState.locale,
                               clState.channel,
                             )}
-                            class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                            class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                           >
                             <Tag class="size-3" aria-hidden="true" />
                             <span>{getQuestTagLabel(coll.quest_tag, t)}</span>
@@ -659,27 +706,20 @@
                       entry.redacted_line_count ?? 0,
                     )}
                     {#if hasReadableDiff}
-                      <Link
-                        href={buildDialogueCollectionUrl(coll.collection_id, {
+                      {@render renderDiffAction(
+                        buildDialogueCollectionUrl(coll.collection_id, {
                           channel: clState.channel,
                           locale: clState.locale,
                           changes: true,
-                        })}
-                        class="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
-                      >
-                        <FileDiff class="size-3" aria-hidden="true" />
-                        <span>{t.changelog.dialogue.openInContextDiff}</span>
-                      </Link>
+                        }),
+                      )}
                     {:else}
-                      <Link
-                        href={buildDialogueCollectionUrl(coll.collection_id, {
+                      {@render renderReaderAction(
+                        buildDialogueCollectionUrl(coll.collection_id, {
                           channel: clState.channel,
                           locale: clState.locale,
-                        })}
-                        class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
-                      >
-                        <span>{t.changelog.dialogue.openReader}</span>
-                      </Link>
+                        }),
+                      )}
                     {/if}
                   </div>
                 </div>
@@ -723,9 +763,9 @@
                           clState.locale,
                           clState.channel,
                         )}
-                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
+                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
-                        <span lang={dataLang}>
+                        <span lang={group.chapterNum || group.chapterTitle ? dataLang : undefined}>
                           {[group.chapterNum, group.chapterTitle].filter(Boolean).join(" ") ||
                             formatMessage(t.dialogue.browse.untitledChapter, {
                               id: group.chapterId,
@@ -756,9 +796,15 @@
                                 channel: clState.channel,
                                 locale: clState.locale,
                               })}
-                              class="text-sm font-medium text-foreground hover:text-primary hover:underline"
+                              class="text-sm font-medium text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                             >
-                              <span lang={dataLang}>{getCollectionDisplayTitle(coll, t)}</span>
+                              <span
+                                lang={coll.title && coll.title.trim().length > 0
+                                  ? dataLang
+                                  : undefined}
+                              >
+                                {getCollectionDisplayTitle(coll, t)}
+                              </span>
                             </Link>
                             <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                               {coll.collection_id}
@@ -770,7 +816,7 @@
                                   clState.locale,
                                   clState.channel,
                                 )}
-                                class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                                class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                               >
                                 <Tag class="size-3" aria-hidden="true" />
                                 <span>{getQuestTagLabel(coll.quest_tag, t)}</span>
@@ -785,15 +831,12 @@
                             entry.modified_line_count,
                             entry.redacted_line_count ?? 0,
                           )}
-                          <Link
-                            href={buildDialogueCollectionUrl(coll.collection_id, {
+                          {@render renderReaderAction(
+                            buildDialogueCollectionUrl(coll.collection_id, {
                               channel: clState.channel,
                               locale: clState.locale,
-                            })}
-                            class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
-                          >
-                            <span>{t.changelog.dialogue.openReader}</span>
-                          </Link>
+                            }),
+                          )}
                         </div>
                       </div>
                     {/each}
@@ -810,7 +853,7 @@
                       <Tag class="size-4 text-primary" aria-hidden="true" />
                       <Link
                         href={buildDialogueTagUrl(tagGroup.tag, clState.locale, clState.channel)}
-                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
+                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <span>{getQuestTagLabel(tagGroup.tag, t)}</span>
                       </Link>
@@ -842,9 +885,15 @@
                                 channel: clState.channel,
                                 locale: clState.locale,
                               })}
-                              class="text-sm font-medium text-foreground hover:text-primary hover:underline"
+                              class="text-sm font-medium text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                             >
-                              <span lang={dataLang}>{getCollectionDisplayTitle(coll, t)}</span>
+                              <span
+                                lang={coll.title && coll.title.trim().length > 0
+                                  ? dataLang
+                                  : undefined}
+                              >
+                                {getCollectionDisplayTitle(coll, t)}
+                              </span>
                             </Link>
                             <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                               {coll.collection_id}
@@ -858,15 +907,12 @@
                             entry.modified_line_count,
                             entry.redacted_line_count ?? 0,
                           )}
-                          <Link
-                            href={buildDialogueCollectionUrl(coll.collection_id, {
+                          {@render renderReaderAction(
+                            buildDialogueCollectionUrl(coll.collection_id, {
                               channel: clState.channel,
                               locale: clState.locale,
-                            })}
-                            class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
-                          >
-                            <span>{t.changelog.dialogue.openReader}</span>
-                          </Link>
+                            }),
+                          )}
                         </div>
                       </div>
                     {/each}
@@ -895,9 +941,15 @@
                                 channel: clState.channel,
                                 locale: clState.locale,
                               })}
-                              class="text-sm font-medium text-foreground hover:text-primary hover:underline"
+                              class="text-sm font-medium text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                             >
-                              <span lang={dataLang}>{getCollectionDisplayTitle(coll, t)}</span>
+                              <span
+                                lang={coll.title && coll.title.trim().length > 0
+                                  ? dataLang
+                                  : undefined}
+                              >
+                                {getCollectionDisplayTitle(coll, t)}
+                              </span>
                             </Link>
                             <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                               {coll.collection_id}
@@ -911,15 +963,12 @@
                             entry.modified_line_count,
                             entry.redacted_line_count ?? 0,
                           )}
-                          <Link
-                            href={buildDialogueCollectionUrl(coll.collection_id, {
+                          {@render renderReaderAction(
+                            buildDialogueCollectionUrl(coll.collection_id, {
                               channel: clState.channel,
                               locale: clState.locale,
-                            })}
-                            class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:border-primary/50 hover:text-primary"
-                          >
-                            <span>{t.changelog.dialogue.openReader}</span>
-                          </Link>
+                            }),
+                          )}
                         </div>
                       </div>
                     {/each}
@@ -959,7 +1008,7 @@
                           locale: clState.locale,
                           changes: hasReadableDiff,
                         })}
-                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
+                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         {getPoolLabel(coll.collection_id, t)}
                       </Link>
@@ -980,27 +1029,20 @@
                       entry.redacted_line_count ?? 0,
                     )}
                     {#if hasReadableDiff}
-                      <Link
-                        href={buildDialogueCollectionUrl(coll.collection_id, {
+                      {@render renderDiffAction(
+                        buildDialogueCollectionUrl(coll.collection_id, {
                           channel: clState.channel,
                           locale: clState.locale,
                           changes: true,
-                        })}
-                        class="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
-                      >
-                        <FileDiff class="size-3" aria-hidden="true" />
-                        <span>{t.changelog.dialogue.openInContextDiff}</span>
-                      </Link>
+                        }),
+                      )}
                     {/if}
-                    <Link
-                      href={buildDialogueCollectionUrl(coll.collection_id, {
+                    {@render renderPoolAction(
+                      buildDialogueCollectionUrl(coll.collection_id, {
                         channel: clState.channel,
                         locale: clState.locale,
-                      })}
-                      class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
-                    >
-                      <span>{t.changelog.dialogue.openPool}</span>
-                    </Link>
+                      }),
+                    )}
                   </div>
                 </div>
               {/each}
@@ -1023,38 +1065,31 @@
             total: formatCount(rankedSpeakers.length),
           })}
         </span>
-        <div class="relative flex w-full items-center sm:w-80">
-          <Search
-            class="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
-            aria-hidden="true"
-          />
-          <input
-            type="search"
-            bind:value={speakerSearch}
-            aria-label={t.changelog.dialogue.speakerFilterPlaceholder}
-            placeholder={t.changelog.dialogue.speakerFilterPlaceholder}
-            class="h-8 w-full rounded-md border border-input bg-card pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-          />
-          {#if speakerSearch.length > 0}
-            <button
-              type="button"
-              onclick={() => {
-                speakerSearch = "";
-              }}
-              aria-label={t.controls.clearInput}
-              class="absolute right-1.5 inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              <X class="size-3" aria-hidden="true" />
-            </button>
-          {/if}
-        </div>
+        <SearchInput
+          bind:value={speakerSearch}
+          placeholder={t.changelog.dialogue.speakerFilterPlaceholder}
+          ariaLabel={t.changelog.dialogue.speakerFilterPlaceholder}
+          surface="card"
+          class="w-full sm:w-80"
+        />
       </div>
 
       {#if filteredSpeakers.length === 0}
         <div
-          class="rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
+          class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
         >
-          {t.changelog.dialogue.emptySpeakers}
+          <p>{t.changelog.dialogue.emptySpeakers}</p>
+          {#if speakerSearch.trim().length > 0}
+            <Button
+              variant="outline"
+              size="sm"
+              onclick={() => {
+                speakerSearch = "";
+              }}
+            >
+              {t.dialogue.browse.clearFilters}
+            </Button>
+          {/if}
         </div>
       {:else}
         <div
@@ -1195,7 +1230,8 @@
                         size="xs"
                         onclick={() => void loadSpeakerBreakdown(sp.name)}
                       >
-                        {t.search.historyDrawer.retry}
+                        <RotateCw class="size-3" aria-hidden="true" />
+                        <span>{t.controls.retry}</span>
                       </Button>
                     </div>
                   {:else if items !== null}
@@ -1216,9 +1252,15 @@
                                   locale: clState.locale,
                                   speaker: itemHasReadableLines ? sp.name : null,
                                 })}
-                                class="font-medium text-foreground hover:text-primary hover:underline"
+                                class="font-medium text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                               >
-                                <span lang={dataLang}>{collectionTitleForBreakdown(item)}</span>
+                                <span
+                                  lang={item.title && item.title.trim().length > 0
+                                    ? dataLang
+                                    : undefined}
+                                >
+                                  {collectionTitleForBreakdown(item)}
+                                </span>
                               </Link>
                             {:else}
                               <Link
@@ -1227,7 +1269,7 @@
                                   locale: clState.locale,
                                   changes: itemHasReadableLines,
                                 })}
-                                class="font-medium text-foreground hover:text-primary hover:underline"
+                                class="font-medium text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                               >
                                 <span>{collectionTitleForBreakdown(item)}</span>
                               </Link>
@@ -1256,37 +1298,31 @@
                               item.redacted_line_count ?? 0,
                             )}
                             {#if item.is_bounded}
-                              <Link
-                                href={buildDialogueCollectionUrl(item.collection_id, {
+                              {@render renderReaderAction(
+                                buildDialogueCollectionUrl(item.collection_id, {
                                   channel: clState.channel,
                                   locale: clState.locale,
                                   speaker: itemHasReadableLines ? sp.name : null,
-                                })}
-                                class="inline-flex items-center gap-1 font-medium text-primary hover:underline"
-                              >
-                                <span>
-                                  {itemHasReadableLines
-                                    ? t.changelog.dialogue.openSpeakerInCollection
-                                    : t.changelog.dialogue.openReader}
-                                </span>
-                                <ArrowUpRight class="size-3" aria-hidden="true" />
-                              </Link>
-                            {:else}
-                              <Link
-                                href={buildDialogueCollectionUrl(item.collection_id, {
+                                }),
+                                itemHasReadableLines
+                                  ? t.changelog.dialogue.openSpeakerInCollection
+                                  : t.changelog.dialogue.openReader,
+                              )}
+                            {:else if itemHasReadableLines}
+                              {@render renderDiffAction(
+                                buildDialogueCollectionUrl(item.collection_id, {
                                   channel: clState.channel,
                                   locale: clState.locale,
-                                  changes: itemHasReadableLines,
-                                })}
-                                class="inline-flex items-center gap-1 font-medium text-primary hover:underline"
-                              >
-                                <span>
-                                  {itemHasReadableLines
-                                    ? t.changelog.dialogue.openInContextDiff
-                                    : t.changelog.dialogue.openPool}
-                                </span>
-                                <ArrowUpRight class="size-3" aria-hidden="true" />
-                              </Link>
+                                  changes: true,
+                                }),
+                              )}
+                            {:else}
+                              {@render renderPoolAction(
+                                buildDialogueCollectionUrl(item.collection_id, {
+                                  channel: clState.channel,
+                                  locale: clState.locale,
+                                }),
+                              )}
                             {/if}
                           </div>
                         </li>

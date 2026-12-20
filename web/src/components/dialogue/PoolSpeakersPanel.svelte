@@ -3,11 +3,12 @@
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
-  import Search from "@lucide/svelte/icons/search";
+  import RotateCw from "@lucide/svelte/icons/rotate-cw";
   import Users from "@lucide/svelte/icons/users";
   import X from "@lucide/svelte/icons/x";
   import type { Attachment } from "svelte/attachments";
 
+  import { SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type { CollectionSpeakerBreakdown, CollectionSpeakersResponse } from "@/generated/types";
   import { matchesSpeakerQuery } from "@/lib/dialogue-script.ts";
@@ -199,31 +200,11 @@
   </div>
 
   <div class="border-b border-border-subtle px-3 py-2.5">
-    <div class="relative flex items-center">
-      <Search
-        class="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
-        aria-hidden="true"
-      />
-      <input
-        type="search"
-        bind:value={filterQuery}
-        aria-label={t.dialogue.reader.filterSpeakersPlaceholder}
-        placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
-        class="h-8 w-full rounded-md border border-input bg-background pr-7 pl-8 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
-      />
-      {#if filterQuery.length > 0}
-        <button
-          type="button"
-          onclick={() => {
-            filterQuery = "";
-          }}
-          aria-label={t.controls.clearInput}
-          class="absolute right-1.5 inline-flex size-5 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
-        >
-          <X class="size-3" aria-hidden="true" />
-        </button>
-      {/if}
-    </div>
+    <SearchInput
+      bind:value={filterQuery}
+      ariaLabel={t.dialogue.reader.filterSpeakersPlaceholder}
+      placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
+    />
   </div>
 
   <div class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
@@ -243,7 +224,8 @@
             retryCounter += 1;
           }}
         >
-          {t.search.historyDrawer.retry}
+          <RotateCw class="size-3" aria-hidden="true" />
+          <span>{t.controls.retry}</span>
         </Button>
       </div>
     {:else if visibleSpeakers.length === 0}
@@ -320,7 +302,7 @@
   {#if desktopOpen}
     <aside
       aria-label={t.dialogue.reader.navPanelAriaLabel}
-      class="sticky top-16 hidden max-h-[calc(100dvh-5rem)] w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs xl:flex"
+      class="sticky top-[calc(var(--sticky-header-offset)+0.75rem)] hidden max-h-[calc(100dvh-var(--sticky-header-offset)-1.5rem)] w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs xl:flex"
     >
       {@render panelBody(false)}
     </aside>

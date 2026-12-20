@@ -59,6 +59,7 @@ from homodgcat.query.models import (
     QuestListPage,
     QuestTagResponse,
     QuestTagSummary,
+    RedactedTalksPageResponse,
     SearchResponse,
     SpeakerSummary,
 )
@@ -72,6 +73,7 @@ type SearchInputMode = Literal["fuzzy", "exact", "key"]
 type ChangelogTab = Literal["excel", "text", "dialogue"]
 type DialogueTab = Literal["chapters", "quests", "tags", "events", "anecdotes", "pools"]
 type DialogueChangelogSubView = Literal["collections", "speakers"]
+type DialogueCollectionView = Literal["conversations", "redacted"]
 type ExcelViewMode = Literal["records", "json"]
 
 
@@ -467,6 +469,7 @@ class DialogueCollectionQueryState(msgspec.Struct, frozen=True, kw_only=True, gc
     channel: Channel
     locale: Locale
     secondary_locale: Locale | None
+    view: DialogueCollectionView = "conversations"
     changes: bool
     speaker: str | None
     conv: str | None
@@ -485,6 +488,7 @@ class DialogueCollectionPageProps(msgspec.Struct, frozen=True, kw_only=True):
     bounded_content: BoundedCollectionContent | None
     pool_page: PoolPageResponse | None
     pool_window: PoolWindowResponse | None
+    redacted_page: RedactedTalksPageResponse | None = None
     error: str | None
 
 

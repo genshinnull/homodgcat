@@ -9,6 +9,7 @@
   import Search from "@lucide/svelte/icons/search";
 
   import AppShell from "@/components/AppShell.svelte";
+  import { LocaleSwitcher } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import type { DialogueActivityPageProps } from "@/generated/types";
   import {
@@ -25,7 +26,6 @@
     type Channel,
     type Locale,
   } from "@/lib/search-url.ts";
-  import { cn } from "@/lib/utils.ts";
 
   let { bundle, supported_locales, channel, locale, activity }: DialogueActivityPageProps =
     $props();
@@ -85,15 +85,15 @@
         class="flex items-center gap-1.5 text-xs text-muted-foreground"
       >
         <Link
-          href={buildDialogueIndexUrl({ channel, tab: "events", locale })}
-          class="hover:text-primary hover:underline"
+          href={buildDialogueIndexUrl({ channel, tab: "chapters", locale })}
+          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
         </Link>
         <ChevronRight class="size-3.5" aria-hidden="true" />
         <Link
           href={buildDialogueIndexUrl({ channel, tab: "events", locale })}
-          class="hover:text-primary hover:underline"
+          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.tabs.events}
         </Link>
@@ -113,31 +113,11 @@
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <div
-            role="group"
-            aria-label={t.search.dataLocaleLabel}
-            class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-          >
-            {#each supported_locales as loc (loc)}
-              <button
-                type="button"
-                aria-pressed={locale === loc}
-                onclick={() => switchLocale(loc)}
-                class={cn(
-                  "inline-flex h-7 items-center rounded-md px-2.5 font-mono text-xs transition-colors",
-                  locale === loc
-                    ? "bg-primary font-semibold text-primary-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                <span lang="en">{loc}</span>
-              </button>
-            {/each}
-          </div>
+          <LocaleSwitcher locales={supported_locales} value={locale} onSelect={switchLocale} />
 
           <Link
             href={activitySearchUrl}
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle"
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <Search class="size-3.5" aria-hidden="true" />
             <span>{t.dialogue.activityPage.searchInActivity}</span>
@@ -164,7 +144,7 @@
           {#each chapters as ch (ch.chapter_id)}
             <Link
               href={buildDialogueChapterUrl(ch.chapter_id, locale, channel)}
-              class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle"
+              class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
               <div class="flex flex-col gap-1">
                 <Badge variant="secondary" class="w-fit font-mono" lang="en">
@@ -225,7 +205,7 @@
           {#each quests as q (q.collection_id)}
             <Link
               href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
-              class="group flex flex-wrap items-center justify-between gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle"
+              class="group flex flex-wrap items-center justify-between gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
             >
               <div class="flex min-w-0 flex-wrap items-center gap-2">
                 {#if q.quest_family}
@@ -234,7 +214,7 @@
                   </Badge>
                 {/if}
                 <span
-                  lang={dataLang}
+                  lang={q.title ? dataLang : undefined}
                   class="text-sm font-semibold text-foreground group-hover:text-primary"
                 >
                   {q.title ||
@@ -280,7 +260,7 @@
         </h2>
         <Link
           href={buildDialogueCollectionUrl(directTalks.collection_id, { channel, locale })}
-          class="group flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle"
+          class="group flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <div class="flex flex-col gap-1">
             <div class="flex items-center gap-2">
@@ -290,7 +270,7 @@
               </code>
             </div>
             <span
-              lang={dataLang}
+              lang={directTalks.title || activity.title ? dataLang : undefined}
               class="text-sm font-semibold text-foreground group-hover:text-primary"
             >
               {directTalks.title || heading}

@@ -59,7 +59,6 @@
   const sources = $derived(visibleDataSources(bundle.has_beta));
   const relDisabled = $derived(requiresDialogue && !channelHasDialogue(bundle, "REL"));
   const betaDisabled = $derived(requiresDialogue && !channelHasDialogue(bundle, "BETA"));
-  const showBetaBanner = $derived(channel === "BETA" && !betaDisabled);
   const relDisabledTooltip = $derived(
     relDisabled
       ? formatMessage(t.nav.dialogueUnavailableTooltip, { channel: t.channels.REL })
@@ -81,12 +80,6 @@
     !channelHasDialogue(bundle, channel)
       ? formatMessage(t.nav.dialogueUnavailableTooltip, { channel: t.channels[channel] })
       : undefined,
-  );
-
-  const betaBannerText = $derived(
-    formatMessage(t.nav.betaBanner, { version: bundle.latest_beta ?? "" })
-      .replace(/\s+/g, " ")
-      .trim(),
   );
 
   const [attributionPrefix, attributionSuffix] = $derived.by(() => {
@@ -325,16 +318,6 @@
         </Button>
       </div>
     </div>
-
-    {#if showBetaBanner}
-      <div class="border-t border-beta-channel-border bg-beta-channel text-beta-channel-foreground">
-        <div
-          class="mx-auto flex max-w-6xl items-center justify-center px-4 py-1 text-center text-xs sm:px-6"
-        >
-          <span class="font-medium">{betaBannerText}</span>
-        </div>
-      </div>
-    {/if}
   </header>
 
   <main

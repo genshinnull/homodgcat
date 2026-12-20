@@ -8,7 +8,6 @@
   import DialogueChangelogView from "@/components/dialogue/DialogueChangelogView.svelte";
   import ExcelChangelogView from "@/components/excel/ExcelChangelogView.svelte";
   import TextSearchWorkspace from "@/components/search/TextSearchWorkspace.svelte";
-  import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
   import type { ChangelogPageProps } from "@/generated/types";
   import { buildDialogueChangelogUrl } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
@@ -302,17 +301,15 @@
         changelog={excel_changelog}
       />
     {:else if active_tab === "excel"}
-      <Card>
-        <CardHeader>
-          <CardTitle class="flex items-center gap-2">
-            <Table2 class="size-4 text-muted-foreground" aria-hidden="true" />
-            <h2>{t.changelog.excelPreviewTitle}</h2>
-          </CardTitle>
-          <CardDescription class="pt-1 leading-relaxed">
-            {formatMessage(t.excel.changelog.emptyNoEntries, { locale: displayLocale })}
-          </CardDescription>
-        </CardHeader>
-      </Card>
+      <div
+        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
+      >
+        <Table2 class="size-5 text-muted-foreground" aria-hidden="true" />
+        <h2 class="text-base font-semibold text-foreground">{t.changelog.excelPreviewTitle}</h2>
+        <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
+          {formatMessage(t.excel.changelog.emptyNoEntries, { locale: displayLocale })}
+        </p>
+      </div>
     {:else if dialogue_state !== null && dialogue_changelog !== null}
       <DialogueChangelogView
         shortSha={bundle.short_sha}
@@ -323,19 +320,17 @@
         questTags={dialogue_quest_tags ?? []}
       />
     {:else}
-      <Card>
-        <CardHeader>
-          <CardTitle class="flex items-center gap-2">
-            <MessagesSquare class="size-4 text-muted-foreground" aria-hidden="true" />
-            <h2>{t.changelog.dialoguePreviewTitle}</h2>
-          </CardTitle>
-          <CardDescription class="pt-1 leading-relaxed">
-            {formatMessage(t.changelog.dialogueUnavailableNote, {
-              channel: t.channels[queryState.channel],
-            })}
-          </CardDescription>
-        </CardHeader>
-      </Card>
+      <div
+        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
+      >
+        <MessagesSquare class="size-5 text-muted-foreground" aria-hidden="true" />
+        <h2 class="text-base font-semibold text-foreground">{t.changelog.dialoguePreviewTitle}</h2>
+        <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
+          {formatMessage(t.changelog.dialogueUnavailableNote, {
+            channel: t.channels[queryState.channel],
+          })}
+        </p>
+      </div>
     {/if}
   </div>
 </AppShell>

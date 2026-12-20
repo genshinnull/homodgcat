@@ -36,6 +36,7 @@ from homodgcat.web.models import (
     DialogueChangelogQueryState,
     DialogueChangelogSubView,
     DialogueCollectionQueryState,
+    DialogueCollectionView,
     DialogueIndexQueryState,
     DialogueTab,
     ExcelChangelogQueryState,
@@ -120,6 +121,10 @@ _DIALOGUE_TAB_LOOKUP: dict[str, DialogueTab] = {
 _DIALOGUE_CL_VIEW_LOOKUP: dict[str, DialogueChangelogSubView] = {
     "collections": "collections",
     "speakers": "speakers",
+}
+_DIALOGUE_COLLECTION_VIEW_LOOKUP: dict[str, DialogueCollectionView] = {
+    "conversations": "conversations",
+    "redacted": "redacted",
 }
 _EXCEL_VIEW_LOOKUP: dict[str, ExcelViewMode] = {
     "records": "records",
@@ -829,6 +834,8 @@ def decode_dialogue_collection(
     channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, has_rel=has_rel)
     locale = parse_locale(_first_param(params, "locale"), errors)
     secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale, errors)
+    raw_view = (_first_param(params, "view") or "conversations").strip().lower()
+    view: DialogueCollectionView = _DIALOGUE_COLLECTION_VIEW_LOOKUP.get(raw_view, "conversations")
     changes = _parse_bool(_first_param(params, "changes"), "changes", errors)
     speaker = _parse_bounded_str(_first_param(params, "speaker"), "speaker", errors)
     conv = _parse_bounded_str(_first_param(params, "conv"), "conv", errors)
@@ -860,6 +867,7 @@ def decode_dialogue_collection(
         channel=channel,
         locale=locale,
         secondary_locale=secondary_locale,
+        view=view,
         changes=changes,
         speaker=speaker,
         conv=conv,
