@@ -27,7 +27,12 @@
     UnchangedExcelField,
   } from "@/generated/types";
   import { reconstructTextFromDiffBlocks } from "@/lib/excel-json.ts";
-  import { buildExcelDiffUrl, buildExcelFileUrl, type ExcelChangeKind } from "@/lib/excel-url.ts";
+  import {
+    buildExcelDiffUrl,
+    buildExcelFileUrl,
+    resolveExcelDiffFromVersion,
+    type ExcelChangeKind,
+  } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
   import type { DiffBlock } from "@/lib/text-render.ts";
@@ -72,8 +77,7 @@
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const counterpartLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
   const fromVersion = $derived(
-    diff?.from_version ??
-      (queryState.channel === "BETA" ? bundle.previous_beta_base : bundle.previous_rel),
+    resolveExcelDiffFromVersion(queryState.channel, diff?.from_version, bundle),
   );
   const toVersion = $derived(
     diff?.to_version ?? (queryState.channel === "BETA" ? bundle.latest_beta : bundle.latest_rel),

@@ -384,7 +384,9 @@ class ExcelService:
         _validation.validate_channel(channel, has_beta=self._has_beta)
         _validation.validate_locale(locale)
         if channel == "BETA":
-            return self._manifest.previous_beta_base, self._manifest.latest_beta
+            if self._manifest.latest_rel is not None and self._manifest.latest_beta is not None:
+                return self._manifest.latest_rel, self._manifest.latest_beta
+            return None, None
         return self._manifest.previous_rel, self._manifest.latest_rel
 
     def list_files(

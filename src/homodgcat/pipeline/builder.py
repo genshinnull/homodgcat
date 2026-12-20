@@ -23,7 +23,11 @@ from homodgcat.core.types import CHANNELS, Channel, Locale, TextSource
 from homodgcat.core.version import Version, format_version, parse_version
 from homodgcat.dialogue import pipeline as dp
 from homodgcat.dialogue.assembler import patch_preassembled_dialogue_result
-from homodgcat.dialogue.models import DialogueBuildResult, MultiChannelDialogueSpecs
+from homodgcat.dialogue.models import (
+    DialogueBaselineSnapshot,
+    DialogueBuildResult,
+    MultiChannelDialogueSpecs,
+)
 from homodgcat.pipeline import sqlite_writer as sw
 from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
 from homodgcat.schemas.helpers import snapshot_has_dialogue_sources
@@ -51,6 +55,7 @@ _DEFAULT_TANTIVY_NUM_THREADS = 0
 class _PreassembledChannelPayload(msgspec.Struct, kw_only=True, frozen=True):
     prebuilt_result: DialogueBuildResult
     missing_keys: tuple[str, ...]
+    previous_baseline: DialogueBaselineSnapshot | None = None
 
 
 class _PreassembledDialoguePayload(msgspec.Struct, kw_only=True, frozen=True):
@@ -92,6 +97,7 @@ def _extract_dialogue_stage_worker(
         channels[channel] = _PreassembledChannelPayload(
             prebuilt_result=state.prebuilt_result,
             missing_keys=state.preassembled_missing_keys,
+            previous_baseline=state.previous_baseline,
         )
     return dump_msgpack(out_path, _PreassembledDialoguePayload(channels=channels))
 
@@ -198,14 +204,6 @@ def _resolve_filtered_dialogue_specs(
         else None
     )
     beta_latest = raw_specs.beta_latest if beta_has_dlg else None
-    beta_previous = (
-        raw_specs.beta_previous
-        if beta_has_dlg
-        and raw_specs.beta_previous is not None
-        and _has_dialogue_schema(schemas_root, parse_version(raw_specs.beta_previous.version_label))
-        else None
-    )
-    beta_prev_is_rel = raw_specs.beta_previous_is_rel_latest and rel_has_dlg and beta_has_dlg
     active_channels = tuple(
         ch for ch, enabled in (("REL", rel_has_dlg), ("BETA", beta_has_dlg)) if enabled
     )
@@ -214,8 +212,6 @@ def _resolve_filtered_dialogue_specs(
             rel_latest=rel_latest,
             rel_previous=rel_previous,
             beta_latest=beta_latest,
-            beta_previous=beta_previous,
-            beta_previous_is_rel_latest=beta_prev_is_rel,
         ),
         active_channels,
     )
@@ -298,7 +294,6 @@ def _build_bundle_from_pipeline_result(
 
         conn, tmp_path = sw.open_sqlite_staging(sqlite_path)
         dialogue_pruned = False
-        changelog_new_line_ids: dict[Channel, list[int]] = {}
         try:
             sw.write_text_tables(
                 conn,
@@ -348,7 +343,7 @@ def _build_bundle_from_pipeline_result(
                 ),
             )
             if dialogue_by_channel:
-                changelog_new_line_ids = sw.write_dialogue_tables(conn, dialogue_by_channel)
+                sw.write_dialogue_tables(conn, dialogue_by_channel)
                 del dialogue_by_channel
                 gc.collect()
                 if not single_pass:
@@ -365,7 +360,6 @@ def _build_bundle_from_pipeline_result(
             sqlite_path,
             prune_overlap=not single_pass and not dialogue_pruned,
             ref_kinds_populated=single_pass,
-            changelog_new_line_ids=changelog_new_line_ids,
             threads=resolved.sqlite_threads,
         )
 
@@ -557,6 +551,7 @@ def build_bundle(
             )
             dialogue_builder: DialogueBuilderHook | None = None
             overlap_specs: MultiChannelDialogueSpecs | None = None
+            previous_rel_tm_doc_ids: dict[Locale, dict[str, int]] | None = None
             if active_dialogue_channels:
                 can_spec_extract = (
                     "REL" not in active_dialogue_channels or filtered_specs.rel_latest is not None
@@ -583,7 +578,7 @@ def build_bundle(
                     doc_ids_by_channel: ChannelDocIds,
                     sub_doc_ids_by_channel: ChannelDocIds,
                 ) -> dict[Channel, DialogueBuildResult]:
-                    nonlocal dialogue_future, dialogue_pool
+                    nonlocal dialogue_future, dialogue_pool, previous_rel_tm_doc_ids
                     try:
                         if dialogue_future is not None:
                             future, pool = dialogue_future, dialogue_pool
@@ -605,6 +600,11 @@ def build_bundle(
                                     break
                                 tm_ids = doc_ids_by_channel[ch]
                                 sub_ids = sub_doc_ids_by_channel[ch]
+                                baseline_tm = (
+                                    previous_rel_tm_doc_ids
+                                    if ch == "REL"
+                                    else doc_ids_by_channel.get("REL")
+                                )
                                 patched = patch_preassembled_dialogue_result(
                                     ch_payload.prebuilt_result,
                                     missing_keys=ch_payload.missing_keys,
@@ -612,6 +612,13 @@ def build_bundle(
                                     doc_id_by_key_en=tm_ids["EN"],
                                     subtitle_doc_id_by_key_chs=sub_ids["CHS"],
                                     subtitle_doc_id_by_key_en=sub_ids["EN"],
+                                    previous_baseline=ch_payload.previous_baseline,
+                                    baseline_doc_id_by_key_chs=(
+                                        baseline_tm["CHS"] if baseline_tm is not None else None
+                                    ),
+                                    baseline_doc_id_by_key_en=(
+                                        baseline_tm["EN"] if baseline_tm is not None else None
+                                    ),
                                 )
                                 if patched is None:
                                     all_patched = False
@@ -645,10 +652,16 @@ def build_bundle(
                                 substitutions=substitutions,
                                 textmap_doc_ids=doc_ids_by_channel[ch],
                                 subtitle_doc_ids=sub_doc_ids_by_channel[ch],
+                                baseline_textmap_doc_ids=(
+                                    previous_rel_tm_doc_ids
+                                    if ch == "REL"
+                                    else doc_ids_by_channel.get("REL")
+                                ),
                             )
                             for ch, state in stages.items()
                         }
                     finally:
+                        previous_rel_tm_doc_ids = None
                         timeline.close()
 
                 dialogue_builder = _build_dialogue
@@ -677,12 +690,14 @@ def build_bundle(
                 )
 
             def _run_text() -> TextPipelineResult:
+                nonlocal previous_rel_tm_doc_ids
                 result = run_text_pipeline(
                     timeline,
                     substitutions=substitutions,
                     schemas=schemas_root,
                     max_workers=concurrency.text_workers,
                 )
+                previous_rel_tm_doc_ids = result.previous_rel_textmap_doc_ids
                 if dialogue_builder is None:
                     timeline.close()
                 return result

@@ -59,6 +59,18 @@ def _fin(
     )
 
 
+def _canonical_for_files(
+    files: Mapping[str, object], version: str = "7.2"
+) -> schema_models.FieldMapping:
+    bmap = fx.canonical_field_mapping(version, include_dialogue=True)
+    if any(path.startswith("BinOutput/Voice/Items/") for path in files):
+        return bmap
+    sources = {
+        k: v for k, v in bmap.sources.items() if k != schema_models.BINOUTPUT_VOICE_ITEMS_GROUP
+    }
+    return schema_models.FieldMapping(version=bmap.version, sources=sources)
+
+
 def _bad(files: Mapping[str, object], fmap: schema_models.FieldMapping, pat: str) -> BaseException:
     fn = schema_validator.validate_snapshot_schema
     return fx.assert_raises(
@@ -263,7 +275,7 @@ class TestSchemas:
 
     def test_validate_snapshot_schema_phase1_and_phase2_semantic_failures(self) -> None:
         base = fx.build_snapshot_files("7.2", include_dialogue=True)
-        bmap = fx.canonical_field_mapping("7.2", include_dialogue=True)
+        bmap = _canonical_for_files(base)
         assert (
             schema_validator.validate_snapshot_schema(
                 _make_snapshot(base), bmap, config=_LOW_CFG
@@ -392,7 +404,7 @@ class TestSchemas:
         self,
     ) -> None:
         base = fx.build_snapshot_files("7.2", include_dialogue=True)
-        bmap = fx.canonical_field_mapping("7.2", include_dialogue=True)
+        bmap = _canonical_for_files(base)
         zero_rn = dict(base)
         for path, content in list(zero_rn.items()):
             if schema_helpers.is_ordinary_talk_path(path):
@@ -449,7 +461,13 @@ class TestSchemas:
                 assert beta_series_label(m.version.replace(".5x", ".50")) == m.version
             exp = dict(schema_models.CORE_TEXT_TABLES)
             if not is_beta:
-                exp.update(schema_models.DIALOGUE_SOURCES)
+                exp.update(
+                    {
+                        src: fields
+                        for src, fields in schema_models.DIALOGUE_SOURCES.items()
+                        if src != schema_models.BINOUTPUT_VOICE_ITEMS_GROUP
+                    }
+                )
             for src_path, req_fields in exp.items():
                 fmap = m.sources[src_path].fields
                 opt = set(schema_models.DIALOGUE_OPTIONAL_FIELDS.get(src_path, ()))

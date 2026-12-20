@@ -51,11 +51,7 @@
       "zh-Hans": "{channel}无可用对话数据"
     },
     "betaBanner": {
-      "en": "BETA {version} active · Diff window {from} → {to}",
-      "zh-Hans": "当前查看测试服 {version} · 差异窗口 {from} → {to}"
-    },
-    "betaBannerNoDiff": {
-      "en": "BETA {version} active",
+      "en": "Viewing BETA {version}",
       "zh-Hans": "当前查看测试服 {version}"
     }
   },
@@ -1017,10 +1013,6 @@
         "en": "Read dialogue",
         "zh-Hans": "阅读对话"
       },
-      "openTextChangelog": {
-        "en": "Text diffs",
-        "zh-Hans": "文本改动"
-      },
       "openPool": {
         "en": "Browse pool",
         "zh-Hans": "浏览对话池"
@@ -1104,10 +1096,6 @@
       "openSpeakerInCollection": {
         "en": "Spotlight in reader",
         "zh-Hans": "在剧本中定位"
-      },
-      "openSpeakerTextChangelog": {
-        "en": "View added lines in Text Changelog",
-        "zh-Hans": "在文本改动中查看新增台词"
       }
     }
   },
@@ -1436,6 +1424,38 @@
       "poolsIntro": {
         "en": "Unbounded pools collect open-world, ambient, and standalone lines outside quests. Browse by page, jump to a dialog node window, or filter speakers directly into Text Search.",
         "zh-Hans": "大世界与其他对话池收录任务之外的开放世界、环境与散落台词。支持分页浏览、按节点 ID 定位上下文窗口，或从角色列表直达文本搜索。"
+      },
+      "changeFilterGroupLabel": {
+        "en": "Filter by patch changes",
+        "zh-Hans": "按版本改动筛选"
+      },
+      "filterAll": {
+        "en": "All",
+        "zh-Hans": "全部"
+      },
+      "filterChanged": {
+        "en": "Changed in {to}",
+        "zh-Hans": "{to} 改动"
+      },
+      "filterBetaChanged": {
+        "en": "BETA Changed",
+        "zh-Hans": "测试服改动"
+      },
+      "filterNew": {
+        "en": "New in {to}",
+        "zh-Hans": "{to} 新增"
+      },
+      "filterBetaNew": {
+        "en": "BETA New",
+        "zh-Hans": "测试服新增"
+      },
+      "statusNewBadge": {
+        "en": "New",
+        "zh-Hans": "新增"
+      },
+      "statusChangedBadge": {
+        "en": "Updated",
+        "zh-Hans": "改动"
       }
     },
     "chapterPage": {
@@ -1606,25 +1626,13 @@
           "en": "Search in All Text",
           "zh-Hans": "全量文本搜索"
         },
-        "searchChangelogText": {
-          "en": "Search in Text Changelog",
-          "zh-Hans": "文本改动搜索"
-        },
         "searchOverride": {
           "en": "Search display name: {name}",
           "zh-Hans": "按显示名搜索：{name}"
         },
-        "searchOverrideChangelog": {
-          "en": "Search display name in changelog: {name}",
-          "zh-Hans": "按显示名在改动中搜索：{name}"
-        },
         "searchTitle": {
           "en": "Search title: {name}",
           "zh-Hans": "按称谓搜索：{name}"
-        },
-        "searchTitleChangelog": {
-          "en": "Search title in changelog: {name}",
-          "zh-Hans": "按称谓在改动中搜索：{name}"
         },
         "close": {
           "en": "Close speaker menu",
@@ -1675,6 +1683,22 @@
         "en": "No changed lines recorded in {locale} for this release window.",
         "zh-Hans": "当前版本窗口内 {locale} 没有改动的台词。"
       },
+      "noChangesCounterpartNotice": {
+        "en": "{locale} has {summary} in this release window.",
+        "zh-Hans": "{locale} 在当前版本窗口内有 {summary}。"
+      },
+      "switchToCounterpartLocale": {
+        "en": "Switch to {locale}",
+        "zh-Hans": "切换至 {locale}"
+      },
+      "enableBilingualView": {
+        "en": "Enable bilingual view",
+        "zh-Hans": "开启双语对照"
+      },
+      "poolChangedConvsCount": {
+        "en": "{count} changed convs",
+        "zh-Hans": "{count} 段含改动对话"
+      },
       "minimapAriaLabel": {
         "en": "Dialogue progress minimap",
         "zh-Hans": "对话进度缩略条"
@@ -1722,6 +1746,18 @@
       "poolBackToPages": {
         "en": "Back to paged browsing",
         "zh-Hans": "返回分页浏览"
+      },
+      "poolPageOutOfRangeTitle": {
+        "en": "Page {page} is out of range",
+        "zh-Hans": "第 {page} 页超出范围"
+      },
+      "poolPageOutOfRangeBody": {
+        "en": "This view has {total} conversations.",
+        "zh-Hans": "当前视图共有 {total} 段对话。"
+      },
+      "poolBackToFirstPage": {
+        "en": "Back to page 1",
+        "zh-Hans": "返回第 1 页"
       },
       "poolSpeakersOpenSearch": {
         "en": "Search speaker lines in this pool",
@@ -1779,6 +1815,90 @@
         "en": "Recovered from quest/talk metadata; line text is redacted in this snapshot",
         "zh-Hans": "由任务/对话元数据恢复；本版本对应台词文本已隐藏"
       }
+    },
+    "voice": {
+      "scriptedTooltip": {
+        "en": "Scripted voiceover; per-language recording availability may vary",
+        "zh-Hans": "剧本已配置配音；各语种实际录制情况可能有所差异"
+      },
+      "voicedLinesSr": {
+        "en": "voiced lines",
+        "zh-Hans": "句有配音"
+      },
+      "openVoicePopover": {
+        "en": "View voice file references",
+        "zh-Hans": "查看配音文件引用"
+      },
+      "popoverTitle": {
+        "en": "Voice File References",
+        "zh-Hans": "配音文件引用"
+      },
+      "closeVoicePopover": {
+        "en": "Close voice references",
+        "zh-Hans": "关闭配音文件引用"
+      },
+      "copyVoicePath": {
+        "en": "Copy voice path",
+        "zh-Hans": "复制配音路径"
+      },
+      "copiedVoicePath": {
+        "en": "Copied path",
+        "zh-Hans": "已复制路径"
+      },
+      "travelerAether": {
+        "en": "Aether",
+        "zh-Hans": "选空"
+      },
+      "travelerLumine": {
+        "en": "Lumine",
+        "zh-Hans": "选荧"
+      },
+      "travelerChoiceTooltip": {
+        "en": "Varies by selected Traveler, not speaker gender",
+        "zh-Hans": "按所选旅行者区分，并非说话人性别"
+      }
+    },
+    "redacted": {
+      "voiceCuesTitle": {
+        "en": "Voice File Cues",
+        "zh-Hans": "测试服配音线索"
+      },
+      "voiceCuesNote": {
+        "en": "Raw audio-file path tokens from BETA voice metadata; internal codenames may differ from final in-game character names.",
+        "zh-Hans": "以下为测试服语音文件的原始路径标识，内部代号可能与游戏内正式角色名称不同。"
+      },
+      "unvoicedCuePill": {
+        "en": "Unvoiced ({count})",
+        "zh-Hans": "无配音 ({count})"
+      },
+      "voicedRatio": {
+        "en": "{voiced} / {total} voiced",
+        "zh-Hans": "{voiced} / {total} 句有配音"
+      },
+      "jumpToRedactedTalks": {
+        "en": "Jump to redacted talks",
+        "zh-Hans": "跳转至隐藏对话"
+      },
+      "linePlaceholder": {
+        "en": "[Redacted in BETA]",
+        "zh-Hans": "[测试服隐藏台词]"
+      },
+      "speakersRecoveredBadge": {
+        "en": "Speakers in metadata",
+        "zh-Hans": "含角色名"
+      },
+      "unattachedRedactedHeading": {
+        "en": "Additional Redacted Conversations",
+        "zh-Hans": "其他隐藏对话"
+      },
+      "poolRedactedHeading": {
+        "en": "Redacted Talks in BETA ({count})",
+        "zh-Hans": "测试服隐藏对话（{count}）"
+      },
+      "branchTargetsLabel": {
+        "en": "Next: {targets}",
+        "zh-Hans": "后续：{targets}"
+      }
     }
   },
   "excel": {
@@ -1794,6 +1914,10 @@
       "summary": {
         "en": "{total} tables · {changed} changed in {to}",
         "zh-Hans": "共 {total} 张表 · {to} 中改动 {changed} 张"
+      },
+      "summaryBeta": {
+        "en": "{total} tables · {changed} changed in BETA",
+        "zh-Hans": "共 {total} 张表 · 测试服改动 {changed} 张"
       },
       "summaryNoDiff": {
         "en": "{total} tables in {channel}",
@@ -1819,13 +1943,17 @@
         "en": "Changed in {to}",
         "zh-Hans": "{to} 改动"
       },
+      "filterBetaChanged": {
+        "en": "BETA Changed",
+        "zh-Hans": "测试服改动"
+      },
       "filterNew": {
         "en": "New in {to}",
         "zh-Hans": "{to} 新增"
       },
-      "filterBetaOnly": {
-        "en": "BETA-only",
-        "zh-Hans": "仅测试服"
+      "filterBetaNew": {
+        "en": "BETA New",
+        "zh-Hans": "测试服新增"
       },
       "showingCount": {
         "en": "Showing {shown} of {total} tables",
@@ -1869,13 +1997,13 @@
         "en": "First archive version containing this file (empty stub files may have had no localized text yet).",
         "zh-Hans": "该表在归档中的首发版本（空占位表在首发时可能尚未包含本地化文本）。"
       },
-      "betaOnlyBadge": {
-        "en": "BETA-only",
-        "zh-Hans": "仅测试服"
-      },
       "newTableBadge": {
         "en": "New",
         "zh-Hans": "新增"
+      },
+      "modifiedTableBadge": {
+        "en": "Modified",
+        "zh-Hans": "修改"
       },
       "openDiff": {
         "en": "Diff",
@@ -2428,10 +2556,6 @@
       "browseFile": {
         "en": "Browse",
         "zh-Hans": "浏览"
-      },
-      "textChangelogLink": {
-        "en": "Text diffs",
-        "zh-Hans": "文本改动"
       },
       "emptyNoEntries": {
         "en": "No localized Excel text changes recorded in {locale} for this release window.",

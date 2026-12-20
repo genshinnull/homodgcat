@@ -564,9 +564,9 @@ def _diff_specs_for(
         (channel, old_snap.primary_reader, old_code, new_code, snap_data)
         for channel, old_snap, new_snap, old_code, new_code, snap_data in zip(
             CHANNELS,
-            (timeline.previous_rel, timeline.previous_beta_base),
+            (timeline.previous_rel, timeline.latest_rel),
             (timeline.latest_rel, timeline.latest_beta),
-            (chs_data.previous_rel_code, chs_data.previous_beta_base_code),
+            (chs_data.previous_rel_code, chs_data.latest_rel_code),
             (chs_data.latest_rel_code, chs_data.latest_beta_code),
             (rel_excel, beta_excel),
             strict=True,
@@ -908,10 +908,14 @@ def _run_parallel(
             chs_base_vh = text_excel.build_valid_hash_ints(chs_base_docs.keys())
             for channel, old_code, new_code in (
                 ("REL", chs_data.previous_rel_code, chs_data.latest_rel_code),
-                ("BETA", chs_data.previous_beta_base_code, chs_data.latest_beta_code),
+                ("BETA", chs_data.latest_rel_code, chs_data.latest_beta_code),
             ):
                 if old_code is not None and new_code is not None:
-                    old_docs = chs_captured.get(old_code, {}).get(("CHS", "TextMap"), {})
+                    old_docs = (
+                        chs_base_docs
+                        if old_code == base_code
+                        else chs_captured.get(old_code, {}).get(("CHS", "TextMap"), {})
+                    )
                     new_docs = (
                         chs_base_docs
                         if new_code == base_code
@@ -954,7 +958,7 @@ def _run_parallel(
             if base_docs is None or base_valid_hashes is None:
                 serial_specs.append((channel, old_reader, old_code, new_code, snap_data, None))
                 continue
-            old_docs = _locale_docs(old_code)
+            old_docs = base_docs if old_code == base_code else _locale_docs(old_code)
             new_docs = base_docs if new_code == base_code else _locale_docs(new_code)
             chs_delta = (
                 chs_deltas[channel]
@@ -1311,6 +1315,11 @@ def run_text_pipeline(
         if latest_rel_code is not None and latest_rel_code in captured
         else None
     )
+    previous_rel_doc_ids = (
+        {loc: captured[previous_rel_code].get((loc, "TextMap"), {}) for loc in LOCALES}
+        if previous_rel_code is not None and previous_rel_code in captured
+        else None
+    )
     latest_rel_subtitle_doc_ids: dict[Locale, dict[str, int]] | None = None
     if latest_rel_code is not None:
         sub_doc_ids: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
@@ -1336,4 +1345,5 @@ def run_text_pipeline(
         effective_latest_beta=chs_data.effective_latest_beta,
         latest_rel_textmap_doc_ids=latest_rel_doc_ids,
         latest_rel_subtitle_doc_ids=latest_rel_subtitle_doc_ids,
+        previous_rel_textmap_doc_ids=previous_rel_doc_ids,
     )

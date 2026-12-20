@@ -5,6 +5,8 @@ import type {
   DialogueLineView,
   FlatCollectionContent,
   QuestCollectionContent,
+  RedactedTalkView,
+  RedactedVoiceCueView,
   SubtitleView,
 } from "@/generated/types";
 
@@ -56,6 +58,7 @@ export interface SubquestOutlineItem {
   readonly secondaryLabel: string | null;
   readonly lineCount: number;
   readonly subtitleCount: number;
+  readonly redactedLineCount: number;
   readonly hasDialogue: boolean;
   readonly firstLineIndex: number | null;
   readonly fraction: number;
@@ -466,6 +469,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
       secondaryLabel: string | null;
       lineCount: number;
       subtitleCount: number;
+      redactedLineCount: number;
       firstLineIndex: number | null;
     }> = [];
     for (const sq of content.subquests ?? []) {
@@ -486,6 +490,10 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
       recordSubtitleChanges(sq.subtitles, sq.subquest_id);
       const lineCount = flatLines.length - startIndex;
       const subtitleCount = sq.subtitles?.length ?? 0;
+      const redactedLineCount = (sq.redacted_talks ?? []).reduce(
+        (acc, talk) => acc + (talk.line_count ?? talk.lines?.length ?? 0),
+        0,
+      );
       rawOutline.push({
         subquestId: sq.subquest_id,
         subOrder: sq.sub_order,
@@ -493,6 +501,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
         secondaryLabel: secLabel,
         lineCount,
         subtitleCount,
+        redactedLineCount,
         firstLineIndex: lineCount > 0 ? startIndex : null,
       });
     }
@@ -504,7 +513,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
     for (const item of rawOutline) {
       outline.push({
         ...item,
-        hasDialogue: item.lineCount > 0 || item.subtitleCount > 0,
+        hasDialogue: item.lineCount > 0 || item.subtitleCount > 0 || item.redactedLineCount > 0,
         fraction: item.firstLineIndex !== null ? item.firstLineIndex / total : 0,
       });
     }
@@ -835,6 +844,54 @@ export function matchesSpeakerQuery(
     }
   }
   return false;
+}
+
+export function formatVoiceCueLabel(
+  cue: Pick<RedactedVoiceCueView, "voice_dir" | "voice_token">,
+): string {
+  const dir = cue.voice_dir.trim();
+  const token = cue.voice_token.trim();
+  if (dir.length === 0) {
+    return token;
+  }
+  if (token.length === 0) {
+    return dir;
+  }
+  const dirLower = dir.toLowerCase();
+  const tokenLower = token.toLowerCase();
+  if (dirLower === `vo_${tokenLower}` || dirLower === tokenLower) {
+    return dir;
+  }
+  return `${dir}/${token}`;
+}
+
+export function shouldAutoExpandRedactedTalk(
+  talk: Pick<RedactedTalkView, "voiced_line_count" | "has_unredacted_speakers">,
+): boolean {
+  return (talk.voiced_line_count ?? 0) > 0 || Boolean(talk.has_unredacted_speakers);
+}
+
+export function computeSpeakerVoicedBarPercents(
+  newLineCount: number,
+  newVoicedLineCount: number,
+  maxSpeakerNewLines: number,
+): { readonly totalPct: number; readonly voicedOfBarPct: number } {
+  if (newLineCount <= 0 || maxSpeakerNewLines <= 0) {
+    return { totalPct: 0, voicedOfBarPct: 0 };
+  }
+  const totalPct = Math.max(
+    2,
+    Math.min(100, Math.round((newLineCount / maxSpeakerNewLines) * 100)),
+  );
+  const clampedVoiced = Math.max(0, Math.min(newLineCount, newVoicedLineCount));
+  if (clampedVoiced === 0) {
+    return { totalPct, voicedOfBarPct: 0 };
+  }
+  const voicedOfBarPct = Math.max(
+    2,
+    Math.min(100, Math.round((clampedVoiced / newLineCount) * 100)),
+  );
+  return { totalPct, voicedOfBarPct };
 }
 
 export function scrollElementIntoViewAsync(

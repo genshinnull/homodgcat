@@ -32,6 +32,7 @@ BINOUTPUT_CUTSCENE_GROUP = "BinOutput/Cutscene/*.json"
 BINOUTPUT_ACTIVITY_GROUP = "BinOutput/Talk/ActivityGroup/*.json"
 BINOUTPUT_GADGET_GROUP = "BinOutput/Talk/GadgetGroup/*.json"
 BINOUTPUT_STORYBOARD_GROUP = "BinOutput/Talk/StoryboardGroup/*.json"
+BINOUTPUT_VOICE_ITEMS_GROUP = "BinOutput/Voice/Items/*.json"
 
 GLOBAL_DIALOG_PATH = "BinOutput/Talk/Quest/GlobalDialog.json"
 
@@ -143,6 +144,9 @@ _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
         "normal:dict normal.videoConfig:dict normal.videoConfig.subtitleId:int "
         "normal.videoConfig.videoName:str"
     ),
+    BINOUTPUT_VOICE_ITEMS_GROUP: _spec(
+        "gameTrigger:str gameTriggerArgs:int sourceNames:dict_list sourceNames.sourceFileName:str"
+    ),
 }
 
 _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
@@ -167,6 +171,7 @@ _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
     BINOUTPUT_CUTSCENE_GROUP: _spec(
         "normal.videoConfig.subtitleIdOther:int normal.videoConfig.videoNameOther:str"
     ),
+    BINOUTPUT_VOICE_ITEMS_GROUP: _spec("sourceNames.gender:int sourceNames.avatarName:str"),
 }
 
 CORE_TEXT_TABLES = {

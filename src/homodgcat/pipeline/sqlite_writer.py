@@ -19,9 +19,12 @@ from homodgcat.core.tokenize import normalize_for_search
 from homodgcat.core.types import CHANNELS, Channel
 from homodgcat.dialogue.models import (
     DialogueBuildResult,
+    DialogueChangelogLineRecord,
     DialogueLineRecord,
+    DialogueVoiceEntry,
     SpeakerRecord,
 )
+from homodgcat.dialogue.voice import VoiceIndex, VoiceRef, overlay_beta_voices
 from homodgcat.pipeline.schema_sql import INDEXES_DDL, TABLES_DDL
 
 type _SqlValue = int | str | bytes | None
@@ -733,23 +736,32 @@ def _line_payload(
     )
 
 
+def _voice_entries_to_index(entries: Sequence[DialogueVoiceEntry]) -> VoiceIndex:
+    return {
+        (entry.source_ns, entry.dialog_node_id): tuple(
+            VoiceRef(source_file=ref.source_file, gender=ref.gender) for ref in entry.refs
+        )
+        for entry in entries
+    }
+
+
 def _dedup_conversations_and_lines(
     by_channel: Mapping[Channel, DialogueBuildResult],
     speaker_maps: Mapping[Channel, Mapping[int, int]],
 ) -> tuple[
     list[tuple[int, _ConvHeader, int, int]],
     list[tuple[int, int, _LinePayload, int, int]],
-    dict[Channel, list[int]],
+    dict[Channel, list[DialogueChangelogLineRecord]],
 ]:
     unified_convs: list[tuple[int, _ConvHeader, int, int]] = []
     unified_lines: list[tuple[int, int, _LinePayload, int, int]] = []
     rel_conv_index: dict[str, tuple[int, _ConvHeader, int, int]] = {}
-    remapped_new_line_ids: dict[Channel, list[int]] = {}
+    remapped_changelog_lines: dict[Channel, list[DialogueChangelogLineRecord]] = {}
 
     if (rel_result := by_channel.get("REL")) is not None:
         rel_speaker_map = speaker_maps["REL"]
-        rel_new_set = set(rel_result.changelog_new_line_ids)
-        rel_new_ids: list[int] = []
+        rel_cl_by_line = {entry.line_id: entry for entry in rel_result.changelog_lines}
+        rel_cl_remapped: list[DialogueChangelogLineRecord] = []
         rel_lines_by_conv: dict[int, list[DialogueLineRecord]] = defaultdict(list)
         for line in rel_result.dialogue_lines:
             rel_lines_by_conv[line.conversation_id].append(line)
@@ -771,16 +783,17 @@ def _dedup_conversations_and_lines(
             for line in rel_lines_by_conv.get(conv.conversation_id, ()):
                 line_id = len(unified_lines) + 1
                 unified_lines.append((line_id, conv_id, _line_payload(line, rel_speaker_map), 1, 0))
-                if line.line_id in rel_new_set:
-                    rel_new_ids.append(line_id)
+                if (cl_entry := rel_cl_by_line.get(line.line_id)) is not None:
+                    rel_cl_remapped.append(msgspec.structs.replace(cl_entry, line_id=line_id))
             line_end = len(unified_lines)
             rel_conv_index[conv.conv_key] = (conv_idx, header, line_start, line_end)
-        remapped_new_line_ids["REL"] = rel_new_ids
+        rel_cl_remapped.sort(key=attrgetter("line_id"))
+        remapped_changelog_lines["REL"] = rel_cl_remapped
 
     if (beta_result := by_channel.get("BETA")) is not None:
         beta_speaker_map = speaker_maps["BETA"]
-        beta_new_set = set(beta_result.changelog_new_line_ids)
-        beta_new_ids: list[int] = []
+        beta_cl_by_line = {entry.line_id: entry for entry in beta_result.changelog_lines}
+        beta_cl_remapped: list[DialogueChangelogLineRecord] = []
         beta_lines_by_conv: dict[int, list[DialogueLineRecord]] = defaultdict(list)
         for line in beta_result.dialogue_lines:
             beta_lines_by_conv[line.conversation_id].append(line)
@@ -814,30 +827,33 @@ def _dedup_conversations_and_lines(
                     u_idx = line_start + idx
                     u_line_id, u_conv_id, u_payload, u_in_rel, _ = unified_lines[u_idx]
                     unified_lines[u_idx] = (u_line_id, u_conv_id, u_payload, u_in_rel, 1)
-                    if line.line_id in beta_new_set:
-                        beta_new_ids.append(u_line_id)
+                    if (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
+                        beta_cl_remapped.append(
+                            msgspec.structs.replace(cl_entry, line_id=u_line_id)
+                        )
             else:
                 conv_id = len(unified_convs) + 1
                 unified_convs.append((conv_id, header, 0, 1))
                 for line, payload in zip(local_lines, payloads, strict=True):
                     line_id = len(unified_lines) + 1
                     unified_lines.append((line_id, conv_id, payload, 0, 1))
-                    if line.line_id in beta_new_set:
-                        beta_new_ids.append(line_id)
-        remapped_new_line_ids["BETA"] = beta_new_ids
+                    if (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
+                        beta_cl_remapped.append(msgspec.structs.replace(cl_entry, line_id=line_id))
+        beta_cl_remapped.sort(key=attrgetter("line_id"))
+        remapped_changelog_lines["BETA"] = beta_cl_remapped
 
-    return unified_convs, unified_lines, remapped_new_line_ids
+    return unified_convs, unified_lines, remapped_changelog_lines
 
 
 def write_dialogue_tables(
     conn: sqlite3.Connection,
     dialogue: Mapping[Channel, DialogueBuildResult] | DialogueBuildResult,
-) -> dict[Channel, list[int]]:
+) -> None:
     by_channel = _normalize_dialogue_input(dialogue)
     if not by_channel:
-        return {}
+        return
     speaker_rows, speaker_maps = _merge_speakers(by_channel)
-    unified_convs, unified_lines, remapped_new_line_ids = _dedup_conversations_and_lines(
+    unified_convs, unified_lines, remapped_changelog_lines = _dedup_conversations_and_lines(
         by_channel, speaker_maps
     )
 
@@ -850,13 +866,74 @@ def write_dialogue_tables(
 
     ordered_channels: tuple[Channel, ...] = tuple(ch for ch in ("BETA", "REL") if ch in by_channel)
 
+    rel_voices = (
+        _voice_entries_to_index(by_channel["REL"].voice_entries) if "REL" in by_channel else {}
+    )
+    beta_voices = (
+        _voice_entries_to_index(by_channel["BETA"].voice_entries) if "BETA" in by_channel else None
+    )
+    voice_rows = overlay_beta_voices(rel_voices, beta_voices) if (rel_voices or beta_voices) else []
+
+    redacted_talk_rows: list[_SqlRow] = []
+    redacted_line_rows: list[_SqlRow] = []
+    next_redacted_talk_id = 1
+    for channel in ordered_channels:
+        res = by_channel[channel]
+        if not res.redacted_talks:
+            continue
+        talk_id_map: dict[int, int] = {}
+        for talk in sorted(res.redacted_talks, key=attrgetter("collection_id", "seq_idx")):
+            global_id = next_redacted_talk_id
+            next_redacted_talk_id += 1
+            talk_id_map[talk.redacted_talk_id] = global_id
+            redacted_talk_rows.append(
+                (
+                    global_id,
+                    channel,
+                    talk.collection_id,
+                    talk.seq_idx,
+                    talk.subquest_id,
+                    talk.source_kind,
+                    talk.talk_id,
+                    talk.line_count,
+                    talk.voiced_line_count,
+                    int(talk.has_unredacted_speakers),
+                )
+            )
+        for line in sorted(
+            res.redacted_lines,
+            key=lambda item: (talk_id_map[item.redacted_talk_id], item.seq_idx),
+        ):
+            next_json = (
+                "+"
+                if line.next_dialog_ids_json == f"[{line.dialog_node_id + 1}]"
+                else line.next_dialog_ids_json
+            )
+            redacted_line_rows.append(
+                (
+                    talk_id_map[line.redacted_talk_id],
+                    line.seq_idx,
+                    line.source_ns,
+                    line.dialog_node_id,
+                    line.text_key,
+                    next_json,
+                    line.speaker_chs,
+                    line.speaker_en,
+                )
+            )
+
     with _transaction(conn):
         _insert_rows(conn, "speakers", speaker_rows)
         _insert_rows(
             conn,
             "activities",
             (
-                (channel, activity.activity_id, *_norm_pair(activity.name_chs, activity.name_en))
+                (
+                    channel,
+                    activity.activity_id,
+                    *_norm_pair(activity.name_chs, activity.name_en),
+                    int(activity.is_new),
+                )
                 for channel in ordered_channels
                 for activity in sorted(
                     by_channel[channel].activities, key=attrgetter("activity_id")
@@ -880,6 +957,7 @@ def write_dialogue_tables(
                     chapter.conversation_count,
                     chapter.line_count,
                     chapter.redacted_line_count,
+                    int(chapter.is_new),
                 )
                 for channel in ordered_channels
                 for chapter in sorted(by_channel[channel].chapters, key=attrgetter("chapter_id"))
@@ -902,6 +980,7 @@ def write_dialogue_tables(
                     coll.line_count,
                     coll.conversation_count,
                     coll.redacted_line_count,
+                    coll.voiced_line_count,
                 )
                 for channel in ordered_channels
                 for coll in sorted(by_channel[channel].collections, key=attrgetter("collection_id"))
@@ -985,7 +1064,8 @@ def write_dialogue_tables(
                     channel,
                     entry.collection_id,
                     int(entry.is_new_collection),
-                    entry.new_line_count,
+                    entry.new_line_count_chs,
+                    entry.new_line_count_en,
                     entry.modified_line_count_chs,
                     entry.modified_line_count_en,
                     entry.redacted_line_count,
@@ -1039,6 +1119,23 @@ def write_dialogue_tables(
         )
         _insert_rows(
             conn,
+            "dialogue_changelog_lines",
+            (
+                (
+                    channel,
+                    entry.line_id,
+                    entry.change_kind_chs,
+                    entry.change_kind_en,
+                    entry.old_doc_id_chs,
+                    entry.old_doc_id_en,
+                )
+                for channel in ordered_channels
+                for entry in remapped_changelog_lines.get(channel, ())
+            ),
+            bulk=True,
+        )
+        _insert_rows(
+            conn,
             "collection_speaker_counts",
             (
                 (
@@ -1046,6 +1143,7 @@ def write_dialogue_tables(
                     collection_id,
                     remapped_speaker_id,
                     line_count,
+                    voiced_line_count,
                     is_metadata_fallback,
                     override_json,
                     title_json,
@@ -1055,6 +1153,7 @@ def write_dialogue_tables(
                     collection_id,
                     remapped_speaker_id,
                     line_count,
+                    voiced_line_count,
                     is_metadata_fallback,
                     override_json,
                     title_json,
@@ -1064,6 +1163,7 @@ def write_dialogue_tables(
                             item.collection_id,
                             speaker_maps[channel][item.speaker_id],
                             item.line_count,
+                            item.voiced_line_count,
                             int(item.is_metadata_fallback),
                             *_variant_cols(
                                 _remap_variants(item.override_variants, speaker_maps[channel]),
@@ -1085,7 +1185,10 @@ def write_dialogue_tables(
                     channel,
                     collection_id,
                     remapped_speaker_id,
-                    new_line_count,
+                    new_chs,
+                    new_en,
+                    new_voiced_chs,
+                    new_voiced_en,
                     modified_chs,
                     modified_en,
                     is_metadata_fallback,
@@ -1096,7 +1199,10 @@ def write_dialogue_tables(
                 for (
                     collection_id,
                     remapped_speaker_id,
-                    new_line_count,
+                    new_chs,
+                    new_en,
+                    new_voiced_chs,
+                    new_voiced_en,
                     modified_chs,
                     modified_en,
                     is_metadata_fallback,
@@ -1107,7 +1213,10 @@ def write_dialogue_tables(
                         (
                             item.collection_id,
                             speaker_maps[channel][item.speaker_id],
-                            item.new_line_count,
+                            item.new_line_count_chs,
+                            item.new_line_count_en,
+                            item.new_voiced_line_count_chs,
+                            item.new_voiced_line_count_en,
                             item.modified_line_count_chs,
                             item.modified_line_count_en,
                             int(item.is_metadata_fallback),
@@ -1122,7 +1231,47 @@ def write_dialogue_tables(
                 )
             ),
         )
-    return remapped_new_line_ids
+        if voice_rows:
+            _insert_rows(
+                conn,
+                "dialogue_voice_refs",
+                (
+                    (
+                        row.source_ns,
+                        row.dialog_node_id,
+                        row.take_idx,
+                        row.source_file,
+                        row.gender,
+                        int(row.in_rel),
+                        int(row.in_beta),
+                    )
+                    for row in voice_rows
+                ),
+                bulk=True,
+            )
+        _insert_rows(
+            conn,
+            "redacted_collection_voice_cues",
+            (
+                (
+                    channel,
+                    cue.collection_id,
+                    cue.seq_idx,
+                    cue.voice_dir,
+                    cue.voice_token,
+                    cue.voiced_line_count,
+                    cue.sample_file,
+                )
+                for channel in ordered_channels
+                for cue in sorted(
+                    by_channel[channel].redacted_voice_cues,
+                    key=attrgetter("collection_id", "seq_idx"),
+                )
+            ),
+        )
+        if redacted_talk_rows:
+            _insert_rows(conn, "redacted_talks", redacted_talk_rows)
+            _insert_rows(conn, "redacted_lines", redacted_line_rows, bulk=True)
 
 
 _PRUNE_SQL: tuple[str, ...] = (
@@ -1197,60 +1346,6 @@ _BACKFILL_REF_KINDS_SQL = (
 )
 
 
-def _backfill_dialogue_mod_collections_sql(channel: Channel) -> str:
-    flag_col = "in_beta" if channel == "BETA" else "in_rel"
-    return f"""INSERT INTO dialogue_changelog_collections (
-    channel, collection_id, is_new_collection, new_line_count,
-    modified_line_count_chs, modified_line_count_en, redacted_line_count)
-SELECT :channel, dl.collection_id, 0, 0,
-    SUM(CASE WHEN cl.locale = {bm.LOCALE_CHS} THEN 1 ELSE 0 END),
-    SUM(CASE WHEN cl.locale = {bm.LOCALE_EN} THEN 1 ELSE 0 END),
-    0
-FROM changelog_entries cl
-JOIN dialogue_lines dl ON dl.text_key = cl.text_key AND dl.{flag_col} = 1 AND (
-    (cl.locale = {bm.LOCALE_CHS} AND dl.doc_id_chs = cl.new_doc_id)
-    OR (cl.locale = {bm.LOCALE_EN} AND dl.doc_id_en = cl.new_doc_id))
-WHERE cl.channel = :channel AND cl.locale IN ({bm.LOCALE_CHS}, {bm.LOCALE_EN})
-    AND cl.text_source = {bm.TEXT_SOURCE_TEXTMAP} AND cl.change_kind = 'modified'
-    AND dl.line_id NOT IN (SELECT line_id FROM temp._dialogue_changelog_new_lines)
-    AND NOT EXISTS (
-        SELECT 1 FROM dialogue_changelog_collections dcc
-        WHERE dcc.channel = :channel AND dcc.collection_id = dl.collection_id
-            AND dcc.is_new_collection = 1)
-GROUP BY dl.collection_id
-ON CONFLICT(channel, collection_id) DO UPDATE SET
-    modified_line_count_chs = excluded.modified_line_count_chs,
-    modified_line_count_en = excluded.modified_line_count_en"""
-
-
-def _backfill_dialogue_mod_speakers_sql(channel: Channel) -> str:
-    flag_col = "in_beta" if channel == "BETA" else "in_rel"
-    return f"""INSERT INTO dialogue_changelog_speakers (
-    channel, collection_id, speaker_id, new_line_count,
-    modified_line_count_chs, modified_line_count_en, is_metadata_fallback,
-    override_variants_json, title_variants_json)
-SELECT :channel, dl.collection_id, dl.speaker_id, 0,
-    SUM(CASE WHEN cl.locale = {bm.LOCALE_CHS} THEN 1 ELSE 0 END),
-    SUM(CASE WHEN cl.locale = {bm.LOCALE_EN} THEN 1 ELSE 0 END),
-    0, '', ''
-FROM changelog_entries cl
-JOIN dialogue_lines dl ON dl.text_key = cl.text_key AND dl.{flag_col} = 1 AND (
-    (cl.locale = {bm.LOCALE_CHS} AND dl.doc_id_chs = cl.new_doc_id)
-    OR (cl.locale = {bm.LOCALE_EN} AND dl.doc_id_en = cl.new_doc_id))
-WHERE cl.channel = :channel AND cl.locale IN ({bm.LOCALE_CHS}, {bm.LOCALE_EN})
-    AND cl.text_source = {bm.TEXT_SOURCE_TEXTMAP} AND cl.change_kind = 'modified'
-    AND dl.speaker_id IS NOT NULL
-    AND dl.line_id NOT IN (SELECT line_id FROM temp._dialogue_changelog_new_lines)
-    AND NOT EXISTS (
-        SELECT 1 FROM dialogue_changelog_collections dcc
-        WHERE dcc.channel = :channel AND dcc.collection_id = dl.collection_id
-            AND dcc.is_new_collection = 1)
-GROUP BY dl.collection_id, dl.speaker_id
-ON CONFLICT(channel, collection_id, speaker_id) DO UPDATE SET
-    modified_line_count_chs = excluded.modified_line_count_chs,
-    modified_line_count_en = excluded.modified_line_count_en"""
-
-
 def prune_dialogue_excel_overlap(conn: sqlite3.Connection) -> tuple[int, int]:
     if conn.execute("SELECT 1 FROM dialogue_lines LIMIT 1").fetchone() is not None:
         with _transaction(conn):
@@ -1276,43 +1371,6 @@ def prune_dialogue_excel_overlap(conn: sqlite3.Connection) -> tuple[int, int]:
     )
 
 
-def _normalize_new_line_ids(
-    changelog_new_line_ids: Mapping[Channel, Sequence[int]] | Sequence[int],
-) -> dict[Channel, Sequence[int]]:
-    if isinstance(changelog_new_line_ids, Sequence):
-        return {"REL": changelog_new_line_ids}
-    return {ch: changelog_new_line_ids[ch] for ch in CHANNELS if ch in changelog_new_line_ids}
-
-
-def backfill_dialogue_changelog_modified(
-    conn: sqlite3.Connection,
-    changelog_new_line_ids: Mapping[Channel, Sequence[int]] | Sequence[int] = (),
-) -> None:
-    new_ids_map = _normalize_new_line_ids(changelog_new_line_ids)
-    conn.execute("DROP TABLE IF EXISTS temp._dialogue_changelog_new_lines")
-    conn.execute("CREATE TEMP TABLE _dialogue_changelog_new_lines (line_id INTEGER PRIMARY KEY)")
-    try:
-        for channel in CHANNELS:
-            flag_col = "in_beta" if channel == "BETA" else "in_rel"
-            if (
-                conn.execute(
-                    f"SELECT 1 FROM dialogue_lines WHERE {flag_col} = 1 LIMIT 1"
-                ).fetchone()
-                is None
-            ):
-                continue
-            conn.execute("DELETE FROM temp._dialogue_changelog_new_lines")
-            if new_ids := new_ids_map.get(channel):
-                conn.executemany(
-                    "INSERT INTO temp._dialogue_changelog_new_lines (line_id) VALUES (?)",
-                    ((line_id,) for line_id in new_ids),
-                )
-            conn.execute(_backfill_dialogue_mod_collections_sql(channel), {"channel": channel})
-            conn.execute(_backfill_dialogue_mod_speakers_sql(channel), {"channel": channel})
-    finally:
-        conn.execute("DROP TABLE IF EXISTS temp._dialogue_changelog_new_lines")
-
-
 def finalize_sqlite(
     conn: sqlite3.Connection,
     tmp_path: Path,
@@ -1320,7 +1378,6 @@ def finalize_sqlite(
     *,
     prune_overlap: bool = True,
     ref_kinds_populated: bool = False,
-    changelog_new_line_ids: Mapping[Channel, Sequence[int]] | Sequence[int] = (),
     threads: int | None = None,
 ) -> Path:
     if threads is not None and threads < 0:
@@ -1343,10 +1400,9 @@ def finalize_sqlite(
 
         if prune_overlap:
             prune_dialogue_excel_overlap(conn)
-        with _transaction(conn):
-            if not ref_kinds_populated:
+        if not ref_kinds_populated:
+            with _transaction(conn):
                 conn.execute(_BACKFILL_REF_KINDS_SQL)
-            backfill_dialogue_changelog_modified(conn, changelog_new_line_ids)
         if fk_violations := conn.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError(f"SQLite foreign key integrity check failed: {fk_violations[:5]}")
 

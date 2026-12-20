@@ -4,6 +4,7 @@ import type {
   DialogueChangelogQueryState,
   DialogueIndexQueryState,
   DialogueLineRef,
+  PoolPageResponse,
 } from "@/generated/types";
 import { formatMessage, type Messages } from "@/lib/i18n.svelte.ts";
 import type { Channel, Locale } from "@/lib/search-url.ts";
@@ -11,6 +12,7 @@ import type { Channel, Locale } from "@/lib/search-url.ts";
 export type CollectionKind = CollectionSummary["kind"];
 export type QuestFamily = NonNullable<CollectionSummary["quest_family"]>;
 export type DialogueTab = DialogueIndexQueryState["tab"];
+export type DialogueChangeFilter = NonNullable<DialogueIndexQueryState["change"]>;
 export type DialogueChangelogSubView = DialogueChangelogQueryState["view"];
 export type ChangeKind = NonNullable<DialogueChangelogQueryState["change_kind"]>;
 
@@ -66,6 +68,9 @@ export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): 
   }
   if (state.q && state.q.trim().length > 0) {
     params.set("q", state.q.trim());
+  }
+  if (state.change && state.change !== "all") {
+    params.set("change", state.change);
   }
   if (state.page !== undefined && state.page > 1) {
     params.set("page", String(state.page));
@@ -368,15 +373,69 @@ export function getCollectionDisplayTitle(
   });
 }
 
+export function matchesDialogueChangeFilter(
+  status: "changed" | "new" | null | undefined,
+  filter: DialogueChangeFilter,
+): boolean {
+  if (filter === "all") {
+    return true;
+  }
+  if (filter === "new") {
+    return status === "new";
+  }
+  return status === "changed" || status === "new";
+}
+
 export function hasCollectionChangelogUpdates(
   detail: CollectionDetail,
   includeSecondary = false,
 ): boolean {
+  const secNew = includeSecondary ? (detail.secondary_changelog_new_line_count ?? 0) : 0;
   const secMod = includeSecondary ? (detail.secondary_changelog_modified_line_count ?? 0) : 0;
   return (
     !detail.is_new_in_changelog &&
     ((detail.changelog_new_line_count ?? 0) > 0 ||
       (detail.changelog_modified_line_count ?? 0) > 0 ||
+      secNew > 0 ||
       secMod > 0)
   );
+}
+
+export function shouldResetPoolPageOnViewSwitch(
+  isBounded: boolean,
+  changes: boolean,
+  node: number | null,
+): boolean {
+  return !isBounded && changes && node === null;
+}
+
+export type PoolEmptyState = "non_empty" | "out_of_range" | "no_changes" | "empty";
+
+export function resolvePoolEmptyState(options: {
+  readonly visibleConversations: number;
+  readonly poolPage: Pick<PoolPageResponse, "total_conversations" | "changes_only"> | null;
+  readonly hasPoolWindow: boolean;
+  readonly changes: boolean;
+  readonly page: number;
+}): PoolEmptyState {
+  if (options.visibleConversations > 0) {
+    return "non_empty";
+  }
+  if (
+    !options.hasPoolWindow &&
+    options.poolPage !== null &&
+    options.poolPage.total_conversations > 0 &&
+    options.page > 1
+  ) {
+    return "out_of_range";
+  }
+  if (
+    options.changes &&
+    options.poolPage !== null &&
+    Boolean(options.poolPage.changes_only) &&
+    options.poolPage.total_conversations === 0
+  ) {
+    return "no_changes";
+  }
+  return "empty";
 }

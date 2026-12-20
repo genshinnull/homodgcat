@@ -10,12 +10,15 @@ import {
   assignSpeakerColors,
   buildMinimapModel,
   buildSpeakerSparklines,
+  computeSpeakerVoicedBarPercents,
   flattenBoundedScript,
+  formatVoiceCueLabel,
   groupChangelogEntries,
   groupConversationLines,
   matchesSpeakerQuery,
   NEUTRAL_MINIMAP_BAND_COLOR,
   prepareConversationLines,
+  shouldAutoExpandRedactedTalk,
 } from "@/lib/dialogue-script.ts";
 
 function makeLine(overrides: Partial<DialogueLineView>): DialogueLineView {
@@ -476,5 +479,92 @@ describe("dialogue-script", () => {
     expect(grouped.newTagGroups[0]!.totalRedactedLines).toBe(0);
     expect(grouped.newStandalone).toHaveLength(1);
     expect(grouped.unboundedPools).toHaveLength(1);
+  });
+
+  it("formats raw voice cue tokens without heuristic character mapping", () => {
+    expect(formatVoiceCueLabel({ voice_dir: "VO_kinich", voice_token: "kinich" })).toBe(
+      "VO_kinich",
+    );
+    expect(formatVoiceCueLabel({ voice_dir: "VO_NPC", voice_token: "nervousthin" })).toBe(
+      "VO_NPC/nervousthin",
+    );
+    expect(formatVoiceCueLabel({ voice_dir: "VO_npc", voice_token: "nervousthin" })).toBe(
+      "VO_npc/nervousthin",
+    );
+    expect(formatVoiceCueLabel({ voice_dir: "VO_Tower", voice_token: "mualani" })).toBe(
+      "VO_Tower/mualani",
+    );
+    expect(formatVoiceCueLabel({ voice_dir: "VO_CS", voice_token: "paimon" })).toBe("VO_CS/paimon");
+    expect(formatVoiceCueLabel({ voice_dir: "", voice_token: "standalone" })).toBe("standalone");
+    expect(formatVoiceCueLabel({ voice_dir: "VO_hero", voice_token: "" })).toBe("VO_hero");
+  });
+
+  it("applies hybrid auto-expand rule for redacted talks and two-tone voiced bar percents", () => {
+    expect(
+      shouldAutoExpandRedactedTalk({ voiced_line_count: 93, has_unredacted_speakers: false }),
+    ).toBe(true);
+    expect(
+      shouldAutoExpandRedactedTalk({ voiced_line_count: 0, has_unredacted_speakers: true }),
+    ).toBe(true);
+    expect(
+      shouldAutoExpandRedactedTalk({ voiced_line_count: 0, has_unredacted_speakers: false }),
+    ).toBe(false);
+    expect(shouldAutoExpandRedactedTalk({})).toBe(false);
+
+    expect(computeSpeakerVoicedBarPercents(0, 0, 100)).toEqual({
+      totalPct: 0,
+      voicedOfBarPct: 0,
+    });
+    expect(computeSpeakerVoicedBarPercents(50, 0, 100)).toEqual({
+      totalPct: 50,
+      voicedOfBarPct: 0,
+    });
+    expect(computeSpeakerVoicedBarPercents(50, 25, 100)).toEqual({
+      totalPct: 50,
+      voicedOfBarPct: 50,
+    });
+    expect(computeSpeakerVoicedBarPercents(100, 100, 100)).toEqual({
+      totalPct: 100,
+      voicedOfBarPct: 100,
+    });
+    expect(computeSpeakerVoicedBarPercents(500, 1, 1000)).toEqual({
+      totalPct: 50,
+      voicedOfBarPct: 2,
+    });
+  });
+
+  it("marks subquests containing only redacted talks as active in the outline", () => {
+    const content: QuestCollectionContent = {
+      content_kind: "quest",
+      locale: "CHS",
+      collection_id: "quest:77015",
+      quest_id: 77015,
+      subquests: [
+        {
+          subquest_id: 7701501,
+          quest_id: 77015,
+          sub_order: 1,
+          desc: "隐藏步骤",
+          step_desc: "",
+          conversations: [],
+          subtitles: [],
+          redacted_talks: [
+            {
+              redacted_talk_id: 1,
+              collection_id: "quest:77015",
+              source_kind: "talk",
+              talk_id: 7701501,
+              line_count: 14,
+              voiced_line_count: 0,
+              has_unredacted_speakers: true,
+            },
+          ],
+        },
+      ],
+    };
+    const flat = flattenBoundedScript(content);
+    expect(flat.outline).toHaveLength(1);
+    expect(flat.outline[0]?.hasDialogue).toBe(true);
+    expect(flat.outline[0]?.redactedLineCount).toBe(14);
   });
 });

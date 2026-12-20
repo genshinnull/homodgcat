@@ -1122,6 +1122,271 @@ def test_run_text_pipeline_carried_over_rel_subtitle_serial_parallel_parity(
     assert serial.changelog_entries == parallel.changelog_entries
 
 
+def test_multi_beta_excel_uses_latest_rel_while_text_uses_previous_beta_base(
+    tmp_path: Path,
+) -> None:
+    def _dump(obj: object) -> str:
+        return msgspec.json.encode(obj).decode("utf-8")
+
+    def _snap(
+        *,
+        chs_extra: Mapping[str, str],
+        en_extra: Mapping[str, str],
+        excel_extra: Mapping[str, object],
+        include_readable: bool = True,
+    ) -> dict[str, str]:
+        base = fx.build_snapshot_files("7.2", include_dialogue=False)
+        if not include_readable:
+            base = {k: v for k, v in base.items() if not k.startswith("Readable/")}
+        chs = msgspec.json.decode(base["TextMap/TextMapCHS.json"], type=dict[str, str])
+        en = msgspec.json.decode(base["TextMap/TextMapEN.json"], type=dict[str, str])
+        chs.update(chs_extra)
+        en.update(en_extra)
+        base["TextMap/TextMapCHS.json"] = _dump(chs)
+        base["TextMap/TextMapEN.json"] = _dump(en)
+        for name, rows in excel_extra.items():
+            base[f"ExcelBinOutput/{name}.json"] = _dump(rows)
+        return base
+
+    k_shared, k_revert, k_early, k_late = "200001", "200002", "200003", "200004"
+    k_batch = [str(200100 + i) for i in range(8)]
+    shared_rel = [{"id": 1, "nameTextMapHash": int(k_shared)}]
+    shared_beta = [
+        {"id": 1, "nameTextMapHash": int(k_shared)},
+        {"id": 2, "nameTextMapHash": int(k_early)},
+    ]
+    revert_tbl = [{"id": 1, "nameTextMapHash": int(k_revert)}]
+    early_tbl = [{"id": 1, "nameTextMapHash": int(k_early)}]
+    late_tbl = [{"id": 1, "nameTextMapHash": int(k_late)}]
+    batch_tbls = {
+        f"BatchBeta{i}ExcelConfigData": [{"id": 1, "nameTextMapHash": int(k_batch[i])}]
+        for i in range(8)
+    }
+    batch_chs = {k_batch[i]: f"测试批表{i}" for i in range(8)}
+    batch_en = {k_batch[i]: f"Beta batch {i}" for i in range(8)}
+
+    f72 = _snap(
+        chs_extra={k_shared: "七二文案", k_revert: "稳态文案"},
+        en_extra={k_shared: "Rel 7.2 text", k_revert: "Stable text"},
+        excel_extra={
+            "SharedItemExcelConfigData": shared_rel,
+            "RevertedExcelConfigData": revert_tbl,
+        },
+    )
+    f73 = _snap(
+        chs_extra={k_shared: "正式文案", k_revert: "稳态文案"},
+        en_extra={k_shared: "Rel 7.3 text", k_revert: "Stable text"},
+        excel_extra={
+            "SharedItemExcelConfigData": shared_rel,
+            "RevertedExcelConfigData": revert_tbl,
+        },
+    )
+    f7350 = _snap(
+        chs_extra={
+            k_shared: "测服一版",
+            k_revert: "临时改动",
+            k_early: "测服早增",
+            **batch_chs,
+        },
+        en_extra={
+            k_shared: "Beta v1 text",
+            k_revert: "Temp beta edit",
+            k_early: "Beta early add",
+            **batch_en,
+        },
+        excel_extra={
+            "SharedItemExcelConfigData": shared_beta,
+            "RevertedExcelConfigData": revert_tbl,
+            "BetaEarlyAddedExcelConfigData": early_tbl,
+            **batch_tbls,
+        },
+        include_readable=False,
+    )
+    f7351 = _snap(
+        chs_extra={
+            k_shared: "测服二版",
+            k_revert: "稳态文案",
+            k_early: "测服早增",
+            k_late: "测服晚增",
+            **batch_chs,
+        },
+        en_extra={
+            k_shared: "Beta v2 text",
+            k_revert: "Stable text",
+            k_early: "Beta early add",
+            k_late: "Beta late add",
+            **batch_en,
+        },
+        excel_extra={
+            "SharedItemExcelConfigData": shared_beta,
+            "RevertedExcelConfigData": revert_tbl,
+            "BetaEarlyAddedExcelConfigData": early_tbl,
+            "BetaLateAddedExcelConfigData": late_tbl,
+            **batch_tbls,
+        },
+        include_readable=False,
+    )
+
+    rel_repo, beta_repo, br_repo = tmp_path / "rel", tmp_path / "beta", tmp_path / "beta_rd"
+    rel_shas = fx.make_git_repo(rel_repo, [("7.2", f72), ("7.3", f73)])
+    beta_shas = fx.make_git_repo(beta_repo, [("7.3.50", f7350), ("7.3.51", f7351)])
+    br_50 = {
+        "CHS/早增测试书 [BetaBookStay_CHS].txt": "<!-- LANG:CHS -->\n早增书正文",
+        "EN/Early Beta Book [BetaBookStay_EN].txt": "<!-- LANG:EN -->\nEarly book body",
+        "CHS/修订测试书 [BetaBookMod_CHS].txt": "<!-- LANG:CHS -->\n测试书初版",
+        "EN/Edited Beta Book [BetaBookMod_EN].txt": "<!-- LANG:EN -->\nBeta book draft",
+    }
+    br_51 = {
+        **br_50,
+        "CHS/修订测试书 [BetaBookMod_CHS].txt": "<!-- LANG:CHS -->\n测试书修订",
+        "EN/Edited Beta Book [BetaBookMod_EN].txt": "<!-- LANG:EN -->\nBeta book revised",
+        "CHS/新增测试书 [BetaBookNew_CHS].txt": "<!-- LANG:CHS -->\n测试书新增",
+        "EN/New Beta Book [BetaBookNew_EN].txt": "<!-- LANG:EN -->\nBeta book added",
+    }
+    br_shas = fx.make_git_repo(br_repo, [("7.3.50", br_50), ("7.3.51", br_51)])
+    reg = fx.write_json(
+        tmp_path / "registry.json",
+        {
+            "rel-current": {
+                "kind": "git",
+                "channel": "REL",
+                "commits": {"7.2": rel_shas[0], "7.3": rel_shas[1]},
+            },
+            "beta-primary": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": {"7.3.50": beta_shas[0], "7.3.51": beta_shas[1]},
+            },
+            "beta-readable": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": {"7.3.50": br_shas[0], "7.3.51": br_shas[1]},
+            },
+        },
+    )
+    src = fx.write_json(
+        tmp_path / "sources.json",
+        {
+            "rel-current": str(rel_repo),
+            "beta-primary": str(beta_repo),
+            "beta-readable": str(br_repo),
+        },
+    )
+    schemas = {
+        "7.3": fx.canonical_field_mapping("7.3", include_dialogue=False),
+        "7.3.5x": fx.canonical_field_mapping("7.3.5x", include_dialogue=False),
+    }
+    subs = fx.default_substitutions()
+    with load_timeline(src, registry_path=reg) as timeline:
+        serial = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=1)
+        parallel = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=2)
+
+    assert msgspec.msgpack.encode(parallel) == msgspec.msgpack.encode(serial)
+
+    beta_tm_cl = {
+        (e.locale, e.text_key): e.change_kind
+        for e in parallel.changelog_entries
+        if e.channel == "BETA" and e.text_source == "TextMap"
+    }
+    assert beta_tm_cl == {
+        ("CHS", k_shared): "modified",
+        ("EN", k_shared): "modified",
+        ("CHS", k_revert): "modified",
+        ("EN", k_revert): "modified",
+        ("CHS", k_late): "added",
+        ("EN", k_late): "added",
+    }
+    beta_rd_cl = {
+        (e.locale, e.text_key): e.change_kind
+        for e in parallel.changelog_entries
+        if e.channel == "BETA" and e.text_source == "Readable"
+    }
+    assert beta_rd_cl == {
+        ("CHS", "BetaBookMod"): "modified",
+        ("EN", "BetaBookMod"): "modified",
+        ("CHS", "BetaBookNew"): "added",
+        ("EN", "BetaBookNew"): "added",
+    }
+
+    beta_xl_kinds = {
+        (d.locale, d.filename): d.change_kind for d in parallel.excel_diffs if d.channel == "BETA"
+    }
+    for loc in ("CHS", "EN"):
+        assert beta_xl_kinds[(loc, "BetaEarlyAddedExcelConfigData")] == "added"
+        assert beta_xl_kinds[(loc, "BetaLateAddedExcelConfigData")] == "added"
+        assert beta_xl_kinds[(loc, "SharedItemExcelConfigData")] == "modified"
+        assert (loc, "RevertedExcelConfigData") not in beta_xl_kinds
+        for i in range(8):
+            assert beta_xl_kinds[(loc, f"BatchBeta{i}ExcelConfigData")] == "added"
+
+    out_dir = tmp_path / "multi_beta_bundle"
+    _build_mini(parallel, out_dir)
+    with query_mod.BundleSearcher(out_dir, manifest_sha256=None) as s:
+        assert (s.manifest.latest_rel, s.manifest.previous_rel) == ("7.3", "7.2")
+        assert (s.manifest.latest_beta, s.manifest.previous_beta_base) == ("7.3.51", "7.3.50")
+
+        beta_cl_chs = s.excel.changelog(channel="BETA", locale="CHS")
+        beta_cl_en = s.excel.changelog(channel="BETA", locale="EN")
+        assert (beta_cl_chs.from_version, beta_cl_chs.to_version) == ("7.3", "7.3.51")
+        assert (beta_cl_en.from_version, beta_cl_en.to_version) == ("7.3", "7.3.51")
+        by_fn = {e.filename: e for e in beta_cl_chs.entries}
+        assert by_fn["BetaEarlyAddedExcelConfigData"].change_kind == "added"
+        assert by_fn["BetaLateAddedExcelConfigData"].change_kind == "added"
+        assert by_fn["SharedItemExcelConfigData"].change_kind == "modified"
+        assert "RevertedExcelConfigData" not in by_fn
+
+        early_diff = s.excel.get_diff("BetaEarlyAddedExcelConfigData", channel="BETA")
+        assert (early_diff.from_version, early_diff.to_version) == ("7.3", "7.3.51")
+        assert early_diff.counts.change_kind == "added"
+
+        shared_diff = s.excel.get_diff("SharedItemExcelConfigData", channel="BETA")
+        assert (shared_diff.from_version, shared_diff.to_version) == ("7.3", "7.3.51")
+        assert [(r.change_kind, r.record_id) for r in shared_diff.records] == [
+            ("modified", "1"),
+            ("added", "2"),
+        ]
+        mod_fld = shared_diff.records[0].fields[0]
+        assert isinstance(mod_fld, excel_loc.ModifiedExcelField)
+        assert mod_fld.diff == diff_mod.compute_diff_blocks("正式文案", "测服二版", locale="CHS")
+
+        shared_diff_en = s.excel.get_diff("SharedItemExcelConfigData", channel="BETA", locale="EN")
+        assert (shared_diff_en.from_version, shared_diff_en.to_version) == ("7.3", "7.3.51")
+        mod_fld_en = shared_diff_en.records[0].fields[0]
+        assert isinstance(mod_fld_en, excel_loc.ModifiedExcelField)
+        assert mod_fld_en.diff == diff_mod.compute_diff_blocks(
+            "Rel 7.3 text", "Beta v2 text", locale="EN"
+        )
+
+        beta_files = {f.filename: f for f in s.excel.list_files(channel="BETA").files}
+        early_file_diff = beta_files["BetaEarlyAddedExcelConfigData"].diff
+        assert early_file_diff is not None and early_file_diff.change_kind == "added"
+        assert beta_files["RevertedExcelConfigData"].diff is None
+        early_detail = s.excel.get_file("BetaEarlyAddedExcelConfigData", channel="BETA")
+        assert early_detail.diff is not None and early_detail.diff.change_kind == "added"
+
+        text_beta_cl = _search(s, channel="BETA", changelog="all")
+        text_cl_map = {
+            (h.text_source, k.text_key): h.change for h in text_beta_cl.hits for k in h.keys
+        }
+        assert set(text_cl_map) == {
+            ("TextMap", k_shared),
+            ("TextMap", k_revert),
+            ("TextMap", k_late),
+            ("Readable", "BetaBookMod"),
+            ("Readable", "BetaBookNew"),
+        }
+        shared_txt_change = text_cl_map[("TextMap", k_shared)]
+        assert isinstance(shared_txt_change, query_mod.ModifiedChange)
+        assert shared_txt_change.diff == diff_mod.compute_diff_blocks(
+            "测服一版", "测服二版", locale="CHS"
+        )
+        revert_txt_change = text_cl_map[("TextMap", k_revert)]
+        assert isinstance(revert_txt_change, query_mod.ModifiedChange)
+        assert revert_txt_change.diff == diff_mod.compute_diff_blocks(
+            "临时改动", "稳态文案", locale="CHS"
+        )
+
+
 def _seed_dialogue_excel_overlap_db(conn: sqlite3.Connection, *, single_pass: bool = False) -> None:
     v72, v7250 = encode_version("7.2"), encode_version("7.2.50")
     blob, lh = (

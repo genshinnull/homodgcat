@@ -7,9 +7,11 @@
   import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
   import Link2 from "@lucide/svelte/icons/link-2";
   import Undo2 from "@lucide/svelte/icons/undo-2";
+  import Volume2 from "@lucide/svelte/icons/volume-2";
 
   import type { SpeakerMenuTarget } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import SpeakerHeader from "@/components/dialogue/SpeakerHeader.svelte";
+  import type { VoiceMenuTarget } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import type { HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
@@ -41,6 +43,7 @@
     showConversationHeader?: boolean;
     onOpenHistory: (target: HistoryTarget) => void;
     onOpenSpeakerMenu?: (trigger: HTMLElement, target: SpeakerMenuTarget) => void;
+    onOpenVoiceMenu?: (trigger: HTMLElement, target: VoiceMenuTarget) => void;
     onJumpToNode: (convKey: string, nodeId: number) => void;
     onCopyPermalink: (convKey: string, nodeId: number) => void;
     onCopyLine: (id: string, text: string) => void;
@@ -62,6 +65,7 @@
     showConversationHeader = false,
     onOpenHistory,
     onOpenSpeakerMenu,
+    onOpenVoiceMenu,
     onJumpToNode,
     onCopyPermalink,
     onCopyLine,
@@ -130,7 +134,78 @@
     }
     return primary;
   }
+
+  function travelerLabel(gender: number | undefined): string | null {
+    if (gender === 2) {
+      return t.dialogue.voice.travelerAether;
+    }
+    if (gender === 1) {
+      return t.dialogue.voice.travelerLumine;
+    }
+    return null;
+  }
 </script>
+
+{#snippet renderVoiceButton(line: DialogueLineView, key: string)}
+  {@const voices = line.voices ?? []}
+  {#if voices.length > 0 && onOpenVoiceMenu !== undefined}
+    <button
+      type="button"
+      onclick={(event) =>
+        onOpenVoiceMenu(event.currentTarget, {
+          lineKey: key,
+          dialogNodeId: line.dialog_node_id,
+          voices,
+        })}
+      aria-label={t.dialogue.voice.openVoicePopover}
+      title={t.dialogue.voice.scriptedTooltip}
+      class="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground/65 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+    >
+      <Volume2 class="size-3.5" aria-hidden="true" />
+    </button>
+  {/if}
+{/snippet}
+
+{#snippet renderTechVoicePaths(line: DialogueLineView)}
+  {@const voices = line.voices ?? []}
+  {#if showTechIds && voices.length > 0}
+    <div class="mt-1.5 flex flex-wrap items-center justify-end gap-1">
+      {#each voices as voice, idx (`tech-voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}:${voice.source_file}`)}
+        {@const voiceCopyId = `voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}`}
+        {@const genderLabel = travelerLabel(voice.gender)}
+        <span
+          class="inline-flex max-w-full items-center gap-1 rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+        >
+          <Volume2 class="size-3 shrink-0 opacity-75" aria-hidden="true" />
+          {#if genderLabel !== null}
+            <span
+              title={t.dialogue.voice.travelerChoiceTooltip}
+              class="shrink-0 rounded bg-card px-1 py-px font-sans text-[10px] font-medium text-foreground"
+            >
+              {genderLabel}
+            </span>
+          {/if}
+          <code lang="en" class="break-all select-all">{voice.source_file}</code>
+          <button
+            type="button"
+            onclick={() => onCopyLine(voiceCopyId, voice.source_file)}
+            aria-label={t.dialogue.voice.copyVoicePath}
+            title={copiedId === voiceCopyId
+              ? t.dialogue.voice.copiedVoicePath
+              : t.dialogue.voice.copyVoicePath}
+            class="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+          >
+            {#if copiedId === voiceCopyId}
+              <Check class="size-2.5 text-diff-add-foreground" aria-hidden="true" />
+            {:else}
+              <Copy class="size-2.5" aria-hidden="true" />
+            {/if}
+          </button>
+        </span>
+      {/each}
+    </div>
+  {/if}
+{/snippet}
 
 {#snippet renderLineBody(line: DialogueLineView, side: "primary" | "secondary")}
   {#if side === "primary"}
@@ -499,70 +574,82 @@
                       {t.dialogue.reader.choiceBadge}
                     </span>
                     {@render renderChangeBadge(changeKind)}
+                    {@render renderVoiceButton(line, key)}
                   </div>
                   {@render renderLineActions(line, "choice")}
                 </div>
               {/if}
 
-              {#if hasSecondary && secondaryLocale !== null}
-                <div class="hidden items-start gap-4 md:grid md:grid-cols-2">
-                  <div class="flex min-w-0 flex-col gap-1">
-                    {#if !group.isChoice && changesMode && primaryChangeKind !== null}
-                      <div>{@render renderChangeBadge(primaryChangeKind)}</div>
-                    {/if}
-                    {@render renderLineBody(line, "primary")}
-                    {@render renderBackEdges(line)}
-                    {@render renderExitHints(group.exitHints, "primary")}
-                  </div>
-                  <div class="flex min-w-0 flex-col gap-1 border-l border-border-subtle pl-4">
-                    {#if !group.isChoice && changesMode && secondaryChangeKind !== null}
-                      <div>{@render renderChangeBadge(secondaryChangeKind)}</div>
-                    {/if}
-                    {@render renderLineBody(line, "secondary")}
-                    {@render renderExitHints(group.exitHints, "secondary")}
-                  </div>
+              <div class="flex items-start gap-2">
+                <div class="min-w-0 flex-1">
+                  {#if hasSecondary && secondaryLocale !== null}
+                    <div class="hidden items-start gap-4 md:grid md:grid-cols-2">
+                      <div class="flex min-w-0 flex-col gap-1">
+                        {#if !group.isChoice && changesMode && primaryChangeKind !== null}
+                          <div>{@render renderChangeBadge(primaryChangeKind)}</div>
+                        {/if}
+                        {@render renderLineBody(line, "primary")}
+                        {@render renderBackEdges(line)}
+                        {@render renderExitHints(group.exitHints, "primary")}
+                      </div>
+                      <div class="flex min-w-0 flex-col gap-1 border-l border-border-subtle pl-4">
+                        {#if !group.isChoice && changesMode && secondaryChangeKind !== null}
+                          <div>{@render renderChangeBadge(secondaryChangeKind)}</div>
+                        {/if}
+                        {@render renderLineBody(line, "secondary")}
+                        {@render renderExitHints(group.exitHints, "secondary")}
+                      </div>
+                    </div>
+
+                    <div class="flex flex-col gap-1.5 md:hidden">
+                      <div class="min-w-0">
+                        {#if !group.isChoice && changesMode && primaryChangeKind !== null}
+                          <div class="mb-1">{@render renderChangeBadge(primaryChangeKind)}</div>
+                        {/if}
+                        {@render renderLineBody(line, "primary")}
+                      </div>
+                      <div
+                        class="rounded-md border border-border-subtle bg-surface-subtle/70 px-2.5 py-1.5"
+                      >
+                        <div class="mb-0.5 flex items-center gap-1.5">
+                          <span
+                            lang="en"
+                            class="font-mono text-[10px] font-medium text-muted-foreground"
+                          >
+                            {secondaryLocale}
+                          </span>
+                          {#if !group.isChoice && changesMode && secondaryChangeKind !== null}
+                            {@render renderChangeBadge(secondaryChangeKind)}
+                          {/if}
+                        </div>
+                        {@render renderLineBody(line, "secondary")}
+                      </div>
+                      {@render renderBackEdges(line)}
+                      {@render renderExitHints(group.exitHints, "primary")}
+                    </div>
+                  {:else}
+                    <div class="min-w-0">
+                      {#if !group.isChoice && changesMode && changeKind !== null}
+                        <div class="mb-1">{@render renderChangeBadge(changeKind)}</div>
+                      {/if}
+                      {@render renderLineBody(line, "primary")}
+                      {@render renderBackEdges(line)}
+                      {@render renderExitHints(group.exitHints, "primary")}
+                    </div>
+                  {/if}
                 </div>
 
-                <div class="flex flex-col gap-1.5 md:hidden">
-                  <div class="min-w-0">
-                    {#if !group.isChoice && changesMode && primaryChangeKind !== null}
-                      <div class="mb-1">{@render renderChangeBadge(primaryChangeKind)}</div>
-                    {/if}
-                    {@render renderLineBody(line, "primary")}
+                {#if !group.isChoice && (line.voices?.length ?? 0) > 0 && onOpenVoiceMenu !== undefined}
+                  <div class="mt-0.5 shrink-0">
+                    {@render renderVoiceButton(line, key)}
                   </div>
-                  <div
-                    class="rounded-md border border-border-subtle bg-surface-subtle/70 px-2.5 py-1.5"
-                  >
-                    <div class="mb-0.5 flex items-center gap-1.5">
-                      <span
-                        lang="en"
-                        class="font-mono text-[10px] font-medium text-muted-foreground"
-                      >
-                        {secondaryLocale}
-                      </span>
-                      {#if !group.isChoice && changesMode && secondaryChangeKind !== null}
-                        {@render renderChangeBadge(secondaryChangeKind)}
-                      {/if}
-                    </div>
-                    {@render renderLineBody(line, "secondary")}
-                  </div>
-                  {@render renderBackEdges(line)}
-                  {@render renderExitHints(group.exitHints, "primary")}
-                </div>
-              {:else}
-                <div class="min-w-0">
-                  {#if !group.isChoice && changesMode && changeKind !== null}
-                    <div class="mb-1">{@render renderChangeBadge(changeKind)}</div>
-                  {/if}
-                  {@render renderLineBody(line, "primary")}
-                  {@render renderBackEdges(line)}
-                  {@render renderExitHints(group.exitHints, "primary")}
-                </div>
-              {/if}
+                {/if}
+              </div>
 
               {#if !group.isChoice}
                 {@render renderLineActions(line, showTechIds ? "footer" : "floating")}
               {/if}
+              {@render renderTechVoicePaths(line)}
             </div>
           {/each}
         </div>

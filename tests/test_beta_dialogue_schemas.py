@@ -570,12 +570,12 @@ class TestBetaDialogueSchemas:
         )
         with build_timeline(configs) as tl:
             selected = schema_resolver.active_schema_snapshots(tl)
-            assert [s.version.label for s in selected] == ["7.1", "7.2", "7.2.54", "7.3.51"]
+            assert [s.version.label for s in selected] == ["7.1", "7.2", "7.3.51"]
             resolved = schema_resolver.resolve_active_schemas(
                 tl, out_dir=tmp_path / "schemas", config=_LOW_CFG, max_workers=2
             )
-            assert set(resolved) == {"7.1", "7.2", "7.2.5x", "7.3.5x"}
-            for label in ("7.1", "7.2", "7.2.5x", "7.3.5x"):
+            assert set(resolved) == {"7.1", "7.2", "7.3.5x"}
+            for label in ("7.1", "7.2", "7.3.5x"):
                 assert schema_models.BINOUTPUT_QUEST_GROUP in resolved[label][0].sources
                 assert schema_models.BINOUTPUT_TALK_GROUP in resolved[label][0].sources
 

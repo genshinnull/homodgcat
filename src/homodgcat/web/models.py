@@ -18,6 +18,7 @@ from homodgcat.core.types import (
     ChangelogFilter,
     Channel,
     CollectionKind,
+    DialogueChangeFilter,
     ExcelChangeKind,
     FirstSeenKind,
     Locale,
@@ -40,6 +41,7 @@ from homodgcat.query.models import (
     CollectionSummary,
     ConversationResponse,
     DialogueBrowseCounts,
+    DialogueChangeFilterCounts,
     DialogueChangelogResponse,
     DialogueChangelogSummaryCounts,
     DocKeysResponse,
@@ -173,6 +175,9 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     channel: Channel
     from_version: str | None
     to_version: str | None
+    text_from_version: str | None = None
+    excel_from_version: str | None = None
+    dialogue_from_version: str | None = None
     excel_added_chs: int
     excel_modified_chs: int
     excel_added_en: int
@@ -197,8 +202,18 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
         *,
         dialogue_cl_counts: DialogueChangelogSummaryCounts | None = None,
     ) -> PatchSummary:
-        from_version = manifest.previous_beta_base if channel == "BETA" else manifest.previous_rel
         to_version = manifest.latest_beta if channel == "BETA" else manifest.latest_rel
+        text_from_version = (
+            manifest.previous_beta_base if channel == "BETA" else manifest.previous_rel
+        )
+        beta_rel_base = (
+            manifest.latest_rel
+            if manifest.latest_rel is not None and manifest.latest_beta is not None
+            else None
+        )
+        excel_from_version = beta_rel_base if channel == "BETA" else manifest.previous_rel
+        dialogue_from_version = beta_rel_base if channel == "BETA" else manifest.previous_rel
+        from_version = text_from_version
 
         def _text_totals(locale: Locale) -> tuple[int, int]:
             per_source = counts.changelog.get(channel, {}).get(locale, {})
@@ -230,6 +245,9 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
             channel=channel,
             from_version=from_version,
             to_version=to_version,
+            text_from_version=text_from_version,
+            excel_from_version=excel_from_version,
+            dialogue_from_version=dialogue_from_version,
             excel_added_chs=excel_added_chs,
             excel_modified_chs=excel_modified_chs,
             excel_added_en=excel_added_en,
@@ -397,6 +415,7 @@ class DialogueIndexQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=Fals
     chapter_style: str | None
     arc: str | None
     q: str
+    change: DialogueChangeFilter = "all"
     page: int
     limit: int
 
@@ -407,6 +426,7 @@ class DialogueIndexPageProps(msgspec.Struct, frozen=True, kw_only=True):
     versions: list[VersionOption]
     state: DialogueIndexQueryState
     counts: DialogueBrowseCounts
+    filter_counts: DialogueChangeFilterCounts | None = None
     quest_tags: list[QuestTagSummary]
     chapters: list[ChapterSummary]
     quests_page: QuestListPage | None

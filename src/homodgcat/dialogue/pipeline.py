@@ -20,6 +20,7 @@ from homodgcat.dialogue import assembler as asm
 from homodgcat.dialogue import dedup_link as dl
 from homodgcat.dialogue import extractors as ex
 from homodgcat.dialogue import models as dm
+from homodgcat.dialogue import voice as dv
 from homodgcat.schemas.helpers import list_binoutput_group_files, snapshot_has_dialogue_sources
 from homodgcat.schemas.loader import resolve_field_mapping
 from homodgcat.schemas.models import BINOUTPUT_TALK_GROUP, FieldMapping
@@ -48,10 +49,13 @@ class _TalkShardPayload(msgspec.Struct, frozen=True):
     latest_talks: tuple[dm.RawTalk, ...]
     prev_talks: tuple[dm.RawTalk, ...] = ()
     prev_reuse_idxs: tuple[int, ...] = ()
+    latest_inactive_ids: tuple[int, ...] = ()
+    latest_inactive_paths: tuple[str, ...] = ()
 
 
 class _OtherPayload(msgspec.Struct, frozen=True):
     latest_other: ex.RawNonOrdinaryBinOutput
+    latest_voice_entries: tuple[dm.DialogueVoiceEntry, ...] = ()
     prev_other: ex.RawNonOrdinaryBinOutput | None = None
     prev_excel: ex.RawExcelTables | None = None
     prev_quest_reuse: tuple[int, ...] = ()
@@ -233,6 +237,30 @@ def _open_pair(
     return primary, tl.narrow_reader(primary, DIALOGUE_TREE_PATHS)
 
 
+def _voice_index_to_entries(voice_index: dv.VoiceIndex) -> tuple[dm.DialogueVoiceEntry, ...]:
+    return tuple(
+        dm.DialogueVoiceEntry(
+            source_ns=source_ns,
+            dialog_node_id=node_id,
+            refs=tuple(
+                dm.DialogueVoiceRefRecord(source_file=ref.source_file, gender=ref.gender)
+                for ref in refs
+            ),
+        )
+        for (source_ns, node_id), refs in sorted(voice_index.items())
+        if refs
+    )
+
+
+def _voice_entries_to_index(entries: Sequence[dm.DialogueVoiceEntry]) -> dv.VoiceIndex:
+    return {
+        (entry.source_ns, entry.dialog_node_id): tuple(
+            dv.VoiceRef(source_file=ref.source_file, gender=ref.gender) for ref in entry.refs
+        )
+        for entry in entries
+    }
+
+
 def _worker_talks_shard(
     latest: _WorkerSpec,
     latest_paths: Sequence[str],
@@ -241,19 +269,15 @@ def _worker_talks_shard(
 ) -> bytes:
     cache = ex.DialogueBlobCache()
     with tl.git_sessions() as sessions:
-
-        def _extract_subset(
-            worker_spec: _WorkerSpec, paths: Sequence[str]
-        ) -> tuple[dm.RawTalk, ...]:
-            return ex.extract_ordinary_talks_subset(
-                _open_pair(worker_spec.spec, sessions)[1],
-                worker_spec.field_mapping,
-                paths,
-                version_label=worker_spec.version_label,
+        latest_talks, latest_inactive_ids, latest_inactive_paths = (
+            ex.extract_ordinary_talks_with_inactive(
+                _open_pair(latest.spec, sessions)[1],
+                latest.field_mapping,
+                latest_paths,
+                version_label=latest.version_label,
                 blob_cache=cache,
             )
-
-        latest_talks = _extract_subset(latest, latest_paths)
+        )
         prev_reuse: list[int] = []
         prev_extra: list[dm.RawTalk] = []
         if previous is not None:
@@ -261,7 +285,13 @@ def _worker_talks_shard(
                 (talk.talk_id, talk.source_path, talk.talk_type, id(talk.dialog_list)): idx
                 for idx, talk in enumerate(latest_talks)
             }
-            for prev_talk in _extract_subset(previous, previous_paths):
+            for prev_talk in ex.extract_ordinary_talks_subset(
+                _open_pair(previous.spec, sessions)[1],
+                previous.field_mapping,
+                previous_paths,
+                version_label=previous.version_label,
+                blob_cache=cache,
+            ):
                 key = (
                     prev_talk.talk_id,
                     prev_talk.source_path,
@@ -272,21 +302,32 @@ def _worker_talks_shard(
                     prev_reuse.append(latest_index[key])
                 else:
                     prev_extra.append(prev_talk)
-        return encode_msgpack(_TalkShardPayload(latest_talks, tuple(prev_extra), tuple(prev_reuse)))
+        return encode_msgpack(
+            _TalkShardPayload(
+                latest_talks,
+                tuple(prev_extra),
+                tuple(prev_reuse),
+                tuple(sorted(latest_inactive_ids)),
+                tuple(sorted(latest_inactive_paths)),
+            )
+        )
 
 
 def _worker_other(
     latest: _WorkerSpec,
     previous: _WorkerSpec | None = None,
-    prev_include_speaker_tables: bool = False,
 ) -> bytes:
     cache = ex.DialogueBlobCache()
     with tl.git_sessions() as sessions:
+        latest_dialogue = _open_pair(latest.spec, sessions)[1]
         latest_other = ex.extract_non_ordinary_binoutput(
-            _open_pair(latest.spec, sessions)[1],
+            latest_dialogue,
             latest.field_mapping,
             version_label=latest.version_label,
             blob_cache=cache,
+        )
+        latest_voice_entries = _voice_index_to_entries(
+            dv.extract_voice_index(latest_dialogue, latest.field_mapping, blob_cache=cache)
         )
         prev_other: ex.RawNonOrdinaryBinOutput | None = None
         prev_excel: ex.RawExcelTables | None = None
@@ -341,13 +382,14 @@ def _worker_other(
                 prev_primary,
                 previous.field_mapping,
                 version_label=previous.version_label,
-                include_speaker_tables=prev_include_speaker_tables,
+                include_speaker_tables=False,
                 blob_cache=cache,
                 for_baseline=True,
             )
     return encode_msgpack(
         _OtherPayload(
             latest_other,
+            latest_voice_entries,
             prev_other,
             prev_excel,
             tuple(prev_quest_reuse),
@@ -361,8 +403,6 @@ def _extract_raw_pair_parallel(
     latest: _Side,
     previous: _Side | None,
     max_workers: int,
-    *,
-    prev_include_speaker_tables: bool = False,
 ) -> tuple[
     dm.RawDialogueSnapshot,
     dm.RawDialogueSnapshot | None,
@@ -370,6 +410,7 @@ def _extract_raw_pair_parallel(
     Mapping[str, str],
     dict[str, str],
     dict[str, str],
+    dv.VoiceIndex,
 ]:
     assert latest.git is not None
     shard_count = min(_TALK_SHARDS, max(1, max_workers - 1))
@@ -393,7 +434,7 @@ def _extract_raw_pair_parallel(
             )
             for idx in range(shard_count)
         ]
-        other_future = pool.submit(_worker_other, latest.git, prev_git, prev_include_speaker_tables)
+        other_future = pool.submit(_worker_other, latest.git, prev_git)
         raw_chs, raw_en, manual_chs, manual_en = _load_latest_textmaps(latest)
         latest_excel = ex.extract_excel_tables(
             latest.primary,
@@ -403,6 +444,8 @@ def _extract_raw_pair_parallel(
         )
         latest_talks: list[dm.RawTalk] = []
         prev_talks: list[dm.RawTalk] = []
+        latest_inactive_ids: set[int] = set()
+        latest_inactive_paths: set[str] = set()
         for future in shard_futures:
             shard_payload = decode_msgpack(future.result(), _TalkShardPayload)
             latest_talks.extend(shard_payload.latest_talks)
@@ -410,6 +453,8 @@ def _extract_raw_pair_parallel(
                 shard_payload.latest_talks[idx] for idx in shard_payload.prev_reuse_idxs
             )
             prev_talks.extend(shard_payload.prev_talks)
+            latest_inactive_ids.update(shard_payload.latest_inactive_ids)
+            latest_inactive_paths.update(shard_payload.latest_inactive_paths)
         other_payload = decode_msgpack(other_future.result(), _OtherPayload)
     except BaseException:
         failed = True
@@ -418,8 +463,14 @@ def _extract_raw_pair_parallel(
         pool.shutdown(wait=not failed, cancel_futures=failed)
 
     raw_latest = ex.assemble_raw_dialogue_snapshot(
-        latest.version_label, latest_excel, tuple(latest_talks), other_payload.latest_other
+        latest.version_label,
+        latest_excel,
+        tuple(latest_talks),
+        other_payload.latest_other,
+        inactive_talk_ids=latest_inactive_ids,
+        inactive_talk_paths=latest_inactive_paths,
     )
+    latest_voice_index = _voice_entries_to_index(other_payload.latest_voice_entries)
     raw_prev: dm.RawDialogueSnapshot | None = None
     if previous is not None:
         assert other_payload.prev_excel is not None and other_payload.prev_other is not None
@@ -455,7 +506,7 @@ def _extract_raw_pair_parallel(
                 cutscenes=prev_cutscenes,
             ),
         )
-    return raw_latest, raw_prev, raw_chs, raw_en, manual_chs, manual_en
+    return raw_latest, raw_prev, raw_chs, raw_en, manual_chs, manual_en, latest_voice_index
 
 
 def _prev_valid_hashes(
@@ -500,8 +551,6 @@ def _extract_raw_pair(
     previous: _Side | None,
     workers: int,
     blob_cache: ex.DialogueBlobCache,
-    *,
-    prev_include_speaker_tables: bool = False,
 ) -> tuple[
     dm.RawDialogueSnapshot,
     dm.RawDialogueSnapshot | None,
@@ -509,6 +558,7 @@ def _extract_raw_pair(
     Mapping[str, str],
     dict[str, str],
     dict[str, str],
+    dv.VoiceIndex,
 ]:
     can_parallel = (
         workers > 1
@@ -518,12 +568,7 @@ def _extract_raw_pair(
         >= _MIN_PARALLEL_TALKS
     )
     if can_parallel:
-        return _extract_raw_pair_parallel(
-            latest,
-            previous,
-            workers,
-            prev_include_speaker_tables=prev_include_speaker_tables,
-        )
+        return _extract_raw_pair_parallel(latest, previous, workers)
 
     def _extract_side(side: _Side, include_speaker_tables: bool) -> dm.RawDialogueSnapshot:
         return ex.extract_raw_dialogue_snapshot(
@@ -536,27 +581,12 @@ def _extract_raw_pair(
         )
 
     raw_latest = _extract_side(latest, True)
+    latest_voice_index = dv.extract_voice_index(
+        latest.dialogue, latest.field_mapping, blob_cache=blob_cache
+    )
     raw_chs, raw_en, manual_chs, manual_en = _load_latest_textmaps(latest)
-    raw_prev = (
-        _extract_side(previous, prev_include_speaker_tables) if previous is not None else None
-    )
-    return raw_latest, raw_prev, raw_chs, raw_en, manual_chs, manual_en
-
-
-def _prev_beta_textmap_state(
-    previous: _Side,
-    raw_merged_prev: dm.RawDialogueSnapshot,
-    substitutions: SubstitutionTable | None,
-) -> tuple[set[int], dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
-    prev_chs, prev_en, manual_chs, manual_en = _load_latest_textmaps(previous)
-    metadata_keys = [str(text_hash) for text_hash in _collect_metadata_hashes(raw_merged_prev)]
-    filtered_chs = {key: val for key in metadata_keys if (val := prev_chs.get(key)) is not None}
-    filtered_en = {key: val for key in metadata_keys if (val := prev_en.get(key)) is not None}
-    valid_hashes, _ = _partition_hashes(
-        raw_merged_prev, prev_chs, prev_en, manual_chs, manual_en, substitutions
-    )
-    del prev_chs, prev_en
-    return valid_hashes, filtered_chs, filtered_en, manual_chs, manual_en
+    raw_prev = _extract_side(previous, False) if previous is not None else None
+    return raw_latest, raw_prev, raw_chs, raw_en, manual_chs, manual_en, latest_voice_index
 
 
 def _build_channel_extraction_state(
@@ -568,6 +598,7 @@ def _build_channel_extraction_state(
     manual_en: dict[str, str],
     prev_baseline: dm.DialogueBaselineSnapshot | None,
     beta_provenance: dm.BetaProvenance | None,
+    voice_entries: tuple[dm.DialogueVoiceEntry, ...],
     options: _StageOptions,
     need_valid_hashes: bool = False,
 ) -> tuple[dm.DialogueExtractionState, set[int]]:
@@ -596,6 +627,7 @@ def _build_channel_extraction_state(
             substitutions=options.substitutions,
             previous_baseline=prev_baseline,
             beta_provenance=beta_provenance,
+            voice_entries=voice_entries,
         )
     return (
         dm.DialogueExtractionState(
@@ -606,6 +638,7 @@ def _build_channel_extraction_state(
             manual_textmap_en=manual_en,
             previous_baseline=prev_baseline,
             beta_provenance=beta_provenance,
+            voice_entries=voice_entries,
             prebuilt_result=prebuilt,
             preassembled_missing_keys=missing_keys,
         ),
@@ -618,8 +651,6 @@ def _extract_all_stages_impl(
     rel_latest: _Side | None,
     rel_previous: _Side | None,
     beta_latest: _Side | None,
-    beta_previous: _Side | None,
-    beta_previous_is_rel_latest: bool,
     options: _StageOptions,
 ) -> dict[Channel, dm.DialogueExtractionState]:
     if options.max_workers is not None and options.max_workers < 1:
@@ -633,11 +664,18 @@ def _extract_all_stages_impl(
     stages: dict[Channel, dm.DialogueExtractionState] = {}
     rel_raw_latest: dm.RawDialogueSnapshot | None = None
     latest_rel_baseline: dm.DialogueBaselineSnapshot | None = None
+    rel_voice_index: dv.VoiceIndex = {}
 
     if rel_latest is not None:
-        rel_raw_latest, rel_raw_prev, raw_chs, raw_en, manual_chs, manual_en = _extract_raw_pair(
-            rel_latest, rel_previous, workers, blob_cache
-        )
+        (
+            rel_raw_latest,
+            rel_raw_prev,
+            raw_chs,
+            raw_en,
+            manual_chs,
+            manual_en,
+            rel_voice_index,
+        ) = _extract_raw_pair(rel_latest, rel_previous, workers, blob_cache)
         rel_prev_baseline: dm.DialogueBaselineSnapshot | None = None
         if rel_previous is not None and rel_raw_prev is not None:
             rel_prev_baseline = dl.build_dialogue_baseline(
@@ -647,7 +685,7 @@ def _extract_all_stages_impl(
                 ),
             )
         del rel_raw_prev
-        need_rel_valid = beta_latest is not None and beta_previous_is_rel_latest
+        need_rel_valid = beta_latest is not None
         rel_state, rel_valid_hashes = _build_channel_extraction_state(
             rel_raw_latest,
             raw_chs=raw_chs,
@@ -656,6 +694,7 @@ def _extract_all_stages_impl(
             manual_en=manual_en,
             prev_baseline=rel_prev_baseline,
             beta_provenance=None,
+            voice_entries=_voice_index_to_entries(rel_voice_index),
             options=options,
             need_valid_hashes=need_rel_valid,
         )
@@ -668,47 +707,27 @@ def _extract_all_stages_impl(
         del rel_valid_hashes
 
     if beta_latest is not None:
-        beta_raw_unmerged, beta_prev_unmerged, raw_chs, raw_en, manual_chs, manual_en = (
-            _extract_raw_pair(
-                beta_latest,
-                beta_previous,
-                workers,
-                blob_cache,
-                prev_include_speaker_tables=True,
-            )
-        )
+        (
+            beta_raw_unmerged,
+            _,
+            raw_chs,
+            raw_en,
+            manual_chs,
+            manual_en,
+            beta_voice_index,
+        ) = _extract_raw_pair(beta_latest, None, workers, blob_cache)
         merged_latest = dl.merge_rel_and_beta_raw_dialogue(rel_raw_latest, beta_raw_unmerged)
         del beta_raw_unmerged
-        beta_prev_baseline: dm.DialogueBaselineSnapshot | None = None
-        if beta_previous_is_rel_latest and latest_rel_baseline is not None:
-            beta_prev_baseline = latest_rel_baseline
-        elif beta_previous is not None and beta_prev_unmerged is not None:
-            merged_prev = dl.merge_rel_and_beta_raw_dialogue(rel_raw_latest, beta_prev_unmerged)
-            del beta_prev_unmerged
-            prev_valid, prev_chs, prev_en, prev_man_chs, prev_man_en = _prev_beta_textmap_state(
-                beta_previous, merged_prev.raw, options.substitutions
-            )
-            beta_prev_baseline = dl.build_dialogue_baseline(
-                merged_prev.raw,
-                valid_text_hashes=prev_valid,
-                beta_provenance=merged_prev.provenance,
-                raw_textmap_chs=prev_chs,
-                raw_textmap_en=prev_en,
-                manual_textmap_chs=prev_man_chs,
-                manual_textmap_en=prev_man_en,
-                substitutions=options.substitutions,
-            )
-            del merged_prev, prev_valid, prev_chs, prev_en, prev_man_chs, prev_man_en
-        else:
-            del beta_prev_unmerged
+        merged_voice_index = dv.merge_voice_indexes(rel_voice_index, beta_voice_index)
         beta_state, _ = _build_channel_extraction_state(
             merged_latest.raw,
             raw_chs=raw_chs,
             raw_en=raw_en,
             manual_chs=manual_chs,
             manual_en=manual_en,
-            prev_baseline=beta_prev_baseline,
+            prev_baseline=latest_rel_baseline,
             beta_provenance=merged_latest.provenance,
+            voice_entries=_voice_index_to_entries(merged_voice_index),
             options=options,
         )
         del raw_chs, raw_en
@@ -748,17 +767,6 @@ def _side_from_spec(
     return _Side(primary, dialogue, spec.version_label, field_mapping, git)
 
 
-def _resolve_beta_previous_dialogue_snapshot(
-    timeline: tl.SnapshotTimeline, *, rel_has_dialogue: bool
-) -> tuple[tl.Snapshot | None, bool]:
-    for prev_beta in reversed(timeline.beta_snapshots[:-1]):
-        if snapshot_has_dialogue_sources(prev_beta):
-            return prev_beta, False
-    if rel_has_dialogue:
-        return None, True
-    return None, False
-
-
 def resolve_dialogue_channel_specs(
     timeline: tl.SnapshotTimeline,
 ) -> dm.MultiChannelDialogueSpecs:
@@ -779,20 +787,10 @@ def resolve_dialogue_channel_specs(
         if beta_has_dlg and timeline.latest_beta is not None
         else None
     )
-    beta_previous: dm.DialogueSnapshotSpec | None = None
-    beta_previous_is_rel_latest = False
-    if beta_has_dlg:
-        prev_beta_snap, beta_previous_is_rel_latest = _resolve_beta_previous_dialogue_snapshot(
-            timeline, rel_has_dialogue=rel_has_dlg
-        )
-        if prev_beta_snap is not None:
-            beta_previous = snapshot_to_dialogue_spec(prev_beta_snap)
     return dm.MultiChannelDialogueSpecs(
         rel_latest=rel_latest,
         rel_previous=rel_previous,
         beta_latest=beta_latest,
-        beta_previous=beta_previous,
-        beta_previous_is_rel_latest=beta_previous_is_rel_latest,
     )
 
 
@@ -822,20 +820,10 @@ def extract_all_dialogue_stages(
         if beta_has_dlg and timeline.latest_beta is not None
         else None
     )
-    beta_previous: _Side | None = None
-    beta_previous_is_rel_latest = False
-    if beta_has_dlg:
-        prev_beta_snap, beta_previous_is_rel_latest = _resolve_beta_previous_dialogue_snapshot(
-            timeline, rel_has_dialogue=rel_has_dlg
-        )
-        if prev_beta_snap is not None:
-            beta_previous = _side_from_snapshot(prev_beta_snap, schemas)
     return _extract_all_stages_impl(
         rel_latest=rel_latest,
         rel_previous=rel_previous,
         beta_latest=beta_latest,
-        beta_previous=beta_previous,
-        beta_previous_is_rel_latest=beta_previous_is_rel_latest,
         options=options,
     )
 
@@ -866,12 +854,6 @@ def extract_all_dialogue_stages_from_specs(
                 if specs.beta_latest is not None
                 else None
             ),
-            beta_previous=(
-                _side_from_spec(specs.beta_previous, schemas, sessions)
-                if specs.beta_previous is not None
-                else None
-            ),
-            beta_previous_is_rel_latest=specs.beta_previous_is_rel_latest,
             options=options,
         )
 
@@ -891,8 +873,6 @@ def extract_dialogue_stage(
             _side_from_snapshot(timeline.previous_rel, schemas) if timeline.previous_rel else None
         ),
         beta_latest=None,
-        beta_previous=None,
-        beta_previous_is_rel_latest=False,
         options=options,
     )["REL"]
 
@@ -924,12 +904,15 @@ def assemble_dialogue_stage(
     substitutions: SubstitutionTable,
     textmap_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
     subtitle_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
+    baseline_textmap_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
     latest_rel_textmap_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
     latest_rel_subtitle_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
     doc_id_by_key_chs: Mapping[str, int] | None = None,
     doc_id_by_key_en: Mapping[str, int] | None = None,
     subtitle_doc_id_by_key_chs: Mapping[str, int] | None = None,
     subtitle_doc_id_by_key_en: Mapping[str, int] | None = None,
+    baseline_doc_id_by_key_chs: Mapping[str, int] | None = None,
+    baseline_doc_id_by_key_en: Mapping[str, int] | None = None,
 ) -> dm.DialogueBuildResult:
     doc_chs, doc_en = _resolve_doc_ids(
         textmap_doc_ids=textmap_doc_ids,
@@ -947,6 +930,16 @@ def assemble_dialogue_stage(
     else:
         sub_chs = subtitle_doc_id_by_key_chs or {}
         sub_en = subtitle_doc_id_by_key_en or {}
+    base_chs = (
+        baseline_doc_id_by_key_chs
+        if baseline_doc_id_by_key_chs is not None
+        else (baseline_textmap_doc_ids["CHS"] if baseline_textmap_doc_ids is not None else None)
+    )
+    base_en = (
+        baseline_doc_id_by_key_en
+        if baseline_doc_id_by_key_en is not None
+        else (baseline_textmap_doc_ids["EN"] if baseline_textmap_doc_ids is not None else None)
+    )
     prev_baseline = state.previous_baseline
 
     if state.prebuilt_result is not None:
@@ -958,6 +951,8 @@ def assemble_dialogue_stage(
             subtitle_doc_id_by_key_chs=sub_chs,
             subtitle_doc_id_by_key_en=sub_en,
             previous_baseline=prev_baseline,
+            baseline_doc_id_by_key_chs=base_chs,
+            baseline_doc_id_by_key_en=base_en,
         )
         if patched is not None:
             return patched
@@ -974,7 +969,10 @@ def assemble_dialogue_stage(
         manual_textmap_en=state.manual_textmap_en,
         substitutions=substitutions,
         previous_baseline=prev_baseline,
+        baseline_doc_id_by_key_chs=base_chs,
+        baseline_doc_id_by_key_en=base_en,
         beta_provenance=state.beta_provenance,
+        voice_entries=state.voice_entries,
     )
 
 
@@ -985,6 +983,7 @@ def run_all_dialogue_pipelines(
     substitutions: SubstitutionTable,
     textmap_doc_ids_by_channel: Mapping[Channel, Mapping[Locale, Mapping[str, int]]],
     subtitle_doc_ids_by_channel: Mapping[Channel, Mapping[Locale, Mapping[str, int]]] | None = None,
+    previous_rel_textmap_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
     max_workers: int | None = None,
 ) -> dict[Channel, dm.DialogueBuildResult]:
     stages = extract_all_dialogue_stages(
@@ -1002,11 +1001,17 @@ def run_all_dialogue_pipelines(
             if subtitle_doc_ids_by_channel is not None
             else None
         )
+        baseline_tm_doc_ids = (
+            previous_rel_textmap_doc_ids
+            if channel == "REL"
+            else textmap_doc_ids_by_channel.get("REL")
+        )
         results[channel] = assemble_dialogue_stage(
             state,
             substitutions=substitutions,
             textmap_doc_ids=tm_doc_ids,
             subtitle_doc_ids=sub_doc_ids,
+            baseline_textmap_doc_ids=baseline_tm_doc_ids,
         )
     return results
 
@@ -1018,6 +1023,7 @@ def run_dialogue_pipeline(
     substitutions: SubstitutionTable,
     latest_rel_textmap_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
     latest_rel_subtitle_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
+    previous_rel_textmap_doc_ids: Mapping[Locale, Mapping[str, int]] | None = None,
     doc_id_by_key_chs: Mapping[str, int] | None = None,
     doc_id_by_key_en: Mapping[str, int] | None = None,
     subtitle_doc_id_by_key_chs: Mapping[str, int] | None = None,
@@ -1041,6 +1047,7 @@ def run_dialogue_pipeline(
         state,
         substitutions=substitutions,
         latest_rel_subtitle_doc_ids=latest_rel_subtitle_doc_ids,
+        baseline_textmap_doc_ids=previous_rel_textmap_doc_ids,
         doc_id_by_key_chs=doc_chs,
         doc_id_by_key_en=doc_en,
         subtitle_doc_id_by_key_chs=subtitle_doc_id_by_key_chs,

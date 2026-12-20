@@ -737,7 +737,8 @@ def test_dialogue_chapter_families_orphan_coop_and_subquest_dedup(
     expected_link = dm.ActivityLinkRecord(activity_id=5001, target_kind="quest", target_id="600")
     assert expected_link in built.activity_links
     q600 = next(it for it in built.changelog_collections if it.collection_id == "quest:600")
-    assert q600.is_new_collection is True and q600.new_line_count == 1
+    assert q600.is_new_collection is True and q600.new_line_count_chs == 1
+    assert q600.new_line_count_en == 1
     no_base = _assemble_snapshot(raw_cur, keys, textmap)
     assert no_base.previous_version is None and no_base.changelog_collections == []
 
@@ -954,14 +955,14 @@ def test_dialogue_changelog_shares_dialog_namespace_across_talk_and_quest_dialog
         bounded_collection_ids=frozenset({"quest:19182"}),
         line_keys=frozenset({("quest_dialog", 191822301)}),
     )
-    cl_colls, _, new_line_ids = compute_dialogue_changelog(
+    cl_lines, cl_colls, _ = compute_dialogue_changelog(
         collections=collections,
         conversations=conversations,
         dialogue_lines=lines,
         baseline=baseline,
     )
-    assert [(c.collection_id, c.new_line_count) for c in cl_colls] == [("reminder", 1)]
-    assert new_line_ids == (3,)
+    assert [(c.collection_id, c.new_line_count_chs) for c in cl_colls] == [("reminder", 1)]
+    assert [ln.line_id for ln in cl_lines] == [3]
 
 
 def test_async_dialogue_worker_path_parity(
@@ -1556,47 +1557,136 @@ def test_dialogue_changelog_modifications_ordering_and_locale_filtering(tmp_path
         conversations=conversations,
         dialogue_lines=dialogue_lines,
         collection_speaker_counts=[],
+        changelog_lines=[
+            dm.DialogueChangelogLineRecord(
+                line_id=1, change_kind_chs="added", change_kind_en="added"
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=8, change_kind_chs="added", change_kind_en="added"
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=2, change_kind_chs="added", change_kind_en="added"
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=10, change_kind_chs="modified", old_doc_id_chs=2
+            ),
+            dm.DialogueChangelogLineRecord(line_id=3, change_kind_chs="modified", old_doc_id_chs=2),
+            dm.DialogueChangelogLineRecord(
+                line_id=4, change_kind_chs="added", change_kind_en="added"
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=5,
+                change_kind_chs="modified",
+                change_kind_en="modified",
+                old_doc_id_chs=7,
+                old_doc_id_en=9,
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=7, change_kind_chs="added", change_kind_en="added"
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=9,
+                change_kind_chs="modified",
+                change_kind_en="modified",
+                old_doc_id_chs=7,
+                old_doc_id_en=9,
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=6, change_kind_chs="added", change_kind_en="added"
+            ),
+        ],
         changelog_collections=[
             dm.DialogueChangelogCollectionRecord(
-                collection_id="quest:10", is_new_collection=True, new_line_count=1
+                collection_id="quest:10",
+                is_new_collection=True,
+                new_line_count_chs=1,
+                new_line_count_en=1,
             ),
             dm.DialogueChangelogCollectionRecord(
-                collection_id="quest:15", is_new_collection=False, new_line_count=1
+                collection_id="quest:15",
+                is_new_collection=False,
+                new_line_count_chs=1,
+                new_line_count_en=1,
             ),
             dm.DialogueChangelogCollectionRecord(
-                collection_id="quest:20", is_new_collection=False, new_line_count=1
+                collection_id="quest:20",
+                is_new_collection=False,
+                new_line_count_chs=1,
+                new_line_count_en=1,
+                modified_line_count_chs=1,
             ),
             dm.DialogueChangelogCollectionRecord(
-                collection_id="reminder", is_new_collection=False, new_line_count=1
+                collection_id="quest:30",
+                is_new_collection=False,
+                modified_line_count_chs=1,
             ),
             dm.DialogueChangelogCollectionRecord(
-                collection_id="talk_type:FREE", is_new_collection=False, new_line_count=2
+                collection_id="reminder",
+                is_new_collection=False,
+                new_line_count_chs=1,
+                new_line_count_en=1,
+            ),
+            dm.DialogueChangelogCollectionRecord(
+                collection_id="talk_type:FREE",
+                is_new_collection=False,
+                new_line_count_chs=2,
+                new_line_count_en=2,
+                modified_line_count_chs=2,
+                modified_line_count_en=2,
             ),
         ],
         changelog_speakers=[
             dm.DialogueChangelogSpeakerRecord(
                 collection_id="quest:10",
                 speaker_id=2,
-                new_line_count=1,
+                new_line_count_chs=1,
+                new_line_count_en=1,
                 override_variants=(bm.SpeakerVariantCount(speaker_id=3, line_count=1),),
             ),
             dm.DialogueChangelogSpeakerRecord(
-                collection_id="quest:15", speaker_id=2, new_line_count=1
+                collection_id="quest:15",
+                speaker_id=2,
+                new_line_count_chs=1,
+                new_line_count_en=1,
             ),
             dm.DialogueChangelogSpeakerRecord(
-                collection_id="quest:20", speaker_id=2, new_line_count=1
+                collection_id="quest:20",
+                speaker_id=2,
+                new_line_count_chs=1,
+                new_line_count_en=1,
             ),
             dm.DialogueChangelogSpeakerRecord(
-                collection_id="reminder", speaker_id=2, new_line_count=1
+                collection_id="quest:30",
+                speaker_id=1,
+                modified_line_count_chs=1,
             ),
             dm.DialogueChangelogSpeakerRecord(
-                collection_id="talk_type:FREE", speaker_id=2, new_line_count=1
+                collection_id="reminder",
+                speaker_id=2,
+                new_line_count_chs=1,
+                new_line_count_en=1,
             ),
             dm.DialogueChangelogSpeakerRecord(
-                collection_id="talk_type:FREE", speaker_id=4, new_line_count=1
+                collection_id="talk_type:FREE",
+                speaker_id=1,
+                modified_line_count_chs=1,
+                modified_line_count_en=1,
+            ),
+            dm.DialogueChangelogSpeakerRecord(
+                collection_id="talk_type:FREE",
+                speaker_id=2,
+                new_line_count_chs=1,
+                new_line_count_en=1,
+            ),
+            dm.DialogueChangelogSpeakerRecord(
+                collection_id="talk_type:FREE",
+                speaker_id=4,
+                new_line_count_chs=1,
+                new_line_count_en=1,
+                modified_line_count_chs=1,
+                modified_line_count_en=1,
             ),
         ],
-        changelog_new_line_ids=(1, 2, 4, 6, 7, 8),
     )
     out = tmp_path / "mod_order_bundle"
     build_bundle_from_pipeline_result(
@@ -1758,14 +1848,16 @@ def _batched_dialogue_bundle(tmp_path_factory: pytest.TempPathFactory) -> tuple[
     q2001 = _row_dict(quest_keys, 2001, "quest:2001", "AQ", "主线任务", "Archon Quest")
     q10002 = _row_dict(quest_keys, 10002, "quest:10002", "WQ", "任务B", "Quest B", activity_id=5001)
     spk_count_keys = ("collection_id", "speaker_id", "line_count")
-    cl_coll_keys = ("collection_id", "is_new_collection", "new_line_count")
-    cl_spk_keys = ("collection_id", "speaker_id", "new_line_count")
+    cl_coll_keys = ("collection_id", "is_new_collection", "new_line_count_chs", "new_line_count_en")
+    cl_spk_keys = ("collection_id", "speaker_id", "new_line_count_chs", "new_line_count_en")
     coll_spk_counts = [
         _row_dict(spk_count_keys, f"{anec_kind}:{i}", sid, 1) for i in id_range for sid in (1, 2)
     ]
-    changelog_collections = [_row_dict(cl_coll_keys, f"{anec_kind}:{i}", True, 2) for i in id_range]
+    changelog_collections = [
+        _row_dict(cl_coll_keys, f"{anec_kind}:{i}", True, 2, 2) for i in id_range
+    ]
     changelog_speakers = [
-        _row_dict(cl_spk_keys, f"{anec_kind}:{i}", sid, 1) for i in id_range for sid in (1, 2)
+        _row_dict(cl_spk_keys, f"{anec_kind}:{i}", sid, 1, 1) for i in id_range for sid in (1, 2)
     ]
     activity_links = [
         {"activity_id": 5001, "target_kind": kind, "target_id": tid} for kind, tid in raw_links
@@ -3356,14 +3448,16 @@ def test_dialogue_polish_dag_grouping_tags_and_first_seen(tmp_path: Path) -> Non
                 {
                     "collection_id": "quest:501",
                     "is_new_collection": False,
-                    "new_line_count": 0,
+                    "new_line_count_chs": 0,
+                    "new_line_count_en": 0,
                     "modified_line_count_chs": 0,
                     "modified_line_count_en": 2,
                 },
                 {
                     "collection_id": "quest:503",
                     "is_new_collection": True,
-                    "new_line_count": 1,
+                    "new_line_count_chs": 1,
+                    "new_line_count_en": 1,
                     "modified_line_count_chs": 0,
                     "modified_line_count_en": 0,
                 },
@@ -3372,14 +3466,16 @@ def test_dialogue_polish_dag_grouping_tags_and_first_seen(tmp_path: Path) -> Non
                 {
                     "collection_id": "quest:501",
                     "speaker_id": 1,
-                    "new_line_count": 0,
+                    "new_line_count_chs": 0,
+                    "new_line_count_en": 0,
                     "modified_line_count_chs": 0,
                     "modified_line_count_en": 2,
                 },
                 {
                     "collection_id": "quest:503",
                     "speaker_id": 2,
-                    "new_line_count": 1,
+                    "new_line_count_chs": 1,
+                    "new_line_count_en": 1,
                     "modified_line_count_chs": 0,
                     "modified_line_count_en": 0,
                 },

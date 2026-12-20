@@ -12,6 +12,7 @@ DEFAULT_QUERY_LIMITS = QueryLimits()
 
 _INT_LIST_DECODER = msgspec.json.Decoder(list[int])
 _CHANGE_KINDS: tuple[ct.ChangeKind, ...] = ("added", "modified")
+_DIALOGUE_CHANGE_FILTERS: tuple[ct.DialogueChangeFilter, ...] = ("all", "changed", "new")
 _EXCEL_CHANGE_KINDS: tuple[ct.ExcelChangeKind, ...] = ("added", "modified", "removed")
 _CHANGELOG_FILTERS: tuple[ct.ChangelogFilter, ...] = ("added", "modified", "all")
 _FIRST_SEEN_KINDS: tuple[ct.FirstSeenKind, ...] = ("value", "pair")
@@ -99,6 +100,10 @@ def validate_changelog_filter(value: object) -> ct.ChangelogFilter:
 
 def validate_change_kind(value: object) -> ct.ChangeKind:
     return _validate_enum(value, _CHANGE_KINDS, name="change_kind")
+
+
+def validate_dialogue_change_filter(value: object) -> ct.DialogueChangeFilter:
+    return _validate_enum(value, _DIALOGUE_CHANGE_FILTERS, name="change_filter")
 
 
 def validate_excel_change_kind(value: object) -> ct.ExcelChangeKind:

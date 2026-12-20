@@ -35,7 +35,10 @@ _BINOUTPUT_GROUP_DIRS: dict[str, tuple[str, int]] = {
     schema_models.BINOUTPUT_ACTIVITY_GROUP: ("BinOutput/Talk/ActivityGroup", 3),
     schema_models.BINOUTPUT_GADGET_GROUP: ("BinOutput/Talk/GadgetGroup", 3),
     schema_models.BINOUTPUT_STORYBOARD_GROUP: ("BinOutput/Talk/StoryboardGroup", 3),
+    schema_models.BINOUTPUT_VOICE_ITEMS_GROUP: ("BinOutput/Voice/Items", 3),
 }
+
+_VOICE_TRIGGERS: frozenset[str] = frozenset({"Dialog", "DungeonReminder"})
 
 _ACTIVE_DOC_RULES: dict[str, tuple[str | None, str, bool]] = {
     schema_models.BINOUTPUT_TALK_GROUP: ("talkId", "dialogList", True),
@@ -226,6 +229,18 @@ def is_active_binoutput_doc(
             return False
         normal_val = doc.get(normal_key)
         return isinstance(normal_val, dict) and isinstance(normal_val.get(vc_key), dict)
+    if source_group == schema_models.BINOUTPUT_VOICE_ITEMS_GROUP:
+        trig_key = field_map.get("gameTrigger")
+        arg_key = field_map.get("gameTriggerArgs")
+        src_key = field_map.get("sourceNames")
+        if not trig_key or not arg_key or not src_key:
+            return False
+        if doc.get(trig_key) not in _VOICE_TRIGGERS:
+            return False
+        if not is_strict_int(arg_val := doc.get(arg_key)) or arg_val <= 0:
+            return False
+        src_val = doc.get(src_key)
+        return is_strict_dict_list(src_val) and bool(src_val)
     if (rule := _ACTIVE_DOC_RULES.get(source_group)) is None:
         return True
     int_field, list_field, require_non_empty = rule
@@ -608,15 +623,22 @@ class SnapshotDataCache:
         )
         assert self._dialogue_reader is not None
         docs: list[tuple[str, dict[str, object]]] = []
+        is_voice_items = source_group == schema_models.BINOUTPUT_VOICE_ITEMS_GROUP
         for path, raw in zip(
             selected_files,
             read_bytes_batch(self._dialogue_reader, selected_files),
             strict=True,
         ):
             try:
-                docs.append((path, _DOC_DECODER.decode(raw.removeprefix(UTF8_BOM_BYTES))))
+                decoded = _DOC_DECODER.decode(raw.removeprefix(UTF8_BOM_BYTES))
             except msgspec.DecodeError:
                 continue
+            if is_voice_items:
+                for entry in decoded.values():
+                    if isinstance(entry, dict):
+                        docs.append((path, entry))
+            else:
+                docs.append((path, decoded))
         if not docs:
             raise schema_models.SchemaError(
                 f"No valid JSON object files decoded for BinOutput group {source_group!r}"

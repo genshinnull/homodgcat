@@ -14,6 +14,8 @@ _TALK_TYPES: frozenset[str] = frozenset(
 _ANECDOTE_COND_TYPE = "QUEST_COND_ANECDOTE_STATE_EQUALS"
 _CODEX_GENDER_ITEM_TYPE = "SingleDialogGender"
 _CODEX_SPEAKER_TEXT_TYPES: frozenset[str] = frozenset({"SpeakerPlayer", "SpeakerKnown"})
+_VOICE_TRIGGERS: frozenset[str] = frozenset({"Dialog", "DungeonReminder"})
+_VOICE_GENDERS: frozenset[int] = frozenset({0, 1, 2})
 
 
 def _dominant_npc_list_cands(
@@ -76,7 +78,7 @@ def _resolve_dialog_list_fields(
     *,
     title_mode: Literal["required", "optional", "skip"],
     optional_option_icon: bool,
-) -> None:
+) -> set[int]:
     role_cands, role_by_key = dialog_scope.find_nested_by_prefix("dict", "TALK_ROLE_")
     role_scope = dialog_scope.nested(
         dialog_scope.resolve("dialogList.talkRole", role_cands, "TALK_ROLE_* dict"),
@@ -115,9 +117,10 @@ def _resolve_dialog_list_fields(
             )
         ] or dialog_id_cands
     raw_dialog_id = dialog_scope.resolve("dialogList.id", dialog_id_cands, "dialog node ID")
+    dialog_ids = helpers.collect_int_ids(dialog_scope.rows, raw_dialog_id, positive_only=True)
     dialog_scope.fk(
         "dialogList.nextDialogs",
-        helpers.collect_int_ids(dialog_scope.rows, raw_dialog_id, positive_only=True),
+        dialog_ids,
         is_list=True,
         min_rate=0.50,
     )
@@ -144,6 +147,7 @@ def _resolve_dialog_list_fields(
             dialog_scope.resolve(
                 "dialogList.talkTitleTextMapHash", title_cands, "speaker title TextMap hash"
             )
+    return dialog_ids
 
 
 def _classify_quest_containers(
@@ -218,6 +222,142 @@ def _select_quest_docs_cluster(
             quest_scope, quest_ids
         )
     return quest_scope, dom_subquest_key, subquest_cands, talks_cands, dialog_cands, nested_by_key
+
+
+def _has_wem_dict_list(val: object) -> bool:
+    if not helpers.is_strict_dict_list(val) or not val:
+        return False
+    return any(
+        isinstance(field_val, str) and field_val.lower().endswith(".wem")
+        for item in val
+        for field_val in item.values()
+    )
+
+
+def _resolve_voice_items_schema(env: ResolverEnv, *, voice_target_ids: set[int]) -> None:
+    raw_entries = [
+        doc for _, doc in env.cache.binoutput_group_docs(schema_models.BINOUTPUT_VOICE_ITEMS_GROUP)
+    ]
+    clusters: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for entry in raw_entries:
+        trig_key = next(
+            (key for key, val in entry.items() if isinstance(val, str) and val in _VOICE_TRIGGERS),
+            None,
+        )
+        if trig_key is None:
+            continue
+        sources_key = next(
+            (key for key, val in entry.items() if _has_wem_dict_list(val)),
+            None,
+        )
+        if sources_key is None:
+            continue
+        clusters.setdefault((trig_key, sources_key), []).append(entry)
+    if not clusters:
+        return
+
+    dom_pair = min(clusters, key=lambda pair: (-len(clusters[pair]), pair))
+    voice_docs = clusters[dom_pair]
+    voice_scope = env.scope(schema_models.BINOUTPUT_VOICE_ITEMS_GROUP, voice_docs)
+
+    trig_cands = [
+        key
+        for key in voice_scope.profile.keys_of_kind("str")
+        if any(row.get(key) in _VOICE_TRIGGERS for row in voice_scope.rows)
+    ]
+    voice_scope.resolve("gameTrigger", trig_cands, "Dialog/DungeonReminder trigger enum")
+
+    sources_cands = [
+        key
+        for key in voice_scope.profile.keys_of_kind("dict_list")
+        if any(
+            isinstance(field_val, str) and field_val.lower().endswith(".wem")
+            for item in helpers.extract_nested_rows(voice_scope.rows, [key])
+            for field_val in item.values()
+        )
+    ]
+    raw_sources = voice_scope.resolve("sourceNames", sources_cands, ".wem sourceNames container")
+
+    arg_cands = voice_scope.pos_int_cands(min_coverage=0.80)
+    if len(arg_cands) > 1 and voice_target_ids:
+        fk_scored = sorted(
+            (
+                (key, float(hits))
+                for key in arg_cands
+                if (
+                    hits := helpers.int_hit_stats(
+                        voice_scope.rows, key, voice_target_ids, strict_int=True
+                    )[1]
+                )
+                > 0
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if fk_scored:
+            arg_cands = dominant_leader(fk_scored, 2)
+    if len(arg_cands) > 1:
+        large_int_cands = [
+            key
+            for key in arg_cands
+            if any(
+                helpers.is_strict_int(val := row.get(key)) and val >= 100
+                for row in voice_scope.rows
+            )
+        ]
+        if large_int_cands:
+            arg_cands = large_int_cands
+    if len(arg_cands) > 1:
+        uniq_scored = sorted(
+            (
+                (
+                    key,
+                    float(len(helpers.collect_int_ids(voice_scope.rows, key, positive_only=True))),
+                )
+                for key in arg_cands
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        arg_cands = dominant_leader(uniq_scored, 2)
+    voice_scope.resolve("gameTriggerArgs", arg_cands, "voice dialog/reminder ID")
+
+    sources_scope = voice_scope.nested(raw_sources)
+    wem_cands = [
+        key
+        for key in sources_scope.profile.keys_of_kind("str")
+        if any(
+            isinstance(val := row.get(key), str) and val.lower().endswith(".wem")
+            for row in sources_scope.rows
+        )
+    ]
+    sources_scope.resolve("sourceNames.sourceFileName", wem_cands, ".wem sourceFileName")
+
+    avatar_cands = sources_scope.str_prefix_cands("Switch_")
+    raw_avatar = (
+        sources_scope.resolve("sourceNames.avatarName", avatar_cands, "Switch_* avatarName")
+        if avatar_cands
+        else None
+    )
+
+    gender_pool: list[tuple[str, set[int]]] = []
+    for key in sources_scope.profile.keys_of_kind("int"):
+        vals = {val for row in sources_scope.rows if helpers.is_strict_int(val := row.get(key))}
+        if vals and vals <= _VOICE_GENDERS and (vals & {1, 2}):
+            gender_pool.append((key, vals))
+    gender_cands = [key for key, vals in gender_pool if 2 in vals or 0 in vals]
+    if not gender_cands and raw_avatar is not None:
+        gender_cands = [
+            key
+            for key, _ in gender_pool
+            if any(
+                row.get(raw_avatar) == "Switch_heroine" and row.get(key) == 1
+                for row in sources_scope.rows
+            )
+            and any(row.get(key) is None for row in sources_scope.rows)
+        ]
+    if gender_cands:
+        sources_scope.resolve("sourceNames.gender", gender_cands, "Switch_hero/heroine gender int")
+
+    env.finish(voice_scope)
 
 
 def resolve_dialogue_schemas(env: ResolverEnv) -> None:
@@ -554,6 +694,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         anecdote_scope.unique_id(exclude=set(anecdote_textmap))
         _finish(anecdote_scope)
 
+    reminder_ids: set[int] = set()
     if env.cache.has_excel_table(schema_models.REMINDER_TABLE):
         reminder_scope = env.excel(schema_models.REMINDER_TABLE)
         reminder_textmap = reminder_scope.tm_cands()
@@ -602,6 +743,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         (schema_models.BINOUTPUT_TALK_GROUP, env.cfg.talk_sample_size, "required", False, True),
         (schema_models.BINOUTPUT_TALK_COOP_GROUP, None, "skip", True, False),
     )
+    dialog_node_ids: set[int] = set()
     for talk_group, max_files, title_mode, optional_icon, required_group in talk_specs:
         if not required_group and not env.cache.has_binoutput_group(talk_group):
             continue
@@ -618,10 +760,12 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
                 & _TALK_TYPES
             ]
             talk_scope.resolve("type", type_cands, "Talk type enum")
-        _resolve_dialog_list_fields(
-            talk_scope.nested(raw_dialog_list),
-            title_mode=title_mode,
-            optional_option_icon=optional_icon,
+        dialog_node_ids.update(
+            _resolve_dialog_list_fields(
+                talk_scope.nested(raw_dialog_list),
+                title_mode=title_mode,
+                optional_option_icon=optional_icon,
+            )
         )
         _finish(talk_scope, ordered=False)
 
@@ -775,10 +919,12 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
     raw_quest_dialogs = quest_bin_scope.resolve(
         "dialogList", dialog_cands, "Quest dialogList container"
     )
-    _resolve_dialog_list_fields(
-        quest_bin_scope.nested(raw_quest_dialogs, precomputed=nested_by_key),
-        title_mode="optional",
-        optional_option_icon=True,
+    dialog_node_ids.update(
+        _resolve_dialog_list_fields(
+            quest_bin_scope.nested(raw_quest_dialogs, precomputed=nested_by_key),
+            title_mode="optional",
+            optional_option_icon=True,
+        )
     )
     _finish(quest_bin_scope, ordered=False)
 
@@ -1046,3 +1192,9 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
                 "normal.videoConfig.subtitleIdOther", other_sub_cands, "Cutscene subtitleIdOther"
             )
         _finish(cutscene_scope, ordered=False)
+
+    if env.cache.has_binoutput_group(schema_models.BINOUTPUT_VOICE_ITEMS_GROUP):
+        _resolve_voice_items_schema(
+            env,
+            voice_target_ids=dialog_node_ids | talk_excel_init_dialogs | reminder_ids,
+        )

@@ -81,13 +81,23 @@
       : (patch_summary.dialogue_collections_chs ?? patch_summary.dialogue_collections),
   );
 
+  const activeFromVersion = $derived.by(() => {
+    if (active_tab === "excel") {
+      return patch_summary.excel_from_version ?? patch_summary.from_version;
+    }
+    if (active_tab === "dialogue") {
+      return patch_summary.dialogue_from_version ?? patch_summary.from_version;
+    }
+    return patch_summary.text_from_version ?? patch_summary.from_version;
+  });
+
   const windowPillText = $derived.by(() => {
-    if (patch_summary.from_version === null || patch_summary.to_version === null) {
+    if (activeFromVersion === null || patch_summary.to_version === null) {
       return null;
     }
     return formatMessage(t.changelog.windowLabel, {
       channel: t.channels[patch_summary.channel],
-      from: patch_summary.from_version,
+      from: activeFromVersion,
       to: patch_summary.to_version,
     });
   });

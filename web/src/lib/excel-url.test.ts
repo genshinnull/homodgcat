@@ -7,6 +7,7 @@ import {
   buildExcelIndexUrl,
   buildExcelRefUrl,
   parseJumpInput,
+  resolveExcelDiffFromVersion,
 } from "@/lib/excel-url";
 
 describe("excel-url", () => {
@@ -90,5 +91,18 @@ describe("excel-url", () => {
     });
     expect(parseJumpInput("L0")).toBeNull();
     expect(parseJumpInput("   ")).toBeNull();
+  });
+
+  it("resolves BETA Excel diff fallback baseline from latest_rel rather than previous_beta_base", () => {
+    const multiBetaBundle = {
+      previous_rel: "7.2",
+      latest_rel: "7.3",
+      previous_beta_base: "7.3.50",
+    };
+    expect(resolveExcelDiffFromVersion("BETA", null, multiBetaBundle)).toBe("7.3");
+    expect(resolveExcelDiffFromVersion("BETA", undefined, multiBetaBundle)).toBe("7.3");
+    expect(resolveExcelDiffFromVersion("REL", null, multiBetaBundle)).toBe("7.2");
+    expect(resolveExcelDiffFromVersion("BETA", "7.3", multiBetaBundle)).toBe("7.3");
+    expect(resolveExcelDiffFromVersion("REL", "7.1", multiBetaBundle)).toBe("7.1");
   });
 });

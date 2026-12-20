@@ -115,11 +115,6 @@ def active_schema_snapshots(
         candidates.append(timeline.previous_rel)
     candidates.append(timeline.latest_rel)
     if timeline.latest_beta is not None:
-        if helpers.snapshot_has_dialogue_sources(timeline.latest_beta):
-            for prev_beta in reversed(timeline.beta_snapshots[:-1]):
-                if helpers.snapshot_has_dialogue_sources(prev_beta):
-                    candidates.append(prev_beta)
-                    break
         candidates.append(timeline.latest_beta)
     by_label: dict[str, source_timeline.Snapshot] = {}
     for snapshot in candidates:

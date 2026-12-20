@@ -1,6 +1,5 @@
 <script lang="ts">
   import { Link, router } from "@inertiajs/svelte";
-  import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import X from "@lucide/svelte/icons/x";
 
@@ -14,7 +13,7 @@
   import { matchesExcelFilenameQuery, splitExcelFilename } from "@/lib/excel-format.ts";
   import { buildExcelChangelogUrl, buildExcelDiffUrl, buildExcelFileUrl } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import { buildTextSearchUrl, createDefaultSearchState, type Locale } from "@/lib/search-url.ts";
+  import type { Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   type ChangelogSortKey = "total" | "modified" | "alpha";
@@ -95,18 +94,6 @@
       return;
     }
     router.get(buildExcelChangelogUrl({ channel: queryState.channel, locale: nextLocale }));
-  }
-
-  function buildTextChangelogHref(filename: string): string {
-    return buildTextSearchUrl(
-      createDefaultSearchState({
-        channel: queryState.channel,
-        locale: queryState.locale,
-        changelog: "all",
-        excel_filename: filename,
-      }),
-      { changelogMode: true },
-    );
   }
 </script>
 
@@ -221,14 +208,6 @@
                     class="inline-flex h-7 items-center rounded-md border border-border-subtle bg-card px-2 text-muted-foreground transition-colors hover:border-primary/50 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                   >
                     {t.excel.changelog.browseFile}
-                  </Link>
-                  <Link
-                    href={buildTextChangelogHref(entry.filename)}
-                    prefetch
-                    class="inline-flex h-7 items-center gap-0.5 rounded-md border border-border-subtle bg-card px-2 text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                  >
-                    <span>{t.excel.changelog.textChangelogLink}</span>
-                    <ArrowUpRight class="size-3" aria-hidden="true" />
                   </Link>
                 </div>
               </td>

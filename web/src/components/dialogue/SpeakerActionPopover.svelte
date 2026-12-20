@@ -15,7 +15,6 @@
 
 <script lang="ts">
   import { Link } from "@inertiajs/svelte";
-  import FileDiff from "@lucide/svelte/icons/file-diff";
   import Funnel from "@lucide/svelte/icons/funnel";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
@@ -74,27 +73,22 @@
   );
   const isSpotlighted = $derived(spotlightName !== null && selectedSpeakers.has(spotlightName));
 
-  function buildSpeakerUrl(speakerName: string, changelogMode: boolean): string {
+  function buildSpeakerUrl(speakerName: string): string {
     if (target === null) {
-      return changelogMode ? "/changelog/text" : "/text";
+      return "/text";
     }
     return buildTextSearchUrl(
       createDefaultSearchState({
         channel: target.channel,
         locale: target.locale,
         secondary_locale: target.secondaryLocale,
-        changelog: changelogMode ? "all" : null,
         speaker_name: speakerName,
       }),
-      { changelogMode },
     );
   }
 
   const allTextHref = $derived(
-    primarySearchName !== null ? buildSpeakerUrl(primarySearchName, false) : "/text",
-  );
-  const changelogTextHref = $derived(
-    primarySearchName !== null ? buildSpeakerUrl(primarySearchName, true) : "/changelog/text",
+    primarySearchName !== null ? buildSpeakerUrl(primarySearchName) : "/text",
   );
   const extraOverrideName = $derived(
     target?.overrideSpeakerName && target.overrideSpeakerName !== primarySearchName
@@ -300,76 +294,37 @@
         <span>{t.dialogue.reader.speakerMenu.searchAllText}</span>
       </Link>
 
-      <Link
-        href={changelogTextHref}
-        onclick={() => close(false)}
-        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-      >
-        <FileDiff class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <span>{t.dialogue.reader.speakerMenu.searchChangelogText}</span>
-      </Link>
-
       {#if extraOverrideName !== null}
-        {@const overrideChangelogLabel = formatMessage(
-          t.dialogue.reader.speakerMenu.searchOverrideChangelog,
-          { name: extraOverrideName },
-        )}
         <div class="mt-1 border-t border-border-subtle pt-1">
-          <div class="flex items-center gap-1">
-            <Link
-              href={buildSpeakerUrl(extraOverrideName, false)}
-              onclick={() => close(false)}
-              class="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
-            >
-              <Search class="size-3 shrink-0" aria-hidden="true" />
-              <span lang={targetLang} class="truncate">
-                {formatMessage(t.dialogue.reader.speakerMenu.searchOverride, {
-                  name: extraOverrideName,
-                })}
-              </span>
-            </Link>
-            <Link
-              href={buildSpeakerUrl(extraOverrideName, true)}
-              onclick={() => close(false)}
-              title={overrideChangelogLabel}
-              aria-label={overrideChangelogLabel}
-              class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-            >
-              <FileDiff class="size-3" aria-hidden="true" />
-            </Link>
-          </div>
+          <Link
+            href={buildSpeakerUrl(extraOverrideName)}
+            onclick={() => close(false)}
+            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+          >
+            <Search class="size-3 shrink-0" aria-hidden="true" />
+            <span lang={targetLang} class="truncate">
+              {formatMessage(t.dialogue.reader.speakerMenu.searchOverride, {
+                name: extraOverrideName,
+              })}
+            </span>
+          </Link>
         </div>
       {/if}
 
       {#if extraTitleName !== null}
-        {@const titleChangelogLabel = formatMessage(
-          t.dialogue.reader.speakerMenu.searchTitleChangelog,
-          { name: extraTitleName },
-        )}
         <div class="mt-1 border-t border-border-subtle pt-1">
-          <div class="flex items-center gap-1">
-            <Link
-              href={buildSpeakerUrl(extraTitleName, false)}
-              onclick={() => close(false)}
-              class="flex min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
-            >
-              <Search class="size-3 shrink-0" aria-hidden="true" />
-              <span lang={targetLang} class="truncate">
-                {formatMessage(t.dialogue.reader.speakerMenu.searchTitle, {
-                  name: extraTitleName,
-                })}
-              </span>
-            </Link>
-            <Link
-              href={buildSpeakerUrl(extraTitleName, true)}
-              onclick={() => close(false)}
-              title={titleChangelogLabel}
-              aria-label={titleChangelogLabel}
-              class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-            >
-              <FileDiff class="size-3" aria-hidden="true" />
-            </Link>
-          </div>
+          <Link
+            href={buildSpeakerUrl(extraTitleName)}
+            onclick={() => close(false)}
+            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
+          >
+            <Search class="size-3 shrink-0" aria-hidden="true" />
+            <span lang={targetLang} class="truncate">
+              {formatMessage(t.dialogue.reader.speakerMenu.searchTitle, {
+                name: extraTitleName,
+              })}
+            </span>
+          </Link>
         </div>
       {/if}
     </div>

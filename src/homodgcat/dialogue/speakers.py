@@ -277,12 +277,16 @@ def _to_variants(counts: Mapping[int, int] | None) -> tuple[SpeakerVariantCount,
 
 def _accumulate_counts(
     lines: Iterable[dm.DialogueLineRecord],
+    *,
+    voiced_line_ids: AbstractSet[int] | None = None,
 ) -> tuple[
+    dict[str, Counter[int]],
     dict[str, Counter[int]],
     dict[tuple[str, int], Counter[int]],
     dict[tuple[str, int], Counter[int]],
 ]:
     primary_counts: dict[str, Counter[int]] = defaultdict(Counter)
+    voiced_counts: dict[str, Counter[int]] = defaultdict(Counter)
     override_counts: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
     title_counts: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
     for line in lines:
@@ -290,11 +294,13 @@ def _accumulate_counts(
             continue
         bucket = line.collection_id
         primary_counts[bucket][speaker_id] += 1
+        if voiced_line_ids is not None and line.line_id in voiced_line_ids:
+            voiced_counts[bucket][speaker_id] += 1
         if line.override_speaker_id is not None:
             override_counts[(bucket, speaker_id)][line.override_speaker_id] += 1
         if line.title_speaker_id is not None:
             title_counts[(bucket, speaker_id)][line.title_speaker_id] += 1
-    return primary_counts, override_counts, title_counts
+    return primary_counts, voiced_counts, override_counts, title_counts
 
 
 def canonicalize_speaker_pairs(
@@ -389,14 +395,18 @@ def resolve_metadata_fallback_speakers(
 def build_collection_speaker_counts(
     lines: Iterable[dm.DialogueLineRecord],
     *,
+    voiced_line_ids: AbstractSet[int] | None = None,
     fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
 ) -> list[dm.CollectionSpeakerCountRecord]:
-    primary_counts, override_counts, title_counts = _accumulate_counts(lines)
+    primary_counts, voiced_counts, override_counts, title_counts = _accumulate_counts(
+        lines, voiced_line_ids=voiced_line_ids
+    )
     records = [
         dm.CollectionSpeakerCountRecord(
             collection_id=collection_id,
             speaker_id=speaker_id,
             line_count=count,
+            voiced_line_count=voiced_counts[collection_id][speaker_id],
             override_variants=_to_variants(override_counts.get((collection_id, speaker_id))),
             title_variants=_to_variants(title_counts.get((collection_id, speaker_id))),
         )
@@ -414,6 +424,7 @@ def build_collection_speaker_counts(
                             collection_id=collection_id,
                             speaker_id=speaker_id,
                             line_count=0,
+                            voiced_line_count=0,
                             is_metadata_fallback=True,
                         )
                     )
@@ -429,21 +440,62 @@ def build_collection_speaker_counts(
 
 
 def build_changelog_speaker_counts(
-    new_lines: Iterable[dm.DialogueLineRecord],
+    changed_lines: Iterable[tuple[dm.DialogueLineRecord, dm.DialogueChangelogLineRecord]],
     *,
+    voiced_line_ids: AbstractSet[int] | None = None,
     fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
 ) -> list[dm.DialogueChangelogSpeakerRecord]:
-    primary_counts, override_counts, title_counts = _accumulate_counts(new_lines)
+    keys: set[tuple[str, int]] = set()
+    new_chs: Counter[tuple[str, int]] = Counter()
+    new_en: Counter[tuple[str, int]] = Counter()
+    new_voiced_chs: Counter[tuple[str, int]] = Counter()
+    new_voiced_en: Counter[tuple[str, int]] = Counter()
+    mod_chs: Counter[tuple[str, int]] = Counter()
+    mod_en: Counter[tuple[str, int]] = Counter()
+    override_counts: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
+    title_counts: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
+
+    for line, cl_entry in changed_lines:
+        if (speaker_id := line.speaker_id) is None:
+            continue
+        bucket = (line.collection_id, speaker_id)
+        keys.add(bucket)
+        is_voiced = voiced_line_ids is not None and line.line_id in voiced_line_ids
+        is_added = False
+        if cl_entry.change_kind_chs == "added":
+            new_chs[bucket] += 1
+            if is_voiced:
+                new_voiced_chs[bucket] += 1
+            is_added = True
+        elif cl_entry.change_kind_chs == "modified":
+            mod_chs[bucket] += 1
+        if cl_entry.change_kind_en == "added":
+            new_en[bucket] += 1
+            if is_voiced:
+                new_voiced_en[bucket] += 1
+            is_added = True
+        elif cl_entry.change_kind_en == "modified":
+            mod_en[bucket] += 1
+        if is_added:
+            if line.override_speaker_id is not None:
+                override_counts[bucket][line.override_speaker_id] += 1
+            if line.title_speaker_id is not None:
+                title_counts[bucket][line.title_speaker_id] += 1
+
     records = [
         dm.DialogueChangelogSpeakerRecord(
             collection_id=collection_id,
             speaker_id=speaker_id,
-            new_line_count=count,
+            new_line_count_chs=new_chs[(collection_id, speaker_id)],
+            new_line_count_en=new_en[(collection_id, speaker_id)],
+            new_voiced_line_count_chs=new_voiced_chs[(collection_id, speaker_id)],
+            new_voiced_line_count_en=new_voiced_en[(collection_id, speaker_id)],
+            modified_line_count_chs=mod_chs[(collection_id, speaker_id)],
+            modified_line_count_en=mod_en[(collection_id, speaker_id)],
             override_variants=_to_variants(override_counts.get((collection_id, speaker_id))),
             title_variants=_to_variants(title_counts.get((collection_id, speaker_id))),
         )
-        for collection_id, counts in primary_counts.items()
-        for speaker_id, count in counts.items()
+        for collection_id, speaker_id in keys
     ]
     if fallback_speaker_ids_by_collection:
         existing = {(record.collection_id, record.speaker_id) for record in records}
@@ -455,7 +507,6 @@ def build_changelog_speaker_counts(
                         dm.DialogueChangelogSpeakerRecord(
                             collection_id=collection_id,
                             speaker_id=speaker_id,
-                            new_line_count=0,
                             is_metadata_fallback=True,
                         )
                     )

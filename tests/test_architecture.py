@@ -163,8 +163,12 @@ WITHOUT_ROWID_TABLES: frozenset[str] = frozenset(
         "subquests",
         "quest_subtitles",
         "collection_speaker_counts",
+        "dialogue_changelog_lines",
         "dialogue_changelog_collections",
         "dialogue_changelog_speakers",
+        "dialogue_voice_refs",
+        "redacted_collection_voice_cues",
+        "redacted_lines",
     }
 )
 

@@ -28,7 +28,7 @@
   } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
-  type DirectoryFilterPill = "all" | "changed" | "new" | "betaOnly";
+  type DirectoryFilterPill = "all" | "changed" | "new";
   type DirectorySortColumn = "file" | "debut" | "records" | "hashes" | "size" | "diff";
   type SortDirection = "asc" | "desc";
 
@@ -58,19 +58,27 @@
     queryState.channel === "BETA" ? bundle.latest_beta : bundle.latest_rel,
   );
 
-  const changedCount = $derived(
-    files.filter((f) => f.diff !== null && f.diff !== undefined).length,
-  );
-  const newCount = $derived(files.filter((f) => f.diff?.change_kind === "added").length);
-  const betaOnlyCount = $derived(files.filter((f) => f.in_beta && !f.in_rel).length);
+  function isNewFile(file: ExcelFileSummary): boolean {
+    return (
+      file.diff?.change_kind === "added" ||
+      (queryState.channel === "BETA" && file.in_beta && !file.in_rel)
+    );
+  }
+
+  function isChangedFile(file: ExcelFileSummary): boolean {
+    return (
+      (file.diff !== null && file.diff !== undefined) ||
+      (queryState.channel === "BETA" && file.in_beta && !file.in_rel)
+    );
+  }
+
+  const changedCount = $derived(files.filter(isChangedFile).length);
+  const newCount = $derived(files.filter(isNewFile).length);
   const effectivePill = $derived.by<DirectoryFilterPill>(() => {
     if (activePill === "changed" && (toVersion === null || changedCount === 0)) {
       return "all";
     }
     if (activePill === "new" && (toVersion === null || newCount === 0)) {
-      return "all";
-    }
-    if (activePill === "betaOnly" && (queryState.channel !== "BETA" || betaOnlyCount === 0)) {
       return "all";
     }
     return activePill;
@@ -145,13 +153,10 @@
   const filteredFiles = $derived.by<readonly ExcelFileSummary[]>(() => {
     const q = searchInput.trim();
     const out = files.filter((file) => {
-      if (effectivePill === "changed" && (file.diff === null || file.diff === undefined)) {
+      if (effectivePill === "changed" && !isChangedFile(file)) {
         return false;
       }
-      if (effectivePill === "new" && file.diff?.change_kind !== "added") {
-        return false;
-      }
-      if (effectivePill === "betaOnly" && !(file.in_beta && !file.in_rel)) {
+      if (effectivePill === "new" && !isNewFile(file)) {
         return false;
       }
       if (q.length > 0 && !matchesExcelFilenameQuery(file.filename, q)) {
@@ -249,11 +254,18 @@
         </h1>
         <p class="text-xs text-muted-foreground">
           {#if toVersion !== null}
-            {formatMessage(t.excel.directory.summary, {
-              total: formatCount(files.length),
-              changed: formatCount(changedCount),
-              to: toVersion,
-            })}
+            {#if queryState.channel === "BETA"}
+              {formatMessage(t.excel.directory.summaryBeta, {
+                total: formatCount(files.length),
+                changed: formatCount(changedCount),
+              })}
+            {:else}
+              {formatMessage(t.excel.directory.summary, {
+                total: formatCount(files.length),
+                changed: formatCount(changedCount),
+                to: toVersion,
+              })}
+            {/if}
           {:else}
             {formatMessage(t.excel.directory.summaryNoDiff, {
               total: formatCount(files.length),
@@ -345,7 +357,9 @@
                   : "border-border bg-surface-subtle text-foreground hover:bg-muted",
               )}
             >
-              {formatMessage(t.excel.directory.filterChanged, { to: toVersion })}
+              {queryState.channel === "BETA"
+                ? t.excel.directory.filterBetaChanged
+                : formatMessage(t.excel.directory.filterChanged, { to: toVersion })}
             </button>
           {/if}
 
@@ -363,25 +377,9 @@
                   : "border-border bg-surface-subtle text-foreground hover:bg-muted",
               )}
             >
-              {formatMessage(t.excel.directory.filterNew, { to: toVersion })}
-            </button>
-          {/if}
-
-          {#if queryState.channel === "BETA" && betaOnlyCount > 0}
-            <button
-              type="button"
-              aria-pressed={effectivePill === "betaOnly"}
-              onclick={() => {
-                activePill = "betaOnly";
-              }}
-              class={cn(
-                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                effectivePill === "betaOnly"
-                  ? "border-beta-channel-border bg-beta-channel font-semibold text-beta-channel-foreground"
-                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-              )}
-            >
-              {t.excel.directory.filterBetaOnly}
+              {queryState.channel === "BETA"
+                ? t.excel.directory.filterBetaNew
+                : formatMessage(t.excel.directory.filterNew, { to: toVersion })}
             </button>
           {/if}
         </div>
@@ -593,18 +591,17 @@
                           >{suffix}</span
                         >{/if}
                     </Link>
-                    {#if file.diff?.change_kind === "added"}
+                    {#if isNewFile(file)}
                       <span
                         class="inline-flex shrink-0 items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px text-[10px] font-medium text-diff-add-foreground"
                       >
                         {t.excel.directory.newTableBadge}
                       </span>
-                    {/if}
-                    {#if file.in_beta && !file.in_rel}
+                    {:else if file.diff !== null && file.diff !== undefined}
                       <span
-                        class="inline-flex shrink-0 items-center rounded-full border border-beta-channel-border bg-beta-channel px-1.5 py-px text-[10px] font-medium text-beta-channel-foreground"
+                        class="inline-flex shrink-0 items-center rounded-full border border-diff-mod-border bg-diff-mod px-1.5 py-px text-[10px] font-medium text-diff-mod-foreground"
                       >
-                        {t.excel.directory.betaOnlyBadge}
+                        {t.excel.directory.modifiedTableBadge}
                       </span>
                     {/if}
                   </div>

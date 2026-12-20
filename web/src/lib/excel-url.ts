@@ -1,4 +1,4 @@
-import type { ExcelRef } from "@/generated/types";
+import type { BundleInfo, ExcelRef } from "@/generated/types";
 import type { Channel, Locale } from "@/lib/search-url.ts";
 
 type ExcelViewMode = "records" | "json";
@@ -47,6 +47,14 @@ const POSITIVE_INT_RE = /^\d+$/;
 
 function encodePathSegment(filename: string): string {
   return encodeURIComponent(filename);
+}
+
+export function resolveExcelDiffFromVersion(
+  channel: Channel,
+  diffFromVersion: string | null | undefined,
+  bundle: Pick<BundleInfo, "previous_rel" | "latest_rel">,
+): string | null {
+  return diffFromVersion ?? (channel === "BETA" ? bundle.latest_rel : bundle.previous_rel);
 }
 
 export function buildExcelIndexUrl(params: ExcelIndexUrlParams = {}): string {

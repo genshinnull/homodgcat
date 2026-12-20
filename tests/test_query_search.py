@@ -501,7 +501,8 @@ def _autocomplete_searcher(tmp_path_factory: pytest.TempPathFactory) -> Generato
                 "('REL',1,'AQ','父章节','Parent Chapter','父章节','parent chapter',1,1,1);"
                 "INSERT INTO quests (channel,quest_id,collection_id,chapter_id,chapter_seq_idx) "
                 "VALUES ('REL',999,'quest:999',1,0);"
-                "INSERT INTO activities VALUES ('REL',888,'无对话活动','No Talk Event',"
+                "INSERT INTO activities (channel,activity_id,name_chs,name_en,"
+                "name_chs_norm,name_en_norm) VALUES ('REL',888,'无对话活动','No Talk Event',"
                 "'无对话活动','no talk event');"
             )
             xln = _ss("AlphaItemConfig|Item|ItemExcelConfigData|ZetaConfig|BetaOnlyConfig")
@@ -1825,9 +1826,18 @@ def test_excel_browser_localization_jump_windowing_diff_and_search(
     rel_cl, beta_cl = excel_svc.changelog(), excel_svc.changelog(channel="BETA")
     assert (rel_cl.from_version, rel_cl.to_version) == ("7.1", "7.2")
     assert rel_cl.summary.modified_files >= 1 and any(e.filename == _XL for e in rel_cl.entries)
-    assert (beta_cl.from_version, beta_cl.to_version) == ("7.2.50", "7.2.51")
+    assert (beta_cl.from_version, beta_cl.to_version) == ("7.2", "7.2.51")
     bc = next(e for e in beta_cl.entries if e.filename == _XL)
     assert bc.added_records + bc.modified_records >= 1
+    beta_diff = gd(_XL, channel="BETA")
+    assert (beta_diff.counts.change_kind, beta_diff.from_version, beta_diff.to_version) == (
+        "modified",
+        "7.2",
+        "7.2.51",
+    )
+    beta_mod = next(r for r in beta_diff.records if r.change_kind == "modified")
+    beta_mf = next(f for f in beta_mod.fields if isinstance(f, qm.ModifiedExcelField))
+    assert beta_mf.diff == compute_diff_blocks("新版蒙德诗歌", "测试版修订蒙德诗歌", locale="CHS")
     diff = gd(f"{_XL}.json")
     assert (diff.counts.change_kind, diff.from_version, diff.to_version, diff.secondary_locale) == (
         "modified",
@@ -3572,14 +3582,18 @@ def test_speaker_name_filter_dedup_autocomplete_and_merged_breakdowns(tmp_path: 
         ],
         changelog_collections=[
             dm.DialogueChangelogCollectionRecord(
-                collection_id=cid, is_new_collection=True, new_line_count=4
+                collection_id=cid,
+                is_new_collection=True,
+                new_line_count_chs=4,
+                new_line_count_en=4,
             ),
         ],
         changelog_speakers=[
             dm.DialogueChangelogSpeakerRecord(
                 collection_id=cid,
                 speaker_id=1,
-                new_line_count=2,
+                new_line_count_chs=2,
+                new_line_count_en=2,
                 override_variants=(
                     bm.SpeakerVariantCount(speaker_id=3, line_count=1),
                     bm.SpeakerVariantCount(speaker_id=5, line_count=1),
@@ -3589,11 +3603,14 @@ def test_speaker_name_filter_dedup_autocomplete_and_merged_breakdowns(tmp_path: 
             dm.DialogueChangelogSpeakerRecord(
                 collection_id=cid,
                 speaker_id=2,
-                new_line_count=1,
+                new_line_count_chs=1,
+                new_line_count_en=1,
                 override_variants=(bm.SpeakerVariantCount(speaker_id=4, line_count=1),),
                 title_variants=(bm.SpeakerVariantCount(speaker_id=7, line_count=1),),
             ),
-            dm.DialogueChangelogSpeakerRecord(collection_id=cid, speaker_id=8, new_line_count=1),
+            dm.DialogueChangelogSpeakerRecord(
+                collection_id=cid, speaker_id=8, new_line_count_chs=1, new_line_count_en=1
+            ),
         ],
     )
     out = tmp_path / "merged_speakers_bundle"

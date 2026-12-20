@@ -10,6 +10,7 @@ from homodgcat.core.types import (
     ChangelogFilter,
     Channel,
     CollectionKind,
+    DialogueChangeFilter,
     ExcelChangeKind,
     FirstSeenKind,
     Locale,
@@ -60,6 +61,11 @@ _MAX_SQLITE_INT = (1 << 63) - 1
 
 _TRUE_TOKENS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSE_TOKENS: frozenset[str] = frozenset({"0", "false", "no", "off", ""})
+_DIALOGUE_CHANGE_FILTER_LOOKUP: dict[str, DialogueChangeFilter] = {
+    "all": "all",
+    "changed": "changed",
+    "new": "new",
+}
 _TEXT_SOURCE_LOOKUP: dict[str, TextSource] = {
     "textmap": "TextMap",
     "readable": "Readable",
@@ -781,6 +787,8 @@ def decode_dialogue_index(
     chapter_style = _parse_bounded_str(_first_param(params, "style"), "style", errors)
     arc = _parse_bounded_str(_first_param(params, "arc"), "arc", errors)
     q = _parse_bounded_str(_first_param(params, "q"), "q", errors) or ""
+    raw_change = (_first_param(params, "change") or "all").strip().lower()
+    change: DialogueChangeFilter = _DIALOGUE_CHANGE_FILTER_LOOKUP.get(raw_change, "all")
     max_limit = (
         limits.max_collection_limit
         if limits.max_collection_limit is not None
@@ -803,6 +811,7 @@ def decode_dialogue_index(
         chapter_style=chapter_style,
         arc=arc,
         q=q,
+        change=change,
         page=page,
         limit=limit,
     )

@@ -423,7 +423,7 @@ def _insert_dialogue(
 
     if rel_dialogue:
         conn.execute(
-            "INSERT INTO activities VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO activities VALUES (?, ?, ?, ?, ?, ?, 0)",
             (
                 "REL",
                 500,
@@ -435,7 +435,7 @@ def _insert_dialogue(
         )
         conn.execute(
             "INSERT INTO chapters VALUES "
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
             (
                 "REL",
                 10,
@@ -461,7 +461,8 @@ def _insert_dialogue(
             ),
         )
         conn.executemany(
-            "INSERT INTO dialogue_collections VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO dialogue_collections VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
             [
                 (
                     "REL",
@@ -604,7 +605,7 @@ def _insert_dialogue(
             ],
         )
         conn.executemany(
-            "INSERT INTO collection_speaker_counts VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO collection_speaker_counts VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
             [
                 ("REL", "quest:100", 1, 1, 0, "", ""),
                 ("REL", "quest:100", 3, 1, 0, "", ""),
@@ -612,16 +613,20 @@ def _insert_dialogue(
             ],
         )
         conn.execute(
-            "INSERT INTO dialogue_changelog_collections VALUES ('REL', 'quest:100', 1, 2, 0, 0, 0)"
+            "INSERT INTO dialogue_changelog_lines VALUES ('REL', 2, 'added', 'added', NULL, NULL)"
         )
         conn.execute(
-            "INSERT INTO dialogue_changelog_speakers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("REL", "quest:100", 1, 2, 0, 0, 0, "", ""),
+            "INSERT INTO dialogue_changelog_collections VALUES "
+            "('REL', 'quest:100', 1, 2, 2, 0, 0, 0)"
+        )
+        conn.execute(
+            "INSERT INTO dialogue_changelog_speakers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("REL", "quest:100", 1, 2, 2, 0, 0, 0, 0, 0, "", ""),
         )
 
     if beta_dialogue:
         conn.execute(
-            "INSERT INTO activities VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO activities VALUES (?, ?, ?, ?, ?, ?, 1)",
             (
                 "BETA",
                 600,
@@ -633,7 +638,7 @@ def _insert_dialogue(
         )
         conn.executemany(
             "INSERT INTO chapters VALUES "
-            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
             [
                 (
                     "BETA",
@@ -684,7 +689,8 @@ def _insert_dialogue(
             ],
         )
         conn.executemany(
-            "INSERT INTO dialogue_collections VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO dialogue_collections VALUES "
+            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
             [
                 (
                     "BETA",
@@ -900,7 +906,7 @@ def _insert_dialogue(
             ],
         )
         conn.executemany(
-            "INSERT INTO collection_speaker_counts VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO collection_speaker_counts VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
             [
                 ("BETA", "quest:100", 3, 1, 0, "", ""),
                 ("BETA", "quest:200", 2, 2, 0, "", ""),
@@ -911,21 +917,28 @@ def _insert_dialogue(
             ],
         )
         conn.executemany(
-            "INSERT INTO dialogue_changelog_collections VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO dialogue_changelog_lines VALUES (?, ?, ?, ?, ?, ?)",
             [
-                ("BETA", "quest:200", 0, 1, 1, 1, 2),
-                ("BETA", "quest:201", 1, 0, 0, 0, 5),
-                ("BETA", "global_dialog", 0, 1, 0, 0, 2),
+                ("BETA", 12, "modified", "modified", 3, 4),
+                ("BETA", 13, "added", "added", None, None),
             ],
         )
         conn.executemany(
-            "INSERT INTO dialogue_changelog_speakers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO dialogue_changelog_collections VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                ("BETA", "quest:200", 2, 1, 1, 1, 0, "", ""),
-                ("BETA", "quest:200", 4, 0, 0, 0, 1, "", ""),
-                ("BETA", "quest:201", 2, 0, 0, 0, 1, "", ""),
-                ("BETA", "quest:201", 4, 0, 0, 0, 1, "", ""),
-                ("BETA", "global_dialog", 2, 1, 0, 0, 0, "", ""),
+                ("BETA", "quest:200", 0, 1, 1, 1, 1, 2),
+                ("BETA", "quest:201", 1, 0, 0, 0, 0, 5),
+                ("BETA", "global_dialog", 0, 1, 1, 0, 0, 2),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO dialogue_changelog_speakers VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("BETA", "quest:200", 2, 1, 1, 0, 0, 1, 1, 0, "", ""),
+                ("BETA", "quest:200", 4, 0, 0, 0, 0, 0, 0, 1, "", ""),
+                ("BETA", "quest:201", 2, 0, 0, 0, 0, 0, 0, 1, "", ""),
+                ("BETA", "quest:201", 4, 0, 0, 0, 0, 0, 0, 1, "", ""),
+                ("BETA", "global_dialog", 2, 1, 1, 0, 0, 0, 0, 0, "", ""),
             ],
         )
 

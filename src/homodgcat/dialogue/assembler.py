@@ -4,18 +4,20 @@ import contextlib
 import gc
 import itertools
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Generator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
 import msgspec
 
+from homodgcat.bundle.models import VOICE_NS_DIALOG, VOICE_NS_REMINDER
 from homodgcat.config.models import SubstitutionTable
 from homodgcat.core import types as ct
 from homodgcat.dialogue import dedup_link as dl
 from homodgcat.dialogue import models as dm
 from homodgcat.dialogue import ordering
 from homodgcat.dialogue import speakers as spk
+from homodgcat.dialogue import voice as dv
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +25,12 @@ type _CollectionEntry = tuple[str, int | None, str, int | None]
 type _ResolvedTextHash = tuple[str, int | None, int | None]
 type _DialogSignalKey = tuple[str | None, str | None, int | None, int | None]
 type _StagedLine = tuple[int, str, int, int, int, str, bool]
+type _ExpandedRedacted = tuple[
+    dl.RedactedTalkCandidate,
+    list[ordering.OrderedDialogLine] | None,
+    list[ordering.OrderedReminderLine] | None,
+    int,
+]
 
 _QUEST_TYPE_TO_FAMILY: dict[str, ct.QuestFamily] = {family: family for family in ct.QUEST_FAMILIES}
 _CHAPTER_STYLE_FAMILIES: dict[str, tuple[ct.QuestFamily, ...]] = {
@@ -38,8 +46,8 @@ _PREFIX_TO_COLL_KIND: dict[str, ct.CollectionKind] = {
     "activity_talk": "activity_talk",
 }
 _QUEST_CONTENT_FINISH_PLOT = "QUEST_CONTENT_FINISH_PLOT"
-_EMPTY_INT_SET: frozenset[int] = frozenset()
-_EMPTY_PAIR_SET: frozenset[tuple[str, str]] = frozenset()
+_PLACEHOLDER_PAIMON_ROLE_ID = "1005"
+_MISSING_SORT_ID = 1 << 62
 
 
 @contextlib.contextmanager
@@ -53,8 +61,23 @@ def _suspend_gc() -> Generator[None]:
             gc.enable()
 
 
-def _changelog_node_namespace(source_kind: ct.ConversationSourceKind) -> str:
-    return "reminder" if source_kind == "reminder" else "dialog"
+def _source_ns_of(source_kind: ct.ConversationSourceKind) -> int:
+    return VOICE_NS_REMINDER if source_kind == "reminder" else VOICE_NS_DIALOG
+
+
+def _compute_voiced_line_ids(
+    conversations: Sequence[dm.ConversationRecord],
+    dialogue_lines: Sequence[dm.DialogueLineRecord],
+    voice_refs_by_key: Mapping[tuple[int, int], tuple[dm.DialogueVoiceRefRecord, ...]],
+) -> set[int]:
+    if not voice_refs_by_key:
+        return set()
+    conv_ns = {conv.conversation_id: _source_ns_of(conv.source_kind) for conv in conversations}
+    return {
+        line.line_id
+        for line in dialogue_lines
+        if (conv_ns[line.conversation_id], line.dialog_node_id) in voice_refs_by_key
+    }
 
 
 def compute_dialogue_changelog(
@@ -63,19 +86,25 @@ def compute_dialogue_changelog(
     conversations: Sequence[dm.ConversationRecord],
     dialogue_lines: Sequence[dm.DialogueLineRecord],
     baseline: dm.DialogueBaselineSnapshot | None,
-    redacted_nodes_by_collection: Mapping[str, AbstractSet[int]] | None = None,
+    baseline_doc_id_by_key_chs: Mapping[str, int] | None = None,
+    baseline_doc_id_by_key_en: Mapping[str, int] | None = None,
+    voiced_line_ids: AbstractSet[int] | None = None,
     fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
-    speaker_pair_by_id: Mapping[int, tuple[str, str]] | None = None,
 ) -> tuple[
+    list[dm.DialogueChangelogLineRecord],
     list[dm.DialogueChangelogCollectionRecord],
     list[dm.DialogueChangelogSpeakerRecord],
-    tuple[int, ...],
 ]:
     if baseline is None:
-        return [], [], ()
-    base_ids_by_ns: dict[str, set[int]] = defaultdict(set)
+        return [], [], []
+    base_dialog_ids: set[int] = set(baseline.dialog_text_keys)
+    base_reminder_ids: set[int] = set(baseline.reminder_text_keys)
     for source_kind, node_id in baseline.line_keys:
-        base_ids_by_ns[_changelog_node_namespace(source_kind)].add(node_id)
+        if source_kind == "reminder":
+            base_reminder_ids.add(node_id)
+        else:
+            base_dialog_ids.add(node_id)
+
     convs_by_collection: dict[str, list[dm.ConversationRecord]] = defaultdict(list)
     for conv in conversations:
         convs_by_collection[conv.collection_id].append(conv)
@@ -83,62 +112,99 @@ def compute_dialogue_changelog(
     for line in dialogue_lines:
         lines_by_conv[line.conversation_id].append(line)
 
-    empty_ids: set[int] = set()
-    redacted_map = redacted_nodes_by_collection or {}
     fallback_map = fallback_speaker_ids_by_collection or {}
-    pair_map = speaker_pair_by_id or {}
+    changelog_lines: list[dm.DialogueChangelogLineRecord] = []
     changelog_collections: list[dm.DialogueChangelogCollectionRecord] = []
     changelog_fallback_speakers: dict[str, list[int]] = {}
-    emitted_new: list[dm.DialogueLineRecord] = []
+    changed_pairs: list[tuple[dm.DialogueLineRecord, dm.DialogueChangelogLineRecord]] = []
 
     for coll in collections:
         coll_convs = convs_by_collection.get(coll.collection_id, ())
-        coll_new = [
-            line
-            for conv in coll_convs
-            for line in lines_by_conv.get(conv.conversation_id, ())
-            if line.dialog_node_id
-            not in base_ids_by_ns.get(_changelog_node_namespace(conv.source_kind), empty_ids)
-        ]
-        curr_redacted = redacted_map.get(coll.collection_id, _EMPTY_INT_SET)
-        prev_redacted = baseline.redacted_node_ids_by_collection.get(
-            coll.collection_id, _EMPTY_INT_SET
-        )
-        new_redacted_count = len(curr_redacted - prev_redacted) if curr_redacted else 0
-        if not coll_new and new_redacted_count == 0:
+        new_chs = 0
+        new_en = 0
+        mod_chs = 0
+        mod_en = 0
+        for conv in coll_convs:
+            is_reminder = conv.source_kind == "reminder"
+            base_ids = base_reminder_ids if is_reminder else base_dialog_ids
+            base_keys = baseline.reminder_text_keys if is_reminder else baseline.dialog_text_keys
+            for line in lines_by_conv.get(conv.conversation_id, ()):
+                node_id = line.dialog_node_id
+                kind_chs: ct.ChangeKind | None = None
+                kind_en: ct.ChangeKind | None = None
+                old_chs: int | None = None
+                old_en: int | None = None
+                if node_id not in base_ids:
+                    if line.doc_id_chs is not None:
+                        kind_chs = "added"
+                    if line.doc_id_en is not None:
+                        kind_en = "added"
+                elif (base_text_key := base_keys.get(node_id)) is not None:
+                    if baseline_doc_id_by_key_chs is not None and line.doc_id_chs is not None:
+                        base_doc_chs = baseline_doc_id_by_key_chs.get(base_text_key)
+                        if base_doc_chs is None:
+                            kind_chs = "added"
+                        elif base_doc_chs != line.doc_id_chs:
+                            kind_chs = "modified"
+                            old_chs = base_doc_chs
+                    if baseline_doc_id_by_key_en is not None and line.doc_id_en is not None:
+                        base_doc_en = baseline_doc_id_by_key_en.get(base_text_key)
+                        if base_doc_en is None:
+                            kind_en = "added"
+                        elif base_doc_en != line.doc_id_en:
+                            kind_en = "modified"
+                            old_en = base_doc_en
+                if kind_chs is None and kind_en is None:
+                    continue
+                if kind_chs == "added":
+                    new_chs += 1
+                elif kind_chs == "modified":
+                    mod_chs += 1
+                if kind_en == "added":
+                    new_en += 1
+                elif kind_en == "modified":
+                    mod_en += 1
+                cl_line = dm.DialogueChangelogLineRecord(
+                    line_id=line.line_id,
+                    change_kind_chs=kind_chs,
+                    change_kind_en=kind_en,
+                    old_doc_id_chs=old_chs,
+                    old_doc_id_en=old_en,
+                )
+                changelog_lines.append(cl_line)
+                changed_pairs.append((line, cl_line))
+
+        redacted_count = coll.redacted_line_count
+        if not (new_chs or new_en or mod_chs or mod_en or redacted_count):
             continue
         is_new_collection = (
             coll.kind in ct.BOUNDED_COLLECTION_KINDS
             and coll.collection_id not in baseline.bounded_collection_ids
-            and (bool(coll_new) or not prev_redacted)
         )
         changelog_collections.append(
             dm.DialogueChangelogCollectionRecord(
                 collection_id=coll.collection_id,
                 is_new_collection=is_new_collection,
-                new_line_count=len(coll_new),
-                redacted_line_count=new_redacted_count,
+                new_line_count_chs=new_chs,
+                new_line_count_en=new_en,
+                modified_line_count_chs=mod_chs,
+                modified_line_count_en=mod_en,
+                redacted_line_count=redacted_count,
             )
         )
-        emitted_new.extend(coll_new)
-        if new_redacted_count > 0 and (fallback_ids := fallback_map.get(coll.collection_id)):
-            prev_meta = baseline.metadata_speakers_by_collection.get(
-                coll.collection_id, _EMPTY_PAIR_SET
-            )
-            new_fb = [
-                sid for sid in fallback_ids if not (prev_meta and pair_map.get(sid) in prev_meta)
-            ]
-            if new_fb:
-                changelog_fallback_speakers[coll.collection_id] = new_fb
+        if redacted_count > 0 and (fallback_ids := fallback_map.get(coll.collection_id)):
+            changelog_fallback_speakers[coll.collection_id] = list(fallback_ids)
 
+    changelog_lines.sort(key=lambda record: record.line_id)
     changelog_collections.sort(key=lambda record: record.collection_id)
-    new_line_ids = tuple(sorted(line.line_id for line in emitted_new))
     return (
+        changelog_lines,
         changelog_collections,
         spk.build_changelog_speaker_counts(
-            emitted_new, fallback_speaker_ids_by_collection=changelog_fallback_speakers
+            changed_pairs,
+            voiced_line_ids=voiced_line_ids,
+            fallback_speaker_ids_by_collection=changelog_fallback_speakers,
         ),
-        new_line_ids,
     )
 
 
@@ -208,6 +274,8 @@ def _aggregate_activities(
     quest_chapter_by_id: Mapping[int, int],
     activity_convs_map: Mapping[int, Sequence[dl.CanonicalConversation]],
     normalizer: spk.SpeakerNormalizer,
+    *,
+    previous_baseline: dm.DialogueBaselineSnapshot | None = None,
 ) -> tuple[dict[int, int], list[dm.ActivityRecord], list[dm.ActivityLinkRecord]]:
     quest_id_set = set(all_quest_ids)
     quest_to_activities: dict[int, set[int]] = defaultdict(set)
@@ -264,6 +332,9 @@ def _aggregate_activities(
             activity_id=activity_id,
             name_chs=(pair := normalizer.resolve_hash(raw.activities[activity_id].name_hash))[0],
             name_en=pair[1],
+            is_new=(
+                previous_baseline is not None and activity_id not in previous_baseline.activity_ids
+            ),
         )
         for activity_id in sorted({act_id for act_id, _, _ in link_set})
     ]
@@ -396,7 +467,10 @@ def build_dialogue_snapshot(
     manual_textmap_en: Mapping[str, str] | None = None,
     substitutions: SubstitutionTable | None = None,
     previous_baseline: dm.DialogueBaselineSnapshot | None = None,
+    baseline_doc_id_by_key_chs: Mapping[str, int] | None = None,
+    baseline_doc_id_by_key_en: Mapping[str, int] | None = None,
     beta_provenance: dm.BetaProvenance | None = None,
+    voice_entries: Sequence[dm.DialogueVoiceEntry] = (),
 ) -> dm.DialogueBuildResult:
     with _suspend_gc():
         resolved: dict[int, _ResolvedTextHash] = {}
@@ -422,7 +496,10 @@ def build_dialogue_snapshot(
             manual_textmap_en=manual_textmap_en,
             substitutions=substitutions,
             previous_baseline=previous_baseline,
+            baseline_doc_id_by_key_chs=baseline_doc_id_by_key_chs,
+            baseline_doc_id_by_key_en=baseline_doc_id_by_key_en,
             beta_provenance=beta_provenance,
+            voice_entries=voice_entries,
         )
 
 
@@ -438,6 +515,7 @@ def build_preassembled_dialogue_snapshot(
     substitutions: SubstitutionTable | None = None,
     previous_baseline: dm.DialogueBaselineSnapshot | None = None,
     beta_provenance: dm.BetaProvenance | None = None,
+    voice_entries: Sequence[dm.DialogueVoiceEntry] = (),
 ) -> dm.DialogueBuildResult:
     with _suspend_gc():
         subtitle_resolved = (
@@ -455,7 +533,11 @@ def build_preassembled_dialogue_snapshot(
             manual_textmap_en=manual_textmap_en,
             substitutions=substitutions,
             previous_baseline=previous_baseline,
+            baseline_doc_id_by_key_chs=None,
+            baseline_doc_id_by_key_en=None,
             beta_provenance=beta_provenance,
+            voice_entries=voice_entries,
+            skip_changelog=True,
         )
 
 
@@ -468,6 +550,8 @@ def patch_preassembled_dialogue_result(
     subtitle_doc_id_by_key_chs: Mapping[str, int] | None = None,
     subtitle_doc_id_by_key_en: Mapping[str, int] | None = None,
     previous_baseline: dm.DialogueBaselineSnapshot | None = None,
+    baseline_doc_id_by_key_chs: Mapping[str, int] | None = None,
+    baseline_doc_id_by_key_en: Mapping[str, int] | None = None,
 ) -> dm.DialogueBuildResult | None:
     if any(key in doc_id_by_key_chs or key in doc_id_by_key_en for key in missing_keys):
         return None
@@ -495,31 +579,343 @@ def patch_preassembled_dialogue_result(
             patched_subtitles.append(
                 msgspec.structs.replace(sub_rec, seq_idx=new_seq, doc_id_chs=s_chs, doc_id_en=s_en)
             )
+        chapters = prebuilt.chapters
+        activities = prebuilt.activities
+        changelog_lines = prebuilt.changelog_lines
         changelog_collections = prebuilt.changelog_collections
         changelog_speakers = prebuilt.changelog_speakers
-        changelog_new_line_ids = prebuilt.changelog_new_line_ids
         previous_version = prebuilt.previous_version
-        if previous_baseline is not None and prebuilt.previous_version is None:
-            if any(coll.redacted_line_count > 0 for coll in prebuilt.collections):
-                return None
-            changelog_collections, changelog_speakers, changelog_new_line_ids = (
-                compute_dialogue_changelog(
-                    collections=prebuilt.collections,
-                    conversations=prebuilt.conversations,
-                    dialogue_lines=patched_lines,
-                    baseline=previous_baseline,
+        if previous_baseline is not None:
+            chapters = [
+                msgspec.structs.replace(
+                    chapter, is_new=chapter.chapter_id not in previous_baseline.chapter_ids
                 )
+                for chapter in chapters
+            ]
+            activities = [
+                msgspec.structs.replace(
+                    act, is_new=act.activity_id not in previous_baseline.activity_ids
+                )
+                for act in activities
+            ]
+            voice_refs_by_key = {
+                (entry.source_ns, entry.dialog_node_id): entry.refs
+                for entry in prebuilt.voice_entries
+            }
+            voiced_line_ids = _compute_voiced_line_ids(
+                prebuilt.conversations, patched_lines, voice_refs_by_key
+            )
+            fallback_map: dict[str, list[int]] = defaultdict(list)
+            for rec in prebuilt.collection_speaker_counts:
+                if rec.is_metadata_fallback:
+                    fallback_map[rec.collection_id].append(rec.speaker_id)
+            changelog_lines, changelog_collections, changelog_speakers = compute_dialogue_changelog(
+                collections=prebuilt.collections,
+                conversations=prebuilt.conversations,
+                dialogue_lines=patched_lines,
+                baseline=previous_baseline,
+                baseline_doc_id_by_key_chs=baseline_doc_id_by_key_chs,
+                baseline_doc_id_by_key_en=baseline_doc_id_by_key_en,
+                voiced_line_ids=voiced_line_ids,
+                fallback_speaker_ids_by_collection=fallback_map,
             )
             previous_version = previous_baseline.version
         return msgspec.structs.replace(
             prebuilt,
             previous_version=previous_version,
+            activities=activities,
+            chapters=chapters,
             quest_subtitles=patched_subtitles,
             dialogue_lines=patched_lines,
+            changelog_lines=changelog_lines,
             changelog_collections=changelog_collections,
             changelog_speakers=changelog_speakers,
-            changelog_new_line_ids=changelog_new_line_ids,
         )
+
+
+def _build_redacted_voice_cues(
+    redacted_nodes_by_collection: Mapping[str, AbstractSet[tuple[int, int]]],
+    voice_refs_by_key: Mapping[tuple[int, int], tuple[dm.DialogueVoiceRefRecord, ...]],
+) -> list[dm.RedactedVoiceCueRecord]:
+    if not voice_refs_by_key:
+        return []
+    records: list[dm.RedactedVoiceCueRecord] = []
+    for collection_id in sorted(redacted_nodes_by_collection, key=_collection_meta_sort):
+        counts: Counter[tuple[str, str]] = Counter()
+        samples: dict[tuple[str, str], str] = {}
+        for node_key in sorted(redacted_nodes_by_collection[collection_id]):
+            if not (refs := voice_refs_by_key.get(node_key)):
+                continue
+            per_node: dict[tuple[str, str], str] = {}
+            for ref in refs:
+                token_key = dv.parse_voice_cue_token(ref.source_file)
+                if token_key not in per_node or ref.source_file < per_node[token_key]:
+                    per_node[token_key] = ref.source_file
+            for token_key, sample_file in per_node.items():
+                counts[token_key] += 1
+                if token_key not in samples or sample_file < samples[token_key]:
+                    samples[token_key] = sample_file
+        for seq_idx, ((voice_dir, voice_token), count) in enumerate(
+            sorted(counts.items(), key=lambda item: (-item[1], item[0][0], item[0][1]))
+        ):
+            records.append(
+                dm.RedactedVoiceCueRecord(
+                    collection_id=collection_id,
+                    seq_idx=seq_idx,
+                    voice_dir=voice_dir,
+                    voice_token=voice_token,
+                    voiced_line_count=count,
+                    sample_file=samples[(voice_dir, voice_token)],
+                )
+            )
+    return records
+
+
+def _classify_dialog_redacted_speakers(
+    raw: dm.RawDialogueSnapshot,
+    normalizer: spk.SpeakerNormalizer,
+    ordered_lines: Sequence[ordering.OrderedDialogLine],
+) -> tuple[bool, list[tuple[str, str]]]:
+    has_unredacted = False
+    raw_pairs: list[tuple[str, str]] = []
+    for item in ordered_lines:
+        node = item.node
+        sig = spk.resolve_line_signals(
+            normalizer=normalizer,
+            npcs=raw.npcs,
+            gadgets=raw.gadgets,
+            talk_role_type=node.talk_role_type,
+            talk_role_id=node.talk_role_id,
+            role_name_hash=node.role_name_hash,
+            title_hash=node.title_hash,
+        )
+        display = sig.override if sig.override is not None else (sig.primary or ("", ""))
+        raw_pairs.append(display)
+        is_placeholder_paimon = (
+            node.talk_role_type == spk.TALK_ROLE_NPC
+            and (node.talk_role_id or "").strip() == _PLACEHOLDER_PAIMON_ROLE_ID
+            and sig.override is None
+        )
+        if not is_placeholder_paimon and (sig.override is not None or sig.primary is not None):
+            has_unredacted = True
+    if not has_unredacted:
+        return False, [("", "")] * len(ordered_lines)
+    return True, raw_pairs
+
+
+def _classify_reminder_redacted_speakers(
+    raw: dm.RawDialogueSnapshot,
+    normalizer: spk.SpeakerNormalizer,
+    ordered_reminders: Sequence[ordering.OrderedReminderLine],
+) -> tuple[bool, list[tuple[str, str]]]:
+    has_unredacted = False
+    raw_pairs: list[tuple[str, str]] = []
+    for item in ordered_reminders:
+        sig = spk.resolve_line_signals(
+            normalizer=normalizer,
+            npcs=raw.npcs,
+            gadgets=raw.gadgets,
+            talk_role_type=spk.TALK_ROLE_REMINDER,
+            talk_role_id=None,
+            reminder_speaker_hash=item.reminder.speaker_hash,
+        )
+        if sig.primary is not None:
+            has_unredacted = True
+            raw_pairs.append(sig.primary)
+        else:
+            raw_pairs.append(("", ""))
+    return has_unredacted, raw_pairs
+
+
+def _materialize_redacted_talks(
+    *,
+    raw: dm.RawDialogueSnapshot,
+    normalizer: spk.SpeakerNormalizer,
+    redacted_talks_by_collection: Mapping[str, Sequence[dl.RedactedTalkCandidate]],
+    voice_refs_by_key: Mapping[tuple[int, int], tuple[dm.DialogueVoiceRefRecord, ...]],
+    quest_subquests_by_id: Mapping[int, Sequence[dm.RawSubquest]],
+    quest_subquest_has_desc: Mapping[int, Mapping[int, bool]],
+    quest_visible_conv_inputs: Mapping[int, Sequence[ordering.QuestConversationInput]],
+    quest_visible_finish_map: Mapping[int, Mapping[int, Sequence[str]]],
+    quest_visible_sub_by_talk: Mapping[int, Mapping[int, int]],
+) -> tuple[list[dm.RedactedTalkRecord], list[dm.RedactedLineRecord]]:
+    talk_records: list[dm.RedactedTalkRecord] = []
+    line_records: list[dm.RedactedLineRecord] = []
+
+    for collection_id in sorted(redacted_talks_by_collection, key=_collection_meta_sort):
+        candidates = redacted_talks_by_collection[collection_id]
+        expanded: list[_ExpandedRedacted] = []
+        for cand in candidates:
+            if collection_id == "global_dialog" and cand.source_kind == "global_dialog":
+                for comp_lines in ordering.split_global_dialog_components(
+                    cand.nodes, cand.redacted_node_ids
+                ):
+                    if comp_lines:
+                        expanded.append((cand, comp_lines, None, comp_lines[0].node.id))
+            elif collection_id == "reminder" and cand.source_kind == "reminder":
+                for comp_rems in ordering.split_reminder_components(
+                    cand.reminders, cand.redacted_node_ids
+                ):
+                    if comp_rems:
+                        expanded.append((cand, None, comp_rems, comp_rems[0].reminder.id))
+            elif cand.source_kind == "reminder":
+                ordered_rems = [
+                    ordering.OrderedReminderLine(
+                        reminder=rem,
+                        seq_idx=idx,
+                        next_reminder_ids=(
+                            (rem.next_reminder_id,) if rem.next_reminder_id is not None else ()
+                        ),
+                    )
+                    for idx, rem in enumerate(cand.reminders)
+                ]
+                if ordered_rems:
+                    expanded.append((cand, None, ordered_rems, ordered_rems[0].reminder.id))
+            elif ordered_lines := ordering.order_dialog_nodes(
+                cand.nodes, cand.redacted_node_ids, init_dialog_id=cand.init_dialog_id
+            ):
+                expanded.append((cand, ordered_lines, None, ordered_lines[0].node.id))
+
+        if not expanded:
+            continue
+
+        ordered_items: list[tuple[_ExpandedRedacted, int | None]] = []
+        if collection_id.startswith("quest:"):
+            quest_id = int(collection_id.split(":", 1)[1])
+            sorted_subs = quest_subquests_by_id.get(quest_id, ())
+            visible_inputs = quest_visible_conv_inputs.get(quest_id, ())
+            visible_subs_by_talk = quest_visible_sub_by_talk.get(quest_id, {})
+            combined_inputs = list(visible_inputs)
+            combined_finish: dict[int, list[str]] = defaultdict(list)
+            for sub_id, keys in quest_visible_finish_map.get(quest_id, {}).items():
+                combined_finish[sub_id].extend(keys)
+            expanded_by_key: dict[str, _ExpandedRedacted] = {}
+            for idx, item in enumerate(expanded):
+                cand, _, _, first_node_id = item
+                rkey = f"__redacted__:{idx}"
+                expanded_by_key[rkey] = item
+                combined_inputs.append(
+                    ordering.QuestConversationInput(
+                        conv_key=rkey,
+                        talk_id=cand.talk_id,
+                        init_dialog_id=first_node_id,
+                        coop_sub_id=cand.coop_sub_id,
+                        quest_links=cand.quest_links,
+                        codex_sub_id=cand.codex_sub_id,
+                        codex_order=cand.codex_order,
+                    )
+                )
+                for sub_id in cand.finish_sub_ids:
+                    combined_finish[sub_id].append(rkey)
+            attributed = ordering.attribute_and_order_quest_conversations(
+                sorted_subs,
+                combined_inputs,
+                finish_cond_conv_map=combined_finish,
+                subquest_has_desc=quest_subquest_has_desc.get(quest_id),
+            )
+            for attr in attributed:
+                if (item := expanded_by_key.get(attr.conv_key)) is not None:
+                    sub_id = attr.subquest_id
+                    if sub_id is None and item[0].talk_id is not None:
+                        sub_id = visible_subs_by_talk.get(item[0].talk_id)
+                    ordered_items.append((item, sub_id))
+        elif collection_id in ("global_dialog", "reminder"):
+            ordered_items = [(item, None) for item in expanded]
+        else:
+            indexed = list(enumerate(expanded))
+            indexed.sort(
+                key=lambda pair: (
+                    pair[1][0].talk_id if pair[1][0].talk_id is not None else _MISSING_SORT_ID,
+                    pair[1][3],
+                    pair[0],
+                )
+            )
+            ordered_items = [(item, None) for _, item in indexed]
+
+        for seq_idx, ((cand, ordered_lines, ordered_rems, _), subquest_id) in enumerate(
+            ordered_items
+        ):
+            redacted_talk_id = len(talk_records) + 1
+            if ordered_rems is not None:
+                has_unredacted, speaker_pairs = _classify_reminder_redacted_speakers(
+                    raw, normalizer, ordered_rems
+                )
+                voiced_count = 0
+                for line_idx, (rem_item, (spk_chs, spk_en)) in enumerate(
+                    zip(ordered_rems, speaker_pairs, strict=True)
+                ):
+                    rem = rem_item.reminder
+                    assert rem.content_hash is not None
+                    if (VOICE_NS_REMINDER, rem.id) in voice_refs_by_key:
+                        voiced_count += 1
+                    line_records.append(
+                        dm.RedactedLineRecord(
+                            redacted_talk_id=redacted_talk_id,
+                            seq_idx=line_idx,
+                            source_ns=VOICE_NS_REMINDER,
+                            dialog_node_id=rem.id,
+                            text_key=str(rem.content_hash),
+                            next_dialog_ids_json=ordering.encode_dialog_id_list(
+                                rem_item.next_reminder_ids
+                            ),
+                            speaker_chs=spk_chs,
+                            speaker_en=spk_en,
+                        )
+                    )
+                talk_records.append(
+                    dm.RedactedTalkRecord(
+                        redacted_talk_id=redacted_talk_id,
+                        collection_id=collection_id,
+                        seq_idx=seq_idx,
+                        subquest_id=subquest_id,
+                        source_kind="reminder",
+                        talk_id=None,
+                        line_count=len(ordered_rems),
+                        voiced_line_count=voiced_count,
+                        has_unredacted_speakers=has_unredacted,
+                    )
+                )
+            else:
+                assert ordered_lines is not None
+                has_unredacted, speaker_pairs = _classify_dialog_redacted_speakers(
+                    raw, normalizer, ordered_lines
+                )
+                voiced_count = 0
+                for line_idx, (dlg_item, (spk_chs, spk_en)) in enumerate(
+                    zip(ordered_lines, speaker_pairs, strict=True)
+                ):
+                    node = dlg_item.node
+                    assert node.content_hash is not None
+                    if (VOICE_NS_DIALOG, node.id) in voice_refs_by_key:
+                        voiced_count += 1
+                    line_records.append(
+                        dm.RedactedLineRecord(
+                            redacted_talk_id=redacted_talk_id,
+                            seq_idx=line_idx,
+                            source_ns=VOICE_NS_DIALOG,
+                            dialog_node_id=node.id,
+                            text_key=str(node.content_hash),
+                            next_dialog_ids_json=ordering.encode_dialog_id_list(
+                                dlg_item.next_dialog_ids
+                            ),
+                            speaker_chs=spk_chs,
+                            speaker_en=spk_en,
+                        )
+                    )
+                talk_records.append(
+                    dm.RedactedTalkRecord(
+                        redacted_talk_id=redacted_talk_id,
+                        collection_id=collection_id,
+                        seq_idx=seq_idx,
+                        subquest_id=subquest_id,
+                        source_kind=cand.source_kind,
+                        talk_id=cand.talk_id,
+                        line_count=len(ordered_lines),
+                        voiced_line_count=voiced_count,
+                        has_unredacted_speakers=has_unredacted,
+                    )
+                )
+    return talk_records, line_records
 
 
 def _attach_redacted_metadata(
@@ -530,6 +926,13 @@ def _attach_redacted_metadata(
     normalizer: spk.SpeakerNormalizer,
     counts_by_collection: Mapping[str, tuple[int, int]],
     ordered_chapter_quests: Mapping[int, Sequence[int]],
+    voice_refs_by_key: Mapping[tuple[int, int], tuple[dm.DialogueVoiceRefRecord, ...]],
+    quest_subquests_by_id: Mapping[int, Sequence[dm.RawSubquest]],
+    quest_subquest_has_desc: Mapping[int, Mapping[int, bool]],
+    quest_visible_conv_inputs: Mapping[int, Sequence[ordering.QuestConversationInput]],
+    quest_visible_finish_map: Mapping[int, Mapping[int, Sequence[str]]],
+    quest_visible_sub_by_talk: Mapping[int, Mapping[int, int]],
+    previous_baseline: dm.DialogueBaselineSnapshot | None,
     speaker_records: list[dm.SpeakerRecord],
     dialogue_line_records: Sequence[dm.DialogueLineRecord],
     collection_records: list[dm.DialogueCollectionRecord],
@@ -542,9 +945,10 @@ def _attach_redacted_metadata(
     list[dm.ChapterRecord],
     list[dm.ActivityRecord],
     list[dm.ActivityLinkRecord],
-    dict[str, frozenset[int]],
     dict[str, tuple[int, ...]],
-    dict[int, tuple[str, str]],
+    list[dm.RedactedVoiceCueRecord],
+    list[dm.RedactedTalkRecord],
+    list[dm.RedactedLineRecord],
 ]:
     valid_collections_with_lines = {
         cid for cid, (_, line_count) in counts_by_collection.items() if line_count > 0
@@ -564,11 +968,12 @@ def _attach_redacted_metadata(
             activity_records,
             activity_link_records,
             {},
-            {},
-            {},
+            [],
+            [],
+            [],
         )
 
-    updated_speakers, raw_fallback_ids, id_to_pair = spk.resolve_metadata_fallback_speakers(
+    updated_speakers, raw_fallback_ids, _ = spk.resolve_metadata_fallback_speakers(
         speaker_records, analysis.metadata_speakers_by_collection
     )
     real_speakers_by_coll: dict[str, set[int]] = defaultdict(set)
@@ -662,7 +1067,13 @@ def _attach_redacted_metadata(
             existing_act_ids.add(activity_id)
             updated_activities.append(
                 dm.ActivityRecord(
-                    activity_id=activity_id, name_chs=title_pair[0], name_en=title_pair[1]
+                    activity_id=activity_id,
+                    name_chs=title_pair[0],
+                    name_en=title_pair[1],
+                    is_new=(
+                        previous_baseline is not None
+                        and activity_id not in previous_baseline.activity_ids
+                    ),
                 )
             )
             activities_changed = True
@@ -712,6 +1123,22 @@ def _attach_redacted_metadata(
                 redacted_line_count=r_count,
             )
         )
+    if (
+        analysis.has_redacted_reminder
+        and "reminder" not in existing_cids
+        and (r_count := redacted_counts.get("reminder", 0)) > 0
+    ):
+        existing_cids.add("reminder")
+        updated_collections.append(
+            dm.DialogueCollectionRecord(
+                collection_id="reminder",
+                kind="reminder",
+                sort_order=0,
+                title_chs="Reminder",
+                title_en="Reminder",
+                redacted_line_count=r_count,
+            )
+        )
 
     updated_collections.sort(key=lambda coll: _collection_meta_sort(coll.collection_id))
     updated_chapters = [
@@ -724,15 +1151,30 @@ def _attach_redacted_metadata(
         )
         for chapter in chapter_records
     ]
+    redacted_voice_cues = _build_redacted_voice_cues(
+        analysis.redacted_nodes_by_collection, voice_refs_by_key
+    )
+    redacted_talks, redacted_lines = _materialize_redacted_talks(
+        raw=raw,
+        normalizer=normalizer,
+        redacted_talks_by_collection=analysis.redacted_talks_by_collection,
+        voice_refs_by_key=voice_refs_by_key,
+        quest_subquests_by_id=quest_subquests_by_id,
+        quest_subquest_has_desc=quest_subquest_has_desc,
+        quest_visible_conv_inputs=quest_visible_conv_inputs,
+        quest_visible_finish_map=quest_visible_finish_map,
+        quest_visible_sub_by_talk=quest_visible_sub_by_talk,
+    )
     return (
         updated_speakers,
         updated_collections,
         updated_chapters,
         updated_activities,
         updated_activity_links,
-        analysis.redacted_nodes_by_collection,
         filtered_fallback_ids,
-        id_to_pair,
+        redacted_voice_cues,
+        redacted_talks,
+        redacted_lines,
     )
 
 
@@ -747,7 +1189,11 @@ def _build_snapshot_from_resolved(
     manual_textmap_en: Mapping[str, str] | None,
     substitutions: SubstitutionTable | None,
     previous_baseline: dm.DialogueBaselineSnapshot | None,
+    baseline_doc_id_by_key_chs: Mapping[str, int] | None,
+    baseline_doc_id_by_key_en: Mapping[str, int] | None,
     beta_provenance: dm.BetaProvenance | None,
+    voice_entries: Sequence[dm.DialogueVoiceEntry] = (),
+    skip_changelog: bool = False,
 ) -> dm.DialogueBuildResult:
     assert raw_textmap_chs is not None and raw_textmap_en is not None
     all_convs, conv_by_key = dl.deduplicate_and_link_conversations(
@@ -855,6 +1301,11 @@ def _build_snapshot_from_resolved(
     }
 
     quest_conv_order: dict[int, list[tuple[str, int | None]]] = {}
+    quest_subquests_by_id: dict[int, list[dm.RawSubquest]] = {}
+    quest_subquest_has_desc: dict[int, dict[int, bool]] = {}
+    quest_visible_conv_inputs: dict[int, list[ordering.QuestConversationInput]] = {}
+    quest_visible_finish_map: dict[int, dict[int, list[str]]] = {}
+    quest_visible_sub_by_talk: dict[int, dict[int, int]] = {}
     subquest_records: list[dm.SubquestRecord] = []
     sub_order_by_quest: dict[int, dict[int, int]] = {}
     sub_to_quest: dict[int, int] = {}
@@ -878,6 +1329,7 @@ def _build_snapshot_from_resolved(
             unique_subs.append(subquest)
 
         sorted_subs = sorted(unique_subs, key=lambda sub: (sub.order, sub.sub_id))
+        quest_subquests_by_id[quest_id] = sorted_subs
         subquest_has_desc: dict[int, bool] = {}
         quest_sub_orders: dict[int, int] = {}
         for subquest in sorted_subs:
@@ -897,6 +1349,7 @@ def _build_snapshot_from_resolved(
                     step_desc_en=step_en,
                 )
             )
+        quest_subquest_has_desc[quest_id] = subquest_has_desc
         sub_order_by_quest[quest_id] = quest_sub_orders
 
         q_convs = quest_convs_map.get(quest_id)
@@ -928,6 +1381,8 @@ def _build_snapshot_from_resolved(
             )
             for done_sub in conv.finish_subs_by_quest.get(quest_id, ()):
                 finish_map[done_sub].append(conv.conv_key)
+        quest_visible_conv_inputs[quest_id] = conv_inputs
+        quest_visible_finish_map[quest_id] = finish_map
         attributed = ordering.attribute_and_order_quest_conversations(
             sorted_subs,
             conv_inputs,
@@ -935,6 +1390,15 @@ def _build_snapshot_from_resolved(
             subquest_has_desc=subquest_has_desc,
         )
         quest_conv_order[quest_id] = [(item.conv_key, item.subquest_id) for item in attributed]
+        vis_sub_by_talk: dict[int, int] = {}
+        for item in attributed:
+            if (
+                item.subquest_id is not None
+                and (talk_id := conv_by_key[item.conv_key].talk_id) is not None
+            ):
+                vis_sub_by_talk.setdefault(talk_id, item.subquest_id)
+        if vis_sub_by_talk:
+            quest_visible_sub_by_talk[quest_id] = vis_sub_by_talk
 
     quest_primary_activity, activity_records, activity_link_records = _aggregate_activities(
         raw,
@@ -943,6 +1407,7 @@ def _build_snapshot_from_resolved(
         quest_chapter_by_id,
         activity_convs_map,
         normalizer,
+        previous_baseline=previous_baseline,
     )
     quest_records = [
         dm.QuestRecord(
@@ -1233,6 +1698,18 @@ def _build_snapshot_from_resolved(
         ) in enumerate(zip(staged_lines, unified_speakers, strict=True), start=1)
     ]
 
+    voice_refs_by_key = {
+        (entry.source_ns, entry.dialog_node_id): entry.refs for entry in voice_entries
+    }
+    voiced_line_ids = _compute_voiced_line_ids(
+        conversation_records, dialogue_line_records, voice_refs_by_key
+    )
+    voiced_count_by_collection: Counter[str] = Counter()
+    if voiced_line_ids:
+        for line in dialogue_line_records:
+            if line.line_id in voiced_line_ids:
+                voiced_count_by_collection[line.collection_id] += 1
+
     chapter_records: list[dm.ChapterRecord] = []
     for chapter_id in sorted(ordered_chapter_quests):
         chapter = raw.chapters[chapter_id]
@@ -1260,6 +1737,10 @@ def _build_snapshot_from_resolved(
                 quest_count=len(member_ids),
                 conversation_count=ch_conv_count,
                 line_count=ch_line_count,
+                is_new=(
+                    previous_baseline is not None
+                    and chapter_id not in previous_baseline.chapter_ids
+                ),
             )
         )
 
@@ -1289,6 +1770,7 @@ def _build_snapshot_from_resolved(
                 desc_en=desc[1],
                 line_count=line_count,
                 conversation_count=conv_count,
+                voiced_line_count=voiced_count_by_collection.get(collection_id, 0),
             )
         )
 
@@ -1330,9 +1812,10 @@ def _build_snapshot_from_resolved(
     if reminder_components:
         add_collection("reminder", "reminder", title=("Reminder", "Reminder"))
 
-    redacted_nodes_by_collection: dict[str, frozenset[int]] = {}
     fallback_speaker_ids_by_collection: dict[str, tuple[int, ...]] = {}
-    speaker_pair_by_id: dict[int, tuple[str, str]] = {}
+    redacted_voice_cues: list[dm.RedactedVoiceCueRecord] = []
+    redacted_talks: list[dm.RedactedTalkRecord] = []
+    redacted_lines: list[dm.RedactedLineRecord] = []
     if beta_provenance is not None:
         (
             speaker_records,
@@ -1340,9 +1823,10 @@ def _build_snapshot_from_resolved(
             chapter_records,
             activity_records,
             activity_link_records,
-            redacted_nodes_by_collection,
             fallback_speaker_ids_by_collection,
-            speaker_pair_by_id,
+            redacted_voice_cues,
+            redacted_talks,
+            redacted_lines,
         ) = _attach_redacted_metadata(
             raw=raw,
             resolved_by_hash=resolved_by_hash,
@@ -1350,6 +1834,13 @@ def _build_snapshot_from_resolved(
             normalizer=normalizer,
             counts_by_collection=counts_by_collection,
             ordered_chapter_quests=ordered_chapter_quests,
+            voice_refs_by_key=voice_refs_by_key,
+            quest_subquests_by_id=quest_subquests_by_id,
+            quest_subquest_has_desc=quest_subquest_has_desc,
+            quest_visible_conv_inputs=quest_visible_conv_inputs,
+            quest_visible_finish_map=quest_visible_finish_map,
+            quest_visible_sub_by_talk=quest_visible_sub_by_talk,
+            previous_baseline=previous_baseline,
             speaker_records=speaker_records,
             dialogue_line_records=dialogue_line_records,
             collection_records=collection_records,
@@ -1358,18 +1849,28 @@ def _build_snapshot_from_resolved(
             activity_link_records=activity_link_records,
         )
 
-    changelog_collections, changelog_speakers, changelog_new_line_ids = compute_dialogue_changelog(
-        collections=collection_records,
-        conversations=conversation_records,
-        dialogue_lines=dialogue_line_records,
-        baseline=previous_baseline,
-        redacted_nodes_by_collection=redacted_nodes_by_collection,
-        fallback_speaker_ids_by_collection=fallback_speaker_ids_by_collection,
-        speaker_pair_by_id=speaker_pair_by_id,
-    )
+    if skip_changelog:
+        changelog_lines: list[dm.DialogueChangelogLineRecord] = []
+        changelog_collections: list[dm.DialogueChangelogCollectionRecord] = []
+        changelog_speakers: list[dm.DialogueChangelogSpeakerRecord] = []
+    else:
+        changelog_lines, changelog_collections, changelog_speakers = compute_dialogue_changelog(
+            collections=collection_records,
+            conversations=conversation_records,
+            dialogue_lines=dialogue_line_records,
+            baseline=previous_baseline,
+            baseline_doc_id_by_key_chs=baseline_doc_id_by_key_chs,
+            baseline_doc_id_by_key_en=baseline_doc_id_by_key_en,
+            voiced_line_ids=voiced_line_ids,
+            fallback_speaker_ids_by_collection=fallback_speaker_ids_by_collection,
+        )
     return dm.DialogueBuildResult(
         version=raw.version,
-        previous_version=previous_baseline.version if previous_baseline is not None else None,
+        previous_version=(
+            previous_baseline.version
+            if previous_baseline is not None and not skip_changelog
+            else None
+        ),
         speakers=speaker_records,
         activities=activity_records,
         activity_links=activity_link_records,
@@ -1382,9 +1883,14 @@ def _build_snapshot_from_resolved(
         dialogue_lines=dialogue_line_records,
         collection_speaker_counts=spk.build_collection_speaker_counts(
             dialogue_line_records,
+            voiced_line_ids=voiced_line_ids,
             fallback_speaker_ids_by_collection=fallback_speaker_ids_by_collection,
         ),
+        changelog_lines=changelog_lines,
         changelog_collections=changelog_collections,
         changelog_speakers=changelog_speakers,
-        changelog_new_line_ids=changelog_new_line_ids,
+        voice_entries=list(voice_entries),
+        redacted_voice_cues=redacted_voice_cues,
+        redacted_talks=redacted_talks,
+        redacted_lines=redacted_lines,
     )

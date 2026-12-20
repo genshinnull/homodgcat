@@ -35,6 +35,8 @@ from homodgcat.core.types import (
     Channel,
     CollectionKind,
     ConversationSourceKind,
+    DialogueChangeFilter,
+    DialogueChangelogStatus,
     DialogueRefSourceKind,
     ExcelChangeKind,
     ExcelSearchScope,
@@ -311,6 +313,7 @@ class SpeakerSummary(Struct, frozen=True, kw_only=True):
 class CollectionSpeakerBreakdown(Struct, frozen=True, kw_only=True):
     name: str
     line_count: int
+    voiced_line_count: int = 0
     is_metadata_fallback: bool = False
     override_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
     title_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
@@ -319,9 +322,53 @@ class CollectionSpeakerBreakdown(Struct, frozen=True, kw_only=True):
 class ChangelogSpeakerBreakdown(Struct, frozen=True, kw_only=True):
     name: str
     new_line_count: int
+    new_voiced_line_count: int = 0
     is_metadata_fallback: bool = False
     override_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
     title_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
+
+
+class DialogueVoiceRefView(Struct, frozen=True, kw_only=True, gc=False):
+    source_file: str
+    gender: int = 0
+
+
+class RedactedVoiceCueView(Struct, frozen=True, kw_only=True, gc=False):
+    voice_dir: str
+    voice_token: str
+    voiced_line_count: int
+    sample_file: str
+
+
+class RedactedLineView(Struct, frozen=True, kw_only=True):
+    seq_idx: int
+    source_ns: int
+    dialog_node_id: int
+    text_key: str
+    next_dialog_ids: list[int] = field(default_factory=list)
+    branch_depth: int = 0
+    back_edge_ids: list[int] = field(default_factory=list)
+    speaker_name: str | None = None
+    voices: list[DialogueVoiceRefView] = field(default_factory=list)
+
+
+class RedactedTalkView(Struct, frozen=True, kw_only=True):
+    redacted_talk_id: int
+    collection_id: str
+    seq_idx: int = 0
+    subquest_id: int | None = None
+    source_kind: ConversationSourceKind
+    talk_id: int | None = None
+    line_count: int = 0
+    voiced_line_count: int = 0
+    has_unredacted_speakers: bool = False
+    lines: list[RedactedLineView] = field(default_factory=list)
+
+
+class DialogueChangeFilterCounts(Struct, frozen=True, kw_only=True, gc=False):
+    all: int = 0
+    changed: int = 0
+    new: int = 0
 
 
 class DialogueLineSecondary(Struct, frozen=True, kw_only=True):
@@ -352,6 +399,7 @@ class DialogueLineView(Struct, frozen=True, kw_only=True):
     next_dialog_ids: list[int] = field(default_factory=list)
     branch_depth: int = 0
     back_edge_ids: list[int] = field(default_factory=list)
+    voices: list[DialogueVoiceRefView] = field(default_factory=list)
     secondary: DialogueLineSecondary | None = None
     change: HitChange | None = None
 
@@ -425,6 +473,7 @@ class SubquestView(Struct, frozen=True, kw_only=True):
     step_desc: str = ""
     conversations: list[ConversationView] = field(default_factory=list)
     subtitles: list[SubtitleView] = field(default_factory=list)
+    redacted_talks: list[RedactedTalkView] = field(default_factory=list)
     secondary: SubquestSecondary | None = None
 
 
@@ -454,6 +503,7 @@ class ChapterSummary(Struct, frozen=True, kw_only=True):
     conversation_count: int = 0
     line_count: int = 0
     redacted_line_count: int = 0
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class ChapterQuestSummary(Struct, frozen=True, kw_only=True):
@@ -476,6 +526,7 @@ class ActivitySummary(Struct, frozen=True, kw_only=True):
     activity_id: int
     title: str = ""
     link_count: int = 0
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class ChapterResponse(Struct, frozen=True, kw_only=True):
@@ -503,6 +554,7 @@ class CollectionSummary(Struct, frozen=True, kw_only=True):
     conversation_count: int = 0
     subtitle_count: int = 0
     redacted_line_count: int = 0
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class CollectionDetail(Struct, frozen=True, kw_only=True):
@@ -515,9 +567,16 @@ class CollectionDetail(Struct, frozen=True, kw_only=True):
     activities: list[ActivitySummary] = field(default_factory=list)
     subtitle_count: int = 0
     speaker_count: int = 0
+    voiced_line_count: int = 0
+    redacted_voiced_line_count: int = 0
     changelog_new_line_count: int = 0
     changelog_modified_line_count: int = 0
+    secondary_changelog_new_line_count: int = 0
     secondary_changelog_modified_line_count: int = 0
+    counterpart_locale: Locale | None = None
+    counterpart_changelog_new_line_count: int = 0
+    counterpart_changelog_modified_line_count: int = 0
+    other_channel_has_changelog: bool = False
     changelog_redacted_line_count: int = 0
     is_new_in_changelog: bool = False
     secondary_title: str | None = None
@@ -525,6 +584,7 @@ class CollectionDetail(Struct, frozen=True, kw_only=True):
     secondary_chapter_num: str | None = None
     secondary_chapter_title: str | None = None
     speakers: list[CollectionSpeakerBreakdown] = field(default_factory=list)
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
 
 
 class DialogueBrowseCounts(Struct, frozen=True, kw_only=True, gc=False):
@@ -544,6 +604,7 @@ class QuestListPage(Struct, frozen=True, kw_only=True):
     limit: int | None
     offset: int
     quests: list[CollectionSummary] = field(default_factory=list)
+    filter_counts: DialogueChangeFilterCounts | None = None
 
 
 class QuestCollectionContent(
@@ -557,6 +618,8 @@ class QuestCollectionContent(
     subquests: list[SubquestView] = field(default_factory=list)
     unattached_conversations: list[ConversationView] = field(default_factory=list)
     unattached_subtitles: list[SubtitleView] = field(default_factory=list)
+    unattached_redacted_talks: list[RedactedTalkView] = field(default_factory=list)
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
 
 
 class FlatCollectionContent(
@@ -568,6 +631,8 @@ class FlatCollectionContent(
     collection_id: str
     kind: CollectionKind
     conversations: list[ConversationView] = field(default_factory=list)
+    redacted_talks: list[RedactedTalkView] = field(default_factory=list)
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
 
 
 BoundedCollectionContent = QuestCollectionContent | FlatCollectionContent
@@ -581,7 +646,10 @@ class PoolPageResponse(Struct, frozen=True, kw_only=True):
     total_conversations: int
     limit: int | None = None
     offset: int = 0
+    changes_only: bool = False
     conversations: list[ConversationView] = field(default_factory=list)
+    redacted_talks: list[RedactedTalkView] = field(default_factory=list)
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
 
 
 class PoolWindowResponse(Struct, frozen=True, kw_only=True):
@@ -613,6 +681,9 @@ class QuestTagSummary(Struct, frozen=True, kw_only=True):
     quest_count: int
     line_count: int = 0
     quest_families: list[QuestFamily] = field(default_factory=list)
+    changed_quest_count: int = 0
+    new_quest_count: int = 0
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class QuestTagQuest(Struct, frozen=True, kw_only=True):
@@ -675,6 +746,7 @@ class ChangelogSpeakerCollection(Struct, frozen=True, kw_only=True):
     chapter_title: str | None = None
     is_new_collection: bool = False
     new_line_count: int = 0
+    new_voiced_line_count: int = 0
     modified_line_count: int = 0
     redacted_line_count: int = 0
 
@@ -870,13 +942,17 @@ __all__ = [
     "ConversationSourceKind",
     "ConversationView",
     "DialogueBrowseCounts",
+    "DialogueChangeFilter",
+    "DialogueChangeFilterCounts",
     "DialogueChangelogEntry",
     "DialogueChangelogResponse",
+    "DialogueChangelogStatus",
     "DialogueChangelogSummaryCounts",
     "DialogueLineRef",
     "DialogueLineSecondary",
     "DialogueLineView",
     "DialogueRefSourceKind",
+    "DialogueVoiceRefView",
     "DiffBlock",
     "DiffDeleteBlock",
     "DiffEqualBlock",
@@ -934,6 +1010,9 @@ __all__ = [
     "QuestTagQuest",
     "QuestTagResponse",
     "QuestTagSummary",
+    "RedactedLineView",
+    "RedactedTalkView",
+    "RedactedVoiceCueView",
     "RefKind",
     "RemovedExcelField",
     "RemovedExcelFieldSecondary",

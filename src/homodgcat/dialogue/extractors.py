@@ -6,7 +6,7 @@ import logging
 import operator
 import threading
 import types
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Protocol, cast, runtime_checkable
 
 import msgspec
@@ -14,7 +14,11 @@ import msgspec
 from homodgcat.core.types import UTF8_BOM_BYTES, decode_json_bytes, decode_json_rows, is_ascii_int
 from homodgcat.dialogue import models as dm
 from homodgcat.schemas import models as sm
-from homodgcat.schemas.helpers import is_active_binoutput_doc, list_binoutput_group_files
+from homodgcat.schemas.helpers import (
+    is_active_binoutput_doc,
+    is_strict_dict_list,
+    list_binoutput_group_files,
+)
 from homodgcat.sources.base import SnapshotReader, read_bytes_batch
 from homodgcat.text.metadata import extract_localization_subtitle_map
 
@@ -28,6 +32,13 @@ type _SourceMappingKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 type _TalkPayload = tuple[int, str | None, tuple[dm.RawDialogNode, ...]]
 
 
+class _RejectedTalk(msgspec.Struct, frozen=True, gc=False):
+    talk_id: int | None = None
+
+
+type _TalkBlobResult = _TalkPayload | _RejectedTalk | None
+
+
 @runtime_checkable
 class _OidSnapshotReader(Protocol):
     def blob_oid(self, path: str) -> str | None: ...
@@ -38,7 +49,7 @@ class DialogueBlobCache:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.ordinary_talks: dict[_SourceMappingKey, dict[str, _TalkPayload | None]] = {}
+        self.ordinary_talks: dict[_SourceMappingKey, dict[str, _TalkBlobResult]] = {}
         self._buckets: dict[object, dict[str, object]] = {}
 
     def bucket[T](self, key: object) -> dict[str, T]:
@@ -554,9 +565,9 @@ def _extract_talks(
     blob_cache: DialogueBlobCache,
     is_coop: bool,
     paths: Sequence[str] | None = None,
-) -> tuple[dm.RawTalk, ...]:
+) -> tuple[tuple[dm.RawTalk, ...], frozenset[int], frozenset[str]]:
     if (source_entry := field_mapping.sources.get(source_group)) is None:
-        return ()
+        return (), frozenset(), frozenset()
     fields = source_entry.fields
     required_element_keys = source_entry.required_element_keys
     sm_key = _source_mapping_key(source_entry)
@@ -566,25 +577,29 @@ def _extract_talks(
     decoder = _talk_doc_decoder(sm_key, talk_id_key, talk_type_key, dialog_list_key)
     fallback_fields = {**fields, "talkId": "talkId"} if talk_id_key != "talkId" else None
 
-    def parse_blob(path: str, raw: bytes) -> tuple[_TalkPayload | None, bool]:
+    def parse_blob(path: str, raw: bytes) -> tuple[_TalkBlobResult, bool]:
         if decoder is not None:
             try:
                 talk_id, fallback_talk_id, talk_type, dialog_list = _GET_DECODED_TALK(
                     decoder.decode(raw.removeprefix(UTF8_BOM_BYTES))
                 )
                 resolved_talk_id = talk_id if type(talk_id) is int else fallback_talk_id
-                if (
-                    type(resolved_talk_id) is not int
-                    or not isinstance(dialog_list, list)
-                    or not dialog_list
-                ):
-                    return None, True
-                nodes = _extract_dialog_nodes(dialog_list, fields, typed=True)
-                return (
-                    ((resolved_talk_id, _as_str(talk_type) if talk_type_key else None, nodes), True)
-                    if nodes
-                    else (None, True)
-                )
+                if type(resolved_talk_id) is int:
+                    if not isinstance(dialog_list, list) or not dialog_list:
+                        return None, True
+                    nodes = _extract_dialog_nodes(dialog_list, fields, typed=True)
+                    return (
+                        (
+                            (
+                                resolved_talk_id,
+                                _as_str(talk_type) if talk_type_key else None,
+                                nodes,
+                            ),
+                            True,
+                        )
+                        if nodes
+                        else (None, True)
+                    )
             except msgspec.ValidationError:
                 pass
             except msgspec.DecodeError:
@@ -605,6 +620,16 @@ def _extract_talks(
         if not is_active_binoutput_doc(
             parsed, source_group, active_fields, required_element_keys=required_element_keys
         ):
+            if is_active_binoutput_doc(
+                parsed, source_group, active_fields, required_element_keys=()
+            ):
+                rej_talk_id = _as_int(parsed.get("talkId" if use_fallback else talk_id_key))
+                return _RejectedTalk(rej_talk_id), True
+            if any(
+                key != "talks" and is_strict_dict_list(val) and val for key, val in parsed.items()
+            ):
+                rej_talk_id = _as_int(parsed.get(talk_id_key)) or _as_int(parsed.get("talkId"))
+                return _RejectedTalk(rej_talk_id), True
             return None, True
         talk_id = _as_int(parsed.get("talkId" if use_fallback else talk_id_key))
         raw_dialogs = parsed.get(dialog_list_key)
@@ -628,23 +653,33 @@ def _extract_talks(
     }
     target_paths = list(sub_ids) if is_coop else all_paths
 
-    return tuple(
-        dm.RawTalk(
-            talk_id=item[0],
-            source_path=path,
-            talk_type="COOP" if is_coop else item[1],
-            coop_sub_id=sub_ids[path] if is_coop else None,
-            dialog_list=item[2],
+    talks: list[dm.RawTalk] = []
+    rejected_ids: set[int] = set()
+    rejected_paths: set[str] = set()
+    for path, item in blob_cache.iter_blobs(
+        dialogue_reader,
+        target_paths,
+        ("coop", sm_key),
+        parse_blob,
+        ordinary_key=None if is_coop else sm_key,
+    ):
+        if item is None:
+            continue
+        if isinstance(item, _RejectedTalk):
+            rejected_paths.add(path)
+            if item.talk_id is not None:
+                rejected_ids.add(item.talk_id)
+            continue
+        talks.append(
+            dm.RawTalk(
+                talk_id=item[0],
+                source_path=path,
+                talk_type="COOP" if is_coop else item[1],
+                coop_sub_id=sub_ids[path] if is_coop else None,
+                dialog_list=item[2],
+            )
         )
-        for path, item in blob_cache.iter_blobs(
-            dialogue_reader,
-            target_paths,
-            ("coop", sm_key),
-            parse_blob,
-            ordinary_key=None if is_coop else sm_key,
-        )
-        if item is not None
-    )
+    return tuple(talks), frozenset(rejected_ids), frozenset(rejected_paths)
 
 
 def _extract_global_dialog_nodes(
@@ -1124,6 +1159,8 @@ class RawNonOrdinaryBinOutput(msgspec.Struct, kw_only=True, frozen=True):
     activity_group_links: tuple[dm.RawTalkLink, ...]
     gadget_group_links: tuple[dm.RawTalkLink, ...]
     storyboard_group_links: tuple[dm.RawTalkLink, ...]
+    inactive_coop_talk_ids: tuple[int, ...] = ()
+    inactive_coop_talk_paths: tuple[str, ...] = ()
 
 
 def assemble_raw_dialogue_snapshot(
@@ -1131,6 +1168,9 @@ def assemble_raw_dialogue_snapshot(
     excel: RawExcelTables,
     ordinary_talks: tuple[dm.RawTalk, ...],
     other: RawNonOrdinaryBinOutput,
+    *,
+    inactive_talk_ids: Iterable[int] = (),
+    inactive_talk_paths: Iterable[str] = (),
 ) -> dm.RawDialogueSnapshot:
     loc_subs = excel.localization_subtitles
     cutscene_subtitles: dict[int, dm.RawCutsceneSubtitle] = {}
@@ -1168,6 +1208,28 @@ def assemble_raw_dialogue_snapshot(
         gadget_group_links=other.gadget_group_links,
         storyboard_group_links=other.storyboard_group_links,
         talk_excel_links=excel.talk_excel_links,
+        inactive_talk_ids=frozenset((*inactive_talk_ids, *other.inactive_coop_talk_ids)),
+        inactive_talk_paths=frozenset((*inactive_talk_paths, *other.inactive_coop_talk_paths)),
+    )
+
+
+def extract_ordinary_talks_with_inactive(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    paths: Sequence[str],
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache | None = None,
+) -> tuple[tuple[dm.RawTalk, ...], frozenset[int], frozenset[str]]:
+    cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+    return _extract_talks(
+        dialogue_reader,
+        field_mapping,
+        source_group=sm.BINOUTPUT_TALK_GROUP,
+        version_label=version_label,
+        blob_cache=cache,
+        is_coop=False,
+        paths=paths,
     )
 
 
@@ -1179,16 +1241,14 @@ def extract_ordinary_talks_subset(
     version_label: str,
     blob_cache: DialogueBlobCache | None = None,
 ) -> tuple[dm.RawTalk, ...]:
-    cache = blob_cache if blob_cache is not None else DialogueBlobCache()
-    return _extract_talks(
+    talks, _, _ = extract_ordinary_talks_with_inactive(
         dialogue_reader,
         field_mapping,
-        source_group=sm.BINOUTPUT_TALK_GROUP,
+        paths,
         version_label=version_label,
-        blob_cache=cache,
-        is_coop=False,
-        paths=paths,
+        blob_cache=blob_cache,
     )
+    return talks
 
 
 def extract_excel_tables(
@@ -1367,9 +1427,7 @@ def extract_excel_tables(
                 activity_id=activity_id, name_hash=name_hash
             ),
         ),
-        activity_quests=()
-        if for_baseline
-        else load_table(
+        activity_quests=load_table(
             sm.NEW_ACTIVITY_MAIN_QUEST_TABLE,
             "activityType questIdList",
             (_OPT_INT_TYPE, _OPT_INT_TUPLE_TYPE),
@@ -1458,15 +1516,16 @@ def extract_non_ordinary_binoutput(
             version_label,
         )
 
+    coop_talks, inactive_coop_ids, inactive_coop_paths = _extract_talks(
+        dialogue_reader,
+        field_mapping,
+        source_group=sm.BINOUTPUT_TALK_COOP_GROUP,
+        version_label=version_label,
+        blob_cache=cache,
+        is_coop=True,
+    )
     return RawNonOrdinaryBinOutput(
-        coop_talks=_extract_talks(
-            dialogue_reader,
-            field_mapping,
-            source_group=sm.BINOUTPUT_TALK_COOP_GROUP,
-            version_label=version_label,
-            blob_cache=cache,
-            is_coop=True,
-        ),
+        coop_talks=coop_talks,
         quest_binoutputs=_extract_quest_binoutputs(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
@@ -1482,6 +1541,8 @@ def extract_non_ordinary_binoutput(
         activity_group_links=group_links(sm.BINOUTPUT_ACTIVITY_GROUP, "activityId", None),
         gadget_group_links=group_links(sm.BINOUTPUT_GADGET_GROUP, None, "talks.questId"),
         storyboard_group_links=group_links(sm.BINOUTPUT_STORYBOARD_GROUP, None, "talks.questId"),
+        inactive_coop_talk_ids=tuple(sorted(inactive_coop_ids)),
+        inactive_coop_talk_paths=tuple(sorted(inactive_coop_paths)),
     )
 
 
@@ -1495,6 +1556,14 @@ def extract_raw_dialogue_snapshot(
     blob_cache: DialogueBlobCache | None = None,
 ) -> dm.RawDialogueSnapshot:
     cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+    ordinary_talks, inactive_ord_ids, inactive_ord_paths = _extract_talks(
+        dialogue_reader,
+        field_mapping,
+        source_group=sm.BINOUTPUT_TALK_GROUP,
+        version_label=version_label,
+        blob_cache=cache,
+        is_coop=False,
+    )
     return assemble_raw_dialogue_snapshot(
         version_label,
         extract_excel_tables(
@@ -1504,15 +1573,10 @@ def extract_raw_dialogue_snapshot(
             include_speaker_tables=include_speaker_tables,
             blob_cache=cache,
         ),
-        _extract_talks(
-            dialogue_reader,
-            field_mapping,
-            source_group=sm.BINOUTPUT_TALK_GROUP,
-            version_label=version_label,
-            blob_cache=cache,
-            is_coop=False,
-        ),
+        ordinary_talks,
         extract_non_ordinary_binoutput(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
+        inactive_talk_ids=inactive_ord_ids,
+        inactive_talk_paths=inactive_ord_paths,
     )

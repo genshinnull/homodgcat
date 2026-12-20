@@ -741,9 +741,26 @@ def _build_dual_channel_synthetic_inputs() -> tuple[
                 line_count=1,
             ),
         ],
-        changelog_collections=[],
-        changelog_speakers=[],
-        changelog_new_line_ids=(103,),
+        changelog_lines=[
+            dm.DialogueChangelogLineRecord(
+                line_id=102, change_kind_chs="modified", old_doc_id_chs=3
+            ),
+            dm.DialogueChangelogLineRecord(line_id=103, change_kind_chs="added"),
+        ],
+        changelog_collections=[
+            dm.DialogueChangelogCollectionRecord(
+                collection_id="quest:1",
+                is_new_collection=False,
+                modified_line_count_chs=1,
+            ),
+        ],
+        changelog_speakers=[
+            dm.DialogueChangelogSpeakerRecord(
+                collection_id="quest:1",
+                speaker_id=1,
+                modified_line_count_chs=1,
+            ),
+        ],
     )
 
     beta_dlg = dm.DialogueBuildResult(
@@ -922,28 +939,54 @@ def _build_dual_channel_synthetic_inputs() -> tuple[
                 is_metadata_fallback=True,
             ),
         ],
+        changelog_lines=[
+            dm.DialogueChangelogLineRecord(
+                line_id=202,
+                change_kind_chs="modified",
+                change_kind_en="modified",
+                old_doc_id_chs=4,
+                old_doc_id_en=6,
+            ),
+            dm.DialogueChangelogLineRecord(
+                line_id=203,
+                change_kind_chs="added",
+                change_kind_en="added",
+            ),
+        ],
         changelog_collections=[
+            dm.DialogueChangelogCollectionRecord(
+                collection_id="quest:1",
+                is_new_collection=False,
+                modified_line_count_chs=1,
+                modified_line_count_en=1,
+            ),
             dm.DialogueChangelogCollectionRecord(
                 collection_id="quest:2",
                 is_new_collection=True,
-                new_line_count=1,
+                new_line_count_chs=1,
+                new_line_count_en=1,
                 redacted_line_count=3,
-            )
+            ),
         ],
         changelog_speakers=[
             dm.DialogueChangelogSpeakerRecord(
+                collection_id="quest:1",
+                speaker_id=9,
+                modified_line_count_chs=1,
+                modified_line_count_en=1,
+            ),
+            dm.DialogueChangelogSpeakerRecord(
                 collection_id="quest:2",
                 speaker_id=7,
-                new_line_count=1,
+                new_line_count_chs=1,
+                new_line_count_en=1,
             ),
             dm.DialogueChangelogSpeakerRecord(
                 collection_id="quest:2",
                 speaker_id=10,
-                new_line_count=0,
                 is_metadata_fallback=True,
             ),
         ],
-        changelog_new_line_ids=(203,),
     )
     return text_result, {"REL": rel_dlg, "BETA": beta_dlg}
 
@@ -969,15 +1012,13 @@ def test_hybrid_sqlite_dedup_pruning_ref_kinds_and_mod_backfill(
         dialogue_result=by_channel if single_pass else None,
         populate_ref_kinds=bool(single_pass),
     )
-    remapped_new_ids = sw.write_dialogue_tables(conn, by_channel)
-    assert set(remapped_new_ids) == {"REL", "BETA"}
+    sw.write_dialogue_tables(conn, by_channel)
     sw.finalize_sqlite(
         conn,
         staging,
         db_path,
         prune_overlap=not single_pass,
         ref_kinds_populated=single_pass,
-        changelog_new_line_ids=remapped_new_ids,
         threads=1,
     )
 
@@ -1080,34 +1121,34 @@ def test_hybrid_sqlite_dedup_pruning_ref_kinds_and_mod_backfill(
         assert ref_kinds[(12, "k_rel_only")] == (bm.REF_KIND_DIALOGUE, bm.REF_KIND_EXCEL)
 
         cl_colls = {
-            (str(ch), str(cid)): (int(is_new), int(nl), int(mc), int(me), int(rc))
-            for ch, cid, is_new, nl, mc, me, rc in check_conn.execute(
-                "SELECT channel, collection_id, is_new_collection, new_line_count, "
-                "modified_line_count_chs, modified_line_count_en, redacted_line_count "
-                "FROM dialogue_changelog_collections"
+            (str(ch), str(cid)): (int(is_new), int(nl_c), int(nl_e), int(mc), int(me), int(rc))
+            for ch, cid, is_new, nl_c, nl_e, mc, me, rc in check_conn.execute(
+                "SELECT channel, collection_id, is_new_collection, new_line_count_chs, "
+                "new_line_count_en, modified_line_count_chs, modified_line_count_en, "
+                "redacted_line_count FROM dialogue_changelog_collections"
             )
         }
         assert cl_colls == {
-            ("REL", "quest:1"): (0, 0, 1, 0, 0),
-            ("BETA", "quest:1"): (0, 0, 1, 1, 0),
-            ("BETA", "quest:2"): (1, 1, 0, 0, 3),
+            ("REL", "quest:1"): (0, 0, 0, 1, 0, 0),
+            ("BETA", "quest:1"): (0, 0, 0, 1, 1, 0),
+            ("BETA", "quest:2"): (1, 1, 1, 0, 0, 3),
         }
 
         cl_spks = {
-            (str(ch), str(cid), int(sid)): (int(nl), int(mc), int(me), int(fb))
-            for ch, cid, sid, nl, mc, me, fb in check_conn.execute(
-                "SELECT channel, collection_id, speaker_id, new_line_count, "
-                "modified_line_count_chs, modified_line_count_en, is_metadata_fallback "
-                "FROM dialogue_changelog_speakers"
+            (str(ch), str(cid), int(sid)): (int(nl_c), int(nl_e), int(mc), int(me), int(fb))
+            for ch, cid, sid, nl_c, nl_e, mc, me, fb in check_conn.execute(
+                "SELECT channel, collection_id, speaker_id, new_line_count_chs, "
+                "new_line_count_en, modified_line_count_chs, modified_line_count_en, "
+                "is_metadata_fallback FROM dialogue_changelog_speakers"
             )
         }
         vanguard_id = speakers[("测试先驱", "Beta Vanguard")][0]
         hidden_id = speakers[("隐秘观察者", "Hidden Observer")][0]
         assert cl_spks == {
-            ("REL", "quest:1", amber_id): (0, 1, 0, 0),
-            ("BETA", "quest:1", amber_id): (0, 1, 1, 0),
-            ("BETA", "quest:2", vanguard_id): (1, 0, 0, 0),
-            ("BETA", "quest:2", hidden_id): (0, 0, 0, 1),
+            ("REL", "quest:1", amber_id): (0, 0, 1, 0, 0),
+            ("BETA", "quest:1", amber_id): (0, 0, 1, 1, 0),
+            ("BETA", "quest:2", vanguard_id): (1, 1, 0, 0, 0),
+            ("BETA", "quest:2", hidden_id): (0, 0, 0, 0, 1),
         }
 
     _, stats = read_sqlite_stats(db_path)
@@ -1255,11 +1296,11 @@ def test_dual_channel_build_bundle_worker_parity_tantivy_and_redaction(tmp_path:
         ]
 
         beta_cl = searcher.dialogue.changelog(locale="EN", channel="BETA")
-        assert (beta_cl.from_version, beta_cl.to_version) == ("7.2.50", "7.2.51")
+        assert (beta_cl.from_version, beta_cl.to_version) == ("7.2", "7.2.51")
         by_cid = {entry.collection.collection_id: entry for entry in beta_cl.entries}
         assert f"quest:{fx.MQ_BETA_NEW}" in by_cid
-        assert by_cid[f"quest:{fx.MQ_BETA_NEW}"].new_line_count == 1
-        assert by_cid[f"quest:{fx.MQ_BETA_NEW}"].modified_line_count == 1
+        assert by_cid[f"quest:{fx.MQ_BETA_NEW}"].new_line_count == 2
+        assert by_cid[f"quest:{fx.MQ_BETA_NEW}"].modified_line_count == 0
         assert f"quest:{fx.MQ_BETA_REDACTED}" in by_cid
         assert by_cid[f"quest:{fx.MQ_BETA_REDACTED}"].redacted_line_count == 1
 

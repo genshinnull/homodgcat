@@ -33,3 +33,4 @@ class TextPipelineResult(msgspec.Struct, kw_only=True, frozen=True):
     effective_latest_beta: dict[TextSource, int | None]
     latest_rel_textmap_doc_ids: dict[Locale, dict[str, int]] | None = None
     latest_rel_subtitle_doc_ids: dict[Locale, dict[str, int]] | None = None
+    previous_rel_textmap_doc_ids: dict[Locale, dict[str, int]] | None = None

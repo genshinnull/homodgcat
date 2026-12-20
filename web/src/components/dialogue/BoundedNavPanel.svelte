@@ -1,8 +1,10 @@
 <script lang="ts">
+  import EyeOff from "@lucide/svelte/icons/eye-off";
   import ListTree from "@lucide/svelte/icons/list-tree";
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
   import Search from "@lucide/svelte/icons/search";
   import Users from "@lucide/svelte/icons/users";
+  import Volume2 from "@lucide/svelte/icons/volume-2";
   import X from "@lucide/svelte/icons/x";
   import type { Attachment } from "svelte/attachments";
 
@@ -322,8 +324,20 @@
                           {sp.name}
                         </span>
                       </span>
-                      <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
-                        {numberFormatter.format(sp.line_count)}
+                      <span
+                        class="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums"
+                      >
+                        <span>{numberFormatter.format(sp.line_count)}</span>
+                        {#if (sp.voiced_line_count ?? 0) > 0}
+                          <span
+                            title={t.dialogue.voice.scriptedTooltip}
+                            class="inline-flex items-center gap-0.5 text-[10px] text-muted-foreground/80"
+                          >
+                            <Volume2 class="size-2.5 shrink-0" aria-hidden="true" />
+                            <span>{numberFormatter.format(sp.voiced_line_count ?? 0)}</span>
+                            <span class="sr-only">{t.dialogue.voice.voicedLinesSr}</span>
+                          </span>
+                        {/if}
                       </span>
                     </div>
 
@@ -413,6 +427,13 @@
               {:else if step.subtitleCount > 0}
                 <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
                   {formatMessage(t.dialogue.browse.subtitlesCount, { count: step.subtitleCount })}
+                </span>
+              {:else if step.redactedLineCount > 0}
+                <span
+                  class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-warning-foreground tabular-nums"
+                >
+                  <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                  <span>{numberFormatter.format(step.redactedLineCount)}</span>
                 </span>
               {/if}
             </button>

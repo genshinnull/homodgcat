@@ -204,6 +204,8 @@ class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     gadget_group_links: tuple[RawTalkLink, ...] = ()
     storyboard_group_links: tuple[RawTalkLink, ...] = ()
     talk_excel_links: tuple[RawTalkLink, ...] = ()
+    inactive_talk_ids: frozenset[int] = frozenset()
+    inactive_talk_paths: frozenset[str] = frozenset()
 
 
 class BetaProvenance(msgspec.Struct, kw_only=True, frozen=True):
@@ -211,6 +213,7 @@ class BetaProvenance(msgspec.Struct, kw_only=True, frozen=True):
     beta_only_talk_ids: frozenset[int] = frozenset()
     beta_only_node_ids: frozenset[int] = frozenset()
     beta_only_anecdote_ids: frozenset[int] = frozenset()
+    beta_only_reminder_ids: frozenset[int] = frozenset()
 
 
 class MergedBetaRawDialogue(msgspec.Struct, kw_only=True, frozen=True):
@@ -233,6 +236,7 @@ class ActivityRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     activity_id: int
     name_chs: str = ""
     name_en: str = ""
+    is_new: bool = False
 
 
 class ActivityLinkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -256,6 +260,7 @@ class ChapterRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     conversation_count: int = 0
     line_count: int = 0
     redacted_line_count: int = 0
+    is_new: bool = False
 
 
 class DialogueCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -271,6 +276,7 @@ class DialogueCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=Fal
     line_count: int = 0
     conversation_count: int = 0
     redacted_line_count: int = 0
+    voiced_line_count: int = 0
 
 
 class QuestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -339,15 +345,25 @@ class CollectionSpeakerCountRecord(msgspec.Struct, kw_only=True, frozen=True, gc
     collection_id: str
     speaker_id: int
     line_count: int
+    voiced_line_count: int = 0
     is_metadata_fallback: bool = False
     override_variants: tuple[SpeakerVariantCount, ...] = ()
     title_variants: tuple[SpeakerVariantCount, ...] = ()
 
 
+class DialogueChangelogLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    line_id: int
+    change_kind_chs: ct.ChangeKind | None = None
+    change_kind_en: ct.ChangeKind | None = None
+    old_doc_id_chs: int | None = None
+    old_doc_id_en: int | None = None
+
+
 class DialogueChangelogCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     collection_id: str
     is_new_collection: bool
-    new_line_count: int
+    new_line_count_chs: int = 0
+    new_line_count_en: int = 0
     modified_line_count_chs: int = 0
     modified_line_count_en: int = 0
     redacted_line_count: int = 0
@@ -356,12 +372,58 @@ class DialogueChangelogCollectionRecord(msgspec.Struct, kw_only=True, frozen=Tru
 class DialogueChangelogSpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     collection_id: str
     speaker_id: int
-    new_line_count: int
+    new_line_count_chs: int = 0
+    new_line_count_en: int = 0
+    new_voiced_line_count_chs: int = 0
+    new_voiced_line_count_en: int = 0
     modified_line_count_chs: int = 0
     modified_line_count_en: int = 0
     is_metadata_fallback: bool = False
     override_variants: tuple[SpeakerVariantCount, ...] = ()
     title_variants: tuple[SpeakerVariantCount, ...] = ()
+
+
+class DialogueVoiceRefRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    source_file: str
+    gender: int = 0
+
+
+class DialogueVoiceEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    source_ns: int
+    dialog_node_id: int
+    refs: tuple[DialogueVoiceRefRecord, ...]
+
+
+class RedactedVoiceCueRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    collection_id: str
+    seq_idx: int
+    voice_dir: str
+    voice_token: str
+    voiced_line_count: int
+    sample_file: str
+
+
+class RedactedTalkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    redacted_talk_id: int
+    collection_id: str
+    seq_idx: int
+    subquest_id: int | None = None
+    source_kind: ct.ConversationSourceKind
+    talk_id: int | None = None
+    line_count: int
+    voiced_line_count: int = 0
+    has_unredacted_speakers: bool = False
+
+
+class RedactedLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    redacted_talk_id: int
+    seq_idx: int
+    source_ns: int
+    dialog_node_id: int
+    text_key: str
+    next_dialog_ids_json: str = ""
+    speaker_chs: str = ""
+    speaker_en: str = ""
 
 
 type BaselineLineKey = tuple[ct.ConversationSourceKind, int]
@@ -370,11 +432,11 @@ type BaselineLineKey = tuple[ct.ConversationSourceKind, int]
 class DialogueBaselineSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     version: str
     bounded_collection_ids: frozenset[str]
-    line_keys: frozenset[BaselineLineKey]
-    redacted_node_ids_by_collection: dict[str, frozenset[int]] = msgspec.field(default_factory=dict)
-    metadata_speakers_by_collection: dict[str, frozenset[tuple[str, str]]] = msgspec.field(
-        default_factory=dict
-    )
+    line_keys: frozenset[BaselineLineKey] = frozenset()
+    dialog_text_keys: dict[int, str] = msgspec.field(default_factory=dict)
+    reminder_text_keys: dict[int, str] = msgspec.field(default_factory=dict)
+    chapter_ids: frozenset[int] = frozenset()
+    activity_ids: frozenset[int] = frozenset()
 
 
 class DialogueSnapshotSpec(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -388,8 +450,6 @@ class MultiChannelDialogueSpecs(msgspec.Struct, kw_only=True, frozen=True, gc=Fa
     rel_latest: DialogueSnapshotSpec | None = None
     rel_previous: DialogueSnapshotSpec | None = None
     beta_latest: DialogueSnapshotSpec | None = None
-    beta_previous: DialogueSnapshotSpec | None = None
-    beta_previous_is_rel_latest: bool = False
 
 
 class DialogueExtractionState(msgspec.Struct, kw_only=True, frozen=True):
@@ -400,6 +460,7 @@ class DialogueExtractionState(msgspec.Struct, kw_only=True, frozen=True):
     manual_textmap_en: dict[str, str]
     previous_baseline: DialogueBaselineSnapshot | None = None
     beta_provenance: BetaProvenance | None = None
+    voice_entries: tuple[DialogueVoiceEntry, ...] = ()
     prebuilt_result: DialogueBuildResult | None = None
     preassembled_missing_keys: tuple[str, ...] = ()
 
@@ -418,9 +479,13 @@ class DialogueBuildResult(msgspec.Struct, kw_only=True, frozen=True):
     conversations: list[ConversationRecord]
     dialogue_lines: list[DialogueLineRecord]
     collection_speaker_counts: list[CollectionSpeakerCountRecord]
+    changelog_lines: list[DialogueChangelogLineRecord] = msgspec.field(default_factory=list)
     changelog_collections: list[DialogueChangelogCollectionRecord]
     changelog_speakers: list[DialogueChangelogSpeakerRecord]
-    changelog_new_line_ids: tuple[int, ...] = ()
+    voice_entries: list[DialogueVoiceEntry] = msgspec.field(default_factory=list)
+    redacted_voice_cues: list[RedactedVoiceCueRecord] = msgspec.field(default_factory=list)
+    redacted_talks: list[RedactedTalkRecord] = msgspec.field(default_factory=list)
+    redacted_lines: list[RedactedLineRecord] = msgspec.field(default_factory=list)
 
 
 def iter_raw_dialog_nodes(raw: RawDialogueSnapshot) -> Iterator[RawDialogNode]:

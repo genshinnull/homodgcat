@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import gzip
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import msgspec
 from litestar import Controller, MediaType, Request, Response, get
@@ -27,6 +27,7 @@ from homodgcat.query.models import (
     ChangelogSpeakerBreakdown,
     ChapterSummary,
     CollectionSummary,
+    DialogueChangeFilterCounts,
     DialogueChangelogResponse,
     DocKeysResponse,
     ExcelDiffCounts,
@@ -154,6 +155,19 @@ def _load_unbounded_pools(
         pools.extend(dialogue.list_collections(channel=channel, locale=locale, kind=pool_kind))
     pools.sort(key=lambda item: (-item.line_count, -item.redacted_line_count, item.collection_id))
     return pools
+
+
+def _count_changelog_statuses(
+    items: Sequence[ChapterSummary | ActivitySummary | QuestTagSummary | CollectionSummary],
+) -> DialogueChangeFilterCounts:
+    changed = 0
+    new = 0
+    for item in items:
+        if item.changelog_status is not None:
+            changed += 1
+            if item.changelog_status == "new":
+                new += 1
+    return DialogueChangeFilterCounts(all=len(items), changed=changed, new=new)
 
 
 def _cache_key(runtime: WebRuntime, namespace: str, payload: object) -> tuple[str, str, bytes]:
@@ -484,12 +498,14 @@ class PageController(Controller):
         activities: list[ActivitySummary] = []
         anecdotes: list[CollectionSummary] = []
         pools: list[CollectionSummary] = []
+        filter_counts: DialogueChangeFilterCounts | None = None
 
         if state.tab == "chapters":
             chapters = await runtime.cache.run_cached(
                 _cache_key(runtime, "dialogue_chapters", (state.channel, state.locale)),
                 lambda: dialogue.list_chapters(channel=state.channel, locale=state.locale),
             )
+            filter_counts = _count_changelog_statuses(chapters)
         elif state.tab == "quests":
             offset = (state.page - 1) * state.limit
             quests_page = await runtime.cache.run_cached(
@@ -501,6 +517,7 @@ class PageController(Controller):
                         state.locale,
                         state.quest_family,
                         state.q,
+                        state.change,
                         state.limit,
                         offset,
                     ),
@@ -511,20 +528,24 @@ class PageController(Controller):
                     quest_family=state.quest_family,
                     query=state.q or None,
                     include_empty=True,
+                    change_filter=state.change,
                     limit=state.limit,
                     offset=offset,
                 ),
             )
+            filter_counts = quests_page.filter_counts
         elif state.tab == "tags":
             quest_tags = await runtime.cache.run_cached(
-                _cache_key(runtime, "dialogue_quest_tags", (state.channel,)),
-                lambda: dialogue.list_quest_tags(channel=state.channel),
+                _cache_key(runtime, "dialogue_quest_tags", (state.channel, state.locale)),
+                lambda: dialogue.list_quest_tags(channel=state.channel, locale=state.locale),
             )
+            filter_counts = _count_changelog_statuses(quest_tags)
         elif state.tab == "events":
             activities = await runtime.cache.run_cached(
                 _cache_key(runtime, "dialogue_activities", (state.channel, state.locale)),
                 lambda: dialogue.list_activities(channel=state.channel, locale=state.locale),
             )
+            filter_counts = _count_changelog_statuses(activities)
         elif state.tab == "anecdotes":
             anecdotes = await runtime.cache.run_cached(
                 _cache_key(runtime, "dialogue_anecdotes", (state.channel, state.locale)),
@@ -532,11 +553,13 @@ class PageController(Controller):
                     channel=state.channel, locale=state.locale, kind="anecdote"
                 ),
             )
+            filter_counts = _count_changelog_statuses(anecdotes)
         elif state.tab == "pools":
             pools = await runtime.cache.run_cached(
                 _cache_key(runtime, "dialogue_pools", (state.channel, state.locale)),
                 lambda: _load_unbounded_pools(runtime, state.channel, state.locale),
             )
+            filter_counts = _count_changelog_statuses(pools)
 
         set_page_meta(
             request,
@@ -552,6 +575,7 @@ class PageController(Controller):
                 versions=runtime.versions,
                 state=state,
                 counts=counts,
+                filter_counts=filter_counts,
                 quest_tags=quest_tags,
                 chapters=chapters,
                 quests_page=quests_page,
@@ -690,8 +714,8 @@ class PageController(Controller):
         except KeyError as exc:
             raise NotFoundException(str(exc)) from exc
         all_tags = await runtime.cache.run_cached(
-            _cache_key(runtime, "dialogue_quest_tags", (resolved_channel,)),
-            lambda: dialogue.list_quest_tags(channel=resolved_channel),
+            _cache_key(runtime, "dialogue_quest_tags", (resolved_channel, resolved_locale)),
+            lambda: dialogue.list_quest_tags(channel=resolved_channel, locale=resolved_locale),
         )
         set_page_meta(
             request,
@@ -811,6 +835,7 @@ class PageController(Controller):
                                 state.radius,
                                 state.locale,
                                 state.secondary_locale,
+                                state.changes,
                             ),
                         ),
                         lambda: dialogue.get_pool_window(
@@ -820,6 +845,7 @@ class PageController(Controller):
                             radius=state.radius,
                             locale=state.locale,
                             secondary_locale=state.secondary_locale,
+                            include_changes=state.changes,
                         ),
                     )
                 except KeyError:
@@ -837,6 +863,7 @@ class PageController(Controller):
                             state.secondary_locale,
                             state.limit,
                             offset,
+                            state.changes,
                         ),
                     ),
                     lambda: dialogue.get_pool_page(
@@ -846,6 +873,7 @@ class PageController(Controller):
                         limit=state.limit,
                         offset=offset,
                         secondary_locale=state.secondary_locale,
+                        changes_only=state.changes,
                     ),
                 )
 

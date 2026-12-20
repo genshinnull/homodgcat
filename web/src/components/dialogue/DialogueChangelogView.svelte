@@ -13,6 +13,7 @@
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import Tag from "@lucide/svelte/icons/tag";
   import Users from "@lucide/svelte/icons/users";
+  import Volume2 from "@lucide/svelte/icons/volume-2";
   import X from "@lucide/svelte/icons/x";
 
   import { Badge } from "@/components/ui/badge";
@@ -26,7 +27,11 @@
     DialogueChangelogResponse,
     QuestTagSummary,
   } from "@/generated/types";
-  import { groupChangelogEntries, matchesSpeakerQuery } from "@/lib/dialogue-script.ts";
+  import {
+    computeSpeakerVoicedBarPercents,
+    groupChangelogEntries,
+    matchesSpeakerQuery,
+  } from "@/lib/dialogue-script.ts";
   import {
     buildDialogueChangelogUrl,
     buildDialogueChapterUrl,
@@ -43,12 +48,7 @@
     type QuestFamily,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import {
-    buildHelperUrl,
-    buildTextSearchUrl,
-    createDefaultSearchState,
-    type Locale,
-  } from "@/lib/search-url.ts";
+  import { buildHelperUrl, type Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
@@ -219,37 +219,6 @@
 
   function formatTitleVariant(name: string): string {
     return clState.locale === "CHS" ? `「${name}」` : `(${name})`;
-  }
-
-  function resolveBreakdownPoolChange(
-    item: ChangelogSpeakerCollection,
-  ): "all" | "added" | "modified" {
-    const added = item.new_line_count ?? 0;
-    const modified = item.modified_line_count ?? 0;
-    if (added > 0 && modified === 0) {
-      return "added";
-    }
-    if (modified > 0 && added === 0) {
-      return "modified";
-    }
-    return "all";
-  }
-
-  function buildTextChangelogLink(options: {
-    readonly collectionId?: string;
-    readonly speakerName?: string;
-    readonly change?: "all" | "added" | "modified";
-  }): string {
-    return buildTextSearchUrl(
-      createDefaultSearchState({
-        channel: clState.channel,
-        locale: clState.locale,
-        changelog: options.change ?? "all",
-        collection_id: options.collectionId ?? null,
-        speaker_name: options.speakerName ?? null,
-      }),
-      { changelogMode: true },
-    );
   }
 
   function buildEntrySpeakerChips(entry: DialogueChangelogEntry): readonly EntrySpeakerChip[] {
@@ -701,13 +670,6 @@
                         <FileDiff class="size-3" aria-hidden="true" />
                         <span>{t.changelog.dialogue.openInContextDiff}</span>
                       </Link>
-                      <Link
-                        href={buildTextChangelogLink({ collectionId: coll.collection_id })}
-                        class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground hover:bg-muted"
-                      >
-                        <span>{t.changelog.dialogue.openTextChangelog}</span>
-                        <ArrowUpRight class="size-3" aria-hidden="true" />
-                      </Link>
                     {:else}
                       <Link
                         href={buildDialogueCollectionUrl(coll.collection_id, {
@@ -991,9 +953,16 @@
                 >
                   <div class="flex min-w-0 flex-col gap-1">
                     <div class="flex flex-wrap items-center gap-2">
-                      <span class="text-sm font-semibold text-foreground">
+                      <Link
+                        href={buildDialogueCollectionUrl(coll.collection_id, {
+                          channel: clState.channel,
+                          locale: clState.locale,
+                          changes: hasReadableDiff,
+                        })}
+                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline"
+                      >
                         {getPoolLabel(coll.collection_id, t)}
-                      </span>
+                      </Link>
                       <code
                         lang="en"
                         class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-px font-mono text-[11px] text-muted-foreground"
@@ -1012,11 +981,15 @@
                     )}
                     {#if hasReadableDiff}
                       <Link
-                        href={buildTextChangelogLink({ collectionId: coll.collection_id })}
+                        href={buildDialogueCollectionUrl(coll.collection_id, {
+                          channel: clState.channel,
+                          locale: clState.locale,
+                          changes: true,
+                        })}
                         class="inline-flex h-7 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
                       >
-                        <span>{t.changelog.dialogue.openTextChangelog}</span>
-                        <ArrowUpRight class="size-3" aria-hidden="true" />
+                        <FileDiff class="size-3" aria-hidden="true" />
+                        <span>{t.changelog.dialogue.openInContextDiff}</span>
                       </Link>
                     {/if}
                     <Link
@@ -1096,9 +1069,11 @@
             {@const isError = breakdownErrorKey === key}
             {@const overrides = sp.override_variants ?? []}
             {@const titles = sp.title_variants ?? []}
-            {@const barPct = Math.max(
-              2,
-              Math.round((sp.new_line_count / maxSpeakerNewLines) * 100),
+            {@const voicedNewLines = sp.new_voiced_line_count ?? 0}
+            {@const barPercents = computeSpeakerVoicedBarPercents(
+              sp.new_line_count,
+              voicedNewLines,
+              maxSpeakerNewLines,
             )}
 
             <div class={cn("flex flex-col", rowIdx >= 20 ? "leaderboard-row-deferred" : "")}>
@@ -1141,20 +1116,39 @@
                       {t.changelog.dialogue.metadataOnlyBadge}
                     </span>
                   {:else}
-                    <span
-                      class="shrink-0 rounded-full border border-diff-add-border bg-diff-add px-2.5 py-0.5 font-mono text-xs font-semibold text-diff-add-foreground"
-                    >
-                      +{formatCount(sp.new_line_count)}
-                    </span>
+                    <div class="flex shrink-0 items-center gap-2">
+                      {#if voicedNewLines > 0}
+                        <span
+                          title={t.dialogue.voice.scriptedTooltip}
+                          class="inline-flex items-center gap-1 font-mono text-xs text-muted-foreground tabular-nums"
+                        >
+                          <Volume2 class="size-3 shrink-0 opacity-80" aria-hidden="true" />
+                          <span>{formatCount(voicedNewLines)}</span>
+                          <span class="sr-only">{t.dialogue.voice.voicedLinesSr}</span>
+                        </span>
+                      {/if}
+                      <span
+                        class="shrink-0 rounded-full border border-diff-add-border bg-diff-add px-2.5 py-0.5 font-mono text-xs font-semibold text-diff-add-foreground tabular-nums"
+                      >
+                        +{formatCount(sp.new_line_count)}
+                      </span>
+                    </div>
                   {/if}
                 </div>
 
                 {#if !ranked.isMetadataOnly}
                   <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
                     <div
-                      class="h-full w-[var(--bar-w)] rounded-full bg-primary/70"
-                      style:--bar-w={`${barPct}%`}
-                    ></div>
+                      class="flex h-full w-[var(--bar-w)] overflow-hidden rounded-full bg-primary/25"
+                      style:--bar-w={`${barPercents.totalPct}%`}
+                    >
+                      {#if barPercents.voicedOfBarPct > 0}
+                        <div
+                          class="h-full w-[var(--voiced-w)] bg-primary/80"
+                          style:--voiced-w={`${barPercents.voicedOfBarPct}%`}
+                        ></div>
+                      {/if}
+                    </div>
                   </div>
                 {/if}
 
@@ -1186,15 +1180,6 @@
                     <span class="text-xs font-semibold text-foreground">
                       {t.changelog.dialogue.speakerCollectionsHeading}
                     </span>
-                    {#if !ranked.isMetadataOnly}
-                      <Link
-                        href={buildTextChangelogLink({ speakerName: sp.name, change: "added" })}
-                        class="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-                      >
-                        <span>{t.changelog.dialogue.openSpeakerTextChangelog}</span>
-                        <ArrowUpRight class="size-3" aria-hidden="true" />
-                      </Link>
-                    {/if}
                   </div>
 
                   {#if isLoading}
@@ -1218,6 +1203,7 @@
                       {#each items as item (item.collection_id)}
                         {@const itemHasReadableLines =
                           (item.new_line_count ?? 0) > 0 || (item.modified_line_count ?? 0) > 0}
+                        {@const itemVoicedNewLines = item.new_voiced_line_count ?? 0}
                         <li
                           class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-card px-3 py-2 text-xs"
                         >
@@ -1234,22 +1220,12 @@
                               >
                                 <span lang={dataLang}>{collectionTitleForBreakdown(item)}</span>
                               </Link>
-                            {:else if itemHasReadableLines}
-                              <Link
-                                href={buildTextChangelogLink({
-                                  collectionId: item.collection_id,
-                                  speakerName: sp.name,
-                                  change: resolveBreakdownPoolChange(item),
-                                })}
-                                class="font-medium text-foreground hover:text-primary hover:underline"
-                              >
-                                <span>{collectionTitleForBreakdown(item)}</span>
-                              </Link>
                             {:else}
                               <Link
                                 href={buildDialogueCollectionUrl(item.collection_id, {
                                   channel: clState.channel,
                                   locale: clState.locale,
+                                  changes: itemHasReadableLines,
                                 })}
                                 class="font-medium text-foreground hover:text-primary hover:underline"
                               >
@@ -1263,7 +1239,17 @@
                             {/if}
                           </div>
 
-                          <div class="flex shrink-0 items-center gap-2">
+                          <div class="flex shrink-0 flex-wrap items-center gap-2">
+                            {#if itemVoicedNewLines > 0}
+                              <span
+                                title={t.dialogue.voice.scriptedTooltip}
+                                class="inline-flex items-center gap-0.5 font-mono text-[11px] text-muted-foreground tabular-nums"
+                              >
+                                <Volume2 class="size-3 shrink-0 opacity-80" aria-hidden="true" />
+                                <span>{formatCount(itemVoicedNewLines)}</span>
+                                <span class="sr-only">{t.dialogue.voice.voicedLinesSr}</span>
+                              </span>
+                            {/if}
                             {@render renderCountPills(
                               item.new_line_count ?? 0,
                               item.modified_line_count ?? 0,
@@ -1282,6 +1268,22 @@
                                   {itemHasReadableLines
                                     ? t.changelog.dialogue.openSpeakerInCollection
                                     : t.changelog.dialogue.openReader}
+                                </span>
+                                <ArrowUpRight class="size-3" aria-hidden="true" />
+                              </Link>
+                            {:else}
+                              <Link
+                                href={buildDialogueCollectionUrl(item.collection_id, {
+                                  channel: clState.channel,
+                                  locale: clState.locale,
+                                  changes: itemHasReadableLines,
+                                })}
+                                class="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                              >
+                                <span>
+                                  {itemHasReadableLines
+                                    ? t.changelog.dialogue.openInContextDiff
+                                    : t.changelog.dialogue.openPool}
                                 </span>
                                 <ArrowUpRight class="size-3" aria-hidden="true" />
                               </Link>

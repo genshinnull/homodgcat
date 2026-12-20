@@ -17,7 +17,10 @@ import {
   getPoolLabel,
   getQuestTagLabel,
   hasCollectionChangelogUpdates,
+  matchesDialogueChangeFilter,
   resolveFullConvKey,
+  resolvePoolEmptyState,
+  shouldResetPoolPageOnViewSwitch,
   stripCollectionConvPrefix,
 } from "@/lib/dialogue-url.ts";
 import { getMessages } from "@/lib/i18n.svelte.ts";
@@ -165,6 +168,22 @@ describe("dialogue-url", () => {
     expect(buildDialogueIndexUrl({ channel: "REL", tab: "tags", locale: "CHS" })).toBe(
       "/dialogue?tab=tags",
     );
+    expect(buildDialogueIndexUrl({ tab: "chapters", change: "all" })).toBe("/dialogue");
+    expect(buildDialogueIndexUrl({ tab: "chapters", change: "changed" })).toBe(
+      "/dialogue?change=changed",
+    );
+    expect(
+      buildDialogueIndexUrl({
+        channel: "BETA",
+        tab: "quests",
+        locale: "EN",
+        change: "new",
+        page: 2,
+      }),
+    ).toBe("/dialogue?channel=BETA&locale=EN&tab=quests&change=new&page=2");
+    expect(buildDialogueIndexUrl({ tab: "pools", change: "changed" })).toBe(
+      "/dialogue?tab=pools&change=changed",
+    );
 
     expect(buildDialogueChapterUrl(10280, "CHS", "REL")).toBe("/dialogue/chapters/10280");
     expect(buildDialogueChapterUrl(10280, "EN", "BETA")).toBe(
@@ -214,7 +233,24 @@ describe("dialogue-url", () => {
     ).toBe("/changelog/dialogue?channel=BETA&kind=quest&tag=MAINQUEST_TAG_SNEZ_QUEEN");
   });
 
-  it("detects bilingual secondary-only changelog updates when requested", () => {
+  it("matches inclusive changed and subset new directory change filters", () => {
+    expect(matchesDialogueChangeFilter("new", "all")).toBe(true);
+    expect(matchesDialogueChangeFilter("changed", "all")).toBe(true);
+    expect(matchesDialogueChangeFilter(null, "all")).toBe(true);
+    expect(matchesDialogueChangeFilter(undefined, "all")).toBe(true);
+
+    expect(matchesDialogueChangeFilter("new", "changed")).toBe(true);
+    expect(matchesDialogueChangeFilter("changed", "changed")).toBe(true);
+    expect(matchesDialogueChangeFilter(null, "changed")).toBe(false);
+    expect(matchesDialogueChangeFilter(undefined, "changed")).toBe(false);
+
+    expect(matchesDialogueChangeFilter("new", "new")).toBe(true);
+    expect(matchesDialogueChangeFilter("changed", "new")).toBe(false);
+    expect(matchesDialogueChangeFilter(null, "new")).toBe(false);
+    expect(matchesDialogueChangeFilter(undefined, "new")).toBe(false);
+  });
+
+  it("detects bilingual secondary-only and pool changelog updates when requested", () => {
     const detail: CollectionDetail = {
       locale: "CHS",
       collection: { collection_id: "quest:7015", kind: "quest" },
@@ -226,6 +262,93 @@ describe("dialogue-url", () => {
     };
     expect(hasCollectionChangelogUpdates(detail, false)).toBe(false);
     expect(hasCollectionChangelogUpdates(detail, true)).toBe(true);
+
+    const secondaryAddedOnly: CollectionDetail = {
+      locale: "CHS",
+      collection: { collection_id: "quest:79080", kind: "quest" },
+      is_bounded: true,
+      is_new_in_changelog: false,
+      changelog_new_line_count: 0,
+      changelog_modified_line_count: 0,
+      secondary_changelog_new_line_count: 6,
+      secondary_changelog_modified_line_count: 0,
+    };
+    expect(hasCollectionChangelogUpdates(secondaryAddedOnly, false)).toBe(false);
+    expect(hasCollectionChangelogUpdates(secondaryAddedOnly, true)).toBe(true);
+
+    const updatedPool: CollectionDetail = {
+      locale: "CHS",
+      collection: { collection_id: "talk_type:FREE", kind: "talk_type" },
+      is_bounded: false,
+      is_new_in_changelog: false,
+      changelog_new_line_count: 12,
+      changelog_modified_line_count: 0,
+    };
+    expect(hasCollectionChangelogUpdates(updatedPool, false)).toBe(true);
+  });
+
+  it("resets unbounded pool page on locale or secondary switch only in paginated changes mode", () => {
+    expect(shouldResetPoolPageOnViewSwitch(false, true, null)).toBe(true);
+    expect(shouldResetPoolPageOnViewSwitch(false, true, 12345)).toBe(false);
+    expect(shouldResetPoolPageOnViewSwitch(false, false, null)).toBe(false);
+    expect(shouldResetPoolPageOnViewSwitch(true, true, null)).toBe(false);
+  });
+
+  it("distinguishes out-of-range pool pages from true zero-change and empty pools", () => {
+    expect(
+      resolvePoolEmptyState({
+        visibleConversations: 0,
+        poolPage: { total_conversations: 180, changes_only: true },
+        hasPoolWindow: false,
+        changes: true,
+        page: 10,
+      }),
+    ).toBe("out_of_range");
+    expect(
+      resolvePoolEmptyState({
+        visibleConversations: 0,
+        poolPage: { total_conversations: 180, changes_only: false },
+        hasPoolWindow: false,
+        changes: false,
+        page: 10,
+      }),
+    ).toBe("out_of_range");
+    expect(
+      resolvePoolEmptyState({
+        visibleConversations: 0,
+        poolPage: { total_conversations: 0, changes_only: true },
+        hasPoolWindow: false,
+        changes: true,
+        page: 1,
+      }),
+    ).toBe("no_changes");
+    expect(
+      resolvePoolEmptyState({
+        visibleConversations: 0,
+        poolPage: { total_conversations: 0, changes_only: true },
+        hasPoolWindow: false,
+        changes: true,
+        page: 10,
+      }),
+    ).toBe("no_changes");
+    expect(
+      resolvePoolEmptyState({
+        visibleConversations: 0,
+        poolPage: { total_conversations: 0, changes_only: false },
+        hasPoolWindow: false,
+        changes: false,
+        page: 1,
+      }),
+    ).toBe("empty");
+    expect(
+      resolvePoolEmptyState({
+        visibleConversations: 3,
+        poolPage: { total_conversations: 180, changes_only: true },
+        hasPoolWindow: false,
+        changes: true,
+        page: 1,
+      }),
+    ).toBe("non_empty");
   });
 
   it("resolves verified bilingual terminology with raw-ID fallback for unknown tags", () => {

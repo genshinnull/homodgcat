@@ -11,6 +11,9 @@
   import SpeakerActionPopover, {
     type SpeakerMenuTarget,
   } from "@/components/dialogue/SpeakerActionPopover.svelte";
+  import VoiceRefsPopover, {
+    type VoiceMenuTarget,
+  } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import KeyHistoryDrawer, {
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
@@ -45,6 +48,7 @@
   let historyTarget = $state<HistoryTarget | null>(null);
   let copiedId = $state<string | null>(null);
   let speakerPopover = $state<SpeakerActionPopover | null>(null);
+  let voicePopover = $state<VoiceRefsPopover | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let destroyed = false;
 
@@ -178,6 +182,10 @@
 
   function openSpeakerMenu(trigger: HTMLElement, target: SpeakerMenuTarget): void {
     speakerPopover?.open(trigger, target);
+  }
+
+  function openVoiceMenu(trigger: HTMLElement, target: VoiceMenuTarget): void {
+    voicePopover?.open(trigger, target);
   }
 
   function navigateLocale(nextLocale: Locale, nextSecondary: Locale | null): void {
@@ -400,6 +408,7 @@
         historyTarget = target;
       }}
       onOpenSpeakerMenu={openSpeakerMenu}
+      onOpenVoiceMenu={openVoiceMenu}
       onJumpToNode={(_convKey, nodeId) => {
         void jumpToNode(nodeId);
       }}
@@ -419,4 +428,10 @@
   />
 
   <SpeakerActionPopover bind:this={speakerPopover} />
+
+  <VoiceRefsPopover
+    bind:this={voicePopover}
+    {copiedId}
+    onCopyPath={(id, value) => void copyText(id, value)}
+  />
 </AppShell>

@@ -83,17 +83,11 @@
       : undefined,
   );
 
-  const betaBannerText = $derived.by(() => {
-    const version = bundle.latest_beta ?? "";
-    if (bundle.previous_beta_base !== null && bundle.latest_beta !== null) {
-      return formatMessage(t.nav.betaBanner, {
-        version,
-        from: bundle.previous_beta_base,
-        to: bundle.latest_beta,
-      });
-    }
-    return formatMessage(t.nav.betaBannerNoDiff, { version }).replace(/\s+/g, " ").trim();
-  });
+  const betaBannerText = $derived(
+    formatMessage(t.nav.betaBanner, { version: bundle.latest_beta ?? "" })
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
 
   const [attributionPrefix, attributionSuffix] = $derived.by(() => {
     const [prefix = "", suffix = ""] = t.footer.projectAttribution.split("{project}");

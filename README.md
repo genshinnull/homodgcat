@@ -87,7 +87,7 @@ flowchart LR
 
 | Term | Meaning |
 |---|---|
-| **Active Window** | The four manifest version anchors—`previous_rel` (REL diff baseline), `latest_rel` (current release), `latest_beta` (latest active `BETA`), and `previous_beta_base` (`BETA` diff baseline)—used for schemas (resolved over the active-window snapshots), metadata, and changelogs. |
+| **Active Window** | The manifest version anchors—`previous_rel` (`REL` diff baseline), `latest_rel` (current release and `BETA` Dialogue/Excel diff baseline), `latest_beta` (latest active `BETA`), and `previous_beta_base` (`BETA` Text changelog baseline for `TextMap` and `Readable`)—where schemas resolve over `previous_rel`, `latest_rel`, and `latest_beta`. |
 | **Effective Latest** | Latest snapshot supplying a text source (`BETA` falls back to `latest_rel` for `Subtitle`, which beta omits). |
 | **Text Source** | `TextMap` (hashed UI/item/dialogue strings), `Readable` (books/lore), or `Subtitle` (cutscene `.srt`/`.txt`). |
 | **Distinct Text / Text Record** | Normalized display value (`value_first_seen`) vs. specific key-value attachment (`pair_first_seen`, version spans), so unchanged strings reassigned a new numeric `TextMap` hash across patches keep their original debut version. |

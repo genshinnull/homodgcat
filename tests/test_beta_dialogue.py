@@ -1015,66 +1015,54 @@ def test_multi_beta_changelog_diff_unchanged_expanded_and_unredacted() -> None:
         "23": "Unredacted Quest",
         "24": "Brand New Redacted",
     }
-    prev_raw = dm.RawDialogueSnapshot(
-        version="7.3.50",
+    rel_raw = dm.RawDialogueSnapshot(
+        version="7.3",
         npcs=npcs,
         quests={
-            9100: dm.RawQuest(id=9100, quest_type="WQ", title_hash=21),
-            9200: dm.RawQuest(id=9200, quest_type="WQ", title_hash=22),
-            9300: dm.RawQuest(id=9300, quest_type="WQ", title_hash=23),
+            9000: dm.RawQuest(id=9000, quest_type="WQ", title_hash=21),
         },
         quest_binoutputs={
-            9100: dm.RawQuestBinOutput(
-                id=9100, talks=(dm.RawQuestTalkLink(talk_id=91001, npc_ids=(1002,)),)
-            ),
-            9200: dm.RawQuestBinOutput(
-                id=9200, talks=(dm.RawQuestTalkLink(talk_id=92001, npc_ids=(1002,)),)
-            ),
-            9300: dm.RawQuestBinOutput(
-                id=9300, talks=(dm.RawQuestTalkLink(talk_id=93001, npc_ids=(1003,)),)
+            9000: dm.RawQuestBinOutput(
+                id=9000, talks=(dm.RawQuestTalkLink(talk_id=90001, npc_ids=(1001,)),)
             ),
         },
-        ordinary_talks=(
-            _talk(91001, "Quest/91001.json", [_node(9101, 80001), _node(9102, 80002)]),
-            _talk(92001, "Quest/92001.json", [_node(9201, 80003), _node(9202, 80004)]),
-            _talk(93001, "Quest/93001.json", [_node(9301, 80005), _node(9302, 80006)]),
-        ),
+        ordinary_talks=(_talk(90001, "Quest/90001.json", [_node(9001, 70001, role_id="1001")]),),
     )
-    prev_merged = dl.merge_rel_and_beta_raw_dialogue(None, prev_raw)
     baseline = dl.build_dialogue_baseline(
-        prev_merged.raw,
-        valid_text_hashes=frozenset(),
-        beta_provenance=prev_merged.provenance,
-        raw_textmap_chs=tm_chs,
-        raw_textmap_en=tm_en,
+        rel_raw,
+        valid_text_hashes=frozenset({70001}),
     )
-    assert baseline.bounded_collection_ids == frozenset()
-    assert baseline.redacted_node_ids_by_collection == {
-        "quest:9100": frozenset({9101, 9102}),
-        "quest:9200": frozenset({9201, 9202}),
-        "quest:9300": frozenset({9301, 9302}),
-    }
-    assert baseline.metadata_speakers_by_collection["quest:9200"] == frozenset({("凯亚", "Kaeya")})
+    assert baseline.bounded_collection_ids == frozenset({"quest:9000"})
+    assert baseline.dialog_text_keys == {9001: "70001"}
 
     curr_raw = dm.RawDialogueSnapshot(
         version="7.3.51",
         npcs=npcs,
         quests={
-            **prev_raw.quests,
+            **rel_raw.quests,
+            9100: dm.RawQuest(id=9100, quest_type="WQ", title_hash=21),
+            9200: dm.RawQuest(id=9200, quest_type="WQ", title_hash=22),
+            9300: dm.RawQuest(id=9300, quest_type="WQ", title_hash=23),
             9400: dm.RawQuest(id=9400, quest_type="WQ", title_hash=24),
         },
         quest_binoutputs={
-            9100: prev_raw.quest_binoutputs[9100],
+            **rel_raw.quest_binoutputs,
+            9100: dm.RawQuestBinOutput(
+                id=9100, talks=(dm.RawQuestTalkLink(talk_id=91001, npc_ids=(1002,)),)
+            ),
             9200: dm.RawQuestBinOutput(
                 id=9200,
                 talks=(dm.RawQuestTalkLink(talk_id=92001, npc_ids=(1002, 1001)),),
             ),
-            9300: prev_raw.quest_binoutputs[9300],
+            9300: dm.RawQuestBinOutput(
+                id=9300, talks=(dm.RawQuestTalkLink(talk_id=93001, npc_ids=(1003,)),)
+            ),
             9400: dm.RawQuestBinOutput(
                 id=9400, talks=(dm.RawQuestTalkLink(talk_id=94001, npc_ids=(1002,)),)
             ),
         },
         ordinary_talks=(
+            _talk(90001, "Quest/90001.json", [_node(9001, 70001, role_id="1001")]),
             _talk(91001, "Quest/91001.json", [_node(9101, 80001), _node(9102, 80002)]),
             _talk(
                 92001,
@@ -1092,37 +1080,52 @@ def test_multi_beta_changelog_diff_unchanged_expanded_and_unredacted() -> None:
             _talk(94001, "Quest/94001.json", [_node(9401, 80010), _node(9402, 80011)]),
         ),
     )
-    curr_merged = dl.merge_rel_and_beta_raw_dialogue(None, curr_raw)
-    curr_tm_chs = {**tm_chs, "80005": "解禁第一句", "80006": "解禁第二句"}
-    curr_tm_en = {**tm_en, "80005": "Unredacted line 1", "80006": "Unredacted line 2"}
+    curr_merged = dl.merge_rel_and_beta_raw_dialogue(rel_raw, curr_raw)
+    curr_tm_chs = {**tm_chs, "70001": "已有台词", "80005": "解禁第一句", "80006": "解禁第二句"}
+    curr_tm_en = {
+        **tm_en,
+        "70001": "Existing line",
+        "80005": "Unredacted line 1",
+        "80006": "Unredacted line 2",
+    }
     built = _assemble(
         curr_merged.raw,
         tm_chs=curr_tm_chs,
         tm_en=curr_tm_en,
-        doc_keys_chs=[80005, 80006],
-        doc_keys_en=[80005, 80006],
+        doc_keys_chs=[70001, 80005, 80006],
+        doc_keys_en=[70001, 80005, 80006],
         previous_baseline=baseline,
         beta_provenance=curr_merged.provenance,
     )
 
     cl_colls = {c.collection_id: c for c in built.changelog_collections}
-    assert "quest:9100" not in cl_colls
+    assert "quest:9000" not in cl_colls
+    assert cl_colls["quest:9100"] == dm.DialogueChangelogCollectionRecord(
+        collection_id="quest:9100",
+        is_new_collection=True,
+        new_line_count_chs=0,
+        new_line_count_en=0,
+        redacted_line_count=2,
+    )
     assert cl_colls["quest:9200"] == dm.DialogueChangelogCollectionRecord(
         collection_id="quest:9200",
-        is_new_collection=False,
-        new_line_count=0,
-        redacted_line_count=1,
+        is_new_collection=True,
+        new_line_count_chs=0,
+        new_line_count_en=0,
+        redacted_line_count=3,
     )
     assert cl_colls["quest:9300"] == dm.DialogueChangelogCollectionRecord(
         collection_id="quest:9300",
         is_new_collection=True,
-        new_line_count=2,
+        new_line_count_chs=2,
+        new_line_count_en=2,
         redacted_line_count=0,
     )
     assert cl_colls["quest:9400"] == dm.DialogueChangelogCollectionRecord(
         collection_id="quest:9400",
         is_new_collection=True,
-        new_line_count=0,
+        new_line_count_chs=0,
+        new_line_count_en=0,
         redacted_line_count=2,
     )
 
@@ -1130,10 +1133,10 @@ def test_multi_beta_changelog_diff_unchanged_expanded_and_unredacted() -> None:
     cl_spks_by_coll: dict[str, list[tuple[str, int, bool]]] = {}
     for row in built.changelog_speakers:
         cl_spks_by_coll.setdefault(row.collection_id, []).append(
-            (speaker_by_id[row.speaker_id].name_en, row.new_line_count, row.is_metadata_fallback)
+            (speaker_by_id[row.speaker_id].name_en, row.new_line_count_en, row.is_metadata_fallback)
         )
-    assert "quest:9100" not in cl_spks_by_coll
-    assert cl_spks_by_coll["quest:9200"] == [("Amber", 0, True)]
+    assert "quest:9000" not in cl_spks_by_coll
+    assert sorted(cl_spks_by_coll["quest:9200"]) == [("Amber", 0, True), ("Kaeya", 0, True)]
     assert cl_spks_by_coll["quest:9300"] == [("Diluc", 2, False)]
     assert cl_spks_by_coll["quest:9400"] == [("Kaeya", 0, True)]
 
@@ -1374,8 +1377,7 @@ def test_multi_channel_pipeline_walkback_reuse_and_preassembly_parity(tmp_path: 
         )
         specs = dp.resolve_dialogue_channel_specs(tl_single)
         assert specs.rel_latest is not None and specs.rel_previous is not None
-        assert specs.beta_latest is not None and specs.beta_previous is None
-        assert specs.beta_previous_is_rel_latest is True
+        assert specs.beta_latest is not None
         assert decode_msgpack(encode_msgpack(specs), dm.MultiChannelDialogueSpecs) == specs
 
         stages_direct = dp.extract_all_dialogue_stages(
@@ -1405,13 +1407,15 @@ def test_multi_channel_pipeline_walkback_reuse_and_preassembly_parity(tmp_path: 
                 stages_pre[ch],
                 substitutions=subs,
                 textmap_doc_ids=doc_ids_by_channel[ch],
+                baseline_textmap_doc_ids=(doc_ids_by_channel.get("REL") if ch == "BETA" else None),
             )
             assert patched == direct_results[ch]
         beta_cl = {c.collection_id: c for c in direct_results["BETA"].changelog_collections}
         assert beta_cl["quest:9001"] == dm.DialogueChangelogCollectionRecord(
             collection_id="quest:9001",
             is_new_collection=True,
-            new_line_count=0,
+            new_line_count_chs=0,
+            new_line_count_en=0,
             redacted_line_count=1,
         )
 
@@ -1432,9 +1436,9 @@ def test_multi_channel_pipeline_walkback_reuse_and_preassembly_parity(tmp_path: 
             tl_multi, out_dir=schemas_multi, config=_LOW_CFG, max_workers=1
         )
         specs_multi = dp.resolve_dialogue_channel_specs(tl_multi)
-        assert specs_multi.beta_previous is not None
-        assert specs_multi.beta_previous.version_label == "7.2.50"
-        assert specs_multi.beta_previous_is_rel_latest is False
+        assert specs_multi.rel_latest is not None
+        assert specs_multi.beta_latest is not None
+        assert specs_multi.beta_latest.version_label == "7.2.52"
 
         stages_multi = dp.extract_all_dialogue_stages_from_specs(
             specs_multi, schemas=schemas_multi, substitutions=subs, preassemble=True, max_workers=1
@@ -1443,19 +1447,22 @@ def test_multi_channel_pipeline_walkback_reuse_and_preassembly_parity(tmp_path: 
             stages_multi["BETA"],
             substitutions=subs,
             textmap_doc_ids=_doc_id_maps_from_files(beta_7252),
+            baseline_textmap_doc_ids=_doc_id_maps_from_files(rel_72),
         )
-        assert beta_res.previous_version == "7.2.50"
+        assert beta_res.previous_version == "7.2"
         cl_map = {c.collection_id: c for c in beta_res.changelog_collections}
         assert cl_map["quest:9001"] == dm.DialogueChangelogCollectionRecord(
             collection_id="quest:9001",
             is_new_collection=True,
-            new_line_count=1,
+            new_line_count_chs=1,
+            new_line_count_en=1,
             redacted_line_count=0,
         )
         assert cl_map["quest:9002"] == dm.DialogueChangelogCollectionRecord(
             collection_id="quest:9002",
             is_new_collection=True,
-            new_line_count=0,
+            new_line_count_chs=0,
+            new_line_count_en=0,
             redacted_line_count=1,
         )
 
@@ -1479,8 +1486,6 @@ def test_multi_channel_pipeline_walkback_reuse_and_preassembly_parity(tmp_path: 
         specs_bo = dp.resolve_dialogue_channel_specs(tl_beta_only)
         assert specs_bo.rel_latest is None
         assert specs_bo.beta_latest is not None
-        assert specs_bo.beta_previous is None
-        assert specs_bo.beta_previous_is_rel_latest is False
         stages_bo = dp.extract_all_dialogue_stages(
             tl_beta_only, schemas=schemas_beta_only, substitutions=subs, preassemble=True
         )
@@ -1498,9 +1503,7 @@ def test_multi_channel_pipeline_walkback_reuse_and_preassembly_parity(tmp_path: 
         assert res_bo.changelog_collections == []
 
 
-def test_baseline_captures_quest_dialog_real_speakers_and_canonicalizes_monolingual_fallback() -> (
-    None
-):
+def test_baseline_captures_quest_dialog_text_keys_and_canonicalizes_monolingual_fallback() -> None:
     npcs = {
         1001: dm.RawNpc(id=1001, name_hash=11),
         1002: dm.RawNpc(id=1002, name_hash=12),
@@ -1523,8 +1526,8 @@ def test_baseline_captures_quest_dialog_real_speakers_and_canonicalizes_monoling
         "5001": "Kaeya bilingual line",
         "5002": "Amber embedded line",
     }
-    raw_prev = dm.RawDialogueSnapshot(
-        version="7.3.50",
+    raw_rel = dm.RawDialogueSnapshot(
+        version="7.3",
         npcs=npcs,
         quests={
             100: dm.RawQuest(id=100, quest_type="WQ", title_hash=20),
@@ -1537,35 +1540,31 @@ def test_baseline_captures_quest_dialog_real_speakers_and_canonicalizes_monoling
             ),
             200: dm.RawQuestBinOutput(
                 id=200,
+                dialog_list=(_node(2001, 5002, role_id="1001"),),
+            ),
+        },
+        ordinary_talks=(_talk(10001, "Quest/10001.json", [_node(1001, 5001, role_id="1002")]),),
+    )
+    baseline = dl.build_dialogue_baseline(
+        raw_rel,
+        valid_text_hashes=frozenset({5001, 5002}),
+    )
+    assert baseline.dialog_text_keys == {1001: "5001", 2001: "5002"}
+
+    raw_curr = dm.RawDialogueSnapshot(
+        version="7.3.51",
+        npcs=npcs,
+        quests=raw_rel.quests,
+        quest_binoutputs={
+            100: raw_rel.quest_binoutputs[100],
+            200: dm.RawQuestBinOutput(
+                id=200,
                 talks=(dm.RawQuestTalkLink(talk_id=20001, npc_ids=(1001, 1003)),),
                 dialog_list=(_node(2001, 5002, role_id="1001"),),
             ),
         },
         ordinary_talks=(
-            _talk(10001, "Quest/10001.json", [_node(1001, 5001, role_id="1002")]),
-            _talk(20001, "Quest/20001.json", [_node(20091, 999001, role_id="1005")]),
-        ),
-    )
-    prov_prev = dm.BetaProvenance(
-        beta_only_talk_ids=frozenset({20001}),
-        beta_only_node_ids=frozenset({20091}),
-    )
-    baseline = dl.build_dialogue_baseline(
-        raw_prev,
-        valid_text_hashes=frozenset({5001, 5002}),
-        beta_provenance=prov_prev,
-        raw_textmap_chs=tm_chs,
-        raw_textmap_en=tm_en,
-    )
-    assert baseline.metadata_speakers_by_collection == {"quest:200": frozenset({("凯亚", "Kaeya")})}
-
-    raw_curr = dm.RawDialogueSnapshot(
-        version="7.3.51",
-        npcs=npcs,
-        quests=raw_prev.quests,
-        quest_binoutputs=raw_prev.quest_binoutputs,
-        ordinary_talks=(
-            raw_prev.ordinary_talks[0],
+            raw_rel.ordinary_talks[0],
             _talk(
                 20001,
                 "Quest/20001.json",
@@ -1587,11 +1586,17 @@ def test_baseline_captures_quest_dialog_real_speakers_and_canonicalizes_monoling
         beta_provenance=prov_curr,
     )
     cl_colls = {c.collection_id: c for c in built.changelog_collections}
-    assert cl_colls["quest:200"].redacted_line_count == 1
-    assert not any(row.collection_id == "quest:200" for row in built.changelog_speakers)
+    assert cl_colls["quest:200"].redacted_line_count == 2
+    speaker_by_id = {s.speaker_id: s for s in built.speakers}
+    q200_cl_spks = [
+        (speaker_by_id[row.speaker_id].name_chs, speaker_by_id[row.speaker_id].name_en)
+        for row in built.changelog_speakers
+        if row.collection_id == "quest:200" and row.is_metadata_fallback
+    ]
+    assert q200_cl_spks == [("凯亚", "Kaeya")]
 
 
-def test_patch_preassembled_returns_none_on_late_baseline_with_redacted_collections() -> None:
+def test_patch_preassembled_computes_changelog_on_late_baseline_with_redacted_collections() -> None:
     raw = dm.RawDialogueSnapshot(
         version="7.3.50",
         npcs={1001: dm.RawNpc(id=1001, name_hash=11)},
@@ -1626,16 +1631,14 @@ def test_patch_preassembled_returns_none_on_late_baseline_with_redacted_collecti
         bounded_collection_ids=frozenset(),
         line_keys=frozenset(),
     )
-    assert (
-        asm.patch_preassembled_dialogue_result(
-            prebuilt,
-            missing_keys=("888001",),
-            doc_id_by_key_chs={},
-            doc_id_by_key_en={},
-            previous_baseline=late_baseline,
-        )
-        is None
+    patched = asm.patch_preassembled_dialogue_result(
+        prebuilt,
+        missing_keys=("888001",),
+        doc_id_by_key_chs={},
+        doc_id_by_key_en={},
+        previous_baseline=late_baseline,
     )
+    assert patched is not None
     state = dm.DialogueExtractionState(
         raw_latest=raw,
         raw_textmap_chs=tm_chs,
@@ -1652,12 +1655,14 @@ def test_patch_preassembled_returns_none_on_late_baseline_with_redacted_collecti
         substitutions=fx.default_substitutions(),
         textmap_doc_ids={"CHS": {}, "EN": {}},
     )
+    assert assembled == patched
     assert assembled.previous_version == "7.3"
     assert assembled.changelog_collections == [
         dm.DialogueChangelogCollectionRecord(
             collection_id="quest:9001",
             is_new_collection=True,
-            new_line_count=0,
+            new_line_count_chs=0,
+            new_line_count_en=0,
             redacted_line_count=1,
         )
     ]

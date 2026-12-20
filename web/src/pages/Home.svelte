@@ -106,12 +106,35 @@
       : (patch_summary.dialogue_speakers_chs ?? patch_summary.dialogue_speakers ?? 0),
   );
 
+  const excelFromVersion = $derived(patch_summary.excel_from_version ?? patch_summary.from_version);
+  const textFromVersion = $derived(patch_summary.text_from_version ?? patch_summary.from_version);
+  const dialogueFromVersion = $derived(
+    patch_summary.dialogue_from_version ?? patch_summary.from_version,
+  );
+
+  function formatWindow(fromVersion: string | null, toVersion: string | null): string | null {
+    if (fromVersion === null || toVersion === null) {
+      return null;
+    }
+    return `${fromVersion} → ${toVersion}`;
+  }
+
+  const excelWindow = $derived(formatWindow(excelFromVersion, patch_summary.to_version));
+  const textWindow = $derived(formatWindow(textFromVersion, patch_summary.to_version));
+  const dialogueWindow = $derived(
+    dialogueCollections !== null
+      ? formatWindow(dialogueFromVersion, patch_summary.to_version)
+      : null,
+  );
+
   const otherChannel = $derived<Channel>(channel === "REL" ? "BETA" : "REL");
   const otherChannelHasDialogue = $derived(
     (otherChannel === "BETA" ? bundle.has_beta : true) && channelHasDialogue(bundle, otherChannel),
   );
   const otherChannelFromVersion = $derived(
-    otherChannel === "BETA" ? bundle.previous_beta_base : bundle.previous_rel,
+    otherChannel === "BETA"
+      ? (bundle.latest_rel ?? bundle.previous_beta_base)
+      : bundle.previous_rel,
   );
   const otherChannelToVersion = $derived(
     otherChannel === "BETA" ? bundle.latest_beta : bundle.latest_rel,
@@ -164,6 +187,19 @@
     router.get(url);
   }
 </script>
+
+{#snippet moduleWindowBadge(windowText: string)}
+  <span
+    class={cn(
+      "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums",
+      channel === "BETA"
+        ? "border-beta-channel-border bg-beta-channel text-beta-channel-foreground"
+        : "border-border bg-secondary text-secondary-foreground",
+    )}
+  >
+    {windowText}
+  </span>
+{/snippet}
 
 <svelte:head>
   <title>{pageTitle}</title>
@@ -275,23 +311,9 @@
 
     <section aria-labelledby="patch-changes-heading" class="flex flex-col gap-3">
       <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-2.5">
-          <h2 id="patch-changes-heading" class="text-lg font-semibold tracking-tight">
-            {t.portal.patchSectionTitle}
-          </h2>
-          {#if patch_summary.from_version !== null && patch_summary.to_version !== null}
-            <span
-              class={cn(
-                "inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-xs font-medium",
-                channel === "BETA"
-                  ? "border-beta-channel-border bg-beta-channel text-beta-channel-foreground"
-                  : "border-border bg-secondary text-secondary-foreground",
-              )}
-            >
-              {patch_summary.from_version} → {patch_summary.to_version}
-            </span>
-          {/if}
-        </div>
+        <h2 id="patch-changes-heading" class="text-lg font-semibold tracking-tight">
+          {t.portal.patchSectionTitle}
+        </h2>
 
         <Link
           href={buildChannelNavUrl("/changelog", channel, selectedLocale)}
@@ -309,11 +331,17 @@
           prefetch
           class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-muted-foreground">{t.portal.patchExcelTitle}</span
-            >
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span class="text-xs font-medium text-muted-foreground"
+                >{t.portal.patchExcelTitle}</span
+              >
+              {#if excelWindow !== null}
+                {@render moduleWindowBadge(excelWindow)}
+              {/if}
+            </div>
             <Table2
-              class="size-4 text-muted-foreground transition-colors group-hover:text-primary"
+              class="mt-0.5 size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary"
               aria-hidden="true"
             />
           </div>
@@ -333,12 +361,17 @@
           prefetch
           class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-muted-foreground">
-              {formatMessage(t.portal.patchTextTitle, { locale: selectedLocale })}
-            </span>
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span class="text-xs font-medium text-muted-foreground">
+                {formatMessage(t.portal.patchTextTitle, { locale: selectedLocale })}
+              </span>
+              {#if textWindow !== null}
+                {@render moduleWindowBadge(textWindow)}
+              {/if}
+            </div>
             <Search
-              class="size-4 text-muted-foreground transition-colors group-hover:text-primary"
+              class="mt-0.5 size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary"
               aria-hidden="true"
             />
           </div>
@@ -378,12 +411,17 @@
           prefetch
           class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-muted-foreground">
-              {t.portal.patchDialogueTitle}
-            </span>
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+              <span class="text-xs font-medium text-muted-foreground">
+                {t.portal.patchDialogueTitle}
+              </span>
+              {#if dialogueWindow !== null}
+                {@render moduleWindowBadge(dialogueWindow)}
+              {/if}
+            </div>
             <MessagesSquare
-              class="size-4 text-muted-foreground transition-colors group-hover:text-primary"
+              class="mt-0.5 size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-primary"
               aria-hidden="true"
             />
           </div>
