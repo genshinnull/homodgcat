@@ -316,9 +316,9 @@
         >
           <div class="flex items-start justify-between gap-2">
             <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-              <span class="text-xs font-medium text-muted-foreground"
-                >{t.portal.patchExcelTitle}</span
-              >
+              <span class="text-xs font-medium text-muted-foreground">
+                {t.portal.patchExcelTitle}
+              </span>
               {#if excelWindow !== null}
                 {@render moduleWindowBadge(excelWindow)}
               {/if}

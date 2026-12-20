@@ -201,8 +201,10 @@
           class="min-w-0 font-mono text-lg font-semibold tracking-tight break-all sm:text-xl"
         >
           <span class="text-foreground">{nameStem}</span>{#if nameSuffix}<span
-              class="font-normal text-muted-foreground">{nameSuffix}</span
-            >{/if}
+              class="font-normal text-muted-foreground"
+            >
+              {nameSuffix}
+            </span>{/if}
         </h1>
         <button
           type="button"
@@ -321,14 +323,14 @@
               <span class="text-diff-add-foreground">+{formatCount(diffCounts.added_records)}</span>
             {/if}
             {#if diffCounts.modified_records > 0}
-              <span class="text-diff-mod-foreground"
-                >~{formatCount(diffCounts.modified_records)}</span
-              >
+              <span class="text-diff-mod-foreground">
+                ~{formatCount(diffCounts.modified_records)}
+              </span>
             {/if}
             {#if diffCounts.removed_records > 0}
-              <span class="text-diff-del-foreground"
-                >-{formatCount(diffCounts.removed_records)}</span
-              >
+              <span class="text-diff-del-foreground">
+                -{formatCount(diffCounts.removed_records)}
+              </span>
             {/if}
           </span>
         {/if}

@@ -609,9 +609,9 @@
               <div
                 class="flex flex-col gap-1.5 border-b border-border-subtle bg-surface-subtle/50 px-4 py-2 text-xs"
               >
-                <span class="font-medium text-muted-foreground"
-                  >{t.excel.diff.contextStripLabel}</span
-                >
+                <span class="font-medium text-muted-foreground">
+                  {t.excel.diff.contextStripLabel}
+                </span>
                 <div class="flex flex-col gap-1">
                   {#each contextFields as ctx (`ctx-${idx}-${ctx.field}-${ctx.text_key}`)}
                     {@const secInfo = extractSecondaryPayload(ctx)}

@@ -554,10 +554,11 @@
                       prefetch
                       class="group min-w-0 font-mono text-sm font-medium break-all focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                     >
-                      <span lang="en" class="text-foreground group-hover:text-primary">{stem}</span
-                      >{#if suffix}<span lang="en" class="font-normal text-muted-foreground"
-                          >{suffix}</span
-                        >{/if}
+                      <span lang="en" class="text-foreground group-hover:text-primary">
+                        {stem}
+                      </span>{#if suffix}<span lang="en" class="font-normal text-muted-foreground">
+                          {suffix}
+                        </span>{/if}
                     </AppLink>
                     {#if isNewFile(file)}
                       <span

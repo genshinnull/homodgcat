@@ -248,8 +248,9 @@
                       {/if}
                       {#if hasSecondarySpeaker && line.secondary_speaker_name && line.secondary_speaker_name !== line.speaker_name}
                         {#if line.speaker_name}
-                          <span class="font-normal text-muted-foreground" aria-hidden="true">/</span
-                          >
+                          <span class="font-normal text-muted-foreground" aria-hidden="true">
+                            /
+                          </span>
                         {/if}
                         <span lang={secondaryLang} class="font-medium text-muted-foreground">
                           {line.secondary_speaker_name}

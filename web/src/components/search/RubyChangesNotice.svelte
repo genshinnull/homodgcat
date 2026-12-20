@@ -26,30 +26,34 @@
         <ins
           {lang}
           class="inline-flex items-center rounded-xs border border-diff-add-border bg-diff-add px-1 py-px text-diff-add-foreground no-underline"
-          >{change.text}</ins
         >
+          {change.text}
+        </ins>
       {:else if change.kind === "deleted"}
         <del
           {lang}
           class="inline-flex items-center rounded-xs border border-diff-del-border bg-diff-del px-1 py-px text-diff-del-foreground line-through"
-          >{change.text}</del
         >
+          {change.text}
+        </del>
       {:else if change.kind === "modified"}
         <span class="inline-flex flex-wrap items-center gap-1">
           {#each change.oldTexts as oldText, oldIdx (oldIdx)}
             <del
               {lang}
               class="inline-flex items-center rounded-xs border border-diff-del-border bg-diff-del px-1 py-px text-diff-del-foreground line-through"
-              >{oldText}</del
             >
+              {oldText}
+            </del>
           {/each}
           <span aria-hidden="true">→</span>
           {#each change.newTexts as newText, newIdx (newIdx)}
             <ins
               {lang}
               class="inline-flex items-center rounded-xs border border-diff-add-border bg-diff-add px-1 py-px text-diff-add-foreground no-underline"
-              >{newText}</ins
             >
+              {newText}
+            </ins>
           {/each}
         </span>
       {:else}
@@ -59,14 +63,16 @@
             <del
               {lang}
               class="inline-flex items-center rounded-xs border border-diff-del-border bg-diff-del px-1 py-px text-diff-del-foreground line-through"
-              >{change.oldAnchor}</del
             >
+              {change.oldAnchor}
+            </del>
             <span aria-hidden="true">→</span>
             <ins
               {lang}
               class="inline-flex items-center rounded-xs border border-diff-add-border bg-diff-add px-1 py-px text-diff-add-foreground no-underline"
-              >{change.newAnchor}</ins
             >
+              {change.newAnchor}
+            </ins>
           {:else}
             <span lang="en" class="font-mono text-[11px]">
               @{change.oldOffset} → @{change.newOffset}

@@ -138,18 +138,18 @@
             class="border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground"
           >
             <th scope="col" class="px-4 py-2.5 whitespace-nowrap">{t.excel.changelog.colTable}</th>
-            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap"
-              >{t.excel.changelog.colAdded}</th
-            >
-            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap"
-              >{t.excel.changelog.colModified}</th
-            >
-            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap"
-              >{t.excel.changelog.colRemoved}</th
-            >
-            <th scope="col" class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4"
-              >{t.excel.changelog.colLinks}</th
-            >
+            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+              {t.excel.changelog.colAdded}
+            </th>
+            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+              {t.excel.changelog.colModified}
+            </th>
+            <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap">
+              {t.excel.changelog.colRemoved}
+            </th>
+            <th scope="col" class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
+              {t.excel.changelog.colLinks}
+            </th>
           </tr>
         </thead>
         <tbody class="divide-y divide-border-subtle">
@@ -175,10 +175,11 @@
                   prefetch
                   class="group font-mono text-sm font-medium focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                 >
-                  <span lang="en" class="text-foreground group-hover:text-primary">{stem}</span
-                  >{#if suffix}<span lang="en" class="font-normal text-muted-foreground"
-                      >{suffix}</span
-                    >{/if}
+                  <span lang="en" class="text-foreground group-hover:text-primary">
+                    {stem}
+                  </span>{#if suffix}<span lang="en" class="font-normal text-muted-foreground">
+                      {suffix}
+                    </span>{/if}
                 </AppLink>
               </td>
               <td class="px-3 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums">

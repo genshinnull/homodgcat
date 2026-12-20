@@ -331,9 +331,9 @@
               class="size-3 shrink-0 text-muted-foreground transition-colors group-hover:text-primary"
               aria-hidden="true"
             />
-            <span lang="en" class="min-w-0 font-mono font-medium break-all text-foreground"
-              >{chip.label}</span
-            >
+            <span lang="en" class="min-w-0 font-mono font-medium break-all text-foreground">
+              {chip.label}
+            </span>
             {#if chip.matchCount > 1}
               <span
                 lang="en"

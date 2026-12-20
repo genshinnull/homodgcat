@@ -420,12 +420,14 @@
         class="flex flex-col gap-1.5 rounded-lg border border-border-subtle bg-surface-subtle px-3.5 py-2 text-xs leading-relaxed text-muted-foreground"
       >
         <p>
-          <strong class="font-semibold text-foreground">{t.footer.disclaimerPrefix}</strong
-          >{prefixSep}{t.footer.disclaimerBody}
+          <strong class="font-semibold text-foreground">
+            {t.footer.disclaimerPrefix}
+          </strong>{prefixSep}{t.footer.disclaimerBody}
         </p>
         <p class="border-t border-border-subtle pt-1.5">
-          <strong class="font-semibold text-foreground">{t.footer.humanOnlyPrefix}</strong
-          >{prefixSep}{t.footer.humanOnlyBody}
+          <strong class="font-semibold text-foreground">
+            {t.footer.humanOnlyPrefix}
+          </strong>{prefixSep}{t.footer.humanOnlyBody}
         </p>
       </div>
 

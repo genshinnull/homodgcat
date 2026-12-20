@@ -1310,16 +1310,18 @@
     <span lang="en" class={tokenClass}>{token}</span>
   {:else}
     {@const segs = splitTokenWithHighlights(token, startCol, spans)}
-    <span lang="en" class={tokenClass}
-      >{#each segs as seg, segIdx (segIdx)}{#if seg.hit}<mark
+    <span lang="en" class={tokenClass}>
+      {#each segs as seg, segIdx (segIdx)}{#if seg.hit}<mark
             class={cn(
               "rounded-[2px] px-0",
               seg.active
                 ? "bg-primary text-primary-foreground ring-1 ring-primary"
                 : "bg-mark text-mark-foreground",
-            )}>{seg.text}</mark
-          >{:else}{seg.text}{/if}{/each}</span
-    >
+            )}
+          >
+            {seg.text}
+          </mark>{:else}{seg.text}{/if}{/each}
+    </span>
   {/if}
 {/snippet}
 

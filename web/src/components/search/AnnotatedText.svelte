@@ -19,13 +19,15 @@
 {#snippet renderSlices(
   slices: readonly HighlightSlice[],
 )}{#each slices as slice, sliceIndex (sliceIndex)}{#if slice.highlighted}<mark
-        class="rounded-xs bg-mark px-0.5 text-mark-foreground">{slice.text}</mark
-      >{:else}{slice.text}{/if}{/each}{/snippet}
+        class="rounded-xs bg-mark px-0.5 text-mark-foreground"
+      >
+        {slice.text}
+      </mark>{:else}{slice.text}{/if}{/each}{/snippet}
 
-<span class={cn("break-words whitespace-pre-wrap", className)}
-  >{#each runs as run, runIndex (runIndex)}{#if run.kind === "text"}{@render renderSlices(
+<span class={cn("break-words whitespace-pre-wrap", className)}>
+  {#each runs as run, runIndex (runIndex)}{#if run.kind === "text"}{@render renderSlices(
         run.slices,
-      )}{:else}<ruby
-        >{@render renderSlices(run.baseSlices)}<rt>{@render renderSlices(run.rubySlices)}</rt></ruby
-      >{/if}{/each}</span
->
+      )}{:else}<ruby>
+        {@render renderSlices(run.baseSlices)}<rt>{@render renderSlices(run.rubySlices)}</rt>
+      </ruby>{/if}{/each}
+</span>
