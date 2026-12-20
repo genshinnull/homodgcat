@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowLeft from "@lucide/svelte/icons/arrow-left";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import Calendar from "@lucide/svelte/icons/calendar";
@@ -40,6 +40,7 @@
   } from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
   import {
+    AppLink,
     DiffViewToggle,
     LocaleSwitcher,
     SecondaryLocaleToggle,
@@ -1381,15 +1382,15 @@
         aria-label={t.dialogue.breadcrumbAriaLabel}
         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
       >
-        <Link
+        <AppLink
           href={rootDialogueHref}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
-        </Link>
+        </AppLink>
         {#if detail.chapter !== null && detail.chapter !== undefined}
           <ChevronRight class="size-3.5" aria-hidden="true" />
-          <Link
+          <AppLink
             href={buildDialogueChapterUrl(detail.chapter.chapter_id, locale, channel)}
             class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
@@ -1405,23 +1406,23 @@
                   .join(" ")}
               </span>
             {/if}
-          </Link>
+          </AppLink>
         {:else if !detail.is_bounded}
           <ChevronRight class="size-3.5" aria-hidden="true" />
-          <Link
+          <AppLink
             href={parentTabHref}
             class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             {t.dialogue.tabs.pools}
-          </Link>
+          </AppLink>
         {:else}
           <ChevronRight class="size-3.5" aria-hidden="true" />
-          <Link
+          <AppLink
             href={parentTabHref}
             class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             {getCollectionKindLabel(collection.kind, t)}
-          </Link>
+          </AppLink>
         {/if}
       </nav>
 
@@ -1439,7 +1440,7 @@
             {/if}
             <code lang="en" class="font-mono text-xs text-muted-foreground">{collectionId}</code>
             {#if collection.quest_tag}
-              <Link
+              <AppLink
                 href={buildDialogueTagUrl(collection.quest_tag, locale, channel)}
                 class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
               >
@@ -1448,7 +1449,7 @@
                 <span lang="en" class="font-mono text-[10px] opacity-75">
                   {collection.quest_tag}
                 </span>
-              </Link>
+              </AppLink>
             {/if}
             {#if detail.is_new_in_changelog && channelVersion}
               <span
@@ -1602,13 +1603,13 @@
           {/if}
 
           {#if hasSearchableContent}
-            <Link
+            <AppLink
               href={collectionSearchUrl}
               class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
             >
               <Search class="size-3.5" aria-hidden="true" />
               <span>{t.dialogue.reader.searchInCollection}</span>
-            </Link>
+            </AppLink>
           {/if}
 
           {#if hasAnyNavPanel}
@@ -1651,7 +1652,7 @@
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
           <div class="flex flex-wrap items-center gap-2">
             {#each detail.activities ?? [] as act (act.activity_id)}
-              <Link
+              <AppLink
                 href={buildDialogueActivityUrl(act.activity_id, locale, channel)}
                 class="inline-flex items-center gap-1 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
               >
@@ -1660,14 +1661,14 @@
                   {act.title ||
                     formatMessage(t.dialogue.browse.untitledActivity, { id: act.activity_id })}
                 </span>
-              </Link>
+              </AppLink>
             {/each}
           </div>
 
           {#if detail.chapter?.prev_quest_id || detail.chapter?.next_quest_id}
             <div class="flex items-center gap-2">
               {#if detail.chapter.prev_quest_id}
-                <Link
+                <AppLink
                   href={buildDialogueCollectionUrl(`quest:${detail.chapter.prev_quest_id}`, {
                     channel,
                     locale,
@@ -1677,10 +1678,10 @@
                 >
                   <ArrowLeft class="size-3" aria-hidden="true" />
                   <span>{t.dialogue.reader.prevQuest}</span>
-                </Link>
+                </AppLink>
               {/if}
               {#if detail.chapter.next_quest_id}
-                <Link
+                <AppLink
                   href={buildDialogueCollectionUrl(`quest:${detail.chapter.next_quest_id}`, {
                     channel,
                     locale,
@@ -1690,7 +1691,7 @@
                 >
                   <span>{t.dialogue.reader.nextQuest}</span>
                   <ArrowRight class="size-3" aria-hidden="true" />
-                </Link>
+                </AppLink>
               {/if}
             </div>
           {/if}
@@ -1732,7 +1733,7 @@
                     {/each}
                     {#if selectedSpeakers.length === 1}
                       {@const onlySpeaker = selectedSpeakers[0]!}
-                      <Link
+                      <AppLink
                         href={buildTextSearchUrl(
                           createDefaultSearchState({
                             channel,
@@ -1749,7 +1750,7 @@
                         <span class="hidden sm:inline">
                           {t.dialogue.reader.speakerMenu.searchAllText}
                         </span>
-                      </Link>
+                      </AppLink>
                     {/if}
                   </div>
 
@@ -2269,7 +2270,7 @@
             aria-label={t.dialogue.redacted.tabsAriaLabel}
             class="inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
           >
-            <Link
+            <AppLink
               href={buildDialogueCollectionUrl(collectionId, {
                 channel,
                 locale,
@@ -2288,8 +2289,8 @@
               <span class="font-mono text-[11px] tabular-nums opacity-85">
                 {numberFormatter.format(collection.conversation_count ?? 0)}
               </span>
-            </Link>
-            <Link
+            </AppLink>
+            <AppLink
               href={buildDialogueCollectionUrl(collectionId, {
                 channel,
                 locale,
@@ -2317,7 +2318,7 @@
                       count: numberFormatter.format(redactedLineCount),
                     })}
               </span>
-            </Link>
+            </AppLink>
           </nav>
         {/if}
 
@@ -2340,7 +2341,7 @@
                       count: numberFormatter.format(redacted_page.total_talks),
                     })}
                   </p>
-                  <Link
+                  <AppLink
                     href={buildDialogueCollectionUrl(collectionId, {
                       channel,
                       locale,
@@ -2353,7 +2354,7 @@
                     class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
                     {t.dialogue.reader.poolBackToFirstPage}
-                  </Link>
+                  </AppLink>
                 </div>
               {:else if poolRedactedTalks.length === 0}
                 <div
@@ -2362,7 +2363,7 @@
                   <p class="text-sm text-muted-foreground">
                     {t.dialogue.redacted.poolRedactedEmpty}
                   </p>
-                  <Link
+                  <AppLink
                     href={buildDialogueCollectionUrl(collectionId, {
                       channel,
                       locale,
@@ -2372,7 +2373,7 @@
                     class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                   >
                     {t.dialogue.redacted.backToConversations}
-                  </Link>
+                  </AppLink>
                 </div>
               {:else if activeVoiceCue !== null && visiblePoolRedactedTalks.length === 0}
                 <div
@@ -2542,7 +2543,7 @@
                   })}
                 </p>
               </div>
-              <Link
+              <AppLink
                 href={buildDialogueCollectionUrl(collectionId, {
                   channel,
                   locale,
@@ -2554,7 +2555,7 @@
               >
                 <span>{t.dialogue.redacted.viewRedactedCta}</span>
                 <ArrowRight class="size-3.5" aria-hidden="true" />
-              </Link>
+              </AppLink>
             </div>
           {/if}
 
@@ -2606,7 +2607,7 @@
                   <span>{t.dialogue.reader.poolWindowLater}</span>
                   <ChevronRight class="size-3.5" aria-hidden="true" />
                 </Button>
-                <Link
+                <AppLink
                   href={buildDialogueCollectionUrl(collectionId, {
                     channel,
                     locale,
@@ -2616,7 +2617,7 @@
                   class="inline-flex h-7 items-center rounded-md border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                 >
                   {t.dialogue.reader.poolBackToPages}
-                </Link>
+                </AppLink>
               </div>
             {/if}
           </div>
@@ -2661,7 +2662,7 @@
                         total: numberFormatter.format(pool_page.total_conversations),
                       })}
                     </p>
-                    <Link
+                    <AppLink
                       href={buildDialogueCollectionUrl(collectionId, {
                         channel,
                         locale,
@@ -2674,7 +2675,7 @@
                       class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
                     >
                       {t.dialogue.reader.poolBackToFirstPage}
-                    </Link>
+                    </AppLink>
                   </div>
                 {:else if poolEmptyState === "no_changes"}
                   {@render renderNoChangesBanner()}

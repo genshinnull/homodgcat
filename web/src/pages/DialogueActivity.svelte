@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
@@ -9,7 +9,7 @@
   import Search from "@lucide/svelte/icons/search";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { LocaleSwitcher } from "@/components/shared";
+  import { AppLink, LocaleSwitcher } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import type { DialogueActivityPageProps } from "@/generated/types";
   import {
@@ -84,19 +84,19 @@
         aria-label={t.dialogue.breadcrumbAriaLabel}
         class="flex items-center gap-1.5 text-xs text-muted-foreground"
       >
-        <Link
+        <AppLink
           href={buildDialogueIndexUrl({ channel, tab: "chapters", locale })}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
-        </Link>
+        </AppLink>
         <ChevronRight class="size-3.5" aria-hidden="true" />
-        <Link
+        <AppLink
           href={buildDialogueIndexUrl({ channel, tab: "events", locale })}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.tabs.events}
-        </Link>
+        </AppLink>
       </nav>
 
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -115,13 +115,13 @@
         <div class="flex flex-wrap items-center gap-2">
           <LocaleSwitcher locales={supported_locales} value={locale} onSelect={switchLocale} />
 
-          <Link
+          <AppLink
             href={activitySearchUrl}
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <Search class="size-3.5" aria-hidden="true" />
             <span>{t.dialogue.activityPage.searchInActivity}</span>
-          </Link>
+          </AppLink>
         </div>
       </div>
     </div>
@@ -142,7 +142,7 @@
         </h2>
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {#each chapters as ch (ch.chapter_id)}
-            <Link
+            <AppLink
               href={buildDialogueChapterUrl(ch.chapter_id, locale, channel)}
               class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
@@ -187,7 +187,7 @@
                 </div>
                 <ArrowRight class="size-3.5 shrink-0 group-hover:text-primary" aria-hidden="true" />
               </div>
-            </Link>
+            </AppLink>
           {/each}
         </div>
       </section>
@@ -203,7 +203,7 @@
           class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
         >
           {#each quests as q (q.collection_id)}
-            <Link
+            <AppLink
               href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
               class="group flex flex-wrap items-center justify-between gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
             >
@@ -246,7 +246,7 @@
                 {/if}
                 <ArrowRight class="size-3.5 shrink-0 group-hover:text-primary" aria-hidden="true" />
               </span>
-            </Link>
+            </AppLink>
           {/each}
         </div>
       </section>
@@ -258,7 +258,7 @@
           <MessagesSquare class="size-4 text-primary" aria-hidden="true" />
           <span>{t.dialogue.activityPage.directTalksSection}</span>
         </h2>
-        <Link
+        <AppLink
           href={buildDialogueCollectionUrl(directTalks.collection_id, { channel, locale })}
           class="group flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
@@ -300,7 +300,7 @@
             {/if}
             <ArrowRight class="size-3.5 shrink-0 group-hover:text-primary" aria-hidden="true" />
           </div>
-        </Link>
+        </AppLink>
       </section>
     {/if}
   </div>

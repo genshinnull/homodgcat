@@ -40,5 +40,5 @@ def build_logging_config(*, level: str, json_logs: bool) -> LoggingConfig:
         },
         formatters={"standard": formatter_cfg},
         log_exceptions="always",
-        disable_stack_trace={404, ValueError},
+        disable_stack_trace={404, 405, ValueError},
     )

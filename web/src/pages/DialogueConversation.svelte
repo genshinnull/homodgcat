@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import Hash from "@lucide/svelte/icons/hash";
@@ -17,7 +17,7 @@
   import KeyHistoryDrawer, {
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
-  import { LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import type { DialogueConversationPageProps } from "@/generated/types";
   import { scrollElementIntoViewAsync } from "@/lib/dialogue-script.ts";
@@ -240,15 +240,15 @@
         aria-label={t.dialogue.breadcrumbAriaLabel}
         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
       >
-        <Link
+        <AppLink
           href={buildDialogueIndexUrl({ channel, tab: parentTab, locale })}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
-        </Link>
+        </AppLink>
         {#if data.chapter_id !== null && data.chapter_id !== undefined}
           <ChevronRight class="size-3.5" aria-hidden="true" />
-          <Link
+          <AppLink
             href={buildDialogueChapterUrl(data.chapter_id, locale, channel)}
             class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
@@ -264,10 +264,10 @@
                   .join(" ")}
               </span>
             {/if}
-          </Link>
+          </AppLink>
         {:else if data.activity_id !== null && data.activity_id !== undefined}
           <ChevronRight class="size-3.5" aria-hidden="true" />
-          <Link
+          <AppLink
             href={buildDialogueActivityUrl(data.activity_id, locale, channel)}
             class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
@@ -275,10 +275,10 @@
               {data.activity_title ||
                 formatMessage(t.dialogue.browse.untitledActivity, { id: data.activity_id })}
             </span>
-          </Link>
+          </AppLink>
         {/if}
         <ChevronRight class="size-3.5" aria-hidden="true" />
-        <Link
+        <AppLink
           href={buildDialogueCollectionUrl(conv.collection_id, {
             channel,
             locale,
@@ -287,7 +287,7 @@
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <span lang={isPool ? undefined : primaryLang}>{collectionTitle}</span>
-        </Link>
+        </AppLink>
       </nav>
 
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -360,7 +360,7 @@
             <span>{t.dialogue.reader.showTechIds}</span>
           </button>
 
-          <Link
+          <AppLink
             href={parentCollectionHref}
             class="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
@@ -370,7 +370,7 @@
                 : t.dialogue.reader.conversationViewInCollection}
             </span>
             <ArrowUpRight class="size-3.5" aria-hidden="true" />
-          </Link>
+          </AppLink>
         </div>
       </div>
     </header>

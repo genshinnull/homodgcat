@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Check from "@lucide/svelte/icons/check";
   import Clock from "@lucide/svelte/icons/clock";
@@ -15,6 +14,7 @@
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import type { HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
+  import { AppLink } from "@/components/shared";
   import type { ConversationView, DialogueLineView } from "@/generated/types";
   import { createBilingualGridAttachment } from "@/lib/bilingual-grid.ts";
   import {
@@ -455,14 +455,14 @@
         {/if}
         <span lang="en" class="text-[11px] opacity-80">{conversation.conversation_key}</span>
       </div>
-      <Link
+      <AppLink
         href={conversationHref}
         aria-label={t.dialogue.reader.openConversation}
         title={t.dialogue.reader.openConversation}
         class="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:border-primary/40 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
       >
         <ArrowUpRight class="size-3.5" aria-hidden="true" />
-      </Link>
+      </AppLink>
     </header>
   {/if}
 

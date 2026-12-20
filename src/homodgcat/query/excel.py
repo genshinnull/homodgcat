@@ -166,6 +166,17 @@ def _hydrate_diff_secondary(
     return hydrated
 
 
+def _normalize_record_id(record_id: str | None) -> str | None:
+    if record_id is None:
+        return None
+    cleaned = record_id.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("#"):
+        cleaned = cleaned[1:].strip()
+    return cleaned or None
+
+
 def _compute_window(
     total: int, start_line: int | None, around_line: int | None, limit: int | None
 ) -> tuple[int, int, bool, int | None]:
@@ -436,11 +447,7 @@ class ExcelService:
         for param_name, param_val in (("around_line", around_line), ("start_line", start_line)):
             if param_val is not None and param_val < 1:
                 raise ValueError(f"{param_name} must be >= 1")
-        cleaned_record_id = (
-            record_id.strip().removeprefix("#")
-            if record_id is not None and record_id.strip()
-            else None
-        )
+        cleaned_record_id = _normalize_record_id(record_id)
         default_window = (
             500 if self._limits.max_excel_limit is None else min(500, self._limits.max_excel_limit)
         )
@@ -643,26 +650,11 @@ class ExcelService:
                 raise ValueError(
                     f"Raw JSON search requires at least {_MIN_RAW_SEARCH_CHARS} characters"
                 )
-        cleaned_record_id = (
-            record_id.strip().removeprefix("#")
-            if record_id is not None and record_id.strip()
-            else None
-        )
+        cleaned_record_id = _normalize_record_id(record_id)
 
         norm_name = normalize_excel_name(filename)
         channel_suffix = "beta" if channel == "BETA" else "rel"
         locale_code = LOCALE_TO_CODE[locale]
-        text_search_scores: dict[str, float] = {}
-        text_search_capped = False
-        if cleaned_q is not None and scope == "text" and self._text_service is not None:
-            text_search_scores, text_search_capped = self._text_service.find_excel_matching_keys(
-                norm_name,
-                cleaned_q,
-                channel=channel,
-                locale=locale,
-                secondary_locale=sec_locale,
-                max_docs=max_raw_matches,
-            )
         sql = (
             f"SELECT ef.first_seen_code, ef.line_count_{channel_suffix} AS line_count, "
             f"ef.hash_count_{channel_suffix} AS hash_count, "
@@ -681,323 +673,338 @@ class ExcelService:
             ):
                 raise KeyError(f"Excel file not found: {norm_name!r} (channel={channel})")
             row = rows[0]
-            raw_bytes = exl.decompress_excel_bytes(_as_bytes(row["content_zstd"]))
-            line_hashes = exl.decode_line_hashes(_as_bytes(row["line_hashes_zstd"]))
-            first_seen = self._version_label_opt(row["first_seen_code"])
-            hash_count = _validation.as_int(row["hash_count"])
-            total_lines = _validation.as_int(row["line_count"])
-            total_records = _validation.as_int(row["record_count"])
-            byte_size = _validation.as_int(row["byte_size"]) or len(raw_bytes)
-            diff = (
-                msgspec.convert(row, m.ExcelDiffCounts, strict=False)
-                if row["change_kind"] is not None
-                else None
-            )
-            raw_diff_blob = _as_bytes(row["diff_zstd"])
-            diff_blob = exl.decode_excel_diff_blob(raw_diff_blob) if raw_diff_blob else None
-            change_by_line: dict[int, ChangeKind] = {}
-            if diff_blob is not None:
-                for diff_rec in diff_blob.records:
-                    if diff_rec.new_line is not None and diff_rec.change_kind != "removed":
-                        change_by_line[diff_rec.new_line] = diff_rec.change_kind
 
-            page_specs: list[
-                tuple[
-                    int,
-                    str | None,
-                    int,
-                    int,
-                    list[str],
-                    int,
-                    list[m.ExcelRecordMatchedLine],
-                ]
-            ] = []
-            id_field: str | None = diff_blob.id_field if diff_blob is not None else None
-            matched_total = 0
-            matched_capped = False
-            resolved_page = page
-            highlight_record_index: int | None = None
-            highlight_line: int | None = None
-
-            if cleaned_q is not None and scope == "raw":
-                is_dod = _is_raw_dict_of_dicts(raw_bytes)
-                if id_field is None and not is_dod:
-                    id_field = _sample_id_field_from_bytes(
-                        raw_bytes, line_hashes, is_dict_of_dicts=is_dod
-                    )
-                raw_matches, matched_capped = exl.search_raw_excel_records(
-                    raw_bytes,
-                    cleaned_q,
-                    is_dict_of_dicts=is_dod,
-                    max_matches=max_raw_matches,
-                )
-                matched_total = len(raw_matches)
-                offset = (resolved_page - 1) * limit
-                selected = raw_matches[offset : offset + limit]
-                is_list_json = raw_bytes.startswith(b"[")
-                prev_offset = 0
-                prev_line = 1
-                prev_rec_end = 0
-                prev_rec_count = 0
-                raw_len = len(raw_bytes)
-                for rec_start, rec_end, snippets in selected:
-                    start_ln = prev_line + raw_bytes.count(b"\n", prev_offset, rec_start)
-                    if is_list_json:
-                        count_end = min(raw_len, rec_start + 3)
-                        rec_idx = prev_rec_count + raw_bytes.count(
-                            b"\n  {", prev_rec_end, count_end
-                        )
-                        if rec_idx == 0:
-                            rec_idx = 1
-                        prev_rec_count = rec_idx
-                        prev_rec_end = count_end
-                    else:
-                        rec_idx = offset + len(page_specs) + 1
-                    prev_offset = rec_start
-                    prev_line = start_ln
-                    slice_bytes = raw_bytes[rec_start:rec_end]
-                    rec_lines = slice_bytes.decode("utf-8").splitlines()
-                    end_ln = start_ln + max(0, len(rec_lines) - 1)
-                    raw_for_decode = slice_bytes.rstrip(b",")
-                    rid: str | None = None
-                    total_fields = 0
-                    if is_dod and rec_lines:
-                        rid = _extract_dict_of_dicts_key(rec_lines[0])
-                        brace_pos = raw_for_decode.find(b"{")
-                        if brace_pos != -1:
-                            try:
-                                parsed_obj = msgspec.json.decode(raw_for_decode[brace_pos:])
-                                if isinstance(parsed_obj, dict):
-                                    total_fields = len(parsed_obj)
-                            except msgspec.DecodeError:
-                                pass
-                    else:
-                        try:
-                            parsed_obj = msgspec.json.decode(raw_for_decode)
-                            if isinstance(parsed_obj, dict):
-                                total_fields = len(parsed_obj)
-                                rid = _extract_record_id_from_obj(parsed_obj, id_field)
-                        except msgspec.DecodeError:
-                            pass
-                    matched_lines = [
-                        m.ExcelRecordMatchedLine(
-                            line=start_ln + raw_bytes.count(b"\n", rec_start, snip_off),
-                            content=snip_text.strip(),
-                        )
-                        for snip_off, snip_text in snippets
-                    ]
-                    page_specs.append(
-                        (rec_idx, rid, start_ln, end_ln, rec_lines, total_fields, matched_lines)
-                    )
-                if total_lines == 0:
-                    total_lines = raw_bytes.count(b"\n") + 1
-                if total_records == 0:
-                    total_records = (
-                        raw_bytes.count(b"\n  {")
-                        if is_list_json
-                        else len(
-                            exl.find_top_level_record_spans(
-                                raw_bytes.decode("utf-8").splitlines(), is_dict_of_dicts=is_dod
-                            )
-                        )
-                    )
-            else:
-                all_lines = raw_bytes.decode("utf-8").splitlines()
-                total_lines = len(all_lines)
-                is_dod = exl.is_canonical_dict_of_dicts(all_lines)
-                spans = exl.find_top_level_record_spans(all_lines, is_dict_of_dicts=is_dod)
-                total_records = len(spans)
-                hash_roots = exl.extract_hash_root_fields(all_lines, line_hashes)
-                detected_id_field, record_ids, field_counts = exl.resolve_record_ids(
-                    msgspec.json.decode(raw_bytes), hash_roots=hash_roots
-                )
-                id_field = detected_id_field or id_field
-                if len(record_ids) < total_records:
-                    record_ids.extend([None] * (total_records - len(record_ids)))
-                if len(field_counts) < total_records:
-                    field_counts.extend([0] * (total_records - len(field_counts)))
-
-                if cleaned_q is not None:
-                    exact_indices: list[int] = []
-                    exact_seen: set[int] = set()
-                    cleaned_id = cleaned_q.removeprefix("#")
-                    for idx, rid in enumerate(record_ids[:total_records]):
-                        if rid is not None and rid == cleaned_id:
-                            exact_indices.append(idx)
-                            exact_seen.add(idx)
-                    matched_capped = text_search_capped
-                    scored_records: dict[int, float] = {}
-                    is_digit_key = is_ascii_int(cleaned_id, allow_negative=True)
-                    if spans and line_hashes and (text_search_scores or is_digit_key):
-                        span_starts = [span[0] for span in spans]
-                        for line_no, text_key in line_hashes:
-                            score = text_search_scores.get(text_key)
-                            exact_key_hit = is_digit_key and text_key == cleaned_id
-                            if score is None and not exact_key_hit:
-                                continue
-                            rec_idx = bisect_right(span_starts, line_no) - 1
-                            if not (
-                                0 <= rec_idx < total_records
-                                and spans[rec_idx][0] <= line_no <= spans[rec_idx][1]
-                            ):
-                                continue
-                            if exact_key_hit and rec_idx not in exact_seen:
-                                exact_seen.add(rec_idx)
-                                exact_indices.append(rec_idx)
-                                continue
-                            if score is not None and rec_idx not in exact_seen:
-                                prev_score = scored_records.get(rec_idx)
-                                if prev_score is None or score > prev_score:
-                                    scored_records[rec_idx] = score
-                    ranked_text_indices = [
-                        rec_idx
-                        for rec_idx, _ in sorted(
-                            scored_records.items(),
-                            key=lambda item: (-item[1], item[0]),
-                        )
-                    ]
-                    matched_indices = exact_indices + ranked_text_indices
-                    matched_total = len(matched_indices)
-                    offset = (resolved_page - 1) * limit
-                    chosen = matched_indices[offset : offset + limit]
-                else:
-                    span_starts = [span[0] for span in spans]
-                    localized_set: set[int] = set()
-                    if spans and line_hashes:
-                        for line_no, _ in line_hashes:
-                            rec_idx = bisect_right(span_starts, line_no) - 1
-                            if (
-                                0 <= rec_idx < total_records
-                                and spans[rec_idx][0] <= line_no <= spans[rec_idx][1]
-                            ):
-                                localized_set.add(rec_idx)
-                    localized_indices = sorted(localized_set)
-                    target_idx: int | None = None
-                    if cleaned_record_id is not None:
-                        target_idx = next(
-                            (
-                                idx
-                                for idx, rid in enumerate(record_ids[:total_records])
-                                if rid is not None and rid == cleaned_record_id
-                            ),
-                            None,
-                        )
-                        if target_idx is None:
-                            raise KeyError(
-                                f"Record {cleaned_record_id!r} not found in {norm_name!r} "
-                                f"(channel={channel})"
-                            )
-                        highlight_record_index = target_idx + 1
-                        highlight_line = spans[target_idx][0]
-                    elif around_line is not None and spans:
-                        clamped_ln = min(around_line, total_lines)
-                        cand = bisect_right(span_starts, clamped_ln) - 1
-                        cand = max(0, min(cand, total_records - 1))
-                        target_idx = cand
-                        highlight_record_index = cand + 1
-                        highlight_line = clamped_ln
-                    if target_idx is not None:
-                        if target_idx in localized_set:
-                            pos = bisect_left(localized_indices, target_idx)
-                            matched_total = len(localized_indices)
-                            resolved_page = pos // limit + 1
-                            offset = (resolved_page - 1) * limit
-                            chosen = localized_indices[offset : offset + limit]
-                        else:
-                            matched_total = 1
-                            resolved_page = 1
-                            chosen = [target_idx]
-                    else:
-                        matched_total = len(localized_indices)
-                        offset = (resolved_page - 1) * limit
-                        chosen = localized_indices[offset : offset + limit]
-
-                for rec_idx in chosen:
-                    start_ln, end_ln = spans[rec_idx]
-                    rec_lines = all_lines[start_ln - 1 : end_ln]
-                    page_specs.append(
-                        (
-                            rec_idx + 1,
-                            record_ids[rec_idx],
-                            start_ln,
-                            end_ln,
-                            rec_lines,
-                            field_counts[rec_idx],
-                            [],
-                        )
-                    )
-
-            per_record_hashes: list[list[tuple[int, str]]] = []
-            all_page_keys: list[str] = []
-            for _, _, start_ln, end_ln, _, _, _ in page_specs:
-                rec_lh = (
-                    line_hashes[
-                        bisect_left(line_hashes, (start_ln, "")) : bisect_left(
-                            line_hashes, (end_ln + 1, "")
-                        )
-                    ]
-                    if line_hashes
-                    else []
-                )
-                per_record_hashes.append(rec_lh)
-                all_page_keys.extend(text_key for _, text_key in rec_lh)
-
-            primary_by_key, secondary_by_key = _lookup_textmap_batch(
-                conn,
-                list(dict.fromkeys(all_page_keys)),
+        text_search_scores: dict[str, float] = {}
+        text_search_capped = False
+        if cleaned_q is not None and scope == "text" and self._text_service is not None:
+            text_search_scores, text_search_capped = self._text_service.find_excel_matching_keys(
+                norm_name,
+                cleaned_q,
                 channel=channel,
                 locale=locale,
-                sec_locale=sec_locale,
+                secondary_locale=sec_locale,
+                max_docs=max_raw_matches,
             )
 
-            records_out: list[m.ExcelRecordView] = []
-            for (
-                rec_idx,
-                rid,
-                start_ln,
-                end_ln,
-                rec_lines,
-                total_fields,
-                matched_lines,
-            ), rec_lh in zip(page_specs, per_record_hashes, strict=True):
-                target_lines = {line_no for line_no, _ in rec_lh}
-                line_paths = exl.index_record_line_paths(
-                    rec_lines, start_line=start_ln, target_lines=target_lines
+        raw_bytes = exl.decompress_excel_bytes(_as_bytes(row["content_zstd"]))
+        line_hashes = exl.decode_line_hashes(_as_bytes(row["line_hashes_zstd"]))
+        first_seen = self._version_label_opt(row["first_seen_code"])
+        hash_count = _validation.as_int(row["hash_count"])
+        total_lines = _validation.as_int(row["line_count"])
+        total_records = _validation.as_int(row["record_count"])
+        byte_size = _validation.as_int(row["byte_size"]) or len(raw_bytes)
+        diff = (
+            msgspec.convert(row, m.ExcelDiffCounts, strict=False)
+            if row["change_kind"] is not None
+            else None
+        )
+        raw_diff_blob = _as_bytes(row["diff_zstd"])
+        diff_blob = exl.decode_excel_diff_blob(raw_diff_blob) if raw_diff_blob else None
+        change_by_line: dict[int, ChangeKind] = {}
+        if diff_blob is not None:
+            for diff_rec in diff_blob.records:
+                if diff_rec.new_line is not None and diff_rec.change_kind != "removed":
+                    change_by_line[diff_rec.new_line] = diff_rec.change_kind
+
+        page_specs: list[
+            tuple[
+                int,
+                str | None,
+                int,
+                int,
+                list[str],
+                int,
+                list[m.ExcelRecordMatchedLine],
+            ]
+        ] = []
+        id_field: str | None = diff_blob.id_field if diff_blob is not None else None
+        matched_total = 0
+        matched_capped = False
+        resolved_page = page
+        highlight_record_index: int | None = None
+        highlight_line: int | None = None
+
+        if cleaned_q is not None and scope == "raw":
+            is_dod = _is_raw_dict_of_dicts(raw_bytes)
+            if id_field is None and not is_dod:
+                id_field = _sample_id_field_from_bytes(
+                    raw_bytes, line_hashes, is_dict_of_dicts=is_dod
                 )
-                text_fields: list[m.ExcelRecordTextField] = []
-                top_text_roots: set[str] = set()
-                for line_no, text_key in rec_lh:
-                    field_path = line_paths.get(line_no, f"L{line_no}")
-                    root_field = field_path.split(".", 1)[0].split("[", 1)[0]
-                    if root_field:
-                        top_text_roots.add(root_field)
-                    primary = primary_by_key.get(text_key)
-                    sec = secondary_by_key.get(text_key)
-                    text_fields.append(
-                        m.ExcelRecordTextField(
-                            field=field_path,
-                            line=line_no,
-                            text_key=text_key,
-                            doc_id=primary[0] if primary is not None else None,
-                            text=primary[1] if primary is not None else None,
-                            secondary_doc_id=sec[0] if sec is not None else None,
-                            secondary_text=sec[1] if sec is not None else None,
+            raw_matches, matched_capped = exl.search_raw_excel_records(
+                raw_bytes,
+                cleaned_q,
+                is_dict_of_dicts=is_dod,
+                max_matches=max_raw_matches,
+            )
+            matched_total = len(raw_matches)
+            offset = (resolved_page - 1) * limit
+            selected = raw_matches[offset : offset + limit]
+            is_list_json = raw_bytes.startswith(b"[")
+            prev_offset = 0
+            prev_line = 1
+            prev_rec_end = 0
+            prev_rec_count = 0
+            raw_len = len(raw_bytes)
+            for rec_start, rec_end, snippets in selected:
+                start_ln = prev_line + raw_bytes.count(b"\n", prev_offset, rec_start)
+                if is_list_json:
+                    count_end = min(raw_len, rec_start + 3)
+                    rec_idx = prev_rec_count + raw_bytes.count(b"\n  {", prev_rec_end, count_end)
+                    if rec_idx == 0:
+                        rec_idx = 1
+                    prev_rec_count = rec_idx
+                    prev_rec_end = count_end
+                else:
+                    rec_idx = offset + len(page_specs) + 1
+                prev_offset = rec_start
+                prev_line = start_ln
+                slice_bytes = raw_bytes[rec_start:rec_end]
+                rec_lines = slice_bytes.decode("utf-8").splitlines()
+                end_ln = start_ln + max(0, len(rec_lines) - 1)
+                raw_for_decode = slice_bytes.rstrip(b",")
+                rid: str | None = None
+                total_fields = 0
+                if is_dod and rec_lines:
+                    rid = _extract_dict_of_dicts_key(rec_lines[0])
+                    brace_pos = raw_for_decode.find(b"{")
+                    if brace_pos != -1:
+                        try:
+                            parsed_obj = msgspec.json.decode(raw_for_decode[brace_pos:])
+                            if isinstance(parsed_obj, dict):
+                                total_fields = len(parsed_obj)
+                        except msgspec.DecodeError:
+                            pass
+                else:
+                    try:
+                        parsed_obj = msgspec.json.decode(raw_for_decode)
+                        if isinstance(parsed_obj, dict):
+                            total_fields = len(parsed_obj)
+                            rid = _extract_record_id_from_obj(parsed_obj, id_field)
+                    except msgspec.DecodeError:
+                        pass
+                matched_lines = [
+                    m.ExcelRecordMatchedLine(
+                        line=start_ln + raw_bytes.count(b"\n", rec_start, snip_off),
+                        content=snip_text.strip(),
+                    )
+                    for snip_off, snip_text in snippets
+                ]
+                page_specs.append(
+                    (rec_idx, rid, start_ln, end_ln, rec_lines, total_fields, matched_lines)
+                )
+            if total_lines == 0:
+                total_lines = raw_bytes.count(b"\n") + 1
+            if total_records == 0:
+                total_records = (
+                    raw_bytes.count(b"\n  {")
+                    if is_list_json
+                    else len(
+                        exl.find_top_level_record_spans(
+                            raw_bytes.decode("utf-8").splitlines(), is_dict_of_dicts=is_dod
                         )
                     )
-                other_count = max(0, total_fields - len(top_text_roots))
-                records_out.append(
-                    m.ExcelRecordView(
-                        record_index=rec_idx,
-                        record_id=rid,
-                        start_line=start_ln,
-                        end_line=end_ln,
-                        other_field_count=other_count,
-                        change_kind=change_by_line.get(start_ln),
-                        text_fields=text_fields,
-                        matched_raw_lines=matched_lines,
-                        raw_json="\n".join(rec_lines),
+                )
+        else:
+            all_lines = raw_bytes.decode("utf-8").splitlines()
+            total_lines = len(all_lines)
+            is_dod = exl.is_canonical_dict_of_dicts(all_lines)
+            spans = exl.find_top_level_record_spans(all_lines, is_dict_of_dicts=is_dod)
+            total_records = len(spans)
+            hash_roots = exl.extract_hash_root_fields(all_lines, line_hashes)
+            detected_id_field, record_ids, field_counts = exl.resolve_record_ids(
+                msgspec.json.decode(raw_bytes), hash_roots=hash_roots
+            )
+            id_field = detected_id_field or id_field
+            if len(record_ids) < total_records:
+                record_ids.extend([None] * (total_records - len(record_ids)))
+            if len(field_counts) < total_records:
+                field_counts.extend([0] * (total_records - len(field_counts)))
+
+            if cleaned_q is not None:
+                exact_indices: list[int] = []
+                exact_seen: set[int] = set()
+                cleaned_id = cleaned_q.removeprefix("#")
+                for idx, rid in enumerate(record_ids[:total_records]):
+                    if rid is not None and rid == cleaned_id:
+                        exact_indices.append(idx)
+                        exact_seen.add(idx)
+                matched_capped = text_search_capped
+                scored_records: dict[int, float] = {}
+                is_digit_key = is_ascii_int(cleaned_id, allow_negative=True)
+                if spans and line_hashes and (text_search_scores or is_digit_key):
+                    span_starts = [span[0] for span in spans]
+                    for line_no, text_key in line_hashes:
+                        score = text_search_scores.get(text_key)
+                        exact_key_hit = is_digit_key and text_key == cleaned_id
+                        if score is None and not exact_key_hit:
+                            continue
+                        rec_idx = bisect_right(span_starts, line_no) - 1
+                        if not (
+                            0 <= rec_idx < total_records
+                            and spans[rec_idx][0] <= line_no <= spans[rec_idx][1]
+                        ):
+                            continue
+                        if exact_key_hit and rec_idx not in exact_seen:
+                            exact_seen.add(rec_idx)
+                            exact_indices.append(rec_idx)
+                            continue
+                        if score is not None and rec_idx not in exact_seen:
+                            prev_score = scored_records.get(rec_idx)
+                            if prev_score is None or score > prev_score:
+                                scored_records[rec_idx] = score
+                ranked_text_indices = [
+                    rec_idx
+                    for rec_idx, _ in sorted(
+                        scored_records.items(),
+                        key=lambda item: (-item[1], item[0]),
+                    )
+                ]
+                matched_indices = exact_indices + ranked_text_indices
+                matched_total = len(matched_indices)
+                offset = (resolved_page - 1) * limit
+                chosen = matched_indices[offset : offset + limit]
+            else:
+                span_starts = [span[0] for span in spans]
+                localized_set: set[int] = set()
+                if spans and line_hashes:
+                    for line_no, _ in line_hashes:
+                        rec_idx = bisect_right(span_starts, line_no) - 1
+                        if (
+                            0 <= rec_idx < total_records
+                            and spans[rec_idx][0] <= line_no <= spans[rec_idx][1]
+                        ):
+                            localized_set.add(rec_idx)
+                localized_indices = sorted(localized_set)
+                target_idx: int | None = None
+                if cleaned_record_id is not None:
+                    target_idx = next(
+                        (
+                            idx
+                            for idx, rid in enumerate(record_ids[:total_records])
+                            if rid is not None and rid == cleaned_record_id
+                        ),
+                        None,
+                    )
+                    if target_idx is None:
+                        raise KeyError(
+                            f"Record {cleaned_record_id!r} not found in {norm_name!r} "
+                            f"(channel={channel})"
+                        )
+                    highlight_record_index = target_idx + 1
+                    highlight_line = spans[target_idx][0]
+                elif around_line is not None and spans:
+                    clamped_ln = min(around_line, total_lines)
+                    cand = bisect_right(span_starts, clamped_ln) - 1
+                    cand = max(0, min(cand, total_records - 1))
+                    target_idx = cand
+                    highlight_record_index = cand + 1
+                    highlight_line = clamped_ln
+                if target_idx is not None:
+                    if target_idx in localized_set:
+                        pos = bisect_left(localized_indices, target_idx)
+                        matched_total = len(localized_indices)
+                        resolved_page = pos // limit + 1
+                        offset = (resolved_page - 1) * limit
+                        chosen = localized_indices[offset : offset + limit]
+                    else:
+                        matched_total = 1
+                        resolved_page = 1
+                        chosen = [target_idx]
+                else:
+                    matched_total = len(localized_indices)
+                    offset = (resolved_page - 1) * limit
+                    chosen = localized_indices[offset : offset + limit]
+
+            for rec_idx in chosen:
+                start_ln, end_ln = spans[rec_idx]
+                rec_lines = all_lines[start_ln - 1 : end_ln]
+                page_specs.append(
+                    (
+                        rec_idx + 1,
+                        record_ids[rec_idx],
+                        start_ln,
+                        end_ln,
+                        rec_lines,
+                        field_counts[rec_idx],
+                        [],
                     )
                 )
+
+        per_record_hashes: list[list[tuple[int, str]]] = []
+        all_page_keys: list[str] = []
+        for _, _, start_ln, end_ln, _, _, _ in page_specs:
+            rec_lh = (
+                line_hashes[
+                    bisect_left(line_hashes, (start_ln, "")) : bisect_left(
+                        line_hashes, (end_ln + 1, "")
+                    )
+                ]
+                if line_hashes
+                else []
+            )
+            per_record_hashes.append(rec_lh)
+            all_page_keys.extend(text_key for _, text_key in rec_lh)
+
+        if all_page_keys:
+            with self._db_conn.acquire() as conn:
+                primary_by_key, secondary_by_key = _lookup_textmap_batch(
+                    conn,
+                    list(dict.fromkeys(all_page_keys)),
+                    channel=channel,
+                    locale=locale,
+                    sec_locale=sec_locale,
+                )
+        else:
+            primary_by_key, secondary_by_key = {}, {}
+
+        records_out: list[m.ExcelRecordView] = []
+        for (
+            rec_idx,
+            rid,
+            start_ln,
+            end_ln,
+            rec_lines,
+            total_fields,
+            matched_lines,
+        ), rec_lh in zip(page_specs, per_record_hashes, strict=True):
+            target_lines = {line_no for line_no, _ in rec_lh}
+            line_paths = exl.index_record_line_paths(
+                rec_lines, start_line=start_ln, target_lines=target_lines
+            )
+            text_fields: list[m.ExcelRecordTextField] = []
+            top_text_roots: set[str] = set()
+            for line_no, text_key in rec_lh:
+                field_path = line_paths.get(line_no, f"L{line_no}")
+                root_field = field_path.split(".", 1)[0].split("[", 1)[0]
+                if root_field:
+                    top_text_roots.add(root_field)
+                primary = primary_by_key.get(text_key)
+                sec = secondary_by_key.get(text_key)
+                text_fields.append(
+                    m.ExcelRecordTextField(
+                        field=field_path,
+                        line=line_no,
+                        text_key=text_key,
+                        doc_id=primary[0] if primary is not None else None,
+                        text=primary[1] if primary is not None else None,
+                        secondary_doc_id=sec[0] if sec is not None else None,
+                        secondary_text=sec[1] if sec is not None else None,
+                    )
+                )
+            other_count = max(0, total_fields - len(top_text_roots))
+            records_out.append(
+                m.ExcelRecordView(
+                    record_index=rec_idx,
+                    record_id=rid,
+                    start_line=start_ln,
+                    end_line=end_ln,
+                    other_field_count=other_count,
+                    change_kind=change_by_line.get(start_ln),
+                    text_fields=text_fields,
+                    matched_raw_lines=matched_lines,
+                    raw_json="\n".join(rec_lines),
+                )
+            )
 
         return m.ExcelRecordsResponse(
             filename=norm_name,

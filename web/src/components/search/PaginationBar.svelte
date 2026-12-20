@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import ChevronLeft from "@lucide/svelte/icons/chevron-left";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
 
+  import { AppLink } from "@/components/shared";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
 
   interface Props {
@@ -58,14 +58,14 @@
   >
     <div class="flex flex-wrap items-center gap-1">
       {#if page > 1}
-        <Link
+        <AppLink
           href={buildPageUrl(page - 1)}
           prefetch
           class="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <ChevronLeft class="size-4" aria-hidden="true" />
           <span>{t.search.pagination.previous}</span>
-        </Link>
+        </AppLink>
       {:else}
         <a
           role="link"
@@ -86,34 +86,34 @@
             …
           </span>
         {:else if token.number === page}
-          <Link
+          <AppLink
             href={buildPageUrl(token.number)}
             prefetch
             aria-current="page"
             class="inline-flex h-8 min-w-8 items-center justify-center rounded-md bg-primary px-2.5 font-mono text-xs font-semibold text-primary-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             {token.number}
-          </Link>
+          </AppLink>
         {:else}
-          <Link
+          <AppLink
             href={buildPageUrl(token.number)}
             prefetch
             class="inline-flex h-8 min-w-8 items-center justify-center rounded-md border border-border bg-card px-2.5 font-mono text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             {token.number}
-          </Link>
+          </AppLink>
         {/if}
       {/each}
 
       {#if page < totalPages}
-        <Link
+        <AppLink
           href={buildPageUrl(page + 1)}
           prefetch
           class="inline-flex h-8 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <span>{t.search.pagination.next}</span>
           <ChevronRight class="size-4" aria-hidden="true" />
-        </Link>
+        </AppLink>
       {:else}
         <a
           role="link"

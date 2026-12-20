@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import CircleX from "@lucide/svelte/icons/circle-x";
@@ -12,7 +12,7 @@
   import BilingualText from "@/components/search/BilingualText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import { DiffViewToggle, SearchInput, type DiffViewMode } from "@/components/shared";
+  import { AppLink, DiffViewToggle, SearchInput, type DiffViewMode } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type {
     AddedExcelField,
@@ -321,7 +321,7 @@
       <p class="max-w-lg text-sm text-muted-foreground">{t.excel.diff.emptyNoChangesBody}</p>
       <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
         {#if counterpartDiff !== null}
-          <Link
+          <AppLink
             href={counterpartDiffHref}
             prefetch
             class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -335,16 +335,16 @@
               })}
             </span>
             <ArrowRight class="size-3.5" aria-hidden="true" />
-          </Link>
+          </AppLink>
         {/if}
-        <Link
+        <AppLink
           href={browseRecordsHref}
           prefetch
           class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <LayoutList class="size-3.5" aria-hidden="true" />
           <span>{t.excel.diff.browseRecordsCta}</span>
-        </Link>
+        </AppLink>
       </div>
     </div>
   {:else}
@@ -526,13 +526,13 @@
               total: formatCount(totalRecords),
             })}
           </p>
-          <Link
+          <AppLink
             href={buildPageUrl(1)}
             prefetch
             class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             {t.excel.file.backToFirstPage}
-          </Link>
+          </AppLink>
         {:else}
           <h2 class="text-base font-semibold text-foreground">{t.excel.diff.emptyFilteredTitle}</h2>
           <Button variant="outline" size="sm" onclick={clearAllFilters}>
@@ -581,15 +581,15 @@
 
               {#if rec.new_line !== null && rec.new_line !== undefined}
                 <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                  <Link
+                  <AppLink
                     href={buildRecordHref(rec.new_line)}
                     prefetch
                     class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                   >
                     <LayoutList class="size-3.5" aria-hidden="true" />
                     <span>{t.excel.diff.openRecord}</span>
-                  </Link>
-                  <Link
+                  </AppLink>
+                  <AppLink
                     href={buildJsonHref(rec.new_line)}
                     prefetch
                     class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -600,7 +600,7 @@
                       })}
                     </span>
                     <ArrowUpRight class="size-3" aria-hidden="true" />
-                  </Link>
+                  </AppLink>
                 </div>
               {/if}
             </div>

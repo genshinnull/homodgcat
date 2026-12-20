@@ -16,12 +16,14 @@ import pytest
 from click.testing import CliRunner
 from litestar import Litestar
 from litestar.testing import AsyncTestClient
+from litestar_vite import StaticPlacement, VitePlugin
 
 from homodgcat.bundle.manifest import compute_file_sha256, read_sqlite_stats
 from homodgcat.bundle.models import MANIFEST_FILENAME, SQLITE_FILENAME, Manifest
 from homodgcat.cli import main as cli_group
 from homodgcat.config.loader import load_manifest_pin
 from homodgcat.core.tokenize import MAX_SEARCH_QUERY_CHARS
+from homodgcat.core.types import Channel, ExcelSearchScope, Locale
 from homodgcat.query import (
     AddedChange,
     BundleSearcher,
@@ -30,6 +32,9 @@ from homodgcat.query import (
     ExactOr,
     ExactQuery,
     ExactTerm,
+    ExcelDiffCounts,
+    ExcelFileResponse,
+    ExcelRecordsResponse,
     QueryLimits,
     QuestCollectionContent,
 )
@@ -45,12 +50,14 @@ from homodgcat.web.codec import (
     decode_excel_file,
     decode_excel_index,
     decode_text_search,
+    parse_page_channel,
 )
 from homodgcat.web.logging import JsonLogFormatter, build_logging_config
 from homodgcat.web.models import (
     BUNDLE_DOWNLOAD_URL,
     GITHUB_REPO_URL,
     WEB_EXPORTED_TYPES,
+    PageNotFoundError,
     PatchSummary,
     TextSearchQueryState,
 )
@@ -77,6 +84,7 @@ from homodgcat.web.settings import (
     load_web_settings,
     resolve_manifest_pin,
 )
+from homodgcat.web.state import WebRuntime
 from homodgcat.web.typegen import (
     default_types_output_path,
     render_typescript_types,
@@ -304,11 +312,25 @@ async def test_custom_asset_url_applies_to_favicon(
 
         not_found_resp = await client.get("/missing-page")
         assert not_found_resp.status_code == 404
+        assert not_found_resp.headers.get("cache-control") == "no-store"
         assert 'href="/cdn-assets/favicon.ico"' in not_found_resp.text
         assert 'href="/cdn-assets/favicon.png"' in not_found_resp.text
         assert 'href="/cdn-assets/apple-touch-icon.png"' in not_found_resp.text
-        for href in ("/", "/excel", "/text", "/dialogue", "/changelog"):
-            assert f'href="{href}"' in not_found_resp.text
+        assert "<title>404 — HomoDGCat</title>" in not_found_resp.text
+        assert '"component":"NotFound"' in not_found_resp.text
+        assert "404 — Page not found" in not_found_resp.text
+
+        static_missing = await client.get("/cdn-assets/missing.js")
+        assert static_missing.status_code == 404
+        assert static_missing.headers.get("cache-control") == "no-store"
+        assert "text/plain" in static_missing.headers.get("content-type", "")
+        assert "NotFound" not in static_missing.text
+
+        bare_static = await client.get("/cdn-assets")
+        assert bare_static.status_code == 404
+        assert bare_static.headers.get("cache-control") == "no-store"
+        assert "text/plain" in bare_static.headers.get("content-type", "")
+        assert "NotFound" not in bare_static.text
 
 
 @pytest.mark.anyio
@@ -1217,9 +1239,6 @@ def test_text_search_codec_round_trip_and_validation() -> None:
 @pytest.mark.parametrize(
     ("params", "has_beta", "cl_mode"),
     [
-        ({"channel": "BETA"}, False, False),
-        ({"locale": "JP"}, True, False),
-        ({"locale": "CHS", "secondary": "CHS"}, True, False),
         ({"mode": "exact", "exact": "not-json"}, True, False),
         ({"mode": "exact", "exact": "{" + " " * 17_000 + "}"}, True, False),
         (
@@ -1254,7 +1273,6 @@ def test_text_search_codec_round_trip_and_validation() -> None:
         ({"page": "0"}, True, False),
         ({"page": str(10**40)}, True, False),
         ({"limit": "999"}, True, False),
-        ({"sort": "bogus"}, True, False),
         ({"chapter": "99999999999999999999"}, True, False),
         ({"activity": "99999999999999999999"}, True, False),
         ({"q": "x" * 300}, True, False),
@@ -1281,6 +1299,71 @@ def test_text_search_codec_rejects_invalid_inputs(
     assert len(res.state.key) <= 256
     if "exact" in params and params.get("cs") != "1":
         assert res.state.exact is None
+
+
+def test_page_codecs_default_malformed_enums_and_enforce_channel_policy() -> None:
+    limits = QueryLimits()
+    fallback_beta = decode_text_search({"channel": "BETA"}, has_beta=False, limits=limits)
+    assert fallback_beta.error is None
+    assert fallback_beta.state.channel == "REL"
+    assert fallback_beta.search_request is not None
+
+    defaulted = decode_text_search(
+        {
+            "locale": "JP",
+            "secondary": "CHS",
+            "mode": "bogus",
+            "op": "xor",
+            "cs": "maybe",
+            "history": "maybe",
+            "fs_kind": "bogus",
+            "sort": "bogus",
+            "sources": "bogus",
+            "refs": "bogus",
+        },
+        has_beta=True,
+        limits=limits,
+    )
+    assert defaulted.error is None
+    assert defaulted.state.locale == "CHS"
+    assert defaulted.state.secondary_locale is None
+    assert defaulted.state.mode == "fuzzy"
+    assert defaulted.state.operator == "and"
+    assert defaulted.state.case_sensitive is False
+    assert defaulted.state.include_history is False
+    assert defaulted.state.first_seen_kind == "value"
+    assert defaulted.state.sort is None
+    assert defaulted.state.text_sources == []
+    assert defaulted.state.ref_kinds == []
+
+    cl_defaulted = decode_text_search(
+        {"change": "bogus"}, has_beta=True, limits=limits, changelog_mode=True
+    )
+    assert cl_defaulted.error is None
+    assert cl_defaulted.state.changelog == "all"
+
+    assert parse_page_channel("BETA", has_beta=False) == "REL"
+    assert parse_page_channel("REL", has_beta=True, has_rel=False) == "BETA"
+    with pytest.raises(PageNotFoundError) as exc_info:
+        parse_page_channel("bogus", has_beta=True)
+    assert exc_info.value.reason == "channel"
+    assert exc_info.value.requested_channel == "bogus"
+    with pytest.raises(PageNotFoundError):
+        decode_text_search({"channel": "bogus"}, has_beta=True, limits=limits)
+    with pytest.raises(PageNotFoundError):
+        decode_dialogue_index({"channel": "bogus"}, limits=limits, has_beta=True)
+    with pytest.raises(PageNotFoundError):
+        decode_dialogue_collection({"channel": "bogus"}, limits=limits, has_beta=True)
+    with pytest.raises(PageNotFoundError):
+        decode_dialogue_changelog({"channel": "bogus"}, has_beta=True)
+    with pytest.raises(PageNotFoundError):
+        decode_excel_index({"channel": "bogus"}, has_beta=True)
+    with pytest.raises(PageNotFoundError):
+        decode_excel_file({"channel": "bogus"}, has_beta=True)
+    with pytest.raises(PageNotFoundError):
+        decode_excel_diff({"channel": "bogus"}, has_beta=True)
+    with pytest.raises(PageNotFoundError):
+        decode_excel_changelog({"channel": "bogus"}, has_beta=True)
 
 
 @pytest.mark.anyio
@@ -1398,11 +1481,18 @@ async def test_text_search_changelog_and_internal_helpers(
 
         cl_missing = await client.get("/changelog/unknown", headers={"X-Inertia": "true"})
         assert cl_missing.status_code == 404
-        assert cl_missing.headers.get("x-inertia") is None
+        assert cl_missing.headers.get("x-inertia") == "true"
+        assert cl_missing.headers.get("cache-control") == "no-store"
+        cl_missing_body = cl_missing.json()
+        assert cl_missing_body["component"] == "NotFound"
+        assert cl_missing_body["props"]["reason"] == "page"
+        assert cl_missing_body["props"]["section"] == "changelog"
 
         cl_missing_html = await client.get("/changelog/unknown")
         assert cl_missing_html.status_code == 404
+        assert cl_missing_html.headers.get("cache-control") == "no-store"
         assert '"component":"Changelog"' not in cl_missing_html.text
+        assert '"component":"NotFound"' in cl_missing_html.text
 
         xss_html = await client.get("/text", params={"q": "</title><script>alert(1)</script>"})
         assert xss_html.status_code == 200
@@ -2043,11 +2133,13 @@ def test_excel_codecs_validation() -> None:
     assert file_state.page == 2
     assert file_state.limit == 50
 
-    _, bad_cs_err = decode_excel_file({"view": "json", "cs": "bogus"}, has_beta=True)
-    assert bad_cs_err is not None
+    bad_cs_state, bad_cs_err = decode_excel_file({"view": "json", "cs": "bogus"}, has_beta=True)
+    assert bad_cs_err is None
+    assert bad_cs_state.cs is False
 
-    _, bad_view_err = decode_excel_file({"view": "bogus"}, has_beta=True)
-    assert bad_view_err is not None
+    bad_view_state, bad_view_err = decode_excel_file({"view": "bogus"}, has_beta=True)
+    assert bad_view_err is None
+    assert bad_view_state.view == "records"
 
     ws_json_state, ws_json_err = decode_excel_file(
         {"view": "json", "q": '  ": '},
@@ -2093,8 +2185,9 @@ def test_excel_codecs_validation() -> None:
     assert removed_diff_err is None
     assert removed_diff_state.kind == "removed"
 
-    _, bad_kind_err = decode_excel_diff({"kind": "bogus"}, has_beta=True)
-    assert bad_kind_err is not None
+    bad_kind_state, bad_kind_err = decode_excel_diff({"kind": "bogus"}, has_beta=True)
+    assert bad_kind_err is None
+    assert bad_kind_state.kind is None
 
     cl_state = decode_excel_changelog({"channel": "BETA", "locale": "EN"}, has_beta=True)
     assert (cl_state.channel, cl_state.locale) == ("BETA", "EN")
@@ -2139,7 +2232,7 @@ async def test_excel_pages_and_changelog(
         assert beta_idx.json()["props"]["state"]["locale"] == "EN"
 
         rec_resp = await client.get(
-            f"/excel/{sample_file}.json",
+            f"/excel/{sample_file}",
             params={"secondary": "1"},
             headers={"X-Inertia": "true"},
         )
@@ -2154,6 +2247,27 @@ async def test_excel_pages_and_changelog(
         assert rec_props["file_meta"] is None
         assert rec_props["error"] is None
         assert rec_props["records_data"]["secondary_locale"] == "EN"
+
+        json_suffix_resp = await client.get(
+            f"/excel/{sample_file}.json",
+            headers={"X-Inertia": "true"},
+        )
+        assert json_suffix_resp.status_code == 404
+        assert json_suffix_resp.headers.get("x-inertia") == "true"
+        assert json_suffix_resp.headers.get("cache-control") == "no-store"
+        json_suffix_body = json_suffix_resp.json()
+        assert json_suffix_body["component"] == "NotFound"
+        assert json_suffix_body["props"]["reason"] == "excel_file"
+        assert json_suffix_body["props"]["resource_id"] == f"{sample_file}.json"
+        assert json_suffix_body["props"]["other_channel_match"] is None
+
+        json_suffix_diff_resp = await client.get(
+            f"/excel/{sample_file}.json/diff",
+            headers={"X-Inertia": "true"},
+        )
+        assert json_suffix_diff_resp.status_code == 404
+        assert json_suffix_diff_resp.json()["props"]["reason"] == "excel_diff"
+        assert json_suffix_diff_resp.json()["props"]["other_channel_match"] is None
 
         json_resp = await client.get(
             f"/excel/{sample_file}",
@@ -2178,7 +2292,7 @@ async def test_excel_pages_and_changelog(
         cache_before = (await client.get("/health")).json()["cache_size"]
         content_resp = await client.get(
             "/_internal/excel/content",
-            params={"file": f"{sample_file}.json", "channel": "REL", "v": short_sha},
+            params={"file": sample_file, "channel": "REL", "v": short_sha},
             headers={"Accept-Encoding": "gzip"},
         )
         assert content_resp.status_code == 200
@@ -2186,6 +2300,26 @@ async def test_excel_pages_and_changelog(
         assert "immutable" in content_resp.headers["cache-control"]
         assert content_resp.headers["vary"] == "Accept-Encoding"
         assert content_resp.text.lstrip().startswith(("[", "{"))
+
+        content_json_suffix = await client.get(
+            "/_internal/excel/content",
+            params={"file": f"{sample_file}.json", "channel": "REL"},
+        )
+        assert content_json_suffix.status_code == 404
+        assert content_json_suffix.headers.get("cache-control") == "no-store"
+
+        content_padded = await client.get(
+            "/_internal/excel/content",
+            params={"file": f" {sample_file} ", "channel": "REL"},
+        )
+        assert content_padded.status_code == 404
+
+        ann_json_suffix = await client.get(
+            "/_internal/excel/annotations",
+            params={"file": f"{sample_file}.json", "channel": "REL", "locale": "CHS"},
+        )
+        assert ann_json_suffix.status_code == 404
+        assert ann_json_suffix.headers.get("cache-control") == "no-store"
 
         content_no_gzip = await client.get(
             "/_internal/excel/content",
@@ -2271,7 +2405,8 @@ async def test_excel_pages_and_changelog(
             headers={"X-Inertia": "true"},
         )
         assert bad_view_resp.status_code == 200
-        assert bad_view_resp.json()["props"]["error"] is not None
+        assert bad_view_resp.json()["props"]["error"] is None
+        assert bad_view_resp.json()["props"]["state"]["view"] == "records"
         assert bad_view_resp.json()["props"]["records_data"] is not None
 
         missing_excel_inertia = await client.get(
@@ -2279,12 +2414,20 @@ async def test_excel_pages_and_changelog(
             headers={"X-Inertia": "true"},
         )
         assert missing_excel_inertia.status_code == 404
-        assert missing_excel_inertia.headers.get("x-inertia") is None
-        assert '"component":"ExcelFile"' not in missing_excel_inertia.text
+        assert missing_excel_inertia.headers.get("x-inertia") == "true"
+        assert missing_excel_inertia.headers.get("cache-control") == "no-store"
+        missing_excel_body = missing_excel_inertia.json()
+        assert missing_excel_body["component"] == "NotFound"
+        assert missing_excel_body["props"]["reason"] == "excel_file"
+        assert missing_excel_body["props"]["resource_id"] == "NoSuchExcelConfigData"
+        assert missing_excel_body["props"]["section"] == "excel"
+        assert missing_excel_body["props"]["other_channel_match"] is None
 
         missing_excel_html = await client.get("/excel/NoSuchExcelConfigData")
         assert missing_excel_html.status_code == 404
+        assert missing_excel_html.headers.get("cache-control") == "no-store"
         assert '"component":"ExcelFile"' not in missing_excel_html.text
+        assert '"component":"NotFound"' in missing_excel_html.text
 
         assert (await client.get(f"/dialogue/chapters/{(1 << 63) + 7}")).status_code == 404
         assert (await client.get(f"/dialogue/activities/{(1 << 63) + 7}")).status_code == 404
@@ -2340,7 +2483,8 @@ async def test_excel_pages_and_changelog(
         )
         assert bad_kind_diff.status_code == 200
         bad_kind_props = bad_kind_diff.json()["props"]
-        assert bad_kind_props["error"] is not None
+        assert bad_kind_props["error"] is None
+        assert bad_kind_props["state"]["kind"] is None
         assert bad_kind_props["diff"] is not None
 
         unchanged_file = next(f["filename"] for f in files if f["diff"] is None)
@@ -2363,7 +2507,8 @@ async def test_excel_pages_and_changelog(
         )
         assert bad_unchanged_diff.status_code == 200
         bad_unchanged_props = bad_unchanged_diff.json()["props"]
-        assert bad_unchanged_props["error"] is not None
+        assert bad_unchanged_props["error"] is None
+        assert bad_unchanged_props["state"]["kind"] is None
         assert bad_unchanged_props["diff"] is None
         assert bad_unchanged_props["file_meta"]["filename"] == unchanged_file
 
@@ -2372,8 +2517,11 @@ async def test_excel_pages_and_changelog(
             headers={"X-Inertia": "true"},
         )
         assert missing_diff.status_code == 404
-        assert missing_diff.headers.get("x-inertia") is None
-        assert '"component":"ExcelDiff"' not in missing_diff.text
+        assert missing_diff.headers.get("x-inertia") == "true"
+        assert missing_diff.headers.get("cache-control") == "no-store"
+        missing_diff_body = missing_diff.json()
+        assert missing_diff_body["component"] == "NotFound"
+        assert missing_diff_body["props"]["reason"] == "excel_diff"
         assert (
             await client.get(
                 "/excel/NoSuchExcelConfigData/diff",
@@ -2390,7 +2538,19 @@ async def test_excel_pages_and_changelog(
                 headers={"X-Inertia": "true"},
             )
             assert beta_missing_diff.status_code == 404
-            assert beta_missing_diff.headers.get("x-inertia") is None
+            assert beta_missing_diff.headers.get("x-inertia") == "true"
+            beta_diff_props = beta_missing_diff.json()["props"]
+            assert beta_diff_props["reason"] == "excel_diff"
+            match = beta_diff_props["other_channel_match"]
+            assert match is not None
+            assert match["channel"] == "REL"
+            expected_is_diff = next(
+                f["diff"] is not None for f in files if f["filename"] == rel_only_file
+            )
+            assert match["is_diff"] is expected_is_diff
+            assert match["url"] == (
+                f"/excel/{rel_only_file}/diff" if expected_is_diff else f"/excel/{rel_only_file}"
+            )
 
         decoded_bad = decode_text_search(
             [
@@ -2512,3 +2672,458 @@ async def test_compression_excludes_and_excel_worker_gzip(
         assert ac_gz.headers["content-encoding"] == "gzip"
         assert ac_gz.headers["vary"] == "Accept-Encoding"
         assert len(ac_gz.json()["items"]) == 40
+
+
+@pytest.mark.anyio
+async def test_not_found_consistency_channel_policy_and_strict_routes(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    compiled_bundle_rel_only: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    beta_bundle_dir, beta_manifest = compiled_bundle_rel_beta
+    app = _build_test_app(beta_bundle_dir, tmp_path / "dual")
+    inertia = {"X-Inertia": "true"}
+
+    async with AsyncTestClient(app=app) as client:
+        html_404 = await client.get("/missing-page")
+        assert html_404.status_code == 404
+        assert "text/html" in html_404.headers["content-type"]
+        assert html_404.headers.get("cache-control") == "no-store"
+        assert html_404.headers.get("x-robots-tag") == "noindex, nofollow"
+        assert "x-inertia" in html_404.headers.get("vary", "").lower()
+        assert "<title>404 — HomoDGCat</title>" in html_404.text
+        assert "404 — Page not found" in html_404.text
+        assert '"component":"NotFound"' in html_404.text
+
+        inertia_404 = await client.get("/missing-page", headers=inertia)
+        assert inertia_404.status_code == 404
+        assert inertia_404.headers.get("x-inertia") == "true"
+        assert inertia_404.headers.get("cache-control") == "no-store"
+        body = inertia_404.json()
+        assert body["component"] == "NotFound"
+        assert set(body["onceProps"]) == {"bundle", "supported_locales", "versions"}
+        props = body["props"]
+        assert props["reason"] == "page"
+        assert props["requested_path"] == "/missing-page"
+        assert props["locale"] is None
+        assert props["channel"] == "REL"
+        assert props["section"] is None
+        assert props["other_channel_match"] is None
+
+        inertia_404_cached_once = await client.get(
+            "/missing-page?locale=EN&channel=BETA",
+            headers={
+                "X-Inertia": "true",
+                "X-Inertia-Except-Once-Props": "bundle,supported_locales,versions",
+            },
+        )
+        assert inertia_404_cached_once.status_code == 404
+        cached_props = inertia_404_cached_once.json()["props"]
+        assert "bundle" not in cached_props
+        assert "supported_locales" not in cached_props
+        assert "versions" not in cached_props
+        assert cached_props["locale"] == "EN"
+        assert cached_props["channel"] == "BETA"
+
+        partial_404 = await client.get(
+            "/excel/NoSuchExcelConfigData",
+            headers={
+                "X-Inertia": "true",
+                "X-Inertia-Partial-Component": "ExcelFile",
+                "X-Inertia-Partial-Data": "records_data",
+                "X-Inertia-Partial-Except": "bundle",
+            },
+        )
+        assert partial_404.status_code == 404
+        partial_body = partial_404.json()
+        assert partial_body["component"] == "NotFound"
+        assert set(partial_body["onceProps"]) == {"bundle", "supported_locales", "versions"}
+        assert "bundle" in partial_body["props"]
+        assert "supported_locales" in partial_body["props"]
+        assert "versions" in partial_body["props"]
+        assert partial_body["props"]["reason"] == "excel_file"
+        assert partial_body["props"]["resource_id"] == "NoSuchExcelConfigData"
+
+        upper_inertia_unmatched = await client.get("/missing-page", headers={"X-Inertia": "TRUE"})
+        assert upper_inertia_unmatched.status_code == 404
+        assert "text/html" in upper_inertia_unmatched.headers["content-type"]
+        assert '"component":"NotFound"' in upper_inertia_unmatched.text
+
+        upper_inertia_matched = await client.get(
+            "/excel/NoSuchExcelConfigData", headers={"X-Inertia": "TRUE"}
+        )
+        assert upper_inertia_matched.status_code == 404
+        assert "text/html" in upper_inertia_matched.headers["content-type"]
+        assert '"component":"NotFound"' in upper_inertia_matched.text
+
+        stale_version_404 = await client.get(
+            "/missing-page?locale=EN",
+            headers={"X-Inertia": "true", "X-Inertia-Version": "stale-version-id"},
+        )
+        assert stale_version_404.status_code == 409
+        assert stale_version_404.headers.get("x-inertia-location") == "/missing-page?locale=EN"
+        assert stale_version_404.headers.get("cache-control") == "no-store"
+        assert stale_version_404.headers.get("x-robots-tag") == "noindex, nofollow"
+        assert "x-inertia" in stale_version_404.headers.get("vary", "").lower()
+
+        head_missing = await client.head("/missing-page")
+        assert head_missing.status_code == 404
+        assert head_missing.content == b""
+        assert head_missing.headers.get("cache-control") == "no-store"
+        assert head_missing.headers.get("x-robots-tag") == "noindex, nofollow"
+
+        head_internal = await client.head("/_internal/missing")
+        assert head_internal.status_code == 404
+        assert head_internal.content == b""
+        assert "application/json" in head_internal.headers["content-type"]
+        assert head_internal.headers.get("cache-control") == "no-store"
+
+        post_405 = await client.post("/text")
+        assert post_405.status_code == 405
+        assert "GET" in post_405.headers.get("allow", "")
+        assert post_405.headers.get("cache-control") == "no-store"
+        assert post_405.headers.get("x-robots-tag") == "noindex, nofollow"
+        assert post_405.json()["status_code"] == 405
+
+        head_home_405 = await client.head("/")
+        assert head_home_405.status_code == 405
+        assert head_home_405.content == b""
+        assert "GET" in head_home_405.headers.get("allow", "")
+        assert head_home_405.headers.get("cache-control") == "no-store"
+        assert head_home_405.headers.get("x-robots-tag") == "noindex, nofollow"
+
+        double_slash_inertia = await client.get(
+            "http://testserver.local//evil.com/foo", headers=inertia
+        )
+        assert double_slash_inertia.status_code == 404
+        assert double_slash_inertia.json()["url"] == "/evil.com/foo"
+        assert double_slash_inertia.json()["props"]["requested_path"] == "/evil.com/foo"
+
+        double_slash_stale = await client.get(
+            "http://testserver.local//evil.com/foo",
+            headers={"X-Inertia": "true", "X-Inertia-Version": "stale-version-id"},
+        )
+        assert double_slash_stale.status_code == 409
+        assert double_slash_stale.headers.get("x-inertia-location") == "/evil.com/foo"
+
+        double_slash_internal = await client.get("http://testserver.local//_internal/missing")
+        assert double_slash_internal.status_code == 404
+        assert "application/json" in double_slash_internal.headers["content-type"]
+        assert double_slash_internal.json() == {"status_code": 404, "detail": "Not Found"}
+
+        encoded_hash_404 = await client.get("/excel/Foo%23Bar%3FBaz?locale=EN", headers=inertia)
+        assert encoded_hash_404.status_code == 404
+        assert encoded_hash_404.json()["url"] == "/excel/Foo%23Bar%3FBaz?locale=EN"
+
+        xss_404 = await client.get("/</script><script>alert(1)</script>")
+        assert xss_404.status_code == 404
+        assert "</script><script>alert(1)</script>" not in xss_404.text
+        assert "<h1 " in xss_404.text
+
+        json_404 = await client.get("/missing-page", headers={"Accept": "application/json"})
+        assert json_404.status_code == 404
+        assert "application/json" in json_404.headers["content-type"]
+        assert json_404.headers.get("cache-control") == "no-store"
+        assert json_404.json() == {"status_code": 404, "detail": "Not Found"}
+
+        upper_json_404 = await client.get("/missing-page", headers={"Accept": "APPLICATION/JSON"})
+        assert upper_json_404.status_code == 404
+        assert "application/json" in upper_json_404.headers["content-type"]
+
+        q_zero_html = await client.get(
+            "/missing-page", headers={"Accept": "text/html;q=0, application/json"}
+        )
+        assert q_zero_html.status_code == 404
+        assert "application/json" in q_zero_html.headers["content-type"]
+
+        q_zero_json = await client.get(
+            "/missing-page", headers={"Accept": "application/json;q=0, */*"}
+        )
+        assert q_zero_json.status_code == 404
+        assert "text/html" in q_zero_json.headers["content-type"]
+
+        fetch_json_404 = await client.get(
+            "/missing-page", headers={"Accept": "application/json, text/plain, */*"}
+        )
+        assert fetch_json_404.status_code == 404
+        assert "application/json" in fetch_json_404.headers["content-type"]
+
+        internal_404 = await client.get("/_internal/excel/content", params={"file": "NoSuchTable"})
+        assert internal_404.status_code == 404
+        assert internal_404.headers.get("cache-control") == "no-store"
+        internal_detail = internal_404.json()["detail"]
+        assert not internal_detail.startswith("'")
+        assert not internal_detail.endswith("'")
+
+        padded_coll_speakers = await client.get(
+            "/_internal/dialogue/collection-speakers",
+            params={"collection": " quest:1 "},
+        )
+        assert padded_coll_speakers.status_code == 404
+
+        static_404 = await client.get("/static/does-not-exist.js")
+        assert static_404.status_code == 404
+        assert static_404.headers.get("cache-control") == "no-store"
+        assert "text/plain" in static_404.headers.get("content-type", "")
+        assert "NotFound" not in static_404.text
+
+        bare_static_404 = await client.get("/static")
+        assert bare_static_404.status_code == 404
+        assert bare_static_404.headers.get("cache-control") == "no-store"
+        assert "text/plain" in bare_static_404.headers.get("content-type", "")
+        assert "NotFound" not in bare_static_404.text
+
+        long_name = "A" * 300
+        long_excel_404 = await client.get(f"/excel/{long_name}", headers=inertia)
+        assert long_excel_404.status_code == 404
+        long_res_id = long_excel_404.json()["props"]["resource_id"]
+        assert len(long_res_id) == 129
+        assert long_res_id.endswith("…")
+
+        for dup_query in ("channel=bogus&channel=REL", "channel=REL&channel=bogus"):
+            for dup_route in ("/", "/text", "/excel", "/dialogue/chapters/999"):
+                dup_resp = await client.get(f"{dup_route}?{dup_query}", headers=inertia)
+                assert dup_resp.status_code == 404, (dup_route, dup_query)
+                assert dup_resp.json()["props"]["reason"] == "channel"
+                assert dup_resp.json()["props"]["requested_channel"] == "bogus"
+
+        dup_locale_404 = await client.get(
+            "/dialogue/chapters/999?locale=EN&locale=CHS", headers=inertia
+        )
+        assert dup_locale_404.status_code == 404
+        assert dup_locale_404.json()["props"]["locale"] == "EN"
+
+        excel_files = (await client.get("/excel", headers=inertia)).json()["props"]["data"]["files"]
+        sample_file = excel_files[0]["filename"]
+
+        double_hash_rec = await client.get(
+            f"/excel/{sample_file}",
+            params={"record": "##42"},
+            headers=inertia,
+        )
+        assert double_hash_rec.status_code == 200
+        dh_props = double_hash_rec.json()["props"]
+        assert dh_props["state"]["record"] is None
+        assert dh_props["error"] is not None
+        assert "Invalid record ID" in dh_props["error"]
+
+        runtime = app.state.web_runtime
+        assert isinstance(runtime, WebRuntime)
+        vite_plugin = app.plugins.get(VitePlugin)
+        assert vite_plugin.get_static_server_config().placement == StaticPlacement.NATIVE
+
+        get_records_calls = 0
+        orig_get_records = runtime.searcher.excel.get_records
+
+        def _counting_get_records(
+            filename: str,
+            *,
+            channel: Channel = "REL",
+            locale: Locale = "CHS",
+            secondary_locale: Locale | None = None,
+            query: str | None = None,
+            scope: ExcelSearchScope = "text",
+            around_line: int | None = None,
+            record_id: str | None = None,
+            page: int = 1,
+            limit: int = 25,
+            max_raw_matches: int = 500,
+        ) -> ExcelRecordsResponse:
+            nonlocal get_records_calls
+            get_records_calls += 1
+            return orig_get_records(
+                filename,
+                channel=channel,
+                locale=locale,
+                secondary_locale=secondary_locale,
+                query=query,
+                scope=scope,
+                around_line=around_line,
+                record_id=record_id,
+                page=page,
+                limit=limit,
+                max_raw_matches=max_raw_matches,
+            )
+
+        monkeypatch.setattr(runtime.searcher.excel, "get_records", _counting_get_records)
+        missing_with_rec = await client.get(
+            "/excel/NoSuchExcelConfigData",
+            params={"record": "42"},
+            headers=inertia,
+        )
+        assert missing_with_rec.status_code == 404
+        assert get_records_calls == 1
+        monkeypatch.undo()
+
+        tantivy_calls = 0
+        orig_find_keys = runtime.searcher.text.find_excel_matching_keys
+
+        def _counting_find_keys(
+            filename: str,
+            query_text: str,
+            *,
+            channel: Channel = "REL",
+            locale: Locale = "CHS",
+            secondary_locale: Locale | None = None,
+            max_docs: int = 1_000,
+        ) -> tuple[dict[str, float], bool]:
+            nonlocal tantivy_calls
+            tantivy_calls += 1
+            return orig_find_keys(
+                filename,
+                query_text,
+                channel=channel,
+                locale=locale,
+                secondary_locale=secondary_locale,
+                max_docs=max_docs,
+            )
+
+        monkeypatch.setattr(runtime.searcher.text, "find_excel_matching_keys", _counting_find_keys)
+        missing_with_q = await client.get(
+            "/excel/NoSuchExcelConfigData",
+            params={"q": "traveler"},
+            headers=inertia,
+        )
+        assert missing_with_q.status_code == 404
+        assert tantivy_calls == 0
+        monkeypatch.undo()
+
+        counterpart_diff_name = "CounterpartDiffOnlyExcelConfigData"
+
+        def _fake_get_file(
+            filename: str,
+            *,
+            channel: Channel = "REL",
+            locale: Locale = "CHS",
+            start_line: int = 1,
+            limit: int | msgspec.UnsetType = msgspec.UNSET,
+            around_line: int | None = None,
+            secondary_locale: Locale | None = None,
+            align_records: bool = False,
+            record_id: str | None = None,
+        ) -> ExcelFileResponse:
+            del start_line, limit, around_line, secondary_locale, align_records, record_id
+            if filename == counterpart_diff_name and channel == "REL":
+                diff_counts = (
+                    ExcelDiffCounts(
+                        change_kind="modified",
+                        added_records=1,
+                        removed_records=0,
+                        modified_records=2,
+                    )
+                    if locale == "EN"
+                    else None
+                )
+                return ExcelFileResponse(
+                    filename=counterpart_diff_name,
+                    channel="REL",
+                    locale=locale,
+                    total_lines=10,
+                    start_line=1,
+                    end_line=0,
+                    is_windowed=False,
+                    hash_count=1,
+                    record_count=1,
+                    byte_size=64,
+                    content="",
+                    diff=diff_counts,
+                )
+            raise KeyError(f"Excel file not found: {filename!r} (channel={channel})")
+
+        monkeypatch.setattr(runtime.searcher.excel, "get_file", _fake_get_file)
+        counterpart_404 = await client.get(
+            f"/excel/{counterpart_diff_name}/diff",
+            params={"channel": "BETA", "locale": "CHS"},
+            headers=inertia,
+        )
+        assert counterpart_404.status_code == 404
+        assert counterpart_404.json()["props"]["other_channel_match"] == {
+            "channel": "REL",
+            "version": beta_manifest.latest_rel,
+            "url": f"/excel/{counterpart_diff_name}/diff?locale=EN",
+            "is_diff": True,
+        }
+        monkeypatch.undo()
+
+        for route in (
+            "/",
+            "/text",
+            "/changelog",
+            "/changelog/text",
+            "/changelog/excel",
+            "/changelog/dialogue",
+            "/excel",
+            f"/excel/{sample_file}",
+            f"/excel/{sample_file}/diff",
+            "/dialogue",
+            "/dialogue/chapters/1",
+            "/dialogue/activities/1",
+            "/dialogue/tags/tag",
+            "/dialogue/collections/quest:1",
+            "/dialogue/conversations/talk:1",
+        ):
+            bad_ch = await client.get(route, params={"channel": "bogus"}, headers=inertia)
+            assert bad_ch.status_code == 404, route
+            assert bad_ch.headers.get("x-inertia") == "true", route
+            assert bad_ch.headers.get("cache-control") == "no-store", route
+            assert bad_ch.headers.get("x-robots-tag") == "noindex, nofollow", route
+            bad_body = bad_ch.json()
+            assert bad_body["component"] == "NotFound", route
+            assert bad_body["props"]["reason"] == "channel", route
+            assert bad_body["props"]["requested_channel"] == "bogus", route
+
+        rel_only_file = next((f["filename"] for f in excel_files if not f["in_beta"]), None)
+        if rel_only_file is not None:
+            beta_file_404 = await client.get(
+                f"/excel/{rel_only_file}",
+                params={"channel": "BETA", "locale": "EN"},
+                headers=inertia,
+            )
+            assert beta_file_404.status_code == 404
+            bf_props = beta_file_404.json()["props"]
+            assert bf_props["reason"] == "excel_file"
+            assert bf_props["locale"] == "EN"
+            assert bf_props["other_channel_match"] == {
+                "channel": "REL",
+                "version": beta_manifest.latest_rel,
+                "url": f"/excel/{rel_only_file}?locale=EN",
+                "is_diff": False,
+            }
+
+    rel_bundle_dir, _ = compiled_bundle_rel_only
+    rel_app = _build_test_app(rel_bundle_dir, tmp_path / "rel_only")
+    async with AsyncTestClient(app=rel_app) as rel_client:
+        rel_files = (await rel_client.get("/excel", headers=inertia)).json()["props"]["data"][
+            "files"
+        ]
+        rel_sample = rel_files[0]["filename"]
+
+        for route, channel_key in (
+            ("/", ("channel",)),
+            ("/text", ("state", "channel")),
+            ("/changelog", ("state", "channel")),
+            ("/changelog/excel", ("excel_state", "channel")),
+            ("/changelog/dialogue", ("dialogue_state", "channel")),
+            ("/excel", ("state", "channel")),
+            (f"/excel/{rel_sample}", ("state", "channel")),
+            (f"/excel/{rel_sample}/diff", ("state", "channel")),
+            ("/dialogue", ("state", "channel")),
+        ):
+            resp = await rel_client.get(route, params={"channel": "BETA"}, headers=inertia)
+            assert resp.status_code == 200, route
+            props = resp.json()["props"]
+            val: object = props
+            for part in channel_key:
+                assert isinstance(val, dict)
+                val = val[part]
+            assert val == "REL", route
+            if "error" in props:
+                assert props["error"] is None, route
+
+        monkeypatch.setattr(rel_app.state.web_runtime, "favicon_ico", None)
+        missing_favicon = await rel_client.get("/favicon.ico")
+        assert missing_favicon.status_code == 404
+        assert missing_favicon.headers.get("cache-control") == "no-store"
+        assert "text/plain" in missing_favicon.headers["content-type"]
+        assert missing_favicon.text == "404 Not Found"

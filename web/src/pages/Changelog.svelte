@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import Search from "@lucide/svelte/icons/search";
   import Table2 from "@lucide/svelte/icons/table-2";
@@ -8,6 +8,7 @@
   import DialogueChangelogView from "@/components/dialogue/DialogueChangelogView.svelte";
   import ExcelChangelogView from "@/components/excel/ExcelChangelogView.svelte";
   import TextSearchWorkspace from "@/components/search/TextSearchWorkspace.svelte";
+  import { AppLink } from "@/components/shared";
   import type { ChangelogPageProps } from "@/generated/types";
   import { buildDialogueChangelogUrl } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
@@ -210,7 +211,7 @@
         aria-label={t.changelog.subNavAriaLabel}
         class="-mb-px flex items-center gap-1 overflow-x-auto"
       >
-        <Link
+        <AppLink
           href={excelTabUrl}
           prefetch
           aria-current={active_tab === "excel" ? "page" : undefined}
@@ -228,9 +229,9 @@
           >
             {formatCount(excelTabTotal)}
           </span>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={textTabUrl}
           prefetch
           aria-current={active_tab === "text" ? "page" : undefined}
@@ -248,9 +249,9 @@
           >
             {formatCount(textTabTotal)}
           </span>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={dialogueTabUrl}
           prefetch
           aria-current={active_tab === "dialogue" ? "page" : undefined}
@@ -276,7 +277,7 @@
               {t.changelog.dialogueTabUnavailable}
             </span>
           {/if}
-        </Link>
+        </AppLink>
       </nav>
     </div>
 

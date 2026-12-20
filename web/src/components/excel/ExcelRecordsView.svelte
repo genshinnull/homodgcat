@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Braces from "@lucide/svelte/icons/braces";
   import Check from "@lucide/svelte/icons/check";
@@ -15,7 +15,7 @@
 
   import BilingualText from "@/components/search/BilingualText.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import { SearchInput } from "@/components/shared";
+  import { AppLink, SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import { Input } from "@/components/ui/input";
   import type {
@@ -414,13 +414,13 @@
             total: formatCount(data.matched_total),
           })}
         </p>
-        <Link
+        <AppLink
           href={buildPageUrl(1)}
           prefetch
           class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {t.excel.file.backToFirstPage}
-        </Link>
+        </AppLink>
       {:else}
         <h2 class="text-base font-semibold text-foreground">{t.excel.file.emptyRecordsTitle}</h2>
         <p class="max-w-md text-sm text-muted-foreground">
@@ -499,7 +499,7 @@
 
             <div class="flex flex-wrap items-center gap-1.5 text-xs">
               {#if isFiltered}
-                <Link
+                <AppLink
                   href={buildFullTableRecordHref(rec.start_line)}
                   prefetch
                   class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -509,10 +509,10 @@
                       line: formatCount(rec.start_line),
                     })}
                   </span>
-                </Link>
+                </AppLink>
               {/if}
 
-              <Link
+              <AppLink
                 href={buildJsonLineHref(rec.start_line)}
                 prefetch
                 class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -524,7 +524,7 @@
                   })}
                 </span>
                 <ArrowUpRight class="size-3" aria-hidden="true" />
-              </Link>
+              </AppLink>
             </div>
           </div>
 
@@ -579,7 +579,7 @@
                           <Copy class="size-3" aria-hidden="true" />
                         {/if}
                       </button>
-                      <Link
+                      <AppLink
                         href={buildJsonLineHref(fld.line)}
                         prefetch
                         aria-label={`L${fld.line} — ${t.excel.file.tabJson}`}
@@ -587,7 +587,7 @@
                         class="font-mono text-xs text-muted-foreground transition-colors hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         L{fld.line}
-                      </Link>
+                      </AppLink>
                     </div>
 
                     <div class="flex shrink-0 items-center gap-1.5">

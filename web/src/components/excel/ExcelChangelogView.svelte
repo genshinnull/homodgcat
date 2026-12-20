@@ -1,11 +1,11 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Sparkles from "@lucide/svelte/icons/sparkles";
   import Table2 from "@lucide/svelte/icons/table-2";
 
-  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type {
@@ -170,7 +170,7 @@
               )}
             >
               <td class="px-4 py-2.5">
-                <Link
+                <AppLink
                   href={diffHref}
                   prefetch
                   class="group font-mono text-sm font-medium focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -179,7 +179,7 @@
                   >{#if suffix}<span lang="en" class="font-normal text-muted-foreground"
                       >{suffix}</span
                     >{/if}
-                </Link>
+                </AppLink>
               </td>
               <td class="px-3 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums">
                 {#if entry.added_records > 0}
@@ -210,7 +210,7 @@
               </td>
               <td class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
                 <div class="inline-flex items-center justify-end gap-1.5 text-xs">
-                  <Link
+                  <AppLink
                     href={diffHref}
                     prefetch
                     aria-label={`${t.excel.changelog.viewDiff} — ${entry.filename}`}
@@ -219,8 +219,8 @@
                   >
                     <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
                     <span class="hidden sm:inline">{t.excel.changelog.viewDiff}</span>
-                  </Link>
-                  <Link
+                  </AppLink>
+                  <AppLink
                     href={fileHref}
                     prefetch
                     aria-label={`${t.excel.changelog.browseFile} — ${entry.filename}`}
@@ -229,7 +229,7 @@
                   >
                     <Table2 class="size-3.5 shrink-0" aria-hidden="true" />
                     <span class="hidden sm:inline">{t.excel.changelog.browseFile}</span>
-                  </Link>
+                  </AppLink>
                 </div>
               </td>
             </tr>

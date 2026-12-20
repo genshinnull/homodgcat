@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import Tag from "@lucide/svelte/icons/tag";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type { DialogueTagPageProps } from "@/generated/types";
@@ -99,19 +99,19 @@
         aria-label={t.dialogue.breadcrumbAriaLabel}
         class="flex items-center gap-1.5 text-xs text-muted-foreground"
       >
-        <Link
+        <AppLink
           href={buildDialogueIndexUrl({ channel, tab: "chapters", locale })}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
-        </Link>
+        </AppLink>
         <ChevronRight class="size-3.5" aria-hidden="true" />
-        <Link
+        <AppLink
           href={buildDialogueIndexUrl({ channel, tab: "tags", locale })}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.tabs.tags}
-        </Link>
+        </AppLink>
       </nav>
 
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -135,7 +135,7 @@
 
       <div class="flex flex-wrap items-center gap-1.5 pt-1">
         {#each all_tags as item (item.tag)}
-          <Link
+          <AppLink
             href={buildDialogueTagUrl(item.tag, locale, channel)}
             class={cn(
               "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
@@ -148,7 +148,7 @@
             <span class="font-mono text-[10px] tabular-nums opacity-75">
               {numberFormatter.format(item.quest_count)}
             </span>
-          </Link>
+          </AppLink>
         {/each}
       </div>
     </div>
@@ -238,25 +238,25 @@
                     <Badge variant="secondary" class="font-mono" lang="en">
                       {q.quest_family}
                     </Badge>
-                    <Link
+                    <AppLink
                       href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                       class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                     >
                       <span lang={q.title ? dataLang : undefined}>{questTitle}</span>
-                    </Link>
+                    </AppLink>
                     <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                       {q.collection_id}
                     </code>
                   </div>
                   {#if q.chapter_id !== null && q.chapter_id !== undefined}
-                    <Link
+                    <AppLink
                       href={buildDialogueChapterUrl(q.chapter_id, locale, channel)}
                       class="w-fit text-xs text-muted-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                     >
                       <span lang={dataLang}>
                         {[q.chapter_num, q.chapter_title].filter(Boolean).join(" ")}
                       </span>
-                    </Link>
+                    </AppLink>
                   {/if}
                 </div>
 
@@ -289,7 +289,7 @@
                       })}
                     </span>
                   {/if}
-                  <Link
+                  <AppLink
                     href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                     title={`${t.changelog.dialogue.openReader} — ${questTitle}`}
                     aria-label={`${t.changelog.dialogue.openReader}: ${questTitle}`}
@@ -297,7 +297,7 @@
                   >
                     <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
                     <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
-                  </Link>
+                  </AppLink>
                 </div>
               </div>
             {/each}

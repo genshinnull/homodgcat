@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Search from "@lucide/svelte/icons/search";
@@ -8,7 +7,7 @@
   import X from "@lucide/svelte/icons/x";
 
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
-  import { LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type {
     BundleInfo,
@@ -764,14 +763,14 @@
         {/each}
       </div>
 
-      <Link
+      <AppLink
         href={allTextJumpUrl}
         prefetch
         class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         <Search class="size-3.5" aria-hidden="true" />
         <span>{t.search.searchInAllText}</span>
-      </Link>
+      </AppLink>
     {:else}
       <label
         for="filter-include-history"
@@ -788,14 +787,14 @@
       </label>
 
       {#if !isKeyMode}
-        <Link
+        <AppLink
           href={changelogJumpUrl}
           prefetch
           class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <FileDiff class="size-3.5" aria-hidden="true" />
           <span>{t.search.searchInChangelog}</span>
-        </Link>
+        </AppLink>
       {/if}
     {/if}
 

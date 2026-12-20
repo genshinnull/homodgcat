@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Check from "@lucide/svelte/icons/check";
   import Clock from "@lucide/svelte/icons/clock";
@@ -9,6 +8,7 @@
 
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
+  import { AppLink } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type {
     DialogueLineRef,
@@ -322,7 +322,7 @@
     <div class="flex flex-wrap items-center gap-1.5">
       {#each visibleChips as chip (chip.id)}
         {#if chip.kind === "excel"}
-          <Link
+          <AppLink
             href={chip.href}
             prefetch
             class="group inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md border border-border-subtle bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent/40 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -346,9 +346,9 @@
               class="size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary"
               aria-hidden="true"
             />
-          </Link>
+          </AppLink>
         {:else}
-          <Link
+          <AppLink
             href={chip.href}
             class="group inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md border border-border-subtle bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent/40 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
@@ -391,7 +391,7 @@
               class="size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary"
               aria-hidden="true"
             />
-          </Link>
+          </AppLink>
         {/if}
       {/each}
 

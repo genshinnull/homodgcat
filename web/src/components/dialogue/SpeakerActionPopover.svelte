@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import { AppLink } from "@/components/shared";
   import type { Channel, Locale } from "@/lib/search-url.ts";
 
   export interface SpeakerMenuTarget {
@@ -14,7 +15,6 @@
 </script>
 
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import Funnel from "@lucide/svelte/icons/funnel";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
@@ -327,7 +327,7 @@
         </button>
       {/if}
 
-      <Link
+      <AppLink
         href={allTextHref}
         data-popover-action=""
         onclick={() => close(false)}
@@ -335,11 +335,11 @@
       >
         <Search class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
         <span>{t.dialogue.reader.speakerMenu.searchAllText}</span>
-      </Link>
+      </AppLink>
 
       {#if extraOverrideName !== null}
         <div class="mt-1 border-t border-border-subtle pt-1">
-          <Link
+          <AppLink
             href={buildSpeakerUrl(extraOverrideName)}
             onclick={() => close(false)}
             class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -350,13 +350,13 @@
                 name: extraOverrideName,
               })}
             </span>
-          </Link>
+          </AppLink>
         </div>
       {/if}
 
       {#if extraTitleName !== null}
         <div class="mt-1 border-t border-border-subtle pt-1">
-          <Link
+          <AppLink
             href={buildSpeakerUrl(extraTitleName)}
             onclick={() => close(false)}
             class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -367,7 +367,7 @@
                 name: extraTitleName,
               })}
             </span>
-          </Link>
+          </AppLink>
         </div>
       {/if}
     </div>

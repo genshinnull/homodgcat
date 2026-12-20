@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import Calendar from "@lucide/svelte/icons/calendar";
@@ -14,7 +14,7 @@
   import AppShell from "@/components/AppShell.svelte";
   import DialogueQuickJump from "@/components/dialogue/DialogueQuickJump.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type { DialogueIndexPageProps, DialogueIndexQueryState } from "@/generated/types";
@@ -571,7 +571,7 @@
       >
         {#each tabItems as tab (tab.id)}
           {@const active = queryState.tab === tab.id}
-          <Link
+          <AppLink
             href={buildDialogueIndexUrl({
               channel: queryState.channel,
               tab: tab.id,
@@ -605,7 +605,7 @@
             >
               {formatCount(tab.count)}
             </span>
-          </Link>
+          </AppLink>
         {/each}
       </nav>
     </div>
@@ -757,7 +757,7 @@
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredChapters as ch (ch.chapter_id)}
               {@const styleBadge = getKnownChapterStyleBadge(ch.chapter_style, t)}
-              <Link
+              <AppLink
                 href={buildDialogueChapterUrl(ch.chapter_id, queryState.locale, queryState.channel)}
                 prefetch
                 class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -818,7 +818,7 @@
                     aria-hidden="true"
                   />
                 </div>
-              </Link>
+              </AppLink>
             {/each}
           </div>
         {/if}
@@ -903,7 +903,7 @@
                         {quest.quest_family}
                       </Badge>
                     {/if}
-                    <Link
+                    <AppLink
                       href={buildDialogueCollectionUrl(quest.collection_id, {
                         channel: queryState.channel,
                         locale: queryState.locale,
@@ -911,7 +911,7 @@
                       class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                     >
                       <span lang={quest.title ? dataLang : undefined}>{questTitle}</span>
-                    </Link>
+                    </AppLink>
                     <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                       {quest.collection_id}
                     </code>
@@ -920,7 +920,7 @@
 
                   <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                     {#if quest.chapter_id !== null && quest.chapter_id !== undefined}
-                      <Link
+                      <AppLink
                         href={buildDialogueChapterUrl(
                           quest.chapter_id,
                           queryState.locale,
@@ -931,10 +931,10 @@
                         <span lang={dataLang}>
                           {[quest.chapter_num, quest.chapter_title].filter(Boolean).join(" ")}
                         </span>
-                      </Link>
+                      </AppLink>
                     {/if}
                     {#if quest.quest_tag}
-                      <Link
+                      <AppLink
                         href={buildDialogueTagUrl(
                           quest.quest_tag,
                           queryState.locale,
@@ -947,7 +947,7 @@
                         <span lang="en" class="font-mono text-[10px] opacity-75">
                           {quest.quest_tag}
                         </span>
-                      </Link>
+                      </AppLink>
                     {/if}
                   </div>
                 </div>
@@ -981,7 +981,7 @@
                       })}
                     </span>
                   {/if}
-                  <Link
+                  <AppLink
                     href={buildDialogueCollectionUrl(quest.collection_id, {
                       channel: queryState.channel,
                       locale: queryState.locale,
@@ -992,7 +992,7 @@
                   >
                     <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
                     <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
-                  </Link>
+                  </AppLink>
                 </div>
               </div>
             {/each}
@@ -1029,7 +1029,7 @@
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredQuestTags as tagItem (tagItem.tag)}
-              <Link
+              <AppLink
                 href={buildDialogueTagUrl(tagItem.tag, queryState.locale, queryState.channel)}
                 prefetch
                 class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -1071,7 +1071,7 @@
                     aria-hidden="true"
                   />
                 </div>
-              </Link>
+              </AppLink>
             {/each}
           </div>
         {/if}
@@ -1104,7 +1104,7 @@
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredActivities as act (act.activity_id)}
-              <Link
+              <AppLink
                 href={buildDialogueActivityUrl(
                   act.activity_id,
                   queryState.locale,
@@ -1139,7 +1139,7 @@
                     aria-hidden="true"
                   />
                 </div>
-              </Link>
+              </AppLink>
             {/each}
           </div>
         {/if}
@@ -1172,7 +1172,7 @@
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredAnecdotes as item (item.collection_id)}
-              <Link
+              <AppLink
                 href={buildDialogueCollectionUrl(item.collection_id, {
                   channel: queryState.channel,
                   locale: queryState.locale,
@@ -1223,7 +1223,7 @@
                     aria-hidden="true"
                   />
                 </div>
-              </Link>
+              </AppLink>
             {/each}
           </div>
         {/if}
@@ -1251,7 +1251,7 @@
           <div class="grid gap-3 sm:grid-cols-2">
             {#each filteredPools as pool (pool.collection_id)}
               {@const desc = getPoolDescription(pool.collection_id, t)}
-              <Link
+              <AppLink
                 href={buildDialogueCollectionUrl(pool.collection_id, {
                   channel: queryState.channel,
                   locale: queryState.locale,
@@ -1310,7 +1310,7 @@
                     aria-hidden="true"
                   />
                 </div>
-              </Link>
+              </AppLink>
             {/each}
           </div>
         {/if}

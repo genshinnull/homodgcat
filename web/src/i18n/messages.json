@@ -2630,5 +2630,199 @@
         "zh-Hans": "没有符合当前筛选条件的改动数据表。"
       }
     }
+  },
+  "notFound": {
+    "pageTitle": {
+      "en": "Page not found",
+      "zh-Hans": "页面未找到"
+    },
+    "statusLabel": {
+      "en": "Not Found",
+      "zh-Hans": "未找到"
+    },
+    "requestedPathLabel": {
+      "en": "Requested URL",
+      "zh-Hans": "请求路径"
+    },
+    "headings": {
+      "page": {
+        "en": "Page not found",
+        "zh-Hans": "页面未找到"
+      },
+      "channel": {
+        "en": "Unknown data channel",
+        "zh-Hans": "未知数据通道"
+      },
+      "excel_file": {
+        "en": "Excel table not found",
+        "zh-Hans": "未找到该 Excel 数据表"
+      },
+      "excel_diff": {
+        "en": "Excel diff not found",
+        "zh-Hans": "未找到该 Excel 差异"
+      },
+      "dialogue_chapter": {
+        "en": "Chapter not found",
+        "zh-Hans": "未找到该章节"
+      },
+      "dialogue_activity": {
+        "en": "Event not found",
+        "zh-Hans": "未找到该活动"
+      },
+      "dialogue_tag": {
+        "en": "Quest tag not found",
+        "zh-Hans": "未找到该任务标签"
+      },
+      "dialogue_collection": {
+        "en": "Dialogue collection not found",
+        "zh-Hans": "未找到该对话合集"
+      },
+      "dialogue_conversation": {
+        "en": "Conversation not found",
+        "zh-Hans": "未找到该对话"
+      }
+    },
+    "descriptions": {
+      "page": {
+        "en": "No page exists at this address. Check the URL for typos or continue from the options below.",
+        "zh-Hans": "此地址没有对应的页面。请检查链接拼写，或从下方入口继续浏览。"
+      },
+      "channel": {
+        "en": "The data channel \"{channel}\" is not recognized. Choose an active channel below to open this page.",
+        "zh-Hans": "无法识别数据通道“{channel}”。请从下方选择一个当前可用通道以打开此页面。"
+      },
+      "channelGeneric": {
+        "en": "The requested data channel is not recognized. Choose an active channel below to open this page.",
+        "zh-Hans": "请求的数据通道无法识别。请从下方选择一个当前可用通道以打开此页面。"
+      },
+      "channelNoOptions": {
+        "en": "The data channel \"{channel}\" is not recognized, and no active channel is available for this section in the current bundle.",
+        "zh-Hans": "无法识别数据通道“{channel}”，且当前数据包中此分区暂无可用通道。"
+      },
+      "channelGenericNoOptions": {
+        "en": "The requested data channel is not recognized, and no active channel is available for this section in the current bundle.",
+        "zh-Hans": "请求的数据通道无法识别，且当前数据包中此分区暂无可用通道。"
+      },
+      "excel_file": {
+        "en": "The Excel table \"{id}\" does not exist in {channel}.",
+        "zh-Hans": "在{channel} 中未找到 Excel 数据表“{id}”。"
+      },
+      "excel_fileGeneric": {
+        "en": "The requested Excel table does not exist in {channel}.",
+        "zh-Hans": "在{channel} 中未找到请求的 Excel 数据表。"
+      },
+      "excel_diff": {
+        "en": "The Excel table \"{id}\" does not exist in {channel}, so no diff can be shown.",
+        "zh-Hans": "在{channel} 中未找到 Excel 数据表“{id}”，因此无法查看差异。"
+      },
+      "excel_diffGeneric": {
+        "en": "The requested Excel table does not exist in {channel}, so no diff can be shown.",
+        "zh-Hans": "在{channel} 中未找到请求的 Excel 数据表，因此无法查看差异。"
+      },
+      "dialogue_chapter": {
+        "en": "Chapter #{id} was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到章节 #{id}。"
+      },
+      "dialogue_chapterGeneric": {
+        "en": "The requested chapter was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到请求的章节。"
+      },
+      "dialogue_activity": {
+        "en": "Event #{id} was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到活动 #{id}。"
+      },
+      "dialogue_activityGeneric": {
+        "en": "The requested event was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到请求的活动。"
+      },
+      "dialogue_tag": {
+        "en": "Quest tag \"{id}\" was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到任务标签“{id}”。"
+      },
+      "dialogue_tagGeneric": {
+        "en": "The requested quest tag was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到请求的任务标签。"
+      },
+      "dialogue_collection": {
+        "en": "Dialogue collection \"{id}\" was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到对话合集“{id}”。"
+      },
+      "dialogue_collectionGeneric": {
+        "en": "The requested dialogue collection was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到请求的对话合集。"
+      },
+      "dialogue_conversation": {
+        "en": "Conversation \"{id}\" was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到对话“{id}”。"
+      },
+      "dialogue_conversationGeneric": {
+        "en": "The requested conversation was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到请求的对话。"
+      }
+    },
+    "otherChannel": {
+      "foundTitle": {
+        "en": "Available in {channel}",
+        "zh-Hans": "可在{channel} 中查看"
+      },
+      "foundDescription": {
+        "en": "This item is not in the selected channel, but a matching entry exists in {channel}.",
+        "zh-Hans": "当前通道中无此条目，但在{channel} 中存在对应内容。"
+      },
+      "foundDiffTableOnlyDescription": {
+        "en": "This table has no recorded diff in {channel}, so opening it will take you to the table view instead.",
+        "zh-Hans": "该数据表在{channel} 中没有差异记录，点击后将直接打开数据表页面。"
+      },
+      "openAction": {
+        "en": "Open in {channel}",
+        "zh-Hans": "在{channel} 中打开"
+      },
+      "openTableAction": {
+        "en": "Open table in {channel}",
+        "zh-Hans": "在{channel} 中打开数据表"
+      }
+    },
+    "channelRecovery": {
+      "title": {
+        "en": "Open this page in an active channel",
+        "zh-Hans": "使用可用数据通道打开此页面"
+      },
+      "openAction": {
+        "en": "Open in {channel}",
+        "zh-Hans": "在{channel} 中打开"
+      }
+    },
+    "actions": {
+      "goBack": {
+        "en": "Go back",
+        "zh-Hans": "返回上一页"
+      },
+      "home": {
+        "en": "Home",
+        "zh-Hans": "返回首页"
+      },
+      "sections": {
+        "excel": {
+          "en": "Browse Excel Tables",
+          "zh-Hans": "浏览 Excel 数据表"
+        },
+        "text": {
+          "en": "Open Text Search",
+          "zh-Hans": "前往文本搜索"
+        },
+        "dialogue": {
+          "en": "Browse Dialogue",
+          "zh-Hans": "浏览对话"
+        },
+        "changelog": {
+          "en": "Open Changelog",
+          "zh-Hans": "查看版本改动"
+        }
+      }
+    },
+    "searchHeading": {
+      "en": "Search the archive instead",
+      "zh-Hans": "或者直接搜索归档文本"
+    }
   }
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
@@ -14,7 +14,7 @@
   import Users from "@lucide/svelte/icons/users";
   import Volume2 from "@lucide/svelte/icons/volume-2";
 
-  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type {
@@ -345,34 +345,34 @@
 {/snippet}
 
 {#snippet renderDiffAction(href: string)}
-  <Link
+  <AppLink
     {href}
     title={t.changelog.dialogue.openInContextDiff}
     class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-primary px-2.5 text-xs font-medium whitespace-nowrap text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
   >
     <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
     <span>{t.changelog.dialogue.openInContextDiffShort}</span>
-  </Link>
+  </AppLink>
 {/snippet}
 
 {#snippet renderReaderAction(href: string, label: string = t.changelog.dialogue.openReader)}
-  <Link
+  <AppLink
     {href}
     class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
   >
     <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
     <span>{label}</span>
-  </Link>
+  </AppLink>
 {/snippet}
 
 {#snippet renderPoolAction(href: string)}
-  <Link
+  <AppLink
     {href}
     class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2.5 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
   >
     <Globe class="size-3.5 shrink-0" aria-hidden="true" />
     <span>{t.changelog.dialogue.openPool}</span>
-  </Link>
+  </AppLink>
 {/snippet}
 
 {#snippet renderTopSpeakers(entry: DialogueChangelogEntry)}
@@ -647,7 +647,7 @@
                   <div class="flex min-w-0 flex-col gap-1">
                     <div class="flex flex-wrap items-center gap-1.5">
                       {@render renderCollectionBadge(coll.quest_family, coll.kind)}
-                      <Link
+                      <AppLink
                         href={buildDialogueCollectionUrl(coll.collection_id, {
                           channel: clState.channel,
                           locale: clState.locale,
@@ -660,7 +660,7 @@
                         >
                           {getCollectionDisplayTitle(coll, t)}
                         </span>
-                      </Link>
+                      </AppLink>
                       <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                         {coll.collection_id}
                       </code>
@@ -668,7 +668,7 @@
                     {#if (coll.chapter_id !== null && coll.chapter_id !== undefined) || coll.quest_tag}
                       <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                         {#if coll.chapter_id !== null && coll.chapter_id !== undefined}
-                          <Link
+                          <AppLink
                             href={buildDialogueChapterUrl(
                               coll.chapter_id,
                               clState.locale,
@@ -679,10 +679,10 @@
                             <span lang={dataLang}>
                               {[coll.chapter_num, coll.chapter_title].filter(Boolean).join(" ")}
                             </span>
-                          </Link>
+                          </AppLink>
                         {/if}
                         {#if coll.quest_tag}
-                          <Link
+                          <AppLink
                             href={buildDialogueTagUrl(
                               coll.quest_tag,
                               clState.locale,
@@ -692,7 +692,7 @@
                           >
                             <Tag class="size-3" aria-hidden="true" />
                             <span>{getQuestTagLabel(coll.quest_tag, t)}</span>
-                          </Link>
+                          </AppLink>
                         {/if}
                       </div>
                     {/if}
@@ -757,7 +757,7 @@
                           {group.questFamily}
                         </Badge>
                       {/if}
-                      <Link
+                      <AppLink
                         href={buildDialogueChapterUrl(
                           group.chapterId,
                           clState.locale,
@@ -771,7 +771,7 @@
                               id: group.chapterId,
                             })}
                         </span>
-                      </Link>
+                      </AppLink>
                     </div>
                     <span class="text-xs text-muted-foreground">
                       {formatGroupSummary(
@@ -791,7 +791,7 @@
                       >
                         <div class="flex min-w-0 flex-col gap-1">
                           <div class="flex flex-wrap items-center gap-2">
-                            <Link
+                            <AppLink
                               href={buildDialogueCollectionUrl(coll.collection_id, {
                                 channel: clState.channel,
                                 locale: clState.locale,
@@ -805,12 +805,12 @@
                               >
                                 {getCollectionDisplayTitle(coll, t)}
                               </span>
-                            </Link>
+                            </AppLink>
                             <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                               {coll.collection_id}
                             </code>
                             {#if coll.quest_tag}
-                              <Link
+                              <AppLink
                                 href={buildDialogueTagUrl(
                                   coll.quest_tag,
                                   clState.locale,
@@ -820,7 +820,7 @@
                               >
                                 <Tag class="size-3" aria-hidden="true" />
                                 <span>{getQuestTagLabel(coll.quest_tag, t)}</span>
-                              </Link>
+                              </AppLink>
                             {/if}
                           </div>
                           {@render renderTopSpeakers(entry)}
@@ -851,12 +851,12 @@
                   >
                     <div class="flex flex-wrap items-center gap-2">
                       <Tag class="size-4 text-primary" aria-hidden="true" />
-                      <Link
+                      <AppLink
                         href={buildDialogueTagUrl(tagGroup.tag, clState.locale, clState.channel)}
                         class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <span>{getQuestTagLabel(tagGroup.tag, t)}</span>
-                      </Link>
+                      </AppLink>
                       <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                         {tagGroup.tag}
                       </code>
@@ -880,7 +880,7 @@
                         <div class="flex min-w-0 flex-col gap-1">
                           <div class="flex flex-wrap items-center gap-1.5">
                             {@render renderCollectionBadge(coll.quest_family, coll.kind)}
-                            <Link
+                            <AppLink
                               href={buildDialogueCollectionUrl(coll.collection_id, {
                                 channel: clState.channel,
                                 locale: clState.locale,
@@ -894,7 +894,7 @@
                               >
                                 {getCollectionDisplayTitle(coll, t)}
                               </span>
-                            </Link>
+                            </AppLink>
                             <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                               {coll.collection_id}
                             </code>
@@ -936,7 +936,7 @@
                         <div class="flex min-w-0 flex-col gap-1">
                           <div class="flex flex-wrap items-center gap-1.5">
                             {@render renderCollectionBadge(coll.quest_family, coll.kind)}
-                            <Link
+                            <AppLink
                               href={buildDialogueCollectionUrl(coll.collection_id, {
                                 channel: clState.channel,
                                 locale: clState.locale,
@@ -950,7 +950,7 @@
                               >
                                 {getCollectionDisplayTitle(coll, t)}
                               </span>
-                            </Link>
+                            </AppLink>
                             <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                               {coll.collection_id}
                             </code>
@@ -1002,7 +1002,7 @@
                 >
                   <div class="flex min-w-0 flex-col gap-1">
                     <div class="flex flex-wrap items-center gap-2">
-                      <Link
+                      <AppLink
                         href={buildDialogueCollectionUrl(coll.collection_id, {
                           channel: clState.channel,
                           locale: clState.locale,
@@ -1011,7 +1011,7 @@
                         class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         {getPoolLabel(coll.collection_id, t)}
-                      </Link>
+                      </AppLink>
                       <code
                         lang="en"
                         class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-px font-mono text-[11px] text-muted-foreground"
@@ -1246,7 +1246,7 @@
                           <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                             {@render renderCollectionBadge(item.quest_family, item.kind)}
                             {#if item.is_bounded}
-                              <Link
+                              <AppLink
                                 href={buildDialogueCollectionUrl(item.collection_id, {
                                   channel: clState.channel,
                                   locale: clState.locale,
@@ -1261,9 +1261,9 @@
                                 >
                                   {collectionTitleForBreakdown(item)}
                                 </span>
-                              </Link>
+                              </AppLink>
                             {:else}
-                              <Link
+                              <AppLink
                                 href={buildDialogueCollectionUrl(item.collection_id, {
                                   channel: clState.channel,
                                   locale: clState.locale,
@@ -1272,7 +1272,7 @@
                                 class="font-medium text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                               >
                                 <span>{collectionTitleForBreakdown(item)}</span>
-                              </Link>
+                              </AppLink>
                             {/if}
                             {#if item.chapter_title}
                               <span lang={dataLang} class="text-muted-foreground">

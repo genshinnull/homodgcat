@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gzip
 from collections.abc import Callable, Sequence
+from urllib.parse import quote, urlencode
 
 import msgspec
 from litestar import Controller, MediaType, Request, Response, get
@@ -18,7 +19,6 @@ from homodgcat.core.types import (
     CollectionKind,
     Locale,
     TextSource,
-    normalize_excel_name,
 )
 from homodgcat.query.autocomplete import MAX_AUTOCOMPLETE_QUERY_CHARS
 from homodgcat.query.models import (
@@ -54,6 +54,7 @@ from homodgcat.web.codec import (
     parse_channel,
     parse_collection_kind,
     parse_locale,
+    parse_page_channel,
     parse_quest_family,
     parse_secondary_locale,
 )
@@ -62,6 +63,7 @@ from homodgcat.web.models import (
     DEFAULT_SITE_DESCRIPTION,
     DEFAULT_SITE_TITLE,
     GITHUB_REPO_URL,
+    BundleInfo,
     ChangelogPageProps,
     ChangelogSpeakerCollectionsResponse,
     ChangelogTab,
@@ -81,6 +83,8 @@ from homodgcat.web.models import (
     ExcelIndexPageProps,
     HealthResponse,
     HomePageProps,
+    NotFoundChannelMatch,
+    PageNotFoundError,
     SpeakerAutocompleteResponse,
     TextSearchPageProps,
     TextSearchQueryState,
@@ -129,7 +133,7 @@ def render_robots_txt(asset_url: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _inertia_page_content(
+def inertia_page_content(
     request: Request[object, object, State],
     runtime: WebRuntime,
     page_props: msgspec.Struct,
@@ -143,6 +147,292 @@ def _inertia_page_content(
         for field_info in msgspec.structs.fields(type(page_props))
         if field_info.encode_name not in _ONCE_PROP_KEYS
     }
+
+
+def _key_error_detail(exc: KeyError) -> str:
+    if len(exc.args) == 1 and isinstance(exc.args[0], str):
+        return exc.args[0]
+    return str(exc)
+
+
+def _is_strict_excel_filename(raw: str) -> bool:
+    return (
+        bool(raw)
+        and len(raw) <= MAX_SEARCH_QUERY_CHARS
+        and raw == raw.strip()
+        and not raw.lower().endswith(".json")
+    )
+
+
+def _other_channel(channel: Channel) -> Channel:
+    return "BETA" if channel == "REL" else "REL"
+
+
+def _channel_version(info: BundleInfo, channel: Channel) -> str | None:
+    return info.latest_beta if channel == "BETA" else info.latest_rel
+
+
+def _build_match_url(
+    base_path: str,
+    *,
+    channel: Channel,
+    locale: Locale,
+    secondary_locale: Locale | None = None,
+) -> str:
+    params: list[tuple[str, str]] = []
+    if channel == "BETA":
+        params.append(("channel", "BETA"))
+    if locale == "EN":
+        params.append(("locale", "EN"))
+    if secondary_locale is not None:
+        params.append(("secondary", "1"))
+    if not params:
+        return base_path
+    return f"{base_path}?{urlencode(params)}"
+
+
+async def _find_other_channel_excel_match(
+    runtime: WebRuntime,
+    filename: str,
+    *,
+    current_channel: Channel,
+    locale: Locale,
+    secondary_locale: Locale | None,
+    for_diff: bool,
+) -> NotFoundChannelMatch | None:
+    info = runtime.bundle_info
+    if not info.has_beta:
+        return None
+    other_channel = _other_channel(current_channel)
+    try:
+        other_meta = await runtime.cache.run_cached(
+            _cache_key(runtime, "excel_file_meta", (filename, other_channel, locale)),
+            lambda: runtime.searcher.excel.get_file(
+                filename,
+                channel=other_channel,
+                locale=locale,
+                start_line=1,
+                limit=0,
+            ),
+        )
+    except KeyError:
+        return None
+    use_diff = for_diff and other_meta.diff is not None
+    target_locale: Locale = locale
+    if for_diff and not use_diff:
+        counterpart_locale: Locale = "EN" if locale == "CHS" else "CHS"
+        try:
+            counterpart_meta = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime, "excel_file_meta", (filename, other_channel, counterpart_locale)
+                ),
+                lambda: runtime.searcher.excel.get_file(
+                    filename,
+                    channel=other_channel,
+                    locale=counterpart_locale,
+                    start_line=1,
+                    limit=0,
+                ),
+            )
+        except KeyError:
+            counterpart_meta = None
+        if counterpart_meta is not None and counterpart_meta.diff is not None:
+            use_diff = True
+            target_locale = counterpart_locale
+    encoded_name = quote(other_meta.filename, safe="")
+    base_path = f"/excel/{encoded_name}/diff" if use_diff else f"/excel/{encoded_name}"
+    return NotFoundChannelMatch(
+        channel=other_channel,
+        version=_channel_version(info, other_channel),
+        url=_build_match_url(
+            base_path,
+            channel=other_channel,
+            locale=target_locale,
+            secondary_locale=secondary_locale,
+        ),
+        is_diff=use_diff,
+    )
+
+
+async def _find_other_channel_chapter_match(
+    runtime: WebRuntime,
+    chapter_id: int,
+    *,
+    current_channel: Channel,
+    locale: Locale,
+) -> NotFoundChannelMatch | None:
+    info = runtime.bundle_info
+    other_channel = _other_channel(current_channel)
+    if not info.has_dialogue(other_channel):
+        return None
+    try:
+        await runtime.cache.run_cached(
+            _cache_key(runtime, "dialogue_chapter", (chapter_id, other_channel, locale)),
+            lambda: runtime.searcher.dialogue.get_chapter(
+                chapter_id, channel=other_channel, locale=locale
+            ),
+        )
+    except KeyError:
+        return None
+    return NotFoundChannelMatch(
+        channel=other_channel,
+        version=_channel_version(info, other_channel),
+        url=_build_match_url(
+            f"/dialogue/chapters/{chapter_id}",
+            channel=other_channel,
+            locale=locale,
+        ),
+        is_diff=False,
+    )
+
+
+async def _find_other_channel_activity_match(
+    runtime: WebRuntime,
+    activity_id: int,
+    *,
+    current_channel: Channel,
+    locale: Locale,
+) -> NotFoundChannelMatch | None:
+    info = runtime.bundle_info
+    other_channel = _other_channel(current_channel)
+    if not info.has_dialogue(other_channel):
+        return None
+    try:
+        await runtime.cache.run_cached(
+            _cache_key(runtime, "dialogue_activity", (activity_id, other_channel, locale)),
+            lambda: runtime.searcher.dialogue.get_activity(
+                activity_id, channel=other_channel, locale=locale
+            ),
+        )
+    except KeyError:
+        return None
+    return NotFoundChannelMatch(
+        channel=other_channel,
+        version=_channel_version(info, other_channel),
+        url=_build_match_url(
+            f"/dialogue/activities/{activity_id}",
+            channel=other_channel,
+            locale=locale,
+        ),
+        is_diff=False,
+    )
+
+
+async def _find_other_channel_tag_match(
+    runtime: WebRuntime,
+    tag: str,
+    *,
+    current_channel: Channel,
+    locale: Locale,
+) -> NotFoundChannelMatch | None:
+    info = runtime.bundle_info
+    other_channel = _other_channel(current_channel)
+    if not info.has_dialogue(other_channel):
+        return None
+    try:
+        tag_data = await runtime.cache.run_cached(
+            _cache_key(runtime, "dialogue_tag", (tag, other_channel, locale)),
+            lambda: runtime.searcher.dialogue.get_quest_tag(
+                tag, channel=other_channel, locale=locale
+            ),
+        )
+    except KeyError:
+        return None
+    return NotFoundChannelMatch(
+        channel=other_channel,
+        version=_channel_version(info, other_channel),
+        url=_build_match_url(
+            f"/dialogue/tags/{quote(tag_data.tag, safe=':')}",
+            channel=other_channel,
+            locale=locale,
+        ),
+        is_diff=False,
+    )
+
+
+async def _find_other_channel_collection_match(
+    runtime: WebRuntime,
+    collection_id: str,
+    *,
+    current_channel: Channel,
+    locale: Locale,
+    secondary_locale: Locale | None,
+) -> NotFoundChannelMatch | None:
+    info = runtime.bundle_info
+    other_channel = _other_channel(current_channel)
+    if not info.has_dialogue(other_channel):
+        return None
+    include_speakers = collection_id.startswith(_BOUNDED_COLLECTION_PREFIXES)
+    try:
+        await runtime.cache.run_cached(
+            _cache_key(
+                runtime,
+                "dialogue_collection_detail",
+                (collection_id, other_channel, locale, secondary_locale, include_speakers),
+            ),
+            lambda: runtime.searcher.dialogue.get_collection(
+                collection_id,
+                channel=other_channel,
+                locale=locale,
+                secondary_locale=secondary_locale,
+                include_speakers=include_speakers,
+            ),
+        )
+    except KeyError:
+        return None
+    return NotFoundChannelMatch(
+        channel=other_channel,
+        version=_channel_version(info, other_channel),
+        url=_build_match_url(
+            f"/dialogue/collections/{quote(collection_id, safe=':')}",
+            channel=other_channel,
+            locale=locale,
+            secondary_locale=secondary_locale,
+        ),
+        is_diff=False,
+    )
+
+
+async def _find_other_channel_conversation_match(
+    runtime: WebRuntime,
+    conversation_key: str,
+    *,
+    current_channel: Channel,
+    locale: Locale,
+    secondary_locale: Locale | None,
+) -> NotFoundChannelMatch | None:
+    info = runtime.bundle_info
+    other_channel = _other_channel(current_channel)
+    if not info.has_dialogue(other_channel) or not conversation_key:
+        return None
+    try:
+        await runtime.cache.run_cached(
+            _cache_key(
+                runtime,
+                "dialogue_conversation",
+                (conversation_key, other_channel, locale, secondary_locale),
+            ),
+            lambda: runtime.searcher.dialogue.get_conversation(
+                conversation_key,
+                channel=other_channel,
+                locale=locale,
+                secondary_locale=secondary_locale,
+            ),
+        )
+    except KeyError:
+        return None
+    encoded_path = "/".join(quote(part, safe=":") for part in conversation_key.split("/"))
+    return NotFoundChannelMatch(
+        channel=other_channel,
+        version=_channel_version(info, other_channel),
+        url=_build_match_url(
+            f"/dialogue/conversations/{encoded_path}",
+            channel=other_channel,
+            locale=locale,
+            secondary_locale=secondary_locale,
+        ),
+        is_diff=False,
+    )
 
 
 def _load_unbounded_pools(
@@ -413,10 +703,12 @@ class PageController(Controller):
         self,
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
-        channel: FromQuery[str | None] = None,
     ) -> dict[str, object]:
         info = runtime.bundle_info
-        resolved_channel = parse_channel(channel, has_beta=info.has_beta)
+        resolved_channel = parse_page_channel(
+            request.query_params.getall("channel", []),
+            has_beta=info.has_beta,
+        )
         parts: list[str] = []
         if info.latest_rel is not None:
             parts.append(f"REL {info.latest_rel}")
@@ -428,7 +720,7 @@ class PageController(Controller):
             title=title,
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             HomePageProps(
@@ -458,7 +750,7 @@ class PageController(Controller):
             title=_search_page_title(state, changelog_mode=False),
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             TextSearchPageProps(
@@ -568,7 +860,7 @@ class PageController(Controller):
             title=f"Dialogue — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             DialogueIndexPageProps(
@@ -597,17 +889,21 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         chapter_id: FromPath[int],
-        channel: FromQuery[str | None] = None,
-        locale: FromQuery[str] = "CHS",
     ) -> dict[str, object]:
-        if chapter_id < 0 or chapter_id > (1 << 63) - 1:
-            raise NotFoundException(f"Chapter not found: {chapter_id}")
         info = runtime.bundle_info
-        errors: list[str] = []
-        resolved_channel = parse_channel(
-            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        resolved_channel = parse_page_channel(
+            request.query_params.getall("channel", []),
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
         )
-        resolved_locale = parse_locale(locale, errors)
+        resolved_locale = parse_locale(request.query_params.get("locale"))
+        if chapter_id < 0 or chapter_id > (1 << 63) - 1:
+            raise PageNotFoundError(
+                f"Chapter not found: {chapter_id}",
+                reason="dialogue_chapter",
+                resource_id=str(chapter_id),
+                channel=resolved_channel,
+            )
         try:
             chapter_data = await runtime.cache.run_cached(
                 _cache_key(
@@ -618,7 +914,19 @@ class PageController(Controller):
                 ),
             )
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            other_match = await _find_other_channel_chapter_match(
+                runtime,
+                chapter_id,
+                current_channel=resolved_channel,
+                locale=resolved_locale,
+            )
+            raise PageNotFoundError(
+                _key_error_detail(exc),
+                reason="dialogue_chapter",
+                resource_id=str(chapter_id),
+                channel=resolved_channel,
+                other_channel_match=other_match,
+            ) from exc
         ch = chapter_data.chapter
         heading = " ".join(part for part in (ch.num, ch.title) if part) or f"Chapter {chapter_id}"
         set_page_meta(
@@ -626,7 +934,7 @@ class PageController(Controller):
             title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             DialogueChapterPageProps(
@@ -649,17 +957,21 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         activity_id: FromPath[int],
-        channel: FromQuery[str | None] = None,
-        locale: FromQuery[str] = "CHS",
     ) -> dict[str, object]:
-        if activity_id < 0 or activity_id > (1 << 63) - 1:
-            raise NotFoundException(f"Activity not found: {activity_id}")
         info = runtime.bundle_info
-        errors: list[str] = []
-        resolved_channel = parse_channel(
-            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        resolved_channel = parse_page_channel(
+            request.query_params.getall("channel", []),
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
         )
-        resolved_locale = parse_locale(locale, errors)
+        resolved_locale = parse_locale(request.query_params.get("locale"))
+        if activity_id < 0 or activity_id > (1 << 63) - 1:
+            raise PageNotFoundError(
+                f"Activity not found: {activity_id}",
+                reason="dialogue_activity",
+                resource_id=str(activity_id),
+                channel=resolved_channel,
+            )
         try:
             activity_data = await runtime.cache.run_cached(
                 _cache_key(
@@ -670,14 +982,26 @@ class PageController(Controller):
                 ),
             )
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            other_match = await _find_other_channel_activity_match(
+                runtime,
+                activity_id,
+                current_channel=resolved_channel,
+                locale=resolved_locale,
+            )
+            raise PageNotFoundError(
+                _key_error_detail(exc),
+                reason="dialogue_activity",
+                resource_id=str(activity_id),
+                channel=resolved_channel,
+                other_channel_match=other_match,
+            ) from exc
         heading = activity_data.title or f"Activity {activity_id}"
         set_page_meta(
             request,
             title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             DialogueActivityPageProps(
@@ -696,15 +1020,21 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         tag: FromPath[str],
-        channel: FromQuery[str | None] = None,
-        locale: FromQuery[str] = "CHS",
     ) -> dict[str, object]:
         info = runtime.bundle_info
-        errors: list[str] = []
-        resolved_channel = parse_channel(
-            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        resolved_channel = parse_page_channel(
+            request.query_params.getall("channel", []),
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
         )
-        resolved_locale = parse_locale(locale, errors)
+        resolved_locale = parse_locale(request.query_params.get("locale"))
+        if len(tag) > MAX_SEARCH_QUERY_CHARS:
+            raise PageNotFoundError(
+                f"Quest tag not found: {tag}",
+                reason="dialogue_tag",
+                resource_id=tag.strip() or None,
+                channel=resolved_channel,
+            )
         dialogue = runtime.searcher.dialogue
         try:
             tag_data = await runtime.cache.run_cached(
@@ -714,7 +1044,19 @@ class PageController(Controller):
                 ),
             )
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            other_match = await _find_other_channel_tag_match(
+                runtime,
+                tag,
+                current_channel=resolved_channel,
+                locale=resolved_locale,
+            )
+            raise PageNotFoundError(
+                _key_error_detail(exc),
+                reason="dialogue_tag",
+                resource_id=tag.strip() or None,
+                channel=resolved_channel,
+                other_channel_match=other_match,
+            ) from exc
         all_tags = await runtime.cache.run_cached(
             _cache_key(runtime, "dialogue_quest_tags", (resolved_channel, resolved_locale)),
             lambda: dialogue.list_quest_tags(channel=resolved_channel, locale=resolved_locale),
@@ -724,7 +1066,7 @@ class PageController(Controller):
             title=f"{tag_data.tag} — Dialogue — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             DialogueTagPageProps(
@@ -756,6 +1098,13 @@ class PageController(Controller):
             has_beta=info.has_beta_dialogue,
             has_rel=info.has_rel_dialogue,
         )
+        if len(collection_id) > MAX_SEARCH_QUERY_CHARS:
+            raise PageNotFoundError(
+                f"Dialogue collection not found: {collection_id}",
+                reason="dialogue_collection",
+                resource_id=collection_id.strip() or None,
+                channel=state.channel,
+            )
         dialogue = runtime.searcher.dialogue
         expect_bounded = collection_id.startswith(_BOUNDED_COLLECTION_PREFIXES)
         try:
@@ -780,7 +1129,20 @@ class PageController(Controller):
                 ),
             )
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            other_match = await _find_other_channel_collection_match(
+                runtime,
+                collection_id,
+                current_channel=state.channel,
+                locale=state.locale,
+                secondary_locale=state.secondary_locale,
+            )
+            raise PageNotFoundError(
+                _key_error_detail(exc),
+                reason="dialogue_collection",
+                resource_id=collection_id.strip() or None,
+                channel=state.channel,
+                other_channel_match=other_match,
+            ) from exc
         if detail.is_bounded and not expect_bounded:
             detail = await runtime.cache.run_cached(
                 _cache_key(
@@ -914,7 +1276,7 @@ class PageController(Controller):
             title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             DialogueCollectionPageProps(
@@ -941,18 +1303,26 @@ class PageController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         conversation_key: FromPath[str],
-        channel: FromQuery[str | None] = None,
-        locale: FromQuery[str] = "CHS",
-        secondary: FromQuery[str | None] = None,
     ) -> dict[str, object]:
         info = runtime.bundle_info
-        errors: list[str] = []
-        resolved_channel = parse_channel(
-            channel, has_beta=info.has_beta_dialogue, has_rel=info.has_rel_dialogue
+        resolved_channel = parse_page_channel(
+            request.query_params.getall("channel", []),
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
         )
-        resolved_locale = parse_locale(locale, errors)
-        resolved_secondary = parse_secondary_locale(secondary, resolved_locale, errors)
+        resolved_locale = parse_locale(request.query_params.get("locale"))
+        resolved_secondary = parse_secondary_locale(
+            request.query_params.get("secondary"),
+            resolved_locale,
+        )
         normalized_key = conversation_key.lstrip("/")
+        if len(normalized_key) > MAX_SEARCH_QUERY_CHARS:
+            raise PageNotFoundError(
+                f"Conversation not found: {normalized_key}",
+                reason="dialogue_conversation",
+                resource_id=normalized_key.strip() or None,
+                channel=resolved_channel,
+            )
         try:
             conv_data = await runtime.cache.run_cached(
                 _cache_key(
@@ -968,14 +1338,27 @@ class PageController(Controller):
                 ),
             )
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            other_match = await _find_other_channel_conversation_match(
+                runtime,
+                normalized_key,
+                current_channel=resolved_channel,
+                locale=resolved_locale,
+                secondary_locale=resolved_secondary,
+            )
+            raise PageNotFoundError(
+                _key_error_detail(exc),
+                reason="dialogue_conversation",
+                resource_id=normalized_key.strip() or None,
+                channel=resolved_channel,
+                other_channel_match=other_match,
+            ) from exc
         heading = conv_data.collection_title or normalized_key
         set_page_meta(
             request,
             title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             DialogueConversationPageProps(
@@ -1012,7 +1395,7 @@ class PageController(Controller):
             title=f"Excel Tables — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             ExcelIndexPageProps(
@@ -1032,13 +1415,17 @@ class PageController(Controller):
         filename: FromPath[str],
     ) -> dict[str, object]:
         info = runtime.bundle_info
-        norm_name = normalize_excel_name(filename)
-        if not norm_name:
-            raise NotFoundException("Excel file not found")
         state, error = decode_excel_file(
             request.query_params.multi_items(),
             has_beta=info.has_beta,
         )
+        if not _is_strict_excel_filename(filename):
+            raise PageNotFoundError(
+                f"Excel file not found: {filename}",
+                reason="excel_file",
+                resource_id=filename.strip() or None,
+                channel=state.channel,
+            )
         excel = runtime.searcher.excel
         records_data: ExcelRecordsResponse | None = None
         file_meta: ExcelFileMeta | None = None
@@ -1051,7 +1438,7 @@ class PageController(Controller):
                             runtime,
                             "excel_records",
                             (
-                                norm_name,
+                                filename,
                                 state.channel,
                                 state.locale,
                                 state.secondary_locale,
@@ -1063,7 +1450,7 @@ class PageController(Controller):
                             ),
                         ),
                         lambda: excel.get_records(
-                            norm_name,
+                            filename,
                             channel=state.channel,
                             locale=state.locale,
                             secondary_locale=state.secondary_locale,
@@ -1076,9 +1463,24 @@ class PageController(Controller):
                         ),
                     )
                 except KeyError as exc:
-                    if state.record is None:
-                        raise NotFoundException(str(exc)) from exc
-                    error = f"Record #{state.record} not found in {norm_name}"
+                    detail = _key_error_detail(exc)
+                    if state.record is None or detail.startswith("Excel file not found:"):
+                        other_match = await _find_other_channel_excel_match(
+                            runtime,
+                            filename,
+                            current_channel=state.channel,
+                            locale=state.locale,
+                            secondary_locale=state.secondary_locale,
+                            for_diff=False,
+                        )
+                        raise PageNotFoundError(
+                            detail,
+                            reason="excel_file",
+                            resource_id=filename,
+                            channel=state.channel,
+                            other_channel_match=other_match,
+                        ) from exc
+                    error = f"Record #{state.record} not found in {filename}"
                 except ValueError as exc:
                     error = str(exc)
             if records_data is None:
@@ -1088,7 +1490,7 @@ class PageController(Controller):
                             runtime,
                             "excel_records",
                             (
-                                norm_name,
+                                filename,
                                 state.channel,
                                 state.locale,
                                 state.secondary_locale,
@@ -1100,7 +1502,7 @@ class PageController(Controller):
                             ),
                         ),
                         lambda: excel.get_records(
-                            norm_name,
+                            filename,
                             channel=state.channel,
                             locale=state.locale,
                             secondary_locale=state.secondary_locale,
@@ -1110,17 +1512,31 @@ class PageController(Controller):
                         ),
                     )
                 except KeyError as exc:
-                    raise NotFoundException(str(exc)) from exc
+                    other_match = await _find_other_channel_excel_match(
+                        runtime,
+                        filename,
+                        current_channel=state.channel,
+                        locale=state.locale,
+                        secondary_locale=state.secondary_locale,
+                        for_diff=False,
+                    )
+                    raise PageNotFoundError(
+                        _key_error_detail(exc),
+                        reason="excel_file",
+                        resource_id=filename,
+                        channel=state.channel,
+                        other_channel_match=other_match,
+                    ) from exc
         else:
             try:
                 raw_meta = await runtime.cache.run_cached(
                     _cache_key(
                         runtime,
                         "excel_file_meta",
-                        (norm_name, state.channel, state.locale),
+                        (filename, state.channel, state.locale),
                     ),
                     lambda: excel.get_file(
-                        norm_name,
+                        filename,
                         channel=state.channel,
                         locale=state.locale,
                         start_line=1,
@@ -1128,7 +1544,21 @@ class PageController(Controller):
                     ),
                 )
             except KeyError as exc:
-                raise NotFoundException(str(exc)) from exc
+                other_match = await _find_other_channel_excel_match(
+                    runtime,
+                    filename,
+                    current_channel=state.channel,
+                    locale=state.locale,
+                    secondary_locale=state.secondary_locale,
+                    for_diff=False,
+                )
+                raise PageNotFoundError(
+                    _key_error_detail(exc),
+                    reason="excel_file",
+                    resource_id=filename,
+                    channel=state.channel,
+                    other_channel_match=other_match,
+                ) from exc
             file_meta = ExcelFileMeta.from_file_response(
                 raw_meta,
                 secondary_locale=state.secondary_locale,
@@ -1139,14 +1569,14 @@ class PageController(Controller):
             if records_data is not None
             else file_meta.filename
             if file_meta is not None
-            else norm_name
+            else filename
         )
         set_page_meta(
             request,
             title=f"{resolved_name} — Excel — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             ExcelFilePageProps(
@@ -1169,13 +1599,17 @@ class PageController(Controller):
         filename: FromPath[str],
     ) -> dict[str, object]:
         info = runtime.bundle_info
-        norm_name = normalize_excel_name(filename)
-        if not norm_name:
-            raise NotFoundException("Excel file not found")
         state, error = decode_excel_diff(
             request.query_params.multi_items(),
             has_beta=info.has_beta,
         )
+        if not _is_strict_excel_filename(filename):
+            raise PageNotFoundError(
+                f"Excel file not found: {filename}",
+                reason="excel_diff",
+                resource_id=filename.strip() or None,
+                channel=state.channel,
+            )
         excel = runtime.searcher.excel
 
         try:
@@ -1183,10 +1617,10 @@ class PageController(Controller):
                 _cache_key(
                     runtime,
                     "excel_file_meta",
-                    (norm_name, state.channel, state.locale),
+                    (filename, state.channel, state.locale),
                 ),
                 lambda: excel.get_file(
-                    norm_name,
+                    filename,
                     channel=state.channel,
                     locale=state.locale,
                     start_line=1,
@@ -1194,8 +1628,20 @@ class PageController(Controller):
                 ),
             )
         except KeyError as exc:
-            raise NotFoundException(
-                f"Excel file not found: {norm_name!r} (channel={state.channel})"
+            other_match = await _find_other_channel_excel_match(
+                runtime,
+                filename,
+                current_channel=state.channel,
+                locale=state.locale,
+                secondary_locale=state.secondary_locale,
+                for_diff=True,
+            )
+            raise PageNotFoundError(
+                _key_error_detail(exc),
+                reason="excel_diff",
+                resource_id=filename,
+                channel=state.channel,
+                other_channel_match=other_match,
             ) from exc
 
         file_meta = ExcelFileMeta.from_file_response(
@@ -1214,7 +1660,7 @@ class PageController(Controller):
                             runtime,
                             "excel_diff",
                             (
-                                norm_name,
+                                filename,
                                 state.channel,
                                 state.locale,
                                 state.secondary_locale,
@@ -1226,7 +1672,7 @@ class PageController(Controller):
                             ),
                         ),
                         lambda: excel.get_diff(
-                            norm_name,
+                            filename,
                             channel=state.channel,
                             locale=state.locale,
                             secondary_locale=state.secondary_locale,
@@ -1246,7 +1692,7 @@ class PageController(Controller):
                         runtime,
                         "excel_diff",
                         (
-                            norm_name,
+                            filename,
                             state.channel,
                             state.locale,
                             state.secondary_locale,
@@ -1258,7 +1704,7 @@ class PageController(Controller):
                         ),
                     ),
                     lambda: excel.get_diff(
-                        norm_name,
+                        filename,
                         channel=state.channel,
                         locale=state.locale,
                         secondary_locale=state.secondary_locale,
@@ -1272,10 +1718,10 @@ class PageController(Controller):
                 _cache_key(
                     runtime,
                     "excel_file_meta",
-                    (norm_name, state.channel, other_locale),
+                    (filename, state.channel, other_locale),
                 ),
                 lambda: excel.get_file(
-                    norm_name,
+                    filename,
                     channel=state.channel,
                     locale=other_locale,
                     start_line=1,
@@ -1290,7 +1736,7 @@ class PageController(Controller):
             title=f"{resolved_name} Diff — Excel — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             ExcelDiffPageProps(
@@ -1356,7 +1802,7 @@ class PageController(Controller):
                 title=_search_page_title(state, changelog_mode=True),
                 description=DEFAULT_SITE_DESCRIPTION,
             )
-            return _inertia_page_content(
+            return inertia_page_content(
                 request,
                 runtime,
                 ChangelogPageProps(
@@ -1450,7 +1896,7 @@ class PageController(Controller):
                 title=f"Dialogue Changelog — {DEFAULT_SITE_TITLE}",
                 description=DEFAULT_SITE_DESCRIPTION,
             )
-            return _inertia_page_content(
+            return inertia_page_content(
                 request,
                 runtime,
                 ChangelogPageProps(
@@ -1492,7 +1938,7 @@ class PageController(Controller):
             title=f"Excel Changelog — {DEFAULT_SITE_TITLE}",
             description=DEFAULT_SITE_DESCRIPTION,
         )
-        return _inertia_page_content(
+        return inertia_page_content(
             request,
             runtime,
             ChangelogPageProps(
@@ -1522,22 +1968,21 @@ class InternalHelperController(Controller):
     @get("/autocomplete/speakers", name="internal_autocomplete_speakers")
     async def autocomplete_speakers(
         self,
+        request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         q: FromQuery[str] = "",
-        channel: FromQuery[str] = "REL",
-        locale: FromQuery[str] = "CHS",
         limit: FromQuery[int] = 10,
         v: FromQuery[str | None] = None,
     ) -> Response[SpeakerAutocompleteResponse]:
         info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel,
+            request.query_params.getall("channel", []),
             has_beta=info.has_beta_dialogue,
             has_rel=info.has_rel_dialogue,
             errors=errors,
         )
-        resolved_locale: Locale = parse_locale(locale, errors)
+        resolved_locale: Locale = parse_locale(request.query_params.get("locale"), errors)
         if errors:
             raise ValidationException(errors[0])
         cleaned_q = _validate_autocomplete_params(
@@ -1566,22 +2011,21 @@ class InternalHelperController(Controller):
     @get("/autocomplete/collections", name="internal_autocomplete_collections")
     async def autocomplete_collections(
         self,
+        request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         q: FromQuery[str] = "",
-        channel: FromQuery[str] = "REL",
-        locale: FromQuery[str] = "CHS",
         limit: FromQuery[int] = 10,
         v: FromQuery[str | None] = None,
     ) -> Response[CollectionAutocompleteResponse]:
         info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel,
+            request.query_params.getall("channel", []),
             has_beta=info.has_beta_dialogue,
             has_rel=info.has_rel_dialogue,
             errors=errors,
         )
-        resolved_locale: Locale = parse_locale(locale, errors)
+        resolved_locale: Locale = parse_locale(request.query_params.get("locale"), errors)
         if errors:
             raise ValidationException(errors[0])
         cleaned_q = _validate_autocomplete_params(
@@ -1610,15 +2054,17 @@ class InternalHelperController(Controller):
     @get("/autocomplete/excel-files", name="internal_autocomplete_excel_files")
     async def autocomplete_excel_files(
         self,
+        request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         q: FromQuery[str] = "",
-        channel: FromQuery[str] = "REL",
         limit: FromQuery[int] = 10,
         v: FromQuery[str | None] = None,
     ) -> Response[ExcelFileAutocompleteResponse]:
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            request.query_params.getall("channel", []),
+            has_beta=runtime.bundle_info.has_beta,
+            errors=errors,
         )
         if errors:
             raise ValidationException(errors[0])
@@ -1671,20 +2117,24 @@ class InternalHelperController(Controller):
     @get("/text/key-history", name="internal_text_key_history")
     async def key_history(
         self,
+        request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         text_key: FromQuery[str],
         text_source: FromQuery[str],
-        locale: FromQuery[str] = "CHS",
-        channel: FromQuery[str] = "REL",
-        secondary: FromQuery[str | None] = None,
         v: FromQuery[str | None] = None,
     ) -> Response[KeyHistoryResponse]:
         errors: list[str] = []
-        resolved_locale = parse_locale(locale, errors)
+        resolved_locale = parse_locale(request.query_params.get("locale"), errors)
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            request.query_params.getall("channel", []),
+            has_beta=runtime.bundle_info.has_beta,
+            errors=errors,
         )
-        resolved_secondary = parse_secondary_locale(secondary, resolved_locale, errors)
+        resolved_secondary = parse_secondary_locale(
+            request.query_params.get("secondary"),
+            resolved_locale,
+            errors,
+        )
         resolved_source = _TEXT_SOURCE_BY_LOWER.get(text_source.strip().lower())
         if resolved_source is None:
             errors.append(f"Invalid text_source: {text_source!r}")
@@ -1723,49 +2173,49 @@ class InternalHelperController(Controller):
     @get("/dialogue/collection-speakers", name="internal_dialogue_collection_speakers")
     async def dialogue_collection_speakers(
         self,
+        request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         collection: FromQuery[str],
-        channel: FromQuery[str] = "REL",
-        locale: FromQuery[str] = "CHS",
         v: FromQuery[str | None] = None,
     ) -> Response[CollectionSpeakersResponse]:
         info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel,
+            request.query_params.getall("channel", []),
             has_beta=info.has_beta_dialogue,
             has_rel=info.has_rel_dialogue,
             errors=errors,
         )
-        resolved_locale = parse_locale(locale, errors)
-        cleaned_collection = collection.strip()
-        if not cleaned_collection:
+        resolved_locale = parse_locale(request.query_params.get("locale"), errors)
+        if not collection.strip():
             errors.append("collection must not be empty")
-        elif len(cleaned_collection) > MAX_SEARCH_QUERY_CHARS:
+        elif len(collection) > MAX_SEARCH_QUERY_CHARS:
             errors.append(f"collection cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
         if errors:
             raise ValidationException(errors[0])
+        if collection != collection.strip():
+            raise NotFoundException(f"Dialogue collection not found: {collection}")
         key = _cache_key(
             runtime,
             "dialogue_collection_speakers",
-            (cleaned_collection, resolved_channel, resolved_locale),
+            (collection, resolved_channel, resolved_locale),
         )
         try:
             items = await runtime.cache.run_cached(
                 key,
                 lambda: runtime.searcher.dialogue.get_collection_speakers(
-                    cleaned_collection,
+                    collection,
                     channel=resolved_channel,
                     locale=resolved_locale,
                 ),
             )
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            raise NotFoundException(_key_error_detail(exc)) from exc
         except ValueError as exc:
             raise ValidationException(str(exc)) from exc
         return Response(
             content=CollectionSpeakersResponse(
-                collection_id=cleaned_collection,
+                collection_id=collection,
                 channel=resolved_channel,
                 locale=resolved_locale,
                 items=items,
@@ -1779,10 +2229,9 @@ class InternalHelperController(Controller):
     )
     async def dialogue_changelog_speaker_collections(
         self,
+        request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         speaker: FromQuery[str],
-        channel: FromQuery[str] = "REL",
-        locale: FromQuery[str] = "CHS",
         kind: FromQuery[str | None] = None,
         family: FromQuery[str | None] = None,
         tag: FromQuery[str | None] = None,
@@ -1791,12 +2240,12 @@ class InternalHelperController(Controller):
         info = runtime.bundle_info
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel,
+            request.query_params.getall("channel", []),
             has_beta=info.has_beta_dialogue,
             has_rel=info.has_rel_dialogue,
             errors=errors,
         )
-        resolved_locale = parse_locale(locale, errors)
+        resolved_locale = parse_locale(request.query_params.get("locale"), errors)
         resolved_kind = parse_collection_kind(kind, errors)
         resolved_family = parse_quest_family(family, errors)
         resolved_tag: str | None = None
@@ -1856,26 +2305,28 @@ class InternalHelperController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         file: FromQuery[str],
-        channel: FromQuery[str] = "REL",
         v: FromQuery[str | None] = None,
     ) -> Response[bytes]:
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            request.query_params.getall("channel", []),
+            has_beta=runtime.bundle_info.has_beta,
+            errors=errors,
         )
-        cleaned_file = normalize_excel_name(file)
-        if not cleaned_file:
+        if not file.strip():
             errors.append("file must not be empty")
-        elif len(cleaned_file) > MAX_SEARCH_QUERY_CHARS:
+        elif len(file) > MAX_SEARCH_QUERY_CHARS:
             errors.append(f"file cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
         if errors:
             raise ValidationException(errors[0])
+        if not _is_strict_excel_filename(file):
+            raise NotFoundException(f"Excel file not found: {file}")
         want_gzip = _accepts_gzip(request)
-        key = _cache_key(runtime, "excel_raw_content", (cleaned_file, resolved_channel, want_gzip))
+        key = _cache_key(runtime, "excel_raw_content", (file, resolved_channel, want_gzip))
 
         def _load() -> tuple[bytes, bool]:
             _, raw_bytes = runtime.searcher.excel.get_raw_content(
-                cleaned_file,
+                file,
                 channel=resolved_channel,
             )
             return _maybe_gzip(raw_bytes, want_gzip=want_gzip)
@@ -1883,7 +2334,7 @@ class InternalHelperController(Controller):
         try:
             payload, is_gzipped = await runtime.cache.run_uncached(key, _load)
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            raise NotFoundException(_key_error_detail(exc)) from exc
         except ValueError as exc:
             raise ValidationException(str(exc)) from exc
         headers = _helper_headers(runtime, v)
@@ -1901,32 +2352,33 @@ class InternalHelperController(Controller):
         request: Request[object, object, State],
         runtime: NamedDependency[WebRuntime],
         file: FromQuery[str],
-        channel: FromQuery[str] = "REL",
-        locale: FromQuery[str] = "CHS",
         v: FromQuery[str | None] = None,
     ) -> Response[bytes]:
         errors: list[str] = []
         resolved_channel = parse_channel(
-            channel, has_beta=runtime.bundle_info.has_beta, errors=errors
+            request.query_params.getall("channel", []),
+            has_beta=runtime.bundle_info.has_beta,
+            errors=errors,
         )
-        resolved_locale = parse_locale(locale, errors)
-        cleaned_file = normalize_excel_name(file)
-        if not cleaned_file:
+        resolved_locale = parse_locale(request.query_params.get("locale"), errors)
+        if not file.strip():
             errors.append("file must not be empty")
-        elif len(cleaned_file) > MAX_SEARCH_QUERY_CHARS:
+        elif len(file) > MAX_SEARCH_QUERY_CHARS:
             errors.append(f"file cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
         if errors:
             raise ValidationException(errors[0])
+        if not _is_strict_excel_filename(file):
+            raise NotFoundException(f"Excel file not found: {file}")
         want_gzip = _accepts_gzip(request)
         key = _cache_key(
             runtime,
             "excel_annotations",
-            (cleaned_file, resolved_channel, resolved_locale, want_gzip),
+            (file, resolved_channel, resolved_locale, want_gzip),
         )
 
         def _load() -> tuple[bytes, bool]:
             norm_name, lines, keys, texts = runtime.searcher.excel.get_file_annotations(
-                cleaned_file,
+                file,
                 channel=resolved_channel,
                 locale=resolved_locale,
             )
@@ -1945,7 +2397,7 @@ class InternalHelperController(Controller):
         try:
             payload, is_gzipped = await runtime.cache.run_uncached(key, _load)
         except KeyError as exc:
-            raise NotFoundException(str(exc)) from exc
+            raise NotFoundException(_key_error_detail(exc)) from exc
         except ValueError as exc:
             raise ValidationException(str(exc)) from exc
         headers = _helper_headers(runtime, v)

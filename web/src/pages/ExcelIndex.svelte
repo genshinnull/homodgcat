@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowDown from "@lucide/svelte/icons/arrow-down";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
   import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
@@ -8,7 +8,7 @@
   import Table2 from "@lucide/svelte/icons/table-2";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type { ExcelFileSummary, ExcelIndexPageProps } from "@/generated/types";
   import {
@@ -549,7 +549,7 @@
               >
                 <td class="px-4 py-2.5">
                   <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <Link
+                    <AppLink
                       href={fileHref}
                       prefetch
                       class="group min-w-0 font-mono text-sm font-medium break-all focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -558,7 +558,7 @@
                       >{#if suffix}<span lang="en" class="font-normal text-muted-foreground"
                           >{suffix}</span
                         >{/if}
-                    </Link>
+                    </AppLink>
                     {#if isNewFile(file)}
                       <span
                         class="inline-flex shrink-0 items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px text-[10px] font-medium text-diff-add-foreground"
@@ -604,7 +604,7 @@
                   class="px-2.5 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums"
                 >
                   {#if file.diff !== null && file.diff !== undefined}
-                    <Link
+                    <AppLink
                       href={diffHref}
                       prefetch
                       class="inline-flex flex-wrap items-center justify-end gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -624,7 +624,7 @@
                           -{formatCount(file.diff.removed_records)}
                         </span>
                       {/if}
-                    </Link>
+                    </AppLink>
                   {:else}
                     <span class="text-muted-foreground">{t.excel.directory.noChangesDash}</span>
                   {/if}
@@ -633,7 +633,7 @@
                 <td class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
                   <div class="inline-flex items-center justify-end gap-1.5 text-xs">
                     {#if file.diff !== null && file.diff !== undefined}
-                      <Link
+                      <AppLink
                         href={diffHref}
                         prefetch
                         aria-label={`${t.excel.directory.openDiff} — ${file.filename}`}
@@ -642,9 +642,9 @@
                       >
                         <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
                         <span class="hidden sm:inline">{t.excel.directory.openDiff}</span>
-                      </Link>
+                      </AppLink>
                     {/if}
-                    <Link
+                    <AppLink
                       href={fileHref}
                       prefetch
                       aria-label={`${t.excel.directory.browseFile} — ${file.filename}`}
@@ -653,7 +653,7 @@
                     >
                       <Table2 class="size-3.5 shrink-0" aria-hidden="true" />
                       <span class="hidden sm:inline">{t.excel.directory.browseFile}</span>
-                    </Link>
+                    </AppLink>
                   </div>
                 </td>
               </tr>

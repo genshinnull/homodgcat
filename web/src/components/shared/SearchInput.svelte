@@ -6,11 +6,9 @@
   import { getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
-  interface Props {
+  interface BaseProps {
     value?: string;
     placeholder: string;
-    ariaLabel: string;
-    id?: string;
     name?: string;
     maxlength?: number;
     enterkeyhint?: HTMLInputAttributes["enterkeyhint"];
@@ -24,6 +22,12 @@
     onkeydown?: (event: KeyboardEvent & { currentTarget: HTMLInputElement }) => void;
     class?: string;
   }
+
+  type AccessibleNameProps =
+    | { ariaLabel: string; id?: string }
+    | { id: string; ariaLabel?: string };
+
+  type Props = BaseProps & AccessibleNameProps;
 
   let {
     value = $bindable(""),

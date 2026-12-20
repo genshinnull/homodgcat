@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import Blocks from "@lucide/svelte/icons/blocks";
   import FileClock from "@lucide/svelte/icons/file-clock";
@@ -10,7 +10,7 @@
   import TriangleAlert from "@lucide/svelte/icons/triangle-alert";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type { HomePageProps } from "@/generated/types";
@@ -263,32 +263,32 @@
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <span class="font-medium text-muted-foreground">{t.portal.quickJumpsLabel}</span>
 
-        <Link
+        <AppLink
           href={exactJumpUrl}
           prefetch
           class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-1 font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <Blocks class="size-3.5" aria-hidden="true" />
           <span>{t.portal.quickExact}</span>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={keyJumpUrl}
           prefetch
           class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-1 font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <Hash class="size-3.5" aria-hidden="true" />
           <span>{t.portal.quickKey}</span>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={browseJumpUrl}
           prefetch
           class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-1 font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <FileClock class="size-3.5" aria-hidden="true" />
           <span>{t.portal.quickBrowse}</span>
-        </Link>
+        </AppLink>
       </div>
     </section>
 
@@ -298,18 +298,18 @@
           {t.portal.patchSectionTitle}
         </h2>
 
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/changelog", channel, selectedLocale)}
           prefetch
           class="inline-flex items-center gap-1 text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           <span>{t.portal.openFullChangelog}</span>
           <ArrowRight class="size-4" aria-hidden="true" />
-        </Link>
+        </AppLink>
       </div>
 
       <div class="grid gap-4 md:grid-cols-3">
-        <Link
+        <AppLink
           href={excelChangelogUrl}
           prefetch
           class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -339,9 +339,9 @@
               })}
             </p>
           </div>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={textChangelogUrl}
           prefetch
           class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -389,9 +389,9 @@
               </div>
             {/if}
           </div>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={dialogueChangelogUrl}
           prefetch
           class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -441,7 +441,7 @@
               </p>
             </div>
           {/if}
-        </Link>
+        </AppLink>
       </div>
     </section>
 
@@ -451,7 +451,7 @@
       </h2>
 
       <div class="grid gap-4 md:grid-cols-3">
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/excel", channel, selectedLocale)}
           prefetch
           class="group flex flex-col justify-between gap-4 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -476,9 +476,9 @@
               aria-hidden="true"
             />
           </div>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/text", channel, selectedLocale)}
           prefetch
           class="group flex flex-col justify-between gap-4 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -503,9 +503,9 @@
               aria-hidden="true"
             />
           </div>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={dialogueBrowseUrl}
           prefetch
           class="group flex flex-col justify-between gap-4 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -530,7 +530,7 @@
               aria-hidden="true"
             />
           </div>
-        </Link>
+        </AppLink>
       </div>
     </section>
   </div>

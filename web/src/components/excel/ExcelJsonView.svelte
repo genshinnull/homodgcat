@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import ArrowDown from "@lucide/svelte/icons/arrow-down";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
   import CircleX from "@lucide/svelte/icons/circle-x";
@@ -15,6 +14,7 @@
   import { onDestroy, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
+  import { AppLink } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import { Input } from "@/components/ui/input";
   import type { ExcelFileMeta, ExcelFileQueryState } from "@/generated/types";
@@ -1597,14 +1597,14 @@
               {formatMessage(t.excel.file.jumpedToLine, { line: formatCount(highlightLine) })}
             </span>
             {#if !expandedMode}
-              <Link
+              <AppLink
                 href={buildRecordViewLineHref(highlightLine)}
                 prefetch
                 class="inline-flex items-center gap-1 font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               >
                 <LayoutList class="size-3.5" aria-hidden="true" />
                 <span>{t.excel.file.jsonOpenRecordView}</span>
-              </Link>
+              </AppLink>
             {/if}
           {/if}
         </div>

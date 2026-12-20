@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 
 import msgspec
 
@@ -44,6 +44,7 @@ from homodgcat.web.models import (
     ExcelFileQueryState,
     ExcelIndexQueryState,
     ExcelViewMode,
+    PageNotFoundError,
     SearchInputMode,
     TextSearchQueryState,
 )
@@ -59,6 +60,7 @@ DEFAULT_KEY_LIMIT = 5
 MAX_EXACT_JSON_CHARS = 16_384
 _MAX_EXACT_AST_NODES = MAX_EXACT_TERMS * 4
 _MAX_SQLITE_INT = (1 << 63) - 1
+_MAX_REQUESTED_CHANNEL_CHARS = 64
 
 _TRUE_TOKENS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _FALSE_TOKENS: frozenset[str] = frozenset({"0", "false", "no", "off", ""})
@@ -183,7 +185,7 @@ def _split_tokens(params: dict[str, list[str]], key: str) -> list[str]:
     return out
 
 
-def _parse_bool(raw: str | None, name: str, errors: list[str]) -> bool:
+def _parse_bool(raw: str | None, name: str, errors: list[str] | None = None) -> bool:
     if raw is None:
         return False
     norm = raw.strip().lower()
@@ -191,14 +193,15 @@ def _parse_bool(raw: str | None, name: str, errors: list[str]) -> bool:
         return True
     if norm in _FALSE_TOKENS:
         return False
-    errors.append(f"Invalid boolean value for {name}: {raw!r}")
+    if errors is not None:
+        errors.append(f"Invalid boolean value for {name}: {raw!r}")
     return False
 
 
 def _parse_optional_int(
     raw: str | None,
     name: str,
-    errors: list[str],
+    errors: list[str] | None = None,
     *,
     minimum: int | None = None,
     maximum: int | None = None,
@@ -208,46 +211,107 @@ def _parse_optional_int(
     try:
         value = int(raw.strip())
     except ValueError:
-        errors.append(f"Invalid integer for {name}: {raw!r}")
+        if errors is not None:
+            errors.append(f"Invalid integer for {name}: {raw!r}")
         return None
     if minimum is not None and value < minimum:
-        errors.append(f"{name} must be >= {minimum}")
+        if errors is not None:
+            errors.append(f"{name} must be >= {minimum}")
         return None
     if maximum is not None and value > maximum:
-        errors.append(f"{name} must be <= {maximum}")
+        if errors is not None:
+            errors.append(f"{name} must be <= {maximum}")
         return None
     return value
 
 
 def parse_channel(
-    raw: str | None,
+    raw: str | Sequence[str] | None,
     *,
     has_beta: bool,
     has_rel: bool = True,
     errors: list[str] | None = None,
 ) -> Channel:
     fallback: Channel = "REL" if has_rel else ("BETA" if has_beta else "REL")
-    if raw is None or not raw.strip():
-        return fallback
-    norm = raw.strip().upper()
-    if norm == "REL":
-        if has_rel:
-            return "REL"
+    values: Sequence[str] = () if raw is None else (raw,) if isinstance(raw, str) else raw
+    resolved: Channel | None = None
+    initial_error_count = len(errors) if errors is not None else 0
+    for item in values:
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        norm = cleaned.upper()
+        if norm == "REL":
+            if has_rel:
+                if resolved is None:
+                    resolved = "REL"
+            elif errors is not None:
+                errors.append("REL channel is not available in this context")
+            continue
+        if norm == "BETA":
+            if has_beta:
+                if resolved is None:
+                    resolved = "BETA"
+            elif errors is not None:
+                errors.append("BETA channel is not available in this bundle")
+            continue
         if errors is not None:
-            errors.append("REL channel is not available in this context")
-        return fallback
-    if norm == "BETA":
-        if has_beta:
-            return "BETA"
-        if errors is not None:
-            errors.append("BETA channel is not available in this bundle")
-        return fallback
-    if errors is not None:
-        errors.append(f"Invalid channel: {raw!r}")
+            errors.append(f"Invalid channel: {item!r}")
+    if resolved is not None:
+        return resolved
+    if errors is not None and len(errors) == initial_error_count and not has_rel:
+        errors.append("REL channel is not available in this context")
     return fallback
 
 
-def parse_locale(raw: str | None, errors: list[str]) -> Locale:
+def parse_page_channel(
+    raw: str | Sequence[str] | None,
+    *,
+    has_beta: bool,
+    has_rel: bool = True,
+) -> Channel:
+    fallback: Channel = "REL" if has_rel else ("BETA" if has_beta else "REL")
+    values: Sequence[str] = () if raw is None else (raw,) if isinstance(raw, str) else raw
+    resolved: Channel | None = None
+    for item in values:
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        norm = cleaned.upper()
+        if norm == "REL":
+            if resolved is None:
+                resolved = "REL" if has_rel else fallback
+            continue
+        if norm == "BETA":
+            if resolved is None:
+                resolved = "BETA" if has_beta else fallback
+            continue
+        shown = (
+            cleaned
+            if len(cleaned) <= _MAX_REQUESTED_CHANNEL_CHARS
+            else f"{cleaned[:_MAX_REQUESTED_CHANNEL_CHARS]}…"
+        )
+        raise PageNotFoundError(
+            f"Channel not found: {shown}",
+            reason="channel",
+            requested_channel=shown,
+            channel=fallback,
+        )
+    return fallback if resolved is None else resolved
+
+
+def parse_optional_locale(raw: str | None) -> Locale | None:
+    if raw is None or not raw.strip():
+        return None
+    norm = raw.strip().upper()
+    if norm == "CHS":
+        return "CHS"
+    if norm == "EN":
+        return "EN"
+    return None
+
+
+def parse_locale(raw: str | None, errors: list[str] | None = None) -> Locale:
     if raw is None or not raw.strip():
         return "CHS"
     norm = raw.strip().upper()
@@ -255,14 +319,15 @@ def parse_locale(raw: str | None, errors: list[str]) -> Locale:
         return "CHS"
     if norm == "EN":
         return "EN"
-    errors.append(f"Invalid locale: {raw!r}")
+    if errors is not None:
+        errors.append(f"Invalid locale: {raw!r}")
     return "CHS"
 
 
 def parse_secondary_locale(
     raw: str | None,
     primary: Locale,
-    errors: list[str],
+    errors: list[str] | None = None,
 ) -> Locale | None:
     if raw is None:
         return None
@@ -275,10 +340,12 @@ def parse_secondary_locale(
     if upper in {"CHS", "EN"}:
         sec: Locale = "CHS" if upper == "CHS" else "EN"
         if sec == primary:
-            errors.append(f"Secondary locale must differ from primary locale ({primary})")
+            if errors is not None:
+                errors.append(f"Secondary locale must differ from primary locale ({primary})")
             return None
         return sec
-    errors.append(f"Invalid secondary locale: {raw!r}")
+    if errors is not None:
+        errors.append(f"Invalid secondary locale: {raw!r}")
     return None
 
 
@@ -341,23 +408,29 @@ def _decode_exact_expr(raw: str | None, errors: list[str]) -> ExactExpr | None:
     return expr
 
 
-def _parse_text_sources(params: dict[str, list[str]], errors: list[str]) -> list[TextSource]:
+def _parse_text_sources(
+    params: dict[str, list[str]], errors: list[str] | None = None
+) -> list[TextSource]:
     out: list[TextSource] = []
     for token in _split_tokens(params, "sources"):
         resolved = _TEXT_SOURCE_LOOKUP.get(token.lower())
         if resolved is None:
-            errors.append(f"Invalid text source: {token!r}")
+            if errors is not None:
+                errors.append(f"Invalid text source: {token!r}")
         elif resolved not in out:
             out.append(resolved)
     return out
 
 
-def _parse_ref_kinds(params: dict[str, list[str]], errors: list[str]) -> list[RefKind]:
+def _parse_ref_kinds(
+    params: dict[str, list[str]], errors: list[str] | None = None
+) -> list[RefKind]:
     out: list[RefKind] = []
     for token in _split_tokens(params, "refs"):
         resolved = _REF_KIND_LOOKUP.get(token.lower())
         if resolved is None:
-            errors.append(f"Invalid reference kind: {token!r}")
+            if errors is not None:
+                errors.append(f"Invalid reference kind: {token!r}")
         elif resolved not in out:
             out.append(resolved)
     return out
@@ -373,7 +446,7 @@ def _parse_optional_str(raw: str | None) -> str | None:
 def _parse_bounded_str(
     raw: str | None,
     name: str,
-    errors: list[str],
+    errors: list[str] | None = None,
     *,
     max_length: int = MAX_SEARCH_QUERY_CHARS,
 ) -> str | None:
@@ -381,7 +454,8 @@ def _parse_bounded_str(
     if cleaned is None:
         return None
     if len(cleaned) > max_length:
-        errors.append(f"{name} cannot exceed {max_length} characters")
+        if errors is not None:
+            errors.append(f"{name} cannot exceed {max_length} characters")
         return None
     return cleaned
 
@@ -398,62 +472,41 @@ def decode_text_search(
     params = _collect_params(raw)
     errors: list[str] = []
 
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, errors=errors)
-    locale = parse_locale(_first_param(params, "locale"), errors)
-    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale, errors)
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta)
+    locale = parse_locale(_first_param(params, "locale"))
+    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale)
 
     raw_mode = (_first_param(params, "mode") or "fuzzy").strip().lower()
     mode: SearchInputMode = "fuzzy"
-    if raw_mode == "fuzzy":
-        mode = "fuzzy"
-    elif raw_mode == "exact":
+    if raw_mode == "exact":
         mode = "exact"
     elif raw_mode == "key":
         if changelog_mode:
             errors.append("Key lookup is not available in Changelog view")
         else:
             mode = "key"
-    else:
-        errors.append(f"Invalid search mode: {raw_mode!r}")
 
     q_raw = _first_param(params, "q") or ""
     raw_op = (_first_param(params, "op") or "and").strip().lower()
-    operator: QueryOperator = "and"
-    if raw_op == "and":
-        operator = "and"
-    elif raw_op == "or":
-        operator = "or"
-    else:
-        errors.append(f"Invalid fuzzy operator: {raw_op!r}")
+    operator: QueryOperator = "or" if raw_op == "or" else "and"
 
     exact_expr = _decode_exact_expr(_first_param(params, "exact"), errors)
-    case_sensitive = _parse_bool(_first_param(params, "cs"), "cs", errors)
+    case_sensitive = _parse_bool(_first_param(params, "cs"), "cs")
     key_raw = (_first_param(params, "key") or "").strip()
 
     include_history = (
-        False if changelog_mode else _parse_bool(_first_param(params, "history"), "history", errors)
+        False if changelog_mode else _parse_bool(_first_param(params, "history"), "history")
     )
     changelog: ChangelogFilter | None = None
     if changelog_mode:
         raw_change = (_first_param(params, "change") or "all").strip().lower()
-        resolved_change = _CHANGELOG_LOOKUP.get(raw_change)
-        if resolved_change is None:
-            errors.append(f"Invalid changelog filter: {raw_change!r}")
-            changelog = "all"
-        else:
-            changelog = resolved_change
+        changelog = _CHANGELOG_LOOKUP.get(raw_change, "all")
 
-    text_sources = _parse_text_sources(params, errors)
-    ref_kinds = _parse_ref_kinds(params, errors)
+    text_sources = _parse_text_sources(params)
+    ref_kinds = _parse_ref_kinds(params)
 
     raw_fs_kind = (_first_param(params, "fs_kind") or "value").strip().lower()
-    first_seen_kind: FirstSeenKind = "value"
-    if raw_fs_kind == "value":
-        first_seen_kind = "value"
-    elif raw_fs_kind == "pair":
-        first_seen_kind = "pair"
-    else:
-        errors.append(f"Invalid first-seen kind: {raw_fs_kind!r}")
+    first_seen_kind: FirstSeenKind = "pair" if raw_fs_kind == "pair" else "value"
 
     first_seen_min = _parse_optional_str(_first_param(params, "fs_min"))
     first_seen_max = _parse_optional_str(_first_param(params, "fs_max"))
@@ -484,13 +537,7 @@ def decode_text_search(
     excel_filename = _parse_bounded_str(_first_param(params, "excel"), "excel", errors)
 
     raw_sort = _parse_optional_str(_first_param(params, "sort"))
-    sort: SearchSort | None = None
-    if raw_sort is not None:
-        resolved_sort = _SORT_LOOKUP.get(raw_sort.lower())
-        if resolved_sort is None:
-            errors.append(f"Invalid sort option: {raw_sort!r}")
-        else:
-            sort = resolved_sort
+    sort: SearchSort | None = _SORT_LOOKUP.get(raw_sort.lower()) if raw_sort is not None else None
 
     max_limit = limits.max_search_limit if limits.max_search_limit is not None else 100
     parsed_limit = _parse_optional_int(
@@ -642,7 +689,7 @@ def decode_doc_keys_request(
     if doc_id is None:
         raise ValueError(errors[0] if errors else "doc_id is required")
 
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, errors=errors)
+    channel = parse_channel(params.get("channel"), has_beta=has_beta, errors=errors)
     raw_locale = _first_param(params, "locale")
     locale: Locale | None = parse_locale(raw_locale, errors) if raw_locale is not None else None
     secondary_locale: Locale | None = None
@@ -783,15 +830,14 @@ def decode_dialogue_index(
     has_rel: bool = True,
 ) -> DialogueIndexQueryState:
     params = _collect_params(raw)
-    errors: list[str] = []
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, has_rel=has_rel)
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta, has_rel=has_rel)
     raw_tab = (_first_param(params, "tab") or "chapters").strip().lower()
     tab: DialogueTab = _DIALOGUE_TAB_LOOKUP.get(raw_tab, "chapters")
-    locale = parse_locale(_first_param(params, "locale"), errors)
+    locale = parse_locale(_first_param(params, "locale"))
     quest_family = parse_quest_family(_first_param(params, "family"))
-    chapter_style = _parse_bounded_str(_first_param(params, "style"), "style", errors)
-    arc = _parse_bounded_str(_first_param(params, "arc"), "arc", errors)
-    q = _parse_bounded_str(_first_param(params, "q"), "q", errors) or ""
+    chapter_style = _parse_bounded_str(_first_param(params, "style"), "style")
+    arc = _parse_bounded_str(_first_param(params, "arc"), "arc")
+    q = _parse_bounded_str(_first_param(params, "q"), "q") or ""
     raw_change = (_first_param(params, "change") or "all").strip().lower()
     change: DialogueChangeFilter = _DIALOGUE_CHANGE_FILTER_LOOKUP.get(raw_change, "all")
     max_limit = (
@@ -800,12 +846,12 @@ def decode_dialogue_index(
         else DEFAULT_DIALOGUE_PAGE_SIZE
     )
     parsed_limit = _parse_optional_int(
-        _first_param(params, "limit"), "limit", errors, minimum=1, maximum=max_limit
+        _first_param(params, "limit"), "limit", minimum=1, maximum=max_limit
     )
     limit = min(DEFAULT_DIALOGUE_PAGE_SIZE, max_limit) if parsed_limit is None else parsed_limit
     max_page = (_MAX_SQLITE_INT // limit) + 1
     parsed_page = _parse_optional_int(
-        _first_param(params, "page"), "page", errors, minimum=1, maximum=max_page
+        _first_param(params, "page"), "page", minimum=1, maximum=max_page
     )
     page = 1 if parsed_page is None else parsed_page
     return DialogueIndexQueryState(
@@ -831,22 +877,22 @@ def decode_dialogue_collection(
 ) -> tuple[DialogueCollectionQueryState, str | None]:
     params = _collect_params(raw)
     errors: list[str] = []
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, has_rel=has_rel)
-    locale = parse_locale(_first_param(params, "locale"), errors)
-    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale, errors)
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta, has_rel=has_rel)
+    locale = parse_locale(_first_param(params, "locale"))
+    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale)
     raw_view = (_first_param(params, "view") or "conversations").strip().lower()
     view: DialogueCollectionView = _DIALOGUE_COLLECTION_VIEW_LOOKUP.get(raw_view, "conversations")
-    changes = _parse_bool(_first_param(params, "changes"), "changes", errors)
+    changes = _parse_bool(_first_param(params, "changes"), "changes")
     speaker = _parse_bounded_str(_first_param(params, "speaker"), "speaker", errors)
     conv = _parse_bounded_str(_first_param(params, "conv"), "conv", errors)
     node = _parse_optional_int(
-        _first_param(params, "node"), "node", errors, minimum=0, maximum=_MAX_SQLITE_INT
+        _first_param(params, "node"), "node", minimum=0, maximum=_MAX_SQLITE_INT
     )
     max_radius = (
         limits.max_pool_radius if limits.max_pool_radius is not None else DEFAULT_POOL_RADIUS
     )
     parsed_radius = _parse_optional_int(
-        _first_param(params, "radius"), "radius", errors, minimum=0, maximum=max_radius
+        _first_param(params, "radius"), "radius", minimum=0, maximum=max_radius
     )
     radius = min(DEFAULT_POOL_RADIUS, max_radius) if parsed_radius is None else parsed_radius
     max_limit = (
@@ -855,12 +901,12 @@ def decode_dialogue_collection(
         else DEFAULT_DIALOGUE_PAGE_SIZE
     )
     parsed_limit = _parse_optional_int(
-        _first_param(params, "limit"), "limit", errors, minimum=1, maximum=max_limit
+        _first_param(params, "limit"), "limit", minimum=1, maximum=max_limit
     )
     limit = min(DEFAULT_DIALOGUE_PAGE_SIZE, max_limit) if parsed_limit is None else parsed_limit
     max_page = (_MAX_SQLITE_INT // limit) + 1
     parsed_page = _parse_optional_int(
-        _first_param(params, "page"), "page", errors, minimum=1, maximum=max_page
+        _first_param(params, "page"), "page", minimum=1, maximum=max_page
     )
     page = 1 if parsed_page is None else parsed_page
     state = DialogueCollectionQueryState(
@@ -886,14 +932,13 @@ def decode_dialogue_changelog(
     has_rel: bool = True,
 ) -> DialogueChangelogQueryState:
     params = _collect_params(raw)
-    errors: list[str] = []
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, has_rel=has_rel)
-    locale = parse_locale(_first_param(params, "locale"), errors)
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta, has_rel=has_rel)
+    locale = parse_locale(_first_param(params, "locale"))
     raw_view = (_first_param(params, "view") or "collections").strip().lower()
     view: DialogueChangelogSubView = _DIALOGUE_CL_VIEW_LOOKUP.get(raw_view, "collections")
     kind = parse_collection_kind(_first_param(params, "kind"))
     quest_family = parse_quest_family(_first_param(params, "family"))
-    quest_tag = _parse_bounded_str(_first_param(params, "tag"), "tag", errors)
+    quest_tag = _parse_bounded_str(_first_param(params, "tag"), "tag")
     if kind is not None and kind != "quest":
         quest_family = None
         quest_tag = None
@@ -916,10 +961,9 @@ def decode_excel_index(
     has_beta: bool,
 ) -> ExcelIndexQueryState:
     params = _collect_params(raw)
-    errors: list[str] = []
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, errors=errors)
-    locale = parse_locale(_first_param(params, "locale"), errors)
-    q = _parse_bounded_str(_first_param(params, "q"), "q", errors) or ""
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta)
+    locale = parse_locale(_first_param(params, "locale"))
+    q = _parse_bounded_str(_first_param(params, "q"), "q") or ""
     return ExcelIndexQueryState(
         channel=channel,
         locale=locale,
@@ -934,13 +978,11 @@ def decode_excel_file(
 ) -> tuple[ExcelFileQueryState, str | None]:
     params = _collect_params(raw)
     errors: list[str] = []
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, errors=errors)
-    locale = parse_locale(_first_param(params, "locale"), errors)
-    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale, errors)
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta)
+    locale = parse_locale(_first_param(params, "locale"))
+    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale)
     raw_view = (_first_param(params, "view") or "records").strip().lower()
     view: ExcelViewMode = _EXCEL_VIEW_LOOKUP.get(raw_view, "records")
-    if raw_view not in _EXCEL_VIEW_LOOKUP:
-        errors.append(f"Invalid Excel view: {raw_view!r}")
     raw_q = _first_param(params, "q")
     if view == "json":
         if raw_q is None:
@@ -952,24 +994,29 @@ def decode_excel_file(
             q = raw_q
     else:
         q = _parse_bounded_str(raw_q, "q", errors) or ""
-    cs = _parse_bool(_first_param(params, "cs"), "cs", errors)
-    regex = _parse_bool(_first_param(params, "regex"), "regex", errors)
+    cs = _parse_bool(_first_param(params, "cs"), "cs")
+    regex = _parse_bool(_first_param(params, "regex"), "regex")
     line = _parse_optional_int(
-        _first_param(params, "line"), "line", errors, minimum=1, maximum=_MAX_SQLITE_INT
+        _first_param(params, "line"), "line", minimum=1, maximum=_MAX_SQLITE_INT
     )
     raw_record = _parse_bounded_str(_first_param(params, "record"), "record", errors)
-    record = raw_record.removeprefix("#").strip() or None if raw_record is not None else None
+    record: str | None = None
+    if raw_record is not None:
+        stripped_record = raw_record.removeprefix("#").strip()
+        if stripped_record.startswith("#"):
+            errors.append(f"Invalid record ID: {raw_record!r}")
+        elif stripped_record:
+            record = stripped_record
     parsed_limit = _parse_optional_int(
         _first_param(params, "limit"),
         "limit",
-        errors,
         minimum=1,
         maximum=MAX_EXCEL_RECORDS_PAGE_SIZE,
     )
     limit = DEFAULT_EXCEL_RECORDS_PAGE_SIZE if parsed_limit is None else parsed_limit
     max_page = (_MAX_SQLITE_INT // limit) + 1
     parsed_page = _parse_optional_int(
-        _first_param(params, "page"), "page", errors, minimum=1, maximum=max_page
+        _first_param(params, "page"), "page", minimum=1, maximum=max_page
     )
     page = 1 if parsed_page is None else parsed_page
     state = ExcelFileQueryState(
@@ -995,30 +1042,25 @@ def decode_excel_diff(
 ) -> tuple[ExcelDiffQueryState, str | None]:
     params = _collect_params(raw)
     errors: list[str] = []
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, errors=errors)
-    locale = parse_locale(_first_param(params, "locale"), errors)
-    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale, errors)
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta)
+    locale = parse_locale(_first_param(params, "locale"))
+    secondary_locale = parse_secondary_locale(_first_param(params, "secondary"), locale)
     raw_kind = _parse_optional_str(_first_param(params, "kind"))
-    kind: ExcelChangeKind | None = None
-    if raw_kind is not None:
-        resolved_kind = _EXCEL_CHANGE_KIND_LOOKUP.get(raw_kind.lower())
-        if resolved_kind is None:
-            errors.append(f"Invalid change kind: {raw_kind!r}")
-        else:
-            kind = resolved_kind
+    kind: ExcelChangeKind | None = (
+        _EXCEL_CHANGE_KIND_LOOKUP.get(raw_kind.lower()) if raw_kind is not None else None
+    )
     field = _parse_bounded_str(_first_param(params, "field"), "field", errors)
     q = _parse_bounded_str(_first_param(params, "q"), "q", errors) or ""
     parsed_limit = _parse_optional_int(
         _first_param(params, "limit"),
         "limit",
-        errors,
         minimum=1,
         maximum=MAX_EXCEL_DIFF_PAGE_SIZE,
     )
     limit = DEFAULT_EXCEL_DIFF_PAGE_SIZE if parsed_limit is None else parsed_limit
     max_page = (_MAX_SQLITE_INT // limit) + 1
     parsed_page = _parse_optional_int(
-        _first_param(params, "page"), "page", errors, minimum=1, maximum=max_page
+        _first_param(params, "page"), "page", minimum=1, maximum=max_page
     )
     page = 1 if parsed_page is None else parsed_page
     state = ExcelDiffQueryState(
@@ -1040,7 +1082,6 @@ def decode_excel_changelog(
     has_beta: bool,
 ) -> ExcelChangelogQueryState:
     params = _collect_params(raw)
-    errors: list[str] = []
-    channel = parse_channel(_first_param(params, "channel"), has_beta=has_beta, errors=errors)
-    locale = parse_locale(_first_param(params, "locale"), errors)
+    channel = parse_page_channel(params.get("channel"), has_beta=has_beta)
+    locale = parse_locale(_first_param(params, "locale"))
     return ExcelChangelogQueryState(channel=channel, locale=locale)

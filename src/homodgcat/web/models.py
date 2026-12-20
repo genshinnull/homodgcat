@@ -5,6 +5,7 @@ from typing import Literal
 import msgspec
 from litestar import Request
 from litestar.datastructures import State
+from litestar.exceptions import NotFoundException
 
 from homodgcat.bundle.models import (
     DEFAULT_BUNDLE_URL,
@@ -75,12 +76,25 @@ type DialogueTab = Literal["chapters", "quests", "tags", "events", "anecdotes", 
 type DialogueChangelogSubView = Literal["collections", "speakers"]
 type DialogueCollectionView = Literal["conversations", "redacted"]
 type ExcelViewMode = Literal["records", "json"]
+type NotFoundReason = Literal[
+    "page",
+    "channel",
+    "excel_file",
+    "excel_diff",
+    "dialogue_chapter",
+    "dialogue_activity",
+    "dialogue_tag",
+    "dialogue_collection",
+    "dialogue_conversation",
+]
+type NotFoundSection = Literal["excel", "text", "dialogue", "changelog"]
 
 
 class PageMeta(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     title: str
     description: str
     og_type: str = "website"
+    not_found: bool = False
 
 
 class BundleInfo(msgspec.Struct, frozen=True, kw_only=True):
@@ -632,6 +646,46 @@ class ExcelDiffPageProps(msgspec.Struct, frozen=True, kw_only=True):
     error: str | None
 
 
+class NotFoundChannelMatch(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+    channel: Channel
+    version: str | None
+    url: str
+    is_diff: bool
+
+
+class NotFoundPageProps(msgspec.Struct, frozen=True, kw_only=True):
+    bundle: BundleInfo
+    supported_locales: list[Locale]
+    versions: list[VersionOption]
+    channel: Channel
+    locale: Locale | None
+    reason: NotFoundReason
+    requested_path: str
+    resource_id: str | None
+    requested_channel: str | None
+    section: NotFoundSection | None
+    other_channel_match: NotFoundChannelMatch | None
+
+
+class PageNotFoundError(NotFoundException):
+    def __init__(
+        self,
+        detail: str,
+        *,
+        reason: NotFoundReason = "page",
+        resource_id: str | None = None,
+        requested_channel: str | None = None,
+        channel: Channel | None = None,
+        other_channel_match: NotFoundChannelMatch | None = None,
+    ) -> None:
+        super().__init__(detail=detail)
+        self.reason: NotFoundReason = reason
+        self.resource_id: str | None = resource_id
+        self.requested_channel: str | None = requested_channel
+        self.channel: Channel | None = channel
+        self.other_channel_match: NotFoundChannelMatch | None = other_channel_match
+
+
 WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     ArchiveStats,
     BundleInfo,
@@ -661,6 +715,8 @@ WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     ExcelIndexQueryState,
     HomePageProps,
     KeyHistoryResponse,
+    NotFoundChannelMatch,
+    NotFoundPageProps,
     PatchSummary,
     SpeakerAutocompleteResponse,
     TextSearchPageProps,
@@ -675,5 +731,11 @@ def set_page_meta(
     title: str,
     description: str = DEFAULT_SITE_DESCRIPTION,
     og_type: str = "website",
+    not_found: bool = False,
 ) -> None:
-    request.state.page_meta = PageMeta(title=title, description=description, og_type=og_type)
+    request.state.page_meta = PageMeta(
+        title=title,
+        description=description,
+        og_type=og_type,
+        not_found=not_found,
+    )

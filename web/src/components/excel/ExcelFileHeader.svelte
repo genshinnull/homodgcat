@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Braces from "@lucide/svelte/icons/braces";
   import Check from "@lucide/svelte/icons/check";
@@ -11,7 +11,7 @@
   import { onDestroy } from "svelte";
 
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
-  import { LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
   import type { ExcelDiffCounts, ExcelFileAutocompleteResponse } from "@/generated/types";
   import { formatByteSize, splitExcelFilename } from "@/lib/excel-format.ts";
   import { buildExcelDiffUrl, buildExcelFileUrl, buildExcelIndexUrl } from "@/lib/excel-url.ts";
@@ -164,13 +164,13 @@
       aria-label={t.excel.file.breadcrumbAriaLabel}
       class="flex flex-wrap items-center gap-1 text-xs"
     >
-      <Link
+      <AppLink
         href={directoryHref}
         prefetch
         class="font-medium text-muted-foreground transition-colors hover:text-primary focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
       >
         {t.excel.file.breadcrumbRoot}
-      </Link>
+      </AppLink>
       <ChevronRight class="size-3.5 text-muted-foreground" aria-hidden="true" />
       <span lang="en" class="font-mono font-medium text-foreground">{filename}</span>
     </nav>
@@ -255,7 +255,7 @@
         onclick={onSecondaryToggle}
       />
 
-      <Link
+      <AppLink
         href={searchInTextHref}
         prefetch
         class="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -263,7 +263,7 @@
         <Search class="size-3.5" aria-hidden="true" />
         <span>{t.excel.file.searchInTextSlice}</span>
         <ArrowUpRight class="size-3.5 text-muted-foreground" aria-hidden="true" />
-      </Link>
+      </AppLink>
     </div>
   </div>
 
@@ -271,7 +271,7 @@
     aria-label={t.excel.file.tabsAriaLabel}
     class="-mb-px flex items-center gap-1 overflow-x-auto"
   >
-    <Link
+    <AppLink
       href={recordsHref}
       prefetch
       aria-current={activeTab === "records" ? "page" : undefined}
@@ -284,9 +284,9 @@
     >
       <LayoutList class="size-4" aria-hidden="true" />
       <span>{t.excel.file.tabRecords}</span>
-    </Link>
+    </AppLink>
 
-    <Link
+    <AppLink
       href={jsonHref}
       prefetch
       aria-current={activeTab === "json" ? "page" : undefined}
@@ -299,10 +299,10 @@
     >
       <Braces class="size-4" aria-hidden="true" />
       <span>{t.excel.file.tabJson}</span>
-    </Link>
+    </AppLink>
 
     {#if diffCounts !== null || activeTab === "diff"}
-      <Link
+      <AppLink
         href={diffHref}
         prefetch
         aria-current={activeTab === "diff" ? "page" : undefined}
@@ -332,7 +332,7 @@
             {/if}
           </span>
         {/if}
-      </Link>
+      </AppLink>
     {/if}
   </nav>
 </header>

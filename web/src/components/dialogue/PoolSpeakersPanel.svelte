@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
@@ -8,7 +7,7 @@
   import X from "@lucide/svelte/icons/x";
   import type { Attachment } from "svelte/attachments";
 
-  import { SearchInput } from "@/components/shared";
+  import { AppLink, SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type { CollectionSpeakerBreakdown, CollectionSpeakersResponse } from "@/generated/types";
   import { matchesSpeakerQuery } from "@/lib/dialogue-script.ts";
@@ -238,7 +237,7 @@
           {@const overrides = sp.override_variants ?? []}
           {@const titles = sp.title_variants ?? []}
           <li>
-            <Link
+            <AppLink
               href={buildSpeakerSearchHref(sp.name)}
               title={t.dialogue.reader.poolSpeakersOpenSearch}
               class="group flex flex-col gap-0.5 rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors hover:border-border-subtle hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
@@ -273,7 +272,7 @@
                   {/each}
                 </div>
               {/if}
-            </Link>
+            </AppLink>
           </li>
         {/each}
       </ul>

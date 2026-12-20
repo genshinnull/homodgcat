@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Link, router } from "@inertiajs/svelte";
+  import { router } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import Calendar from "@lucide/svelte/icons/calendar";
@@ -10,7 +10,7 @@
   import Users from "@lucide/svelte/icons/users";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { LocaleSwitcher, SearchInput } from "@/components/shared";
+  import { AppLink, LocaleSwitcher, SearchInput } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type { DialogueChapterPageProps } from "@/generated/types";
@@ -110,14 +110,14 @@
         aria-label={t.dialogue.breadcrumbAriaLabel}
         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
       >
-        <Link
+        <AppLink
           href={buildDialogueIndexUrl({ channel, tab: "chapters", locale })}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}
-        </Link>
+        </AppLink>
         <ChevronRight class="size-3.5" aria-hidden="true" />
-        <Link
+        <AppLink
           href={buildDialogueIndexUrl({
             channel,
             tab: "chapters",
@@ -127,7 +127,7 @@
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >
           {getQuestFamilyLabel(ch.quest_family, t)}
-        </Link>
+        </AppLink>
       </nav>
 
       <div class="flex flex-wrap items-start justify-between gap-3">
@@ -188,13 +188,13 @@
         <div class="flex flex-wrap items-center gap-2">
           <LocaleSwitcher locales={supported_locales} value={locale} onSelect={switchLocale} />
 
-          <Link
+          <AppLink
             href={chapterSearchUrl}
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
           >
             <Search class="size-3.5" aria-hidden="true" />
             <span>{t.dialogue.chapterPage.searchInChapter}</span>
-          </Link>
+          </AppLink>
         </div>
       </div>
 
@@ -204,7 +204,7 @@
             {t.dialogue.chapterPage.linkedActivities}{uiLang === "zh-Hans" ? "：" : ":"}
           </span>
           {#each activities as act (act.activity_id)}
-            <Link
+            <AppLink
               href={buildDialogueActivityUrl(act.activity_id, locale, channel)}
               class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
             >
@@ -213,7 +213,7 @@
                 {act.title ||
                   formatMessage(t.dialogue.browse.untitledActivity, { id: act.activity_id })}
               </span>
-            </Link>
+            </AppLink>
           {/each}
         </div>
       {/if}
@@ -240,12 +240,12 @@
               <div class="flex min-w-0 flex-col gap-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="font-mono text-xs text-muted-foreground">{idx + 1}.</span>
-                  <Link
+                  <AppLink
                     href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                     class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                   >
                     <span lang={q.title ? dataLang : undefined}>{questTitle}</span>
-                  </Link>
+                  </AppLink>
                   <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                     {q.collection_id}
                   </code>
@@ -257,14 +257,14 @@
                 {/if}
                 {#if q.quest_tag}
                   <div>
-                    <Link
+                    <AppLink
                       href={buildDialogueTagUrl(q.quest_tag, locale, channel)}
                       class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                     >
                       <Tag class="size-3" aria-hidden="true" />
                       <span>{getQuestTagLabel(q.quest_tag, t)}</span>
                       <span lang="en" class="font-mono text-[10px] opacity-75">{q.quest_tag}</span>
-                    </Link>
+                    </AppLink>
                   </div>
                 {/if}
               </div>
@@ -298,7 +298,7 @@
                     })}
                   </span>
                 {/if}
-                <Link
+                <AppLink
                   href={buildDialogueCollectionUrl(q.collection_id, { channel, locale })}
                   title={`${t.changelog.dialogue.openReader} — ${questTitle}`}
                   aria-label={`${t.changelog.dialogue.openReader}: ${questTitle}`}
@@ -306,7 +306,7 @@
                 >
                   <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
                   <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
-                </Link>
+                </AppLink>
               </div>
             </div>
           {/each}
@@ -370,7 +370,7 @@
                 {@const overrides = sp.override_variants ?? []}
                 {@const titles = sp.title_variants ?? []}
                 <li>
-                  <Link
+                  <AppLink
                     href={buildTextSearchUrl(
                       createDefaultSearchState({
                         channel,
@@ -411,7 +411,7 @@
                         {/each}
                       </div>
                     {/if}
-                  </Link>
+                  </AppLink>
                 </li>
               {/if}
             {/each}

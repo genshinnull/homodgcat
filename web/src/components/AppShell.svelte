@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { Link } from "@inertiajs/svelte";
   import CodeXml from "@lucide/svelte/icons/code-xml";
   import Download from "@lucide/svelte/icons/download";
   import FileDiff from "@lucide/svelte/icons/file-diff";
@@ -13,6 +12,7 @@
   import type { Snippet } from "svelte";
 
   import brandIconUrl from "@/assets/brand-icon.png";
+  import { AppLink } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type { BundleInfo } from "@/generated/types";
   import { formatMessage, getMessages, getUiLang, toggleUiLang } from "@/lib/i18n.svelte.ts";
@@ -27,11 +27,12 @@
   import { theme, toggleTheme } from "@/lib/theme.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
-  type ActiveNav = "home" | "excel" | "text" | "dialogue" | "changelog";
+  type ActiveNav = "home" | "excel" | "text" | "dialogue" | "changelog" | "none";
 
   interface Props {
     bundle: BundleInfo;
     channel: Channel;
+    channelSelected?: boolean;
     locale?: Locale;
     activeNav: ActiveNav;
     requiresDialogue?: boolean;
@@ -42,6 +43,7 @@
   let {
     bundle,
     channel,
+    channelSelected = true,
     locale,
     activeNav,
     requiresDialogue = false,
@@ -106,13 +108,13 @@
   });
 
   function handleSelectRel(): void {
-    if (!relDisabled && channel !== "REL") {
+    if (!relDisabled && (!channelSelected || channel !== "REL")) {
       onChannelSwitch("REL");
     }
   }
 
   function handleSelectBeta(): void {
-    if (!betaDisabled && channel !== "BETA") {
+    if (!betaDisabled && (!channelSelected || channel !== "BETA")) {
       onChannelSwitch("BETA");
     }
   }
@@ -146,7 +148,7 @@
       class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-3 gap-y-2 px-3 py-2 sm:px-6 sm:py-2.5 lg:flex-nowrap lg:justify-start"
     >
       <div class="order-1 flex min-w-0 shrink-0 items-center gap-2">
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/", channel)}
           aria-current={activeNav === "home" ? "page" : undefined}
           class="inline-flex items-center gap-2 text-base font-semibold tracking-tight text-foreground transition-opacity hover:opacity-80 focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
@@ -161,14 +163,14 @@
             class="size-7 shrink-0 object-contain"
           />
           <span lang="en">{t.siteName}</span>
-        </Link>
+        </AppLink>
       </div>
 
       <nav
         aria-label={t.nav.ariaLabel}
         class="order-3 flex w-full items-center gap-0.5 overflow-x-auto border-t border-border-subtle pt-1.5 sm:gap-1 lg:order-2 lg:ms-4 lg:w-auto lg:border-t-0 lg:pt-0"
       >
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/excel", channel, navLocale)}
           prefetch
           aria-current={activeNav === "excel" ? "page" : undefined}
@@ -181,9 +183,9 @@
         >
           <Table2 class="size-3.5 sm:size-4" aria-hidden="true" />
           <span>{t.nav.excel}</span>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/text", channel, navLocale)}
           prefetch
           aria-current={activeNav === "text" ? "page" : undefined}
@@ -196,9 +198,9 @@
         >
           <Search class="size-3.5 sm:size-4" aria-hidden="true" />
           <span>{t.nav.text}</span>
-        </Link>
+        </AppLink>
 
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/dialogue", dialogueNavChannel, navLocale, {
             allowBetaDialogue: bundle.has_beta_dialogue,
           })}
@@ -214,11 +216,11 @@
         >
           <MessagesSquare class="size-3.5 sm:size-4" aria-hidden="true" />
           <span>{t.nav.dialogue}</span>
-        </Link>
+        </AppLink>
 
         <span class="mx-0.5 h-4 w-px shrink-0 bg-border sm:mx-1" aria-hidden="true"></span>
 
-        <Link
+        <AppLink
           href={buildChannelNavUrl("/changelog", channel, navLocale)}
           prefetch
           aria-current={activeNav === "changelog" ? "page" : undefined}
@@ -231,7 +233,7 @@
         >
           <FileDiff class="size-3.5" aria-hidden="true" />
           <span>{t.nav.changelog}</span>
-        </Link>
+        </AppLink>
       </nav>
 
       <div
@@ -245,7 +247,7 @@
           >
             <button
               type="button"
-              aria-pressed={channel === "REL" && !relDisabled}
+              aria-pressed={channelSelected && channel === "REL" && !relDisabled}
               disabled={relDisabled}
               title={relDisabledTooltip}
               onclick={handleSelectRel}
@@ -253,7 +255,7 @@
                 "inline-flex h-full items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                 relDisabled
                   ? "cursor-not-allowed border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground"
-                  : channel === "REL"
+                  : channelSelected && channel === "REL"
                     ? "border-transparent bg-primary font-semibold text-primary-foreground"
                     : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
               )}
@@ -262,7 +264,7 @@
             </button>
             <button
               type="button"
-              aria-pressed={channel === "BETA" && !betaDisabled}
+              aria-pressed={channelSelected && channel === "BETA" && !betaDisabled}
               disabled={betaDisabled}
               title={betaDisabledTooltip}
               onclick={handleSelectBeta}
@@ -270,7 +272,7 @@
                 "inline-flex h-full items-center rounded-md border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
                 betaDisabled
                   ? "cursor-not-allowed border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground"
-                  : channel === "BETA"
+                  : channelSelected && channel === "BETA"
                     ? "border-beta-channel-border bg-beta-channel font-semibold text-beta-channel-foreground"
                     : "border-transparent text-muted-foreground hover:bg-muted hover:text-foreground",
               )}

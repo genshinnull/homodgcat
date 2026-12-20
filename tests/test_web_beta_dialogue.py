@@ -1238,9 +1238,22 @@ async def test_dual_channel_dialogue_routes_cache_isolation_and_helpers(tmp_path
         assert ch_beta_20.status_code == 200
         assert ch_beta_20.json()["props"]["channel"] == "BETA"
         assert ch_beta_20.json()["props"]["chapter"]["chapter"]["redacted_line_count"] == 8
-        assert (
-            await client.get("/dialogue/chapters/20", params={"locale": "EN"}, headers=inertia)
-        ).status_code == 404
+        ch_rel_20 = await client.get(
+            "/dialogue/chapters/20", params={"locale": "EN"}, headers=inertia
+        )
+        assert ch_rel_20.status_code == 404
+        assert ch_rel_20.headers.get("x-inertia") == "true"
+        assert ch_rel_20.headers.get("cache-control") == "no-store"
+        ch_rel_20_props = ch_rel_20.json()["props"]
+        assert ch_rel_20.json()["component"] == "NotFound"
+        assert ch_rel_20_props["reason"] == "dialogue_chapter"
+        assert ch_rel_20_props["resource_id"] == "20"
+        assert ch_rel_20_props["other_channel_match"] == {
+            "channel": "BETA",
+            "version": "7.3.50",
+            "url": "/dialogue/chapters/20?channel=BETA&locale=EN",
+            "is_diff": False,
+        }
 
         ch_rel_10 = await client.get(
             "/dialogue/chapters/10", params={"channel": "REL", "locale": "EN"}, headers=inertia
@@ -1258,14 +1271,27 @@ async def test_dual_channel_dialogue_routes_cache_isolation_and_helpers(tmp_path
         assert act_beta.status_code == 200
         assert act_beta.json()["props"]["channel"] == "BETA"
         assert act_beta.json()["props"]["activity"]["title"] == "Beta Event"
-        assert (
-            await client.get("/dialogue/activities/600", params={"channel": "REL"}, headers=inertia)
-        ).status_code == 404
-        assert (
-            await client.get(
-                "/dialogue/activities/500", params={"channel": "BETA"}, headers=inertia
-            )
-        ).status_code == 404
+        act_rel_600 = await client.get(
+            "/dialogue/activities/600", params={"channel": "REL"}, headers=inertia
+        )
+        assert act_rel_600.status_code == 404
+        assert act_rel_600.json()["props"]["reason"] == "dialogue_activity"
+        assert act_rel_600.json()["props"]["other_channel_match"] == {
+            "channel": "BETA",
+            "version": "7.3.50",
+            "url": "/dialogue/activities/600?channel=BETA",
+            "is_diff": False,
+        }
+        act_beta_500 = await client.get(
+            "/dialogue/activities/500", params={"channel": "BETA"}, headers=inertia
+        )
+        assert act_beta_500.status_code == 404
+        assert act_beta_500.json()["props"]["other_channel_match"] == {
+            "channel": "REL",
+            "version": "7.3",
+            "url": "/dialogue/activities/500",
+            "is_diff": False,
+        }
 
         tag_beta = await client.get(
             "/dialogue/tags/BetaMixedTag",
@@ -1275,14 +1301,27 @@ async def test_dual_channel_dialogue_routes_cache_isolation_and_helpers(tmp_path
         assert tag_beta.status_code == 200
         assert tag_beta.json()["props"]["channel"] == "BETA"
         assert any(t["tag"] == "BetaRedactedTag" for t in tag_beta.json()["props"]["all_tags"])
-        assert (
-            await client.get(
-                "/dialogue/tags/BetaMixedTag", params={"channel": "REL"}, headers=inertia
-            )
-        ).status_code == 404
-        assert (
-            await client.get("/dialogue/tags/RelTag", params={"channel": "BETA"}, headers=inertia)
-        ).status_code == 404
+        tag_rel_miss = await client.get(
+            "/dialogue/tags/BetaMixedTag", params={"channel": "REL"}, headers=inertia
+        )
+        assert tag_rel_miss.status_code == 404
+        assert tag_rel_miss.json()["props"]["reason"] == "dialogue_tag"
+        assert tag_rel_miss.json()["props"]["other_channel_match"] == {
+            "channel": "BETA",
+            "version": "7.3.50",
+            "url": "/dialogue/tags/BetaMixedTag?channel=BETA",
+            "is_diff": False,
+        }
+        tag_beta_miss = await client.get(
+            "/dialogue/tags/RelTag", params={"channel": "BETA"}, headers=inertia
+        )
+        assert tag_beta_miss.status_code == 404
+        assert tag_beta_miss.json()["props"]["other_channel_match"] == {
+            "channel": "REL",
+            "version": "7.3",
+            "url": "/dialogue/tags/RelTag",
+            "is_diff": False,
+        }
 
         coll_rel_100 = await client.get(
             "/dialogue/collections/quest:100",
@@ -1308,16 +1347,32 @@ async def test_dual_channel_dialogue_routes_cache_isolation_and_helpers(tmp_path
         assert c201_props["state"]["channel"] == "BETA"
         assert c201_props["detail"]["collection"]["redacted_line_count"] == 5
         assert c201_props["detail"]["changelog_redacted_line_count"] == 5
-        assert (
-            await client.get(
-                "/dialogue/collections/quest:201", params={"channel": "REL"}, headers=inertia
-            )
-        ).status_code == 404
-        assert (
-            await client.get(
-                "/dialogue/collections/quest:101", params={"channel": "BETA"}, headers=inertia
-            )
-        ).status_code == 404
+        coll_rel_201 = await client.get(
+            "/dialogue/collections/quest:201", params={"channel": "REL"}, headers=inertia
+        )
+        assert coll_rel_201.status_code == 404
+        assert coll_rel_201.json()["props"]["reason"] == "dialogue_collection"
+        assert coll_rel_201.json()["props"]["other_channel_match"] == {
+            "channel": "BETA",
+            "version": "7.3.50",
+            "url": "/dialogue/collections/quest:201?channel=BETA",
+            "is_diff": False,
+        }
+        coll_beta_101 = await client.get(
+            "/dialogue/collections/quest:101", params={"channel": "BETA"}, headers=inertia
+        )
+        assert coll_beta_101.status_code == 404
+        assert coll_beta_101.json()["props"]["other_channel_match"] == {
+            "channel": "REL",
+            "version": "7.3",
+            "url": "/dialogue/collections/quest:101",
+            "is_diff": False,
+        }
+        coll_missing_both = await client.get(
+            "/dialogue/collections/quest:999999", params={"channel": "REL"}, headers=inertia
+        )
+        assert coll_missing_both.status_code == 404
+        assert coll_missing_both.json()["props"]["other_channel_match"] is None
 
         pool_page = await client.get(
             "/dialogue/collections/global_dialog",
@@ -1343,20 +1398,31 @@ async def test_dual_channel_dialogue_routes_cache_isolation_and_helpers(tmp_path
         )
         assert conv_beta.status_code == 200
         assert conv_beta.json()["props"]["channel"] == "BETA"
-        assert (
-            await client.get(
-                "/dialogue/conversations/talk:beta_only",
-                params={"channel": "REL", "locale": "EN"},
-                headers=inertia,
-            )
-        ).status_code == 404
-        assert (
-            await client.get(
-                "/dialogue/conversations/talk:rel_only",
-                params={"channel": "BETA", "locale": "EN"},
-                headers=inertia,
-            )
-        ).status_code == 404
+        conv_rel_miss = await client.get(
+            "/dialogue/conversations/talk:beta_only",
+            params={"channel": "REL", "locale": "EN"},
+            headers=inertia,
+        )
+        assert conv_rel_miss.status_code == 404
+        assert conv_rel_miss.json()["props"]["reason"] == "dialogue_conversation"
+        assert conv_rel_miss.json()["props"]["other_channel_match"] == {
+            "channel": "BETA",
+            "version": "7.3.50",
+            "url": "/dialogue/conversations/talk:beta_only?channel=BETA&locale=EN",
+            "is_diff": False,
+        }
+        conv_beta_miss = await client.get(
+            "/dialogue/conversations/talk:rel_only",
+            params={"channel": "BETA", "locale": "EN"},
+            headers=inertia,
+        )
+        assert conv_beta_miss.status_code == 404
+        assert conv_beta_miss.json()["props"]["other_channel_match"] == {
+            "channel": "REL",
+            "version": "7.3",
+            "url": "/dialogue/conversations/talk:rel_only?locale=EN",
+            "is_diff": False,
+        }
 
         conv_rel_shared = await client.get(
             "/dialogue/conversations/talk:shared_conv",
@@ -1499,12 +1565,28 @@ async def test_dual_channel_dialogue_routes_cache_isolation_and_helpers(tmp_path
         by_name = {s["name"]: s for s in cs_beta_200.json()["items"]}
         assert by_name["BetaHero"]["is_metadata_fallback"] is False
         assert by_name["MetaGhost"]["is_metadata_fallback"] is True
-        assert (
-            await client.get(
-                "/_internal/dialogue/collection-speakers",
-                params={"collection": "quest:200", "channel": "REL", "locale": "EN"},
-            )
-        ).status_code == 404
+        cs_rel_miss = await client.get(
+            "/_internal/dialogue/collection-speakers",
+            params={"collection": "quest:200", "channel": "REL", "locale": "EN"},
+        )
+        assert cs_rel_miss.status_code == 404
+        assert cs_rel_miss.headers.get("cache-control") == "no-store"
+        assert not cs_rel_miss.json()["detail"].startswith("'")
+
+        hits_before = app.state.web_runtime.cache.stats().hits
+        coll_cross_404 = await client.get(
+            "/dialogue/collections/quest:200",
+            params={"channel": "REL", "locale": "EN"},
+            headers=inertia,
+        )
+        assert coll_cross_404.status_code == 404
+        cross_match = coll_cross_404.json()["props"]["other_channel_match"]
+        assert cross_match is not None
+        assert cross_match["channel"] == "BETA"
+        assert cross_match["url"] == "/dialogue/collections/quest:200?channel=BETA&locale=EN"
+        coll_cross_follow = await client.get(cross_match["url"], headers=inertia)
+        assert coll_cross_follow.status_code == 200
+        assert app.state.web_runtime.cache.stats().hits > hits_before
 
         csc_beta = await client.get(
             "/_internal/dialogue/changelog-speaker-collections",
@@ -1693,6 +1775,24 @@ async def test_degraded_rel_dialogue_and_no_dialogue_bundles(tmp_path: Path) -> 
             params={"q": "Beta", "channel": "REL", "locale": "EN"},
         )
         assert ac_rel_err.status_code == 400
+        ac_empty_ch_err = await client.get(
+            "/_internal/autocomplete/speakers",
+            params={"q": "Beta", "channel": "", "locale": "EN"},
+        )
+        assert ac_empty_ch_err.status_code == 400
+        ac_space_ch_err = await client.get(
+            "/_internal/autocomplete/speakers",
+            params={"q": "Beta", "channel": "  ", "locale": "EN"},
+        )
+        assert ac_space_ch_err.status_code == 400
+        bad_dlg_ch = await client.get(
+            "/dialogue",
+            params={"channel": "bogus", "locale": "EN"},
+            headers=inertia,
+        )
+        assert bad_dlg_ch.status_code == 404
+        assert bad_dlg_ch.json()["props"]["reason"] == "channel"
+        assert bad_dlg_ch.json()["props"]["channel"] == "BETA"
         ac_rel_coll_err = await client.get(
             "/_internal/autocomplete/collections",
             params={"q": "Beta", "channel": "REL", "locale": "EN"},
@@ -1720,12 +1820,20 @@ async def test_degraded_rel_dialogue_and_no_dialogue_bundles(tmp_path: Path) -> 
         assert cl_empty.json()["props"]["dialogue_changelog"] is None
         assert cl_empty.json()["props"]["dialogue_added_speakers"] == []
 
+        ac_no_dlg_empty = await client.get(
+            "/_internal/autocomplete/speakers",
+            params={"q": "a", "channel": ""},
+        )
+        assert ac_no_dlg_empty.status_code == 400
+
         idx_empty = await client.get("/dialogue", headers=inertia)
         assert idx_empty.status_code == 200
         assert idx_empty.json()["props"]["counts"]["chapters"] == 0
 
         missing_ch = await client.get("/dialogue/chapters/10", headers=inertia)
         assert missing_ch.status_code == 404
+        assert missing_ch.json()["component"] == "NotFound"
+        assert missing_ch.json()["props"]["other_channel_match"] is None
 
     rel_only_dir, _ = _build_fixture_bundle(
         tmp_path / "bundle_rel_only",

@@ -2,6 +2,7 @@
 {% set page_title = meta.title if meta else default_site_title() %}
 {% set page_description = meta.description if meta else default_site_description() %}
 {% set og_type = meta.og_type if meta else "website" %}
+{% set is_not_found = meta.not_found if meta else false %}
 <!DOCTYPE html>
 <html lang="en">
   <head>
@@ -34,6 +35,26 @@
   <body class="bg-background text-foreground antialiased">
     <div id="app"></div>
     <noscript>
+      {% if is_not_found %}
+      <main class="mx-auto max-w-3xl px-4 py-8 text-sm leading-relaxed text-foreground">
+        <h1 class="mb-2 text-lg font-semibold">404 — Page not found</h1>
+        <p class="mb-4">
+          The requested page could not be found. Return to <a href="/" class="underline">Home</a>.
+        </p>
+        <p>
+          HomoDGCat requires JavaScript for interactive browsing. This website is optimized for
+          human browsing only. For programmatic or agentic access, download the source code (<a
+            href="{{ github_repo_url() }}"
+            class="underline"
+            >{{ github_repo_url() }}</a
+          >) and the pre-built data bundle (<a
+            href="{{ bundle_download_url() }}"
+            class="underline"
+            >{{ bundle_download_url() }}</a
+          >), or build your own locally.
+        </p>
+      </main>
+      {% else %}
       <div class="mx-auto max-w-3xl px-4 py-8 text-sm leading-relaxed text-foreground">
         <p>
           HomoDGCat requires JavaScript for interactive browsing. This website is optimized for
@@ -48,6 +69,7 @@
           >), or build your own locally.
         </p>
       </div>
+      {% endif %}
     </noscript>
     {{ inertia_page }}
   </body>
