@@ -61,11 +61,11 @@
     findDuplicateConversationNodeIds,
     flattenBoundedScript,
     formatVoiceCueLabel,
-    getSubquestPrimaryLabel,
     redactedTalkMatchesVoiceCue,
     resolveLineChangeKind,
     resolveSubtitleChangeKind,
     scrollElementIntoViewAsync,
+    type CoalescedSubquestStep,
     type FlatScriptLine,
   } from "@/lib/dialogue-script.ts";
   import {
@@ -348,8 +348,8 @@
       return new Set<string>();
     }
     if (bounded_content.content_kind === "quest") {
-      for (const sq of bounded_content.subquests ?? []) {
-        for (const conv of sq.conversations ?? []) {
+      for (const step of flattened?.steps ?? []) {
+        for (const conv of step.conversations) {
           if (conversationMatchesFilters(conv)) {
             keys.push(conv.conversation_key);
           }
@@ -691,30 +691,35 @@
     el.focus({ preventScroll: true });
   }
 
-  async function scrollToSubquest(subquestId: number): Promise<void> {
+  async function scrollToSubquest(subquestId: number): Promise<boolean> {
     const opId = ++scrollOpId;
     await tick();
     if (typeof document === "undefined" || opId !== scrollOpId) {
-      return;
+      return false;
     }
-    let el = document.getElementById(`subquest-${subquestId}`);
+    const targetId = flattened?.subquestIdToAnchorId.get(subquestId);
+    if (targetId === undefined) {
+      return false;
+    }
+    let el = document.getElementById(`subquest-${targetId}`);
     if (el === null && (filterMatchingConvs || filterChangedConvs)) {
       filterMatchingConvs = false;
       filterChangedConvs = false;
       await tick();
       if (opId !== scrollOpId) {
-        return;
+        return false;
       }
-      el = document.getElementById(`subquest-${subquestId}`);
+      el = document.getElementById(`subquest-${targetId}`);
     }
     if (el === null) {
-      return;
+      return false;
     }
     await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "start" });
     if (opId !== scrollOpId) {
-      return;
+      return false;
     }
     el.focus({ preventScroll: true });
+    return true;
   }
 
   async function applyHashTarget(): Promise<boolean> {
@@ -722,6 +727,12 @@
       return false;
     }
     const rawHash = window.location.hash.replace(/^#/, "");
+    if (rawHash.startsWith("subquest-")) {
+      const parsed = Number.parseInt(rawHash.slice(9), 10);
+      if (!Number.isNaN(parsed)) {
+        return scrollToSubquest(parsed);
+      }
+    }
     if (rawHash.startsWith("subtitle-")) {
       await scrollToSubtitle(rawHash, "hash");
       return true;
@@ -1214,6 +1225,28 @@
       {/if}
     </section>
   {/if}
+{/snippet}
+
+{#snippet renderSubquestTechIds(step: CoalescedSubquestStep, muted: boolean)}
+  <code
+    lang="en"
+    class={cn(
+      "max-w-full min-w-0 font-mono text-[11px] break-words",
+      muted
+        ? "text-muted-foreground/75"
+        : step.subquestIds.length === 1
+          ? "text-muted-foreground"
+          : "text-muted-foreground/80",
+    )}
+  >
+    {#each step.subquestIds as id, idIdx (id)}{idIdx === 0 ? "subquest:" : ", "}<span
+        class={step.subquestIds.length > 1 && step.hasContent && id === step.subquestId
+          ? "font-semibold text-foreground"
+          : undefined}
+      >
+        {id}
+      </span>{/each}
+  </code>
 {/snippet}
 
 {#snippet renderSubtitleBlock(sub: SubtitleView)}
@@ -1940,7 +1973,7 @@
                 </div>
               {/if}
             {:else if bounded_content.content_kind === "quest"}
-              {@const subquests = bounded_content.subquests ?? []}
+              {@const steps = flattened?.steps ?? []}
               {@const unattachedConvs = (bounded_content.unattached_conversations ?? []).filter(
                 (c) => visibleConvKeys.has(c.conversation_key),
               )}
@@ -1951,20 +1984,14 @@
                 !filterMatchingConvs && !filterChangedConvs
                   ? (bounded_content.unattached_redacted_talks ?? [])
                   : []}
-              {@const hasVisibleSubquest = subquests.some((sq) => {
-                const rawAny =
-                  (sq.conversations?.length ?? 0) > 0 ||
-                  (sq.subtitles?.length ?? 0) > 0 ||
-                  (sq.redacted_talks?.length ?? 0) > 0;
-                if (!rawAny) {
+              {@const hasVisibleSubquest = steps.some((step) => {
+                if (!step.hasContent) {
                   return !filterMatchingConvs && !filterChangedConvs;
                 }
                 return (
-                  (sq.conversations ?? []).some((c) => visibleConvKeys.has(c.conversation_key)) ||
-                  (sq.subtitles ?? []).some(subtitleMatchesFilters) ||
-                  (!filterMatchingConvs &&
-                    !filterChangedConvs &&
-                    (sq.redacted_talks?.length ?? 0) > 0)
+                  step.conversations.some((c) => visibleConvKeys.has(c.conversation_key)) ||
+                  step.subtitles.some(subtitleMatchesFilters) ||
+                  (!filterMatchingConvs && !filterChangedConvs && step.redactedTalks.length > 0)
                 );
               })}
 
@@ -1976,60 +2003,42 @@
                 </div>
               {/if}
 
-              {#each subquests as sq, sqIdx (sq.subquest_id)}
-                {@const sqConvs = (sq.conversations ?? []).filter((c) =>
+              {#each steps as step, stepIdx (step.subquestId)}
+                {@const sqConvs = step.conversations.filter((c) =>
                   visibleConvKeys.has(c.conversation_key),
                 )}
-                {@const sqSubs = (sq.subtitles ?? []).filter(subtitleMatchesFilters)}
+                {@const sqSubs = step.subtitles.filter(subtitleMatchesFilters)}
                 {@const sqRedacted =
-                  !filterMatchingConvs && !filterChangedConvs ? (sq.redacted_talks ?? []) : []}
-                {@const hasAnyRaw =
-                  (sq.conversations?.length ?? 0) > 0 ||
-                  (sq.subtitles?.length ?? 0) > 0 ||
-                  (sq.redacted_talks?.length ?? 0) > 0}
-                {@const stepTitle = getSubquestPrimaryLabel(
-                  sq.desc ?? "",
-                  sq.step_desc ?? "",
-                  sq.sub_order,
-                )}
-                {@const secStepTitle = sq.secondary
-                  ? getSubquestPrimaryLabel(
-                      sq.secondary.desc ?? "",
-                      sq.secondary.step_desc ?? "",
-                      sq.sub_order,
-                    )
-                  : null}
+                  !filterMatchingConvs && !filterChangedConvs ? step.redactedTalks : []}
 
-                {#if !hasAnyRaw}
+                {#if !step.hasContent}
                   {#if !filterMatchingConvs && !filterChangedConvs}
                     <div
-                      id={`subquest-${sq.subquest_id}`}
+                      id={`subquest-${step.subquestId}`}
                       tabindex="-1"
                       class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-wrap items-baseline justify-between gap-2 pb-0.5 text-muted-foreground outline-none"
                     >
                       <div class="flex min-w-0 flex-wrap items-baseline gap-2">
                         <span class="font-mono text-xs font-medium text-muted-foreground/70">
-                          {sqIdx + 1}.
+                          {stepIdx + 1}.
                         </span>
                         <h2 lang={primaryLang} class="text-sm font-medium text-muted-foreground">
-                          {stepTitle}
+                          {step.label}
                         </h2>
-                        {#if secondaryLocale !== null && secStepTitle && secStepTitle !== `#${sq.sub_order}`}
+                        {#if secondaryLocale !== null && step.secondaryLabel !== null}
                           <span lang={secondaryLang} class="text-xs text-muted-foreground/75">
-                            {secStepTitle}
+                            {step.secondaryLabel}
                           </span>
                         {/if}
                       </div>
                       {#if showTechIds}
-                        <code lang="en" class="font-mono text-[11px] text-muted-foreground/75">
-                          subquest:{sq.subquest_id}
-                        </code>
+                        {@render renderSubquestTechIds(step, true)}
                       {/if}
                     </div>
                   {/if}
                 {:else if sqConvs.length > 0 || sqSubs.length > 0 || sqRedacted.length > 0}
                   <section
-                    id={`subquest-${sq.subquest_id}`}
+                    id={`subquest-${step.subquestId}`}
                     tabindex="-1"
                     class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
                   >
@@ -2038,21 +2047,19 @@
                     >
                       <div class="flex flex-wrap items-baseline gap-2">
                         <span class="font-mono text-xs font-semibold text-primary">
-                          {sqIdx + 1}.
+                          {stepIdx + 1}.
                         </span>
                         <h2 lang={primaryLang} class="text-sm font-semibold text-foreground">
-                          {stepTitle}
+                          {step.label}
                         </h2>
-                        {#if secondaryLocale !== null && secStepTitle && secStepTitle !== `#${sq.sub_order}`}
+                        {#if secondaryLocale !== null && step.secondaryLabel !== null}
                           <span lang={secondaryLang} class="text-xs text-muted-foreground">
-                            {secStepTitle}
+                            {step.secondaryLabel}
                           </span>
                         {/if}
                       </div>
                       {#if showTechIds}
-                        <code lang="en" class="font-mono text-[11px] text-muted-foreground">
-                          subquest:{sq.subquest_id}
-                        </code>
+                        {@render renderSubquestTechIds(step, false)}
                       {/if}
                     </div>
 

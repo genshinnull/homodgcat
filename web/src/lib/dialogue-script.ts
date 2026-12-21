@@ -8,6 +8,7 @@ import type {
   QuestCollectionContent,
   RedactedTalkView,
   RedactedVoiceCueView,
+  SubquestView,
   SubtitleView,
 } from "@/generated/types";
 
@@ -52,6 +53,18 @@ export interface FlatScriptLine {
   readonly changeKind: LineChangeKind;
 }
 
+export interface CoalescedSubquestStep {
+  readonly subquestId: number;
+  readonly subquestIds: readonly number[];
+  readonly subOrder: number;
+  readonly label: string;
+  readonly secondaryLabel: string | null;
+  readonly hasContent: boolean;
+  readonly conversations: readonly ConversationView[];
+  readonly subtitles: readonly SubtitleView[];
+  readonly redactedTalks: readonly RedactedTalkView[];
+}
+
 export interface SubquestOutlineItem {
   readonly subquestId: number;
   readonly subOrder: number;
@@ -72,6 +85,8 @@ interface ChangedSubtitleRef {
 }
 
 interface FlattenedBoundedScript {
+  readonly steps: readonly CoalescedSubquestStep[];
+  readonly subquestIdToAnchorId: ReadonlyMap<number, number>;
   readonly lines: readonly FlatScriptLine[];
   readonly duplicateNodeIds: ReadonlySet<number>;
   readonly outline: readonly SubquestOutlineItem[];
@@ -363,16 +378,124 @@ export function groupConversationLines(
   return groups;
 }
 
-export function getSubquestPrimaryLabel(desc: string, stepDesc: string, subOrder: number): string {
-  const cleanedStep = stepDesc.trim();
-  const cleanedDesc = desc.trim();
+function getSubquestRawLabel(desc: string | undefined, stepDesc: string | undefined): string {
+  const cleanedDesc = (desc ?? "").trim();
   if (cleanedDesc.length > 0) {
     return cleanedDesc;
   }
-  if (cleanedStep.length > 0) {
-    return cleanedStep;
+  return (stepDesc ?? "").trim();
+}
+
+function hasSubquestContent(sq: SubquestView): boolean {
+  return (
+    (sq.conversations?.length ?? 0) > 0 ||
+    (sq.subtitles?.length ?? 0) > 0 ||
+    (sq.redacted_talks?.length ?? 0) > 0
+  );
+}
+
+interface PreparedSubquest {
+  readonly sq: SubquestView;
+  readonly primaryRaw: string;
+  readonly secondaryRaw: string | null;
+  readonly hasContent: boolean;
+}
+
+export function coalesceQuestSubquests(
+  subquests: readonly SubquestView[],
+  hasSecondary: boolean,
+): CoalescedSubquestStep[] {
+  const visible: PreparedSubquest[] = [];
+  for (const sq of subquests) {
+    const primaryRaw = getSubquestRawLabel(sq.desc, sq.step_desc);
+    const hasContent = hasSubquestContent(sq);
+    if (primaryRaw.length === 0 && !hasContent) {
+      continue;
+    }
+    const secRaw =
+      hasSecondary && sq.secondary
+        ? getSubquestRawLabel(sq.secondary.desc, sq.secondary.step_desc)
+        : "";
+    visible.push({
+      sq,
+      primaryRaw,
+      secondaryRaw: secRaw.length > 0 ? secRaw : null,
+      hasContent,
+    });
   }
-  return `#${subOrder}`;
+
+  const steps: CoalescedSubquestStep[] = [];
+  let i = 0;
+  while (i < visible.length) {
+    const first = visible[i]!;
+    if (first.primaryRaw.length === 0) {
+      steps.push({
+        subquestId: first.sq.subquest_id,
+        subquestIds: [first.sq.subquest_id],
+        subOrder: first.sq.sub_order,
+        label: `#${first.sq.sub_order}`,
+        secondaryLabel: first.secondaryRaw,
+        hasContent: true,
+        conversations: first.sq.conversations ?? [],
+        subtitles: first.sq.subtitles ?? [],
+        redactedTalks: first.sq.redacted_talks ?? [],
+      });
+      i += 1;
+      continue;
+    }
+
+    let j = i + 1;
+    while (
+      j < visible.length &&
+      visible[j]!.primaryRaw === first.primaryRaw &&
+      (!hasSecondary || visible[j]!.secondaryRaw === first.secondaryRaw)
+    ) {
+      j += 1;
+    }
+
+    const run = visible.slice(i, j);
+    const contentIndices: number[] = [];
+    for (let k = 0; k < run.length; k += 1) {
+      if (run[k]!.hasContent) {
+        contentIndices.push(k);
+      }
+    }
+
+    if (contentIndices.length === 0) {
+      steps.push({
+        subquestId: run[0]!.sq.subquest_id,
+        subquestIds: run.map((item) => item.sq.subquest_id),
+        subOrder: run[0]!.sq.sub_order,
+        label: first.primaryRaw,
+        secondaryLabel: first.secondaryRaw,
+        hasContent: false,
+        conversations: [],
+        subtitles: [],
+        redactedTalks: [],
+      });
+    } else {
+      for (let pos = 0; pos < contentIndices.length; pos += 1) {
+        const contentIdx = contentIndices[pos]!;
+        const start = pos === 0 ? 0 : contentIndices[pos - 1]! + 1;
+        const end = pos === contentIndices.length - 1 ? run.length : contentIdx + 1;
+        const owner = run[contentIdx]!.sq;
+        steps.push({
+          subquestId: owner.subquest_id,
+          subquestIds: run.slice(start, end).map((item) => item.sq.subquest_id),
+          subOrder: owner.sub_order,
+          label: first.primaryRaw,
+          secondaryLabel: first.secondaryRaw,
+          hasContent: true,
+          conversations: owner.conversations ?? [],
+          subtitles: owner.subtitles ?? [],
+          redactedTalks: owner.redacted_talks ?? [],
+        });
+      }
+    }
+    i = j;
+  }
+
+  return steps;
 }
 
 export function findDuplicateConversationNodeIds(
@@ -400,6 +523,8 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
   const changedLineIndices: number[] = [];
   const changedSubtitles: ChangedSubtitleRef[] = [];
   const speakerIndices = new Map<string, number[]>();
+  const subquestIdToAnchorId = new Map<number, number>();
+  let steps: readonly CoalescedSubquestStep[] = [];
   let addedCount = 0;
   let modifiedCount = 0;
 
@@ -463,6 +588,9 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
   };
 
   if (content.content_kind === "quest") {
+    const hasSecondary =
+      content.secondary_locale !== null && content.secondary_locale !== undefined;
+    steps = coalesceQuestSubquests(content.subquests ?? [], hasSecondary);
     const rawOutline: Array<{
       subquestId: number;
       subOrder: number;
@@ -473,33 +601,26 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
       redactedLineCount: number;
       firstLineIndex: number | null;
     }> = [];
-    for (const sq of content.subquests ?? []) {
-      const label = getSubquestPrimaryLabel(sq.desc ?? "", sq.step_desc ?? "", sq.sub_order);
-      const secLabelRaw = sq.secondary
-        ? getSubquestPrimaryLabel(
-            sq.secondary.desc ?? "",
-            sq.secondary.step_desc ?? "",
-            sq.sub_order,
-          )
-        : null;
-      const secLabel =
-        secLabelRaw !== null && secLabelRaw !== `#${sq.sub_order}` ? secLabelRaw : null;
-      const startIndex = flatLines.length;
-      for (const conv of sq.conversations ?? []) {
-        pushConversation(conv, sq.subquest_id, label);
+    for (const step of steps) {
+      for (const memberId of step.subquestIds) {
+        subquestIdToAnchorId.set(memberId, step.subquestId);
       }
-      recordSubtitleChanges(sq.subtitles, sq.subquest_id);
+      const startIndex = flatLines.length;
+      for (const conv of step.conversations) {
+        pushConversation(conv, step.subquestId, step.label);
+      }
+      recordSubtitleChanges(step.subtitles, step.subquestId);
       const lineCount = flatLines.length - startIndex;
-      const subtitleCount = sq.subtitles?.length ?? 0;
-      const redactedLineCount = (sq.redacted_talks ?? []).reduce(
+      const subtitleCount = step.subtitles.length;
+      const redactedLineCount = step.redactedTalks.reduce(
         (acc, talk) => acc + (talk.line_count ?? talk.lines?.length ?? 0),
         0,
       );
       rawOutline.push({
-        subquestId: sq.subquest_id,
-        subOrder: sq.sub_order,
-        label,
-        secondaryLabel: secLabel,
+        subquestId: step.subquestId,
+        subOrder: step.subOrder,
+        label: step.label,
+        secondaryLabel: step.secondaryLabel,
         lineCount,
         subtitleCount,
         redactedLineCount,
@@ -532,6 +653,8 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
   }
 
   return {
+    steps,
+    subquestIdToAnchorId,
     lines: flatLines,
     duplicateNodeIds,
     outline,

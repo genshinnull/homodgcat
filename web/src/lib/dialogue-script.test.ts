@@ -5,11 +5,13 @@ import type {
   DialogueChangelogEntry,
   DialogueLineView,
   QuestCollectionContent,
+  SubquestView,
 } from "@/generated/types";
 import {
   assignSpeakerColors,
   buildMinimapModel,
   buildSpeakerSparklines,
+  coalesceQuestSubquests,
   computeSpeakerVoicedBarPercents,
   flattenBoundedScript,
   formatVoiceCueLabel,
@@ -663,5 +665,487 @@ describe("dialogue-script", () => {
       dir: "",
       filename: "standalone.wem",
     });
+  });
+
+  it("coalesces empty duplicate subquests with forward-preferred folding while preserving content steps", () => {
+    const makeConv = (id: number) => ({
+      conversation_key: `quest:7037/talk:${id}:${id}01:0`,
+      collection_id: "quest:7037",
+      subquest_id: id,
+      source_kind: "talk" as const,
+      lines: [
+        makeLine({
+          conversation_key: `quest:7037/talk:${id}:${id}01:0`,
+          collection_id: "quest:7037",
+          dialog_node_id: id * 100 + 1,
+          speaker_name: "派蒙",
+        }),
+      ],
+    });
+    const makeSq = (
+      subquest_id: number,
+      sub_order: number,
+      desc: string,
+      overrides: Partial<SubquestView> = {},
+    ): SubquestView => ({
+      subquest_id,
+      quest_id: 7037,
+      sub_order,
+      desc,
+      step_desc: "",
+      conversations: [],
+      subtitles: [],
+      redacted_talks: [],
+      ...overrides,
+    });
+
+    const bossRun: SubquestView[] = [
+      makeSq(703701, 1, "进行「决战」前的准备"),
+      makeSq(703730, 5, "击败永恒超验统辖矩阵", { conversations: [makeConv(703730)] }),
+      makeSq(703740, 6, "击败永恒超验统辖矩阵"),
+      makeSq(703704, 10, "击败永恒超验统辖矩阵"),
+      makeSq(703705, 11, "击败永恒超验统辖矩阵"),
+      makeSq(703706, 12, "击败永恒超验统辖矩阵"),
+      makeSq(703780, 13, "击败永恒超验统辖矩阵", { conversations: [makeConv(703780)] }),
+      makeSq(703707, 14, "击败永恒超验统辖矩阵"),
+      makeSq(703713, 15, "击败永恒超验统辖矩阵"),
+      makeSq(703716, 22, "与血亲对话"),
+      makeSq(703711, 23, "与血亲对话", { conversations: [makeConv(703711)] }),
+      makeSq(703722, 26, "与派蒙对话", { conversations: [makeConv(703722)] }),
+      makeSq(703723, 27, "与派蒙对话"),
+    ];
+
+    const steps = coalesceQuestSubquests(bossRun, false);
+    expect(
+      steps.map((s) => ({
+        id: s.subquestId,
+        ids: s.subquestIds,
+        label: s.label,
+        hasContent: s.hasContent,
+      })),
+    ).toEqual([
+      { id: 703701, ids: [703701], label: "进行「决战」前的准备", hasContent: false },
+      { id: 703730, ids: [703730], label: "击败永恒超验统辖矩阵", hasContent: true },
+      {
+        id: 703780,
+        ids: [703740, 703704, 703705, 703706, 703780, 703707, 703713],
+        label: "击败永恒超验统辖矩阵",
+        hasContent: true,
+      },
+      { id: 703711, ids: [703716, 703711], label: "与血亲对话", hasContent: true },
+      { id: 703722, ids: [703722, 703723], label: "与派蒙对话", hasContent: true },
+    ]);
+
+    const symmetricLeadIn: SubquestView[] = [
+      makeSq(302905, 6, "与散兵对话"),
+      makeSq(302906, 7, "与散兵对话", { conversations: [makeConv(302906)] }),
+      makeSq(302917, 8, "与散兵对话"),
+      makeSq(302907, 9, "与散兵对话", { conversations: [makeConv(302907)] }),
+    ];
+    expect(coalesceQuestSubquests(symmetricLeadIn, false).map((s) => s.subquestIds)).toEqual([
+      [302905, 302906],
+      [302917, 302907],
+    ]);
+
+    const allEmptyAndNonAdjacent: SubquestView[] = [
+      makeSq(4016455, 9, "继续搭乘「海上列车」，前往世界尽头"),
+      makeSq(4016440, 10, "继续搭乘「海上列车」，前往世界尽头"),
+      makeSq(4016447, 11, "继续搭乘「海上列车」，前往世界尽头"),
+      makeSq(4016407, 12, "与众人对话", { conversations: [makeConv(4016407)] }),
+      makeSq(4016458, 13, "继续搭乘「海上列车」，前往世界尽头"),
+    ];
+    expect(
+      coalesceQuestSubquests(allEmptyAndNonAdjacent, false).map((s) => ({
+        id: s.subquestId,
+        ids: s.subquestIds,
+        hasContent: s.hasContent,
+      })),
+    ).toEqual([
+      { id: 4016455, ids: [4016455, 4016440, 4016447], hasContent: false },
+      { id: 4016407, ids: [4016407], hasContent: true },
+      { id: 4016458, ids: [4016458], hasContent: false },
+    ]);
+  });
+
+  it("drops unlabeled zero-content subquests, preserves unlabeled content steps, and respects bilingual boundaries", () => {
+    const makeConv = (id: number) => ({
+      conversation_key: `quest:3028/talk:${id}:${id}01:0`,
+      collection_id: "quest:3028",
+      subquest_id: id,
+      source_kind: "talk" as const,
+      lines: [
+        makeLine({
+          conversation_key: `quest:3028/talk:${id}:${id}01:0`,
+          collection_id: "quest:3028",
+          dialog_node_id: id * 100 + 1,
+          speaker_name: "纳西妲",
+        }),
+      ],
+    });
+    const makeSub = (subquestId: number, cutsceneId: number) => ({
+      cutscene_id: cutsceneId,
+      subquest_id: subquestId,
+      text_key: `CS_${cutsceneId}`,
+      text: "字幕",
+    });
+
+    const content: QuestCollectionContent = {
+      content_kind: "quest",
+      locale: "CHS",
+      secondary_locale: "EN",
+      collection_id: "quest:3028",
+      quest_id: 3028,
+      subquests: [
+        {
+          subquest_id: 302808,
+          quest_id: 3028,
+          sub_order: 9,
+          desc: "击败「七叶寂照秘密主」",
+          step_desc: "",
+          subtitles: [makeSub(302808, 30280901)],
+          secondary: { desc: "Defeat the Everlasting Lord of Arcane Wisdom", step_desc: "" },
+        },
+        {
+          subquest_id: 302825,
+          quest_id: 3028,
+          sub_order: 10,
+          desc: "",
+          step_desc: "",
+          secondary: { desc: "(test)$HIDDEN", step_desc: "" },
+        },
+        {
+          subquest_id: 302809,
+          quest_id: 3028,
+          sub_order: 11,
+          desc: "",
+          step_desc: "",
+        },
+        {
+          subquest_id: 302810,
+          quest_id: 3028,
+          sub_order: 12,
+          desc: "击败「七叶寂照秘密主」",
+          step_desc: "",
+          subtitles: [makeSub(302810, 30281101)],
+          secondary: { desc: "Defeat the Everlasting Lord of Arcane Wisdom", step_desc: "" },
+        },
+        {
+          subquest_id: 302820,
+          quest_id: 3028,
+          sub_order: 22,
+          desc: "与纳西妲对话",
+          step_desc: "",
+          secondary: { desc: "Talk to Nahida", step_desc: "" },
+        },
+        {
+          subquest_id: 302821,
+          quest_id: 3028,
+          sub_order: 23,
+          desc: "与纳西妲对话",
+          step_desc: "",
+          conversations: [makeConv(302821)],
+          secondary: { desc: "Talk to Nahida", step_desc: "" },
+        },
+        {
+          subquest_id: 302898,
+          quest_id: 3028,
+          sub_order: 24,
+          desc: "",
+          step_desc: "",
+          conversations: [makeConv(302898)],
+        },
+        {
+          subquest_id: 302899,
+          quest_id: 3028,
+          sub_order: 25,
+          desc: "",
+          step_desc: "",
+          redacted_talks: [
+            {
+              redacted_talk_id: 1,
+              collection_id: "quest:3028",
+              subquest_id: 302899,
+              source_kind: "talk",
+              line_count: 3,
+            },
+          ],
+        },
+      ],
+    };
+
+    const flat = flattenBoundedScript(content);
+    expect(
+      flat.steps.map((s) => ({ id: s.subquestId, ids: s.subquestIds, label: s.label })),
+    ).toEqual([
+      { id: 302808, ids: [302808], label: "击败「七叶寂照秘密主」" },
+      { id: 302810, ids: [302810], label: "击败「七叶寂照秘密主」" },
+      { id: 302821, ids: [302820, 302821], label: "与纳西妲对话" },
+      { id: 302898, ids: [302898], label: "#24" },
+      { id: 302899, ids: [302899], label: "#25" },
+    ]);
+    expect(flat.outline.map((o) => o.subquestId)).toEqual([302808, 302810, 302821, 302898, 302899]);
+    expect(flat.subquestIdToAnchorId.get(302820)).toBe(302821);
+    expect(flat.subquestIdToAnchorId.get(302821)).toBe(302821);
+    expect(flat.subquestIdToAnchorId.has(302825)).toBe(false);
+
+    const bilingualDivergent: SubquestView[] = [
+      {
+        subquest_id: 703421,
+        quest_id: 7034,
+        sub_order: 1,
+        desc: "确认民众集结的原因",
+        step_desc: "",
+        secondary: { desc: "Find out why the crowd has gathered", step_desc: "" },
+      },
+      {
+        subquest_id: 703410,
+        quest_id: 7034,
+        sub_order: 2,
+        desc: "确认民众集结的原因",
+        step_desc: "",
+        conversations: [makeConv(703410)],
+        secondary: { desc: "Find out why the people have assembled", step_desc: "" },
+      },
+    ];
+    expect(coalesceQuestSubquests(bilingualDivergent, false).map((s) => s.subquestIds)).toEqual([
+      [703421, 703410],
+    ]);
+    expect(coalesceQuestSubquests(bilingualDivergent, true).map((s) => s.subquestIds)).toEqual([
+      [703421],
+      [703410],
+    ]);
+
+    const onlyUnlabeledEmpty: SubquestView[] = [
+      { subquest_id: 1, quest_id: 99, sub_order: 1, desc: "", step_desc: "" },
+      { subquest_id: 2, quest_id: 99, sub_order: 2, desc: "   ", step_desc: "" },
+    ];
+    expect(coalesceQuestSubquests(onlyUnlabeledEmpty, false)).toEqual([]);
+  });
+
+  it("bridges over dropped unlabeled empty steps, handles step_desc trimming, one-sided bilingual labels, and subtitle/redacted anchors", () => {
+    const makeConv = (id: number) => ({
+      conversation_key: `quest:9001/talk:${id}:${id}01:0`,
+      collection_id: "quest:9001",
+      subquest_id: id,
+      source_kind: "talk" as const,
+      lines: [
+        makeLine({
+          conversation_key: `quest:9001/talk:${id}:${id}01:0`,
+          collection_id: "quest:9001",
+          dialog_node_id: id * 100 + 1,
+          speaker_name: "派蒙",
+        }),
+      ],
+    });
+
+    const bridgedAndTrimmed: QuestCollectionContent = {
+      content_kind: "quest",
+      locale: "CHS",
+      secondary_locale: null,
+      collection_id: "quest:9001",
+      quest_id: 9001,
+      subquests: [
+        {
+          subquest_id: 900101,
+          quest_id: 9001,
+          sub_order: 1,
+          desc: "  探索遗迹  ",
+          step_desc: "",
+          secondary: { desc: "Explore the ruins", step_desc: "" },
+        },
+        { subquest_id: 900102, quest_id: 9001, sub_order: 2, desc: "", step_desc: "" },
+        {
+          subquest_id: 900103,
+          quest_id: 9001,
+          sub_order: 3,
+          desc: "   ",
+          step_desc: "探索遗迹",
+          secondary: { desc: "Different EN ignored in mono", step_desc: "" },
+        },
+        {
+          subquest_id: 900104,
+          quest_id: 9001,
+          sub_order: 4,
+          desc: "查看石碑",
+          step_desc: "",
+        },
+        { subquest_id: 900105, quest_id: 9001, sub_order: 5, desc: "", step_desc: "" },
+        {
+          subquest_id: 900106,
+          quest_id: 9001,
+          sub_order: 6,
+          desc: "查看石碑",
+          step_desc: "",
+          subtitles: [
+            {
+              cutscene_id: 90010601,
+              subquest_id: 900106,
+              text_key: "CS_900106",
+              text: "石碑动画",
+              change: { kind: "added" },
+            },
+          ],
+        },
+        {
+          subquest_id: 900107,
+          quest_id: 9001,
+          sub_order: 7,
+          desc: "查看石碑",
+          step_desc: "",
+        },
+        {
+          subquest_id: 900108,
+          quest_id: 9001,
+          sub_order: 8,
+          desc: "隐藏过场",
+          step_desc: "",
+        },
+        {
+          subquest_id: 900109,
+          quest_id: 9001,
+          sub_order: 9,
+          desc: "隐藏过场",
+          step_desc: "",
+          redacted_talks: [
+            {
+              redacted_talk_id: 11,
+              collection_id: "quest:9001",
+              subquest_id: 900109,
+              source_kind: "talk",
+              line_count: 4,
+            },
+          ],
+        },
+        {
+          subquest_id: 900110,
+          quest_id: 9001,
+          sub_order: 10,
+          desc: "",
+          step_desc: "",
+          conversations: [makeConv(900110)],
+        },
+        {
+          subquest_id: 900111,
+          quest_id: 9001,
+          sub_order: 11,
+          desc: "尾声",
+          step_desc: "",
+          conversations: [makeConv(900111)],
+        },
+      ],
+    };
+
+    const flat = flattenBoundedScript(bridgedAndTrimmed);
+    expect(
+      flat.steps.map((s) => ({
+        id: s.subquestId,
+        ids: s.subquestIds,
+        label: s.label,
+        secondary: s.secondaryLabel,
+        hasContent: s.hasContent,
+      })),
+    ).toEqual([
+      {
+        id: 900101,
+        ids: [900101, 900103],
+        label: "探索遗迹",
+        secondary: null,
+        hasContent: false,
+      },
+      {
+        id: 900106,
+        ids: [900104, 900106, 900107],
+        label: "查看石碑",
+        secondary: null,
+        hasContent: true,
+      },
+      {
+        id: 900109,
+        ids: [900108, 900109],
+        label: "隐藏过场",
+        secondary: null,
+        hasContent: true,
+      },
+      {
+        id: 900110,
+        ids: [900110],
+        label: "#10",
+        secondary: null,
+        hasContent: true,
+      },
+      {
+        id: 900111,
+        ids: [900111],
+        label: "尾声",
+        secondary: null,
+        hasContent: true,
+      },
+    ]);
+
+    expect(flat.subquestIdToAnchorId.get(900101)).toBe(900101);
+    expect(flat.subquestIdToAnchorId.get(900103)).toBe(900101);
+    expect(flat.subquestIdToAnchorId.has(900102)).toBe(false);
+    expect(flat.subquestIdToAnchorId.get(900104)).toBe(900106);
+    expect(flat.subquestIdToAnchorId.get(900107)).toBe(900106);
+    expect(flat.subquestIdToAnchorId.get(900108)).toBe(900109);
+    expect(flat.changedSubtitles).toEqual([
+      { domId: "subtitle-90010601-CS_900106", subquestId: 900106, changeKind: "added" },
+    ]);
+    expect(flat.outline.map((o) => [o.subquestId, o.hasDialogue, o.redactedLineCount])).toEqual([
+      [900101, false, 0],
+      [900106, true, 0],
+      [900109, true, 4],
+      [900110, true, 0],
+      [900111, true, 0],
+    ]);
+
+    const minimap = buildMinimapModel(flat.lines, new Map(), new Set(), null, false);
+    expect(minimap.dividers).toEqual([{ posFrac: 0.5, label: "尾声", subquestId: 900111 }]);
+
+    const oneSidedSecondary: SubquestView[] = [
+      {
+        subquest_id: 1,
+        quest_id: 1,
+        sub_order: 1,
+        desc: "击败敌人",
+        step_desc: "",
+        secondary: { desc: "  ", step_desc: "Defeat the foe" },
+      },
+      {
+        subquest_id: 2,
+        quest_id: 1,
+        sub_order: 2,
+        desc: "击败敌人",
+        step_desc: "",
+        conversations: [makeConv(2)],
+        secondary: { desc: "", step_desc: "" },
+      },
+      {
+        subquest_id: 3,
+        quest_id: 1,
+        sub_order: 3,
+        desc: "击败敌人",
+        step_desc: "",
+        secondary: { desc: "Defeat the foe", step_desc: "" },
+      },
+      {
+        subquest_id: 4,
+        quest_id: 1,
+        sub_order: 4,
+        desc: "击败敌人",
+        step_desc: "",
+        secondary: { desc: "", step_desc: "  Defeat the foe  " },
+      },
+    ];
+    expect(
+      coalesceQuestSubquests(oneSidedSecondary, true).map((s) => ({
+        ids: s.subquestIds,
+        sec: s.secondaryLabel,
+      })),
+    ).toEqual([
+      { ids: [1], sec: "Defeat the foe" },
+      { ids: [2], sec: null },
+      { ids: [3, 4], sec: "Defeat the foe" },
+    ]);
   });
 });
