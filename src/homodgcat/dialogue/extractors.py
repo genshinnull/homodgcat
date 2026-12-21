@@ -28,6 +28,7 @@ _BINOUTPUT_CHUNK_SIZE = 512
 _ANECDOTE_COND_TYPE = "QUEST_COND_ANECDOTE_STATE_EQUALS"
 _CODEX_GENDER_ITEM_TYPE = "SingleDialogGender"
 _CODEX_PLAYER_TEXT_TYPE = "SpeakerPlayer"
+_IGNORED_QUEST_TAGS: frozenset[str] = frozenset({"MAINQUEST_TAG_ANECDOTE"})
 type _SourceMappingKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
 type _TalkPayload = tuple[int, str | None, tuple[dm.RawDialogNode, ...]]
 
@@ -268,6 +269,11 @@ def _nonzero_int(value: object) -> int | None:
 
 def _as_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
+
+
+def _quest_tag(value: object) -> str | None:
+    tag = _as_str(value)
+    return None if tag is None or tag in _IGNORED_QUEST_TAGS else tag
 
 
 def _as_ints(value: object) -> tuple[int, ...]:
@@ -1407,7 +1413,7 @@ def extract_excel_tables(
                 chapter_id=_nonzero_int(row[1]),
                 series=_nonzero_int(row[2]),
                 quest_type=_as_str(row[3]),
-                quest_tag=_as_str(row[4]),
+                quest_tag=_quest_tag(row[4]),
                 activity_id=_nonzero_int(row[5]),
                 suggest_track_quests=_as_ints(row[8]),
                 title_hash=_nonzero_int(row[6]),

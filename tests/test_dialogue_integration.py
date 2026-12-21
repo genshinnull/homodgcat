@@ -3586,3 +3586,66 @@ def test_dialogue_polish_dag_grouping_tags_and_first_seen(tmp_path: Path) -> Non
             (t.tag, t.quest_count) for t in d.changelog_quest_tags(locale="EN", quest_family="WQ")
         ] == [("MAINQUEST_TAG_SNEZ_QUEEN", 2)]
         assert d.changelog_quest_tags(locale="EN", quest_family="AQ") == []
+
+
+def test_extract_strips_mainquest_tag_anecdote_end_to_end(tmp_path: Path) -> None:
+    excel_dir = tmp_path / "ExcelBinOutput"
+    excel_dir.mkdir(parents=True)
+    main_quests = [
+        {
+            "id": 10801,
+            "chapterId": 0,
+            "series": 0,
+            "type": "WQ",
+            "mainQuestTag": "MAINQUEST_TAG_ANECDOTE",
+            "activityId": 0,
+            "suggestTrackMainQuestList": [],
+            "titleTextMapHash": 9101,
+            "descTextMapHash": 0,
+        },
+        {
+            "id": 10802,
+            "chapterId": 0,
+            "series": 0,
+            "type": "WQ",
+            "mainQuestTag": "MAINQUEST_TAG_GUIDE",
+            "activityId": 0,
+            "suggestTrackMainQuestList": [],
+            "titleTextMapHash": 9102,
+            "descTextMapHash": 0,
+        },
+    ]
+    (excel_dir / "MainQuestExcelConfigData.json").write_text(
+        json.dumps(main_quests), encoding="utf-8"
+    )
+    fm = fx.canonical_field_mapping("7.2", include_dialogue=True)
+    reader = DirectorySnapshotReader(tmp_path)
+    extracted = extract_raw_dialogue_snapshot(
+        reader, reader, fm, version_label="7.2", include_speaker_tables=False
+    )
+    assert extracted.quests[10801].quest_tag is None
+    assert extracted.quests[10802].quest_tag == "MAINQUEST_TAG_GUIDE"
+
+    built = _assemble_snapshot(
+        extracted,
+        keys=(),
+        textmap={"9101": "Hidden Anecdote Shell", "9102": "Guide Quest"},
+    )
+    out_dir = tmp_path / "bundle"
+    _build_mini_dlg(
+        out_dir,
+        collections=built.collections,
+        quests=built.quests,
+    )
+    with q.BundleSearcher(out_dir, manifest_sha256=None) as searcher:
+        dlg = searcher.dialogue
+        assert dlg.browse_counts().quest_tags == 1
+        assert [t.tag for t in dlg.list_quest_tags()] == ["MAINQUEST_TAG_GUIDE"]
+        fx.assert_raises(KeyError, lambda: dlg.get_quest_tag("MAINQUEST_TAG_ANECDOTE"))
+        anec_quest = dlg.get_collection("quest:10801", locale="EN")
+        assert anec_quest.collection.quest_tag is None
+        assert anec_quest.collection.title == "Hidden Anecdote Shell"
+        assert {item.collection_id for item in dlg.list_quests(locale="EN").quests} == {
+            "quest:10801",
+            "quest:10802",
+        }

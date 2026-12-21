@@ -147,9 +147,11 @@ describe("dialogue-filter", () => {
     expect(isPoolCollectionKind("quest")).toBe(false);
 
     expect(matchQuickJumpTags("", en)).toEqual([]);
-    expect(matchQuickJumpTags("travelers tales", en).map((m) => m.tag)).toContain(
-      "MAINQUEST_TAG_ANECDOTE",
+    expect(matchQuickJumpTags("tribal chronicles", en).map((m) => m.tag)).toContain(
+      "MAINQUEST_TAG_NATLAN_TRIBAL",
     );
+    expect(matchQuickJumpTags("travelers tales", en)).toEqual([]);
+    expect(matchQuickJumpTags("MAINQUEST_TAG_ANECDOTE", en)).toEqual([]);
     expect(matchQuickJumpTags("伴月纪闻", zh)).toEqual([
       { tag: "MAINQUEST_TAG_FLOWERLAND", label: "伴月纪闻" },
     ]);
