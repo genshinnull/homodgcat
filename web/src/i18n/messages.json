@@ -802,6 +802,14 @@
       "rubyChangesLabel": {
         "en": "Ruby changes",
         "zh-Hans": "注音改动"
+      },
+      "copyRuby": {
+        "en": "Copy annotation",
+        "zh-Hans": "复制注音"
+      },
+      "copiedRuby": {
+        "en": "Copied annotation",
+        "zh-Hans": "已复制注音"
       }
     },
     "pagination": {

@@ -145,17 +145,6 @@
     line-height: 1.5;
   }
 
-  ruby {
-    ruby-position: over;
-    ruby-align: center;
-  }
-
-  rt {
-    font-size: 0.72em;
-    font-weight: 500;
-    color: var(--ruby-foreground);
-  }
-
   dialog:modal {
     overscroll-behavior: contain;
   }
@@ -173,6 +162,94 @@
 }
 
 @layer components {
+  .ruby-anchor-wrap {
+    position: relative;
+    white-space: nowrap;
+  }
+
+  .ruby-strut {
+    display: inline-block;
+    width: 0;
+    height: var(--ruby-strut-h, 2.05em);
+    vertical-align: baseline;
+    pointer-events: none;
+  }
+
+  .ruby-float {
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    margin-bottom: 0.14em;
+    transform: translateX(calc(-50% + var(--ruby-dx, 0px)));
+    width: max-content;
+    max-width: var(--ruby-max-w, none);
+    white-space: var(--ruby-ws, nowrap);
+    overflow-wrap: break-word;
+    text-wrap: balance;
+    text-align: center;
+    font-size: 0.72em;
+    line-height: 1.18;
+    font-weight: 500;
+    color: var(--ruby-foreground);
+    background-color: transparent;
+    border: 0;
+    border-radius: 3px;
+    padding: 0 2px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .ruby-float:hover {
+    z-index: 1;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    background-color: color-mix(in oklch, var(--ruby-foreground) 12%, transparent);
+  }
+
+  .ruby-float:focus-visible {
+    z-index: 1;
+    outline: 2px solid var(--ring);
+    outline-offset: 1px;
+  }
+
+  .ruby-float[data-copied="true"] {
+    z-index: 1;
+    color: var(--diff-add-foreground);
+  }
+
+  .ruby-copied-check {
+    position: absolute;
+    top: 50%;
+    left: calc(100% + 2px);
+    display: inline-flex;
+    align-items: center;
+    color: var(--diff-add-foreground);
+    transform: translateY(-50%);
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .ruby-float[data-check-side="left"] > .ruby-copied-check {
+    left: auto;
+    right: calc(100% + 2px);
+  }
+
+  .ruby-float[data-copied="true"] > .ruby-copied-check {
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ruby-float {
+      transition:
+        color 120ms ease,
+        background-color 120ms ease;
+    }
+
+    .ruby-copied-check {
+      transition: opacity 120ms ease;
+    }
+  }
+
   .deferred-key-row {
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 72px;

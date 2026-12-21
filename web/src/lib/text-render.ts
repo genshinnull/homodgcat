@@ -15,6 +15,8 @@ export type DiffBlock = DiffEqualBlock | DiffDeleteBlock | DiffInsertBlock | Dif
 export interface HighlightSlice {
   readonly text: string;
   readonly highlighted: boolean;
+  readonly clipLeft?: boolean;
+  readonly clipRight?: boolean;
 }
 
 interface PlainRun {
@@ -24,7 +26,11 @@ interface PlainRun {
 
 interface RubyRun {
   readonly kind: "ruby";
+  readonly anchorMode: "single" | "boundary";
+  readonly rubyText: string;
+  readonly prefixSlices: readonly HighlightSlice[];
   readonly baseSlices: readonly HighlightSlice[];
+  readonly suffixSlices: readonly HighlightSlice[];
   readonly rubySlices: readonly HighlightSlice[];
 }
 
@@ -230,9 +236,9 @@ export interface FormattedSpeakerSignals {
   readonly override: string | null;
 }
 
-const QUOTE_PAIRS: readonly (readonly [string, string])[] = [
-  ["「", "」"],
+const INNER_QUOTE_PAIRS: readonly (readonly [string, string])[] = [
   ["『", "』"],
+  ["「", "」"],
   ["《", "》"],
   ["〈", "〉"],
   ["“", "”"],
@@ -240,8 +246,9 @@ const QUOTE_PAIRS: readonly (readonly [string, string])[] = [
 ];
 
 const ASCII_WORD_RE = /^[A-Za-z0-9'\u2019-]$/;
-const UPPER_START_RE = /^[A-Z]/;
 const CJK_STOP_RE = /^[\s，。！？、；：（）()【】[\]「」『』《》〈〉""''…—,.!?;:\n\r]$/;
+const QUOTE_SENTENCE_STOP_RE = /[，。！？、；：…,.!?;:\n\r]/;
+const WHITESPACE_CHAR_RE = /^\s$/;
 
 const MAX_INLINE_CHARS = 600;
 const MAX_INLINE_LINES = 8;
@@ -286,7 +293,12 @@ function sliceCodepoints(
       slices.push({ text: chars.slice(cursor, hlStart).join(""), highlighted: false });
     }
     if (hlEnd > hlStart) {
-      slices.push({ text: chars.slice(hlStart, hlEnd).join(""), highlighted: true });
+      slices.push({
+        text: chars.slice(hlStart, hlEnd).join(""),
+        highlighted: true,
+        ...(hlStart > span.start ? { clipLeft: true } : {}),
+        ...(hlEnd < span.end ? { clipRight: true } : {}),
+      });
     }
     cursor = hlEnd;
   }
@@ -297,12 +309,12 @@ function sliceCodepoints(
   return slices;
 }
 
-function findQuoteRange(
+function findTightQuoteRange(
   chars: readonly string[],
   offset: number,
 ): readonly [number, number] | null {
-  const maxRadius = 20;
-  for (const [open, close] of QUOTE_PAIRS) {
+  const maxInner = 12;
+  for (const [open, close] of INNER_QUOTE_PAIRS) {
     if (open === close) {
       let lineStart = offset;
       while (lineStart > 0 && chars[lineStart - 1] !== "\n") {
@@ -319,8 +331,8 @@ function findQuoteRange(
       }
     }
     let left = -1;
-    const minLeft = Math.max(0, offset - maxRadius);
-    for (let i = offset; i >= minLeft; i -= 1) {
+    const minLeft = Math.max(0, offset - maxInner);
+    for (let i = Math.min(offset, chars.length - 1); i >= minLeft; i -= 1) {
       if (chars[i] === "\n") break;
       if (chars[i] === open) {
         left = i;
@@ -332,8 +344,8 @@ function findQuoteRange(
     }
     if (left === -1) continue;
     let right = -1;
-    const maxRight = Math.min(chars.length - 1, left + maxRadius + 4);
-    for (let j = Math.max(offset + 1, left + 1); j <= maxRight; j += 1) {
+    const maxRight = Math.min(chars.length - 1, left + maxInner + 1);
+    for (let j = Math.max(offset, left + 1); j <= maxRight; j += 1) {
       if (chars[j] === "\n") break;
       if (chars[j] === close) {
         right = j;
@@ -343,8 +355,11 @@ function findQuoteRange(
         break;
       }
     }
-    if (right > left + 1 && offset >= left && offset < right) {
-      return [left + 1, right];
+    if (right > left + 1 && offset > left && offset <= right) {
+      const inner = chars.slice(left + 1, right).join("");
+      if (!QUOTE_SENTENCE_STOP_RE.test(inner)) {
+        return [left + 1, right];
+      }
     }
   }
   return null;
@@ -354,74 +369,94 @@ function isAsciiWordChar(ch: string | undefined): boolean {
   return ch !== undefined && ASCII_WORD_RE.test(ch);
 }
 
-function isCapitalizedWord(chars: readonly string[], start: number, end: number): boolean {
-  return end > start && UPPER_START_RE.test(chars[start] ?? "");
-}
-
-function anchorRubySpan(
-  chars: readonly string[],
-  ruby: RubyAnnotation,
-  minStart: number,
-): readonly [number, number] | null {
-  if (chars.length === 0) return null;
-  const clampedOffset = Math.max(0, Math.min(chars.length - 1, ruby.offset));
-
-  const quoted = findQuoteRange(chars, clampedOffset);
-  if (quoted !== null && quoted[0] >= minStart && quoted[1] > quoted[0]) {
-    return quoted;
+function trimRubyTextAndHighlights(
+  text: string,
+  spans: readonly HighlightSpan[],
+): { readonly text: string; readonly slices: readonly HighlightSlice[] } | null {
+  const chars = Array.from(text);
+  let trimStart = 0;
+  while (trimStart < chars.length && WHITESPACE_CHAR_RE.test(chars[trimStart] ?? "")) {
+    trimStart += 1;
   }
-
-  let anchor = clampedOffset;
-  if (
-    !isAsciiWordChar(chars[anchor]) &&
-    anchor > minStart &&
-    isAsciiWordChar(chars[anchor - 1]) &&
-    isAsciiWordChar(chars[anchor + 1])
-  ) {
-    let left = anchor - 1;
-    while (left > minStart && isAsciiWordChar(chars[left - 1])) left -= 1;
-    let right = anchor + 1;
-    while (right < chars.length && isAsciiWordChar(chars[right])) right += 1;
-    return [left, right];
+  let trimEnd = chars.length;
+  while (trimEnd > trimStart && WHITESPACE_CHAR_RE.test(chars[trimEnd - 1] ?? "")) {
+    trimEnd -= 1;
   }
-
-  if (isAsciiWordChar(chars[anchor])) {
-    let left = anchor;
-    while (left > minStart && isAsciiWordChar(chars[left - 1])) left -= 1;
-    let right = anchor + 1;
-    while (right < chars.length && isAsciiWordChar(chars[right])) right += 1;
-    const isMultiWordRuby = ruby.text.includes(" ");
-    if (isMultiWordRuby && isCapitalizedWord(chars, left, right)) {
-      if (left >= minStart + 2 && chars[left - 1] === " " && isAsciiWordChar(chars[left - 2])) {
-        let prevLeft = left - 2;
-        while (prevLeft > minStart && isAsciiWordChar(chars[prevLeft - 1])) prevLeft -= 1;
-        if (isCapitalizedWord(chars, prevLeft, left - 1)) {
-          left = prevLeft;
-        }
-      }
-      if (right + 1 < chars.length && chars[right] === " " && isAsciiWordChar(chars[right + 1])) {
-        let nextRight = right + 1;
-        while (nextRight < chars.length && isAsciiWordChar(chars[nextRight])) nextRight += 1;
-        if (isCapitalizedWord(chars, right + 1, nextRight)) {
-          right = nextRight;
-        }
-      }
-    }
-    return [left, right];
-  }
-
-  if (anchor < minStart) {
-    anchor = minStart;
-  }
-  if (anchor >= chars.length) {
+  if (trimStart >= trimEnd) {
     return null;
   }
-  const desiredWidth = ruby.kind === "D" ? 2 : 1;
-  let end = anchor + 1;
-  while (end < chars.length && end - anchor < desiredWidth && !CJK_STOP_RE.test(chars[end] ?? "")) {
+  const trimmedChars = chars.slice(trimStart, trimEnd);
+  const shiftedSpans: HighlightSpan[] = [];
+  for (const span of spans) {
+    const start = Math.max(0, span.start - trimStart);
+    const end = Math.min(trimmedChars.length, span.end - trimStart);
+    if (end > start) {
+      shiftedSpans.push({ start, end });
+    }
+  }
+  return {
+    text: trimmedChars.join(""),
+    slices: sliceCodepoints(trimmedChars, 0, trimmedChars.length, shiftedSpans),
+  };
+}
+
+function extractRubyAnchorLabel(chars: readonly string[], ruby: RubyAnnotation): string | null {
+  if (chars.length === 0) {
+    return null;
+  }
+  const offset = Math.max(0, Math.min(chars.length, ruby.offset));
+  const quoted = findTightQuoteRange(chars, offset);
+  if (quoted !== null && quoted[1] > quoted[0]) {
+    return chars.slice(quoted[0], quoted[1]).join("");
+  }
+
+  const probeIdx =
+    ruby.kind === "S" && offset > 0 && !isAsciiWordChar(chars[offset])
+      ? offset - 1
+      : offset < chars.length && isAsciiWordChar(chars[offset])
+        ? offset
+        : offset > 0 && isAsciiWordChar(chars[offset - 1])
+          ? offset - 1
+          : Math.min(chars.length - 1, offset);
+
+  if (isAsciiWordChar(chars[probeIdx])) {
+    let left = probeIdx;
+    while (left > 0 && isAsciiWordChar(chars[left - 1])) {
+      left -= 1;
+    }
+    let right = probeIdx + 1;
+    while (right < chars.length && isAsciiWordChar(chars[right])) {
+      right += 1;
+    }
+    return chars.slice(left, right).join("");
+  }
+
+  if (ruby.kind === "S" && offset > 0) {
+    const center = offset - 1;
+    let start = center;
+    let end = center + 1;
+    if (start > 0 && !CJK_STOP_RE.test(chars[start - 1] ?? "")) {
+      start -= 1;
+    }
+    if (end < chars.length && !CJK_STOP_RE.test(chars[end] ?? "")) {
+      end += 1;
+    }
+    return chars.slice(start, end).join("");
+  }
+
+  let start = offset;
+  let end = offset;
+  if (start > 0 && !CJK_STOP_RE.test(chars[start - 1] ?? "")) {
+    start -= 1;
+  }
+  if (end < chars.length && !CJK_STOP_RE.test(chars[end] ?? "")) {
     end += 1;
   }
-  return [anchor, end];
+  if (end <= start) {
+    const clamped = Math.min(chars.length - 1, offset);
+    return chars[clamped] ?? null;
+  }
+  return chars.slice(start, end).join("");
 }
 
 export function buildAnnotatedRuns(
@@ -447,45 +482,134 @@ export function buildAnnotatedRuns(
     .map((ruby, index) => ({ ruby, index }))
     .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index);
 
-  const anchored: Array<{
-    start: number;
-    end: number;
+  const positioned: Array<{
+    anchorMode: "single" | "boundary";
+    coreStart: number;
+    coreEnd: number;
     rubyText: string;
-    rubySpans: readonly HighlightSpan[];
+    rubySlices: readonly HighlightSlice[];
   }> = [];
 
-  let cursor = 0;
+  let coreCursor = 0;
   for (const item of indexedRubies) {
-    const span = anchorRubySpan(chars, item.ruby, cursor);
-    if (span === null) continue;
-    const [start, end] = span;
-    if (start < cursor || end <= start) continue;
-    anchored.push({
-      start,
-      end,
-      rubyText: item.ruby.text,
-      rubySpans: rubyHighlightMap.get(item.index) ?? [],
-    });
-    cursor = end;
+    const trimmed = trimRubyTextAndHighlights(
+      item.ruby.text,
+      rubyHighlightMap.get(item.index) ?? [],
+    );
+    if (trimmed === null) {
+      continue;
+    }
+    const clampedOffset = Math.max(0, Math.min(chars.length, item.ruby.offset));
+    if (item.ruby.kind === "S" && clampedOffset > 0 && clampedOffset - 1 >= coreCursor) {
+      const anchorIdx = clampedOffset - 1;
+      positioned.push({
+        anchorMode: "single",
+        coreStart: anchorIdx,
+        coreEnd: anchorIdx + 1,
+        rubyText: trimmed.text,
+        rubySlices: trimmed.slices,
+      });
+      coreCursor = anchorIdx + 1;
+    } else {
+      const boundary = Math.max(coreCursor, clampedOffset);
+      positioned.push({
+        anchorMode: "boundary",
+        coreStart: boundary,
+        coreEnd: boundary,
+        rubyText: trimmed.text,
+        rubySlices: trimmed.slices,
+      });
+      coreCursor = boundary;
+    }
+  }
+
+  if (positioned.length === 0) {
+    return [{ kind: "text", slices: sliceCodepoints(chars, 0, chars.length, textHighlights) }];
   }
 
   const runs: AnnotatedRun[] = [];
   let pos = 0;
-  for (const item of anchored) {
-    if (item.start > pos) {
+
+  for (let i = 0; i < positioned.length; i += 1) {
+    const curr = positioned[i]!;
+    const nextCoreStart = positioned[i + 1]?.coreStart ?? chars.length;
+
+    let wrapStart = curr.coreStart;
+    let wrapEnd = curr.coreEnd;
+
+    if (curr.anchorMode === "single") {
+      if (isAsciiWordChar(chars[curr.coreStart])) {
+        while (wrapStart > pos && isAsciiWordChar(chars[wrapStart - 1])) {
+          wrapStart -= 1;
+        }
+        while (wrapEnd < nextCoreStart && isAsciiWordChar(chars[wrapEnd])) {
+          wrapEnd += 1;
+        }
+      } else if (!CJK_STOP_RE.test(chars[curr.coreStart] ?? "")) {
+        if (wrapStart > pos && !CJK_STOP_RE.test(chars[wrapStart - 1] ?? "")) {
+          wrapStart -= 1;
+        }
+        if (wrapEnd < nextCoreStart && !CJK_STOP_RE.test(chars[wrapEnd] ?? "")) {
+          wrapEnd += 1;
+        }
+      }
+    } else {
+      const prevAscii = wrapStart > pos && isAsciiWordChar(chars[wrapStart - 1]);
+      const nextAscii = wrapEnd < nextCoreStart && isAsciiWordChar(chars[wrapEnd]);
+      if (prevAscii || nextAscii) {
+        if (prevAscii) {
+          while (wrapStart > pos && isAsciiWordChar(chars[wrapStart - 1])) {
+            wrapStart -= 1;
+          }
+        }
+        if (nextAscii) {
+          while (wrapEnd < nextCoreStart && isAsciiWordChar(chars[wrapEnd])) {
+            wrapEnd += 1;
+          }
+        }
+      } else {
+        if (wrapStart > pos && !CJK_STOP_RE.test(chars[wrapStart - 1] ?? "")) {
+          wrapStart -= 1;
+        }
+        if (wrapEnd < nextCoreStart && !CJK_STOP_RE.test(chars[wrapEnd] ?? "")) {
+          wrapEnd += 1;
+        }
+        if (wrapStart === curr.coreStart && wrapEnd === curr.coreEnd) {
+          if (wrapStart > pos && chars[wrapStart - 1] !== "\n") {
+            wrapStart -= 1;
+          } else if (wrapEnd < nextCoreStart && chars[wrapEnd] !== "\n") {
+            wrapEnd += 1;
+          }
+        }
+      }
+    }
+
+    if (wrapStart > pos) {
       runs.push({
         kind: "text",
-        slices: sliceCodepoints(chars, pos, item.start, textHighlights),
+        slices: sliceCodepoints(chars, pos, wrapStart, textHighlights),
       });
     }
-    const rubyChars = Array.from(item.rubyText);
+
     runs.push({
       kind: "ruby",
-      baseSlices: sliceCodepoints(chars, item.start, item.end, textHighlights),
-      rubySlices: sliceCodepoints(rubyChars, 0, rubyChars.length, item.rubySpans),
+      anchorMode: curr.anchorMode,
+      rubyText: curr.rubyText,
+      prefixSlices:
+        wrapStart < curr.coreStart
+          ? sliceCodepoints(chars, wrapStart, curr.coreStart, textHighlights)
+          : [],
+      baseSlices:
+        curr.coreStart < curr.coreEnd
+          ? sliceCodepoints(chars, curr.coreStart, curr.coreEnd, textHighlights)
+          : [],
+      suffixSlices:
+        curr.coreEnd < wrapEnd ? sliceCodepoints(chars, curr.coreEnd, wrapEnd, textHighlights) : [],
+      rubySlices: curr.rubySlices,
     });
-    pos = item.end;
+    pos = wrapEnd;
   }
+
   if (pos < chars.length) {
     runs.push({
       kind: "text",
@@ -540,7 +664,8 @@ function projectSliceAnnotations(
   const projectedRubies: RubyAnnotation[] = [];
   for (let i = 0; i < rubies.length; i += 1) {
     const ruby = rubies[i]!;
-    if (ruby.offset < startOffset || ruby.offset >= endOffset) continue;
+    const includeEnd = ruby.kind === "S" && ruby.offset > startOffset && ruby.offset === endOffset;
+    if (ruby.offset < startOffset || (ruby.offset >= endOffset && !includeEnd)) continue;
     rubyIndexMap.set(i, projectedRubies.length);
     projectedRubies.push({
       offset: ruby.offset - startOffset,
@@ -742,45 +867,29 @@ export function buildMatchedLineExcerpt(
   };
 }
 
-interface AnchoredLineRuby {
-  readonly start: number;
-  readonly end: number;
+interface PositionedLineRuby {
   readonly ruby: RubyAnnotation;
   readonly spans: readonly HighlightSpan[];
 }
 
-function anchorRubiesForChars(
-  chars: readonly string[],
+function collectLineRubies(
   rubies: readonly RubyAnnotation[],
   rubyHighlights: readonly RubyHighlight[] = [],
-): AnchoredLineRuby[] {
-  if (chars.length === 0 || rubies.length === 0) {
+): PositionedLineRuby[] {
+  if (rubies.length === 0) {
     return [];
   }
   const rubyHighlightMap = new Map<number, readonly HighlightSpan[]>();
   for (const rh of rubyHighlights) {
     rubyHighlightMap.set(rh.ruby_index, rh.spans);
   }
-  const indexed = rubies
+  return rubies
     .map((ruby, index) => ({ ruby, index }))
-    .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index);
-
-  const out: AnchoredLineRuby[] = [];
-  let cursor = 0;
-  for (const item of indexed) {
-    const span = anchorRubySpan(chars, item.ruby, cursor);
-    if (span === null) continue;
-    const [start, end] = span;
-    if (start < cursor || end <= start) continue;
-    out.push({
-      start,
-      end,
+    .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index)
+    .map((item) => ({
       ruby: item.ruby,
       spans: rubyHighlightMap.get(item.index) ?? [],
-    });
-    cursor = end;
-  }
-  return out;
+    }));
 }
 
 function projectHighlightSpans(
@@ -860,12 +969,7 @@ function annotateReplaceBlock(
     highlights,
     rubyHighlights,
   );
-  const lineChars = Array.from(lineRange.text);
-  const anchoredLineRubies = anchorRubiesForChars(
-    lineChars,
-    lineProj.rubies,
-    lineProj.rubyHighlights,
-  );
+  const lineRubies = collectLineRubies(lineProj.rubies, lineProj.rubyHighlights);
 
   let segCursor = 0;
   let oldCursor = oldLineStart;
@@ -895,32 +999,21 @@ function annotateReplaceBlock(
 
     const segRubies: RubyAnnotation[] = [];
     const segRubyHighlights: RubyHighlight[] = [];
-    let segAnchorCursor = 0;
-    for (const item of anchoredLineRubies) {
-      if (
-        item.start < segStart ||
-        item.end > segEnd ||
-        item.ruby.offset < segStart ||
-        item.ruby.offset >= segEnd
-      ) {
+    for (const item of lineRubies) {
+      const off = item.ruby.offset;
+      const owned =
+        item.ruby.kind === "S" && off > 0
+          ? off > segStart && off <= segEnd
+          : off >= segStart && off < segEnd;
+      if (!owned) {
         continue;
       }
-      const shiftedRuby: RubyAnnotation = {
-        offset: item.ruby.offset - segStart,
+      const nextIndex = segRubies.length;
+      segRubies.push({
+        offset: off - segStart,
         text: item.ruby.text,
         kind: item.ruby.kind,
-      };
-      const reanchored = anchorRubySpan(segChars, shiftedRuby, segAnchorCursor);
-      if (
-        reanchored === null ||
-        reanchored[0] !== item.start - segStart ||
-        reanchored[1] !== item.end - segStart
-      ) {
-        continue;
-      }
-      segAnchorCursor = reanchored[1];
-      const nextIndex = segRubies.length;
-      segRubies.push(shiftedRuby);
+      });
       if (item.spans.length > 0) {
         segRubyHighlights.push({ ruby_index: nextIndex, spans: [...item.spans] });
       }
@@ -1025,18 +1118,7 @@ function extractAnchoredTextsBySortedIndex(
   if (chars.length === 0) {
     return sortedRubies.map(() => null);
   }
-  const anchors: Array<string | null> = [];
-  let cursor = 0;
-  for (const ruby of sortedRubies) {
-    const span = anchorRubySpan(chars, ruby, cursor);
-    if (span === null || span[0] < cursor || span[1] <= span[0]) {
-      anchors.push(null);
-      continue;
-    }
-    anchors.push(chars.slice(span[0], span[1]).join(""));
-    cursor = span[1];
-  }
-  return anchors;
+  return sortedRubies.map((ruby) => extractRubyAnchorLabel(chars, ruby));
 }
 
 function computeLcsMatches(
@@ -1154,17 +1236,12 @@ export function buildRubyChanges(
   for (let i = 0; i < sortedOld.length; i += 1) {
     const prev = sortedOld[i]!;
     const curr = sortedNew[i]!;
-    const oldAnchor = oldAnchors[i] ?? null;
-    const newAnchor = newAnchors[i] ?? null;
-    if (
-      prev.offset !== curr.offset ||
-      (oldAnchor !== null && newAnchor !== null && oldAnchor !== newAnchor)
-    ) {
+    if (prev.offset !== curr.offset) {
       changes.push({
         kind: "repositioned",
         text: curr.text,
-        oldAnchor,
-        newAnchor,
+        oldAnchor: oldAnchors[i] ?? null,
+        newAnchor: newAnchors[i] ?? null,
         oldOffset: prev.offset,
         newOffset: curr.offset,
       });

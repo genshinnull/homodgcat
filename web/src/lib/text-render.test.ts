@@ -18,57 +18,88 @@ import {
 } from "@/lib/text-render";
 
 describe("text-render", () => {
-  it("anchors Genshin CHS and EN point-offset rubies onto quotes, phrases, and words", () => {
-    const chsText = "赫利俄斯即大日御舆，运载「许伯利翁」的太阳之车。";
-    const chsRuns = buildAnnotatedRuns(
-      chsText,
-      [{ offset: 15, text: "白夜之光", kind: "D" }],
-      [{ start: 13, end: 17 }],
-      [{ ruby_index: 0, spans: [{ start: 0, end: 2 }] }],
+  it("positions Genshin CHS and EN point-offset rubies on S single chars and D boundaries", () => {
+    const chsSingle = buildAnnotatedRuns(
+      "还有鲁科乌暴动的事…",
+      [{ offset: 4, text: "地之阴", kind: "S" }],
+      [{ start: 2, end: 5 }],
+      [{ ruby_index: 0, spans: [{ start: 0, end: 3 }] }],
     );
-    const chsRuby = chsRuns.find((run) => run.kind === "ruby");
-    expect(chsRuby).toBeDefined();
-    expect(chsRuby?.kind === "ruby" && chsRuby.baseSlices.map((s) => s.text).join("")).toBe(
-      "许伯利翁",
-    );
-    expect(chsRuby?.kind === "ruby" && chsRuby.baseSlices[0]?.highlighted).toBe(true);
-    expect(chsRuby?.kind === "ruby" && chsRuby.rubySlices[0]).toEqual({
-      text: "白夜",
+    const singleRuby = chsSingle.find((run) => run.kind === "ruby");
+    expect(singleRuby).toBeDefined();
+    expect(singleRuby?.kind === "ruby" && singleRuby.anchorMode).toBe("single");
+    expect(singleRuby?.kind === "ruby" && singleRuby.prefixSlices).toEqual([
+      { text: "鲁", highlighted: true, clipRight: true },
+    ]);
+    expect(singleRuby?.kind === "ruby" && singleRuby.baseSlices).toEqual([
+      { text: "科", highlighted: true, clipLeft: true, clipRight: true },
+    ]);
+    expect(singleRuby?.kind === "ruby" && singleRuby.suffixSlices).toEqual([
+      { text: "乌", highlighted: true, clipLeft: true },
+    ]);
+    expect(singleRuby?.kind === "ruby" && singleRuby.rubySlices[0]).toEqual({
+      text: "地之阴",
       highlighted: true,
     });
 
-    const chsDouble = buildAnnotatedRuns("之前拿到那把长剑…", [
-      { offset: 6, text: "拂晓神剑", kind: "D" },
+    const chsDouble = buildAnnotatedRuns("果然，圣王陛下说得对", [
+      { offset: 4, text: "蒂沙库恩", kind: "D" },
+      { offset: 6, text: "卡洛穆特", kind: "D" },
     ]);
-    const chsDoubleRuby = chsDouble.find((run) => run.kind === "ruby");
+    const doubleRubies = chsDouble.filter((run) => run.kind === "ruby");
+    expect(doubleRubies).toHaveLength(2);
     expect(
-      chsDoubleRuby?.kind === "ruby" && chsDoubleRuby.baseSlices.map((s) => s.text).join(""),
-    ).toBe("长剑");
+      doubleRubies[0]?.kind === "ruby" && [
+        doubleRubies[0].anchorMode,
+        doubleRubies[0].prefixSlices.map((s) => s.text).join(""),
+        doubleRubies[0].suffixSlices.map((s) => s.text).join(""),
+      ],
+    ).toEqual(["boundary", "圣", "王"]);
+    expect(
+      doubleRubies[1]?.kind === "ruby" && [
+        doubleRubies[1].anchorMode,
+        doubleRubies[1].prefixSlices.map((s) => s.text).join(""),
+        doubleRubies[1].suffixSlices.map((s) => s.text).join(""),
+      ],
+    ).toEqual(["boundary", "陛", "下"]);
 
-    const enText = "Helios is the Dainichi Mikoshi, the solar chariot that drives the Hyperion.";
-    const enRuns = buildAnnotatedRuns(enText, [
-      { offset: 70, text: "Byakuya no Hikari", kind: "S" },
+    const enSingle = buildAnnotatedRuns("Rukou's gone, and the sky looks so scary...", [
+      { offset: 4, text: "The Shadow of the Earth", kind: "S" },
     ]);
-    const enRuby = enRuns.find((run) => run.kind === "ruby");
-    expect(enRuby?.kind === "ruby" && enRuby.baseSlices.map((s) => s.text).join("")).toBe(
-      "Hyperion",
-    );
+    const enSingleRuby = enSingle.find((run) => run.kind === "ruby");
+    expect(
+      enSingleRuby?.kind === "ruby" && [
+        enSingleRuby.anchorMode,
+        enSingleRuby.prefixSlices.map((s) => s.text).join(""),
+        enSingleRuby.baseSlices.map((s) => s.text).join(""),
+        enSingleRuby.suffixSlices.map((s) => s.text).join(""),
+      ],
+    ).toEqual(["single", "Ruk", "o", "u's"]);
 
-    const enProper = buildAnnotatedRuns("Then until I, Kanna Kapatcir, hear that human", [
-      { offset: 21, text: "Great Eagle of the Storm", kind: "S" },
+    const enDouble = buildAnnotatedRuns("and Rukou going on a rampage...", [
+      { offset: 8, text: "The Shadow of Earth", kind: "D" },
     ]);
-    const properRuby = enProper.find((run) => run.kind === "ruby");
-    expect(properRuby?.kind === "ruby" && properRuby.baseSlices.map((s) => s.text).join("")).toBe(
-      "Kanna Kapatcir",
-    );
+    const enDoubleRuby = enDouble.find((run) => run.kind === "ruby");
+    expect(
+      enDoubleRuby?.kind === "ruby" && [
+        enDoubleRuby.anchorMode,
+        enDoubleRuby.prefixSlices.map((s) => s.text).join(""),
+        enDoubleRuby.suffixSlices.map((s) => s.text).join(""),
+      ],
+    ).toEqual(["boundary", "Ruko", "u"]);
 
-    const betweenQuotes = buildAnnotatedRuns('"Alpha" and "Beta"', [
-      { offset: 9, text: "conjunction", kind: "S" },
-    ]);
-    const betweenRuby = betweenQuotes.find((run) => run.kind === "ruby");
-    expect(betweenRuby?.kind === "ruby" && betweenRuby.baseSlices.map((s) => s.text).join("")).toBe(
-      "and",
+    const trimmed = buildAnnotatedRuns(
+      "花羽会的战士",
+      [{ offset: 1, text: "   特拉洛坎", kind: "D" }],
+      [],
+      [{ ruby_index: 0, spans: [{ start: 3, end: 5 }] }],
     );
+    const trimmedRuby = trimmed.find((run) => run.kind === "ruby");
+    expect(trimmedRuby?.kind === "ruby" && trimmedRuby.rubyText).toBe("特拉洛坎");
+    expect(trimmedRuby?.kind === "ruby" && trimmedRuby.rubySlices).toEqual([
+      { text: "特拉", highlighted: true },
+      { text: "洛坎", highlighted: false },
+    ]);
   });
 
   it("handles astral Unicode codepoints identically to Python offsets", () => {
@@ -534,7 +565,7 @@ describe("text-render", () => {
     });
   });
 
-  it("drops rubies straddling replace boundaries and falls back cleanly on text mismatch", () => {
+  it("preserves point-offset rubies across replace boundaries and falls back cleanly on text mismatch", () => {
     const enText = "The Holy Sovereign Kalomte spoke.";
     const enBlocks: DiffBlock[] = [
       {
@@ -559,8 +590,8 @@ describe("text-render", () => {
       }
     }
 
-    const straddleText = "在「梅兹特利」中";
-    const straddleBlocks: DiffBlock[] = [
+    const boundaryText = "在「梅兹特利」中";
+    const boundaryBlocks: DiffBlock[] = [
       {
         kind: "replace",
         segments: [
@@ -571,15 +602,16 @@ describe("text-render", () => {
         ],
       },
     ];
-    const straddleAnnotated = annotateDiffBlocks(straddleBlocks, straddleText, [
-      { offset: 3, text: "流泉之众", kind: "D" },
+    const boundaryAnnotated = annotateDiffBlocks(boundaryBlocks, boundaryText, [
+      { offset: 4, text: "流泉之众", kind: "D" },
     ]);
-    const straddleReplace = straddleAnnotated[0];
-    if (straddleReplace?.kind === "replace") {
-      for (const seg of straddleReplace.segments) {
-        if (seg.op === "equal") {
-          expect(seg.rubies).toEqual([]);
-        }
+    const boundaryReplace = boundaryAnnotated[0];
+    expect(boundaryReplace?.kind).toBe("replace");
+    if (boundaryReplace?.kind === "replace") {
+      const insSeg = boundaryReplace.segments[2];
+      expect(insSeg?.op).toBe("insert");
+      if (insSeg?.op === "insert") {
+        expect(insSeg.rubies).toEqual([{ offset: 0, text: "流泉之众", kind: "D" }]);
       }
     }
 
@@ -692,6 +724,18 @@ describe("text-render", () => {
         {
           oldText: "The Hyperion shines.",
           newText: "The Hyperion shines.",
+          baseTextChanged: false,
+        },
+      ),
+    ).toEqual([]);
+
+    expect(
+      buildRubyChanges(
+        [{ offset: 5, text: "蒂沙库恩", kind: "S" }],
+        [{ offset: 5, text: "蒂沙库恩", kind: "D" }],
+        {
+          oldText: "果然，圣王陛下说得对",
+          newText: "果然，圣王陛下说得对",
           baseTextChanged: false,
         },
       ),
