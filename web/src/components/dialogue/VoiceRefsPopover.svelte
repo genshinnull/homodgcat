@@ -3,8 +3,13 @@
 
   export interface VoiceMenuTarget {
     readonly lineKey: string;
-    readonly dialogNodeId: number;
     readonly voices: readonly DialogueVoiceRefView[];
+  }
+
+  export interface VoiceMenuController {
+    readonly open: (trigger: HTMLElement, target: VoiceMenuTarget, isKeyboard?: boolean) => void;
+    readonly preview: (trigger: HTMLElement, target: VoiceMenuTarget) => void;
+    readonly scheduleClose: (trigger: HTMLElement, relatedTarget?: EventTarget | null) => void;
   }
 </script>
 
@@ -12,10 +17,11 @@
   import Check from "@lucide/svelte/icons/check";
   import Copy from "@lucide/svelte/icons/copy";
   import Volume2 from "@lucide/svelte/icons/volume-2";
-  import X from "@lucide/svelte/icons/x";
   import { onDestroy, tick } from "svelte";
 
+  import { orderVoiceRefs, splitVoicePath } from "@/lib/dialogue-script.ts";
   import { getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { cn } from "@/lib/utils.ts";
 
   interface AnchorablePopoverElement extends HTMLElement {
     showPopover(options?: { source?: HTMLElement }): void;
@@ -27,6 +33,9 @@
     onCopyPath: (id: string, path: string) => void;
   }
 
+  const PREVIEW_OPEN_DELAY_MS = 110;
+  const PREVIEW_CLOSE_DELAY_MS = 180;
+
   let { copiedId, onCopyPath }: Props = $props();
 
   let popoverEl = $state<HTMLElement | null>(null);
@@ -35,11 +44,44 @@
   let isAnchored = $state(false);
   let popTop = $state(0);
   let popLeft = $state(0);
-  let lastClosedTrigger: HTMLElement | null = null;
-  let lastClosedAt = 0;
+  let openTimer: ReturnType<typeof setTimeout> | null = null;
+  let closeTimer: ReturnType<typeof setTimeout> | null = null;
+  let dismissedTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingTrigger: HTMLElement | null = null;
+  let switching = false;
+  let dismissedTrigger: HTMLElement | null = null;
+  let suppressPreviewTrigger: HTMLElement | null = null;
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
+  const orderedVoices = $derived(orderVoiceRefs(target?.voices));
+  const hasTravelerLabels = $derived(
+    orderedVoices.some((voice) => voice.gender === 1 || voice.gender === 2),
+  );
+  const travelerBadgeMinWidth = $derived(uiLang === "zh-Hans" ? "min-w-9" : "min-w-13");
+
+  function clearOpenTimer(): void {
+    if (openTimer !== null) {
+      clearTimeout(openTimer);
+      openTimer = null;
+    }
+    pendingTrigger = null;
+  }
+
+  function clearCloseTimer(): void {
+    if (closeTimer !== null) {
+      clearTimeout(closeTimer);
+      closeTimer = null;
+    }
+  }
+
+  function clearDismissedTrigger(): void {
+    if (dismissedTimer !== null) {
+      clearTimeout(dismissedTimer);
+      dismissedTimer = null;
+    }
+    dismissedTrigger = null;
+  }
 
   function setTriggerExpanded(trigger: HTMLElement | null, expanded: boolean): void {
     if (trigger !== null && trigger.isConnected) {
@@ -48,6 +90,9 @@
   }
 
   onDestroy(() => {
+    clearOpenTimer();
+    clearCloseTimer();
+    clearDismissedTrigger();
     setTriggerExpanded(activeTrigger, false);
   });
 
@@ -77,7 +122,7 @@
     }
     const rect = triggerEl.getBoundingClientRect();
     const width = el.offsetWidth || 340;
-    const height = el.offsetHeight || 156;
+    const height = el.offsetHeight || 96;
     const margin = 8;
     const maxLeft = Math.max(margin, window.innerWidth - width - margin);
     popLeft = Math.max(margin, Math.min(rect.right - width, maxLeft));
@@ -100,49 +145,51 @@
   }
 
   function close(restoreFocus = false): void {
+    clearOpenTimer();
+    clearCloseTimer();
+    clearDismissedTrigger();
     const prevTrigger = activeTrigger;
     const el = popoverEl as AnchorablePopoverElement | null;
     activeTrigger = null;
-    lastClosedTrigger = null;
     setTriggerExpanded(prevTrigger, false);
     if (el !== null && el.matches(":popover-open")) {
       el.hidePopover();
     }
     if (restoreFocus && prevTrigger !== null && prevTrigger.isConnected) {
+      suppressPreviewTrigger = prevTrigger;
       prevTrigger.focus({ preventScroll: true });
+      suppressPreviewTrigger = null;
     }
   }
 
-  export function open(triggerEl: HTMLElement, nextTarget: VoiceMenuTarget): void {
+  function showForTrigger(
+    triggerEl: HTMLElement,
+    nextTarget: VoiceMenuTarget,
+    shouldFocus: boolean,
+  ): void {
     const el = popoverEl as AnchorablePopoverElement | null;
-    if (el === null) {
+    if (el === null || !triggerEl.isConnected) {
       return;
     }
+    clearDismissedTrigger();
     const wasOpen = el.matches(":popover-open");
-    if (wasOpen && activeTrigger === triggerEl) {
-      close(true);
-      return;
-    }
-    if (
-      !wasOpen &&
-      lastClosedTrigger === triggerEl &&
-      typeof performance !== "undefined" &&
-      performance.now() - lastClosedAt < 250
-    ) {
-      lastClosedTrigger = null;
-      return;
-    }
-    lastClosedTrigger = null;
     if (wasOpen) {
+      switching = true;
       setTriggerExpanded(activeTrigger, false);
       el.hidePopover();
+      switching = false;
     }
     target = nextTarget;
     activeTrigger = triggerEl;
     const useAnchor = supportsCssAnchorSource();
     isAnchored = useAnchor;
     void tick().then(() => {
-      if (activeTrigger !== triggerEl || popoverEl === null) {
+      if (activeTrigger !== triggerEl) {
+        return;
+      }
+      if (popoverEl === null || !triggerEl.isConnected) {
+        setTriggerExpanded(triggerEl, false);
+        activeTrigger = null;
         return;
       }
       const current = popoverEl as AnchorablePopoverElement;
@@ -150,7 +197,9 @@
         try {
           current.showPopover({ source: triggerEl });
           setTriggerExpanded(triggerEl, true);
-          focusFirstAction(current);
+          if (shouldFocus) {
+            focusFirstAction(current);
+          }
           return;
         } catch {
           isAnchored = false;
@@ -160,19 +209,150 @@
       current.showPopover();
       positionFallback(triggerEl, current);
       setTriggerExpanded(triggerEl, true);
-      focusFirstAction(current);
+      if (shouldFocus) {
+        focusFirstAction(current);
+      }
     });
   }
 
-  function handleToggle(event: ToggleEvent): void {
-    if (event.newState === "closed") {
+  export function preview(triggerEl: HTMLElement, nextTarget: VoiceMenuTarget): void {
+    const el = popoverEl as AnchorablePopoverElement | null;
+    if (el === null || suppressPreviewTrigger === triggerEl) {
+      return;
+    }
+    const isOpenOrOpening = el.matches(":popover-open") || activeTrigger !== null;
+    clearCloseTimer();
+    if (isOpenOrOpening && activeTrigger === triggerEl) {
+      return;
+    }
+    clearOpenTimer();
+    if (isOpenOrOpening) {
+      showForTrigger(triggerEl, nextTarget, false);
+      return;
+    }
+    pendingTrigger = triggerEl;
+    openTimer = setTimeout(() => {
+      openTimer = null;
+      if (pendingTrigger !== triggerEl) {
+        return;
+      }
+      pendingTrigger = null;
+      showForTrigger(triggerEl, nextTarget, false);
+    }, PREVIEW_OPEN_DELAY_MS);
+  }
+
+  export function scheduleClose(
+    triggerEl: HTMLElement,
+    relatedTarget: EventTarget | null = null,
+  ): void {
+    if (pendingTrigger === triggerEl) {
+      clearOpenTimer();
+    }
+    if (relatedTarget instanceof Node && popoverEl !== null && popoverEl.contains(relatedTarget)) {
+      return;
+    }
+    if (activeTrigger !== triggerEl) {
+      return;
+    }
+    clearCloseTimer();
+    closeTimer = setTimeout(() => {
+      closeTimer = null;
+      if (activeTrigger === triggerEl) {
+        close(false);
+      }
+    }, PREVIEW_CLOSE_DELAY_MS);
+  }
+
+  export function open(
+    triggerEl: HTMLElement,
+    nextTarget: VoiceMenuTarget,
+    isKeyboard = false,
+  ): void {
+    const el = popoverEl as AnchorablePopoverElement | null;
+    if (el === null) {
+      return;
+    }
+    clearOpenTimer();
+    clearCloseTimer();
+    const wasOpen = el.matches(":popover-open");
+    if (wasOpen && activeTrigger === triggerEl) {
+      if (isKeyboard && !el.contains(document.activeElement)) {
+        focusFirstAction(el);
+        return;
+      }
+      close(true);
+      return;
+    }
+    if (!wasOpen && dismissedTrigger === triggerEl) {
+      clearDismissedTrigger();
+      return;
+    }
+    clearDismissedTrigger();
+    showForTrigger(triggerEl, nextTarget, true);
+  }
+
+  function handlePopoverPointerEnter(event: PointerEvent): void {
+    if (event.pointerType === "mouse") {
+      clearCloseTimer();
+    }
+  }
+
+  function handlePopoverPointerLeave(event: PointerEvent): void {
+    if (event.pointerType !== "mouse") {
+      return;
+    }
+    const currentTrigger = activeTrigger;
+    if (currentTrigger === null) {
+      return;
+    }
+    clearCloseTimer();
+    closeTimer = setTimeout(() => {
+      closeTimer = null;
+      if (activeTrigger === currentTrigger) {
+        close(false);
+      }
+    }, PREVIEW_CLOSE_DELAY_MS);
+  }
+
+  function handleBeforeToggle(event: ToggleEvent): void {
+    if (event.newState === "closed" && !switching) {
+      clearCloseTimer();
       if (activeTrigger !== null) {
-        setTriggerExpanded(activeTrigger, false);
-        lastClosedTrigger = activeTrigger;
-        lastClosedAt = typeof performance !== "undefined" ? performance.now() : 0;
+        const closedTrigger = activeTrigger;
+        setTriggerExpanded(closedTrigger, false);
         activeTrigger = null;
+        clearDismissedTrigger();
+        dismissedTrigger = closedTrigger;
+        dismissedTimer = setTimeout(() => {
+          dismissedTimer = null;
+          dismissedTrigger = null;
+        }, 0);
       }
     }
+  }
+
+  function handlePopoverFocusOut(event: FocusEvent): void {
+    if (popoverEl === null || !popoverEl.matches(":popover-open")) {
+      return;
+    }
+    const related = event.relatedTarget;
+    if (related instanceof Node && (popoverEl.contains(related) || related === activeTrigger)) {
+      return;
+    }
+    if (related === null) {
+      queueMicrotask(() => {
+        if (
+          popoverEl !== null &&
+          popoverEl.matches(":popover-open") &&
+          !popoverEl.contains(document.activeElement) &&
+          document.activeElement !== activeTrigger
+        ) {
+          close(false);
+        }
+      });
+      return;
+    }
+    close(false);
   }
 
   function handleFallbackViewportChange(): void {
@@ -218,53 +398,47 @@
   aria-label={t.dialogue.voice.popoverTitle}
   tabindex="-1"
   data-anchored={isAnchored ? "true" : "false"}
-  ontoggle={handleToggle}
+  onbeforetoggle={handleBeforeToggle}
+  onfocusout={handlePopoverFocusOut}
   onkeydown={handlePopoverKeydown}
+  onpointerenter={handlePopoverPointerEnter}
+  onpointerleave={handlePopoverPointerLeave}
   style:--pop-top={`${popTop}px`}
   style:--pop-left={`${popLeft}px`}
-  class="voice-refs-popover w-96 max-w-[calc(100vw-1rem)] rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-lg"
+  class="voice-refs-popover w-max max-w-[min(34rem,calc(100vw-1rem))] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-lg"
 >
   {#if target !== null}
-    <div class="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
-      <div class="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-foreground">
-        <Volume2 class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-        <span class="truncate">{t.dialogue.voice.popoverTitle}</span>
-        <code lang="en" class="shrink-0 font-mono text-[11px] font-normal text-muted-foreground">
-          #{target.dialogNodeId}
-        </code>
-      </div>
-      <button
-        type="button"
-        onclick={() => close(true)}
-        aria-label={t.dialogue.voice.closeVoicePopover}
-        title={t.dialogue.voice.closeVoicePopover}
-        class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-      >
-        <X class="size-3.5" aria-hidden="true" />
-      </button>
-    </div>
-
-    <ul class="mt-2 flex flex-col gap-1.5">
-      {#each target.voices as voice, idx (`${target.lineKey}:${idx}:${voice.source_file}`)}
+    <ul class="flex flex-col gap-1">
+      {#each orderedVoices as voice, idx (`${target.lineKey}:${idx}:${voice.source_file}`)}
         {@const copyId = `voice-pop:${target.lineKey}:${idx}`}
         {@const label = travelerLabel(voice.gender)}
+        {@const pathParts = splitVoicePath(voice.source_file)}
         <li
-          class="flex items-start justify-between gap-2 rounded-lg border border-border-subtle bg-surface-subtle/75 px-2 py-1.5"
+          class="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-subtle/75 px-2 py-1"
         >
-          <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {#if label !== null}
-              <span
-                title={t.dialogue.voice.travelerChoiceTooltip}
-                class="inline-flex shrink-0 items-center rounded border border-border bg-card px-1.5 py-px text-[10px] font-medium text-foreground"
-              >
-                {label}
-              </span>
+          <div class="flex min-w-0 flex-1 items-center gap-1.5">
+            {#if !hasTravelerLabels}
+              <Volume2 class="size-3 shrink-0 text-muted-foreground/80" aria-hidden="true" />
             {/if}
-            <code
-              lang="en"
-              class="min-w-0 flex-1 font-mono text-[11px] break-all text-foreground select-all"
-            >
-              {voice.source_file}
+            {#if hasTravelerLabels}
+              {#if label !== null}
+                <span
+                  class={cn(
+                    "inline-flex shrink-0 items-center justify-center rounded border border-border bg-card px-1.5 py-px text-[10px] font-medium text-foreground",
+                    travelerBadgeMinWidth,
+                  )}
+                >
+                  {label}
+                </span>
+              {:else}
+                <span class={cn("inline-block shrink-0", travelerBadgeMinWidth)} aria-hidden="true"
+                ></span>
+              {/if}
+            {/if}
+            <code lang="en" class="min-w-0 flex-1 font-mono text-[11px] break-all select-all">
+              {#if pathParts.dir}<span class="text-muted-foreground">
+                  {pathParts.dir}
+                </span>{/if}<span class="font-medium text-foreground">{pathParts.filename}</span>
             </code>
           </div>
           <button

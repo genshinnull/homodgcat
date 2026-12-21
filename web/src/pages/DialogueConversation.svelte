@@ -12,7 +12,7 @@
     type SpeakerMenuTarget,
   } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import VoiceRefsPopover, {
-    type VoiceMenuTarget,
+    type VoiceMenuController,
   } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import KeyHistoryDrawer, {
     type HistoryTarget,
@@ -185,9 +185,11 @@
     speakerPopover?.open(trigger, target);
   }
 
-  function openVoiceMenu(trigger: HTMLElement, target: VoiceMenuTarget): void {
-    voicePopover?.open(trigger, target);
-  }
+  const voiceMenu: VoiceMenuController = {
+    open: (trigger, target, isKeyboard) => voicePopover?.open(trigger, target, isKeyboard),
+    preview: (trigger, target) => voicePopover?.preview(trigger, target),
+    scheduleClose: (trigger, relatedTarget) => voicePopover?.scheduleClose(trigger, relatedTarget),
+  };
 
   function navigateLocale(nextLocale: Locale, nextSecondary: Locale | null): void {
     const currentHash =
@@ -386,7 +388,7 @@
         historyTarget = target;
       }}
       onOpenSpeakerMenu={openSpeakerMenu}
-      onOpenVoiceMenu={openVoiceMenu}
+      {voiceMenu}
       onJumpToNode={(_convKey, nodeId) => {
         void jumpToNode(nodeId);
       }}

@@ -743,7 +743,7 @@
     {#if changelogMode}
       <div
         role="group"
-        aria-label={t.changelog.dialogue.changeFilterAriaLabel}
+        aria-label={t.search.changelogFilterAriaLabel}
         class="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
       >
         {#each CHANGELOG_OPTIONS as option (option)}

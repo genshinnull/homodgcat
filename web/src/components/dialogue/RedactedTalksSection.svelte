@@ -12,9 +12,11 @@
   import type { RedactedLineView, RedactedTalkView } from "@/generated/types";
   import {
     DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+    orderVoiceRefs,
     scrollElementIntoViewAsync,
     shouldAutoExpandRedactedTalk,
     shouldInitiallyExpandRedactedTalk,
+    splitVoicePath,
   } from "@/lib/dialogue-script.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
@@ -49,6 +51,7 @@
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
+  const travelerBadgeMinWidth = $derived(uiLang === "zh-Hans" ? "min-w-9" : "min-w-13");
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
@@ -205,7 +208,10 @@
           <ol class="flex flex-col gap-1 border-t border-warning-border/40 px-3 py-2.5">
             {#each talkLines as line, idx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${line.seq_idx}`)}
               {@const clampedDepth = Math.min(line.branch_depth ?? 0, 4)}
-              {@const voices = line.voices ?? []}
+              {@const voices = orderVoiceRefs(line.voices)}
+              {@const hasTravelerLabels = voices.some(
+                (voice) => voice.gender === 1 || voice.gender === 2,
+              )}
               {@const branchTargets = resolveBranchTargets(talkLines, idx)}
               {@const backEdges = line.back_edge_ids ?? []}
               {@const hasPrimarySpeaker = Boolean(line.speaker_name)}
@@ -276,24 +282,35 @@
                     {#each voices as voice, vIdx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${vIdx}:${voice.source_file}`)}
                       {@const copyId = `redacted-voice:${talk.redacted_talk_id}:${line.dialog_node_id}:${vIdx}`}
                       {@const label = travelerLabel(voice.gender)}
-                      <div class="flex flex-wrap items-center gap-1.5">
+                      {@const pathParts = splitVoicePath(voice.source_file)}
+                      <div class="flex min-w-0 items-center gap-1.5">
                         <Volume2
                           class="size-3 shrink-0 text-muted-foreground/80"
                           aria-hidden="true"
                         />
-                        {#if label !== null}
-                          <span
-                            title={t.dialogue.voice.travelerChoiceTooltip}
-                            class="inline-flex shrink-0 items-center rounded border border-border bg-surface-subtle px-1.5 py-px text-[10px] font-medium text-foreground"
-                          >
-                            {label}
-                          </span>
+                        {#if hasTravelerLabels}
+                          {#if label !== null}
+                            <span
+                              class={cn(
+                                "inline-flex shrink-0 items-center justify-center rounded border border-border bg-surface-subtle px-1.5 py-px text-[10px] font-medium text-foreground",
+                                travelerBadgeMinWidth,
+                              )}
+                            >
+                              {label}
+                            </span>
+                          {:else}
+                            <span
+                              class={cn("inline-block shrink-0", travelerBadgeMinWidth)}
+                              aria-hidden="true"
+                            ></span>
+                          {/if}
                         {/if}
-                        <code
-                          lang="en"
-                          class="min-w-0 font-mono text-[11px] break-all text-foreground/90 select-all"
-                        >
-                          {voice.source_file}
+                        <code lang="en" class="min-w-0 font-mono text-[11px] break-all select-all">
+                          {#if pathParts.dir}<span class="text-muted-foreground">
+                              {pathParts.dir}
+                            </span>{/if}<span class="font-medium text-foreground">
+                            {pathParts.filename}
+                          </span>
                         </code>
                         <button
                           type="button"

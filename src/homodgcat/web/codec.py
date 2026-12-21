@@ -6,7 +6,6 @@ import msgspec
 
 from homodgcat.core.tokenize import MAX_EXACT_DEPTH, MAX_EXACT_TERMS, MAX_SEARCH_QUERY_CHARS
 from homodgcat.core.types import (
-    ChangeKind,
     ChangelogFilter,
     Channel,
     CollectionKind,
@@ -90,10 +89,6 @@ _SORT_LOOKUP: dict[str, SearchSort] = {
 }
 _CHANGELOG_LOOKUP: dict[str, ChangelogFilter] = {
     "all": "all",
-    "added": "added",
-    "modified": "modified",
-}
-_CHANGE_KIND_LOOKUP: dict[str, ChangeKind] = {
     "added": "added",
     "modified": "modified",
 }
@@ -942,8 +937,6 @@ def decode_dialogue_changelog(
     if kind is not None and kind != "quest":
         quest_family = None
         quest_tag = None
-    raw_change = _parse_optional_str(_first_param(params, "change"))
-    change_kind = _CHANGE_KIND_LOOKUP.get(raw_change.lower()) if raw_change is not None else None
     return DialogueChangelogQueryState(
         channel=channel,
         locale=locale,
@@ -951,7 +944,6 @@ def decode_dialogue_changelog(
         kind=kind,
         quest_family=quest_family,
         quest_tag=quest_tag,
-        change_kind=change_kind,
     )
 
 

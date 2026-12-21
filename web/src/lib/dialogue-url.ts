@@ -16,7 +16,6 @@ export type DialogueTab = DialogueIndexQueryState["tab"];
 export type DialogueChangeFilter = NonNullable<DialogueIndexQueryState["change"]>;
 export type DialogueChangelogSubView = DialogueChangelogQueryState["view"];
 export type DialogueCollectionView = NonNullable<DialogueCollectionQueryState["view"]>;
-export type ChangeKind = NonNullable<DialogueChangelogQueryState["change_kind"]>;
 
 const DEFAULT_DIALOGUE_PAGE_SIZE = 50;
 const DEFAULT_POOL_RADIUS = 25;
@@ -220,9 +219,6 @@ export function buildDialogueChangelogUrl(state: Partial<DialogueChangelogQueryS
   }
   if (state.quest_tag && (!state.kind || state.kind === "quest")) {
     params.set("tag", state.quest_tag);
-  }
-  if (state.change_kind) {
-    params.set("change", state.change_kind);
   }
   const qs = params.toString();
   return qs ? `/changelog/dialogue?${qs}` : "/changelog/dialogue";

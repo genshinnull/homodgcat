@@ -10,7 +10,7 @@
 
   import type { SpeakerMenuTarget } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import SpeakerHeader from "@/components/dialogue/SpeakerHeader.svelte";
-  import type { VoiceMenuTarget } from "@/components/dialogue/VoiceRefsPopover.svelte";
+  import type { VoiceMenuController } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import type { HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
@@ -19,7 +19,9 @@
   import { createBilingualGridAttachment } from "@/lib/bilingual-grid.ts";
   import {
     groupConversationLines,
+    orderVoiceRefs,
     resolveLineChangeKind,
+    splitVoicePath,
     type ExitSinkHint,
     type PlayscriptGroup,
   } from "@/lib/dialogue-script.ts";
@@ -44,7 +46,7 @@
     showConversationHeader?: boolean;
     onOpenHistory: (target: HistoryTarget) => void;
     onOpenSpeakerMenu?: (trigger: HTMLElement, target: SpeakerMenuTarget) => void;
-    onOpenVoiceMenu?: (trigger: HTMLElement, target: VoiceMenuTarget) => void;
+    voiceMenu?: VoiceMenuController;
     onJumpToNode: (convKey: string, nodeId: number) => void;
     onCopyPermalink: (convKey: string, nodeId: number) => void;
     onCopyLine: (id: string, text: string) => void;
@@ -66,7 +68,7 @@
     showConversationHeader = false,
     onOpenHistory,
     onOpenSpeakerMenu,
-    onOpenVoiceMenu,
+    voiceMenu,
     onJumpToNode,
     onCopyPermalink,
     onCopyLine,
@@ -75,6 +77,7 @@
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
+  const travelerBadgeMinWidth = $derived(uiLang === "zh-Hans" ? "min-w-9" : "min-w-13");
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const hasSecondary = $derived(secondaryLocale !== null);
@@ -179,21 +182,47 @@
 <svelte:window onresize={handleWindowResize} />
 
 {#snippet renderVoiceButton(line: DialogueLineView, key: string)}
-  {@const voices = line.voices ?? []}
-  {#if !showTechIds && voices.length > 0 && onOpenVoiceMenu !== undefined}
+  {@const voices = orderVoiceRefs(line.voices)}
+  {#if !showTechIds && voices.length > 0 && voiceMenu !== undefined}
     <button
       type="button"
       aria-haspopup="dialog"
       aria-expanded="false"
+      onpointerenter={(event) => {
+        if (event.pointerType === "mouse") {
+          voiceMenu.preview(event.currentTarget, {
+            lineKey: key,
+            voices,
+          });
+        }
+      }}
+      onpointerleave={(event) => {
+        if (event.pointerType === "mouse") {
+          voiceMenu.scheduleClose(event.currentTarget);
+        }
+      }}
+      onfocusin={(event) => {
+        if (event.currentTarget.matches(":focus-visible")) {
+          voiceMenu.preview(event.currentTarget, {
+            lineKey: key,
+            voices,
+          });
+        }
+      }}
+      onfocusout={(event) => {
+        voiceMenu.scheduleClose(event.currentTarget, event.relatedTarget);
+      }}
       onclick={(event) =>
-        onOpenVoiceMenu(event.currentTarget, {
-          lineKey: key,
-          dialogNodeId: line.dialog_node_id,
-          voices,
-        })}
+        voiceMenu.open(
+          event.currentTarget,
+          {
+            lineKey: key,
+            voices,
+          },
+          event.detail === 0,
+        )}
       aria-label={t.dialogue.voice.openVoicePopover}
-      title={t.dialogue.voice.openVoicePopover}
-      class="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-muted-foreground/65 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+      class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/65 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
     >
       <Volume2 class="size-3.5" aria-hidden="true" />
     </button>
@@ -248,62 +277,78 @@
 {/snippet}
 
 {#snippet renderTechFooterStrip(line: DialogueLineView)}
-  {@const voices = line.voices ?? []}
+  {@const voices = orderVoiceRefs(line.voices)}
+  {@const hasTravelerLabels = voices.some((voice) => voice.gender === 1 || voice.gender === 2)}
   {@const copyLineId = `line:${conversation.conversation_key}:${line.dialog_node_id}`}
   {@const copyLinkId = `link:${conversation.conversation_key}:${line.dialog_node_id}`}
-  <div
-    class="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle/70 pt-1.5"
-  >
-    <div class="flex min-w-0 flex-wrap items-center gap-1">
-      <code
-        lang="en"
-        class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
-      >
-        #{line.dialog_node_id}
-      </code>
-      <code
-        lang="en"
-        class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
-      >
-        {line.text_key}
-      </code>
-      {#each voices as voice, idx (`tech-voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}:${voice.source_file}`)}
-        {@const voiceCopyId = `voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}`}
-        {@const genderLabel = travelerLabel(voice.gender)}
-        <span
-          class="inline-flex max-w-full items-center gap-1 rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+  <div class="mt-1.5 flex flex-col gap-1.5 border-t border-border-subtle/70 pt-1.5">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-1">
+        <code
+          lang="en"
+          class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
         >
-          <Volume2 class="size-3 shrink-0 opacity-75" aria-hidden="true" />
-          {#if genderLabel !== null}
-            <span
-              title={t.dialogue.voice.travelerChoiceTooltip}
-              class="shrink-0 rounded bg-card px-1 py-px font-sans text-[10px] font-medium text-foreground"
-            >
-              {genderLabel}
-            </span>
-          {/if}
-          <code lang="en" class="break-all select-all">{voice.source_file}</code>
-          <button
-            type="button"
-            onclick={() => onCopyLine(voiceCopyId, voice.source_file)}
-            aria-label={t.dialogue.voice.copyVoicePath}
-            title={copiedId === voiceCopyId
-              ? t.dialogue.voice.copiedVoicePath
-              : t.dialogue.voice.copyVoicePath}
-            class="inline-flex size-4 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
-            {#if copiedId === voiceCopyId}
-              <Check class="size-2.5 text-diff-add-foreground" aria-hidden="true" />
-            {:else}
-              <Copy class="size-2.5" aria-hidden="true" />
+          #{line.dialog_node_id}
+        </code>
+        <code
+          lang="en"
+          class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+        >
+          {line.text_key}
+        </code>
+      </div>
+      <div class="flex shrink-0 items-center gap-1">
+        {@render renderActionButtons(line, copyLineId, copyLinkId)}
+      </div>
+    </div>
+
+    {#if voices.length > 0}
+      <ul class="flex flex-col gap-1">
+        {#each voices as voice, idx (`tech-voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}:${voice.source_file}`)}
+          {@const voiceCopyId = `voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}`}
+          {@const genderLabel = travelerLabel(voice.gender)}
+          {@const pathParts = splitVoicePath(voice.source_file)}
+          <li class="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
+            <Volume2 class="size-3 shrink-0 text-muted-foreground/75" aria-hidden="true" />
+            {#if hasTravelerLabels}
+              {#if genderLabel !== null}
+                <span
+                  class={cn(
+                    "inline-flex shrink-0 items-center justify-center rounded border border-border-subtle bg-surface-subtle px-1.5 py-px font-sans text-[10px] font-medium text-foreground",
+                    travelerBadgeMinWidth,
+                  )}
+                >
+                  {genderLabel}
+                </span>
+              {:else}
+                <span class={cn("inline-block shrink-0", travelerBadgeMinWidth)} aria-hidden="true"
+                ></span>
+              {/if}
             {/if}
-          </button>
-        </span>
-      {/each}
-    </div>
-    <div class="flex shrink-0 items-center gap-1">
-      {@render renderActionButtons(line, copyLineId, copyLinkId)}
-    </div>
+            <code lang="en" class="min-w-0 break-all select-all">
+              {#if pathParts.dir}<span class="text-muted-foreground">
+                  {pathParts.dir}
+                </span>{/if}<span class="font-medium text-foreground">{pathParts.filename}</span>
+            </code>
+            <button
+              type="button"
+              onclick={() => onCopyLine(voiceCopyId, voice.source_file)}
+              aria-label={t.dialogue.voice.copyVoicePath}
+              title={copiedId === voiceCopyId
+                ? t.dialogue.voice.copiedVoicePath
+                : t.dialogue.voice.copyVoicePath}
+              class="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+            >
+              {#if copiedId === voiceCopyId}
+                <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
+              {:else}
+                <Copy class="size-3" aria-hidden="true" />
+              {/if}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
   </div>
 {/snippet}
 
@@ -351,28 +396,23 @@
   {/if}
 {/snippet}
 
-{#snippet renderHoverActions(line: DialogueLineView, mode: "choice" | "floating")}
+{#snippet renderHoverActions(
+  line: DialogueLineView,
+  mode: "choice" | "floating",
+  hasVoiceButton = false,
+)}
   {@const copyLineId = `line:${conversation.conversation_key}:${line.dialog_node_id}`}
   {@const copyLinkId = `link:${conversation.conversation_key}:${line.dialog_node_id}`}
   <div
     class={cn(
       mode === "floating"
-        ? "mt-1.5 hidden min-w-0 flex-wrap items-center justify-end gap-1 group-focus-within/line:flex sm:pointer-events-none sm:absolute sm:right-2 sm:bottom-1 sm:z-10 sm:mt-0 sm:flex sm:flex-nowrap sm:rounded-lg sm:border sm:border-border-subtle sm:bg-card/95 sm:px-1.5 sm:py-0.5 sm:opacity-0 sm:shadow-sm sm:backdrop-blur-xs sm:transition-opacity sm:group-focus-within/line:pointer-events-auto sm:group-focus-within/line:opacity-100 sm:group-hover/line:pointer-events-auto sm:group-hover/line:opacity-100"
-        : "pointer-events-none flex min-w-0 flex-wrap items-center gap-1 opacity-0 transition-opacity group-focus-within/line:pointer-events-auto group-focus-within/line:opacity-100 group-hover/line:pointer-events-auto group-hover/line:opacity-100",
+        ? cn(
+            "mt-1.5 hidden min-w-0 flex-wrap items-center justify-end gap-1 group-focus-within/line:flex sm:pointer-events-none sm:absolute sm:top-1 sm:z-10 sm:mt-0 sm:flex sm:flex-nowrap sm:rounded-lg sm:border sm:border-border-subtle sm:bg-card/95 sm:p-0.5 sm:opacity-0 sm:shadow-sm sm:backdrop-blur-xs sm:transition-opacity sm:group-hover/line:pointer-events-auto sm:group-hover/line:opacity-100 sm:has-focus-visible:pointer-events-auto sm:has-focus-visible:opacity-100 sm:[@media(hover:none)]:group-focus-within/line:pointer-events-auto sm:[@media(hover:none)]:group-focus-within/line:opacity-100",
+            hasVoiceButton ? "sm:right-10" : "sm:right-2",
+          )
+        : "pointer-events-none flex min-w-0 flex-wrap items-center gap-1 opacity-0 transition-opacity group-hover/line:pointer-events-auto group-hover/line:opacity-100 has-focus-visible:pointer-events-auto has-focus-visible:opacity-100 [@media(hover:none)]:group-focus-within/line:pointer-events-auto [@media(hover:none)]:group-focus-within/line:opacity-100",
     )}
   >
-    <code
-      lang="en"
-      class="rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
-    >
-      #{line.dialog_node_id}
-    </code>
-    <code
-      lang="en"
-      class="hidden rounded border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground sm:inline"
-    >
-      {line.text_key}
-    </code>
     {@render renderActionButtons(line, copyLineId, copyLinkId)}
   </div>
 {/snippet}
@@ -585,7 +625,7 @@
               !group.isChoice &&
               !showTechIds &&
               (line.voices?.length ?? 0) > 0 &&
-              onOpenVoiceMenu !== undefined}
+              voiceMenu !== undefined}
             {@const domId = duplicateNodeIds.has(line.dialog_node_id)
               ? undefined
               : `node-${line.dialog_node_id}`}
@@ -672,7 +712,7 @@
                     {@render renderExitHints(group.exitHints, "secondary")}
                   </div>
                   {#if !showTechIds}
-                    <div class="flex items-start justify-end pt-0.5">
+                    <div class="flex items-start justify-end">
                       {#if !group.isChoice}
                         {@render renderVoiceButton(line, key)}
                       {/if}
@@ -708,7 +748,7 @@
                     {@render renderExitHints(group.exitHints, "primary")}
                   </div>
                   {#if hasVoiceButton}
-                    <div class="mt-0.5 shrink-0">
+                    <div class="shrink-0">
                       {@render renderVoiceButton(line, key)}
                     </div>
                   {/if}
@@ -724,7 +764,7 @@
                     {@render renderExitHints(group.exitHints, "primary")}
                   </div>
                   {#if hasVoiceButton}
-                    <div class="mt-0.5 shrink-0">
+                    <div class="shrink-0">
                       {@render renderVoiceButton(line, key)}
                     </div>
                   {/if}
@@ -734,7 +774,7 @@
               {#if showTechIds}
                 {@render renderTechFooterStrip(line)}
               {:else if !group.isChoice}
-                {@render renderHoverActions(line, "floating")}
+                {@render renderHoverActions(line, "floating", hasVoiceButton)}
               {/if}
             </div>
           {/each}

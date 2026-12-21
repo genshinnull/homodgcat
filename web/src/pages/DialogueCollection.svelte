@@ -32,7 +32,7 @@
   } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import VerticalMinimap from "@/components/dialogue/VerticalMinimap.svelte";
   import VoiceRefsPopover, {
-    type VoiceMenuTarget,
+    type VoiceMenuController,
   } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import KeyHistoryDrawer, {
@@ -920,9 +920,11 @@
     speakerPopover?.open(trigger, target);
   }
 
-  function openVoiceMenu(trigger: HTMLElement, target: VoiceMenuTarget): void {
-    voicePopover?.open(trigger, target);
-  }
+  const voiceMenu: VoiceMenuController = {
+    open: (trigger, target, isKeyboard) => voicePopover?.open(trigger, target, isKeyboard),
+    preview: (trigger, target) => voicePopover?.preview(trigger, target),
+    scheduleClose: (trigger, relatedTarget) => voicePopover?.scheduleClose(trigger, relatedTarget),
+  };
 
   function navigateCollection(
     overrides: Partial<{
@@ -2071,7 +2073,7 @@
                           historyTarget = target;
                         }}
                         onOpenSpeakerMenu={openSpeakerMenu}
-                        onOpenVoiceMenu={openVoiceMenu}
+                        {voiceMenu}
                         onJumpToNode={(convKey, nodeId) => {
                           void scrollToLine(convKey, nodeId, {
                             highlight: true,
@@ -2128,7 +2130,7 @@
                         historyTarget = target;
                       }}
                       onOpenSpeakerMenu={openSpeakerMenu}
-                      onOpenVoiceMenu={openVoiceMenu}
+                      {voiceMenu}
                       onJumpToNode={(convKey, nodeId) => {
                         void scrollToLine(convKey, nodeId, {
                           highlight: true,
@@ -2203,7 +2205,7 @@
                       historyTarget = target;
                     }}
                     onOpenSpeakerMenu={openSpeakerMenu}
-                    onOpenVoiceMenu={openVoiceMenu}
+                    {voiceMenu}
                     onJumpToNode={(convKey, nodeId) => {
                       void scrollToLine(convKey, nodeId, {
                         highlight: true,
@@ -2703,7 +2705,7 @@
                       historyTarget = target;
                     }}
                     onOpenSpeakerMenu={openSpeakerMenu}
-                    onOpenVoiceMenu={openVoiceMenu}
+                    {voiceMenu}
                     onJumpToNode={(convKey, nodeId) => {
                       void scrollToLine(convKey, nodeId, {
                         highlight: true,

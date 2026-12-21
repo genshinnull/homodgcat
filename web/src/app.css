@@ -245,6 +245,18 @@
     margin: 0;
   }
 
+  .voice-refs-popover {
+    overflow: visible;
+  }
+
+  .voice-refs-popover::before {
+    content: "";
+    position: absolute;
+    inset-block: -0.4375rem;
+    inset-inline: 0;
+    z-index: -1;
+  }
+
   @supports (position-area: block-end) {
     .speaker-action-popover[data-anchored="true"] {
       position-area: block-end span-inline-end;
@@ -260,7 +272,9 @@
       position-try-fallbacks:
         flip-block,
         flip-inline,
-        flip-block flip-inline;
+        flip-block flip-inline,
+        --voice-span-below,
+        --voice-span-above;
       margin-block: 0.375rem;
     }
   }
@@ -327,4 +341,14 @@
     content-visibility: auto;
     contain-intrinsic-size: auto none auto 48px;
   }
+}
+
+@position-try --voice-span-below {
+  position-area: block-end span-all;
+  margin-inline: auto;
+}
+
+@position-try --voice-span-above {
+  position-area: block-start span-all;
+  margin-inline: auto;
 }

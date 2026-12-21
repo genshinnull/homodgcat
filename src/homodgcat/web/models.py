@@ -15,7 +15,6 @@ from homodgcat.bundle.models import (
     VersionRow,
 )
 from homodgcat.core.types import (
-    ChangeKind,
     ChangelogFilter,
     Channel,
     CollectionKind,
@@ -393,7 +392,6 @@ class DialogueChangelogQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=
     kind: CollectionKind | None
     quest_family: QuestFamily | None
     quest_tag: str | None = None
-    change_kind: ChangeKind | None
 
 
 class ExcelChangelogQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=False):

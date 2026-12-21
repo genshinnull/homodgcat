@@ -404,6 +404,10 @@
         "zh-Hans": "字数由长到短"
       }
     },
+    "changelogFilterAriaLabel": {
+      "en": "Filter by change type",
+      "zh-Hans": "按改动类型筛选"
+    },
     "changelogFilter": {
       "all": {
         "en": "All changes",
@@ -973,9 +977,25 @@
         "en": "All quest tags",
         "zh-Hans": "全部任务标签"
       },
-      "changeFilterAriaLabel": {
-        "en": "Filter by change type",
-        "zh-Hans": "按改动类型筛选"
+      "sectionFilterAriaLabel": {
+        "en": "Filter by changelog section",
+        "zh-Hans": "按改动分区筛选"
+      },
+      "sectionFilterAll": {
+        "en": "All ({count})",
+        "zh-Hans": "全部（{count}）"
+      },
+      "sectionFilterUpdated": {
+        "en": "Revised & Appended ({count})",
+        "zh-Hans": "旧合集修订与增补（{count}）"
+      },
+      "sectionFilterNew": {
+        "en": "New Content ({count})",
+        "zh-Hans": "新增内容（{count}）"
+      },
+      "sectionFilterPools": {
+        "en": "World & Other ({count})",
+        "zh-Hans": "大世界与其他（{count}）"
       },
       "tagQuestsSummary": {
         "en": "{quests} quests · +{added} new",
@@ -1853,10 +1873,6 @@
         "en": "Voice File References",
         "zh-Hans": "配音文件引用"
       },
-      "closeVoicePopover": {
-        "en": "Close voice references",
-        "zh-Hans": "关闭配音文件引用"
-      },
       "copyVoicePath": {
         "en": "Copy voice path",
         "zh-Hans": "复制配音路径"
@@ -1872,10 +1888,6 @@
       "travelerLumine": {
         "en": "Lumine",
         "zh-Hans": "选荧"
-      },
-      "travelerChoiceTooltip": {
-        "en": "Varies by selected Traveler, not speaker gender",
-        "zh-Hans": "按所选旅行者区分，并非说话人性别"
       }
     },
     "redacted": {

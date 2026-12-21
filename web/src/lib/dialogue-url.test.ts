@@ -234,6 +234,17 @@ describe("dialogue-url", () => {
         hash: "node-1000",
       }),
     ).toBe("/dialogue/conversations/global_dialog/1000?channel=BETA#node-1000");
+    expect(buildDialogueChangelogUrl({})).toBe("/changelog/dialogue");
+    expect(
+      buildDialogueChangelogUrl({
+        channel: "REL",
+        locale: "CHS",
+        view: "collections",
+        kind: null,
+        quest_family: null,
+        quest_tag: null,
+      }),
+    ).toBe("/changelog/dialogue");
     expect(
       buildDialogueChangelogUrl({
         view: "speakers",

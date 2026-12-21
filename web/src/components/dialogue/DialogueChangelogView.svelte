@@ -41,7 +41,6 @@
     getPoolLabel,
     getQuestFamilyLabel,
     getQuestTagLabel,
-    type ChangeKind,
     type CollectionKind,
     type DialogueChangelogSubView,
     type QuestFamily,
@@ -69,6 +68,8 @@
   ];
   const QUEST_FAMILIES: readonly QuestFamily[] = ["AQ", "LQ", "EQ", "WQ", "IQ"];
   const DEFAULT_VISIBLE_ENTRY_SPEAKERS = 8;
+
+  type ChangelogSectionFilter = "all" | "updated" | "new" | "pools";
 
   interface EntrySpeakerChip {
     readonly key: string;
@@ -98,6 +99,15 @@
     void clState.channel;
     return "";
   });
+  let sectionFilter = $derived.by<ChangelogSectionFilter>(() => {
+    void clState.channel;
+    void clState.locale;
+    void clState.kind;
+    void clState.quest_family;
+    void clState.quest_tag;
+    void clState.view;
+    return "all";
+  });
   let expandedEntrySpeakers = $state<Record<string, boolean>>({});
   let expandedSpeaker = $derived.by<string | null>(() => {
     void clState.channel;
@@ -125,6 +135,36 @@
   }
 
   const grouped = $derived(groupChangelogEntries(changelog.entries ?? []));
+  const totalCollectionCount = $derived(changelog.entries?.length ?? 0);
+  const updatedBoundedCount = $derived(grouped.updatedBounded.length);
+  const newBoundedCount = $derived(
+    grouped.newChapterGroups.reduce((acc, g) => acc + g.entries.length, 0) +
+      grouped.newTagGroups.reduce((acc, g) => acc + g.entries.length, 0) +
+      grouped.newStandalone.length,
+  );
+  const unboundedPoolsCount = $derived(grouped.unboundedPools.length);
+  const nonEmptySectionCount = $derived(
+    (updatedBoundedCount > 0 ? 1 : 0) +
+      (newBoundedCount > 0 ? 1 : 0) +
+      (unboundedPoolsCount > 0 ? 1 : 0),
+  );
+  const effectiveSectionFilter = $derived.by<ChangelogSectionFilter>(() => {
+    if (sectionFilter === "updated" && updatedBoundedCount === 0) return "all";
+    if (sectionFilter === "new" && newBoundedCount === 0) return "all";
+    if (sectionFilter === "pools" && unboundedPoolsCount === 0) return "all";
+    return sectionFilter;
+  });
+  const showUpdatedSection = $derived(
+    updatedBoundedCount > 0 &&
+      (effectiveSectionFilter === "all" || effectiveSectionFilter === "updated"),
+  );
+  const showNewSection = $derived(
+    newBoundedCount > 0 && (effectiveSectionFilter === "all" || effectiveSectionFilter === "new"),
+  );
+  const showPoolsSection = $derived(
+    unboundedPoolsCount > 0 &&
+      (effectiveSectionFilter === "all" || effectiveSectionFilter === "pools"),
+  );
   const rankedSpeakers = $derived.by<readonly RankedChangelogSpeaker[]>(() => {
     let rank = 0;
     return addedSpeakers.map((speaker) => {
@@ -147,10 +187,7 @@
   );
 
   const hasActiveCollectionFilters = $derived(
-    clState.kind !== null ||
-      clState.quest_family !== null ||
-      clState.quest_tag !== null ||
-      clState.change_kind !== null,
+    clState.kind !== null || clState.quest_family !== null || clState.quest_tag !== null,
   );
 
   const filterScopeKey = $derived(
@@ -162,17 +199,10 @@
   }
 
   function navigateChangelog(overrides: Partial<DialogueChangelogQueryState>): void {
-    const nextView = overrides.view ?? clState.view;
     router.get(
       buildDialogueChangelogUrl({
         ...clState,
         ...overrides,
-        change_kind:
-          nextView === "speakers"
-            ? null
-            : overrides.change_kind !== undefined
-              ? overrides.change_kind
-              : clState.change_kind,
       }),
     );
   }
@@ -455,7 +485,7 @@
               <MessagesSquare class="size-3.5" aria-hidden="true" />
               <span>{t.changelog.dialogue.viewCollections}</span>
               <span class="font-mono text-[11px] opacity-80">
-                {formatCount(changelog.entries?.length ?? 0)}
+                {formatCount(totalCollectionCount)}
               </span>
             {:else}
               <Users class="size-3.5" aria-hidden="true" />
@@ -564,31 +594,89 @@
         {/if}
       {/if}
 
-      {#if clState.view === "collections"}
+      {#if clState.view === "collections" && nonEmptySectionCount > 1}
         <div
           role="group"
-          aria-label={t.changelog.dialogue.changeFilterAriaLabel}
-          class="inline-flex h-8 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+          aria-label={t.changelog.dialogue.sectionFilterAriaLabel}
+          class="flex flex-wrap items-center gap-1.5"
         >
-          {#each [null, "added", "modified"] as const as ck (ck ?? "all")}
+          <button
+            type="button"
+            aria-pressed={effectiveSectionFilter === "all"}
+            onclick={() => {
+              sectionFilter = "all";
+            }}
+            class={cn(
+              "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              effectiveSectionFilter === "all"
+                ? "border-primary bg-primary text-primary-foreground"
+                : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+            )}
+          >
+            {formatMessage(t.changelog.dialogue.sectionFilterAll, {
+              count: formatCount(totalCollectionCount),
+            })}
+          </button>
+
+          {#if updatedBoundedCount > 0}
             <button
               type="button"
-              aria-pressed={clState.change_kind === ck}
-              onclick={() => navigateChangelog({ change_kind: ck as ChangeKind | null })}
+              aria-pressed={effectiveSectionFilter === "updated"}
+              onclick={() => {
+                sectionFilter = "updated";
+              }}
               class={cn(
-                "inline-flex h-full items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                clState.change_kind === ck
-                  ? "bg-primary font-semibold text-primary-foreground"
-                  : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                effectiveSectionFilter === "updated"
+                  ? "border-diff-mod-border bg-diff-mod font-semibold text-diff-mod-foreground"
+                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
               )}
             >
-              {ck === null
-                ? t.search.changelogFilter.all
-                : ck === "added"
-                  ? t.search.changelogFilter.added
-                  : t.search.changelogFilter.modified}
+              {formatMessage(t.changelog.dialogue.sectionFilterUpdated, {
+                count: formatCount(updatedBoundedCount),
+              })}
             </button>
-          {/each}
+          {/if}
+
+          {#if newBoundedCount > 0}
+            <button
+              type="button"
+              aria-pressed={effectiveSectionFilter === "new"}
+              onclick={() => {
+                sectionFilter = "new";
+              }}
+              class={cn(
+                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                effectiveSectionFilter === "new"
+                  ? "border-diff-add-border bg-diff-add font-semibold text-diff-add-foreground"
+                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+              )}
+            >
+              {formatMessage(t.changelog.dialogue.sectionFilterNew, {
+                count: formatCount(newBoundedCount),
+              })}
+            </button>
+          {/if}
+
+          {#if unboundedPoolsCount > 0}
+            <button
+              type="button"
+              aria-pressed={effectiveSectionFilter === "pools"}
+              onclick={() => {
+                sectionFilter = "pools";
+              }}
+              class={cn(
+                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                effectiveSectionFilter === "pools"
+                  ? "border-primary/50 bg-accent font-semibold text-accent-foreground"
+                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+              )}
+            >
+              {formatMessage(t.changelog.dialogue.sectionFilterPools, {
+                count: formatCount(unboundedPoolsCount),
+              })}
+            </button>
+          {/if}
         </div>
       {/if}
     </div>
@@ -601,7 +689,7 @@
       aria-labelledby="dialogue-cl-tab-collections"
       class="flex flex-col gap-5"
     >
-      {#if (changelog.entries?.length ?? 0) === 0}
+      {#if totalCollectionCount === 0}
         <div
           class="flex flex-col items-center gap-2.5 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center text-sm text-muted-foreground"
         >
@@ -615,7 +703,6 @@
                   kind: null,
                   quest_family: null,
                   quest_tag: null,
-                  change_kind: null,
                 })}
             >
               {t.dialogue.browse.clearFilters}
@@ -623,7 +710,7 @@
           {/if}
         </div>
       {:else}
-        {#if grouped.updatedBounded.length > 0}
+        {#if showUpdatedSection}
           <section class="flex flex-col gap-3">
             <div class="flex items-center gap-2">
               <FileDiff class="size-4 text-diff-mod-foreground" aria-hidden="true" />
@@ -631,7 +718,7 @@
                 {t.changelog.dialogue.sectionUpdatedBounded}
               </h2>
               <Badge variant="secondary" class="font-mono">
-                {formatCount(grouped.updatedBounded.length)}
+                {formatCount(updatedBoundedCount)}
               </Badge>
             </div>
 
@@ -728,7 +815,7 @@
           </section>
         {/if}
 
-        {#if grouped.newChapterGroups.length > 0 || grouped.newTagGroups.length > 0 || grouped.newStandalone.length > 0}
+        {#if showNewSection}
           <section class="flex flex-col gap-3">
             <div class="flex items-center gap-2">
               <Sparkles class="size-4 text-diff-add-foreground" aria-hidden="true" />
@@ -736,11 +823,7 @@
                 {t.changelog.dialogue.sectionNewBounded}
               </h2>
               <Badge variant="secondary" class="font-mono">
-                {formatCount(
-                  grouped.newChapterGroups.reduce((acc, g) => acc + g.entries.length, 0) +
-                    grouped.newTagGroups.reduce((acc, g) => acc + g.entries.length, 0) +
-                    grouped.newStandalone.length,
-                )}
+                {formatCount(newBoundedCount)}
               </Badge>
             </div>
 
@@ -979,7 +1062,7 @@
           </section>
         {/if}
 
-        {#if grouped.unboundedPools.length > 0}
+        {#if showPoolsSection}
           <section class="flex flex-col gap-3">
             <div class="flex items-center gap-2">
               <Globe class="size-4 text-primary" aria-hidden="true" />
@@ -987,7 +1070,7 @@
                 {t.changelog.dialogue.sectionUnboundedPools}
               </h2>
               <Badge variant="secondary" class="font-mono">
-                {formatCount(grouped.unboundedPools.length)}
+                {formatCount(unboundedPoolsCount)}
               </Badge>
             </div>
 

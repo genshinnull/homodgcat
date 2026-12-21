@@ -17,11 +17,13 @@ import {
   groupConversationLines,
   matchesSpeakerQuery,
   NEUTRAL_MINIMAP_BAND_COLOR,
+  orderVoiceRefs,
   parseVoiceCueToken,
   prepareConversationLines,
   redactedTalkMatchesVoiceCue,
   shouldAutoExpandRedactedTalk,
   shouldInitiallyExpandRedactedTalk,
+  splitVoicePath,
 } from "@/lib/dialogue-script.ts";
 
 function makeLine(overrides: Partial<DialogueLineView>): DialogueLineView {
@@ -626,5 +628,40 @@ describe("dialogue-script", () => {
     expect(flat.outline).toHaveLength(1);
     expect(flat.outline[0]?.hasDialogue).toBe(true);
     expect(flat.outline[0]?.redactedLineCount).toBe(14);
+  });
+
+  it("orders dual-traveler voice refs Aether-first and splits voice directory and filename", () => {
+    expect(orderVoiceRefs(undefined)).toEqual([]);
+    expect(orderVoiceRefs([])).toEqual([]);
+    const single = [{ source_file: "VO_AQ\\VO_paimon\\vo_01.wem", gender: 0 }];
+    expect(orderVoiceRefs(single)).toEqual(single);
+
+    const reversedSibling = [
+      { source_file: "VO_AQ\\VO_hero\\vo_ZDAQ7037_27_aether_01.wem", gender: 1 },
+      { source_file: "VO_AQ\\VO_heroine\\vo_ZDAQ7037_27_lumine_01.wem", gender: 2 },
+    ];
+    expect(orderVoiceRefs(reversedSibling)).toEqual([
+      { source_file: "VO_AQ\\VO_heroine\\vo_ZDAQ7037_27_lumine_01.wem", gender: 2 },
+      { source_file: "VO_AQ\\VO_hero\\vo_ZDAQ7037_27_aether_01.wem", gender: 1 },
+    ]);
+
+    const untaggedTakes = [
+      { source_file: "VO_AQ\\VO_npc\\take_b.wem", gender: 0 },
+      { source_file: "VO_AQ\\VO_npc\\take_a.wem", gender: 0 },
+    ];
+    expect(orderVoiceRefs(untaggedTakes)).toEqual(untaggedTakes);
+
+    expect(splitVoicePath("VO_AQ\\VO_hero\\vo_ZDAQ7037_27_hero_01.wem")).toEqual({
+      dir: "VO_AQ\\VO_hero\\",
+      filename: "vo_ZDAQ7037_27_hero_01.wem",
+    });
+    expect(splitVoicePath("VO_WQ/VO_NPC/vo_test_01.wem")).toEqual({
+      dir: "VO_WQ/VO_NPC/",
+      filename: "vo_test_01.wem",
+    });
+    expect(splitVoicePath("standalone.wem")).toEqual({
+      dir: "",
+      filename: "standalone.wem",
+    });
   });
 });

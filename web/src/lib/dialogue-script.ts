@@ -3,6 +3,7 @@ import type {
   ConversationView,
   DialogueChangelogEntry,
   DialogueLineView,
+  DialogueVoiceRefView,
   FlatCollectionContent,
   QuestCollectionContent,
   RedactedTalkView,
@@ -951,6 +952,41 @@ export function shouldInitiallyExpandRedactedTalk(
   maxAutoExpandCount = DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
 ): boolean {
   return totalTalkCount <= maxAutoExpandCount && shouldAutoExpandRedactedTalk(talk);
+}
+
+function voiceGenderRank(gender: number | undefined): number {
+  if (gender === 2) {
+    return 0;
+  }
+  if (gender === 1) {
+    return 1;
+  }
+  return 2;
+}
+
+export function orderVoiceRefs(
+  voices: readonly DialogueVoiceRefView[] | undefined,
+): readonly DialogueVoiceRefView[] {
+  if (!voices || voices.length <= 1) {
+    return voices ?? [];
+  }
+  return voices.toSorted((a, b) => voiceGenderRank(a.gender) - voiceGenderRank(b.gender));
+}
+
+export function splitVoicePath(sourceFile: string): {
+  readonly dir: string;
+  readonly filename: string;
+} {
+  const lastBackslash = sourceFile.lastIndexOf("\\");
+  const lastSlash = sourceFile.lastIndexOf("/");
+  const sepIdx = Math.max(lastBackslash, lastSlash);
+  if (sepIdx < 0) {
+    return { dir: "", filename: sourceFile };
+  }
+  return {
+    dir: sourceFile.slice(0, sepIdx + 1),
+    filename: sourceFile.slice(sepIdx + 1),
+  };
 }
 
 export function computeSpeakerVoicedBarPercents(

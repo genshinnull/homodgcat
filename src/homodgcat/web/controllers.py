@@ -1843,7 +1843,6 @@ class PageController(Controller):
                             dialogue_state.kind,
                             dialogue_state.quest_family,
                             dialogue_state.quest_tag,
-                            dialogue_state.change_kind,
                         ),
                     ),
                     lambda: dialogue.changelog(
@@ -1852,7 +1851,6 @@ class PageController(Controller):
                         kind=dialogue_state.kind,
                         quest_family=dialogue_state.quest_family,
                         quest_tag=dialogue_state.quest_tag,
-                        change_kind=dialogue_state.change_kind,
                     ),
                 )
                 dialogue_speakers = await runtime.cache.run_cached(

@@ -1764,6 +1764,17 @@ def test_dialogue_codec_parsing() -> None:
         [("locale", "CHS"), ("kind", "quest"), ("tag", "MAINQUEST_TAG_SNEZ_QUEEN")]
     )
     assert cl_tag_state.quest_tag == "MAINQUEST_TAG_SNEZ_QUEEN"
+    assert "change_kind" not in msgspec.structs.asdict(cl_tag_state)
+
+    cl_legacy_change = decode_dialogue_changelog(
+        [
+            ("locale", "CHS"),
+            ("kind", "quest"),
+            ("tag", "MAINQUEST_TAG_SNEZ_QUEEN"),
+            ("change", "modified"),
+        ]
+    )
+    assert cl_legacy_change == cl_tag_state
 
 
 @pytest.mark.anyio
@@ -2022,8 +2033,30 @@ async def test_inertia_once_props_and_dialogue_routes_end_to_end(
         assert cl_props["state"]["channel"] == "REL"
         assert cl_props["dialogue_state"]["locale"] == "EN"
         assert cl_props["dialogue_state"]["view"] == "speakers"
+        assert "change_kind" not in cl_props["dialogue_state"]
         assert cl_props["dialogue_changelog"] is not None
+        assert cl_props["dialogue_changelog"]["change_kind"] is None
         assert isinstance(cl_props["dialogue_quest_tags"], list)
+
+        cl_default = await client.get(
+            "/changelog/dialogue",
+            headers={"X-Inertia": "true"},
+        )
+        cl_legacy = await client.get(
+            "/changelog/dialogue",
+            params={"change": "modified"},
+            headers={"X-Inertia": "true"},
+        )
+        assert cl_default.status_code == 200
+        assert cl_legacy.status_code == 200
+        cl_default_props = cl_default.json()["props"]
+        cl_legacy_props = cl_legacy.json()["props"]
+        assert "change_kind" not in cl_legacy_props["dialogue_state"]
+        assert cl_legacy_props["dialogue_changelog"]["change_kind"] is None
+        assert (
+            cl_legacy_props["dialogue_changelog"]["entries"]
+            == cl_default_props["dialogue_changelog"]["entries"]
+        )
         ps = cl_props["patch_summary"]
         assert isinstance(ps["dialogue_collections_chs"], int)
         assert isinstance(ps["dialogue_collections_en"], int)

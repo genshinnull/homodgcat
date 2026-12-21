@@ -46,11 +46,20 @@
   let isAnchored = $state(false);
   let popTop = $state(0);
   let popLeft = $state(0);
-  let lastClosedTrigger: HTMLElement | null = null;
-  let lastClosedAt = 0;
+  let switching = false;
+  let dismissedTrigger: HTMLElement | null = null;
+  let dismissedTimer: ReturnType<typeof setTimeout> | null = null;
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
+
+  function clearDismissedTrigger(): void {
+    if (dismissedTimer !== null) {
+      clearTimeout(dismissedTimer);
+      dismissedTimer = null;
+    }
+    dismissedTrigger = null;
+  }
 
   function setTriggerExpanded(trigger: HTMLElement | null, expanded: boolean): void {
     if (trigger !== null && trigger.isConnected) {
@@ -59,6 +68,7 @@
   }
 
   onDestroy(() => {
+    clearDismissedTrigger();
     setTriggerExpanded(activeTrigger, false);
   });
 
@@ -152,10 +162,10 @@
   }
 
   function close(restoreFocus = false): void {
+    clearDismissedTrigger();
     const prevTrigger = activeTrigger;
     const el = popoverEl as AnchorablePopoverElement | null;
     activeTrigger = null;
-    lastClosedTrigger = null;
     setTriggerExpanded(prevTrigger, false);
     if (el !== null && el.matches(":popover-open")) {
       el.hidePopover();
@@ -175,26 +185,28 @@
       close(true);
       return;
     }
-    if (
-      !wasOpen &&
-      lastClosedTrigger === triggerEl &&
-      typeof performance !== "undefined" &&
-      performance.now() - lastClosedAt < 250
-    ) {
-      lastClosedTrigger = null;
+    if (!wasOpen && dismissedTrigger === triggerEl) {
+      clearDismissedTrigger();
       return;
     }
-    lastClosedTrigger = null;
+    clearDismissedTrigger();
     if (wasOpen) {
+      switching = true;
       setTriggerExpanded(activeTrigger, false);
       el.hidePopover();
+      switching = false;
     }
     target = nextTarget;
     activeTrigger = triggerEl;
     const useAnchor = supportsCssAnchorSource();
     isAnchored = useAnchor;
     void tick().then(() => {
-      if (activeTrigger !== triggerEl || popoverEl === null) {
+      if (activeTrigger !== triggerEl) {
+        return;
+      }
+      if (popoverEl === null || !triggerEl.isConnected) {
+        setTriggerExpanded(triggerEl, false);
+        activeTrigger = null;
         return;
       }
       const current = popoverEl as AnchorablePopoverElement;
@@ -216,15 +228,44 @@
     });
   }
 
-  function handleToggle(event: ToggleEvent): void {
-    if (event.newState === "closed") {
+  function handleBeforeToggle(event: ToggleEvent): void {
+    if (event.newState === "closed" && !switching) {
       if (activeTrigger !== null) {
-        setTriggerExpanded(activeTrigger, false);
-        lastClosedTrigger = activeTrigger;
-        lastClosedAt = typeof performance !== "undefined" ? performance.now() : 0;
+        const closedTrigger = activeTrigger;
+        setTriggerExpanded(closedTrigger, false);
         activeTrigger = null;
+        clearDismissedTrigger();
+        dismissedTrigger = closedTrigger;
+        dismissedTimer = setTimeout(() => {
+          dismissedTimer = null;
+          dismissedTrigger = null;
+        }, 0);
       }
     }
+  }
+
+  function handlePopoverFocusOut(event: FocusEvent): void {
+    if (popoverEl === null || !popoverEl.matches(":popover-open")) {
+      return;
+    }
+    const related = event.relatedTarget;
+    if (related instanceof Node && (popoverEl.contains(related) || related === activeTrigger)) {
+      return;
+    }
+    if (related === null) {
+      queueMicrotask(() => {
+        if (
+          popoverEl !== null &&
+          popoverEl.matches(":popover-open") &&
+          !popoverEl.contains(document.activeElement) &&
+          document.activeElement !== activeTrigger
+        ) {
+          close(false);
+        }
+      });
+      return;
+    }
+    close(false);
   }
 
   function handleFallbackViewportChange(): void {
@@ -272,7 +313,8 @@
     : undefined}
   tabindex="-1"
   data-anchored={isAnchored ? "true" : "false"}
-  ontoggle={handleToggle}
+  onbeforetoggle={handleBeforeToggle}
+  onfocusout={handlePopoverFocusOut}
   onkeydown={handlePopoverKeydown}
   style:--pop-top={`${popTop}px`}
   style:--pop-left={`${popLeft}px`}
