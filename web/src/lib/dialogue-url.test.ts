@@ -406,6 +406,8 @@ describe("dialogue-url", () => {
     expect(en.dialogue.tabs.npc).toBe("NPC");
     expect(zh.dialogue.tabs.pools).toBe("对话池");
     expect(en.dialogue.tabs.pools).toBe("Dialogue Pools");
+    expect(zh.dialogue.omniboxPoolsGroup).toBe("对话池");
+    expect(en.dialogue.omniboxPoolsGroup).toBe("Dialogue Pools");
     expect(Object.keys(zh.dialogue.tabs)).toEqual([
       "chapters",
       "quests",
