@@ -2,7 +2,7 @@
 
 Compiles historical Genshin Impact game data into an immutable, read-only SQLite + Tantivy index for localized `CHS`/`EN` fuzzy and exact search, changelogs, dialogue browsing, and localized Excel diffs.
 
-Latest indexed versions: `REL` `7.3` (from `0.9`) and `BETA` `7.3.50`.
+Latest indexed versions: `REL` `7.3` (from `0.9`) and `BETA` `7.3.51`.
 
 ## Quick Start
 

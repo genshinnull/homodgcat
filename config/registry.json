@@ -70,7 +70,8 @@
     "kind": "git",
     "channel": "BETA",
     "commits": {
-      "7.3.50": "4919a2dd6159828a24b9b9f82e60eac1fee29245"
+      "7.3.50": "4919a2dd6159828a24b9b9f82e60eac1fee29245",
+      "7.3.51": "75b8d2c852abd6546c08429dcd7320f2b2e902bf"
     }
   },
   "beta-readable": {
