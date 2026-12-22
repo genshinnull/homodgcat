@@ -11,6 +11,8 @@
     readonly displayName: string;
     readonly locale: Locale;
     readonly secondaryLocale: Locale | null;
+    readonly convKey?: string;
+    readonly nodeId?: number;
   }
 </script>
 
@@ -31,7 +33,7 @@
   interface Props {
     isBounded?: boolean;
     selectedSpeakers?: ReadonlySet<string>;
-    onToggleSpotlight?: (speakerName: string) => void;
+    onToggleSpotlight?: (speakerName: string, target: SpeakerMenuTarget) => void;
   }
 
   let {
@@ -355,8 +357,11 @@
           type="button"
           data-popover-action=""
           onclick={() => {
-            onToggleSpotlight?.(spName);
+            const currentTarget = target;
             close(true);
+            if (currentTarget !== null) {
+              onToggleSpotlight?.(spName, currentTarget);
+            }
           }}
           class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
         >

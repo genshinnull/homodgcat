@@ -1,3 +1,64 @@
+<script lang="ts" module>
+  import type { FlatScriptLine } from "@/lib/dialogue-script.ts";
+
+  export type SpeakerToggleOrigin = "cast-sidebar" | "cast-drawer" | "inline-popover" | "chip";
+
+  export interface SpeakerMatchAnchor {
+    readonly convKey: string;
+    readonly nodeId: number;
+  }
+
+  export interface SpeakerToggleTransition {
+    readonly nextSpeakers: readonly string[];
+    readonly isFirstHighlight: boolean;
+    readonly shouldAutoScroll: boolean;
+    readonly shouldCloseMobileDrawer: boolean;
+    readonly shouldSyncMatchToAnchor: boolean;
+    readonly removedSpeaker: string | null;
+  }
+
+  export function resolveSpeakerToggleTransition(
+    currentSpeakers: readonly string[],
+    speakerName: string,
+    origin: SpeakerToggleOrigin,
+  ): SpeakerToggleTransition {
+    if (currentSpeakers.includes(speakerName)) {
+      return {
+        nextSpeakers: currentSpeakers.filter((sp) => sp !== speakerName),
+        isFirstHighlight: false,
+        shouldAutoScroll: false,
+        shouldCloseMobileDrawer: false,
+        shouldSyncMatchToAnchor: false,
+        removedSpeaker: speakerName,
+      };
+    }
+    const nextSpeakers = [...currentSpeakers, speakerName];
+    const isFirstHighlight = currentSpeakers.length === 0 && nextSpeakers.length === 1;
+    const isCastPanel = origin === "cast-sidebar" || origin === "cast-drawer";
+    return {
+      nextSpeakers,
+      isFirstHighlight,
+      shouldAutoScroll: isFirstHighlight && isCastPanel,
+      shouldCloseMobileDrawer: isFirstHighlight && origin === "cast-drawer",
+      shouldSyncMatchToAnchor: isFirstHighlight && origin === "inline-popover",
+      removedSpeaker: null,
+    };
+  }
+
+  export function resolveSpeakerMatchIndex(
+    matches: readonly Pick<FlatScriptLine, "convKey" | "nodeId">[],
+    anchor: SpeakerMatchAnchor | null | undefined,
+  ): number {
+    if (anchor === null || anchor === undefined || matches.length === 0) {
+      return 0;
+    }
+    const idx = matches.findIndex(
+      (item) => item.convKey === anchor.convKey && item.nodeId === anchor.nodeId,
+    );
+    return idx >= 0 ? idx : 0;
+  }
+</script>
+
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
   import ArrowLeft from "@lucide/svelte/icons/arrow-left";
@@ -66,7 +127,6 @@
     resolveSubtitleChangeKind,
     scrollElementIntoViewAsync,
     type CoalescedSubquestStep,
-    type FlatScriptLine,
   } from "@/lib/dialogue-script.ts";
   import {
     buildDialogueActivityUrl,
@@ -216,6 +276,7 @@
 
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollOpId = 0;
+  let speakerToggleOpId = 0;
   let lastLandedKey: string | null = null;
   let destroyed = false;
 
@@ -811,22 +872,59 @@
     };
   };
 
-  function toggleSpeakerSelection(name: string): void {
-    if (selectedSpeakerSet.has(name)) {
-      selectedSpeakers = selectedSpeakers.filter((sp) => sp !== name);
+  async function toggleSpeakerSelection(
+    name: string,
+    origin: SpeakerToggleOrigin,
+    anchor?: SpeakerMatchAnchor | null,
+  ): Promise<void> {
+    const toggleOpId = ++speakerToggleOpId;
+    const transition = resolveSpeakerToggleTransition(selectedSpeakers, name, origin);
+    selectedSpeakers = [...transition.nextSpeakers];
+
+    if (transition.removedSpeaker !== null) {
       if (selectedSpeakers.length === 0) {
         filterMatchingConvs = false;
       }
       if (
         highlightSource === "speaker" &&
-        (selectedSpeakers.length === 0 || highlightedLineSpeaker === name)
+        (selectedSpeakers.length === 0 || highlightedLineSpeaker === transition.removedSpeaker)
       ) {
         clearHighlight("speaker");
       }
-    } else {
-      selectedSpeakers = [...selectedSpeakers, name];
+      activeSpeakerMatchIdx = 0;
+      return;
     }
+
+    if (transition.shouldSyncMatchToAnchor) {
+      activeSpeakerMatchIdx = resolveSpeakerMatchIndex(visibleSpeakerMatches, anchor);
+      return;
+    }
+
     activeSpeakerMatchIdx = 0;
+
+    if (transition.shouldCloseMobileDrawer) {
+      hoveredSpeaker = null;
+      mobilePanelOpen = false;
+    }
+
+    if (!transition.shouldAutoScroll) {
+      return;
+    }
+
+    await tick();
+    if (destroyed || toggleOpId !== speakerToggleOpId || !selectedSpeakerSet.has(name)) {
+      return;
+    }
+    const firstHit = visibleSpeakerMatches[0];
+    if (firstHit === undefined) {
+      return;
+    }
+    await scrollToLine(firstHit.convKey, firstHit.nodeId, {
+      highlight: true,
+      focus: false,
+      source: "speaker",
+      speakerName: firstHit.line.speaker_name ?? name,
+    });
   }
 
   function stepSpeakerMatch(delta: -1 | 1): void {
@@ -1754,7 +1852,9 @@
                       <button
                         type="button"
                         aria-label={formatMessage(t.search.filters.chipRemove, { label: spName })}
-                        onclick={() => toggleSpeakerSelection(spName)}
+                        onclick={() => {
+                          void toggleSpeakerSelection(spName, "chip");
+                        }}
                         class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground transition-colors hover:border-primary/50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                       >
                         <span
@@ -2257,8 +2357,11 @@
             onCloseMobile={() => {
               mobilePanelOpen = false;
             }}
-            onToggleSpeaker={toggleSpeakerSelection}
+            onToggleSpeaker={(name, fromDrawer) => {
+              void toggleSpeakerSelection(name, fromDrawer ? "cast-drawer" : "cast-sidebar");
+            }}
             onClearSpeakers={() => {
+              speakerToggleOpId += 1;
               selectedSpeakers = [];
               filterMatchingConvs = false;
               clearHighlight("speaker");
@@ -2781,7 +2884,13 @@
     bind:this={speakerPopover}
     isBounded={detail.is_bounded}
     selectedSpeakers={selectedSpeakerSet}
-    onToggleSpotlight={toggleSpeakerSelection}
+    onToggleSpotlight={(speakerName, target) => {
+      const anchor =
+        target.convKey !== undefined && target.nodeId !== undefined
+          ? { convKey: target.convKey, nodeId: target.nodeId }
+          : null;
+      void toggleSpeakerSelection(speakerName, "inline-popover", anchor);
+    }}
   />
 
   <VoiceRefsPopover

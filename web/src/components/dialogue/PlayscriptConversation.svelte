@@ -177,6 +177,22 @@
       }) !== null
     );
   }
+
+  function makeGroupSpeakerMenuHandler(
+    group: PlayscriptGroup,
+  ): ((trigger: HTMLElement, target: SpeakerMenuTarget) => void) | undefined {
+    if (onOpenSpeakerMenu === undefined) {
+      return undefined;
+    }
+    const firstNodeId = group.lines[0]?.dialog_node_id;
+    return (trigger, target) => {
+      onOpenSpeakerMenu(trigger, {
+        ...target,
+        convKey: conversation.conversation_key,
+        ...(firstNodeId !== undefined ? { nodeId: firstNodeId } : {}),
+      });
+    };
+  }
 </script>
 
 <svelte:window onresize={handleWindowResize} />
@@ -541,7 +557,7 @@
                   {accentColor}
                   {showMutedDot}
                   hideNarratorFallback={hasSecSpeaker}
-                  {onOpenSpeakerMenu}
+                  onOpenSpeakerMenu={makeGroupSpeakerMenuHandler(group)}
                 />
               </div>
               <div class={cn("min-w-0 pl-4", hasSecSpeaker ? "border-l border-border-subtle" : "")}>
@@ -555,7 +571,7 @@
                     locale={secondaryLocale}
                     secondaryLocale={locale}
                     hideNarratorFallback={true}
-                    {onOpenSpeakerMenu}
+                    onOpenSpeakerMenu={makeGroupSpeakerMenuHandler(group)}
                   />
                 {/if}
               </div>
@@ -574,7 +590,7 @@
                 {accentColor}
                 {showMutedDot}
                 hideNarratorFallback={hasSecSpeaker}
-                {onOpenSpeakerMenu}
+                onOpenSpeakerMenu={makeGroupSpeakerMenuHandler(group)}
               />
               {#if hasSecSpeaker}
                 <div class="opacity-80">
@@ -587,7 +603,7 @@
                     locale={secondaryLocale}
                     secondaryLocale={locale}
                     hideNarratorFallback={true}
-                    {onOpenSpeakerMenu}
+                    onOpenSpeakerMenu={makeGroupSpeakerMenuHandler(group)}
                   />
                 </div>
               {/if}
@@ -603,7 +619,7 @@
                 {secondaryLocale}
                 {accentColor}
                 {showMutedDot}
-                {onOpenSpeakerMenu}
+                onOpenSpeakerMenu={makeGroupSpeakerMenuHandler(group)}
               />
             </div>
           {/if}

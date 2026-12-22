@@ -25,7 +25,7 @@
     mobileOpen: boolean;
     onCloseDesktop: () => void;
     onCloseMobile: () => void;
-    onToggleSpeaker: (name: string) => void;
+    onToggleSpeaker: (name: string, fromDrawer: boolean) => void;
     onClearSpeakers: () => void;
     onHoverSpeaker: (name: string | null) => void;
     onJumpToSubquest: (subquestId: number) => void;
@@ -275,7 +275,7 @@
                   <button
                     type="button"
                     aria-pressed={isSelected}
-                    onclick={() => onToggleSpeaker(sp.name)}
+                    onclick={() => onToggleSpeaker(sp.name, isDrawer)}
                     onpointerenter={(event) => {
                       if (event.pointerType === "mouse") {
                         onHoverSpeaker(sp.name);
