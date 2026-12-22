@@ -47,7 +47,6 @@ type _ConvHeader = tuple[
     str,
     int,
     str,
-    str,
 ]
 type _LinePayload = tuple[
     str,
@@ -788,7 +787,6 @@ def _dedup_conversations_and_lines(
                 conv.origin_label_en,
                 int(conv.has_dialog_chains),
                 conv.conds_json,
-                conv.next_talk_ids_json,
             )
             unified_convs.append((conv_id, header, 1, 0))
             line_start = len(unified_lines)
@@ -824,7 +822,6 @@ def _dedup_conversations_and_lines(
                 conv.origin_label_en,
                 int(conv.has_dialog_chains),
                 conv.conds_json,
-                conv.next_talk_ids_json,
             )
             local_lines = beta_lines_by_conv.get(conv.conversation_id, ())
             payloads = [_line_payload(line, beta_speaker_map) for line in local_lines]

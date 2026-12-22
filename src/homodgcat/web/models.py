@@ -41,7 +41,6 @@ from homodgcat.query.models import (
     CollectionSpeakerBreakdown,
     CollectionSummary,
     ConditionBadgeView,
-    ConversationJumpTarget,
     ConversationResponse,
     DialogueBrowseCounts,
     DialogueChangeFilterCounts,
@@ -81,11 +80,10 @@ type DialogueTab = Literal[
     "events",
     "anecdotes",
     "modes",
-    "world",
-    "archives",
+    "npc",
+    "pools",
 ]
 type DialogueModeSub = Literal["homeworld", "gcg", "role_combat"]
-type DialogueWorldSub = Literal["npc", "interactable"]
 type DialogueChangelogSubView = Literal["collections", "speakers"]
 type DialogueCollectionView = Literal["conversations", "redacted"]
 type ExcelViewMode = Literal["records", "json"]
@@ -438,7 +436,7 @@ class ChangelogPageProps(msgspec.Struct, frozen=True, kw_only=True):
 class DialogueIndexQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     channel: Channel
     tab: DialogueTab
-    sub: str | None = None
+    sub: DialogueModeSub | None = None
     locale: Locale
     quest_family: QuestFamily | None
     chapter_style: str | None
@@ -710,7 +708,6 @@ WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     CollectionListPage,
     CollectionSpeakersResponse,
     ConditionBadgeView,
-    ConversationJumpTarget,
     DialogueActivityPageProps,
     DialogueChangelogQueryState,
     DialogueChapterPageProps,

@@ -446,6 +446,18 @@ def _validate_dialogue_sources(
                 f"{schema_models.NPC_TABLE}.isDaily -> {is_daily_key!r}: "
                 f"{len(overlap)} HomeWorldNPC IDs marked isDaily=True"
             )
+    if (act_daily_key := npc_fields.get("isActivityDailyNpc")) is not None and homeworld_npc_ids:
+        npc_id_key = npc_fields["id"]
+        act_daily_true_ids = {
+            nid
+            for row in validator.loaded[schema_models.NPC_TABLE]
+            if row.get(act_daily_key) is True and helpers.is_strict_int(nid := row.get(npc_id_key))
+        }
+        if overlap := act_daily_true_ids & homeworld_npc_ids:
+            validator.errors.append(
+                f"{schema_models.NPC_TABLE}.isActivityDailyNpc -> {act_daily_key!r}: "
+                f"{len(overlap)} HomeWorldNPC IDs marked isActivityDailyNpc=True"
+            )
 
     quest_fields = validator.mapping.get_fields(schema_models.MAIN_QUEST_TABLE)
     if not any(

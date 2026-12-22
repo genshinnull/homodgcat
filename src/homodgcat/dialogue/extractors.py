@@ -1496,6 +1496,7 @@ def extract_excel_tables(
     npc_has_json = "jsonName" in npc_fields
     npc_has_inv = "invisiable" in npc_fields
     npc_has_daily = "isDaily" in npc_fields
+    npc_has_act_daily = "isActivityDailyNpc" in npc_fields
     npc_field_names = "id nameTextMapHash"
     npc_field_types: list[object] = [_OPT_INT_TYPE, _OPT_INT_TYPE]
     if npc_has_json:
@@ -1507,6 +1508,9 @@ def extract_excel_tables(
     if npc_has_daily:
         npc_field_names += " isDaily"
         npc_field_types.append(_OPT_BOOL_TYPE)
+    if npc_has_act_daily:
+        npc_field_names += " isActivityDailyNpc"
+        npc_field_types.append(_OPT_BOOL_TYPE)
 
     def _build_npc(npc_id: int, row: tuple[object, ...]) -> dm.RawNpc:
         idx = 2
@@ -1517,12 +1521,16 @@ def extract_excel_tables(
         if npc_has_inv:
             idx += 1
         is_daily = _as_bool(row[idx]) if npc_has_daily else False
+        if npc_has_daily:
+            idx += 1
+        is_activity_daily_npc = _as_bool(row[idx]) if npc_has_act_daily else False
         return dm.RawNpc(
             id=npc_id,
             name_hash=_nonzero_int(row[1]),
             json_name=json_name,
             invisiable=invisiable,
             is_daily=is_daily,
+            is_activity_daily_npc=is_activity_daily_npc,
         )
 
     hw_npc_fields = (

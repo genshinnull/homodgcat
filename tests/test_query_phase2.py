@@ -14,7 +14,6 @@ from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
 from homodgcat.query import (
     BundleSearcher,
     ConditionBadgeView,
-    ConversationJumpTarget,
     FlatCollectionContent,
     QuestCollectionContent,
 )
@@ -139,7 +138,6 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 0,
                 0,
             ),
-            ("REL", "homeworld:spirit:tubby", "homeworld", None, 1, 1001, "阿圆", "Tubby", 1, 1, 0),
             ("REL", "homeworld:9047", "homeworld", None, 9147, 9047, "枫原万叶", "Kazuha", 1, 1, 0),
             (
                 "REL",
@@ -161,34 +159,9 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
             ("REL", "npc:3159", "npc", None, 3159, 3159, "五百藏", "Ioroi", 0, 0, 0),
             ("REL", "npc:4001", "npc", None, 4001, 4001, "蒙德卫兵", "Mondstadt Guard", 0, 0, 0),
             ("REL", "npc:4002", "npc", None, 4002, 4002, "凯瑟琳", "Katheryne", 0, 0, 0),
-            (
-                "REL",
-                "interactable:gadget_mondstadt",
-                "interactable",
-                None,
-                0,
-                None,
-                "蒙德物件与公告板",
-                "Mondstadt Objects & Boards",
-                0,
-                0,
-                0,
-            ),
-            (
-                "REL",
-                "interactable:world_shrines_props",
-                "interactable",
-                None,
-                11,
-                None,
-                "七天神像与世界交互点",
-                "Statues & World Interaction Points",
-                1,
-                1,
-                0,
-            ),
-            ("REL", "talk_type:NARRATOR", "talk_type", None, 0, None, "", "", 0, 0, 0),
-            ("REL", "talk_type:OTHER", "talk_type", None, 1, None, "", "", 0, 0, 0),
+            ("REL", "talk_type:GADGET", "talk_type", None, 0, None, "", "", 1, 1, 0),
+            ("REL", "talk_type:FREE", "talk_type", None, 1, None, "", "", 1, 1, 0),
+            ("REL", "talk_type:NARRATOR", "talk_type", None, 2, None, "", "", 0, 0, 0),
             ("REL", "global_dialog", "global_dialog", None, 0, None, "", "", 0, 0, 0),
             ("REL", "reminder", "reminder", None, 0, None, "", "", 0, 0, 0),
             (
@@ -262,7 +235,7 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
         )
         conn.execute(
             "INSERT INTO collection_speaker_counts "
-            "VALUES ('REL', 'homeworld:spirit:tubby', 2, 1, 0, 0, '', '')"
+            "VALUES ('REL', 'homeworld:9047', 2, 1, 0, 0, '', '')"
         )
 
         conds_npc_main = bm.encode_condition_badges(
@@ -294,7 +267,6 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "",
                 0,
                 conds_npc_main,
-                bm.encode_int_list([1002]),
             ),
             (
                 2,
@@ -313,7 +285,6 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "",
                 0,
                 "",
-                bm.encode_int_list([1003, 1004, 99999, 1002]),
             ),
             (
                 3,
@@ -332,7 +303,6 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "",
                 0,
                 "",
-                bm.encode_int_list([1005]),
             ),
             (
                 4,
@@ -350,7 +320,6 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "",
                 "",
                 0,
-                "",
                 "",
             ),
             (
@@ -370,7 +339,6 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "",
                 0,
                 "",
-                "",
             ),
             (
                 6,
@@ -388,7 +356,6 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "",
                 "",
                 1,
-                "",
                 "",
             ),
             (
@@ -408,12 +375,11 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "Bird and Blossom Park",
                 0,
                 bm.encode_condition_badges([bm.StoredConditionBadge(kind="time_night")]),
-                "",
             ),
             (
                 8,
-                "talk:interactable:statue",
-                "interactable:world_shrines_props",
+                "talk:free:statue",
+                "talk_type:FREE",
                 None,
                 "talk",
                 30306,
@@ -427,11 +393,28 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 "Statue of The Seven",
                 0,
                 "",
+            ),
+            (
+                9,
+                "talk:gadget:tubby",
+                "talk_type:GADGET",
+                None,
+                "talk",
+                70001,
+                "GADGET",
+                0,
+                1,
+                1,
+                0,
+                None,
+                "阿圆",
+                "Tubby",
+                0,
                 "",
             ),
         ]
         conn.executemany(
-            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             conversations,
         )
 
@@ -503,7 +486,7 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
             (
                 11,
                 8,
-                "interactable:world_shrines_props",
+                "talk_type:FREE",
                 0,
                 3030601,
                 "3030601",
@@ -514,6 +497,25 @@ def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
                 None,
                 1,
                 "30306",
+                0,
+                "",
+                1,
+                0,
+            ),
+            (
+                12,
+                9,
+                "talk_type:GADGET",
+                0,
+                7000101,
+                "7000101",
+                13,
+                14,
+                2,
+                None,
+                None,
+                1,
+                "10212",
                 0,
                 "",
                 1,
@@ -595,12 +597,12 @@ def test_browse_counts_and_list_collections_page(tmp_path: Path) -> None:
         counts = searcher.dialogue.browse_counts()
         assert counts.quests == 2
         assert counts.anecdotes == 1
-        assert counts.homeworld == 3
+        assert counts.homeworld == 2
         assert counts.gcg == 1
         assert counts.role_combat == 1
         assert counts.npc == 5
-        assert counts.interactable == 2
-        assert counts.pools == 4
+        assert counts.pools == 5
+        assert not hasattr(counts, "interactable")
 
         page1 = searcher.dialogue.list_collections_page("npc", locale="CHS", page=1, limit=2)
         assert page1.kind == "npc"
@@ -646,14 +648,15 @@ def test_browse_counts_and_list_collections_page(tmp_path: Path) -> None:
             searcher.dialogue.list_collections_page("npc", page=0)
 
 
-def test_conversation_metadata_conditions_and_next_talks_hydration(tmp_path: Path) -> None:
+def test_conversation_metadata_conditions_and_origin_labels(tmp_path: Path) -> None:
     bundle_dir, pin = build_phase2_query_bundle(tmp_path / "bundle")
     with BundleSearcher(bundle_dir, manifest_sha256=pin) as searcher:
         npc_chs = searcher.dialogue.get_collection_content("npc:1417", locale="CHS")
         assert isinstance(npc_chs, FlatCollectionContent)
         assert len(npc_chs.conversations) == 5
 
-        c0, c1, c2, c3, c4 = npc_chs.conversations
+        c0, c1, _c2, _c3, c4 = npc_chs.conversations
+        assert not hasattr(c0, "next_talks")
         assert c0.origin_kind is None
         assert c0.origin_label is None
         assert c0.has_dialog_chains is False
@@ -665,29 +668,7 @@ def test_conversation_metadata_conditions_and_next_talks_hydration(tmp_path: Pat
             ConditionBadgeView(kind="active_avatar", label="琴"),
             ConditionBadgeView(kind="active_avatar", label=None),
         ]
-        assert c0.next_talks == []
-
         assert c1.origin_kind == "blossom"
-        assert len(c1.next_talks) == 2
-        assert c1.next_talks[0] == ConversationJumpTarget(
-            conv_key="talk:npc:1417:1003",
-            talk_id=1003,
-            label="关于锻造",
-        )
-        assert c1.next_talks[1].conv_key == "talk:npc:1417:1004"
-        assert c1.next_talks[1].talk_id == 1004
-        assert c1.next_talks[1].label.endswith("…")
-        assert "\n" not in c1.next_talks[1].label
-        assert len(c1.next_talks[1].label) <= 37
-
-        assert c2.next_talks == [
-            ConversationJumpTarget(
-                conv_key="talk:npc:1417:1005",
-                talk_id=1005,
-                label="#1005",
-            )
-        ]
-        assert c3.next_talks == []
         assert c4.origin_kind == "npc_other"
 
         npc_en = searcher.dialogue.get_collection_content("npc:1417", locale="EN")
@@ -695,21 +676,13 @@ def test_conversation_metadata_conditions_and_next_talks_hydration(tmp_path: Pat
         assert npc_en.conversations[0].conditions[0].quest_title == "Winds of Mondstadt"
         assert npc_en.conversations[0].conditions[1].quest_title == "After the Prologue"
         assert npc_en.conversations[0].conditions[4].label == "Jean"
-        assert npc_en.conversations[1].next_talks[0].label == "About forging"
-        en_long_label = npc_en.conversations[1].next_talks[1].label
-        assert en_long_label.endswith("…")
-        assert len(en_long_label) <= 49
 
         single_c0 = searcher.dialogue.get_conversation("talk:npc:1417:1001", locale="EN")
         assert single_c0.conversation.conditions == npc_en.conversations[0].conditions
-        assert single_c0.conversation.next_talks == []
+        assert not hasattr(single_c0.conversation, "next_talks")
 
         single_c1 = searcher.dialogue.get_conversation("talk:npc:1417:1002", locale="EN")
         assert single_c1.conversation.origin_kind == "blossom"
-        assert single_c1.conversation.next_talks == npc_en.conversations[1].next_talks
-
-        single_c2 = searcher.dialogue.get_conversation("talk:npc:1417:1003", locale="CHS")
-        assert single_c2.conversation.next_talks == c2.next_talks
 
         quest_content = searcher.dialogue.get_collection_content("quest:101", locale="CHS")
         assert isinstance(quest_content, QuestCollectionContent)
@@ -726,17 +699,16 @@ def test_conversation_metadata_conditions_and_next_talks_hydration(tmp_path: Pat
         assert hw_en.conversations[0].origin_label == "Bird and Blossom Park"
         assert hw_chs.conversations[0].conditions == [ConditionBadgeView(kind="time_night")]
 
-        statue_chs = searcher.dialogue.get_collection_content(
-            "interactable:world_shrines_props", locale="CHS"
-        )
-        statue_en = searcher.dialogue.get_collection_content(
-            "interactable:world_shrines_props", locale="EN"
-        )
-        assert isinstance(statue_chs, FlatCollectionContent)
-        assert isinstance(statue_en, FlatCollectionContent)
+        statue_chs = searcher.dialogue.get_pool_page("talk_type:FREE", locale="CHS")
+        statue_en = searcher.dialogue.get_pool_page("talk_type:FREE", locale="EN")
         assert statue_chs.conversations[0].origin_kind is None
         assert statue_chs.conversations[0].origin_label == "七天神像"
         assert statue_en.conversations[0].origin_label == "Statue of The Seven"
+
+        tubby_chs = searcher.dialogue.get_pool_page("talk_type:GADGET", locale="CHS")
+        tubby_en = searcher.dialogue.get_pool_page("talk_type:GADGET", locale="EN")
+        assert tubby_chs.conversations[0].origin_label == "阿圆"
+        assert tubby_en.conversations[0].origin_label == "Tubby"
 
 
 def test_redacted_talk_metadata_speakers_gating(tmp_path: Path) -> None:
@@ -770,19 +742,14 @@ def test_autocomplete_recognizes_phase2_prefixes_and_ranks_above_npc(tmp_path: P
             ("npc:1417", "npc:1417"),
             ("npc: 1417", "npc:1417"),
             ("homeworld:9047", "homeworld:9047"),
-            ("homeworld:spirit:tubby", "homeworld:spirit:tubby"),
             ("homeworld:furniture:373175", "homeworld:furniture:373175"),
             ("homeworld:373175", "homeworld:furniture:373175"),
             ("gcg:9501", "gcg:9501"),
             ("role_combat:9500", "role_combat:9500"),
-            ("interactable:gadget_mondstadt", "interactable:gadget_mondstadt"),
         ):
             hits = ac(raw_query, locale="CHS")
             assert hits, raw_query
             assert hits[0].collection_id == expected_cid, raw_query
-
-        prefix_hits = ac("interactable:gadget", locale="CHS")
-        assert [h.collection_id for h in prefix_hits] == ["interactable:gadget_mondstadt"]
 
         ranked = ac("蒙德", locale="CHS")
         ranked_ids = [h.collection_id for h in ranked]

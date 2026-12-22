@@ -1710,7 +1710,7 @@ def test_mixed_beta_only_quest_counts_only_beta_only_nodes_and_codex_dedups_link
             _talk(96001, "Quest/96001.json", [_node(9601, 770005, role_id="1005")]),
             _talk(
                 96002,
-                "FreeGroup/96002.json",
+                "Npc/96002.json",
                 [_node(9601, 770005, role_id="1005"), _node(9602, 770006, role_id="1005")],
                 talk_type="FREE",
             ),
@@ -1747,4 +1747,4 @@ def test_mixed_beta_only_quest_counts_only_beta_only_nodes_and_codex_dedups_link
     assert colls["quest:9500"].line_count == 1
     assert colls["quest:9500"].redacted_line_count == 2
     assert colls["quest:9600"].redacted_line_count == 1
-    assert colls["talk_type:NARRATOR"].redacted_line_count == 2
+    assert colls["talk_type:OTHER"].redacted_line_count == 2

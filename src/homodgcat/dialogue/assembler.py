@@ -109,10 +109,6 @@ def _parse_collection_meta(collection_id: str) -> tuple[ct.CollectionKind, int, 
         act_id = int(rest)
         return ("activity_talk", act_id, act_id)
     if prefix == "homeworld":
-        if rest == "spirit:tubby":
-            return ("homeworld", 1, 1001)
-        if rest == "spirit:chubby":
-            return ("homeworld", 2, 2000)
         if rest.startswith("furniture:"):
             fid = int(rest.split(":", 1)[1])
             return ("homeworld", _HOMEWORLD_FURNITURE_SORT_OFFSET + fid, fid)
@@ -127,9 +123,6 @@ def _parse_collection_meta(collection_id: str) -> tuple[ct.CollectionKind, int, 
     if prefix == "npc":
         nid = int(rest)
         return ("npc", nid, nid)
-    if prefix == "interactable":
-        spec = dl.INTERACTABLE_BY_ID.get(collection_id)
-        return ("interactable", spec[0] if spec is not None else 99, None)
     return ("talk_type", dm.TALK_TYPE_SORT_ORDER.get(rest, 99), None)
 
 
@@ -179,35 +172,9 @@ def _resolve_collection_title_desc(
     collection_id: str,
     raw: dm.RawDialogueSnapshot,
     normalizer: spk.SpeakerNormalizer,
-    *,
-    convs: Sequence[dl.CanonicalConversation] = (),
-    redacted_cands: Sequence[dl.RedactedTalkCandidate] = (),
 ) -> tuple[tuple[str, str], tuple[str, str]]:
     kind, _, source_id = _parse_collection_meta(collection_id)
-    if kind == "interactable":
-        spec = dl.INTERACTABLE_BY_ID.get(collection_id)
-        return ((spec[1], spec[2]) if spec is not None else ("", ""), ("", ""))
     if kind == "homeworld":
-        if collection_id == "homeworld:spirit:tubby":
-            nodes = itertools.chain(
-                (node for conv in convs for node in conv.nodes),
-                (node for cand in redacted_cands for node in cand.nodes),
-            )
-            pair = _most_frequent_role_name(nodes, normalizer)
-            if pair[0] or pair[1]:
-                return pair, ("", "")
-            for npc_id in (13276, dl.TUBBY_NPC_ID):
-                if (npc := raw.npcs.get(npc_id)) is not None:
-                    npc_pair = normalizer.resolve_hash(npc.name_hash)
-                    if npc_pair[0] or npc_pair[1]:
-                        return npc_pair, ("", "")
-            return ("", ""), ("", "")
-        if collection_id == "homeworld:spirit:chubby":
-            nodes = itertools.chain(
-                (node for conv in convs for node in conv.nodes),
-                (node for cand in redacted_cands for node in cand.nodes),
-            )
-            return _most_frequent_role_name(nodes, normalizer), ("", "")
         if collection_id.startswith("homeworld:furniture:") and source_id is not None:
             if (furn := raw.homeworld_furniture.get(source_id)) is not None:
                 return (
@@ -1341,12 +1308,7 @@ def _attach_redacted_metadata(
         if cid not in existing_cids and (r_count := redacted_counts.get(cid, 0)) > 0:
             existing_cids.add(cid)
             kind, sort_order, source_id = _parse_collection_meta(cid)
-            title_pair, desc_pair = _resolve_collection_title_desc(
-                cid,
-                raw,
-                normalizer,
-                redacted_cands=analysis.redacted_talks_by_collection.get(cid, ()),
-            )
+            title_pair, desc_pair = _resolve_collection_title_desc(cid, raw, normalizer)
             updated_collections.append(
                 dm.DialogueCollectionRecord(
                     collection_id=cid,
@@ -1814,7 +1776,6 @@ def _build_snapshot_from_resolved(
         origin_label_en: str = "",
         has_dialog_chains: bool = False,
         conds_json: str = "",
-        next_talk_ids_json: str = "",
     ) -> int:
         conversation_id = len(conversation_records) + 1
         conversation_records.append(
@@ -1835,7 +1796,6 @@ def _build_snapshot_from_resolved(
                 origin_label_en=origin_label_en,
                 has_dialog_chains=has_dialog_chains,
                 conds_json=conds_json,
-                next_talk_ids_json=next_talk_ids_json,
             )
         )
         return conversation_id
@@ -1912,14 +1872,7 @@ def _build_snapshot_from_resolved(
     for collection_id in sorted(entries_by_collection, key=_collection_meta_sort):
         coll_line_count = 0
         entries = entries_by_collection[collection_id]
-        is_interactable = collection_id.startswith("interactable:")
-        is_quest = collection_id.startswith("quest:")
-        quest_id_for_coll = int(collection_id.split(":", 1)[1]) if is_quest else None
-        coll_talk_ids = {
-            c.talk_id
-            for ck, _, _, _ in entries
-            if (c := conv_by_key[ck]).talk_id is not None and c.talk_lane != "free_group"
-        }
+        is_labeled_pool = collection_id in ("talk_type:FREE", "talk_type:GADGET")
         for seq_idx, (conv_key, sub_id, link_source, link_init) in enumerate(entries):
             conv = conv_by_key[conv_key]
             global_conv_key = f"{collection_id}/{conv_key}"
@@ -1955,13 +1908,13 @@ def _build_snapshot_from_resolved(
             if conv.origin_kind == "gift_set" and conv.gift_suite_id is not None:
                 if (suite := raw.furniture_suites.get(conv.gift_suite_id)) is not None:
                     origin_label_chs, origin_label_en = normalizer.resolve_hash(suite.name_hash)
-            elif is_interactable:
+            elif is_labeled_pool:
                 if (
-                    conv.interactable_npc_id is not None
-                    and (npc := raw.npcs.get(conv.interactable_npc_id)) is not None
+                    conv.origin_npc_id is not None
+                    and (npc := raw.npcs.get(conv.origin_npc_id)) is not None
                 ):
                     origin_label_chs, origin_label_en = normalizer.resolve_hash(npc.name_hash)
-                else:
+                if not origin_label_chs and not origin_label_en:
                     origin_label_chs, origin_label_en = _resolve_gadget_prop_label(
                         ordered_lines, raw, normalizer
                     )
@@ -1974,23 +1927,6 @@ def _build_snapshot_from_resolved(
                 quest_titles=quest_titles,
                 normalizer=normalizer,
             )
-            raw_next_talks: Sequence[int] = conv.owner_next_talks
-            if not raw_next_talks and quest_id_for_coll is not None:
-                q_links = conv.quest_links_by_quest.get(quest_id_for_coll, ())
-                if q_links:
-                    raw_next_talks = [nt for ql in q_links for nt in ql.next_talks]
-            in_coll_next = (
-                list(
-                    dict.fromkeys(
-                        tid
-                        for tid in raw_next_talks
-                        if tid in coll_talk_ids and tid != conv.talk_id
-                    )
-                )
-                if raw_next_talks
-                else []
-            )
-            next_talk_ids_json = bm.encode_int_list(in_coll_next)
             conversation_id = add_conversation(
                 global_conv_key,
                 collection_id,
@@ -2007,7 +1943,6 @@ def _build_snapshot_from_resolved(
                 origin_label_en=origin_label_en,
                 has_dialog_chains=conv.has_dialog_chains,
                 conds_json=conds_json,
-                next_talk_ids_json=next_talk_ids_json,
             )
             stage_dialog_lines(conversation_id, collection_id, ordered_lines)
         counts_by_collection[collection_id] = (len(entries), coll_line_count)
@@ -2179,9 +2114,7 @@ def _build_snapshot_from_resolved(
         )
     for collection_id in sorted(entity_convs_map, key=_collection_meta_sort):
         kind, sort_order, source_id = _parse_collection_meta(collection_id)
-        title_pair, desc_pair = _resolve_collection_title_desc(
-            collection_id, raw, normalizer, convs=entity_convs_map[collection_id]
-        )
+        title_pair, desc_pair = _resolve_collection_title_desc(collection_id, raw, normalizer)
         add_collection(
             collection_id,
             kind,

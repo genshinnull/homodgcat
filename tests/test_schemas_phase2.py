@@ -37,6 +37,7 @@ def _build_phase2_snapshot_files(
     obfuscate_scenery: bool = False,
     empty_furniture_stubs: bool = False,
     omit_scenery_group: bool = False,
+    include_activity_daily_npc: bool = False,
 ) -> dict[str, str]:
     files = fx.build_snapshot_files("7.2", include_dialogue=True)
     tm_chs = json.loads(files["TextMap/TextMapCHS.json"])
@@ -66,6 +67,8 @@ def _build_phase2_snapshot_files(
     for row in npcs:
         row["jsonName"] = "Npc_Normal"
         row["invisiable"] = False
+        if include_activity_daily_npc:
+            row["isActivityDailyNpc"] = False
         if beta_is_daily_shift:
             row["isDaily"] = True
             row["HJACCMNLGNF"] = False
@@ -73,7 +76,13 @@ def _build_phase2_snapshot_files(
             row["isDaily"] = False
 
     def _npc_row(
-        nid: int, name_hash: int, json_name: str, invisiable: bool, is_daily: bool, has_move: bool
+        nid: int,
+        name_hash: int,
+        json_name: str,
+        invisiable: bool,
+        is_daily: bool,
+        has_move: bool,
+        is_activity_daily: bool = False,
     ) -> dict[str, object]:
         row: dict[str, object] = {
             "id": nid,
@@ -81,6 +90,8 @@ def _build_phase2_snapshot_files(
             "jsonName": json_name,
             "invisiable": invisiable,
         }
+        if include_activity_daily_npc:
+            row["isActivityDailyNpc"] = is_activity_daily
         if beta_is_daily_shift:
             row["isDaily"] = has_move
             row["HJACCMNLGNF"] = is_daily
@@ -97,6 +108,7 @@ def _build_phase2_snapshot_files(
             _npc_row(9012, 910003, "Npc_Daily_Merchant", False, True, True),
             _npc_row(9013, 910003, "Npc_Daily_Guard", False, True, True),
             _npc_row(9011, 910004, "ReadableNPC", True, True, False),
+            _npc_row(9014, 910003, "Npc_Activity_Daily", False, True, False, True),
         ]
     )
     files["ExcelBinOutput/NpcExcelConfigData.json"] = _j(npcs)
@@ -383,6 +395,35 @@ def test_npc_is_daily_tier1_disambiguation_on_beta_shifted_fixture() -> None:
     )
     with pytest.raises(schema_models.SchemaValidationError, match="isDaily"):
         schema_validator.validate_snapshot_schema(snap, corrupted_mapping, config=_LOW_CFG)
+
+
+def test_npc_is_activity_daily_npc_optional_resolution_and_validation() -> None:
+    absent_snap = _make_snapshot(_build_phase2_snapshot_files(), version="7.3")
+    absent_map, _ = schema_resolver.resolve_snapshot_schema(
+        absent_snap, include_dialogue=True, config=_LOW_CFG
+    )
+    assert "isActivityDailyNpc" not in absent_map.sources[schema_models.NPC_TABLE].fields
+    assert schema_validator.validate_snapshot_schema(absent_snap, absent_map, config=_LOW_CFG).ok
+
+    present_snap = _make_snapshot(
+        _build_phase2_snapshot_files(include_activity_daily_npc=True), version="7.3"
+    )
+    present_map, _ = schema_resolver.resolve_snapshot_schema(
+        present_snap, include_dialogue=True, config=_LOW_CFG
+    )
+    npc_fields = present_map.sources[schema_models.NPC_TABLE].fields
+    assert npc_fields["isActivityDailyNpc"] == "isActivityDailyNpc"
+    assert schema_validator.validate_snapshot_schema(present_snap, present_map, config=_LOW_CFG).ok
+
+    corrupted_sources = dict(present_map.sources)
+    corrupted_sources[schema_models.NPC_TABLE] = schema_models.SourceFieldMapping(
+        fields={**npc_fields, "isActivityDailyNpc": "hasMove"}
+    )
+    corrupted_map = schema_models.FieldMapping(
+        version=present_map.version, sources=corrupted_sources
+    )
+    with pytest.raises(schema_models.SchemaValidationError, match="isActivityDailyNpc"):
+        schema_validator.validate_snapshot_schema(present_snap, corrupted_map, config=_LOW_CFG)
 
 
 def test_phase2_optional_sources_obfuscated_scenery_blossom_and_72_empty_skips() -> None:

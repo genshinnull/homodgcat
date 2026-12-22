@@ -29,10 +29,9 @@ _AUTOCOMPLETE_KIND_PRIORITY: dict[str, int] = {
     "gcg": 4,
     "role_combat": 5,
     "npc": 6,
-    "interactable": 7,
-    "talk_type": 8,
-    "global_dialog": 9,
-    "reminder": 10,
+    "talk_type": 7,
+    "global_dialog": 8,
+    "reminder": 9,
 }
 
 

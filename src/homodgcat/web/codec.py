@@ -39,7 +39,6 @@ from homodgcat.web.models import (
     DialogueIndexQueryState,
     DialogueModeSub,
     DialogueTab,
-    DialogueWorldSub,
     ExcelChangelogQueryState,
     ExcelDiffQueryState,
     ExcelFileQueryState,
@@ -102,7 +101,6 @@ _COLLECTION_KIND_LOOKUP: dict[str, CollectionKind] = {
     "gcg": "gcg",
     "role_combat": "role_combat",
     "npc": "npc",
-    "interactable": "interactable",
     "talk_type": "talk_type",
     "global_dialog": "global_dialog",
     "reminder": "reminder",
@@ -121,18 +119,13 @@ _DIALOGUE_TAB_LOOKUP: dict[str, DialogueTab] = {
     "events": "events",
     "anecdotes": "anecdotes",
     "modes": "modes",
-    "world": "world",
-    "archives": "archives",
-    "pools": "archives",
+    "npc": "npc",
+    "pools": "pools",
 }
 _DIALOGUE_MODE_SUB_LOOKUP: dict[str, DialogueModeSub] = {
     "homeworld": "homeworld",
     "gcg": "gcg",
     "role_combat": "role_combat",
-}
-_DIALOGUE_WORLD_SUB_LOOKUP: dict[str, DialogueWorldSub] = {
-    "npc": "npc",
-    "interactable": "interactable",
 }
 _DIALOGUE_CL_VIEW_LOOKUP: dict[str, DialogueChangelogSubView] = {
     "collections": "collections",
@@ -848,11 +841,7 @@ def decode_dialogue_index(
     raw_tab = (_first_param(params, "tab") or "chapters").strip().lower()
     tab: DialogueTab = _DIALOGUE_TAB_LOOKUP.get(raw_tab, "chapters")
     raw_sub = (_first_param(params, "sub") or "").strip().lower()
-    sub: DialogueModeSub | DialogueWorldSub | None = None
-    if tab == "modes":
-        sub = _DIALOGUE_MODE_SUB_LOOKUP.get(raw_sub, "homeworld")
-    elif tab == "world":
-        sub = _DIALOGUE_WORLD_SUB_LOOKUP.get(raw_sub, "npc")
+    sub: DialogueModeSub | None = _DIALOGUE_MODE_SUB_LOOKUP.get(raw_sub) if tab == "modes" else None
     locale = parse_locale(_first_param(params, "locale"))
     quest_family = parse_quest_family(_first_param(params, "family"))
     chapter_style = _parse_bounded_str(_first_param(params, "style"), "style")

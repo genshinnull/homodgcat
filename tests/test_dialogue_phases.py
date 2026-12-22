@@ -1447,12 +1447,12 @@ def test_other_channel_has_changelog_matches_readable_updates(tmp_path: Path) ->
     with BundleSearcher(out_dir, manifest_sha256=None) as searcher:
         dlg = searcher.dialogue
 
-        gadget_rel = dlg.get_collection("talk_type:OTHER", channel="REL", locale="CHS")
+        gadget_rel = dlg.get_collection("talk_type:GADGET", channel="REL", locale="CHS")
         assert gadget_rel.is_new_in_changelog is False
         assert gadget_rel.changelog_new_line_count == 1
         assert gadget_rel.other_channel_has_changelog is False
 
-        gadget_beta = dlg.get_collection("talk_type:OTHER", channel="BETA", locale="CHS")
+        gadget_beta = dlg.get_collection("talk_type:GADGET", channel="BETA", locale="CHS")
         assert gadget_beta.is_new_in_changelog is False
         assert gadget_beta.changelog_new_line_count == 0
         assert gadget_beta.changelog_modified_line_count == 0

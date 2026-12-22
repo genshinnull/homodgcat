@@ -175,7 +175,7 @@ _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
 }
 
 _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
-    NPC_TABLE: _spec("jsonName:str invisiable:bool isDaily:bool"),
+    NPC_TABLE: _spec("jsonName:str invisiable:bool isDaily:bool isActivityDailyNpc:bool"),
     HOMEWORLD_NPC_TABLE: _spec("avatarID:int furnitureID:int talkIDs:int_list"),
     HOMEWORLD_EVENT_TABLE: _spec("talkID:int"),
     FURNITURE_SUITE_TABLE: _spec("suiteDescTextMapHash:int"),

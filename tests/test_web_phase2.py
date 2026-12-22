@@ -51,20 +51,22 @@ def _build_phase2_app(bundle_dir: Path, tmp_path: Path) -> Litestar:
     return create_app(settings=settings, enable_vite=True)
 
 
-def test_decode_dialogue_index_tabs_sub_and_pools_alias() -> None:
+def test_decode_dialogue_index_canonical_tabs_and_modes_sub() -> None:
     limits = QueryLimits()
 
-    pools_state = decode_dialogue_index({"tab": "pools"}, limits=limits)
-    assert pools_state.tab == "archives"
-    assert pools_state.sub is None
+    for tab in ("chapters", "quests", "tags", "events", "anecdotes", "modes", "npc", "pools"):
+        st = decode_dialogue_index({"tab": tab}, limits=limits)
+        assert st.tab == tab
+        assert st.sub is None
 
-    archives_state = decode_dialogue_index({"tab": "archives", "sub": "npc"}, limits=limits)
-    assert archives_state.tab == "archives"
-    assert archives_state.sub is None
+    for removed in ("world", "archives", "unknown"):
+        st = decode_dialogue_index({"tab": removed, "sub": "npc"}, limits=limits)
+        assert st.tab == "chapters"
+        assert st.sub is None
 
-    modes_default = decode_dialogue_index({"tab": "modes"}, limits=limits)
-    assert modes_default.tab == "modes"
-    assert modes_default.sub == "homeworld"
+    modes_hw = decode_dialogue_index({"tab": "modes", "sub": "homeworld"}, limits=limits)
+    assert modes_hw.tab == "modes"
+    assert modes_hw.sub == "homeworld"
 
     modes_gcg = decode_dialogue_index({"tab": "modes", "sub": "GCG"}, limits=limits)
     assert modes_gcg.tab == "modes"
@@ -76,23 +78,12 @@ def test_decode_dialogue_index_tabs_sub_and_pools_alias() -> None:
 
     modes_invalid = decode_dialogue_index({"tab": "modes", "sub": "invalid"}, limits=limits)
     assert modes_invalid.tab == "modes"
-    assert modes_invalid.sub == "homeworld"
+    assert modes_invalid.sub is None
 
-    world_default = decode_dialogue_index({"tab": "world"}, limits=limits)
-    assert world_default.tab == "world"
-    assert world_default.sub == "npc"
-
-    world_inter = decode_dialogue_index({"tab": "world", "sub": "interactable"}, limits=limits)
-    assert world_inter.tab == "world"
-    assert world_inter.sub == "interactable"
-
-    world_invalid = decode_dialogue_index({"tab": "world", "sub": "bad"}, limits=limits)
-    assert world_invalid.tab == "world"
-    assert world_invalid.sub == "npc"
-
-    chapters_with_sub = decode_dialogue_index({"tab": "chapters", "sub": "gcg"}, limits=limits)
-    assert chapters_with_sub.tab == "chapters"
-    assert chapters_with_sub.sub is None
+    for non_mode in ("chapters", "npc", "pools"):
+        st = decode_dialogue_index({"tab": non_mode, "sub": "gcg"}, limits=limits)
+        assert st.tab == non_mode
+        assert st.sub is None
 
     for kind in (
         "quest",
@@ -102,39 +93,45 @@ def test_decode_dialogue_index_tabs_sub_and_pools_alias() -> None:
         "gcg",
         "role_combat",
         "npc",
-        "interactable",
         "talk_type",
         "global_dialog",
         "reminder",
     ):
         assert parse_collection_kind(kind) == kind
+    assert parse_collection_kind("interactable") is None
 
 
 def test_typegen_renders_phase2_exported_types() -> None:
     ts = render_typescript_types(WEB_EXPORTED_TYPES)
     for snippet in (
         "export interface ConditionBadgeView {",
-        "export interface ConversationJumpTarget {",
         "export interface CollectionListPage {",
         "metadata_speakers?: string[];",
         "origin_kind?:",
         "origin_label?: string | null;",
         "has_dialog_chains?: boolean;",
         "conditions?: ConditionBadgeView[];",
-        "next_talks?: ConversationJumpTarget[];",
         "homeworld?: number;",
         "gcg?: number;",
         "role_combat?: number;",
         "npc?: number;",
-        "interactable?: number;",
         '"modes"',
-        '"world"',
-        '"archives"',
+        '"npc"',
+        '"pools"',
         "collections?: CollectionSummary[];",
         "collections_page?: CollectionListPage | null;",
-        "sub?: string | null;",
+        'sub?: "gcg" | "homeworld" | "role_combat" | null;',
     ):
         assert snippet in ts, snippet
+    for removed in (
+        "ConversationJumpTarget",
+        "next_talks",
+        "interactable",
+        '"world"',
+        '"archives"',
+        "DialogueWorldSub",
+    ):
+        assert removed not in ts, removed
 
 
 @pytest.mark.anyio
@@ -144,91 +141,82 @@ async def test_phase2_web_dialogue_tabs_subtabs_and_collections(tmp_path: Path) 
     inertia = {"X-Inertia": "true"}
 
     async with AsyncTestClient(app=app) as client:
-        pools_alias = await client.get("/dialogue", params={"tab": "pools"}, headers=inertia)
-        assert pools_alias.status_code == 200
-        pa_props = pools_alias.json()["props"]
-        assert pa_props["state"]["tab"] == "archives"
-        assert pa_props["state"]["sub"] is None
-        assert sorted(p["collection_id"] for p in pa_props["pools"]) == [
+        pools_resp = await client.get("/dialogue", params={"tab": "pools"}, headers=inertia)
+        assert pools_resp.status_code == 200
+        p_props = pools_resp.json()["props"]
+        assert p_props["state"]["tab"] == "pools"
+        assert p_props["state"]["sub"] is None
+        assert sorted(p["collection_id"] for p in p_props["pools"]) == [
             "global_dialog",
             "reminder",
+            "talk_type:FREE",
+            "talk_type:GADGET",
             "talk_type:NARRATOR",
-            "talk_type:OTHER",
         ]
-        assert pa_props["counts"]["pools"] == 4
-        assert pa_props["counts"]["homeworld"] == 3
-        assert pa_props["counts"]["gcg"] == 1
-        assert pa_props["counts"]["role_combat"] == 1
-        assert pa_props["counts"]["npc"] == 5
-        assert pa_props["counts"]["interactable"] == 2
+        assert p_props["counts"]["pools"] == 5
+        assert p_props["counts"]["homeworld"] == 2
+        assert p_props["counts"]["gcg"] == 1
+        assert p_props["counts"]["role_combat"] == 1
+        assert p_props["counts"]["npc"] == 5
+        assert "interactable" not in p_props["counts"]
 
+        for legacy_tab in ("world", "archives"):
+            legacy_resp = await client.get("/dialogue", params={"tab": legacy_tab}, headers=inertia)
+            assert legacy_resp.status_code == 200
+            assert legacy_resp.json()["props"]["state"]["tab"] == "chapters"
+            assert legacy_resp.json()["props"]["state"]["sub"] is None
+
+        expected_modes = [
+            "homeworld:9047",
+            "homeworld:furniture:373175",
+            "gcg:9501",
+            "role_combat:9500",
+        ]
         modes_default = await client.get("/dialogue", params={"tab": "modes"}, headers=inertia)
         assert modes_default.status_code == 200
         md_props = modes_default.json()["props"]
         assert md_props["state"]["tab"] == "modes"
-        assert md_props["state"]["sub"] == "homeworld"
-        assert [c["collection_id"] for c in md_props["collections"]] == [
-            "homeworld:spirit:tubby",
-            "homeworld:9047",
-            "homeworld:furniture:373175",
-        ]
+        assert md_props["state"]["sub"] is None
+        assert [c["collection_id"] for c in md_props["collections"]] == expected_modes
         assert md_props["collections_page"] is None
-        assert md_props["filter_counts"] == {"all": 3, "changed": 1, "new": 1}
+        assert md_props["filter_counts"] == {"all": 4, "changed": 1, "new": 1}
 
-        modes_gcg = await client.get(
-            "/dialogue", params={"tab": "modes", "sub": "gcg"}, headers=inertia
-        )
-        assert modes_gcg.status_code == 200
-        assert [c["collection_id"] for c in modes_gcg.json()["props"]["collections"]] == [
-            "gcg:9501"
-        ]
+        for sub_val in ("homeworld", "gcg", "role_combat"):
+            modes_sub = await client.get(
+                "/dialogue", params={"tab": "modes", "sub": sub_val}, headers=inertia
+            )
+            assert modes_sub.status_code == 200
+            ms_props = modes_sub.json()["props"]
+            assert ms_props["state"]["sub"] == sub_val
+            assert [c["collection_id"] for c in ms_props["collections"]] == expected_modes
 
-        modes_rc = await client.get(
-            "/dialogue", params={"tab": "modes", "sub": "role_combat"}, headers=inertia
-        )
-        assert modes_rc.status_code == 200
-        assert [c["collection_id"] for c in modes_rc.json()["props"]["collections"]] == [
-            "role_combat:9500"
-        ]
-
-        world_npc_p2 = await client.get(
+        npc_p2 = await client.get(
             "/dialogue",
-            params={"tab": "world", "sub": "npc", "limit": "2", "page": "2"},
+            params={"tab": "npc", "limit": "2", "page": "2"},
             headers=inertia,
         )
-        assert world_npc_p2.status_code == 200
-        wn_props = world_npc_p2.json()["props"]
-        assert wn_props["state"]["tab"] == "world"
-        assert wn_props["state"]["sub"] == "npc"
-        assert wn_props["collections"] == []
-        assert wn_props["collections_page"]["kind"] == "npc"
-        assert wn_props["collections_page"]["total"] == 5
-        assert wn_props["collections_page"]["page"] == 2
-        assert [c["collection_id"] for c in wn_props["collections_page"]["items"]] == [
+        assert npc_p2.status_code == 200
+        npc_props = npc_p2.json()["props"]
+        assert npc_props["state"]["tab"] == "npc"
+        assert npc_props["state"]["sub"] is None
+        assert npc_props["collections"] == []
+        assert npc_props["collections_page"]["kind"] == "npc"
+        assert npc_props["collections_page"]["total"] == 5
+        assert npc_props["collections_page"]["page"] == 2
+        assert [c["collection_id"] for c in npc_props["collections_page"]["items"]] == [
             "npc:3159",
             "npc:4001",
         ]
-        assert wn_props["filter_counts"] == {"all": 5, "changed": 2, "new": 1}
+        assert npc_props["filter_counts"] == {"all": 5, "changed": 2, "new": 1}
 
-        world_npc_q = await client.get(
+        npc_q = await client.get(
             "/dialogue",
-            params={"tab": "world", "sub": "npc", "q": "npc:1417", "locale": "EN"},
+            params={"tab": "npc", "q": "npc:1417", "locale": "EN"},
             headers=inertia,
         )
-        assert world_npc_q.status_code == 200
-        assert [
-            c["collection_id"] for c in world_npc_q.json()["props"]["collections_page"]["items"]
-        ] == ["npc:1417"]
-
-        world_inter = await client.get(
-            "/dialogue", params={"tab": "world", "sub": "interactable"}, headers=inertia
-        )
-        assert world_inter.status_code == 200
-        wi_props = world_inter.json()["props"]
-        assert wi_props["collections_page"] is None
-        assert [c["collection_id"] for c in wi_props["collections"]] == [
-            "interactable:gadget_mondstadt",
-            "interactable:world_shrines_props",
+        assert npc_q.status_code == 200
+        assert [c["collection_id"] for c in npc_q.json()["props"]["collections_page"]["items"]] == [
+            "npc:1417"
         ]
 
         npc_detail = await client.get(
@@ -240,8 +228,8 @@ async def test_phase2_web_dialogue_tabs_subtabs_and_collections(tmp_path: Path) 
         assert [s["name"] for s in nd_props["detail"]["speakers"]] == ["Wagner"]
         convs = nd_props["bounded_content"]["conversations"]
         assert convs[0]["conditions"][0]["quest_title"] == "Winds of Mondstadt"
-        assert convs[0]["next_talks"] == []
-        assert [t["talk_id"] for t in convs[1]["next_talks"]] == [1003, 1004]
+        assert "next_talks" not in convs[0]
+        assert "next_talks" not in convs[1]
 
         beta_act = await client.get(
             "/dialogue/collections/activity_talk:5365",

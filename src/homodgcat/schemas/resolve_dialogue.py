@@ -6,7 +6,13 @@ from typing import Literal
 from homodgcat.core.types import QUEST_FAMILIES, is_ascii_int
 from homodgcat.schemas import helpers
 from homodgcat.schemas import models as schema_models
-from homodgcat.schemas.solver import ResolverEnv, SourceScope, dominant_leader, split_pair_by_ratio
+from homodgcat.schemas.solver import (
+    ResolverEnv,
+    SourceScope,
+    dominant_leader,
+    split_pair_by_ratio,
+    tier3_disambiguate,
+)
 
 _TALK_TYPES: frozenset[str] = frozenset(
     {"FREE", "NARRATOR", "COOP", "ACTIVITY", "GADGET", "BLOSSOM", "SCENERY", "QUEST", "FURNITURE"}
@@ -932,6 +938,24 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
             ]
             if daily_cands:
                 npc_scope.resolve("isDaily", daily_cands, "NpcExcel isDaily bool")
+        act_daily_cands = [
+            key
+            for key, true_ids in bool_true_ids.items()
+            if true_ids
+            and not (true_ids & homeworld_npc_ids)
+            and key not in npc_scope.resolved.values()
+        ]
+        if (
+            tier3_disambiguate(
+                canonical_field="isActivityDailyNpc",
+                candidates=act_daily_cands,
+                channel=env.channel,
+            )[0]
+            is not None
+        ):
+            npc_scope.resolve(
+                "isActivityDailyNpc", act_daily_cands, "NpcExcel isActivityDailyNpc bool"
+            )
     _finish(npc_scope, ordered=False)
 
     if (

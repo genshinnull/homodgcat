@@ -1847,10 +1847,9 @@ async def test_inertia_once_props_and_dialogue_routes_end_to_end(
             ("tags", "tags", None),
             ("events", "events", None),
             ("anecdotes", "anecdotes", None),
-            ("modes", "modes", "homeworld"),
-            ("world", "world", "npc"),
-            ("archives", "archives", None),
-            ("pools", "archives", None),
+            ("modes", "modes", None),
+            ("npc", "npc", None),
+            ("pools", "pools", None),
         ):
             tab_resp = await client.get(
                 "/dialogue",
@@ -1873,7 +1872,7 @@ async def test_inertia_once_props_and_dialogue_routes_end_to_end(
             if raw_tab == "tags":
                 assert isinstance(body["props"]["quest_tags"], list)
                 assert body["props"]["counts"]["quest_tags"] == len(tags)
-            if raw_tab == "world":
+            if raw_tab == "npc":
                 cp = body["props"]["collections_page"]
                 assert isinstance(cp, dict)
                 assert cp["kind"] == "npc"

@@ -33,7 +33,6 @@ CollectionKind = Literal[
     "gcg",
     "role_combat",
     "npc",
-    "interactable",
     "talk_type",
     "global_dialog",
     "reminder",
@@ -72,7 +71,6 @@ BOUNDED_COLLECTION_KINDS: frozenset[CollectionKind] = frozenset(
         "gcg",
         "role_combat",
         "npc",
-        "interactable",
     }
 )
 COLLECTION_KIND_ORDER: dict[CollectionKind, int] = {
@@ -83,10 +81,9 @@ COLLECTION_KIND_ORDER: dict[CollectionKind, int] = {
     "gcg": 4,
     "role_combat": 5,
     "npc": 6,
-    "interactable": 7,
-    "talk_type": 8,
-    "global_dialog": 9,
-    "reminder": 10,
+    "talk_type": 7,
+    "global_dialog": 8,
+    "reminder": 9,
 }
 QUEST_FAMILY_PRIORITY: dict[QuestFamily, int] = {
     family: idx for idx, family in enumerate(QUEST_FAMILIES)

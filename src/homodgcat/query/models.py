@@ -416,12 +416,6 @@ class ConditionBadgeView(Struct, frozen=True, kw_only=True, gc=False):
     label: str | None = None
 
 
-class ConversationJumpTarget(Struct, frozen=True, kw_only=True, gc=False):
-    conv_key: str
-    talk_id: int
-    label: str
-
-
 class ConversationView(Struct, frozen=True, kw_only=True):
     conversation_key: str
     collection_id: str
@@ -436,7 +430,6 @@ class ConversationView(Struct, frozen=True, kw_only=True):
     origin_label: str | None = None
     has_dialog_chains: bool = False
     conditions: list[ConditionBadgeView] = field(default_factory=list)
-    next_talks: list[ConversationJumpTarget] = field(default_factory=list)
 
 
 class SubtitleSecondary(Struct, frozen=True, kw_only=True):
@@ -623,7 +616,6 @@ class DialogueBrowseCounts(Struct, frozen=True, kw_only=True, gc=False):
     gcg: int = 0
     role_combat: int = 0
     npc: int = 0
-    interactable: int = 0
 
 
 class CollectionListPage(Struct, frozen=True, kw_only=True):
@@ -990,7 +982,6 @@ __all__ = [
     "ConditionBadgeKind",
     "ConditionBadgeView",
     "ConversationContextSecondary",
-    "ConversationJumpTarget",
     "ConversationOriginKind",
     "ConversationResponse",
     "ConversationSourceKind",

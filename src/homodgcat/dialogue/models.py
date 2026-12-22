@@ -9,7 +9,9 @@ from homodgcat.config.models import SourceKind
 from homodgcat.core import types as ct
 
 TALK_TYPE_SORT_ORDER: dict[str, int] = {
-    "NARRATOR": 1,
+    "GADGET": 0,
+    "FREE": 1,
+    "NARRATOR": 2,
     "OTHER": 99,
 }
 
@@ -30,6 +32,7 @@ class RawNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     json_name: str | None = None
     invisiable: bool = False
     is_daily: bool = False
+    is_activity_daily_npc: bool = False
 
 
 class RawAvatar(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -378,7 +381,6 @@ class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     origin_label_en: str = ""
     has_dialog_chains: bool = False
     conds_json: str = ""
-    next_talk_ids_json: str = ""
 
 
 class DialogueLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):

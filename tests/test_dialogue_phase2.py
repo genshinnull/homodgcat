@@ -6,7 +6,6 @@ from pathlib import Path
 from homodgcat.bundle import models as bm
 from homodgcat.core.version import encode_version
 from homodgcat.dialogue import assembler as asm
-from homodgcat.dialogue import dedup_link as dl
 from homodgcat.dialogue import models as dm
 from homodgcat.dialogue import ordering
 from homodgcat.dialogue.speakers import TALK_ROLE_NPC
@@ -290,7 +289,7 @@ def test_phase2_3b_free_group_subquest_linking_isolation_dedup_and_chains() -> N
     assert [c for c in built.conversations if c.collection_id == "quest:999"] == []
 
 
-def test_phase2_3c_single_owner_scenery_furniture_and_tubby_dedup() -> None:
+def test_phase2_3c_single_owner_scenery_furniture_and_teapot_gadgets() -> None:
     npcs = {
         10212: dm.RawNpc(id=10212, name_hash=10),
         1001: dm.RawNpc(id=1001, name_hash=11),
@@ -359,15 +358,11 @@ def test_phase2_3c_single_owner_scenery_furniture_and_tubby_dedup() -> None:
         scenery_group_links=(dm.RawTalkLink(talk_id=200, target_id=101001),),
         furniture_group_links=(dm.RawTalkLink(talk_id=300, target_id=373175),),
         gadget_group_links=(
-            dm.RawTalkLink(
-                talk_id=70001, group_id=dl.TEAPOT_GROUP_ID, config_id=1001, next_talks=(70004,)
-            ),
-            dm.RawTalkLink(
-                talk_id=70002, group_id=dl.TEAPOT_GROUP_ID, config_id=1002, next_talks=(70004,)
-            ),
-            dm.RawTalkLink(talk_id=70003, group_id=dl.TEAPOT_GROUP_ID, config_id=1001),
-            dm.RawTalkLink(talk_id=70004, group_id=dl.TEAPOT_GROUP_ID, config_id=1002),
-            dm.RawTalkLink(talk_id=71001, group_id=dl.TEAPOT_GROUP_ID, config_id=2000),
+            dm.RawTalkLink(talk_id=70001, group_id=200100001, config_id=1001, next_talks=(70004,)),
+            dm.RawTalkLink(talk_id=70002, group_id=200100001, config_id=1002, next_talks=(70004,)),
+            dm.RawTalkLink(talk_id=70003, group_id=200100001, config_id=1001),
+            dm.RawTalkLink(talk_id=70004, group_id=200100001, config_id=1002),
+            dm.RawTalkLink(talk_id=71001, group_id=200100001, config_id=2000),
         ),
     )
     tm_chs = {
@@ -414,17 +409,15 @@ def test_phase2_3c_single_owner_scenery_furniture_and_tubby_dedup() -> None:
         "Vase Desc",
     )
 
-    tubby_convs = [c for c in built.conversations if c.collection_id == "homeworld:spirit:tubby"]
-    assert [c.talk_id for c in tubby_convs] == [70001, 70003]
-    assert bm.decode_int_list(tubby_convs[0].next_talk_ids_json) == [70003]
-    assert all(c.talk_id not in (70002, 70004) for c in built.conversations)
-    assert colls["homeworld:spirit:tubby"].title_en == "Tubby"
-    assert colls["homeworld:spirit:tubby"].sort_order == 1
-    assert colls["homeworld:spirit:chubby"].title_en == "Chubby"
-    assert colls["homeworld:spirit:chubby"].sort_order == 2
+    assert all(not cid.startswith("homeworld:spirit:") for cid in colls)
+    gadget_convs = [c for c in built.conversations if c.collection_id == "talk_type:GADGET"]
+    assert {c.talk_id for c in gadget_convs} == {70001, 70002, 70003, 70004, 71001}
+    gadget_by_tid = {c.talk_id: c for c in gadget_convs}
+    assert gadget_by_tid[70001].origin_label_en == "Tubby"
+    assert gadget_by_tid[71001].origin_label_en == "Chubby"
 
 
-def test_phase2_3d_modes_quest_reactive_blossom_npc_other_and_interactables() -> None:
+def test_phase2_3d_modes_quest_reactive_blossom_npc_other_and_pools() -> None:
     npcs = {
         9047: dm.RawNpc(id=9047, name_hash=10, is_daily=False),
         9500: dm.RawNpc(id=9500, name_hash=11, is_daily=False),
@@ -616,7 +609,7 @@ def test_phase2_3d_modes_quest_reactive_blossom_npc_other_and_interactables() ->
 
     assert {by_tid[t].collection_id for t in (141702, 141703)} == {"gcg:1417"}
     assert {by_tid[t].collection_id for t in (141701, 141704, 141705, 1417)} == {"npc:1417"}
-    assert bm.decode_int_list(by_tid[141701].next_talk_ids_json) == [141704]
+    assert not hasattr(by_tid[141701], "next_talk_ids_json")
     assert by_tid[141705].origin_kind == "blossom"
     assert by_tid[1417].origin_kind == "npc_other"
     assert [b.kind for b in bm.decode_condition_badges(by_tid[141704].conds_json)] == [
@@ -640,19 +633,20 @@ def test_phase2_3d_modes_quest_reactive_blossom_npc_other_and_interactables() ->
     ) == ("quest:300", None, "quest_followup")
 
     assert by_tid[315901].collection_id == "npc:3159"
-    assert by_tid[400101].collection_id == "interactable:world_shrines_props"
+    assert by_tid[400101].collection_id == "talk_type:FREE"
     assert by_tid[400101].origin_label_en == "Statue of The Seven"
-    assert by_tid[400201].collection_id == "interactable:readable_boards"
+    assert by_tid[400201].collection_id == "talk_type:FREE"
     assert by_tid[400201].origin_label_en == "Gate Bulletin Board"
-    assert by_tid[400301].collection_id == "interactable:readable_exploration"
+    assert by_tid[400301].collection_id == "talk_type:FREE"
     assert by_tid[400301].origin_label_en == "Torn Note"
 
-    assert by_tid[500101].collection_id == "interactable:gadget_mondstadt"
+    assert by_tid[500101].collection_id == "talk_type:GADGET"
     assert by_tid[500101].origin_label_en == "Mondstadt Gadget"
-    assert by_tid[500201].collection_id == "interactable:gadget_snezhnaya"
+    assert by_tid[500201].collection_id == "talk_type:GADGET"
     assert by_tid[500201].origin_label_en == "Snezhnaya Stele"
 
-    for retired in ("talk_type:FREE", "talk_type:GADGET", "talk_type:BLOSSOM", "talk_type:SCENERY"):
+    assert all(not cid.startswith("interactable:") for cid in colls)
+    for retired in ("talk_type:BLOSSOM", "talk_type:SCENERY"):
         assert retired not in colls
 
 
@@ -990,3 +984,499 @@ def test_phase2_sqlite_writer_cross_channel_metadata_and_redacted_speakers(tmp_p
         assert rt_rows == [(536501, 0, '["瓦格纳"]', '["Wagner"]')]
     finally:
         conn.close()
+
+
+def test_phase2b_activity_daily_npc_and_gadget_signal_routing() -> None:
+    npcs = {
+        30930: dm.RawNpc(id=30930, name_hash=10, is_daily=True, is_activity_daily_npc=True),
+        1417: dm.RawNpc(id=1417, name_hash=11, is_daily=True, is_activity_daily_npc=False),
+        4001: dm.RawNpc(
+            id=4001, name_hash=12, invisiable=True, is_daily=True, is_activity_daily_npc=False
+        ),
+    }
+    quests = {
+        40231: dm.RawQuest(id=40231, quest_type="EQ", title_hash=20, activity_id=2046),
+        40232: dm.RawQuest(id=40232, quest_type="WQ", title_hash=21),
+        40233: dm.RawQuest(id=40233, quest_type="IQ", title_hash=22),
+    }
+    quest_bins = {
+        40231: dm.RawQuestBinOutput(id=40231, subquests=(dm.RawSubquest(sub_id=4023101, order=1),)),
+        40232: dm.RawQuestBinOutput(id=40232, subquests=(dm.RawSubquest(sub_id=4023201, order=1),)),
+        40233: dm.RawQuestBinOutput(id=40233),
+    }
+    raw = dm.RawDialogueSnapshot(
+        version="7.3",
+        npcs=npcs,
+        gadgets={7001: dm.RawGadget(id=7001, name_hash=13)},
+        quests=quests,
+        activities={2046: dm.RawActivity(activity_id=2046, name_hash=25)},
+        quest_binoutputs=quest_bins,
+        ordinary_talks=(
+            _talk(4023151, "Npc/4023151.json", [_node(1001, 1001, role_id="30930")]),
+            _talk(4023152, "Npc/4023152.json", [_node(1002, 1002, role_id="30930")]),
+            _talk(4023153, "Npc/4023153.json", [_node(1003, 1003, role_id="30930")]),
+            _talk(4023154, "Npc/4023154.json", [_node(1004, 1004, role_id="30930")]),
+            _talk(141711, "Npc/141711.json", [_node(1005, 1005, role_id="1417")]),
+            _talk(141712, "Npc/141712.json", [_node(1006, 1006, role_id="1417")]),
+            _talk(141713, "Npc/141713.json", [_node(1007, 1007, role_id="1417")]),
+            _talk(400111, "Npc/400111.json", [_node(1008, 1008, role_id="4001")]),
+            _talk(400112, "Npc/400112.json", [_node(1009, 1009, role_id="4001")]),
+            _talk(400113, "Npc/400113.json", [_node(1010, 1010, role_id="4001")]),
+            _talk(
+                600101,
+                "Gadget/600101.json",
+                [_node(1011, 1011, role_id="7001", role_type="TALK_ROLE_GADGET")],
+                talk_type="GADGET",
+            ),
+            _talk(
+                600102,
+                "Gadget/600102.json",
+                [_node(1012, 1012, role_id="7001", role_type="TALK_ROLE_GADGET")],
+                talk_type="GADGET",
+            ),
+            _talk(
+                600103,
+                "Gadget/600103.json",
+                [_node(1013, 1013, role_id="7001", role_type="TALK_ROLE_GADGET")],
+                talk_type="GADGET",
+            ),
+            _talk(
+                600104,
+                "Gadget/600104.json",
+                [_node(1014, 1014, role_id="7001", role_type="TALK_ROLE_GADGET")],
+                talk_type="GADGET",
+            ),
+            _talk(
+                6863205,
+                "Gadget/6863205.json",
+                [_node(1015, 1015, role_id="7001", role_type="TALK_ROLE_GADGET")],
+                talk_type="OTHER",
+            ),
+        ),
+        npc_group_links=(
+            dm.RawTalkLink(
+                talk_id=4023151,
+                target_id=30930,
+                perform_cfg="QuestDialogue/EQ/V6.4Bubble_40231/Q4023151",
+            ),
+            dm.RawTalkLink(
+                talk_id=4023152,
+                target_id=30930,
+                begin_conds=(
+                    dm.RawBeginCond(type="QUEST_COND_ACTIVITY_CLIENT_COND", param=("2046",)),
+                ),
+            ),
+            dm.RawTalkLink(
+                talk_id=4023153,
+                target_id=30930,
+                begin_conds=(
+                    dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("4023101", "2")),
+                ),
+            ),
+            dm.RawTalkLink(
+                talk_id=4023154,
+                target_id=30930,
+                begin_conds=(dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("40232", "3")),),
+            ),
+            dm.RawTalkLink(
+                talk_id=141711,
+                target_id=1417,
+                perform_cfg="QuestDialogue/EQ/Ev_40231/Q141711",
+            ),
+            dm.RawTalkLink(
+                talk_id=141712,
+                target_id=1417,
+                perform_cfg="QuestDialogue/IQ/Daily_40233/Q141712",
+            ),
+            dm.RawTalkLink(talk_id=141713, target_id=1417),
+            dm.RawTalkLink(
+                talk_id=400111,
+                target_id=4001,
+                begin_conds=(
+                    dm.RawBeginCond(type="QUEST_COND_ACTIVITY_CLIENT_COND", param=("2046",)),
+                ),
+            ),
+            dm.RawTalkLink(
+                talk_id=400112,
+                target_id=4001,
+                begin_conds=(
+                    dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("4023201", "2")),
+                ),
+            ),
+            dm.RawTalkLink(talk_id=400113, target_id=4001),
+        ),
+        gadget_group_links=(
+            dm.RawTalkLink(
+                talk_id=600101,
+                group_id=133000100,
+                config_id=1,
+                begin_conds=(
+                    dm.RawBeginCond(type="QUEST_COND_ACTIVITY_CLIENT_COND", param=("2046",)),
+                ),
+            ),
+            dm.RawTalkLink(
+                talk_id=600102,
+                group_id=133000100,
+                config_id=2,
+                perform_cfg="QuestDialogue/WQ/Test_40232/Q600102",
+            ),
+            dm.RawTalkLink(
+                talk_id=600103,
+                group_id=133000100,
+                config_id=3,
+                begin_conds=(
+                    dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("4023201", "2")),
+                ),
+            ),
+            dm.RawTalkLink(talk_id=600104, group_id=133000100, config_id=4),
+        ),
+    )
+    tm_chs = {
+        "10": "雷泽",
+        "11": "瓦格纳",
+        "12": "告示牌",
+        "13": "机关物件",
+        "20": "活动任务",
+        "21": "世界任务",
+        "22": "委托任务",
+        "25": "风花节",
+        **{str(k): f"台词{k}" for k in range(1001, 1016)},
+    }
+    tm_en = {
+        "10": "Razor",
+        "11": "Wagner",
+        "12": "Bulletin Board",
+        "13": "Mechanism",
+        "20": "Event Quest",
+        "21": "World Quest",
+        "22": "Commission",
+        "25": "Windblume",
+        **{str(k): f"Line {k}" for k in range(1001, 1016)},
+    }
+    built = _build(raw, tm_chs, tm_en, doc_keys=list(range(1001, 1016)))
+    by_tid = {c.talk_id: c for c in built.conversations if c.talk_id is not None}
+    colls = {c.collection_id: c for c in built.collections}
+
+    assert "npc:30930" not in colls
+    assert by_tid[4023151].collection_id == "activity_talk:2046"
+    assert by_tid[4023152].collection_id == "activity_talk:2046"
+    assert by_tid[4023153].collection_id == "activity_talk:2046"
+    assert by_tid[4023154].collection_id == "quest:40232"
+    assert by_tid[4023154].origin_kind == "quest_optional"
+
+    assert by_tid[141711].collection_id == "activity_talk:2046"
+    assert by_tid[141712].collection_id == "quest:40233"
+    assert by_tid[141712].origin_kind == "quest_optional"
+    assert by_tid[141713].collection_id == "npc:1417"
+
+    assert by_tid[400111].collection_id == "activity_talk:2046"
+    assert (by_tid[400112].collection_id, by_tid[400112].subquest_id) == ("quest:40232", 4023201)
+    assert by_tid[400113].collection_id == "talk_type:FREE"
+    assert by_tid[400113].origin_label_en == "Bulletin Board"
+
+    assert by_tid[600101].collection_id == "activity_talk:2046"
+    assert by_tid[600102].collection_id == "quest:40232"
+    assert (by_tid[600103].collection_id, by_tid[600103].subquest_id) == ("quest:40232", 4023201)
+    assert by_tid[600104].collection_id == "talk_type:GADGET"
+    assert by_tid[600104].origin_label_en == "Mechanism"
+    assert by_tid[6863205].collection_id == "talk_type:GADGET"
+    assert "talk_type:OTHER" not in colls
+
+
+def test_phase2b_cutscene_recovery_and_subset_dedup() -> None:
+    npcs = {101: dm.RawNpc(id=101, name_hash=10)}
+    quests = {
+        3000: dm.RawQuest(id=3000, quest_type="AQ", title_hash=20),
+        4022: dm.RawQuest(id=4022, quest_type="LQ", title_hash=21),
+        8012: dm.RawQuest(id=8012, quest_type="WQ", title_hash=22),
+        8021: dm.RawQuest(id=8021, quest_type="WQ", title_hash=23),
+    }
+    quest_bins = {
+        3000: dm.RawQuestBinOutput(
+            id=3000,
+            subquests=(dm.RawSubquest(sub_id=300008, order=1),),
+            talks=(dm.RawQuestTalkLink(talk_id=300001),),
+        ),
+        4022: dm.RawQuestBinOutput(
+            id=4022,
+            subquests=(dm.RawSubquest(sub_id=40220201, order=1),),
+            talks=(dm.RawQuestTalkLink(talk_id=402201),),
+        ),
+        8012: dm.RawQuestBinOutput(
+            id=8012,
+            subquests=(dm.RawSubquest(sub_id=801201, order=1),),
+            talks=(dm.RawQuestTalkLink(talk_id=801201),),
+        ),
+        8021: dm.RawQuestBinOutput(id=8021, subquests=(dm.RawSubquest(sub_id=802109, order=1),)),
+    }
+    raw = dm.RawDialogueSnapshot(
+        version="7.3",
+        npcs=npcs,
+        quests=quests,
+        quest_binoutputs=quest_bins,
+        codex_quests={
+            8012: dm.RawCodexQuest(
+                quest_id=8012,
+                subquests=(
+                    dm.RawCodexSubquest(
+                        items=(
+                            dm.RawCodexItem(
+                                item_id=1, dialogs=(dm.RawCodexDialog(sound_id=80121001),)
+                            ),
+                        )
+                    ),
+                ),
+            )
+        },
+        ordinary_talks=(
+            _talk(300001, "Quest/300001.json", [_node(30000101, 1001, role_id="101")]),
+            _talk(402201, "Quest/402201.json", [_node(40220101, 1002, role_id="101")]),
+            _talk(
+                801201,
+                "Quest/801201.json",
+                [_node(80120101, 1003, role_id="101"), _node(80120102, 1004, role_id="101")],
+            ),
+            _talk(
+                801210,
+                "Cutscene/801210.json",
+                [_node(80121001, 1005, role_id="101")],
+            ),
+            _talk(
+                801299,
+                "Cutscene/801299.json",
+                [_node(80120101, 1003, role_id="101")],
+            ),
+            _talk(
+                40220201,
+                "Cutscene/40220201.json",
+                [_node(4022020101, 1006, role_id="101")],
+            ),
+            _talk(
+                30000801,
+                "Cutscene/30000801.json",
+                [_node(3000080101, 1007, role_id="101")],
+            ),
+            _talk(
+                80210901,
+                "Cutscene/80210901.json",
+                [_node(8021090101, 1008, role_id="101")],
+            ),
+            _talk(
+                402299,
+                "Cutscene/402299.json",
+                [_node(40220101, 1002, role_id="101"), _node(40229901, 1009, role_id="101")],
+            ),
+        ),
+    )
+    tm_chs = {
+        "10": "角色",
+        "20": "主线三千",
+        "21": "传说四零二二",
+        "22": "世界八零一二",
+        "23": "世界八零二一",
+        **{str(k): f"台词{k}" for k in range(1001, 1010)},
+    }
+    tm_en = {
+        "10": "Speaker",
+        "20": "Quest 3000",
+        "21": "Quest 4022",
+        "22": "Quest 8012",
+        "23": "Quest 8021",
+        **{str(k): f"Line {k}" for k in range(1001, 1010)},
+    }
+    built = _build(raw, tm_chs, tm_en, doc_keys=list(range(1001, 1010)))
+    by_tid = {c.talk_id: c for c in built.conversations if c.talk_id is not None}
+    colls = {c.collection_id: c for c in built.collections}
+
+    assert "talk_type:OTHER" not in colls
+    assert 801299 not in by_tid
+    assert by_tid[801210].collection_id == "quest:8012"
+    assert (by_tid[40220201].collection_id, by_tid[40220201].subquest_id) == (
+        "quest:4022",
+        40220201,
+    )
+    assert (by_tid[30000801].collection_id, by_tid[30000801].subquest_id) == ("quest:3000", 300008)
+    assert (by_tid[80210901].collection_id, by_tid[80210901].subquest_id) == ("quest:8021", 802109)
+    assert by_tid[402299].collection_id == "quest:4022"
+
+
+def test_phase2b_free_group_recovery_subset_dedup_and_beta_parity() -> None:
+    npcs = {
+        7135: dm.RawNpc(id=7135, name_hash=10, is_daily=True),
+        1005: dm.RawNpc(id=1005, name_hash=11),
+    }
+    quests = {
+        600: dm.RawQuest(id=600, quest_type="WQ", title_hash=20),
+        7033: dm.RawQuest(id=7033, quest_type="WQ", title_hash=21),
+        19104: dm.RawQuest(id=19104, quest_type="LQ", title_hash=22),
+        2012: dm.RawQuest(id=2012, quest_type="WQ", title_hash=23),
+    }
+    quest_bins = {
+        600: dm.RawQuestBinOutput(
+            id=600,
+            subquests=(dm.RawSubquest(sub_id=60001, order=1),),
+            talks=(dm.RawQuestTalkLink(talk_id=60005),),
+        ),
+        7033: dm.RawQuestBinOutput(
+            id=7033,
+            subquests=(dm.RawSubquest(sub_id=703301, order=1),),
+        ),
+        19104: dm.RawQuestBinOutput(
+            id=19104,
+            subquests=(dm.RawSubquest(sub_id=1910401, order=1),),
+            talks=(
+                dm.RawQuestTalkLink(talk_id=1910401),
+                dm.RawQuestTalkLink(talk_id=1910402),
+            ),
+        ),
+        2012: dm.RawQuestBinOutput(
+            id=2012,
+            subquests=(dm.RawSubquest(sub_id=201201, order=1),),
+        ),
+    }
+    raw = dm.RawDialogueSnapshot(
+        version="7.3.50",
+        npcs=npcs,
+        quests=quests,
+        activities={5365: dm.RawActivity(activity_id=5365, name_hash=25)},
+        quest_binoutputs=quest_bins,
+        codex_quests={
+            7033: dm.RawCodexQuest(
+                quest_id=7033,
+                subquests=(
+                    dm.RawCodexSubquest(
+                        items=(
+                            dm.RawCodexItem(
+                                item_id=1, dialogs=(dm.RawCodexDialog(sound_id=70330101),)
+                            ),
+                        )
+                    ),
+                ),
+            )
+        },
+        ordinary_talks=(
+            _talk(1910401, "Quest/1910401.json", [_node(191040101, 1001, role_id="1005")]),
+            _talk(1910402, "Quest/1910402.json", [_node(191040201, 1002, role_id="1005")]),
+            _talk(
+                1910412,
+                "FreeGroup/1910412.json",
+                [
+                    _node(191040101, 1001, role_id="1005"),
+                    _node(191040201, 1002, role_id="1005"),
+                ],
+                talk_type="FREE",
+            ),
+            _talk(
+                703399,
+                "FreeGroup/703399.json",
+                [_node(70330101, 1003, role_id="1005")],
+                talk_type="FREE",
+            ),
+            _talk(
+                60005,
+                "FreeGroup/60005.json",
+                [
+                    _node(6000101, 1004, role_id="1005", next_dialogs=(6000102,)),
+                    _node(6000102, 1005, role_id="1005"),
+                ],
+                talk_type="FREE",
+            ),
+            _talk(
+                536599,
+                "FreeGroup/536599.json",
+                [_node(53659901, 1006, role_id="1005")],
+                talk_type="FREE",
+            ),
+            _talk(
+                6713501,
+                "FreeGroup/6713501.json",
+                [_node(671350101, 1007, role_id="7135")],
+                talk_type="FREE",
+            ),
+            _talk(
+                201291,
+                "FreeGroup/201291.json",
+                [_node(20120101, 1008, role_id="1005")],
+                talk_type="FREE",
+            ),
+            _talk(
+                99,
+                "FreeGroup/99.json",
+                [_node(70330101, 1003, role_id="1005")],
+                talk_type="FREE",
+            ),
+            _talk(
+                703398,
+                "FreeGroup/703398.json",
+                [_node(70330199, 999901, role_id="1005")],
+                talk_type="FREE",
+            ),
+            _talk(
+                70330101,
+                "Cutscene/70330101.json",
+                [_node(7033010199, 999902, role_id="1005")],
+            ),
+        ),
+        activity_group_links=(dm.RawTalkLink(talk_id=536599, target_id=5365, npc_ids=(7135,)),),
+        npc_group_links=(dm.RawTalkLink(talk_id=6713501, target_id=7135),),
+        talk_excel_links=(
+            dm.RawTalkLink(
+                talk_id=201291, target_id=2012, load_type="TALK_NORMAL_QUEST", npc_ids=(7135,)
+            ),
+            dm.RawTalkLink(
+                talk_id=703398, target_id=5365, load_type="TALK_ACTIVITY", npc_ids=(7135,)
+            ),
+        ),
+    )
+    tm_chs = {
+        "10": "常驻角色",
+        "11": "派蒙",
+        "20": "任务六百",
+        "21": "任务七零三三",
+        "22": "任务一九一零四",
+        "23": "任务二零一二",
+        "25": "风花节",
+        **{str(k): f"台词{k}" for k in range(1001, 1009)},
+    }
+    tm_en = {
+        "10": "Daily NPC",
+        "11": "Paimon",
+        "20": "Quest 600",
+        "21": "Quest 7033",
+        "22": "Quest 19104",
+        "23": "Quest 2012",
+        "25": "Windblume",
+        **{str(k): f"Line {k}" for k in range(1001, 1009)},
+    }
+    prov = dm.BetaProvenance(
+        beta_only_talk_ids=frozenset({703398, 70330101}),
+        beta_only_node_ids=frozenset({70330199, 7033010199}),
+    )
+    built = _build(raw, tm_chs, tm_en, doc_keys=list(range(1001, 1009)), beta_provenance=prov)
+    by_tid = {c.talk_id: c for c in built.conversations if c.talk_id is not None}
+    rt_by_tid = {rt.talk_id: rt for rt in built.redacted_talks if rt.talk_id is not None}
+    colls = {c.collection_id: c for c in built.collections}
+
+    assert "talk_type:OTHER" not in colls
+    assert 1910412 not in by_tid
+    assert (by_tid[703399].collection_id, by_tid[703399].subquest_id) == ("quest:7033", 703301)
+    assert (
+        by_tid[60005].collection_id,
+        by_tid[60005].subquest_id,
+        by_tid[60005].has_dialog_chains,
+    ) == ("quest:600", 60001, True)
+    assert by_tid[536599].collection_id == "activity_talk:5365"
+    assert by_tid[6713501].collection_id == "npc:7135"
+    assert (by_tid[201291].collection_id, by_tid[201291].subquest_id) == ("quest:2012", 201201)
+    assert by_tid[99].collection_id == "talk_type:NARRATOR"
+
+    assert (rt_by_tid[703398].collection_id, rt_by_tid[703398].subquest_id) == (
+        "quest:7033",
+        703301,
+    )
+    assert rt_by_tid[703398].metadata_speakers_chs_json == ""
+    assert rt_by_tid[703398].metadata_speakers_en_json == ""
+    assert (rt_by_tid[70330101].collection_id, rt_by_tid[70330101].subquest_id) == (
+        "quest:7033",
+        703301,
+    )

@@ -109,6 +109,7 @@ _FAVICON_CACHE_CONTROL = "public, max-age=86400"
 _NO_STORE_CACHE_CONTROL = "no-store"
 _ONCE_PROP_KEYS: frozenset[str] = frozenset({"bundle", "supported_locales", "versions"})
 _UNBOUNDED_POOL_KINDS: tuple[CollectionKind, ...] = ("talk_type", "global_dialog", "reminder")
+_PERMANENT_MODE_KINDS: tuple[CollectionKind, ...] = ("homeworld", "gcg", "role_combat")
 _BOUNDED_COLLECTION_PREFIXES: tuple[str, ...] = tuple(
     f"{kind}:" for kind in sorted(BOUNDED_COLLECTION_KINDS)
 )
@@ -437,6 +438,18 @@ async def _find_other_channel_conversation_match(
         ),
         is_diff=False,
     )
+
+
+def _load_permanent_mode_collections(
+    runtime: WebRuntime,
+    channel: Channel,
+    locale: Locale,
+) -> list[CollectionSummary]:
+    dialogue = runtime.searcher.dialogue
+    items: list[CollectionSummary] = []
+    for mode_kind in _PERMANENT_MODE_KINDS:
+        items.extend(dialogue.list_collections(channel=channel, locale=locale, kind=mode_kind))
+    return items
 
 
 def _load_unbounded_pools(
@@ -855,60 +868,38 @@ class PageController(Controller):
             )
             filter_counts = _count_changelog_statuses(anecdotes)
         elif state.tab == "modes":
-            mode_kind: CollectionKind = (
-                state.sub if state.sub in ("homeworld", "gcg", "role_combat") else "homeworld"
-            )
             collections = await runtime.cache.run_cached(
-                _cache_key(
-                    runtime,
-                    "dialogue_collections",
-                    (state.channel, state.locale, mode_kind),
-                ),
-                lambda: dialogue.list_collections(
-                    channel=state.channel, locale=state.locale, kind=mode_kind
-                ),
+                _cache_key(runtime, "dialogue_modes", (state.channel, state.locale)),
+                lambda: _load_permanent_mode_collections(runtime, state.channel, state.locale),
             )
             filter_counts = _count_changelog_statuses(collections)
-        elif state.tab == "world":
-            if state.sub == "interactable":
-                collections = await runtime.cache.run_cached(
-                    _cache_key(
-                        runtime,
-                        "dialogue_collections",
-                        (state.channel, state.locale, "interactable"),
-                    ),
-                    lambda: dialogue.list_collections(
-                        channel=state.channel, locale=state.locale, kind="interactable"
-                    ),
-                )
-                filter_counts = _count_changelog_statuses(collections)
-            else:
-                collections_page = await runtime.cache.run_cached(
-                    _cache_key(
-                        runtime,
-                        "dialogue_collections_page",
-                        (
-                            state.channel,
-                            state.locale,
-                            "npc",
-                            state.q,
-                            state.change,
-                            state.page,
-                            state.limit,
-                        ),
-                    ),
-                    lambda: dialogue.list_collections_page(
+        elif state.tab == "npc":
+            collections_page = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_collections_page",
+                    (
+                        state.channel,
+                        state.locale,
                         "npc",
-                        channel=state.channel,
-                        locale=state.locale,
-                        query=state.q or None,
-                        change=state.change,
-                        page=state.page,
-                        limit=state.limit,
+                        state.q,
+                        state.change,
+                        state.page,
+                        state.limit,
                     ),
-                )
-                filter_counts = collections_page.change_counts
-        elif state.tab == "archives":
+                ),
+                lambda: dialogue.list_collections_page(
+                    "npc",
+                    channel=state.channel,
+                    locale=state.locale,
+                    query=state.q or None,
+                    change=state.change,
+                    page=state.page,
+                    limit=state.limit,
+                ),
+            )
+            filter_counts = collections_page.change_counts
+        elif state.tab == "pools":
             pools = await runtime.cache.run_cached(
                 _cache_key(runtime, "dialogue_pools", (state.channel, state.locale)),
                 lambda: _load_unbounded_pools(runtime, state.channel, state.locale),
