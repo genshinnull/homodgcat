@@ -9,12 +9,7 @@ from homodgcat.config.models import SourceKind
 from homodgcat.core import types as ct
 
 TALK_TYPE_SORT_ORDER: dict[str, int] = {
-    "FREE": 1,
-    "NARRATOR": 2,
-    "GADGET": 3,
-    "BLOSSOM": 4,
-    "SCENERY": 5,
-    "COOP": 6,
+    "NARRATOR": 1,
     "OTHER": 99,
 }
 
@@ -32,6 +27,47 @@ class RawFinishCond(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 class RawNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     id: int
     name_hash: int | None = None
+    json_name: str | None = None
+    invisiable: bool = False
+    is_daily: bool = False
+
+
+class RawAvatar(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    name_hash: int | None = None
+
+
+class RawHomeWorldNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    npc_id: int
+    avatar_id: int | None = None
+    furniture_id: int | None = None
+    talk_ids: tuple[int, ...] = ()
+
+
+class RawHomeWorldEvent(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    event_id: int
+    event_type: str
+    avatar_id: int
+    furniture_suit_id: int
+    talk_id: int | None = None
+
+
+class RawFurnitureSuite(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    suite_id: int
+    name_hash: int | None = None
+    desc_hash: int | None = None
+
+
+class RawHomeWorldFurniture(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    id: int
+    name_hash: int | None = None
+    desc_hash: int | None = None
+
+
+class RawQuestPrimaryScenery(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    scenery_id: int
+    activity_cond_id: int
+    quest_ids: tuple[int, ...] = ()
 
 
 class RawGadget(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -140,6 +176,12 @@ class RawTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     load_type: str | None = None
     npc_ids: tuple[int, ...] = ()
     anecdote_cond_ids: tuple[int, ...] = ()
+    next_talks: tuple[int, ...] = ()
+    begin_conds: tuple[RawBeginCond, ...] = ()
+    begin_cond_comb: str | None = None
+    perform_cfg: str | None = None
+    group_id: int | None = None
+    config_id: int | None = None
 
 
 class RawQuestCodexEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -186,6 +228,12 @@ class RawCutsceneSubtitle(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     version: str
     npcs: dict[int, RawNpc] = msgspec.field(default_factory=dict)
+    avatars: dict[int, RawAvatar] = msgspec.field(default_factory=dict)
+    homeworld_npcs: dict[int, RawHomeWorldNpc] = msgspec.field(default_factory=dict)
+    homeworld_events: tuple[RawHomeWorldEvent, ...] = ()
+    furniture_suites: dict[int, RawFurnitureSuite] = msgspec.field(default_factory=dict)
+    homeworld_furniture: dict[int, RawHomeWorldFurniture] = msgspec.field(default_factory=dict)
+    quest_primary_scenery: dict[int, RawQuestPrimaryScenery] = msgspec.field(default_factory=dict)
     gadgets: dict[int, RawGadget] = msgspec.field(default_factory=dict)
     quests: dict[int, RawQuest] = msgspec.field(default_factory=dict)
     chapters: dict[int, RawChapter] = msgspec.field(default_factory=dict)
@@ -203,6 +251,10 @@ class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     activity_group_links: tuple[RawTalkLink, ...] = ()
     gadget_group_links: tuple[RawTalkLink, ...] = ()
     storyboard_group_links: tuple[RawTalkLink, ...] = ()
+    npc_group_links: tuple[RawTalkLink, ...] = ()
+    blossom_group_links: tuple[RawTalkLink, ...] = ()
+    furniture_group_links: tuple[RawTalkLink, ...] = ()
+    scenery_group_links: tuple[RawTalkLink, ...] = ()
     talk_excel_links: tuple[RawTalkLink, ...] = ()
     inactive_talk_ids: frozenset[int] = frozenset()
     inactive_talk_paths: frozenset[str] = frozenset()
@@ -321,6 +373,12 @@ class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     init_dialog_id: int | None = None
     seq_idx: int = 0
     line_count: int = 0
+    origin_kind: ct.ConversationOriginKind | None = None
+    origin_label_chs: str = ""
+    origin_label_en: str = ""
+    has_dialog_chains: bool = False
+    conds_json: str = ""
+    next_talk_ids_json: str = ""
 
 
 class DialogueLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -413,6 +471,8 @@ class RedactedTalkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     line_count: int
     voiced_line_count: int = 0
     has_unredacted_speakers: bool = False
+    metadata_speakers_chs_json: str = ""
+    metadata_speakers_en_json: str = ""
 
 
 class RedactedLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):

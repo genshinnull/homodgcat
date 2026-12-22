@@ -8,7 +8,7 @@ from collections.abc import Set as AbstractSet
 
 import msgspec
 
-from homodgcat.core.types import TALK_ROLE_PLAYER
+from homodgcat.core.types import TALK_ROLE_PLAYER, ConversationOriginKind
 from homodgcat.dialogue import models as dm
 
 QUEST_COND_STATE_EQUAL = "QUEST_COND_STATE_EQUAL"
@@ -19,6 +19,16 @@ QUEST_STATE_UNFINISHED = "2"
 QUEST_STATE_FINISHED = "3"
 
 _EMPTY_INT_SET: frozenset[int] = frozenset()
+_MISSING_SORT_ID = 1 << 62
+_ORIGIN_SORT_PRIORITY: dict[ConversationOriginKind | None, int] = {
+    None: 0,
+    "narrator": 0,
+    "quest_optional": 0,
+    "quest_followup": 0,
+    "gift_set": 1,
+    "blossom": 2,
+    "npc_other": 3,
+}
 
 
 def encode_dialog_id_list(ids: Sequence[int]) -> str:
@@ -43,9 +53,20 @@ class QuestConversationInput(msgspec.Struct, kw_only=True, frozen=True, gc=False
     talk_id: int | None = None
     init_dialog_id: int | None = None
     coop_sub_id: int | None = None
+    explicit_sub_id: int | None = None
+    is_post_subquest_hint: bool = False
     quest_links: tuple[dm.RawQuestTalkLink, ...] = ()
     codex_sub_id: int | None = None
     codex_order: tuple[int, int] | None = None
+    next_talk_ids: tuple[int, ...] = ()
+
+
+class GroupConversationInput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    conv_key: str
+    talk_id: int | None = None
+    origin_kind: ConversationOriginKind | None = None
+    init_dialog_id: int | None = None
+    next_talk_ids: tuple[int, ...] = ()
 
 
 class AttributedQuestConversation(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -650,7 +671,11 @@ def attribute_and_order_quest_conversations(
     subquest_of: dict[str, int] = {}
     post_flags: set[str] = set()
     for conv in conversations:
-        if completed := completed_by_conv.get(conv.conv_key):
+        if conv.explicit_sub_id is not None and conv.explicit_sub_id in valid_subs:
+            subquest_of[conv.conv_key] = conv.explicit_sub_id
+            if conv.is_post_subquest_hint:
+                post_flags.add(conv.conv_key)
+        elif completed := completed_by_conv.get(conv.conv_key):
             subquest_of[conv.conv_key] = pick_earliest_sub(completed)
         elif conv.coop_sub_id is not None and conv.coop_sub_id in valid_subs:
             subquest_of[conv.conv_key] = conv.coop_sub_id
@@ -674,6 +699,10 @@ def attribute_and_order_quest_conversations(
                         parents_of[child_key].add(conv.conv_key)
                 if len(matches) == 1 and matches[0] != conv.conv_key:
                     next_talk_edges.append((conv.conv_key, matches[0]))
+        for next_talk_id in conv.next_talk_ids:
+            matches = convs_by_talk_id.get(next_talk_id, ())
+            if len(matches) == 1 and matches[0] != conv.conv_key:
+                next_talk_edges.append((conv.conv_key, matches[0]))
 
     changed = True
     while changed:
@@ -822,3 +851,90 @@ def attribute_and_order_quest_conversations(
         )
         for conv_key in ordered
     ]
+
+
+def order_group_conversations(conversations: Sequence[GroupConversationInput]) -> list[str]:
+    if not conversations:
+        return []
+    by_key = {conv.conv_key: conv for conv in conversations}
+    convs_by_talk_id: dict[int, list[str]] = defaultdict(list)
+    for conv in conversations:
+        if conv.talk_id is not None:
+            convs_by_talk_id[conv.talk_id].append(conv.conv_key)
+
+    adjacency: dict[str, list[str]] = {conv.conv_key: [] for conv in conversations}
+    seen_edges: dict[str, set[str]] = {conv.conv_key: set() for conv in conversations}
+    in_degree: dict[str, int] = {conv.conv_key: 0 for conv in conversations}
+
+    for conv in conversations:
+        src = conv.conv_key
+        for next_tid in conv.next_talk_ids:
+            for dst in convs_by_talk_id.get(next_tid, ()):
+                if dst != src and dst not in seen_edges[src]:
+                    seen_edges[src].add(dst)
+                    adjacency[src].append(dst)
+                    in_degree[dst] += 1
+
+    sort_keys = {
+        conv.conv_key: (
+            _ORIGIN_SORT_PRIORITY.get(conv.origin_kind, 0),
+            conv.talk_id if conv.talk_id is not None else _MISSING_SORT_ID,
+            conv.init_dialog_id if conv.init_dialog_id is not None else _MISSING_SORT_ID,
+            conv.conv_key,
+        )
+        for conv in conversations
+    }
+    heap = [(sort_keys[conv_key], conv_key) for conv_key, deg in in_degree.items() if deg == 0]
+    heapq.heapify(heap)
+    dfs_stack: list[str] = []
+    ordered: list[str] = []
+    emitted: set[str] = set()
+    target_count = len(by_key)
+
+    while len(emitted) < target_count:
+        current_key: str | None = None
+        while dfs_stack:
+            cand = dfs_stack.pop()
+            if cand not in emitted:
+                current_key = cand
+                break
+        if current_key is None:
+            while heap and heap[0][1] in emitted:
+                heapq.heappop(heap)
+            if heap:
+                heap_prio = heap[0][0][0]
+                earlier_cycle = [
+                    conv_key
+                    for conv_key in by_key
+                    if conv_key not in emitted and sort_keys[conv_key][0] < heap_prio
+                ]
+                if earlier_cycle:
+                    current_key = min(
+                        earlier_cycle,
+                        key=lambda conv_key: (
+                            sort_keys[conv_key][0],
+                            in_degree[conv_key],
+                            sort_keys[conv_key],
+                        ),
+                    )
+                else:
+                    _, current_key = heapq.heappop(heap)
+            else:
+                current_key = min(
+                    (conv_key for conv_key in by_key if conv_key not in emitted),
+                    key=lambda conv_key: (
+                        sort_keys[conv_key][0],
+                        in_degree[conv_key],
+                        sort_keys[conv_key],
+                    ),
+                )
+        emitted.add(current_key)
+        ordered.append(current_key)
+        ready_children: list[str] = []
+        for child_key in adjacency[current_key]:
+            if child_key not in emitted:
+                in_degree[child_key] -= 1
+                if in_degree[child_key] <= 0:
+                    ready_children.append(child_key)
+        dfs_stack.extend(reversed(ready_children))
+    return ordered

@@ -138,6 +138,17 @@ def _collect_metadata_hashes(raw: dm.RawDialogueSnapshot) -> set[int]:
         text_hash
         for text_hash in (
             *(npc.name_hash for npc in raw.npcs.values()),
+            *(avatar.name_hash for avatar in raw.avatars.values()),
+            *(
+                hash_val
+                for suite in raw.furniture_suites.values()
+                for hash_val in (suite.name_hash, suite.desc_hash)
+            ),
+            *(
+                hash_val
+                for furn in raw.homeworld_furniture.values()
+                for hash_val in (furn.name_hash, furn.desc_hash)
+            ),
             *(gadget.name_hash for gadget in raw.gadgets.values()),
             *(activity.name_hash for activity in raw.activities.values()),
             *(reminder.speaker_hash for reminder in raw.reminders),
@@ -585,7 +596,7 @@ def _extract_raw_pair(
         latest.dialogue, latest.field_mapping, blob_cache=blob_cache
     )
     raw_chs, raw_en, manual_chs, manual_en = _load_latest_textmaps(latest)
-    raw_prev = _extract_side(previous, False) if previous is not None else None
+    raw_prev = _extract_side(previous, True) if previous is not None else None
     return raw_latest, raw_prev, raw_chs, raw_en, manual_chs, manual_en, latest_voice_index
 
 

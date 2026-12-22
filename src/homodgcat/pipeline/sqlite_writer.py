@@ -42,6 +42,12 @@ type _ConvHeader = tuple[
     str | None,
     int,
     int,
+    str | None,
+    str,
+    str,
+    int,
+    str,
+    str,
 ]
 type _LinePayload = tuple[
     str,
@@ -777,6 +783,12 @@ def _dedup_conversations_and_lines(
                 conv.talk_type,
                 conv.seq_idx,
                 conv.line_count,
+                conv.origin_kind,
+                conv.origin_label_chs,
+                conv.origin_label_en,
+                int(conv.has_dialog_chains),
+                conv.conds_json,
+                conv.next_talk_ids_json,
             )
             unified_convs.append((conv_id, header, 1, 0))
             line_start = len(unified_lines)
@@ -807,6 +819,12 @@ def _dedup_conversations_and_lines(
                 conv.talk_type,
                 conv.seq_idx,
                 conv.line_count,
+                conv.origin_kind,
+                conv.origin_label_chs,
+                conv.origin_label_en,
+                int(conv.has_dialog_chains),
+                conv.conds_json,
+                conv.next_talk_ids_json,
             )
             local_lines = beta_lines_by_conv.get(conv.conversation_id, ())
             payloads = [_line_payload(line, beta_speaker_map) for line in local_lines]
@@ -898,8 +916,8 @@ def write_dialogue_tables(
                     talk.line_count,
                     talk.voiced_line_count,
                     int(talk.has_unredacted_speakers),
-                    "",
-                    "",
+                    talk.metadata_speakers_chs_json,
+                    talk.metadata_speakers_en_json,
                 )
             )
         for line in sorted(
@@ -1082,7 +1100,7 @@ def write_dialogue_tables(
             conn,
             "conversations",
             (
-                (conv_id, *header, in_rel, in_beta, None, "", "", 0, "", "")
+                (conv_id, *header[:8], in_rel, in_beta, *header[8:])
                 for conv_id, header, in_rel, in_beta in unified_convs
             ),
             bulk=True,

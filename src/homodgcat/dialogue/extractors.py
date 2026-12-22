@@ -96,6 +96,7 @@ class DialogueBlobCache:
 
 _OPT_INT_TYPE: object = int | None
 _OPT_STR_TYPE: object = str | None
+_OPT_BOOL_TYPE: object = bool | None
 _OPT_INT_TUPLE_TYPE: object = tuple[int, ...] | None
 _GET_DECODED_NODE = operator.attrgetter(
     "node_id",
@@ -271,6 +272,10 @@ def _as_str(value: object) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _as_bool(value: object) -> bool:
+    return value is True
+
+
 def _quest_tag(value: object) -> str | None:
     tag = _as_str(value)
     return None if tag is None or tag in _IGNORED_QUEST_TAGS else tag
@@ -307,21 +312,26 @@ def _extract_freestyle_npc_ids(value: object) -> tuple[int, ...]:
     return tuple(ids)
 
 
-def _extract_anecdote_cond_ids(
+def _extract_begin_conds(
     raw_conds: object, type_key: str | None, param_key: str | None
-) -> tuple[int, ...]:
+) -> tuple[dm.RawBeginCond, ...]:
     if not isinstance(raw_conds, list) or not type_key or not param_key:
+        return ()
+    return tuple(
+        dm.RawBeginCond(type=cond_type, param=_as_strs(cond.get(param_key)))
+        for cond in raw_conds
+        if isinstance(cond, dict) and (cond_type := _as_str(cond.get(type_key)))
+    )
+
+
+def _extract_anecdote_cond_ids(begin_conds: Sequence[dm.RawBeginCond]) -> tuple[int, ...]:
+    if not begin_conds:
         return ()
     ids: list[int] = []
     seen: set[int] = set()
-    for cond in raw_conds:
-        if (
-            isinstance(cond, dict)
-            and _as_str(cond.get(type_key)) == _ANECDOTE_COND_TYPE
-            and (params := _as_strs(cond.get(param_key)))
-            and is_ascii_int(params[0])
-        ):
-            anecdote_id = int(params[0])
+    for cond in begin_conds:
+        if cond.type == _ANECDOTE_COND_TYPE and cond.param and is_ascii_int(cond.param[0]):
+            anecdote_id = int(cond.param[0])
             if anecdote_id > 0 and anecdote_id not in seen:
                 seen.add(anecdote_id)
                 ids.append(anecdote_id)
@@ -534,12 +544,13 @@ def _extract_talk_excel_links(
                 continue
             quest_id = _nonzero_int(row[1])
             npc_ids = _positive_unique_ints(row[npc_idx]) if npc_idx is not None else ()
-            anecdote_cond_ids = (
-                _extract_anecdote_cond_ids(row[bc_idx], bc_type_key, bc_param_key)
+            begin_conds = (
+                _extract_begin_conds(row[bc_idx], bc_type_key, bc_param_key)
                 if bc_idx is not None
                 else ()
             )
-            if quest_id is None and not npc_ids and not anecdote_cond_ids:
+            anecdote_cond_ids = _extract_anecdote_cond_ids(begin_conds)
+            if quest_id is None and not npc_ids and not anecdote_cond_ids and not begin_conds:
                 continue
             links.append(
                 dm.RawTalkLink(
@@ -549,6 +560,7 @@ def _extract_talk_excel_links(
                     load_type=_as_str(row[3]),
                     npc_ids=npc_ids,
                     anecdote_cond_ids=anecdote_cond_ids,
+                    begin_conds=begin_conds,
                 )
             )
         return tuple(links), True
@@ -890,6 +902,8 @@ def _extract_group_links(
     item_target_field: str | None,
     blob_cache: DialogueBlobCache,
     version_label: str,
+    *,
+    require_target: bool = True,
 ) -> tuple[dm.RawTalkLink, ...]:
     if (source_entry := field_mapping.sources.get(source_group)) is None:
         return ()
@@ -902,6 +916,15 @@ def _extract_group_links(
         fields["talks.id"],
         fields["talks.initDialog"],
     )
+    group_id_key = fields.get("groupId")
+    config_id_key = fields.get("configId")
+    npc_key = fields.get("talks.npcId")
+    next_key = fields.get("talks.nextTalks")
+    bc_key = fields.get("talks.beginCond")
+    bc_comb_key = fields.get("talks.beginCondComb")
+    bc_type_key = fields.get("talks.beginCond.type")
+    bc_param_key = fields.get("talks.beginCond.param")
+    perf_key = fields.get("talks.performCfg")
 
     def parse_blob(path: str, raw: bytes) -> tuple[tuple[dm.RawTalkLink, ...], bool]:
         if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
@@ -915,22 +938,91 @@ def _extract_group_links(
             raw_talks := parsed.get(talks_key), list
         ):
             return (), True
-        return (
-            tuple(
+        doc_group_id = _nonzero_int(parsed.get(group_id_key)) if group_id_key else None
+        doc_config_id = _nonzero_int(parsed.get(config_id_key)) if config_id_key else None
+        out: list[dm.RawTalkLink] = []
+        for raw_talk in raw_talks:
+            if not isinstance(raw_talk, dict):
+                continue
+            if (talk_id := _as_int(raw_talk.get(talk_id_key))) is None:
+                continue
+            target_id = (
+                doc_target_id
+                if doc_target_key
+                else (_nonzero_int(raw_talk.get(item_target_key)) if item_target_key else None)
+            )
+            if require_target and target_id is None:
+                continue
+            out.append(
                 dm.RawTalkLink(
                     talk_id=talk_id,
                     init_dialog=_nonzero_int(raw_talk.get(init_key)),
                     target_id=target_id,
+                    npc_ids=_positive_unique_ints(raw_talk.get(npc_key)) if npc_key else (),
+                    next_talks=_as_ints(raw_talk.get(next_key)) if next_key else (),
+                    begin_conds=(
+                        _extract_begin_conds(raw_talk.get(bc_key), bc_type_key, bc_param_key)
+                        if bc_key
+                        else ()
+                    ),
+                    begin_cond_comb=_as_str(raw_talk.get(bc_comb_key)) if bc_comb_key else None,
+                    perform_cfg=_as_str(raw_talk.get(perf_key)) if perf_key else None,
+                    group_id=doc_group_id,
+                    config_id=doc_config_id,
                 )
-                for raw_talk in raw_talks
-                if isinstance(raw_talk, dict)
-                and (talk_id := _as_int(raw_talk.get(talk_id_key))) is not None
-                and (
-                    target_id := doc_target_id
-                    if doc_target_key
-                    else (_nonzero_int(raw_talk.get(item_target_key)) if item_target_key else None)
-                )
-                is not None
+            )
+        return tuple(out), True
+
+    files = list_binoutput_group_files(dialogue_reader, source_group)
+    blobs = blob_cache.iter_blobs(
+        dialogue_reader,
+        files,
+        ("group", source_group, _source_mapping_key(source_entry), require_target),
+        parse_blob,
+    )
+    return tuple(talk_link for _, doc_links in blobs for talk_link in doc_links)
+
+
+def _extract_blossom_group_links(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    blob_cache: DialogueBlobCache,
+    version_label: str,
+) -> tuple[dm.RawTalkLink, ...]:
+    source_group = sm.BINOUTPUT_BLOSSOM_GROUP
+    if (source_entry := field_mapping.sources.get(source_group)) is None:
+        return ()
+    fields = source_entry.fields
+    id_key, init_key, npc_key, load_key = _field_keys(fields, "id initDialog npcId loadType")
+    bc_key = fields.get("beginCond")
+    bc_comb_key = fields.get("beginCondComb")
+    bc_type_key = fields.get("beginCond.type")
+    bc_param_key = fields.get("beginCond.param")
+
+    def parse_blob(path: str, raw: bytes) -> tuple[dm.RawTalkLink | None, bool]:
+        if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
+            return None, False
+        if not isinstance(parsed, dict) or not is_active_binoutput_doc(
+            parsed, source_group, fields
+        ):
+            return None, True
+        if (talk_id := _as_int(parsed.get(id_key))) is None:
+            return None, True
+        npc_ids = _positive_unique_ints(parsed.get(npc_key))
+        if not npc_ids:
+            return None, True
+        return (
+            dm.RawTalkLink(
+                talk_id=talk_id,
+                init_dialog=_nonzero_int(parsed.get(init_key)),
+                load_type=_as_str(parsed.get(load_key)),
+                npc_ids=npc_ids,
+                begin_conds=(
+                    _extract_begin_conds(parsed.get(bc_key), bc_type_key, bc_param_key)
+                    if bc_key
+                    else ()
+                ),
+                begin_cond_comb=_as_str(parsed.get(bc_comb_key)) if bc_comb_key else None,
             ),
             True,
         )
@@ -939,10 +1031,10 @@ def _extract_group_links(
     blobs = blob_cache.iter_blobs(
         dialogue_reader,
         files,
-        ("group", source_group, _source_mapping_key(source_entry)),
+        ("blossom", _source_mapping_key(source_entry)),
         parse_blob,
     )
-    return tuple(talk_link for _, doc_links in blobs for talk_link in doc_links)
+    return tuple(link for _, link in blobs if link is not None)
 
 
 def _extract_codex_quests(
@@ -1144,6 +1236,14 @@ def _extract_cutscenes(
 
 class RawExcelTables(msgspec.Struct, kw_only=True, frozen=True):
     npcs: dict[int, dm.RawNpc]
+    avatars: dict[int, dm.RawAvatar] = msgspec.field(default_factory=dict)
+    homeworld_npcs: dict[int, dm.RawHomeWorldNpc] = msgspec.field(default_factory=dict)
+    homeworld_events: tuple[dm.RawHomeWorldEvent, ...] = ()
+    furniture_suites: dict[int, dm.RawFurnitureSuite] = msgspec.field(default_factory=dict)
+    homeworld_furniture: dict[int, dm.RawHomeWorldFurniture] = msgspec.field(default_factory=dict)
+    quest_primary_scenery: dict[int, dm.RawQuestPrimaryScenery] = msgspec.field(
+        default_factory=dict
+    )
     gadgets: dict[int, dm.RawGadget]
     quests: dict[int, dm.RawQuest]
     chapters: dict[int, dm.RawChapter]
@@ -1165,6 +1265,10 @@ class RawNonOrdinaryBinOutput(msgspec.Struct, kw_only=True, frozen=True):
     activity_group_links: tuple[dm.RawTalkLink, ...]
     gadget_group_links: tuple[dm.RawTalkLink, ...]
     storyboard_group_links: tuple[dm.RawTalkLink, ...]
+    npc_group_links: tuple[dm.RawTalkLink, ...] = ()
+    blossom_group_links: tuple[dm.RawTalkLink, ...] = ()
+    furniture_group_links: tuple[dm.RawTalkLink, ...] = ()
+    scenery_group_links: tuple[dm.RawTalkLink, ...] = ()
     inactive_coop_talk_ids: tuple[int, ...] = ()
     inactive_coop_talk_paths: tuple[str, ...] = ()
 
@@ -1196,6 +1300,12 @@ def assemble_raw_dialogue_snapshot(
     return dm.RawDialogueSnapshot(
         version=version_label,
         npcs=excel.npcs,
+        avatars=excel.avatars,
+        homeworld_npcs=excel.homeworld_npcs,
+        homeworld_events=excel.homeworld_events,
+        furniture_suites=excel.furniture_suites,
+        homeworld_furniture=excel.homeworld_furniture,
+        quest_primary_scenery=excel.quest_primary_scenery,
         gadgets=excel.gadgets,
         quests=excel.quests,
         chapters=excel.chapters,
@@ -1213,6 +1323,10 @@ def assemble_raw_dialogue_snapshot(
         activity_group_links=other.activity_group_links,
         gadget_group_links=other.gadget_group_links,
         storyboard_group_links=other.storyboard_group_links,
+        npc_group_links=other.npc_group_links,
+        blossom_group_links=other.blossom_group_links,
+        furniture_group_links=other.furniture_group_links,
+        scenery_group_links=other.scenery_group_links,
         talk_excel_links=excel.talk_excel_links,
         inactive_talk_ids=frozenset((*inactive_talk_ids, *other.inactive_coop_talk_ids)),
         inactive_talk_paths=frozenset((*inactive_talk_paths, *other.inactive_coop_talk_paths)),
@@ -1376,15 +1490,208 @@ def extract_excel_tables(
             num_hash=_nonzero_int(row[5]),
         )
 
+    npc_fields = (
+        field_mapping.get_fields(sm.NPC_TABLE) if sm.NPC_TABLE in field_mapping.sources else {}
+    )
+    npc_has_json = "jsonName" in npc_fields
+    npc_has_inv = "invisiable" in npc_fields
+    npc_has_daily = "isDaily" in npc_fields
+    npc_field_names = "id nameTextMapHash"
+    npc_field_types: list[object] = [_OPT_INT_TYPE, _OPT_INT_TYPE]
+    if npc_has_json:
+        npc_field_names += " jsonName"
+        npc_field_types.append(_OPT_STR_TYPE)
+    if npc_has_inv:
+        npc_field_names += " invisiable"
+        npc_field_types.append(_OPT_BOOL_TYPE)
+    if npc_has_daily:
+        npc_field_names += " isDaily"
+        npc_field_types.append(_OPT_BOOL_TYPE)
+
+    def _build_npc(npc_id: int, row: tuple[object, ...]) -> dm.RawNpc:
+        idx = 2
+        json_name = _as_str(row[idx]) if npc_has_json else None
+        if npc_has_json:
+            idx += 1
+        invisiable = _as_bool(row[idx]) if npc_has_inv else False
+        if npc_has_inv:
+            idx += 1
+        is_daily = _as_bool(row[idx]) if npc_has_daily else False
+        return dm.RawNpc(
+            id=npc_id,
+            name_hash=_nonzero_int(row[1]),
+            json_name=json_name,
+            invisiable=invisiable,
+            is_daily=is_daily,
+        )
+
+    hw_npc_fields = (
+        field_mapping.get_fields(sm.HOMEWORLD_NPC_TABLE)
+        if sm.HOMEWORLD_NPC_TABLE in field_mapping.sources
+        else {}
+    )
+    hw_npc_has_avatar = "avatarID" in hw_npc_fields
+    hw_npc_has_furn = "furnitureID" in hw_npc_fields
+    hw_npc_has_talks = "talkIDs" in hw_npc_fields
+    hw_npc_names = "npcID"
+    hw_npc_types: list[object] = [_OPT_INT_TYPE]
+    if hw_npc_has_avatar:
+        hw_npc_names += " avatarID"
+        hw_npc_types.append(_OPT_INT_TYPE)
+    if hw_npc_has_furn:
+        hw_npc_names += " furnitureID"
+        hw_npc_types.append(_OPT_INT_TYPE)
+    if hw_npc_has_talks:
+        hw_npc_names += " talkIDs"
+        hw_npc_types.append(_OPT_INT_TUPLE_TYPE)
+
+    def _build_hw_npc(npc_id: int, row: tuple[object, ...]) -> dm.RawHomeWorldNpc:
+        idx = 1
+        avatar_id = _nonzero_int(row[idx]) if hw_npc_has_avatar else None
+        if hw_npc_has_avatar:
+            idx += 1
+        furniture_id = _nonzero_int(row[idx]) if hw_npc_has_furn else None
+        if hw_npc_has_furn:
+            idx += 1
+        talk_ids = _positive_unique_ints(row[idx]) if hw_npc_has_talks else ()
+        return dm.RawHomeWorldNpc(
+            npc_id=npc_id,
+            avatar_id=avatar_id,
+            furniture_id=furniture_id,
+            talk_ids=talk_ids,
+        )
+
+    hw_evt_fields = (
+        field_mapping.get_fields(sm.HOMEWORLD_EVENT_TABLE)
+        if sm.HOMEWORLD_EVENT_TABLE in field_mapping.sources
+        else {}
+    )
+    hw_evt_has_talk = "talkID" in hw_evt_fields
+    hw_evt_names = "eventID eventType avatarID furnitureSuitID" + (
+        " talkID" if hw_evt_has_talk else ""
+    )
+    hw_evt_types: tuple[object, ...] = (
+        _OPT_INT_TYPE,
+        _OPT_STR_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        *((_OPT_INT_TYPE,) if hw_evt_has_talk else ()),
+    )
+
+    def _parse_hw_events(rows: Sequence[tuple[object, ...]]) -> tuple[dm.RawHomeWorldEvent, ...]:
+        out: list[dm.RawHomeWorldEvent] = []
+        for row in rows:
+            if (
+                (event_id := _as_int(row[0])) is None
+                or (event_type := _as_str(row[1])) is None
+                or (avatar_id := _nonzero_int(row[2])) is None
+                or (suite_id := _nonzero_int(row[3])) is None
+            ):
+                continue
+            out.append(
+                dm.RawHomeWorldEvent(
+                    event_id=event_id,
+                    event_type=event_type,
+                    avatar_id=avatar_id,
+                    furniture_suit_id=suite_id,
+                    talk_id=_nonzero_int(row[4]) if hw_evt_has_talk else None,
+                )
+            )
+        return tuple(out)
+
+    suite_fields = (
+        field_mapping.get_fields(sm.FURNITURE_SUITE_TABLE)
+        if sm.FURNITURE_SUITE_TABLE in field_mapping.sources
+        else {}
+    )
+    suite_has_desc = "suiteDescTextMapHash" in suite_fields
+    suite_names = "suiteID suiteNameTextMapHash" + (
+        " suiteDescTextMapHash" if suite_has_desc else ""
+    )
+    suite_types: tuple[object, ...] = (
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        *((_OPT_INT_TYPE,) if suite_has_desc else ()),
+    )
+
+    furn_fields = (
+        field_mapping.get_fields(sm.HOMEWORLD_FURNITURE_TABLE)
+        if sm.HOMEWORLD_FURNITURE_TABLE in field_mapping.sources
+        else {}
+    )
+    furn_has_desc = "descTextMapHash" in furn_fields
+    furn_names = "id nameTextMapHash" + (" descTextMapHash" if furn_has_desc else "")
+    furn_types: tuple[object, ...] = (
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        *((_OPT_INT_TYPE,) if furn_has_desc else ()),
+    )
+
     return RawExcelTables(
-        npcs=load_id_and_name(
+        npcs=load_by_id(
             sm.NPC_TABLE,
+            npc_field_names,
+            tuple(npc_field_types),
+            _build_npc,
+            cached=False,
+        )
+        if (include_speaker_tables or for_baseline)
+        else {},
+        avatars=load_id_and_name(
+            sm.AVATAR_TABLE,
             "id",
-            lambda npc_id, name_hash: dm.RawNpc(id=npc_id, name_hash=name_hash),
+            lambda avatar_id, name_hash: dm.RawAvatar(id=avatar_id, name_hash=name_hash),
             cached=False,
         )
         if include_speaker_tables
         else {},
+        homeworld_npcs=load_by_id(
+            sm.HOMEWORLD_NPC_TABLE,
+            hw_npc_names,
+            tuple(hw_npc_types),
+            _build_hw_npc,
+        ),
+        homeworld_events=load_table(
+            sm.HOMEWORLD_EVENT_TABLE,
+            hw_evt_names,
+            hw_evt_types,
+            _parse_hw_events,
+            (),
+        )
+        if include_speaker_tables
+        else (),
+        furniture_suites=load_by_id(
+            sm.FURNITURE_SUITE_TABLE,
+            suite_names,
+            suite_types,
+            lambda suite_id, row: dm.RawFurnitureSuite(
+                suite_id=suite_id,
+                name_hash=_nonzero_int(row[1]),
+                desc_hash=_nonzero_int(row[2]) if suite_has_desc else None,
+            ),
+        )
+        if include_speaker_tables
+        else {},
+        homeworld_furniture=load_by_id(
+            sm.HOMEWORLD_FURNITURE_TABLE,
+            furn_names,
+            furn_types,
+            lambda furn_id, row: dm.RawHomeWorldFurniture(
+                id=furn_id,
+                name_hash=_nonzero_int(row[1]),
+                desc_hash=_nonzero_int(row[2]) if furn_has_desc else None,
+            ),
+        ),
+        quest_primary_scenery=load_by_id(
+            sm.QUEST_PRIMARY_SCENERY_TABLE,
+            "sceneryId activityCondId questIdList",
+            (_OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TUPLE_TYPE),
+            lambda scenery_id, row: dm.RawQuestPrimaryScenery(
+                scenery_id=scenery_id,
+                activity_cond_id=_as_int(row[1]) or 0,
+                quest_ids=_as_ints(row[2]),
+            ),
+        ),
         gadgets=load_id_and_name(
             sm.GADGET_TABLE,
             "id",
@@ -1510,7 +1817,11 @@ def extract_non_ordinary_binoutput(
     cache = blob_cache if blob_cache is not None else DialogueBlobCache()
 
     def group_links(
-        source_group: str, doc_field: str | None, item_field: str | None
+        source_group: str,
+        doc_field: str | None,
+        item_field: str | None,
+        *,
+        require_target: bool = True,
     ) -> tuple[dm.RawTalkLink, ...]:
         return _extract_group_links(
             dialogue_reader,
@@ -1520,6 +1831,7 @@ def extract_non_ordinary_binoutput(
             item_field,
             cache,
             version_label,
+            require_target=require_target,
         )
 
     coop_talks, inactive_coop_ids, inactive_coop_paths = _extract_talks(
@@ -1545,8 +1857,16 @@ def extract_non_ordinary_binoutput(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
         activity_group_links=group_links(sm.BINOUTPUT_ACTIVITY_GROUP, "activityId", None),
-        gadget_group_links=group_links(sm.BINOUTPUT_GADGET_GROUP, None, "talks.questId"),
+        gadget_group_links=group_links(
+            sm.BINOUTPUT_GADGET_GROUP, None, "talks.questId", require_target=False
+        ),
         storyboard_group_links=group_links(sm.BINOUTPUT_STORYBOARD_GROUP, None, "talks.questId"),
+        npc_group_links=group_links(sm.BINOUTPUT_NPC_GROUP, "npcId", None),
+        blossom_group_links=_extract_blossom_group_links(
+            dialogue_reader, field_mapping, cache, version_label
+        ),
+        furniture_group_links=group_links(sm.BINOUTPUT_FURNITURE_GROUP, "furnitureId", None),
+        scenery_group_links=group_links(sm.BINOUTPUT_SCENERY_GROUP, "sceneryId", None),
         inactive_coop_talk_ids=tuple(sorted(inactive_coop_ids)),
         inactive_coop_talk_paths=tuple(sorted(inactive_coop_paths)),
     )

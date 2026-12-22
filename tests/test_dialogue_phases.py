@@ -343,7 +343,7 @@ def test_phase1_rel_inactive_talk_blocked_in_beta_overlay(tmp_path: Path) -> Non
     )
     assert all(c.collection_id != "talk_type:GADGET" for c in built.collections)
     assert any(c.collection_id == "global_dialog" and c.line_count == 1 for c in built.collections)
-    assert [c.collection_id for c in built.changelog_collections] == ["talk_type:FREE"]
+    assert [c.collection_id for c in built.changelog_collections] == ["talk_type:OTHER"]
 
 
 def test_phase1_changelog_lines_decoupling_null_to_nonnull_and_counterpart(tmp_path: Path) -> None:
@@ -1447,12 +1447,12 @@ def test_other_channel_has_changelog_matches_readable_updates(tmp_path: Path) ->
     with BundleSearcher(out_dir, manifest_sha256=None) as searcher:
         dlg = searcher.dialogue
 
-        gadget_rel = dlg.get_collection("talk_type:GADGET", channel="REL", locale="CHS")
+        gadget_rel = dlg.get_collection("talk_type:OTHER", channel="REL", locale="CHS")
         assert gadget_rel.is_new_in_changelog is False
         assert gadget_rel.changelog_new_line_count == 1
         assert gadget_rel.other_channel_has_changelog is False
 
-        gadget_beta = dlg.get_collection("talk_type:GADGET", channel="BETA", locale="CHS")
+        gadget_beta = dlg.get_collection("talk_type:OTHER", channel="BETA", locale="CHS")
         assert gadget_beta.is_new_in_changelog is False
         assert gadget_beta.changelog_new_line_count == 0
         assert gadget_beta.changelog_modified_line_count == 0

@@ -63,11 +63,18 @@ def _canonical_for_files(
     files: Mapping[str, object], version: str = "7.2"
 ) -> schema_models.FieldMapping:
     bmap = fx.canonical_field_mapping(version, include_dialogue=True)
-    if any(path.startswith("BinOutput/Voice/Items/") for path in files):
-        return bmap
-    sources = {
-        k: v for k, v in bmap.sources.items() if k != schema_models.BINOUTPUT_VOICE_ITEMS_GROUP
-    }
+    file_keys = set(files)
+    sources = {}
+    for src_key, src_map in bmap.sources.items():
+        if src_key in schema_models.OPTIONAL_DIALOGUE_SOURCES:
+            if src_key.startswith("ExcelBinOutput/"):
+                if src_key not in file_keys:
+                    continue
+            else:
+                prefix = src_key.split("*", 1)[0]
+                if not any(path.startswith(prefix) for path in file_keys):
+                    continue
+        sources[src_key] = src_map
     return schema_models.FieldMapping(version=bmap.version, sources=sources)
 
 
@@ -465,7 +472,7 @@ class TestSchemas:
                     {
                         src: fields
                         for src, fields in schema_models.DIALOGUE_SOURCES.items()
-                        if src != schema_models.BINOUTPUT_VOICE_ITEMS_GROUP
+                        if src not in schema_models.OPTIONAL_DIALOGUE_SOURCES
                     }
                 )
             for src_path, req_fields in exp.items():

@@ -290,12 +290,12 @@ def test_dialogue_all_six_collection_kinds_chapters_and_pool_windows(
         anec_c, act_c = get_content(anec_id, locale="CHS"), get_content(act_id, locale="EN")
         assert isinstance(anec_c, q.FlatCollectionContent) and len(anec_c.conversations) == 1
         assert isinstance(act_c, q.FlatCollectionContent) and len(act_c.conversations) == 1
-        free_meta = get_coll("talk_type:FREE", locale="CHS")
+        free_meta = get_coll("talk_type:NARRATOR", locale="CHS")
         assert not free_meta.is_bounded
-        free = get_page("talk_type:FREE", locale="CHS")
+        free = get_page("talk_type:NARRATOR", locale="CHS")
         assert (free.limit, free.offset) == (50, 0)
         assert [c.talk_id for c in free.conversations] == [40009]
-        free_res = _search_en(searcher, locale="CHS", collection_id="talk_type:FREE")
+        free_res = _search_en(searcher, locale="CHS", collection_id="talk_type:NARRATOR")
         unlk = next(
             k for h in free_res.hits for k in h.keys if k.text_key == str(fx.TM_DL_UNLINKED)
         )
@@ -589,7 +589,9 @@ def test_dialogue_dedup_and_linking_precedence() -> None:
     assert all(isinstance(conv, dl.CanonicalConversation) for conv in all_convs)
     by_tid = {c.talk_id: c for c in all_convs}
     assert 9001 not in by_tid and 9003 not in by_tid
-    assert by_tid[3000].links == [] and by_tid[3000].unassociated_collection_id == "talk_type:FREE"
+    assert (
+        by_tid[3000].links == [] and by_tid[3000].unassociated_collection_id == "talk_type:NARRATOR"
+    )
     talk_ids = (9002, 4000, 5000, 1000)
     got_links = {
         tid: [(lk.target_kind, lk.target_id, lk.link_source) for lk in by_tid[tid].links]
@@ -599,13 +601,13 @@ def test_dialogue_dedup_and_linking_precedence() -> None:
         9002: [("quest", 20, "coop")],
         5000: [("quest", 30, "finish_cond")],
         1000: [("quest", 10, "talk_excel")],
-        4000: [("anecdote", 70, "storyboard_group"), ("activity", 50, "activity_group")],
+        4000: [("anecdote", 70, "storyboard_group")],
     }
     assert got_links == expected_links
     textmap = {str(h): f"line-{h}" for h in range(1001, 1006)}
     built = _assemble_snapshot(raw, range(1001, 1006), textmap, with_substitutions=True)
     got_4k = {(c.collection_id, c.link_source) for c in built.conversations if c.talk_id == 4000}
-    assert got_4k == {("anecdote:70", "storyboard_group"), ("activity_talk:50", "activity_group")}
+    assert got_4k == {("anecdote:70", "storyboard_group")}
     assert [c.collection_id for c in built.conversations if c.talk_id == 5000] == ["quest:30"]
     assert [c.collection_id for c in built.conversations if c.talk_id == 1000] == ["quest:10"]
 
@@ -656,7 +658,7 @@ def test_dialogue_reused_talk_id_dir_disambiguation_and_chapter_ownership() -> N
         14: "quest:300",
         13: "talk_type:NARRATOR",
         16: "quest:300",
-        15: "talk_type:FREE",
+        15: "talk_type:OTHER",
     }
     assert {k: by_init[k] for k in expected_init} == expected_init
 
@@ -731,7 +733,7 @@ def test_dialogue_chapter_families_orphan_coop_and_subquest_dedup(
     chaps = {ch.chapter_id: ch.quest_family for ch in built.chapters}
     colls = {c.collection_id: c.quest_family for c in built.collections}
     assert (chaps[10], chaps[20], colls["quest:600"]) == ("WQ", "LQ", "IQ")
-    assert {c.init_dialog_id: c.collection_id for c in built.conversations}[99] == "talk_type:COOP"
+    assert {c.init_dialog_id: c.collection_id for c in built.conversations}[99] == "talk_type:OTHER"
     assert "references missing quest 99999" in caplog.text
     assert sum(sq.subquest_id == 50001 for sq in built.subquests) == 1
     expected_link = dm.ActivityLinkRecord(activity_id=5001, target_kind="quest", target_id="600")
@@ -2008,12 +2010,12 @@ def test_dialogue_repeated_owners_missing_locale_titles_and_quest_dialog_split(
         q30 = dialogue.get_collection("quest:30", locale="EN")
         assert (q30.collection.line_count, q30.collection.conversation_count) == (0, 0)
         act = dialogue.get_collection("activity_talk:50", locale="EN")
-        assert (act.collection.conversation_count, act.collection.line_count) == (2, 3)
-        assert {x.name: x.line_count for x in act.speakers} == {"Kachina": 2, "Mualani": 1}
+        assert (act.collection.conversation_count, act.collection.line_count) == (1, 1)
+        assert {x.name: x.line_count for x in act.speakers} == {"Mualani": 1}
         act_c = dialogue.get_collection_content("activity_talk:50", locale="EN")
         assert isinstance(act_c, q.FlatCollectionContent)
-        assert {c.talk_id for c in act_c.conversations} == {100, 200}
-        for name, cnt in (("Kachina", 9), ("Mualani", 5)):
+        assert {c.talk_id for c in act_c.conversations} == {200}
+        for name, cnt in (("Kachina", 7), ("Mualani", 4)):
             spk = next(
                 x for x in dialogue.autocomplete_speakers(name, locale="EN") if x.name == name
             )
@@ -2043,7 +2045,7 @@ def test_dialogue_repeated_owners_missing_locale_titles_and_quest_dialog_split(
         assert act_resp.direct_talks is not None
         assert (act_resp.direct_talks.collection_id, act_resp.direct_talks.line_count) == (
             "activity_talk:50",
-            3,
+            1,
         )
         assert [(qrow.collection_id, qrow.line_count) for qrow in act_resp.quests] == [
             ("quest:10", 5)
@@ -2060,28 +2062,34 @@ def test_dialogue_repeated_owners_search_scopes_and_branch_depth(
 ) -> None:
     with q.BundleSearcher(_repeated_owners_dialogue_bundle, manifest_sha256=None) as searcher:
         fq_shared = q.FuzzyQuery(text="Shared Easter Egg Alpha")
-        ch = _search_en(searcher, query=fq_shared, collection_id="activity_talk:50")
+        ch = _search_en(searcher, query=fq_shared, collection_id="quest:10")
         ref = ch.hits[0].keys[0].dialogue_refs[0]
         assert len(ch.hits) == 1 and (ref.collection_id, ref.activity_id) == (
-            "activity_talk:50",
+            "quest:10",
             50,
         )
-        assert ref.collection_title == "Chromatic Traces"
+        assert ref.collection_title == ""
+        fq_exclusive = q.FuzzyQuery(text="Activity Exclusive Line")
+        act_hit = _search_en(searcher, query=fq_exclusive, collection_id="activity_talk:50")
+        act_ref = act_hit.hits[0].keys[0].dialogue_refs[0]
+        assert (act_ref.collection_id, act_ref.activity_id, act_ref.collection_title) == (
+            "activity_talk:50",
+            50,
+            "Chromatic Traces",
+        )
         fq_dual = q.FuzzyQuery(text="Dual Activity Shared Line")
-        for aid, cid in ((51, "quest:11"), (52, "quest:12")):
-            ah = _search_en(searcher, query=fq_dual, activity_id=aid)
-            assert len(ah.hits) == 1
-            assert [r.collection_id for r in ah.hits[0].keys[0].dialogue_refs] == [cid]
-            assert _search_en(searcher, speaker_name="Mualani", activity_id=aid).total == 1
-        assert len(_search_en(searcher, query=fq_dual, collection_id="quest:12").hits) == 1
-        assert _search_en(searcher, speaker_name="Mualani", collection_id="quest:12").total == 1
+        ah = _search_en(searcher, query=fq_dual, activity_id=51)
+        assert len(ah.hits) == 1
+        assert [r.collection_id for r in ah.hits[0].keys[0].dialogue_refs] == ["quest:11"]
+        assert _search_en(searcher, speaker_name="Mualani", activity_id=51).total == 1
+        assert _search_en(searcher, query=fq_dual, activity_id=52).total == 0
         assert (
-            _search_en(searcher, speaker_name="Kachina", collection_id="activity_talk:50").total
-            == 2
+            _search_en(searcher, speaker_name="Mualani", collection_id="activity_talk:50").total
+            == 1
         )
         hits = _search_en(searcher, ref_kinds=["dialogue"]).hits
         k9004 = next(k for h in hits for k in h.keys if k.text_key == "9004")
-        assert [r.collection_id for r in k9004.dialogue_refs] == ["quest:20", "talk_type:FREE"]
+        assert [r.collection_id for r in k9004.dialogue_refs] == ["quest:20", "talk_type:NARRATOR"]
         assert k9004.dialogue_refs[0].chapter_id == 200
         q20_c = searcher.dialogue.get_collection_content("quest:20", locale="EN")
         assert isinstance(q20_c, q.QuestCollectionContent)
@@ -2200,7 +2208,7 @@ def test_dialogue_codex_quest_linking_pool_exclusion_and_baseline_stability(
     ]
     narrator_talk = _raw_talk(
         77001,
-        "FreeGroup/77001.json",
+        "Npc/77001.json",
         [_dialog_node(7700101, 9005, (), **paimon)],
         talk_type="NARRATOR",
     )
@@ -2454,8 +2462,12 @@ def test_dialogue_codex_quest_dialog_attribution_and_duplicate_talk_suppression(
         ("quest_dialog", None, 1001, "quest_dialog"),
         ("talk", 201, 1001, "codex_quest"),
     ]
-    free_tids = {c.talk_id for c in built.conversations if c.collection_id == "talk_type:FREE"}
-    assert free_tids == {101, 102, 202}
+    narrator_tids = {
+        c.talk_id for c in built.conversations if c.collection_id == "talk_type:NARRATOR"
+    }
+    other_tids = {c.talk_id for c in built.conversations if c.collection_id == "talk_type:OTHER"}
+    assert narrator_tids == {101, 102}
+    assert other_tids == {202}
 
 
 def test_dialogue_cutscene_subtitles_and_empty_quest_orphan_chapter(tmp_path: Path) -> None:

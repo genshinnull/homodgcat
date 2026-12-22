@@ -378,7 +378,116 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         [table_path for table_path in schema_models.DIALOGUE_EXCEL_TABLES if "*" not in table_path]
     )
 
-    npc_ids = _resolve_id_and_name(schema_models.NPC_TABLE, "id")
+    npc_scope = env.excel(schema_models.NPC_TABLE)
+    npc_tm_cands = npc_scope.tm_cands()
+    raw_npc_id = npc_scope.unique_id("id", exclude=set(npc_tm_cands))
+    npc_scope.resolve("nameTextMapHash", npc_tm_cands, "TextMap hash lookup")
+    npc_ids = helpers.collect_int_ids(npc_scope.rows, raw_npc_id)
+
+    avatar_ids: set[int] = set()
+    if env.cache.has_excel_table(schema_models.AVATAR_TABLE):
+        avatar_scope = env.excel(schema_models.AVATAR_TABLE)
+        avatar_tm_cands = avatar_scope.tm_cands(min_rate=0.50)
+        raw_avatar_id = avatar_scope.unique_id("id", exclude=set(avatar_tm_cands))
+        avatar_tm_scored = [
+            (
+                key,
+                helpers.int_hit_stats(
+                    avatar_scope.rows, key, env.textmap_keys, positive_only=False, strict_int=True
+                )[2],
+                helpers.textmap_avg_length(avatar_scope.rows, key, env.textmap_lengths),
+            )
+            for key in avatar_tm_cands
+        ]
+        max_avatar_rate = max((rate for _, rate, _ in avatar_tm_scored), default=0.0)
+        avatar_top = [
+            item for item in avatar_tm_scored if item[1] >= max(0.90, max_avatar_rate - 0.05)
+        ] or avatar_tm_scored
+        avatar_top.sort(key=lambda item: (item[2] if item[2] > 0 else float("inf"), item[0]))
+        avatar_name_cands = (
+            [avatar_top[0][0]]
+            if len(avatar_top) >= 2
+            and avatar_top[0][2] > 0
+            and avatar_top[1][2] >= avatar_top[0][2] * 1.5
+            else [key for key, _, _ in avatar_top]
+        )
+        avatar_scope.resolve("nameTextMapHash", avatar_name_cands, "Avatar name TextMap hash")
+        _finish(avatar_scope)
+        avatar_ids = helpers.collect_int_ids(avatar_scope.rows, raw_avatar_id)
+
+    def _resolve_name_and_optional_desc_table(
+        table_path: str, id_field: str, name_field: str, desc_field: str
+    ) -> set[int]:
+        scope = env.excel(table_path)
+        tm_ranked = scope.tm_ranked()
+        tm_all = [key for key, _ in tm_ranked]
+        raw_id = scope.unique_id(id_field, exclude=set(tm_all))
+        max_hits = tm_ranked[0][1] if tm_ranked else 0.0
+        tm_high = [key for key, hits in tm_ranked if hits >= max_hits * 0.5] or tm_all
+        by_len_desc = sorted(
+            (
+                (key, helpers.textmap_avg_length(scope.rows, key, env.textmap_lengths))
+                for key in tm_high
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if len(by_len_desc) == 2:
+            desc_cands, name_cands = split_pair_by_ratio(by_len_desc, 2.0, require_positive=True)
+        elif len(by_len_desc) > 2:
+            by_len_asc = sorted(
+                by_len_desc,
+                key=lambda item: (item[1] if item[1] > 0 else float("inf"), item[0]),
+            )
+            name_cands = (
+                [by_len_asc[0][0]]
+                if by_len_asc[0][1] > 0 and by_len_asc[1][1] >= by_len_asc[0][1] * 2.0
+                else [key for key, _ in by_len_asc]
+            )
+            desc_cands = dominant_leader(by_len_desc, 2.0, require_positive_second=True)
+        else:
+            name_cands = [key for key, _ in by_len_desc]
+            desc_cands = []
+        raw_name = scope.resolve(name_field, name_cands, f"{name_field} TextMap hash")
+        rem_desc = [key for key in desc_cands if key != raw_name]
+        if rem_desc:
+            scope.resolve(desc_field, rem_desc, f"{desc_field} TextMap hash")
+        _finish(scope, ordered=False)
+        return helpers.collect_int_ids(scope.rows, raw_id)
+
+    furniture_ids: set[int] = (
+        _resolve_name_and_optional_desc_table(
+            schema_models.HOMEWORLD_FURNITURE_TABLE, "id", "nameTextMapHash", "descTextMapHash"
+        )
+        if env.cache.has_excel_table(schema_models.HOMEWORLD_FURNITURE_TABLE)
+        else set()
+    )
+    furniture_suite_ids: set[int] = (
+        _resolve_name_and_optional_desc_table(
+            schema_models.FURNITURE_SUITE_TABLE,
+            "suiteID",
+            "suiteNameTextMapHash",
+            "suiteDescTextMapHash",
+        )
+        if env.cache.has_excel_table(schema_models.FURNITURE_SUITE_TABLE)
+        else set()
+    )
+
+    hw_npc_scope: SourceScope | None = None
+    homeworld_npc_ids: set[int] = set()
+    if env.cache.has_excel_table(schema_models.HOMEWORLD_NPC_TABLE):
+        hw_npc_scope = env.excel(schema_models.HOMEWORLD_NPC_TABLE)
+        raw_hw_npc_id = hw_npc_scope.fk("npcID", npc_ids)
+        homeworld_npc_ids = helpers.collect_int_ids(hw_npc_scope.rows, raw_hw_npc_id)
+        hw_used: set[str] = {raw_hw_npc_id}
+        if avatar_ids and (hw_av_cands := hw_npc_scope.fk_cands(avatar_ids, exclude=hw_used)):
+            hw_used.add(hw_npc_scope.resolve("avatarID", hw_av_cands, "HomeWorldNPC avatarID"))
+        if furniture_ids and (
+            hw_furn_cands := hw_npc_scope.fk_cands(furniture_ids, exclude=hw_used)
+        ):
+            hw_used.add(
+                hw_npc_scope.resolve("furnitureID", hw_furn_cands, "HomeWorldNPC furnitureID")
+            )
+
     if env.cache.has_excel_table(schema_models.GADGET_TABLE):
         _resolve_id_and_name(schema_models.GADGET_TABLE, "id", min_tm_rate=0.01)
     activity_ids: set[int] = (
@@ -744,6 +853,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         (schema_models.BINOUTPUT_TALK_COOP_GROUP, None, "skip", True, False),
     )
     dialog_node_ids: set[int] = set()
+    raw_talk_group_talk_id = "talkId"
     for talk_group, max_files, title_mode, optional_icon, required_group in talk_specs:
         if not required_group and not env.cache.has_binoutput_group(talk_group):
             continue
@@ -751,8 +861,11 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         raw_dialog_list = talk_scope.resolve(
             "dialogList", [dialog_list_key], "dominant dialogList container"
         )
-        talk_scope.resolve("talkId", talk_scope.pos_int_cands(min_coverage=0.90), "talkId")
+        raw_tg_tid = talk_scope.resolve(
+            "talkId", talk_scope.pos_int_cands(min_coverage=0.90), "talkId"
+        )
         if talk_group == schema_models.BINOUTPUT_TALK_GROUP:
+            raw_talk_group_talk_id = raw_tg_tid
             type_cands = [
                 key
                 for key in talk_scope.profile.keys_of_kind("str")
@@ -768,6 +881,112 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
             )
         )
         _finish(talk_scope, ordered=False)
+
+    if hw_npc_scope is not None:
+        if talk_excel_ids and (
+            hw_talk_cands := hw_npc_scope.fk_cands(talk_excel_ids, is_list=True, min_rate=0.50)
+        ):
+            hw_npc_scope.resolve("talkIDs", hw_talk_cands, "HomeWorldNPC talkIDs")
+        _finish(hw_npc_scope, ordered=False)
+
+    json_name_cands = [
+        key
+        for key in npc_scope.profile.keys_of_kind("str")
+        if any(row.get(key) == "ReadableNPC" for row in npc_scope.rows)
+    ]
+    readable_npc_ids: set[int] = set()
+    if json_name_cands:
+        raw_json_name = npc_scope.resolve("jsonName", json_name_cands, "ReadableNPC jsonName")
+        readable_npc_ids = {
+            nid
+            for row in npc_scope.rows
+            if row.get(raw_json_name) == "ReadableNPC"
+            and helpers.is_strict_int(nid := row.get(raw_npc_id))
+        }
+    npc_other_ids = env.cache.npc_other_talk_ids(raw_talk_group_talk_id)
+    if bool_keys := npc_scope.profile.keys_of_kind("bool"):
+        bool_true_ids = {
+            key: {
+                nid
+                for row in npc_scope.rows
+                if row.get(key) is True and helpers.is_strict_int(nid := row.get(raw_npc_id))
+            }
+            for key in bool_keys
+        }
+        if readable_npc_ids:
+            invis_cands = [
+                key
+                for key, true_ids in bool_true_ids.items()
+                if not (true_ids & homeworld_npc_ids)
+                and not (true_ids & npc_other_ids)
+                and (len(true_ids & readable_npc_ids) / len(readable_npc_ids)) >= 0.70
+            ]
+            if invis_cands:
+                npc_scope.resolve("invisiable", invis_cands, "NpcExcel invisiable bool")
+        if npc_other_ids:
+            daily_cands = [
+                key
+                for key, true_ids in bool_true_ids.items()
+                if not (true_ids & homeworld_npc_ids)
+                and (len(true_ids & npc_other_ids) / len(npc_other_ids)) >= 0.50
+            ]
+            if daily_cands:
+                npc_scope.resolve("isDaily", daily_cands, "NpcExcel isDaily bool")
+    _finish(npc_scope, ordered=False)
+
+    if (
+        env.cache.has_excel_table(schema_models.HOMEWORLD_EVENT_TABLE)
+        and avatar_ids
+        and furniture_suite_ids
+    ):
+        hw_ev_scope = env.excel(schema_models.HOMEWORLD_EVENT_TABLE)
+        hw_ev_scope.str_prefix("eventType", "HOME_AVATAR_")
+        raw_ev_avatar = hw_ev_scope.fk("avatarID", avatar_ids)
+        raw_ev_suite = hw_ev_scope.fk(
+            "furnitureSuitID", furniture_suite_ids, exclude={raw_ev_avatar}
+        )
+        ev_used = {raw_ev_avatar, raw_ev_suite}
+        if talk_excel_ids and (
+            ev_talk_cands := hw_ev_scope.fk_cands(talk_excel_ids, exclude=ev_used, min_rate=0.50)
+        ):
+            ev_used.add(hw_ev_scope.resolve("talkID", ev_talk_cands, "HomeWorldEvent talkID"))
+        hw_ev_scope.unique_id("eventID", exclude=ev_used)
+        _finish(hw_ev_scope, ordered=False)
+
+    scenery_ids: set[int] = set()
+    if (
+        env.cache.has_excel_table(schema_models.QUEST_PRIMARY_SCENERY_TABLE)
+        and activity_ids
+        and quest_ids
+    ):
+        qps_scope = env.excel(schema_models.QUEST_PRIMARY_SCENERY_TABLE)
+        raw_qps_act = qps_scope.fk("activityCondId", activity_ids, divisor=1000)
+        qps_scope.fk("questIdList", quest_ids, is_list=True)
+        rem_int_keys = [key for key in qps_scope.profile.keys_of_kind("int") if key != raw_qps_act]
+        scenery_cands: list[str] = []
+        for key1 in rem_int_keys:
+            for key2 in rem_int_keys:
+                if key2 == key1:
+                    continue
+                pairs = [
+                    (v1, v2)
+                    for row in qps_scope.rows
+                    if helpers.is_strict_int(v1 := row.get(key1))
+                    and helpers.is_strict_int(v2 := row.get(key2))
+                ]
+                if (
+                    pairs
+                    and len(pairs) == len(qps_scope.rows)
+                    and any(v1 > 0 for v1, _ in pairs)
+                    and all(v2 // 100 == v1 for v1, v2 in pairs)
+                ):
+                    scenery_cands.append(key1)
+                    break
+        raw_qps_scenery = qps_scope.resolve(
+            "sceneryId", scenery_cands, "QuestPrimaryScenery sceneryId"
+        )
+        _finish(qps_scope)
+        scenery_ids = helpers.collect_int_ids(qps_scope.rows, raw_qps_scenery, positive_only=True)
 
     (
         quest_bin_scope,
@@ -928,14 +1147,242 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
     )
     _finish(quest_bin_scope, ordered=False)
 
+    def _resolve_talk_group_optional_meta(
+        talks_scope: SourceScope, raw_tid: str, *, resolve_npc_id: bool
+    ) -> None:
+        group_talk_ids = helpers.collect_int_ids(talks_scope.rows, raw_tid, positive_only=True)
+        next_targets = group_talk_ids | talk_excel_ids
+        next_cands = talks_scope.fk_cands(next_targets, is_list=True, min_rate=0.50)
+        if len(next_cands) > 1:
+            next_scored = sorted(
+                (
+                    (
+                        key,
+                        helpers.int_list_fk_stats(
+                            talks_scope.rows, key, next_targets, strict_int_list=True
+                        )[0],
+                    )
+                    for key in next_cands
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if next_scored[0][1] > next_scored[1][1]:
+                next_cands = [next_scored[0][0]]
+        raw_next = (
+            talks_scope.resolve("talks.nextTalks", next_cands, "int_list FK")
+            if next_cands
+            else None
+        )
+        if resolve_npc_id:
+            npc_exclude = {raw_next} if raw_next is not None else None
+            if group_npc_cands := _dominant_npc_list_cands(
+                talks_scope, npc_ids, exclude=npc_exclude
+            ):
+                talks_scope.resolve("talks.npcId", group_npc_cands, "group talk npcId")
+        if talks_scope.find_nested_by_prefix("dict_list", "QUEST_COND_")[0]:
+            comb_field = "talks.beginCondComb" if talks_scope.str_prefix_cands("LOGIC_") else None
+            _resolve_cond(
+                talks_scope,
+                "talks.beginCond",
+                "QUEST_COND_",
+                "str_list",
+                comb_field=comb_field,
+                prefer_highest_rows=True,
+            )
+        perf_scored = sorted(
+            (
+                (key, float(hits))
+                for key in talks_scope.profile.keys_of_kind("str")
+                if (
+                    hits := sum(
+                        1
+                        for row in talks_scope.rows
+                        if isinstance(val := row.get(key), str) and val.startswith("QuestDialogue/")
+                    )
+                )
+                > 0
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if perf_scored:
+            talks_scope.resolve(
+                "talks.performCfg",
+                dominant_leader(perf_scored, 2),
+                "QuestDialogue/* performCfg",
+            )
+
     if env.cache.has_binoutput_group(schema_models.BINOUTPUT_ACTIVITY_GROUP) and activity_ids:
-        _resolve_talk_group(
-            schema_models.BINOUTPUT_ACTIVITY_GROUP, ("activityId", activity_ids), (), 0.80
+        act_scope, act_talks_key = env.binoutput(schema_models.BINOUTPUT_ACTIVITY_GROUP)
+        raw_act_talks = act_scope.resolve("talks", [act_talks_key], "dominant dict_list container")
+        act_scope.fk("activityId", activity_ids)
+        act_talks_scope = act_scope.nested(raw_act_talks)
+        raw_act_tid = _resolve_talk_id_and_init(
+            act_talks_scope, act_talks_scope.pos_int_cands(min_coverage=0.80)
         )
+        _resolve_talk_group_optional_meta(act_talks_scope, raw_act_tid, resolve_npc_id=True)
+        _finish(act_scope, ordered=False)
+
     if env.cache.has_binoutput_group(schema_models.BINOUTPUT_GADGET_GROUP):
-        _resolve_talk_group(
-            schema_models.BINOUTPUT_GADGET_GROUP, None, (("talks.questId", quest_ids, False),), 0.80
+        gad_scope, gad_talks_key = env.binoutput(schema_models.BINOUTPUT_GADGET_GROUP)
+        raw_gad_talks = gad_scope.resolve("talks", [gad_talks_key], "dominant dict_list container")
+        if total_gad := len(gad_scope.rows):
+            gid_cands = [
+                key
+                for key in gad_scope.profile.keys_of_kind("int")
+                if sum(
+                    1
+                    for row in gad_scope.rows
+                    if helpers.is_strict_int(val := row.get(key)) and val >= 10_000_000
+                )
+                / total_gad
+                >= 0.80
+            ]
+            raw_gid = (
+                gad_scope.resolve("groupId", gid_cands, "GadgetGroup groupId")
+                if gid_cands
+                else None
+            )
+            cid_exclude = {raw_gid} if raw_gid is not None else None
+            cid_cands = [
+                key
+                for key in gad_scope.pos_int_cands(exclude=cid_exclude)
+                if sum(
+                    1
+                    for row in gad_scope.rows
+                    if helpers.is_strict_int(val := row.get(key)) and 0 < val < 10_000_000
+                )
+                / total_gad
+                >= 0.80
+            ]
+            if cid_cands:
+                gad_scope.resolve("configId", cid_cands, "GadgetGroup configId")
+        gad_talks_scope = gad_scope.nested(raw_gad_talks)
+        gad_talks_scope.fk("talks.questId", quest_ids)
+        raw_gad_tid = _resolve_talk_id_and_init(
+            gad_talks_scope, gad_talks_scope.pos_int_cands(min_coverage=0.80)
         )
+        _resolve_talk_group_optional_meta(gad_talks_scope, raw_gad_tid, resolve_npc_id=False)
+        _finish(gad_scope, ordered=False)
+
+    if env.cache.has_binoutput_group(schema_models.BINOUTPUT_NPC_GROUP):
+        npc_grp_scope, npc_talks_key = env.binoutput(schema_models.BINOUTPUT_NPC_GROUP)
+        npc_grp_docs = [
+            doc
+            for doc in npc_grp_scope.rows
+            if any(helpers.is_strict_int(val) and val in npc_ids for val in doc.values())
+        ]
+        if npc_grp_docs:
+            npc_grp_scope = env.scope(
+                schema_models.BINOUTPUT_NPC_GROUP,
+                npc_grp_docs,
+                required_element_keys=npc_grp_scope.required_element_keys,
+            )
+            raw_npc_talks = npc_grp_scope.resolve(
+                "talks", [npc_talks_key], "dominant dict_list container"
+            )
+            npc_grp_scope.fk("npcId", npc_ids)
+            npc_talks_scope = npc_grp_scope.nested(raw_npc_talks)
+            raw_npc_tid = _resolve_talk_id_and_init(
+                npc_talks_scope, npc_talks_scope.pos_int_cands(min_coverage=0.80)
+            )
+            _resolve_talk_group_optional_meta(npc_talks_scope, raw_npc_tid, resolve_npc_id=True)
+            _finish(npc_grp_scope, ordered=False)
+
+    if env.cache.has_binoutput_group(schema_models.BINOUTPUT_BLOSSOM_GROUP):
+        blossom_docs = [
+            doc
+            for _, doc in env.cache.binoutput_group_docs(schema_models.BINOUTPUT_BLOSSOM_GROUP)
+            if any(val == "TALK_BLOSSOM" for val in doc.values())
+        ]
+        if blossom_docs:
+            blossom_scope = env.scope(schema_models.BINOUTPUT_BLOSSOM_GROUP, blossom_docs)
+            blossom_load_cands = [
+                key
+                for key in blossom_scope.profile.keys_of_kind("str")
+                if any(row.get(key) == "TALK_BLOSSOM" for row in blossom_scope.rows)
+            ]
+            blossom_scope.resolve("loadType", blossom_load_cands, "TALK_BLOSSOM loadType")
+            blossom_scope.resolve(
+                "npcId", _dominant_npc_list_cands(blossom_scope, npc_ids), "BlossomGroup npcId"
+            )
+            raw_blossom_id = blossom_scope.fk("id", talk_excel_ids, min_rate=0.50)
+            blossom_scope.fk(
+                "initDialog", talk_excel_init_dialogs, exclude={raw_blossom_id}, min_rate=0.50
+            )
+            if blossom_scope.find_nested_by_prefix("dict_list", "QUEST_COND_")[0]:
+                comb_field = "beginCondComb" if blossom_scope.str_prefix_cands("LOGIC_") else None
+                _resolve_cond(
+                    blossom_scope,
+                    "beginCond",
+                    "QUEST_COND_",
+                    "str_list",
+                    comb_field=comb_field,
+                    prefer_highest_rows=True,
+                )
+            _finish(blossom_scope, ordered=False)
+
+    if env.cache.has_binoutput_group(schema_models.BINOUTPUT_FURNITURE_GROUP) and furniture_ids:
+        active_furn_docs = [
+            doc
+            for _, doc in env.cache.binoutput_group_docs(schema_models.BINOUTPUT_FURNITURE_GROUP)
+            if any(val and helpers.is_strict_dict_list(val) for val in doc.values())
+        ]
+        if active_furn_docs:
+            dom_furn_docs, dom_furn_key = helpers.select_dominant_binoutput_docs(active_furn_docs)
+            furn_req_keys = helpers.detect_required_element_keys(dom_furn_docs, dom_furn_key)
+            if furn_req_keys:
+                dom_furn_docs = [
+                    doc
+                    for doc in dom_furn_docs
+                    if helpers.doc_matches_required_element_keys(doc, dom_furn_key, furn_req_keys)
+                ]
+            furn_grp_scope = env.scope(
+                schema_models.BINOUTPUT_FURNITURE_GROUP,
+                dom_furn_docs,
+                required_element_keys=furn_req_keys,
+            )
+            raw_furn_talks = furn_grp_scope.resolve(
+                "talks", [dom_furn_key], "dominant dict_list container"
+            )
+            furn_grp_scope.fk("furnitureId", furniture_ids)
+            furn_talks_scope = furn_grp_scope.nested(raw_furn_talks)
+            furn_talks_scope.fk("talks.questId", furniture_ids)
+            _resolve_talk_id_and_init(
+                furn_talks_scope, furn_talks_scope.pos_int_cands(min_coverage=0.80)
+            )
+            _finish(furn_grp_scope, ordered=False)
+
+    if env.cache.has_binoutput_group(schema_models.BINOUTPUT_SCENERY_GROUP) and scenery_ids:
+        active_scenery_docs = [
+            doc
+            for _, doc in env.cache.binoutput_group_docs(schema_models.BINOUTPUT_SCENERY_GROUP)
+            if any(val and helpers.is_strict_dict_list(val) for val in doc.values())
+        ]
+        if active_scenery_docs:
+            dom_sc_docs, dom_sc_key = helpers.select_dominant_binoutput_docs(active_scenery_docs)
+            sc_req_keys = helpers.detect_required_element_keys(dom_sc_docs, dom_sc_key)
+            if sc_req_keys:
+                dom_sc_docs = [
+                    doc
+                    for doc in dom_sc_docs
+                    if helpers.doc_matches_required_element_keys(doc, dom_sc_key, sc_req_keys)
+                ]
+            scenery_scope = env.scope(
+                schema_models.BINOUTPUT_SCENERY_GROUP,
+                dom_sc_docs,
+                required_element_keys=sc_req_keys,
+            )
+            raw_sc_talks = scenery_scope.resolve(
+                "talks", [dom_sc_key], "dominant dict_list container"
+            )
+            scenery_scope.fk("sceneryId", scenery_ids)
+            sc_talks_scope = scenery_scope.nested(raw_sc_talks)
+            sc_talks_scope.fk("talks.questId", scenery_ids)
+            raw_sc_tid = _resolve_talk_id_and_init(
+                sc_talks_scope, sc_talks_scope.pos_int_cands(min_coverage=0.80)
+            )
+            _resolve_talk_group_optional_meta(sc_talks_scope, raw_sc_tid, resolve_npc_id=True)
+            _finish(scenery_scope, ordered=False)
 
     cutscene_raw_docs = (
         env.cache.binoutput_group_docs(schema_models.BINOUTPUT_CUTSCENE_GROUP)

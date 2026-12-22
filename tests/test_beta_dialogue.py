@@ -583,7 +583,7 @@ def test_merge_rel_authoritative_same_path_node_level_and_textmap_changes() -> N
     colls = {c.collection_id: c for c in built.collections}
     assert colls["quest:7017"].redacted_line_count == 0
     assert colls["quest:77666"].line_count == 3
-    assert colls["talk_type:FREE"].line_count == 1
+    assert colls["talk_type:NARRATOR"].line_count == 1
 
 
 def test_merge_standalone_beta_when_rel_raw_is_none() -> None:
@@ -982,11 +982,16 @@ def test_redacted_withheld_anecdote_unlinked_talks_activity_and_global_dialog() 
         )
         in built.activity_links
     )
-    assert colls["talk_type:FREE"].redacted_line_count == 2
+    assert colls["talk_type:NARRATOR"].redacted_line_count == 2
     assert colls["global_dialog"].redacted_line_count == 2
+    act_speakers = [
+        (speaker_by_id[c.speaker_id].name_en, c.is_metadata_fallback)
+        for c in built.collection_speaker_counts
+        if c.collection_id == "activity_talk:501"
+    ]
+    assert act_speakers == [("Amber", True)]
     assert not any(
-        c.collection_id in ("activity_talk:501", "talk_type:FREE", "global_dialog")
-        and c.is_metadata_fallback
+        c.collection_id in ("talk_type:NARRATOR", "global_dialog") and c.is_metadata_fallback
         for c in built.collection_speaker_counts
     )
 
@@ -1742,4 +1747,4 @@ def test_mixed_beta_only_quest_counts_only_beta_only_nodes_and_codex_dedups_link
     assert colls["quest:9500"].line_count == 1
     assert colls["quest:9500"].redacted_line_count == 2
     assert colls["quest:9600"].redacted_line_count == 1
-    assert colls["talk_type:FREE"].redacted_line_count == 2
+    assert colls["talk_type:NARRATOR"].redacted_line_count == 2

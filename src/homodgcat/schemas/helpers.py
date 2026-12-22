@@ -25,6 +25,7 @@ _KIND_INFO: dict[schema_models.FieldKind, tuple[int, type, bool]] = {
     "dict": (16, dict, False),
     "dict_list": (32, dict, True),
     "str_or_int": (64, object, False),
+    "bool": (128, bool, False),
 }
 
 _BINOUTPUT_GROUP_DIRS: dict[str, tuple[str, int]] = {
@@ -35,6 +36,10 @@ _BINOUTPUT_GROUP_DIRS: dict[str, tuple[str, int]] = {
     schema_models.BINOUTPUT_ACTIVITY_GROUP: ("BinOutput/Talk/ActivityGroup", 3),
     schema_models.BINOUTPUT_GADGET_GROUP: ("BinOutput/Talk/GadgetGroup", 3),
     schema_models.BINOUTPUT_STORYBOARD_GROUP: ("BinOutput/Talk/StoryboardGroup", 3),
+    schema_models.BINOUTPUT_NPC_GROUP: ("BinOutput/Talk/NpcGroup", 3),
+    schema_models.BINOUTPUT_BLOSSOM_GROUP: ("BinOutput/Talk/BlossomGroup", 3),
+    schema_models.BINOUTPUT_FURNITURE_GROUP: ("BinOutput/Talk/FurnitureGroup", 3),
+    schema_models.BINOUTPUT_SCENERY_GROUP: ("BinOutput/Talk/SceneryGroup", 3),
     schema_models.BINOUTPUT_VOICE_ITEMS_GROUP: ("BinOutput/Voice/Items", 3),
 }
 
@@ -48,6 +53,9 @@ _ACTIVE_DOC_RULES: dict[str, tuple[str | None, str, bool]] = {
     schema_models.BINOUTPUT_ACTIVITY_GROUP: ("activityId", "talks", True),
     schema_models.BINOUTPUT_GADGET_GROUP: (None, "talks", True),
     schema_models.BINOUTPUT_STORYBOARD_GROUP: (None, "talks", True),
+    schema_models.BINOUTPUT_NPC_GROUP: ("npcId", "talks", True),
+    schema_models.BINOUTPUT_FURNITURE_GROUP: ("furnitureId", "talks", True),
+    schema_models.BINOUTPUT_SCENERY_GROUP: ("sceneryId", "talks", True),
 }
 
 
@@ -241,6 +249,19 @@ def is_active_binoutput_doc(
             return False
         src_val = doc.get(src_key)
         return is_strict_dict_list(src_val) and bool(src_val)
+    if source_group == schema_models.BINOUTPUT_BLOSSOM_GROUP:
+        id_key = field_map.get("id")
+        npc_key = field_map.get("npcId")
+        load_key = field_map.get("loadType")
+        if not id_key or not npc_key or not load_key:
+            return False
+        return (
+            is_strict_int(doc.get(id_key))
+            and doc.get(load_key) == "TALK_BLOSSOM"
+            and isinstance(npc_val := doc.get(npc_key), list)
+            and bool(npc_val)
+            and _all_of(npc_val, int)
+        )
     if (rule := _ACTIVE_DOC_RULES.get(source_group)) is None:
         return True
     int_field, list_field, require_non_empty = rule
@@ -375,7 +396,7 @@ def _all_of(items: Sequence[object], elem: type) -> bool:
 
 def _value_kind_mask(val: object) -> int:
     if isinstance(val, bool):
-        return 0
+        return 128
     if isinstance(val, int):
         return 66
     if isinstance(val, str):
@@ -399,7 +420,7 @@ class SourceProfile:
 
     def __init__(self, rows: Sequence[Mapping[str, object]]) -> None:
         masks: dict[str, int] = {}
-        _type, _int, _str, _dict, _list = type, int, str, dict, list
+        _type, _int, _str, _dict, _list, _bool = type, int, str, dict, list, bool
         for row in rows:
             for key, val in row.items():
                 cur = masks.get(key)
@@ -407,6 +428,9 @@ class SourceProfile:
                     masks[key] = -1 if val is None else _value_kind_mask(val)
                 elif cur == 0 or val is None:
                     continue
+                elif cur == 128:
+                    if _type(val) is not _bool:
+                        masks[key] = 0
                 elif cur == 66:
                     if _type(val) is _int or is_strict_int(val):
                         continue
@@ -450,6 +474,14 @@ def field_matches_kind(
     rows: Sequence[Mapping[str, object]], key: str, kind: schema_models.FieldKind
 ) -> bool:
     seen, (_, elem, is_list) = False, _KIND_INFO[kind]
+    if kind == "bool":
+        for row in rows:
+            if (val := row.get(key)) is None:
+                continue
+            seen = True
+            if type(val) is not bool:
+                return False
+        return seen
     if kind == "str_or_int":
         for row in rows:
             if (val := row.get(key)) is None:
@@ -654,3 +686,25 @@ class SnapshotDataCache:
                 if is_ascii_int(stem := Path(path).stem)
             }
         return self._storyboard_stems
+
+    def npc_other_talk_ids(self, talk_id_key: str) -> set[int]:
+        other_paths = [
+            path
+            for path in self.binoutput_group_files(schema_models.BINOUTPUT_TALK_GROUP)
+            if path.startswith("BinOutput/Talk/NpcOther/")
+        ]
+        if not other_paths:
+            return set()
+        assert self._dialogue_reader is not None
+        ids: set[int] = set()
+        for raw in read_bytes_batch(self._dialogue_reader, other_paths):
+            try:
+                doc = _DOC_DECODER.decode(raw.removeprefix(UTF8_BOM_BYTES))
+            except msgspec.DecodeError:
+                continue
+            val = doc.get(talk_id_key)
+            if not is_strict_int(val) and talk_id_key != "talkId":
+                val = doc.get("talkId")
+            if is_strict_int(val) and val > 0:
+                ids.add(val)
+        return ids

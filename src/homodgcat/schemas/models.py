@@ -2,7 +2,7 @@ from typing import Literal
 
 import msgspec
 
-FieldKind = Literal["str", "int", "int_list", "str_list", "dict", "dict_list", "str_or_int"]
+FieldKind = Literal["str", "int", "int_list", "str_list", "dict", "dict_list", "str_or_int", "bool"]
 ResolutionTier = Literal["tier1", "tier1+identical_twin", "tier3"]
 
 MANUAL_TEXTMAP_TABLE = "ExcelBinOutput/ManualTextMapConfigData.json"
@@ -14,6 +14,12 @@ AVATAR_COSTUME_TABLE = "ExcelBinOutput/AvatarCostumeExcelConfigData.json"
 AVATAR_FLYCLOAK_TABLE = "ExcelBinOutput/AvatarFlycloakExcelConfigData.json"
 
 NPC_TABLE = "ExcelBinOutput/NpcExcelConfigData.json"
+AVATAR_TABLE = "ExcelBinOutput/AvatarExcelConfigData.json"
+HOMEWORLD_NPC_TABLE = "ExcelBinOutput/HomeWorldNPCExcelConfigData.json"
+HOMEWORLD_EVENT_TABLE = "ExcelBinOutput/HomeWorldEventExcelConfigData.json"
+FURNITURE_SUITE_TABLE = "ExcelBinOutput/FurnitureSuiteExcelConfigData.json"
+HOMEWORLD_FURNITURE_TABLE = "ExcelBinOutput/HomeWorldFurnitureExcelConfigData.json"
+QUEST_PRIMARY_SCENERY_TABLE = "ExcelBinOutput/QuestPrimarySceneryExcelConfigData.json"
 GADGET_TABLE = "ExcelBinOutput/GadgetExcelConfigData.json"
 MAIN_QUEST_TABLE = "ExcelBinOutput/MainQuestExcelConfigData.json"
 CHAPTER_TABLE = "ExcelBinOutput/ChapterExcelConfigData.json"
@@ -32,6 +38,10 @@ BINOUTPUT_CUTSCENE_GROUP = "BinOutput/Cutscene/*.json"
 BINOUTPUT_ACTIVITY_GROUP = "BinOutput/Talk/ActivityGroup/*.json"
 BINOUTPUT_GADGET_GROUP = "BinOutput/Talk/GadgetGroup/*.json"
 BINOUTPUT_STORYBOARD_GROUP = "BinOutput/Talk/StoryboardGroup/*.json"
+BINOUTPUT_NPC_GROUP = "BinOutput/Talk/NpcGroup/*.json"
+BINOUTPUT_BLOSSOM_GROUP = "BinOutput/Talk/BlossomGroup/*.json"
+BINOUTPUT_FURNITURE_GROUP = "BinOutput/Talk/FurnitureGroup/*.json"
+BINOUTPUT_SCENERY_GROUP = "BinOutput/Talk/SceneryGroup/*.json"
 BINOUTPUT_VOICE_ITEMS_GROUP = "BinOutput/Voice/Items/*.json"
 
 GLOBAL_DIALOG_PATH = "BinOutput/Talk/Quest/GlobalDialog.json"
@@ -58,6 +68,7 @@ _FIELD_KINDS: tuple[FieldKind, ...] = (
     "dict",
     "dict_list",
     "str_or_int",
+    "bool",
 )
 _KIND_MAP: dict[str, FieldKind] = {kind: kind for kind in _FIELD_KINDS}
 
@@ -90,6 +101,12 @@ _CORE_TEXT_SPEC: dict[str, dict[str, FieldKind]] = {
 
 _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
     NPC_TABLE: _spec("id:int nameTextMapHash:int"),
+    AVATAR_TABLE: _spec("id:int nameTextMapHash:int"),
+    HOMEWORLD_NPC_TABLE: _spec("npcID:int"),
+    HOMEWORLD_EVENT_TABLE: _spec("eventID:int eventType:str avatarID:int furnitureSuitID:int"),
+    FURNITURE_SUITE_TABLE: _spec("suiteID:int suiteNameTextMapHash:int"),
+    HOMEWORLD_FURNITURE_TABLE: _spec("id:int nameTextMapHash:int"),
+    QUEST_PRIMARY_SCENERY_TABLE: _spec("sceneryId:int activityCondId:int questIdList:int_list"),
     GADGET_TABLE: _spec("id:int nameTextMapHash:int"),
     MAIN_QUEST_TABLE: _spec(
         "id:int chapterId:int series:int type:str mainQuestTag:str "
@@ -134,6 +151,14 @@ _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
     BINOUTPUT_STORYBOARD_GROUP: _spec(
         "talks:dict_list talks.id:int talks.questId:int talks.initDialog:int"
     ),
+    BINOUTPUT_NPC_GROUP: _spec("npcId:int talks:dict_list talks.id:int talks.initDialog:int"),
+    BINOUTPUT_BLOSSOM_GROUP: _spec("id:int initDialog:int npcId:int_list loadType:str"),
+    BINOUTPUT_FURNITURE_GROUP: _spec(
+        "furnitureId:int talks:dict_list talks.id:int talks.initDialog:int talks.questId:int"
+    ),
+    BINOUTPUT_SCENERY_GROUP: _spec(
+        "sceneryId:int talks:dict_list talks.id:int talks.initDialog:int talks.questId:int"
+    ),
     BINOUTPUT_CODEX_QUEST_GROUP: _spec(
         "mainQuestId:int subQuests:dict_list subQuests.subQuestTitle:dict "
         "subQuests.subQuestTitle.textId:int subQuests.items:dict_list "
@@ -150,6 +175,11 @@ _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
 }
 
 _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
+    NPC_TABLE: _spec("jsonName:str invisiable:bool isDaily:bool"),
+    HOMEWORLD_NPC_TABLE: _spec("avatarID:int furnitureID:int talkIDs:int_list"),
+    HOMEWORLD_EVENT_TABLE: _spec("talkID:int"),
+    FURNITURE_SUITE_TABLE: _spec("suiteDescTextMapHash:int"),
+    HOMEWORLD_FURNITURE_TABLE: _spec("descTextMapHash:int"),
     CHAPTER_TABLE: _spec("groupId:int chapterImageTitleTextMapHash:int"),
     TALK_EXCEL_TABLE: _spec(
         "npcId:int_list beginCond:dict_list beginCond.type:str beginCond.param:str_list"
@@ -162,6 +192,29 @@ _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
             "talks.npcId:int_list freeStyleDic:dict"
         ),
     },
+    BINOUTPUT_ACTIVITY_GROUP: _spec(
+        "talks.npcId:int_list talks.nextTalks:int_list talks.beginCond:dict_list "
+        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
+        "talks.performCfg:str"
+    ),
+    BINOUTPUT_GADGET_GROUP: _spec(
+        "groupId:int configId:int talks.nextTalks:int_list talks.beginCond:dict_list "
+        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
+        "talks.performCfg:str"
+    ),
+    BINOUTPUT_NPC_GROUP: _spec(
+        "talks.npcId:int_list talks.nextTalks:int_list talks.beginCond:dict_list "
+        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
+        "talks.performCfg:str"
+    ),
+    BINOUTPUT_BLOSSOM_GROUP: _spec(
+        "beginCond:dict_list beginCondComb:str beginCond.type:str beginCond.param:str_list"
+    ),
+    BINOUTPUT_SCENERY_GROUP: _spec(
+        "talks.npcId:int_list talks.nextTalks:int_list talks.beginCond:dict_list "
+        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
+        "talks.performCfg:str"
+    ),
     BINOUTPUT_CODEX_QUEST_GROUP: _spec(
         "subQuests.items.nextItemIdList:int_list subQuests.items.cutsceneIndex:int "
         "subQuests.items.itemType:str "

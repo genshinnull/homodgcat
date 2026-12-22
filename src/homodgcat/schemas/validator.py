@@ -354,6 +354,31 @@ def _validate_dialogue_sources(
 
     npc_ids = validator.ids(schema_models.NPC_TABLE)
     quest_ids = validator.ids(schema_models.MAIN_QUEST_TABLE)
+    avatar_ids = (
+        validator.ids(schema_models.AVATAR_TABLE)
+        if schema_models.AVATAR_TABLE in validator.loaded
+        else set()
+    )
+    furniture_ids = (
+        validator.ids(schema_models.HOMEWORLD_FURNITURE_TABLE)
+        if schema_models.HOMEWORLD_FURNITURE_TABLE in validator.loaded
+        else set()
+    )
+    furniture_suite_ids = (
+        validator.ids(schema_models.FURNITURE_SUITE_TABLE, "suiteID")
+        if schema_models.FURNITURE_SUITE_TABLE in validator.loaded
+        else set()
+    )
+    homeworld_npc_ids = (
+        validator.ids(schema_models.HOMEWORLD_NPC_TABLE, "npcID")
+        if schema_models.HOMEWORLD_NPC_TABLE in validator.loaded
+        else set()
+    )
+    scenery_ids = (
+        validator.ids(schema_models.QUEST_PRIMARY_SCENERY_TABLE, "sceneryId")
+        if schema_models.QUEST_PRIMARY_SCENERY_TABLE in validator.loaded
+        else set()
+    )
     activity_ids = (
         validator.ids(schema_models.NEW_ACTIVITY_TABLE, "activityId")
         if schema_models.NEW_ACTIVITY_TABLE in validator.loaded
@@ -374,6 +399,9 @@ def _validate_dialogue_sources(
         validator.tm(schema_models.GADGET_TABLE, "nameTextMapHash", min_rate=0.01)
     for table_path, column_name in (
         (schema_models.NPC_TABLE, "nameTextMapHash"),
+        (schema_models.AVATAR_TABLE, "nameTextMapHash"),
+        (schema_models.FURNITURE_SUITE_TABLE, "suiteNameTextMapHash"),
+        (schema_models.HOMEWORLD_FURNITURE_TABLE, "nameTextMapHash"),
         (schema_models.NEW_ACTIVITY_TABLE, "nameTextMapHash"),
         (schema_models.MAIN_QUEST_TABLE, "titleTextMapHash"),
         (schema_models.MAIN_QUEST_TABLE, "descTextMapHash"),
@@ -386,6 +414,10 @@ def _validate_dialogue_sources(
     ):
         if table_path in validator.loaded:
             validator.tm(table_path, column_name)
+    if schema_models.FURNITURE_SUITE_TABLE in validator.loaded:
+        validator.tm(schema_models.FURNITURE_SUITE_TABLE, "suiteDescTextMapHash", optional=True)
+    if schema_models.HOMEWORLD_FURNITURE_TABLE in validator.loaded:
+        validator.tm(schema_models.HOMEWORLD_FURNITURE_TABLE, "descTextMapHash", optional=True)
     if schema_models.CHAPTER_TABLE in validator.loaded:
         validator.tm(
             schema_models.CHAPTER_TABLE,
@@ -393,6 +425,27 @@ def _validate_dialogue_sources(
             min_rate=0.05,
             optional=True,
         )
+
+    npc_fields = validator.mapping.get_fields(schema_models.NPC_TABLE)
+    if (json_name_key := npc_fields.get("jsonName")) is not None and not any(
+        row.get(json_name_key) == "ReadableNPC" for row in validator.loaded[schema_models.NPC_TABLE]
+    ):
+        validator.errors.append(
+            f"{schema_models.NPC_TABLE}.jsonName -> {json_name_key!r}: "
+            "no 'ReadableNPC' values found"
+        )
+    if (is_daily_key := npc_fields.get("isDaily")) is not None and homeworld_npc_ids:
+        npc_id_key = npc_fields["id"]
+        daily_true_ids = {
+            nid
+            for row in validator.loaded[schema_models.NPC_TABLE]
+            if row.get(is_daily_key) is True and helpers.is_strict_int(nid := row.get(npc_id_key))
+        }
+        if overlap := daily_true_ids & homeworld_npc_ids:
+            validator.errors.append(
+                f"{schema_models.NPC_TABLE}.isDaily -> {is_daily_key!r}: "
+                f"{len(overlap)} HomeWorldNPC IDs marked isDaily=True"
+            )
 
     quest_fields = validator.mapping.get_fields(schema_models.MAIN_QUEST_TABLE)
     if not any(
@@ -494,9 +547,108 @@ def _validate_dialogue_sources(
         fk_checks.append(
             (schema_models.REMINDER_TABLE, "nextReminderId", reminder_ids, None, 1, False)
         )
+    if schema_models.HOMEWORLD_NPC_TABLE in validator.loaded:
+        fk_checks.append((schema_models.HOMEWORLD_NPC_TABLE, "npcID", npc_ids, None, 1, False))
+        hw_npc_fields = validator.mapping.get_fields(schema_models.HOMEWORLD_NPC_TABLE)
+        if "avatarID" in hw_npc_fields and avatar_ids:
+            fk_checks.append(
+                (schema_models.HOMEWORLD_NPC_TABLE, "avatarID", avatar_ids, None, 1, False)
+            )
+        if "furnitureID" in hw_npc_fields and furniture_ids:
+            fk_checks.append(
+                (schema_models.HOMEWORLD_NPC_TABLE, "furnitureID", furniture_ids, None, 1, False)
+            )
+    if schema_models.HOMEWORLD_EVENT_TABLE in validator.loaded:
+        if avatar_ids:
+            fk_checks.append(
+                (schema_models.HOMEWORLD_EVENT_TABLE, "avatarID", avatar_ids, None, 1, False)
+            )
+        if furniture_suite_ids:
+            fk_checks.append(
+                (
+                    schema_models.HOMEWORLD_EVENT_TABLE,
+                    "furnitureSuitID",
+                    furniture_suite_ids,
+                    None,
+                    1,
+                    False,
+                )
+            )
+    if schema_models.QUEST_PRIMARY_SCENERY_TABLE in validator.loaded:
+        if activity_ids:
+            fk_checks.append(
+                (
+                    schema_models.QUEST_PRIMARY_SCENERY_TABLE,
+                    "activityCondId",
+                    activity_ids,
+                    None,
+                    1000,
+                    False,
+                )
+            )
+        fk_checks.append(
+            (schema_models.QUEST_PRIMARY_SCENERY_TABLE, "questIdList", quest_ids, None, 1, True)
+        )
     if schema_models.BINOUTPUT_ACTIVITY_GROUP in validator.loaded and activity_ids:
         fk_checks.append(
             (schema_models.BINOUTPUT_ACTIVITY_GROUP, "activityId", activity_ids, None, 1, False)
+        )
+        act_fields = validator.mapping.get_fields(schema_models.BINOUTPUT_ACTIVITY_GROUP)
+        if "talks.npcId" in act_fields:
+            act_talks = validator.nested(schema_models.BINOUTPUT_ACTIVITY_GROUP, "talks")
+            fk_checks.append(
+                (schema_models.BINOUTPUT_ACTIVITY_GROUP, "talks.npcId", npc_ids, act_talks, 1, True)
+            )
+    if schema_models.BINOUTPUT_NPC_GROUP in validator.loaded:
+        fk_checks.append((schema_models.BINOUTPUT_NPC_GROUP, "npcId", npc_ids, None, 1, False))
+        npc_grp_fields = validator.mapping.get_fields(schema_models.BINOUTPUT_NPC_GROUP)
+        if "talks.npcId" in npc_grp_fields:
+            npc_grp_talks = validator.nested(schema_models.BINOUTPUT_NPC_GROUP, "talks")
+            fk_checks.append(
+                (schema_models.BINOUTPUT_NPC_GROUP, "talks.npcId", npc_ids, npc_grp_talks, 1, True)
+            )
+    if schema_models.BINOUTPUT_BLOSSOM_GROUP in validator.loaded:
+        fk_checks.append((schema_models.BINOUTPUT_BLOSSOM_GROUP, "npcId", npc_ids, None, 1, True))
+        blossom_load_key = validator.mapping.get_fields(schema_models.BINOUTPUT_BLOSSOM_GROUP)[
+            "loadType"
+        ]
+        if not any(
+            row.get(blossom_load_key) == "TALK_BLOSSOM"
+            for row in validator.loaded[schema_models.BINOUTPUT_BLOSSOM_GROUP]
+        ):
+            validator.errors.append(
+                f"{schema_models.BINOUTPUT_BLOSSOM_GROUP}.loadType -> {blossom_load_key!r}: "
+                "no 'TALK_BLOSSOM' values found"
+            )
+    if schema_models.BINOUTPUT_FURNITURE_GROUP in validator.loaded and furniture_ids:
+        furn_talks = validator.nested(schema_models.BINOUTPUT_FURNITURE_GROUP, "talks")
+        fk_checks.append(
+            (schema_models.BINOUTPUT_FURNITURE_GROUP, "furnitureId", furniture_ids, None, 1, False)
+        )
+        fk_checks.append(
+            (
+                schema_models.BINOUTPUT_FURNITURE_GROUP,
+                "talks.questId",
+                furniture_ids,
+                furn_talks,
+                1,
+                False,
+            )
+        )
+    if schema_models.BINOUTPUT_SCENERY_GROUP in validator.loaded and scenery_ids:
+        scenery_talks = validator.nested(schema_models.BINOUTPUT_SCENERY_GROUP, "talks")
+        fk_checks.append(
+            (schema_models.BINOUTPUT_SCENERY_GROUP, "sceneryId", scenery_ids, None, 1, False)
+        )
+        fk_checks.append(
+            (
+                schema_models.BINOUTPUT_SCENERY_GROUP,
+                "talks.questId",
+                scenery_ids,
+                scenery_talks,
+                1,
+                False,
+            )
         )
     if schema_models.BINOUTPUT_GADGET_GROUP in validator.loaded:
         gadget_talks = validator.nested(schema_models.BINOUTPUT_GADGET_GROUP, "talks")
@@ -644,6 +796,10 @@ def _validate_dialogue_sources(
     ]
     if schema_models.CHAPTER_TABLE in validator.loaded:
         prefix_checks.append((schema_models.CHAPTER_TABLE, "style", "CHAPTER_STYLE_TYPE_", None))
+    if schema_models.HOMEWORLD_EVENT_TABLE in validator.loaded:
+        prefix_checks.append(
+            (schema_models.HOMEWORLD_EVENT_TABLE, "eventType", "HOME_AVATAR_", None)
+        )
     for source_path, field_name, prefix, rows in prefix_checks:
         validator.prefix(source_path, field_name, prefix, rows=rows)
     validator.prefix(

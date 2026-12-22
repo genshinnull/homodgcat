@@ -3,7 +3,8 @@ from __future__ import annotations
 import itertools
 import logging
 import operator
-from collections import defaultdict, deque
+import re
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -12,15 +13,77 @@ from typing import Literal
 import msgspec
 
 from homodgcat.bundle.models import VOICE_NS_DIALOG, VOICE_NS_REMINDER
-from homodgcat.core.types import ConversationSourceKind
+from homodgcat.core import types as ct
 from homodgcat.dialogue import models as dm
 from homodgcat.dialogue import speakers as spk
-from homodgcat.dialogue.ordering import QUEST_CONTENT_COMPLETE_TALK, partition_dialog_components
+from homodgcat.dialogue.ordering import (
+    QUEST_COND_STATE_EQUAL,
+    QUEST_CONTENT_COMPLETE_TALK,
+    QUEST_STATE_FINISHED,
+    QUEST_STATE_UNFINISHED,
+    partition_dialog_components,
+)
 
 logger = logging.getLogger(__name__)
 
+TEAPOT_GROUP_ID = 999_999_900
+TUBBY_CONFIG_IDS: frozenset[int] = frozenset({1001, 1002, 1003, 1004})
+CHUBBY_CONFIG_ID = 2000
+PAIMON_NPC_ID = 1005
+TUBBY_NPC_ID = 10212
+WOLFY_NPC_ID = 9500
+
+INTERACTABLE_SPECS: tuple[tuple[str, int, str, str], ...] = (
+    ("interactable:gadget_mondstadt", 0, "蒙德物件与公告板", "Mondstadt Objects & Boards"),
+    ("interactable:gadget_liyue", 1, "璃月物件与公告板", "Liyue Objects & Boards"),
+    ("interactable:gadget_inazuma", 2, "稻妻物件与公告板", "Inazuma Objects & Boards"),
+    ("interactable:gadget_sumeru", 3, "须弥物件与公告板", "Sumeru Objects & Boards"),
+    ("interactable:gadget_fontaine", 4, "枫丹物件与公告板", "Fontaine Objects & Boards"),
+    ("interactable:gadget_natlan", 5, "纳塔物件与公告板", "Natlan Objects & Boards"),
+    ("interactable:gadget_nodkrai", 6, "挪德卡莱物件与公告板", "Nod-Krai Objects & Boards"),
+    ("interactable:gadget_snezhnaya", 7, "至冬物件与公告板", "Snezhnaya Objects & Boards"),
+    ("interactable:gadget_subregions", 8, "特殊地区物件", "Sub-Region Objects"),
+    ("interactable:gadget_event_realms", 9, "限时活动地图物件", "Event Realm Objects"),
+    ("interactable:gadget_interiors", 10, "室内与秘境物件", "Interiors & Domains Objects"),
+    (
+        "interactable:world_shrines_props",
+        11,
+        "七天神像与世界交互点",
+        "Statues & World Interaction Points",
+    ),
+    ("interactable:readable_boards", 12, "常驻告示牌与石碑", "Permanent Boards & Steles"),
+    (
+        "interactable:readable_exploration",
+        13,
+        "探索笔记与调查点",
+        "Exploration Notes & Inspection Points",
+    ),
+)
+INTERACTABLE_BY_ID: dict[str, tuple[int, str, str]] = {
+    cid: (sort_order, title_chs, title_en)
+    for cid, sort_order, title_chs, title_en in INTERACTABLE_SPECS
+}
+
+_GADGET_PREFIX4_TO_COLL: dict[str, str] = {
+    "1330": "interactable:gadget_mondstadt",
+    "1331": "interactable:gadget_liyue",
+    "1332": "interactable:gadget_inazuma",
+    "1333": "interactable:gadget_sumeru",
+    "1334": "interactable:gadget_fontaine",
+    "1335": "interactable:gadget_natlan",
+    "1336": "interactable:gadget_nodkrai",
+    "1337": "interactable:gadget_snezhnaya",
+    "1338": "interactable:gadget_snezhnaya",
+    "1339": "interactable:gadget_snezhnaya",
+}
+_GADGET_EVENT_REALM_PREFIX3: frozenset[str] = frozenset({"199", "510", "511", "610"})
+_QUEST_PERFORM_CFG_RE = re.compile(r"QuestDialogue/(?:AQ|LQ|EQ|WQ)/[^/]*_(\d+)/")
+
+type _TalkLane = Literal["standard", "free_group", "npc_other"]
 type _LinkTargetKind = Literal["anecdote", "quest", "activity"]
 type _RedactedTargetKind = Literal["anecdote", "withheld_anecdote", "quest", "activity"]
+type _TubbyContentSig = tuple[tuple[int | None, str | None, str | None, int | None], ...]
+
 _TARGET_RANK: dict[_LinkTargetKind, int] = {"anecdote": 0, "quest": 1, "activity": 2}
 _REDACTED_TARGET_RANK: dict[_RedactedTargetKind, int] = {
     "anecdote": 0,
@@ -32,6 +95,10 @@ _CONTEXT_PREFS: dict[str, tuple[str, str]] = {
     "activity": ("BinOutput/Talk/Activity/", "ACTIVITY"),
     "anecdote": ("BinOutput/Talk/Storyboard/", "STORYBOARD"),
     "gadget": ("BinOutput/Talk/Gadget/", "GADGET"),
+    "npc": ("BinOutput/Talk/Npc/", "FREE"),
+    "blossom": ("BinOutput/Talk/Blossom/", "BLOSSOM"),
+    "scenery": ("BinOutput/Talk/Scenery/", "SCENERY"),
+    "furniture": ("BinOutput/Talk/", "FURNITURE"),
 }
 
 _PRIO_QUEST_DIALOG = 1
@@ -40,6 +107,241 @@ _PRIO_GROUP = 3
 _PRIO_FINISH_COND = 4
 _PRIO_TALK_EXCEL = 5
 _PRIO_CODEX_QUEST = 6
+_MISSING_SORT_INT = 1 << 62
+
+
+def interactable_gadget_collection_id(group_id: int | None) -> str:
+    if group_id is None:
+        return "interactable:gadget_interiors"
+    gid_str = str(group_id)
+    if (mapped := _GADGET_PREFIX4_TO_COLL.get(gid_str[:4])) is not None:
+        return mapped
+    if gid_str.startswith("144"):
+        return "interactable:gadget_subregions"
+    if gid_str[:3] in _GADGET_EVENT_REALM_PREFIX3:
+        return "interactable:gadget_event_realms"
+    return "interactable:gadget_interiors"
+
+
+def interactable_npc_collection_id(npc: dm.RawNpc) -> str:
+    if not (npc.json_name or "").startswith("ReadableNPC"):
+        return "interactable:world_shrines_props"
+    return "interactable:readable_boards" if npc.is_daily else "interactable:readable_exploration"
+
+
+def scenery_to_activity_id(scenery_id: int, raw: dm.RawDialogueSnapshot) -> int | None:
+    if (entry := raw.quest_primary_scenery.get(scenery_id)) is None:
+        return None
+    act_id = entry.activity_cond_id // 1000
+    if act_id in raw.activities:
+        return act_id
+    for qid in entry.quest_ids:
+        if (
+            (quest := raw.quests.get(qid)) is not None
+            and quest.activity_id is not None
+            and quest.activity_id in raw.activities
+        ):
+            return quest.activity_id
+    return None
+
+
+def _talk_lane_of(source_path: str) -> _TalkLane:
+    if source_path.startswith("BinOutput/Talk/FreeGroup/"):
+        return "free_group"
+    if source_path.startswith("BinOutput/Talk/NpcOther/"):
+        return "npc_other"
+    return "standard"
+
+
+def _is_role_combat_link(link: dm.RawTalkLink) -> bool:
+    return bool(link.perform_cfg and "RoleCombat" in link.perform_cfg) or any(
+        "ROLE_COMBAT" in cond.type for cond in link.begin_conds
+    )
+
+
+def _is_gcg_link(link: dm.RawTalkLink) -> bool:
+    return bool(link.perform_cfg and "GCG" in link.perform_cfg) or any(
+        "GCG" in cond.type for cond in link.begin_conds
+    )
+
+
+def _compute_npc_group_mode_closures(
+    npc_group_links: Sequence[dm.RawTalkLink],
+    valid_npcs: AbstractSet[int],
+) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
+    by_npc: dict[int, list[dm.RawTalkLink]] = defaultdict(list)
+    for link in npc_group_links:
+        if link.target_id is not None and link.target_id in valid_npcs:
+            by_npc[link.target_id].append(link)
+
+    rc_by_npc: dict[int, set[int]] = {}
+    gcg_by_npc: dict[int, set[int]] = {}
+    for npc_id, links in by_npc.items():
+        group_talk_ids = {link.talk_id for link in links}
+        rc_seeds = {link.talk_id for link in links if _is_role_combat_link(link)}
+        gcg_seeds = {link.talk_id for link in links if _is_gcg_link(link)}
+        if rc_seeds:
+            undirected: dict[int, set[int]] = defaultdict(set)
+            for link in links:
+                for nxt in link.next_talks:
+                    if nxt in group_talk_ids and nxt != link.talk_id:
+                        undirected[link.talk_id].add(nxt)
+                        undirected[nxt].add(link.talk_id)
+            rc_visited = set(rc_seeds)
+            rc_queue: deque[int] = deque(rc_seeds)
+            while rc_queue:
+                cur = rc_queue.popleft()
+                for nb in undirected.get(cur, ()):
+                    if nb not in rc_visited:
+                        rc_visited.add(nb)
+                        rc_queue.append(nb)
+            rc_by_npc[npc_id] = rc_visited
+        if gcg_seeds:
+            directed: dict[int, set[int]] = defaultdict(set)
+            for link in links:
+                for nxt in link.next_talks:
+                    if nxt in group_talk_ids and nxt != link.talk_id:
+                        directed[link.talk_id].add(nxt)
+            gcg_visited = set(gcg_seeds)
+            gcg_queue: deque[int] = deque(gcg_seeds)
+            while gcg_queue:
+                cur = gcg_queue.popleft()
+                for nb in directed.get(cur, ()):
+                    if nb not in gcg_visited:
+                        gcg_visited.add(nb)
+                        gcg_queue.append(nb)
+            gcg_by_npc[npc_id] = gcg_visited
+    return rc_by_npc, gcg_by_npc
+
+
+def _select_primary_npc_id(
+    nodes: Sequence[dm.RawDialogNode],
+    active_node_ids: AbstractSet[int] | None,
+    npc_links: Mapping[int, dm.RawTalkLink],
+    npcs: Mapping[int, dm.RawNpc],
+) -> tuple[int, list[int]]:
+    candidates = list(npc_links)
+    non_paimon = [nid for nid in candidates if nid != PAIMON_NPC_ID]
+    pool = non_paimon or candidates
+    if len(pool) == 1:
+        return pool[0], pool
+    pool_str_to_id = {str(nid): nid for nid in pool}
+    speak_counts: Counter[int] = Counter()
+    for node in nodes:
+        if active_node_ids is not None and node.id not in active_node_ids:
+            continue
+        if (
+            node.talk_role_type == spk.TALK_ROLE_NPC
+            and node.talk_role_id is not None
+            and (matched_id := pool_str_to_id.get(node.talk_role_id.strip())) is not None
+        ):
+            speak_counts[matched_id] += 1
+
+    def meta_pos(nid: int) -> int:
+        meta_ids = [x for x in npc_links[nid].npc_ids if x != PAIMON_NPC_ID]
+        try:
+            return meta_ids.index(nid)
+        except ValueError:
+            return _MISSING_SORT_INT
+
+    primary = min(
+        pool,
+        key=lambda nid: (
+            -speak_counts.get(nid, 0),
+            meta_pos(nid),
+            0 if npcs[nid].is_daily else 1,
+            nid,
+        ),
+    )
+    return primary, pool
+
+
+def _extract_npc_quest_link(
+    link: dm.RawTalkLink,
+    subquest_to_quest: Mapping[int, int],
+    valid_quests: AbstractSet[int],
+) -> tuple[int, ct.ConversationOriginKind, int | None, bool] | None:
+    s2: list[tuple[int, int]] = []
+    s3: list[tuple[int, int]] = []
+    if (link.begin_cond_comb or "").strip() != "LOGIC_NOT":
+        for cond in link.begin_conds:
+            if cond.type != QUEST_COND_STATE_EQUAL or len(cond.param) < 2:
+                continue
+            raw_id = cond.param[0].strip()
+            raw_state = cond.param[1].strip()
+            if (
+                raw_state not in (QUEST_STATE_UNFINISHED, QUEST_STATE_FINISHED)
+                or not raw_id
+                or not raw_id.isascii()
+                or not raw_id.isdigit()
+            ):
+                continue
+            id0 = int(raw_id)
+            qid = subquest_to_quest.get(id0, id0)
+            if qid not in valid_quests:
+                continue
+            if raw_state == QUEST_STATE_UNFINISHED:
+                s2.append((id0, qid))
+            else:
+                s3.append((id0, qid))
+
+    if s2:
+        id0, qid = min(s2)
+        explicit_sub = id0 if subquest_to_quest.get(id0) == qid else None
+        return qid, "quest_optional", explicit_sub, False
+
+    if link.perform_cfg and (match := _QUEST_PERFORM_CFG_RE.search(link.perform_cfg)) is not None:
+        perf_qid = int(match.group(1))
+        if perf_qid in valid_quests:
+            return perf_qid, "quest_optional", None, False
+
+    if s3:
+        id0, qid = max(s3, key=lambda pair: (pair[1], pair[0]))
+        explicit_sub = id0 if subquest_to_quest.get(id0) == qid else None
+        return qid, "quest_followup", explicit_sub, explicit_sub is not None
+
+    return None
+
+
+def _build_subquest_to_quest(raw: dm.RawDialogueSnapshot) -> dict[int, int]:
+    sub_to_quest: dict[int, int] = {}
+    for quest_id in sorted(raw.quest_binoutputs):
+        if quest_id not in raw.quests:
+            continue
+        for sub in raw.quest_binoutputs[quest_id].subquests:
+            sub_to_quest.setdefault(sub.sub_id, quest_id)
+    return sub_to_quest
+
+
+def _build_homeworld_event_suites(raw: dm.RawDialogueSnapshot) -> dict[int, int]:
+    suite_by_talk: dict[int, int] = {}
+    for event in raw.homeworld_events:
+        if event.talk_id is not None and event.furniture_suit_id > 0:
+            suite_by_talk.setdefault(event.talk_id, event.furniture_suit_id)
+    return suite_by_talk
+
+
+def _tubby_content_sig(
+    nodes: Sequence[dm.RawDialogNode],
+    active_ids: AbstractSet[int],
+) -> _TubbyContentSig:
+    return tuple(
+        (node.content_hash, node.talk_role_type, node.talk_role_id, node.role_name_hash)
+        for node in nodes
+        if node.id in active_ids
+    )
+
+
+def _route_npc_entity_collection(
+    npc_id: int,
+    raw: dm.RawDialogueSnapshot,
+) -> tuple[str, int | None]:
+    if npc_id in raw.homeworld_npcs:
+        return f"homeworld:{npc_id}", None
+    npc = raw.npcs[npc_id]
+    if npc.invisiable:
+        return interactable_npc_collection_id(npc), npc_id
+    return f"npc:{npc_id}", None
 
 
 @dataclass(slots=True)
@@ -49,12 +351,15 @@ class _LinkRef:
     target_kind: _LinkTargetKind
     target_id: int
     init_dialog: int | None = None
+    begin_conds: tuple[dm.RawBeginCond, ...] = ()
+    begin_cond_comb: str | None = None
+    next_talks: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
 class CanonicalConversation:
     conv_key: str
-    source_kind: ConversationSourceKind
+    source_kind: ct.ConversationSourceKind
     talk_id: int | None
     talk_type: str | None
     source_paths: list[str]
@@ -62,11 +367,24 @@ class CanonicalConversation:
     nonempty_node_ids: frozenset[int]
     reminders: tuple[dm.RawReminder, ...] = ()
     coop_sub_id: int | None = None
+    talk_lane: _TalkLane = "standard"
     links: list[_LinkRef] = field(default_factory=list)
     quest_links_by_quest: dict[int, list[dm.RawQuestTalkLink]] = field(default_factory=dict)
     finish_subs_by_quest: dict[int, set[int]] = field(default_factory=dict)
     codex_sub_by_quest: dict[int, int] = field(default_factory=dict)
     codex_pos_by_quest: dict[int, tuple[int, int]] = field(default_factory=dict)
+    owner_collection_id: str = ""
+    owner_link_source: str = ""
+    origin_kind: ct.ConversationOriginKind | None = None
+    has_dialog_chains: bool = False
+    explicit_sub_id: int | None = None
+    is_post_subquest_hint: bool = False
+    gift_suite_id: int | None = None
+    interactable_npc_id: int | None = None
+    owner_begin_conds: tuple[dm.RawBeginCond, ...] = ()
+    owner_begin_cond_comb: str | None = None
+    owner_next_talks: tuple[int, ...] = ()
+    secondary_activity_ids: tuple[int, ...] = ()
     unassociated_collection_id: str = ""
     default_init_dialog: int | None = None
 
@@ -202,7 +520,9 @@ def _apply_codex_links(
         return
     convs_by_node_id: dict[int, list[CanonicalConversation]] = defaultdict(list)
     for conv in conv_by_key.values():
-        if conv.source_kind in ("talk", "quest_dialog"):
+        if conv.source_kind == "quest_dialog" or (
+            conv.source_kind == "talk" and conv.talk_lane == "standard"
+        ):
             for node_id in conv.nonempty_node_ids:
                 convs_by_node_id[node_id].append(conv)
     gd_by_id = {node.id: node for node in raw.global_dialog_nodes if is_valid(node.content_hash)}
@@ -392,20 +712,9 @@ def _apply_codex_links(
                 )
 
 
-def _finalize_links(
-    all_convs: Sequence[CanonicalConversation], *, for_baseline: bool = False
-) -> None:
+def _finalize_p12_links(all_convs: Sequence[CanonicalConversation]) -> None:
     for conv in all_convs:
-        if not conv.links:
-            if not for_baseline:
-                talk_type = conv.talk_type
-                bucket = (
-                    talk_type
-                    if (talk_type and talk_type in dm.TALK_TYPE_SORT_ORDER and talk_type != "OTHER")
-                    else "OTHER"
-                )
-                conv.unassociated_collection_id = f"talk_type:{bucket}"
-                conv.default_init_dialog = None
+        if conv.owner_collection_id or not conv.links:
             continue
 
         active = (
@@ -414,9 +723,6 @@ def _finalize_links(
             or [ref for ref in conv.links if ref.priority == _PRIO_TALK_EXCEL]
             or conv.links
         )
-        if for_baseline:
-            conv.links = active
-            continue
 
         best: dict[tuple[_LinkTargetKind, int], _LinkRef] = {}
         for ref in active:
@@ -430,23 +736,47 @@ def _finalize_links(
             merged_init = (
                 winner.init_dialog if winner.init_dialog is not None else loser.init_dialog
             )
+            merged_conds = winner.begin_conds or loser.begin_conds
+            merged_comb = (
+                winner.begin_cond_comb
+                if winner.begin_conds
+                else (loser.begin_cond_comb if loser.begin_conds else winner.begin_cond_comb)
+            )
+            merged_next = winner.next_talks or loser.next_talks
             best[target_key] = _LinkRef(
                 winner.priority,
                 winner.link_source,
                 winner.target_kind,
                 winner.target_id,
                 merged_init,
+                merged_conds,
+                merged_comb,
+                merged_next,
             )
 
         deduped = sorted(
             best.values(),
             key=lambda ref: (_TARGET_RANK[ref.target_kind], ref.priority, ref.target_id),
         )
-        conv.links = deduped
+        winner = deduped[0]
+        if winner.target_kind == "quest":
+            conv.owner_collection_id = f"quest:{winner.target_id}"
+            secondary_acts = sorted(
+                {ref.target_id for ref in conv.links if ref.target_kind == "activity"}
+            )
+            if secondary_acts:
+                conv.secondary_activity_ids = tuple(secondary_acts)
+        elif winner.target_kind == "activity":
+            conv.owner_collection_id = f"activity_talk:{winner.target_id}"
+        else:
+            conv.owner_collection_id = f"anecdote:{winner.target_id}"
+        conv.owner_link_source = winner.link_source
+        conv.links = [winner]
+        conv.default_init_dialog = winner.init_dialog
+        conv.owner_begin_conds = winner.begin_conds
+        conv.owner_begin_cond_comb = winner.begin_cond_comb
+        conv.owner_next_talks = winner.next_talks
         conv.unassociated_collection_id = ""
-        conv.default_init_dialog = next(
-            (ref.init_dialog for ref in deduped if ref.init_dialog is not None), None
-        )
 
 
 def _nonempty_and_raw(
@@ -469,11 +799,22 @@ def deduplicate_and_link_conversations(
     is_valid = _make_hash_checker(has_text_key, valid_text_hashes)
 
     conv_by_key: dict[str, CanonicalConversation] = {}
-    convs_by_talk_id: dict[int, list[CanonicalConversation]] = defaultdict(list)
-    ordinary_by_sig: dict[tuple[int, frozenset[int]], CanonicalConversation] = {}
+    standard_convs_by_talk_id: dict[int, list[CanonicalConversation]] = defaultdict(list)
+    free_group_convs: list[CanonicalConversation] = []
+    npc_other_convs: list[CanonicalConversation] = []
+    ordinary_by_sig: dict[tuple[int, _TalkLane, frozenset[int]], CanonicalConversation] = {}
+    talk_key_counts: Counter[int] = Counter()
     quest_node_sets: set[frozenset[int]] = set()
+    quest_node_sets_by_talk_id: dict[int, list[frozenset[int]]] = defaultdict(list)
 
-    for talk in sorted(raw.ordinary_talks, key=operator.attrgetter("talk_id", "source_path")):
+    sorted_ordinary = sorted(raw.ordinary_talks, key=operator.attrgetter("talk_id", "source_path"))
+    deferred_isolated: list[tuple[dm.RawTalk, _TalkLane]] = []
+
+    for talk in sorted_ordinary:
+        lane = _talk_lane_of(talk.source_path)
+        if lane != "standard":
+            deferred_isolated.append((talk, lane))
+            continue
         if (
             not talk.dialog_list
             or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid)) is None
@@ -482,13 +823,16 @@ def deduplicate_and_link_conversations(
         nonempty, raw_node_ids = extracted
         if talk.source_path.startswith("BinOutput/Talk/Quest/"):
             quest_node_sets.add(raw_node_ids)
-        signature = (talk.talk_id, raw_node_ids)
+            quest_node_sets_by_talk_id[talk.talk_id].append(raw_node_ids)
+        signature = (talk.talk_id, lane, raw_node_ids)
         if (existing := ordinary_by_sig.get(signature)) is not None:
             existing.source_paths.append(talk.source_path)
             if existing.talk_type is None and talk.talk_type is not None:
                 existing.talk_type = talk.talk_type
             continue
-        conv_key = f"talk:{talk.talk_id}:{min(raw_node_ids)}:{len(convs_by_talk_id[talk.talk_id])}"
+        idx = talk_key_counts[talk.talk_id]
+        talk_key_counts[talk.talk_id] = idx + 1
+        conv_key = f"talk:{talk.talk_id}:{min(raw_node_ids)}:{idx}"
         conv = CanonicalConversation(
             conv_key,
             "talk",
@@ -497,9 +841,78 @@ def deduplicate_and_link_conversations(
             [talk.source_path],
             talk.dialog_list,
             nonempty,
+            talk_lane="standard",
         )
         ordinary_by_sig[signature] = conv_by_key[conv_key] = conv
-        convs_by_talk_id[talk.talk_id].append(conv)
+        standard_convs_by_talk_id[talk.talk_id].append(conv)
+
+    for talk, lane in deferred_isolated:
+        if (
+            not talk.dialog_list
+            or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid)) is None
+        ):
+            continue
+        nonempty, raw_node_ids = extracted
+        if lane == "free_group" and any(
+            raw_node_ids <= q_nodes for q_nodes in quest_node_sets_by_talk_id.get(talk.talk_id, ())
+        ):
+            continue
+        signature = (talk.talk_id, lane, raw_node_ids)
+        if (existing := ordinary_by_sig.get(signature)) is not None:
+            existing.source_paths.append(talk.source_path)
+            if existing.talk_type is None and talk.talk_type is not None:
+                existing.talk_type = talk.talk_type
+            continue
+        idx = talk_key_counts[talk.talk_id]
+        talk_key_counts[talk.talk_id] = idx + 1
+        conv_key = f"talk:{talk.talk_id}:{min(raw_node_ids)}:{idx}"
+        conv = CanonicalConversation(
+            conv_key,
+            "talk",
+            talk.talk_id,
+            talk.talk_type,
+            [talk.source_path],
+            talk.dialog_list,
+            nonempty,
+            talk_lane=lane,
+        )
+        ordinary_by_sig[signature] = conv_by_key[conv_key] = conv
+        if lane == "free_group":
+            free_group_convs.append(conv)
+        else:
+            npc_other_convs.append(conv)
+
+    subquest_to_quest = _build_subquest_to_quest(raw)
+    homeworld_event_suites = _build_homeworld_event_suites(raw)
+
+    for conv in free_group_convs:
+        conv.has_dialog_chains = any(bool(node.next_dialogs) for node in conv.nodes)
+        conv.origin_kind = "narrator"
+        if (
+            conv.talk_id is not None
+            and conv.talk_id >= 1000
+            and (qid := subquest_to_quest.get(conv.talk_id)) is not None
+        ):
+            conv.owner_collection_id = f"quest:{qid}"
+            conv.owner_link_source = "free_group"
+            conv.explicit_sub_id = conv.talk_id
+        else:
+            conv.owner_collection_id = "talk_type:NARRATOR"
+            conv.owner_link_source = "unassociated"
+            conv.unassociated_collection_id = "talk_type:NARRATOR"
+
+    for conv in npc_other_convs:
+        npc_id = conv.talk_id
+        if npc_id is not None and npc_id in raw.npcs:
+            cid, interactable_npc_id = _route_npc_entity_collection(npc_id, raw)
+            conv.owner_collection_id = cid
+            conv.owner_link_source = "npc_other"
+            conv.origin_kind = "npc_other"
+            conv.interactable_npc_id = interactable_npc_id
+        else:
+            conv.owner_collection_id = "talk_type:OTHER"
+            conv.owner_link_source = "unassociated"
+            conv.unassociated_collection_id = "talk_type:OTHER"
 
     seen_coop: set[tuple[int, frozenset[int]]] = set()
     for talk in sorted(
@@ -532,7 +945,7 @@ def deduplicate_and_link_conversations(
             conv.links.append(_LinkRef(_PRIO_QUEST_TALK, "coop", "quest", quest_id))
         else:
             logger.warning(
-                "Coop talk %d (%s) references missing quest %d; routing to talk_type:COOP",
+                "Coop talk %d (%s) references missing quest %d; routing to talk_type:OTHER",
                 talk.talk_id,
                 talk.source_path,
                 quest_id,
@@ -568,7 +981,9 @@ def deduplicate_and_link_conversations(
 
         for quest_link in quest_binoutput.talks:
             if (
-                conv := _resolve_talk_candidate(convs_by_talk_id, quest_link.talk_id, "quest")
+                conv := _resolve_talk_candidate(
+                    standard_convs_by_talk_id, quest_link.talk_id, "quest"
+                )
             ) is None:
                 continue
             if not for_baseline:
@@ -582,7 +997,9 @@ def deduplicate_and_link_conversations(
                 if finish_cond.type != QUEST_CONTENT_COMPLETE_TALK or not finish_cond.param:
                     continue
                 if (
-                    conv := _resolve_talk_candidate(convs_by_talk_id, finish_cond.param[0], "quest")
+                    conv := _resolve_talk_candidate(
+                        standard_convs_by_talk_id, finish_cond.param[0], "quest"
+                    )
                 ) is None:
                     continue
                 if not for_baseline:
@@ -597,10 +1014,21 @@ def deduplicate_and_link_conversations(
         target_kind: _LinkTargetKind,
         targets: Sequence[int],
     ) -> None:
-        if (conv := _resolve_talk_candidate(convs_by_talk_id, talk_link.talk_id, context)) is None:
+        if (
+            conv := _resolve_talk_candidate(standard_convs_by_talk_id, talk_link.talk_id, context)
+        ) is None:
             return
         conv.links.extend(
-            _LinkRef(priority, link_source, target_kind, target_id, talk_link.init_dialog)
+            _LinkRef(
+                priority,
+                link_source,
+                target_kind,
+                target_id,
+                talk_link.init_dialog,
+                talk_link.begin_conds,
+                talk_link.begin_cond_comb,
+                talk_link.next_talks,
+            )
             for target_id in targets
         )
 
@@ -626,30 +1054,270 @@ def deduplicate_and_link_conversations(
                 "activity",
                 (talk_link.target_id,),
             )
+    for talk_link in raw.scenery_group_links:
+        if (
+            talk_link.target_id is not None
+            and (act_id := scenery_to_activity_id(talk_link.target_id, raw)) is not None
+        ):
+            link_talk(talk_link, "scenery", _PRIO_GROUP, "scenery_group", "activity", (act_id,))
     for talk_link in raw.gadget_group_links:
         if talk_link.target_id is not None and talk_link.target_id in raw.quests:
             link_talk(
                 talk_link, "gadget", _PRIO_GROUP, "gadget_group", "quest", (talk_link.target_id,)
             )
     for talk_link in raw.talk_excel_links:
-        if talk_link.target_id is None:
-            continue
-        is_activity = talk_link.load_type == "TALK_ACTIVITY"
-        if talk_link.target_id in (raw.activities if is_activity else raw.quests):
-            context: str = "activity" if is_activity else "quest"
-            target_kind: _LinkTargetKind = "activity" if is_activity else "quest"
+        if talk_link.load_type == "TALK_ACTIVITY":
+            if talk_link.target_id is not None and talk_link.target_id in raw.activities:
+                link_talk(
+                    talk_link,
+                    "activity",
+                    _PRIO_TALK_EXCEL,
+                    "talk_excel",
+                    "activity",
+                    (talk_link.target_id,),
+                )
+        elif talk_link.load_type == "TALK_STORYBOARD":
+            if valid_anecs := [aid for aid in talk_link.anecdote_cond_ids if aid in raw.anecdotes]:
+                link_talk(
+                    talk_link,
+                    "anecdote",
+                    _PRIO_TALK_EXCEL,
+                    "talk_excel",
+                    "anecdote",
+                    valid_anecs,
+                )
+        elif talk_link.target_id is not None and talk_link.target_id in raw.quests:
             link_talk(
                 talk_link,
-                context,
+                "quest",
                 _PRIO_TALK_EXCEL,
                 "talk_excel",
-                target_kind,
+                "quest",
                 (talk_link.target_id,),
             )
 
     _apply_codex_links(raw, conv_by_key, is_valid, for_baseline=for_baseline)
+    _finalize_p12_links(list(conv_by_key.values()))
+
+    for talk_link in raw.furniture_group_links:
+        furn_id = talk_link.target_id
+        if furn_id is None or furn_id not in raw.homeworld_furniture:
+            continue
+        conv = _resolve_talk_candidate(standard_convs_by_talk_id, talk_link.talk_id, "furniture")
+        if conv is None or conv.owner_collection_id:
+            continue
+        conv.owner_collection_id = f"homeworld:furniture:{furn_id}"
+        conv.owner_link_source = "furniture_group"
+        conv.default_init_dialog = talk_link.init_dialog
+        conv.owner_begin_conds = talk_link.begin_conds
+        conv.owner_begin_cond_comb = talk_link.begin_cond_comb
+        conv.owner_next_talks = talk_link.next_talks
+
+    dropped_conv_keys: set[str] = set()
+    tubby_candidates: dict[str, tuple[CanonicalConversation, dm.RawTalkLink]] = {}
+    chubby_links: list[dm.RawTalkLink] = []
+    other_gadget_links: list[dm.RawTalkLink] = []
+    for talk_link in raw.gadget_group_links:
+        if talk_link.group_id == TEAPOT_GROUP_ID:
+            if talk_link.config_id in TUBBY_CONFIG_IDS:
+                conv = _resolve_talk_candidate(
+                    standard_convs_by_talk_id, talk_link.talk_id, "gadget"
+                )
+                if conv is not None and not conv.owner_collection_id:
+                    prev_pair = tubby_candidates.get(conv.conv_key)
+                    if prev_pair is None or (
+                        (talk_link.config_id or _MISSING_SORT_INT, talk_link.talk_id)
+                        < (prev_pair[1].config_id or _MISSING_SORT_INT, prev_pair[1].talk_id)
+                    ):
+                        tubby_candidates[conv.conv_key] = (conv, talk_link)
+            elif talk_link.config_id == CHUBBY_CONFIG_ID:
+                chubby_links.append(talk_link)
+        elif talk_link.target_id is None or talk_link.target_id not in raw.quests:
+            other_gadget_links.append(talk_link)
+
+    if tubby_candidates:
+        by_sig: dict[_TubbyContentSig, list[tuple[CanonicalConversation, dm.RawTalkLink]]] = (
+            defaultdict(list)
+        )
+        for conv, talk_link in tubby_candidates.values():
+            by_sig[_tubby_content_sig(conv.nodes, conv.nonempty_node_ids)].append((conv, talk_link))
+        tubby_remap: dict[int, int] = {}
+        tubby_winners: list[tuple[CanonicalConversation, dm.RawTalkLink, list[dm.RawTalkLink]]] = []
+        for group in by_sig.values():
+            group.sort(
+                key=lambda item: (
+                    item[0].talk_id if item[0].talk_id is not None else _MISSING_SORT_INT,
+                    item[0].conv_key,
+                )
+            )
+            winner_conv, winner_link = group[0]
+            group_links = [winner_link]
+            for dup_conv, dup_link in group[1:]:
+                dropped_conv_keys.add(dup_conv.conv_key)
+                group_links.append(dup_link)
+                if dup_conv.talk_id is not None and winner_conv.talk_id is not None:
+                    tubby_remap[dup_conv.talk_id] = winner_conv.talk_id
+            tubby_winners.append((winner_conv, winner_link, group_links))
+        for winner_conv, winner_link, group_links in tubby_winners:
+            remapped_next: list[int] = []
+            seen_next: set[int] = set()
+            for grp_link in group_links:
+                for nxt in grp_link.next_talks:
+                    mapped = tubby_remap.get(nxt, nxt)
+                    if mapped != winner_conv.talk_id and mapped not in seen_next:
+                        seen_next.add(mapped)
+                        remapped_next.append(mapped)
+            winner_conv.owner_collection_id = "homeworld:spirit:tubby"
+            winner_conv.owner_link_source = "gadget_group"
+            winner_conv.default_init_dialog = winner_link.init_dialog
+            winner_conv.owner_begin_conds = winner_link.begin_conds
+            winner_conv.owner_begin_cond_comb = winner_link.begin_cond_comb
+            winner_conv.owner_next_talks = tuple(remapped_next)
+
+    for talk_link in sorted(chubby_links, key=operator.attrgetter("talk_id")):
+        conv = _resolve_talk_candidate(standard_convs_by_talk_id, talk_link.talk_id, "gadget")
+        if conv is None or conv.owner_collection_id or conv.conv_key in dropped_conv_keys:
+            continue
+        conv.owner_collection_id = "homeworld:spirit:chubby"
+        conv.owner_link_source = "gadget_group"
+        conv.default_init_dialog = talk_link.init_dialog
+        conv.owner_begin_conds = talk_link.begin_conds
+        conv.owner_begin_cond_comb = talk_link.begin_cond_comb
+        conv.owner_next_talks = talk_link.next_talks
+
+    rc_by_npc, gcg_by_npc = _compute_npc_group_mode_closures(raw.npc_group_links, raw.npcs.keys())
+    npc_links_by_conv: dict[str, dict[int, dm.RawTalkLink]] = defaultdict(dict)
+    for talk_link in raw.npc_group_links:
+        npc_id = talk_link.target_id
+        if npc_id is None or npc_id not in raw.npcs:
+            continue
+        conv = _resolve_talk_candidate(standard_convs_by_talk_id, talk_link.talk_id, "npc")
+        if conv is None or conv.owner_collection_id or conv.conv_key in dropped_conv_keys:
+            continue
+        npc_links_by_conv[conv.conv_key].setdefault(npc_id, talk_link)
+
+    deferred_npc_convs: list[tuple[CanonicalConversation, int, dm.RawTalkLink]] = []
+    for conv_key, npc_links in npc_links_by_conv.items():
+        conv = conv_by_key[conv_key]
+        primary_npc_id, pool = _select_primary_npc_id(
+            conv.nodes, conv.nonempty_node_ids, npc_links, raw.npcs
+        )
+        primary_link = npc_links[primary_npc_id]
+        if primary_npc_id in raw.homeworld_npcs:
+            conv.owner_collection_id = f"homeworld:{primary_npc_id}"
+            conv.owner_link_source = "npc_group"
+            conv.default_init_dialog = primary_link.init_dialog
+            conv.owner_begin_conds = primary_link.begin_conds
+            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
+            conv.owner_next_talks = primary_link.next_talks
+            if (
+                conv.talk_id is not None
+                and (suite_id := homeworld_event_suites.get(conv.talk_id)) is not None
+            ):
+                conv.origin_kind = "gift_set"
+                conv.gift_suite_id = suite_id
+            continue
+        if conv.talk_id is not None and conv.talk_id in rc_by_npc.get(primary_npc_id, ()):
+            conv.owner_collection_id = f"role_combat:{primary_npc_id}"
+            conv.owner_link_source = "npc_group"
+            conv.default_init_dialog = primary_link.init_dialog
+            conv.owner_begin_conds = primary_link.begin_conds
+            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
+            conv.owner_next_talks = primary_link.next_talks
+            continue
+        if conv.talk_id is not None and conv.talk_id in gcg_by_npc.get(primary_npc_id, ()):
+            conv.owner_collection_id = f"gcg:{primary_npc_id}"
+            conv.owner_link_source = "npc_group"
+            conv.default_init_dialog = primary_link.init_dialog
+            conv.owner_begin_conds = primary_link.begin_conds
+            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
+            conv.owner_next_talks = primary_link.next_talks
+            continue
+        if (
+            all(not raw.npcs[nid].is_daily for nid in pool)
+            and (
+                quest_match := _extract_npc_quest_link(
+                    primary_link, subquest_to_quest, raw.quests.keys()
+                )
+            )
+            is not None
+        ):
+            target_qid, origin_kind, explicit_sub_id, is_post_hint = quest_match
+            conv.owner_collection_id = f"quest:{target_qid}"
+            conv.owner_link_source = "npc_group"
+            conv.origin_kind = origin_kind
+            conv.explicit_sub_id = explicit_sub_id
+            conv.is_post_subquest_hint = is_post_hint
+            conv.default_init_dialog = primary_link.init_dialog
+            conv.owner_begin_conds = primary_link.begin_conds
+            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
+            conv.owner_next_talks = primary_link.next_talks
+            continue
+        deferred_npc_convs.append((conv, primary_npc_id, primary_link))
+
+    for talk_link in sorted(raw.blossom_group_links, key=operator.attrgetter("talk_id")):
+        conv = _resolve_talk_candidate(standard_convs_by_talk_id, talk_link.talk_id, "blossom")
+        if conv is None or conv.owner_collection_id or conv.conv_key in dropped_conv_keys:
+            continue
+        valid_npcs = [nid for nid in talk_link.npc_ids if nid in raw.npcs]
+        non_paimon = [nid for nid in valid_npcs if nid != PAIMON_NPC_ID]
+        chosen_pool = non_paimon or valid_npcs
+        if not chosen_pool:
+            continue
+        cid, interactable_npc_id = _route_npc_entity_collection(chosen_pool[0], raw)
+        conv.owner_collection_id = cid
+        conv.owner_link_source = "blossom_group"
+        conv.origin_kind = "blossom"
+        conv.interactable_npc_id = interactable_npc_id
+        conv.default_init_dialog = talk_link.init_dialog
+        conv.owner_begin_conds = talk_link.begin_conds
+        conv.owner_begin_cond_comb = talk_link.begin_cond_comb
+        conv.owner_next_talks = talk_link.next_talks
+
+    for talk_link in sorted(
+        other_gadget_links,
+        key=lambda item: (
+            item.talk_id,
+            item.group_id if item.group_id is not None else _MISSING_SORT_INT,
+            item.config_id if item.config_id is not None else _MISSING_SORT_INT,
+        ),
+    ):
+        conv = _resolve_talk_candidate(standard_convs_by_talk_id, talk_link.talk_id, "gadget")
+        if conv is None or conv.owner_collection_id or conv.conv_key in dropped_conv_keys:
+            continue
+        conv.owner_collection_id = interactable_gadget_collection_id(talk_link.group_id)
+        conv.owner_link_source = "gadget_group"
+        conv.default_init_dialog = talk_link.init_dialog
+        conv.owner_begin_conds = talk_link.begin_conds
+        conv.owner_begin_cond_comb = talk_link.begin_cond_comb
+        conv.owner_next_talks = talk_link.next_talks
+
+    for conv, primary_npc_id, primary_link in deferred_npc_convs:
+        if conv.owner_collection_id:
+            continue
+        npc = raw.npcs[primary_npc_id]
+        if npc.invisiable:
+            conv.owner_collection_id = interactable_npc_collection_id(npc)
+            conv.interactable_npc_id = primary_npc_id
+        else:
+            conv.owner_collection_id = f"npc:{primary_npc_id}"
+        conv.owner_link_source = "npc_group"
+        conv.default_init_dialog = primary_link.init_dialog
+        conv.owner_begin_conds = primary_link.begin_conds
+        conv.owner_begin_cond_comb = primary_link.begin_cond_comb
+        conv.owner_next_talks = primary_link.next_talks
+
+    if dropped_conv_keys:
+        for dropped_key in dropped_conv_keys:
+            conv_by_key.pop(dropped_key, None)
+
     all_convs = list(conv_by_key.values())
-    _finalize_links(all_convs, for_baseline=for_baseline)
+    for conv in all_convs:
+        if not conv.owner_collection_id:
+            conv.owner_collection_id = "talk_type:OTHER"
+            conv.owner_link_source = "unassociated"
+            conv.unassociated_collection_id = "talk_type:OTHER"
+            conv.default_init_dialog = None
     return all_convs, conv_by_key
 
 
@@ -670,15 +1338,16 @@ def build_dialogue_baseline(
     activity_ids: set[int] = set()
 
     for conv in all_convs:
-        for ref in conv.links:
-            if ref.target_kind == "quest":
-                bounded.add(f"quest:{ref.target_id}")
-            elif ref.target_kind == "activity":
-                bounded.add(f"activity_talk:{ref.target_id}")
-                if ref.target_id in raw.activities:
-                    activity_ids.add(ref.target_id)
-            else:
-                bounded.add(f"{ref.target_kind}:{ref.target_id}")
+        prefix, _, rest = conv.owner_collection_id.partition(":")
+        if prefix in ct.BOUNDED_COLLECTION_KINDS:
+            bounded.add(conv.owner_collection_id)
+            if prefix == "activity_talk" and rest.isascii() and rest.isdigit():
+                act_id = int(rest)
+                if act_id in raw.activities:
+                    activity_ids.add(act_id)
+        for sec_act_id in conv.secondary_activity_ids:
+            if sec_act_id in raw.activities:
+                activity_ids.add(sec_act_id)
         line_keys.update((conv.source_kind, node_id) for node_id in conv.nonempty_node_ids)
         if conv.source_kind == "reminder":
             for rem in conv.reminders:
@@ -787,12 +1456,28 @@ def _merge_talk_links(
     rel_links: Sequence[dm.RawTalkLink], beta_links: Sequence[dm.RawTalkLink]
 ) -> tuple[dm.RawTalkLink, ...]:
     merged = list(rel_links)
-    seen = {(link.talk_id, link.load_type, link.target_id) for link in rel_links}
+    seen = {
+        (link.talk_id, link.load_type, link.target_id, link.group_id, link.config_id)
+        for link in rel_links
+    }
     for link in beta_links:
-        key = (link.talk_id, link.load_type, link.target_id)
+        key = (link.talk_id, link.load_type, link.target_id, link.group_id, link.config_id)
         if key not in seen:
             seen.add(key)
             merged.append(link)
+    return tuple(merged)
+
+
+def _merge_homeworld_events(
+    rel_events: Sequence[dm.RawHomeWorldEvent],
+    beta_events: Sequence[dm.RawHomeWorldEvent],
+) -> tuple[dm.RawHomeWorldEvent, ...]:
+    merged = list(rel_events)
+    seen = {event.event_id for event in rel_events}
+    for event in beta_events:
+        if event.event_id not in seen:
+            seen.add(event.event_id)
+            merged.append(event)
     return tuple(merged)
 
 
@@ -930,6 +1615,16 @@ def merge_rel_and_beta_raw_dialogue(
     merged_raw = dm.RawDialogueSnapshot(
         version=beta_raw.version,
         npcs=_merge_dict(rel_raw.npcs, beta_raw.npcs),
+        avatars=_merge_dict(rel_raw.avatars, beta_raw.avatars),
+        homeworld_npcs=_merge_dict(rel_raw.homeworld_npcs, beta_raw.homeworld_npcs),
+        homeworld_events=_merge_homeworld_events(
+            rel_raw.homeworld_events, beta_raw.homeworld_events
+        ),
+        furniture_suites=_merge_dict(rel_raw.furniture_suites, beta_raw.furniture_suites),
+        homeworld_furniture=_merge_dict(rel_raw.homeworld_furniture, beta_raw.homeworld_furniture),
+        quest_primary_scenery=_merge_dict(
+            rel_raw.quest_primary_scenery, beta_raw.quest_primary_scenery
+        ),
         gadgets=_merge_dict(rel_raw.gadgets, beta_raw.gadgets),
         quests=_merge_dict(rel_raw.quests, beta_raw.quests),
         chapters=_merge_dict(rel_raw.chapters, beta_raw.chapters),
@@ -953,6 +1648,16 @@ def merge_rel_and_beta_raw_dialogue(
         storyboard_group_links=_merge_talk_links(
             rel_raw.storyboard_group_links, beta_raw.storyboard_group_links
         ),
+        npc_group_links=_merge_talk_links(rel_raw.npc_group_links, beta_raw.npc_group_links),
+        blossom_group_links=_merge_talk_links(
+            rel_raw.blossom_group_links, beta_raw.blossom_group_links
+        ),
+        furniture_group_links=_merge_talk_links(
+            rel_raw.furniture_group_links, beta_raw.furniture_group_links
+        ),
+        scenery_group_links=_merge_talk_links(
+            rel_raw.scenery_group_links, beta_raw.scenery_group_links
+        ),
         talk_excel_links=_merge_talk_links(rel_raw.talk_excel_links, beta_raw.talk_excel_links),
     )
     return dm.MergedBetaRawDialogue(
@@ -969,10 +1674,11 @@ def merge_rel_and_beta_raw_dialogue(
 
 class RedactedTalkCandidate(msgspec.Struct, kw_only=True, frozen=True):
     collection_id: str
-    source_kind: ConversationSourceKind
+    source_kind: ct.ConversationSourceKind
     talk_id: int | None = None
     init_dialog_id: int | None = None
     coop_sub_id: int | None = None
+    explicit_sub_id: int | None = None
     quest_links: tuple[dm.RawQuestTalkLink, ...] = ()
     finish_sub_ids: tuple[int, ...] = ()
     codex_sub_id: int | None = None
@@ -980,6 +1686,7 @@ class RedactedTalkCandidate(msgspec.Struct, kw_only=True, frozen=True):
     nodes: tuple[dm.RawDialogNode, ...] = ()
     redacted_node_ids: frozenset[int] = frozenset()
     reminders: tuple[dm.RawReminder, ...] = ()
+    metadata_speaker_pairs: tuple[tuple[str, str], ...] = ()
 
 
 class RedactedBetaAnalysis(msgspec.Struct, kw_only=True, frozen=True):
@@ -989,6 +1696,7 @@ class RedactedBetaAnalysis(msgspec.Struct, kw_only=True, frozen=True):
     withheld_anecdote_ids: frozenset[int]
     redacted_anecdote_ids: frozenset[int]
     redacted_activity_ids: frozenset[int]
+    redacted_bounded_collections: frozenset[str] = frozenset()
     redacted_talk_type_collections: frozenset[str]
     has_redacted_global_dialog: bool
     has_redacted_reminder: bool
@@ -1004,6 +1712,7 @@ class _RedactedLinkRef:
 
 @dataclass(slots=True)
 class _RedactedTalk:
+    entry_id: int
     talk_id: int
     talk_type: str | None
     source_paths: list[str]
@@ -1011,11 +1720,13 @@ class _RedactedTalk:
     all_missing_ids: frozenset[int]
     beta_missing_ids: frozenset[int]
     has_valid: bool
+    talk_lane: _TalkLane = "standard"
     links: list[_RedactedLinkRef] = field(default_factory=list)
     quest_links_by_quest: dict[int, list[dm.RawQuestTalkLink]] = field(default_factory=dict)
     finish_subs_by_quest: dict[int, set[int]] = field(default_factory=dict)
     codex_sub_by_quest: dict[int, int] = field(default_factory=dict)
     codex_pos_by_quest: dict[int, tuple[int, int]] = field(default_factory=dict)
+    claimed: bool = False
 
 
 def _resolve_redacted_talk_candidate(
@@ -1079,17 +1790,27 @@ def analyze_redacted_beta_dialogue(
     )
     has_beta_quests = bool(full_beta_quest_ids)
 
-    ordinary_by_sig: dict[tuple[int, frozenset[int]], _RedactedTalk] = {}
-    talks_by_id: dict[int, list[_RedactedTalk]] = defaultdict(list)
+    ordinary_by_sig: dict[tuple[int, _TalkLane, frozenset[int]], _RedactedTalk] = {}
+    standard_talks_by_id: dict[int, list[_RedactedTalk]] = defaultdict(list)
     quest_node_sets: set[frozenset[int]] = set()
-    logical_talks: list[_RedactedTalk] = []
+    quest_node_sets_by_talk_id: dict[int, list[frozenset[int]]] = defaultdict(list)
+    standard_talks: list[_RedactedTalk] = []
+    free_group_talks: list[_RedactedTalk] = []
+    npc_other_talks: list[_RedactedTalk] = []
+    deferred_isolated: list[tuple[dm.RawTalk, _TalkLane]] = []
+    next_entry_id = 0
 
     for talk in sorted(raw.ordinary_talks, key=operator.attrgetter("talk_id", "source_path")):
         if not talk.dialog_list:
             continue
+        lane = _talk_lane_of(talk.source_path)
+        if lane != "standard":
+            deferred_isolated.append((talk, lane))
+            continue
         raw_node_ids = frozenset(node.id for node in talk.dialog_list)
         if talk.source_path.startswith("BinOutput/Talk/Quest/"):
             quest_node_sets.add(raw_node_ids)
+            quest_node_sets_by_talk_id[talk.talk_id].append(raw_node_ids)
         all_missing = frozenset(
             node.id
             for node in talk.dialog_list
@@ -1100,7 +1821,7 @@ def analyze_redacted_beta_dialogue(
         beta_missing = frozenset(nid for nid in all_missing if nid in beta_node_ids)
         if not beta_missing and not has_beta_quests:
             continue
-        signature = (talk.talk_id, raw_node_ids)
+        signature = (talk.talk_id, lane, raw_node_ids)
         if (existing := ordinary_by_sig.get(signature)) is not None:
             existing.source_paths.append(talk.source_path)
             if existing.talk_type is None and talk.talk_type is not None:
@@ -1108,6 +1829,7 @@ def analyze_redacted_beta_dialogue(
             continue
         has_valid = any(is_valid(node.content_hash) for node in talk.dialog_list)
         entry = _RedactedTalk(
+            entry_id=next_entry_id,
             talk_id=talk.talk_id,
             talk_type=talk.talk_type,
             source_paths=[talk.source_path],
@@ -1115,10 +1837,56 @@ def analyze_redacted_beta_dialogue(
             all_missing_ids=all_missing,
             beta_missing_ids=beta_missing,
             has_valid=has_valid,
+            talk_lane="standard",
         )
+        next_entry_id += 1
         ordinary_by_sig[signature] = entry
-        talks_by_id[talk.talk_id].append(entry)
-        logical_talks.append(entry)
+        standard_talks_by_id[talk.talk_id].append(entry)
+        standard_talks.append(entry)
+
+    for talk, lane in deferred_isolated:
+        raw_node_ids = frozenset(node.id for node in talk.dialog_list)
+        if lane == "free_group" and any(
+            raw_node_ids <= q_nodes for q_nodes in quest_node_sets_by_talk_id.get(talk.talk_id, ())
+        ):
+            continue
+        all_missing = frozenset(
+            node.id
+            for node in talk.dialog_list
+            if node.content_hash is not None and not is_valid(node.content_hash)
+        )
+        if not all_missing:
+            continue
+        beta_missing = frozenset(nid for nid in all_missing if nid in beta_node_ids)
+        if not beta_missing and not (lane == "free_group" and has_beta_quests):
+            continue
+        signature = (talk.talk_id, lane, raw_node_ids)
+        if (existing := ordinary_by_sig.get(signature)) is not None:
+            existing.source_paths.append(talk.source_path)
+            if existing.talk_type is None and talk.talk_type is not None:
+                existing.talk_type = talk.talk_type
+            continue
+        has_valid = any(is_valid(node.content_hash) for node in talk.dialog_list)
+        entry = _RedactedTalk(
+            entry_id=next_entry_id,
+            talk_id=talk.talk_id,
+            talk_type=talk.talk_type,
+            source_paths=[talk.source_path],
+            nodes=talk.dialog_list,
+            all_missing_ids=all_missing,
+            beta_missing_ids=beta_missing,
+            has_valid=has_valid,
+            talk_lane=lane,
+        )
+        next_entry_id += 1
+        ordinary_by_sig[signature] = entry
+        if lane == "free_group":
+            free_group_talks.append(entry)
+        else:
+            npc_other_talks.append(entry)
+
+    subquest_to_quest = _build_subquest_to_quest(raw)
+    standard_by_entry_id = {entry.entry_id: entry for entry in standard_talks}
 
     anecdotes_by_storyboard: dict[int, list[int]] = defaultdict(list)
     for anecdote_id in sorted(raw.anecdotes):
@@ -1130,7 +1898,9 @@ def analyze_redacted_beta_dialogue(
             continue
         qbin = raw.quest_binoutputs[quest_id]
         for qtalk in qbin.talks:
-            if cand := _resolve_redacted_talk_candidate(talks_by_id, qtalk.talk_id, "quest"):
+            if cand := _resolve_redacted_talk_candidate(
+                standard_talks_by_id, qtalk.talk_id, "quest"
+            ):
                 cand.quest_links_by_quest.setdefault(quest_id, []).append(qtalk)
                 cand.links.append(
                     _RedactedLinkRef(_PRIO_QUEST_TALK, "quest", quest_id, qtalk.init_dialog)
@@ -1140,17 +1910,25 @@ def analyze_redacted_beta_dialogue(
                 if finish_cond.type != QUEST_CONTENT_COMPLETE_TALK or not finish_cond.param:
                     continue
                 if cand := _resolve_redacted_talk_candidate(
-                    talks_by_id, finish_cond.param[0], "quest"
+                    standard_talks_by_id, finish_cond.param[0], "quest"
                 ):
                     cand.finish_subs_by_quest.setdefault(quest_id, set()).add(subquest.sub_id)
                     cand.links.append(_RedactedLinkRef(_PRIO_FINISH_COND, "quest", quest_id))
+
+    activity_group_npcs_by_talk: dict[int, list[int]] = defaultdict(list)
+    activity_group_npcs_by_activity: dict[int, list[int]] = defaultdict(list)
+    scenery_group_npcs_by_talk: dict[int, list[int]] = defaultdict(list)
+    npc_group_npcs_by_talk: dict[int, list[int]] = defaultdict(list)
+    blossom_group_npcs_by_talk: dict[int, list[int]] = defaultdict(list)
 
     for talk_link in raw.storyboard_group_links:
         if (
             talk_link.target_id is not None
             and (anecdote_ids := anecdotes_by_storyboard.get(talk_link.target_id))
             and (
-                cand := _resolve_redacted_talk_candidate(talks_by_id, talk_link.talk_id, "anecdote")
+                cand := _resolve_redacted_talk_candidate(
+                    standard_talks_by_id, talk_link.talk_id, "anecdote"
+                )
             )
         ):
             cand.links.extend(
@@ -1158,11 +1936,17 @@ def analyze_redacted_beta_dialogue(
                 for aid in anecdote_ids
             )
     for talk_link in raw.activity_group_links:
+        if talk_link.npc_ids:
+            activity_group_npcs_by_talk[talk_link.talk_id].extend(talk_link.npc_ids)
+            if talk_link.target_id is not None:
+                activity_group_npcs_by_activity[talk_link.target_id].extend(talk_link.npc_ids)
         if (
             talk_link.target_id is not None
             and talk_link.target_id in raw.activities
             and (
-                cand := _resolve_redacted_talk_candidate(talks_by_id, talk_link.talk_id, "activity")
+                cand := _resolve_redacted_talk_candidate(
+                    standard_talks_by_id, talk_link.talk_id, "activity"
+                )
             )
         ):
             cand.links.append(
@@ -1170,15 +1954,45 @@ def analyze_redacted_beta_dialogue(
                     _PRIO_GROUP, "activity", talk_link.target_id, talk_link.init_dialog
                 )
             )
+    for talk_link in raw.scenery_group_links:
+        act_id = (
+            scenery_to_activity_id(talk_link.target_id, raw)
+            if talk_link.target_id is not None
+            else None
+        )
+        if talk_link.npc_ids:
+            scenery_group_npcs_by_talk[talk_link.talk_id].extend(talk_link.npc_ids)
+            if act_id is not None:
+                activity_group_npcs_by_activity[act_id].extend(talk_link.npc_ids)
+        if act_id is not None and (
+            cand := _resolve_redacted_talk_candidate(
+                standard_talks_by_id, talk_link.talk_id, "scenery"
+            )
+        ):
+            cand.links.append(
+                _RedactedLinkRef(_PRIO_GROUP, "activity", act_id, talk_link.init_dialog)
+            )
     for talk_link in raw.gadget_group_links:
         if (
             talk_link.target_id is not None
             and talk_link.target_id in raw.quests
-            and (cand := _resolve_redacted_talk_candidate(talks_by_id, talk_link.talk_id, "gadget"))
+            and (
+                cand := _resolve_redacted_talk_candidate(
+                    standard_talks_by_id, talk_link.talk_id, "gadget"
+                )
+            )
         ):
             cand.links.append(
                 _RedactedLinkRef(_PRIO_GROUP, "quest", talk_link.target_id, talk_link.init_dialog)
             )
+    for talk_link in raw.npc_group_links:
+        if talk_link.npc_ids:
+            npc_group_npcs_by_talk[talk_link.talk_id].extend(talk_link.npc_ids)
+        elif talk_link.target_id is not None:
+            npc_group_npcs_by_talk[talk_link.talk_id].append(talk_link.target_id)
+    for talk_link in raw.blossom_group_links:
+        if talk_link.npc_ids:
+            blossom_group_npcs_by_talk[talk_link.talk_id].extend(talk_link.npc_ids)
 
     withheld_anec_npcs: dict[int, list[int]] = defaultdict(list)
     talk_excel_npcs_by_talk: dict[int, list[int]] = defaultdict(list)
@@ -1198,7 +2012,7 @@ def analyze_redacted_beta_dialogue(
                 and talk_link.target_id in raw.activities
                 and (
                     cand := _resolve_redacted_talk_candidate(
-                        talks_by_id, talk_link.talk_id, "activity"
+                        standard_talks_by_id, talk_link.talk_id, "activity"
                     )
                 )
             ):
@@ -1208,7 +2022,9 @@ def analyze_redacted_beta_dialogue(
                     )
                 )
         elif talk_link.load_type == "TALK_STORYBOARD" and talk_link.anecdote_cond_ids:
-            if cand := _resolve_redacted_talk_candidate(talks_by_id, talk_link.talk_id, "anecdote"):
+            if cand := _resolve_redacted_talk_candidate(
+                standard_talks_by_id, talk_link.talk_id, "anecdote"
+            ):
                 for anecdote_id in talk_link.anecdote_cond_ids:
                     if anecdote_id in raw.anecdotes:
                         cand.links.append(
@@ -1230,13 +2046,38 @@ def analyze_redacted_beta_dialogue(
         elif (
             talk_link.target_id is not None
             and talk_link.target_id in raw.quests
-            and (cand := _resolve_redacted_talk_candidate(talks_by_id, talk_link.talk_id, "quest"))
+            and (
+                cand := _resolve_redacted_talk_candidate(
+                    standard_talks_by_id, talk_link.talk_id, "quest"
+                )
+            )
         ):
             cand.links.append(
                 _RedactedLinkRef(
                     _PRIO_TALK_EXCEL, "quest", talk_link.target_id, talk_link.init_dialog
                 )
             )
+
+    def resolve_talk_metadata_pairs(
+        talk_id: int,
+        quest_links: Sequence[dm.RawQuestTalkLink] = (),
+        extra_npc_ids: Sequence[int] = (),
+    ) -> tuple[tuple[str, str], ...]:
+        if normalizer is None:
+            return ()
+        npc_ids: list[int] = []
+        for qlink in quest_links:
+            npc_ids.extend(qlink.npc_ids)
+        npc_ids.extend(activity_group_npcs_by_talk.get(talk_id, ()))
+        npc_ids.extend(scenery_group_npcs_by_talk.get(talk_id, ()))
+        npc_ids.extend(npc_group_npcs_by_talk.get(talk_id, ()))
+        npc_ids.extend(blossom_group_npcs_by_talk.get(talk_id, ()))
+        npc_ids.extend(talk_excel_npcs_by_talk.get(talk_id, ()))
+        npc_ids.extend(extra_npc_ids)
+        if not npc_ids:
+            return ()
+        pairs = _resolve_npc_pairs(dict.fromkeys(npc_ids), raw.npcs, normalizer)
+        return tuple(sorted(pairs))
 
     redacted_gd_nodes: dict[int, dm.RawDialogNode] = {
         node.id: node
@@ -1259,7 +2100,7 @@ def analyze_redacted_beta_dialogue(
 
     if raw.codex_quests:
         talks_by_missing_node: dict[int, list[_RedactedTalk]] = defaultdict(list)
-        for entry in logical_talks:
+        for entry in standard_talks:
             for nid in entry.all_missing_ids:
                 talks_by_missing_node[nid].append(entry)
         for quest_id in sorted(raw.codex_quests):
@@ -1435,131 +2276,385 @@ def analyze_redacted_beta_dialogue(
     quest_linked_talk_ids: dict[int, set[int]] = defaultdict(set)
     quest_dropped_beta_talk_ids: dict[int, set[int]] = defaultdict(set)
     anecdote_dropped_beta_talk_ids: dict[int, set[int]] = defaultdict(set)
+    activity_redacted_talk_ids: dict[int, set[int]] = defaultdict(set)
     withheld_anecdote_ids: set[int] = set()
     redacted_anecdote_ids: set[int] = set()
     redacted_activity_ids: set[int] = set()
+    redacted_bounded_collections: set[str] = set()
     redacted_talk_type_collections: set[str] = set()
 
-    for entry in logical_talks:
-        if not entry.links:
-            if entry.beta_missing_ids:
-                talk_type = entry.talk_type
-                bucket = (
-                    talk_type
-                    if (talk_type and talk_type in dm.TALK_TYPE_SORT_ORDER and talk_type != "OTHER")
-                    else "OTHER"
-                )
-                cid = f"talk_type:{bucket}"
-                redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
-                redacted_talk_type_collections.add(cid)
+    for entry in free_group_talks:
+        if entry.talk_id >= 1000 and (qid := subquest_to_quest.get(entry.talk_id)) is not None:
+            effective = (
+                entry.all_missing_ids if qid in full_beta_quest_ids else entry.beta_missing_ids
+            )
+            if effective:
+                cid = f"quest:{qid}"
+                redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in effective)
                 redacted_talks[cid].append(
                     RedactedTalkCandidate(
                         collection_id=cid,
                         source_kind="talk",
                         talk_id=entry.talk_id,
+                        explicit_sub_id=entry.talk_id,
                         nodes=entry.nodes,
-                        redacted_node_ids=entry.beta_missing_ids,
+                        redacted_node_ids=effective,
                     )
                 )
+        elif entry.beta_missing_ids:
+            cid = "talk_type:NARRATOR"
+            redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
+            redacted_talk_type_collections.add(cid)
+            redacted_talks[cid].append(
+                RedactedTalkCandidate(
+                    collection_id=cid,
+                    source_kind="talk",
+                    talk_id=entry.talk_id,
+                    nodes=entry.nodes,
+                    redacted_node_ids=entry.beta_missing_ids,
+                )
+            )
+
+    for entry in npc_other_talks:
+        if not entry.beta_missing_ids:
             continue
+        npc_id = entry.talk_id
+        if npc_id in raw.npcs:
+            cid, _ = _route_npc_entity_collection(npc_id, raw)
+            redacted_bounded_collections.add(cid)
+            meta_pairs = (
+                tuple(sorted(_resolve_npc_pairs((npc_id,), raw.npcs, normalizer)))
+                if normalizer is not None
+                else ()
+            )
+        else:
+            cid = "talk_type:OTHER"
+            redacted_talk_type_collections.add(cid)
+            meta_pairs = ()
+        redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
+        redacted_talks[cid].append(
+            RedactedTalkCandidate(
+                collection_id=cid,
+                source_kind="talk",
+                talk_id=entry.talk_id,
+                nodes=entry.nodes,
+                redacted_node_ids=entry.beta_missing_ids,
+                metadata_speaker_pairs=meta_pairs,
+            )
+        )
+
+    for entry in standard_talks:
+        if not entry.links:
+            continue
+        entry.claimed = True
         active = (
             [ref for ref in entry.links if ref.priority <= _PRIO_GROUP]
             or [ref for ref in entry.links if ref.priority == _PRIO_FINISH_COND]
             or [ref for ref in entry.links if ref.priority == _PRIO_TALK_EXCEL]
             or entry.links
         )
-        init_by_target: dict[tuple[_RedactedTargetKind, int], int | None] = {}
+        best_by_target: dict[tuple[_RedactedTargetKind, int], tuple[int, int | None]] = {}
         for ref in sorted(
             active, key=lambda r: (r.priority, 0 if r.init_dialog is not None else 1)
         ):
             tkey = (ref.target_kind, ref.target_id)
-            if tkey not in init_by_target or (
-                init_by_target[tkey] is None and ref.init_dialog is not None
-            ):
-                init_by_target[tkey] = ref.init_dialog
-        unique_targets = sorted(
-            init_by_target,
-            key=lambda item: (_REDACTED_TARGET_RANK[item[0]], item[1]),
+            if tkey not in best_by_target:
+                best_by_target[tkey] = (ref.priority, ref.init_dialog)
+            elif best_by_target[tkey][1] is None and ref.init_dialog is not None:
+                best_by_target[tkey] = (best_by_target[tkey][0], ref.init_dialog)
+        target_kind, target_id = min(
+            best_by_target,
+            key=lambda item: (
+                _REDACTED_TARGET_RANK[item[0]],
+                best_by_target[item][0],
+                item[1],
+            ),
         )
-        for target_kind, target_id in unique_targets:
-            init_dlg = init_by_target[(target_kind, target_id)]
-            if target_kind == "quest":
-                effective = (
-                    entry.all_missing_ids
-                    if target_id in full_beta_quest_ids
-                    else entry.beta_missing_ids
+        init_dlg = best_by_target[(target_kind, target_id)][1]
+        if target_kind == "quest":
+            effective = (
+                entry.all_missing_ids
+                if target_id in full_beta_quest_ids
+                else entry.beta_missing_ids
+            )
+            if not effective:
+                continue
+            cid = f"quest:{target_id}"
+            redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in effective)
+            quest_linked_talk_ids[target_id].add(entry.talk_id)
+            if not entry.has_valid:
+                quest_dropped_beta_talk_ids[target_id].add(entry.talk_id)
+            q_links = tuple(entry.quest_links_by_quest.get(target_id, ()))
+            redacted_talks[cid].append(
+                RedactedTalkCandidate(
+                    collection_id=cid,
+                    source_kind="talk",
+                    talk_id=entry.talk_id,
+                    init_dialog_id=init_dlg,
+                    quest_links=q_links,
+                    finish_sub_ids=tuple(sorted(entry.finish_subs_by_quest.get(target_id, ()))),
+                    codex_sub_id=entry.codex_sub_by_quest.get(target_id),
+                    codex_order=entry.codex_pos_by_quest.get(target_id),
+                    nodes=entry.nodes,
+                    redacted_node_ids=effective,
+                    metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id, q_links),
                 )
-                if not effective:
-                    continue
-                cid = f"quest:{target_id}"
+            )
+        elif target_kind == "anecdote":
+            if not entry.beta_missing_ids:
+                continue
+            cid = f"anecdote:{target_id}"
+            redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
+            redacted_anecdote_ids.add(target_id)
+            if not entry.has_valid:
+                anecdote_dropped_beta_talk_ids[target_id].add(entry.talk_id)
+            redacted_talks[cid].append(
+                RedactedTalkCandidate(
+                    collection_id=cid,
+                    source_kind="talk",
+                    talk_id=entry.talk_id,
+                    init_dialog_id=init_dlg,
+                    nodes=entry.nodes,
+                    redacted_node_ids=entry.beta_missing_ids,
+                    metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id),
+                )
+            )
+        elif target_kind == "withheld_anecdote":
+            if not entry.beta_missing_ids or entry.has_valid:
+                continue
+            cid = f"anecdote:{target_id}"
+            redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
+            withheld_anecdote_ids.add(target_id)
+            redacted_talks[cid].append(
+                RedactedTalkCandidate(
+                    collection_id=cid,
+                    source_kind="talk",
+                    talk_id=entry.talk_id,
+                    init_dialog_id=init_dlg,
+                    nodes=entry.nodes,
+                    redacted_node_ids=entry.beta_missing_ids,
+                    metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id),
+                )
+            )
+        elif target_kind == "activity":
+            if not entry.beta_missing_ids:
+                continue
+            cid = f"activity_talk:{target_id}"
+            redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
+            redacted_activity_ids.add(target_id)
+            activity_redacted_talk_ids[target_id].add(entry.talk_id)
+            redacted_talks[cid].append(
+                RedactedTalkCandidate(
+                    collection_id=cid,
+                    source_kind="talk",
+                    talk_id=entry.talk_id,
+                    init_dialog_id=init_dlg,
+                    nodes=entry.nodes,
+                    redacted_node_ids=entry.beta_missing_ids,
+                    metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id),
+                )
+            )
+
+    def emit_bounded_redacted(
+        entry: _RedactedTalk,
+        cid: str,
+        init_dialog: int | None,
+        extra_npc_ids: Sequence[int] = (),
+    ) -> None:
+        entry.claimed = True
+        if not entry.beta_missing_ids:
+            return
+        redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
+        redacted_bounded_collections.add(cid)
+        redacted_talks[cid].append(
+            RedactedTalkCandidate(
+                collection_id=cid,
+                source_kind="talk",
+                talk_id=entry.talk_id,
+                init_dialog_id=init_dialog,
+                nodes=entry.nodes,
+                redacted_node_ids=entry.beta_missing_ids,
+                metadata_speaker_pairs=resolve_talk_metadata_pairs(
+                    entry.talk_id, extra_npc_ids=extra_npc_ids
+                ),
+            )
+        )
+
+    for talk_link in raw.furniture_group_links:
+        furn_id = talk_link.target_id
+        if furn_id is None or furn_id not in raw.homeworld_furniture:
+            continue
+        entry = _resolve_redacted_talk_candidate(
+            standard_talks_by_id, talk_link.talk_id, "furniture"
+        )
+        if entry is None or entry.claimed:
+            continue
+        emit_bounded_redacted(entry, f"homeworld:furniture:{furn_id}", talk_link.init_dialog)
+
+    redacted_tubby: dict[int, tuple[_RedactedTalk, dm.RawTalkLink]] = {}
+    redacted_chubby_links: list[dm.RawTalkLink] = []
+    redacted_other_gadgets: list[dm.RawTalkLink] = []
+    for talk_link in raw.gadget_group_links:
+        if talk_link.group_id == TEAPOT_GROUP_ID:
+            if talk_link.config_id in TUBBY_CONFIG_IDS:
+                entry = _resolve_redacted_talk_candidate(
+                    standard_talks_by_id, talk_link.talk_id, "gadget"
+                )
+                if entry is not None and not entry.claimed:
+                    prev_pair = redacted_tubby.get(entry.entry_id)
+                    if prev_pair is None or (
+                        (talk_link.config_id or _MISSING_SORT_INT, talk_link.talk_id)
+                        < (prev_pair[1].config_id or _MISSING_SORT_INT, prev_pair[1].talk_id)
+                    ):
+                        redacted_tubby[entry.entry_id] = (entry, talk_link)
+            elif talk_link.config_id == CHUBBY_CONFIG_ID:
+                redacted_chubby_links.append(talk_link)
+        elif talk_link.target_id is None or talk_link.target_id not in raw.quests:
+            redacted_other_gadgets.append(talk_link)
+
+    if redacted_tubby:
+        tubby_by_sig: dict[_TubbyContentSig, list[tuple[_RedactedTalk, dm.RawTalkLink]]] = (
+            defaultdict(list)
+        )
+        for entry, talk_link in redacted_tubby.values():
+            tubby_by_sig[_tubby_content_sig(entry.nodes, entry.all_missing_ids)].append(
+                (entry, talk_link)
+            )
+        for group in tubby_by_sig.values():
+            group.sort(key=lambda item: (item[0].talk_id, item[0].entry_id))
+            winner_entry, winner_link = group[0]
+            for dup_entry, _ in group[1:]:
+                dup_entry.claimed = True
+            emit_bounded_redacted(winner_entry, "homeworld:spirit:tubby", winner_link.init_dialog)
+
+    for talk_link in sorted(redacted_chubby_links, key=operator.attrgetter("talk_id")):
+        entry = _resolve_redacted_talk_candidate(standard_talks_by_id, talk_link.talk_id, "gadget")
+        if entry is None or entry.claimed:
+            continue
+        emit_bounded_redacted(entry, "homeworld:spirit:chubby", talk_link.init_dialog)
+
+    rc_by_npc, gcg_by_npc = _compute_npc_group_mode_closures(raw.npc_group_links, raw.npcs.keys())
+    redacted_npc_links: dict[int, dict[int, dm.RawTalkLink]] = defaultdict(dict)
+    for talk_link in raw.npc_group_links:
+        npc_id = talk_link.target_id
+        if npc_id is None or npc_id not in raw.npcs:
+            continue
+        entry = _resolve_redacted_talk_candidate(standard_talks_by_id, talk_link.talk_id, "npc")
+        if entry is None or entry.claimed:
+            continue
+        redacted_npc_links[entry.entry_id].setdefault(npc_id, talk_link)
+
+    deferred_redacted_npcs: list[tuple[_RedactedTalk, int, dm.RawTalkLink]] = []
+    for entry_id, npc_links in redacted_npc_links.items():
+        entry = standard_by_entry_id[entry_id]
+        primary_npc_id, pool = _select_primary_npc_id(entry.nodes, None, npc_links, raw.npcs)
+        primary_link = npc_links[primary_npc_id]
+        if primary_npc_id in raw.homeworld_npcs:
+            emit_bounded_redacted(
+                entry, f"homeworld:{primary_npc_id}", primary_link.init_dialog, (primary_npc_id,)
+            )
+            continue
+        if entry.talk_id in rc_by_npc.get(primary_npc_id, ()):
+            emit_bounded_redacted(
+                entry,
+                f"role_combat:{primary_npc_id}",
+                primary_link.init_dialog,
+                (primary_npc_id,),
+            )
+            continue
+        if entry.talk_id in gcg_by_npc.get(primary_npc_id, ()):
+            emit_bounded_redacted(
+                entry, f"gcg:{primary_npc_id}", primary_link.init_dialog, (primary_npc_id,)
+            )
+            continue
+        if (
+            all(not raw.npcs[nid].is_daily for nid in pool)
+            and (
+                quest_match := _extract_npc_quest_link(
+                    primary_link, subquest_to_quest, raw.quests.keys()
+                )
+            )
+            is not None
+        ):
+            target_qid, _, explicit_sub_id, _ = quest_match
+            entry.claimed = True
+            effective = (
+                entry.all_missing_ids
+                if target_qid in full_beta_quest_ids
+                else entry.beta_missing_ids
+            )
+            if effective:
+                cid = f"quest:{target_qid}"
                 redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in effective)
-                quest_linked_talk_ids[target_id].add(entry.talk_id)
+                quest_linked_talk_ids[target_qid].add(entry.talk_id)
                 if not entry.has_valid:
-                    quest_dropped_beta_talk_ids[target_id].add(entry.talk_id)
+                    quest_dropped_beta_talk_ids[target_qid].add(entry.talk_id)
                 redacted_talks[cid].append(
                     RedactedTalkCandidate(
                         collection_id=cid,
                         source_kind="talk",
                         talk_id=entry.talk_id,
-                        init_dialog_id=init_dlg,
-                        quest_links=tuple(entry.quest_links_by_quest.get(target_id, ())),
-                        finish_sub_ids=tuple(sorted(entry.finish_subs_by_quest.get(target_id, ()))),
-                        codex_sub_id=entry.codex_sub_by_quest.get(target_id),
-                        codex_order=entry.codex_pos_by_quest.get(target_id),
+                        init_dialog_id=primary_link.init_dialog,
+                        explicit_sub_id=explicit_sub_id,
                         nodes=entry.nodes,
                         redacted_node_ids=effective,
+                        metadata_speaker_pairs=resolve_talk_metadata_pairs(
+                            entry.talk_id, extra_npc_ids=(primary_npc_id,)
+                        ),
                     )
                 )
-            elif target_kind == "anecdote":
-                if not entry.beta_missing_ids:
-                    continue
-                cid = f"anecdote:{target_id}"
-                redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
-                redacted_anecdote_ids.add(target_id)
-                if not entry.has_valid:
-                    anecdote_dropped_beta_talk_ids[target_id].add(entry.talk_id)
-                redacted_talks[cid].append(
-                    RedactedTalkCandidate(
-                        collection_id=cid,
-                        source_kind="talk",
-                        talk_id=entry.talk_id,
-                        init_dialog_id=init_dlg,
-                        nodes=entry.nodes,
-                        redacted_node_ids=entry.beta_missing_ids,
-                    )
-                )
-            elif target_kind == "withheld_anecdote":
-                if not entry.beta_missing_ids or entry.has_valid:
-                    continue
-                cid = f"anecdote:{target_id}"
-                redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
-                withheld_anecdote_ids.add(target_id)
-                redacted_talks[cid].append(
-                    RedactedTalkCandidate(
-                        collection_id=cid,
-                        source_kind="talk",
-                        talk_id=entry.talk_id,
-                        init_dialog_id=init_dlg,
-                        nodes=entry.nodes,
-                        redacted_node_ids=entry.beta_missing_ids,
-                    )
-                )
-            elif target_kind == "activity":
-                if not entry.beta_missing_ids:
-                    continue
-                cid = f"activity_talk:{target_id}"
-                redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
-                redacted_activity_ids.add(target_id)
-                redacted_talks[cid].append(
-                    RedactedTalkCandidate(
-                        collection_id=cid,
-                        source_kind="talk",
-                        talk_id=entry.talk_id,
-                        init_dialog_id=init_dlg,
-                        nodes=entry.nodes,
-                        redacted_node_ids=entry.beta_missing_ids,
-                    )
-                )
+            continue
+        deferred_redacted_npcs.append((entry, primary_npc_id, primary_link))
+
+    for talk_link in sorted(raw.blossom_group_links, key=operator.attrgetter("talk_id")):
+        entry = _resolve_redacted_talk_candidate(standard_talks_by_id, talk_link.talk_id, "blossom")
+        if entry is None or entry.claimed:
+            continue
+        valid_npcs = [nid for nid in talk_link.npc_ids if nid in raw.npcs]
+        non_paimon = [nid for nid in valid_npcs if nid != PAIMON_NPC_ID]
+        chosen_pool = non_paimon or valid_npcs
+        if not chosen_pool:
+            continue
+        cid, _ = _route_npc_entity_collection(chosen_pool[0], raw)
+        emit_bounded_redacted(entry, cid, talk_link.init_dialog, (chosen_pool[0],))
+
+    for talk_link in sorted(
+        redacted_other_gadgets,
+        key=lambda item: (
+            item.talk_id,
+            item.group_id if item.group_id is not None else _MISSING_SORT_INT,
+            item.config_id if item.config_id is not None else _MISSING_SORT_INT,
+        ),
+    ):
+        entry = _resolve_redacted_talk_candidate(standard_talks_by_id, talk_link.talk_id, "gadget")
+        if entry is None or entry.claimed:
+            continue
+        emit_bounded_redacted(
+            entry, interactable_gadget_collection_id(talk_link.group_id), talk_link.init_dialog
+        )
+
+    for entry, primary_npc_id, primary_link in deferred_redacted_npcs:
+        if entry.claimed:
+            continue
+        cid, _ = _route_npc_entity_collection(primary_npc_id, raw)
+        emit_bounded_redacted(entry, cid, primary_link.init_dialog, (primary_npc_id,))
+
+    for entry in standard_talks:
+        if entry.claimed or not entry.beta_missing_ids:
+            continue
+        cid = "talk_type:OTHER"
+        redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in entry.beta_missing_ids)
+        redacted_talk_type_collections.add(cid)
+        redacted_talks[cid].append(
+            RedactedTalkCandidate(
+                collection_id=cid,
+                source_kind="talk",
+                talk_id=entry.talk_id,
+                nodes=entry.nodes,
+                redacted_node_ids=entry.beta_missing_ids,
+                metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id),
+            )
+        )
 
     seen_coop: set[tuple[int, frozenset[int]]] = set()
     for talk in sorted(
@@ -1597,10 +2692,11 @@ def analyze_redacted_beta_dialogue(
                         coop_sub_id=talk.coop_sub_id,
                         nodes=talk.dialog_list,
                         redacted_node_ids=effective,
+                        metadata_speaker_pairs=resolve_talk_metadata_pairs(talk.talk_id),
                     )
                 )
         elif beta_missing:
-            cid = "talk_type:COOP"
+            cid = "talk_type:OTHER"
             redacted_nodes[cid].update((VOICE_NS_DIALOG, nid) for nid in beta_missing)
             redacted_talk_type_collections.add(cid)
             redacted_talks[cid].append(
@@ -1611,6 +2707,7 @@ def analyze_redacted_beta_dialogue(
                     coop_sub_id=talk.coop_sub_id,
                     nodes=talk.dialog_list,
                     redacted_node_ids=beta_missing,
+                    metadata_speaker_pairs=resolve_talk_metadata_pairs(talk.talk_id),
                 )
             )
 
@@ -1733,6 +2830,16 @@ def analyze_redacted_beta_dialogue(
                     pairs.difference_update(real_speaker_pairs_by_collection.get(cid, ()))
                 if pairs:
                     metadata_speakers[cid] = frozenset(pairs)
+            elif prefix == "activity_talk":
+                activity_id = int(rest)
+                npc_ids = list(activity_group_npcs_by_activity.get(activity_id, ()))
+                for tid in activity_redacted_talk_ids.get(activity_id, ()):
+                    npc_ids.extend(talk_excel_npcs_by_talk.get(tid, ()))
+                pairs = _resolve_npc_pairs(npc_ids, raw.npcs, normalizer)
+                if cid in valid_collections_with_lines and real_speaker_pairs_by_collection:
+                    pairs.difference_update(real_speaker_pairs_by_collection.get(cid, ()))
+                if pairs:
+                    metadata_speakers[cid] = frozenset(pairs)
 
     return RedactedBetaAnalysis(
         redacted_nodes_by_collection={
@@ -1745,6 +2852,7 @@ def analyze_redacted_beta_dialogue(
         withheld_anecdote_ids=frozenset(withheld_anecdote_ids),
         redacted_anecdote_ids=frozenset(redacted_anecdote_ids),
         redacted_activity_ids=frozenset(redacted_activity_ids),
+        redacted_bounded_collections=frozenset(redacted_bounded_collections),
         redacted_talk_type_collections=frozenset(redacted_talk_type_collections),
         has_redacted_global_dialog=has_redacted_global_dialog,
         has_redacted_reminder=has_redacted_reminder,
