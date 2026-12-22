@@ -29,6 +29,7 @@
     buildDialogueChapterUrl,
     buildDialogueCollectionUrl,
     buildDialogueTagUrl,
+    getCollectionKindLabel,
     getPoolLabel,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
@@ -282,12 +283,10 @@
       ? rawTitle
       : formatMessage(t.dialogue.browse.untitledCollection, { id: targetId });
     let metaPrefix: string | null = null;
-    if (hit.collection_kind === "anecdote") {
-      metaPrefix = t.dialogue.collectionKinds.anecdote;
-    } else if (hit.collection_kind === "activity_talk") {
-      metaPrefix = t.dialogue.collectionKinds.activity_talk;
-    } else if (hit.quest_family) {
+    if (hit.quest_family) {
       metaPrefix = hit.quest_family;
+    } else if (hit.collection_kind && !isPoolCollectionKind(hit.collection_kind)) {
+      metaPrefix = getCollectionKindLabel(hit.collection_kind, t);
     }
     const metaDataTitle =
       hit.parent_title && hit.parent_title.trim().length > 0 ? hit.parent_title.trim() : null;

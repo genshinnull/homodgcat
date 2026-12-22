@@ -12,6 +12,7 @@
   import type { RedactedLineView, RedactedTalkView } from "@/generated/types";
   import {
     DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+    getRedactedMetadataCast,
     orderVoiceRefs,
     scrollElementIntoViewAsync,
     shouldAutoExpandRedactedTalk,
@@ -200,6 +201,31 @@
               >
                 {t.dialogue.redacted.speakersRecoveredBadge}
               </span>
+            {:else}
+              {@const metadataCast = getRedactedMetadataCast(talk)}
+              {#if metadataCast !== null}
+                <span
+                  title={t.dialogue.redacted.metadataParticipantsTooltip}
+                  class="inline-flex flex-wrap items-center gap-1 rounded-full border border-warning-border/80 bg-warning/40 px-2 py-px text-[10px] text-warning-foreground"
+                >
+                  <span class="font-medium">{t.dialogue.redacted.metadataParticipantsLabel}</span>
+                  {#each metadataCast.visible as speakerName (`meta-${talk.redacted_talk_id}-${speakerName}`)}
+                    <span
+                      lang={primaryLang}
+                      class="rounded border border-warning-border/60 bg-card/85 px-1.5 py-px font-medium text-foreground"
+                    >
+                      {speakerName}
+                    </span>
+                  {/each}
+                  {#if metadataCast.overflowCount > 0}
+                    <span class="font-mono font-semibold text-warning-foreground">
+                      {formatMessage(t.dialogue.redacted.metadataParticipantsOverflow, {
+                        count: numberFormatter.format(metadataCast.overflowCount),
+                      })}
+                    </span>
+                  {/if}
+                </span>
+              {/if}
             {/if}
           </span>
         </summary>

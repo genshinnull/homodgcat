@@ -1,10 +1,12 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
+  import Archive from "@lucide/svelte/icons/archive";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import BookOpen from "@lucide/svelte/icons/book-open";
   import Calendar from "@lucide/svelte/icons/calendar";
   import Compass from "@lucide/svelte/icons/compass";
   import EyeOff from "@lucide/svelte/icons/eye-off";
+  import Gamepad2 from "@lucide/svelte/icons/gamepad-2";
   import Globe from "@lucide/svelte/icons/globe";
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import Search from "@lucide/svelte/icons/search";
@@ -23,6 +25,7 @@
     matchesActivityQuery,
     matchesAnecdoteQuery,
     matchesChapterQuery,
+    matchesCollectionQuery,
     prepareFilterQuery,
   } from "@/lib/dialogue-filter.ts";
   import {
@@ -40,7 +43,9 @@
     getQuestTagLabel,
     matchesDialogueChangeFilter,
     type DialogueChangeFilter,
+    type DialogueModeSub,
     type DialogueTab,
+    type DialogueWorldSub,
     type QuestFamily,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
@@ -50,6 +55,8 @@
 
   const CHAPTER_FAMILIES: readonly QuestFamily[] = ["AQ", "LQ", "EQ", "WQ"];
   const QUEST_FAMILIES: readonly QuestFamily[] = ["AQ", "LQ", "EQ", "WQ", "IQ"];
+  const MODE_SUBS: readonly DialogueModeSub[] = ["homeworld", "gcg", "role_combat"];
+  const WORLD_SUBS: readonly DialogueWorldSub[] = ["npc", "interactable"];
   const LQ_STYLES: readonly string[] = [
     "CHAPTER_STYLE_TYPE_PERSONALLINE",
     "CHAPTER_STYLE_TYPE_COOP_QUEST",
@@ -68,18 +75,41 @@
     quests_page,
     activities,
     anecdotes,
+    collections = [],
+    collections_page = null,
     pools,
   }: DialogueIndexPageProps = $props();
+
+  const activeModeSub = $derived<DialogueModeSub>(
+    queryState.sub === "gcg" || queryState.sub === "role_combat" ? queryState.sub : "homeworld",
+  );
+  const activeWorldSub = $derived<DialogueWorldSub>(
+    queryState.sub === "interactable" ? "interactable" : "npc",
+  );
+  const isWorldNpcTab = $derived(queryState.tab === "world" && activeWorldSub === "npc");
+  const isWorldInteractableTab = $derived(
+    queryState.tab === "world" && activeWorldSub === "interactable",
+  );
+  const isServerPaginatedTab = $derived(queryState.tab === "quests" || isWorldNpcTab);
+  const isClientFilterTab = $derived(
+    queryState.tab === "chapters" ||
+      queryState.tab === "events" ||
+      queryState.tab === "anecdotes" ||
+      queryState.tab === "modes" ||
+      isWorldInteractableTab,
+  );
 
   let localFilter = $derived.by(() => {
     void queryState.channel;
     void queryState.tab;
+    void queryState.sub;
     void queryState.locale;
     return queryState.q;
   });
   let selectedChange = $derived.by<DialogueChangeFilter>(() => {
     void queryState.channel;
     void queryState.tab;
+    void queryState.sub;
     void queryState.locale;
     return queryState.change ?? "all";
   });
@@ -87,6 +117,13 @@
   let selectedArc = $derived<string | null>(queryState.arc);
   let selectedStyle = $derived<string | null>(queryState.chapter_style);
   let questSearchInput = $derived(queryState.q);
+  let npcSearchInput = $derived.by(() => {
+    void queryState.channel;
+    void queryState.tab;
+    void queryState.sub;
+    void queryState.locale;
+    return queryState.q;
+  });
 
   let urlSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -113,6 +150,7 @@
   const urlSyncCleanupAttachment: Attachment = () => {
     void queryState.channel;
     void queryState.tab;
+    void queryState.sub;
     void queryState.locale;
     return () => {
       clearPendingUrlSync();
@@ -162,8 +200,12 @@
     anecdotes.filter((item) => matchesAnecdoteQuery(item, preparedLocalFilter)),
   );
 
+  const baseFilteredCollections = $derived(
+    collections.filter((item) => matchesCollectionQuery(item, preparedLocalFilter)),
+  );
+
   const activeChangeCounts = $derived.by(() => {
-    if (queryState.tab === "quests") {
+    if (isServerPaginatedTab) {
       return {
         changed: filter_counts?.changed ?? 0,
         new: filter_counts?.new ?? 0,
@@ -178,6 +220,9 @@
     if (queryState.tab === "anecdotes") {
       return countDialogueChanges(baseFilteredAnecdotes);
     }
+    if (queryState.tab === "modes" || isWorldInteractableTab) {
+      return countDialogueChanges(baseFilteredCollections);
+    }
     if (queryState.tab === "tags") {
       return countDialogueChanges(quest_tags);
     }
@@ -189,7 +234,7 @@
     if (toVersion === null) {
       return "all";
     }
-    if (queryState.tab === "quests") {
+    if (isServerPaginatedTab) {
       return queryState.change ?? "all";
     }
     return selectedChange;
@@ -222,6 +267,12 @@
     ),
   );
 
+  const filteredCollections = $derived(
+    baseFilteredCollections.filter((item) =>
+      matchesDialogueChangeFilter(item.changelog_status, effectiveChange),
+    ),
+  );
+
   const filteredPools = $derived(
     pools.filter((pool) => matchesDialogueChangeFilter(pool.changelog_status, effectiveChange)),
   );
@@ -239,6 +290,9 @@
       queryState.quest_family !== null ||
       effectiveChange !== "all",
   );
+  const hasActiveNpcFilters = $derived(
+    queryState.q.trim().length > 0 || npcSearchInput.trim().length > 0 || effectiveChange !== "all",
+  );
   const hasActiveTagFilters = $derived(effectiveChange !== "all");
   const hasActiveEventFilters = $derived(
     localFilter.trim().length > 0 || effectiveChange !== "all",
@@ -246,7 +300,15 @@
   const hasActiveAnecdoteFilters = $derived(
     localFilter.trim().length > 0 || effectiveChange !== "all",
   );
+  const hasActiveCollectionFilters = $derived(
+    localFilter.trim().length > 0 || effectiveChange !== "all",
+  );
   const hasActivePoolFilters = $derived(effectiveChange !== "all");
+
+  const modesTotalCount = $derived(
+    (counts.homeworld ?? 0) + (counts.gcg ?? 0) + (counts.role_combat ?? 0),
+  );
+  const worldTotalCount = $derived((counts.npc ?? 0) + (counts.interactable ?? 0));
 
   const tabItems = $derived<
     readonly { readonly id: DialogueTab; readonly label: string; readonly count: number }[]
@@ -260,8 +322,43 @@
     },
     { id: "events", label: t.dialogue.tabs.events, count: counts.activities },
     { id: "anecdotes", label: t.dialogue.tabs.anecdotes, count: counts.anecdotes },
-    { id: "pools", label: t.dialogue.tabs.pools, count: counts.pools },
+    { id: "modes", label: t.dialogue.tabs.modes, count: modesTotalCount },
+    { id: "world", label: t.dialogue.tabs.world, count: worldTotalCount },
+    { id: "archives", label: t.dialogue.tabs.archives, count: counts.pools },
   ]);
+
+  const modeSubItems = $derived<
+    readonly { readonly id: DialogueModeSub; readonly label: string; readonly count: number }[]
+  >(
+    MODE_SUBS.map((id) => ({
+      id,
+      label: t.dialogue.subTabs[id],
+      count:
+        id === "homeworld"
+          ? (counts.homeworld ?? 0)
+          : id === "gcg"
+            ? (counts.gcg ?? 0)
+            : (counts.role_combat ?? 0),
+    })),
+  );
+
+  const worldSubItems = $derived<
+    readonly { readonly id: DialogueWorldSub; readonly label: string; readonly count: number }[]
+  >(
+    WORLD_SUBS.map((id) => ({
+      id,
+      label: t.dialogue.subTabs[id],
+      count: id === "npc" ? (counts.npc ?? 0) : (counts.interactable ?? 0),
+    })),
+  );
+
+  const modeFilterPlaceholder = $derived(
+    activeModeSub === "homeworld"
+      ? t.dialogue.browse.filterHomeworldPlaceholder
+      : activeModeSub === "gcg"
+        ? t.dialogue.browse.filterGcgPlaceholder
+        : t.dialogue.browse.filterRoleCombatPlaceholder,
+  );
 
   const questRangeText = $derived.by(() => {
     const items = quests_page?.quests ?? [];
@@ -277,8 +374,23 @@
     });
   });
 
+  const npcRangeText = $derived.by(() => {
+    const items = collections_page?.items ?? [];
+    if (collections_page === null || collections_page.total === 0) {
+      return formatMessage(t.dialogue.browse.summaryCount, { count: formatCount(0) });
+    }
+    const offset = (collections_page.page - 1) * collections_page.limit;
+    const start = offset + 1;
+    const end = offset + items.length;
+    return formatMessage(t.dialogue.browse.summaryRange, {
+      start: formatCount(start),
+      end: formatCount(end),
+      total: formatCount(collections_page.total),
+    });
+  });
+
   function syncClientTabUrl(nextChange: DialogueChangeFilter = selectedChange): void {
-    if (typeof window === "undefined" || queryState.tab === "quests") {
+    if (typeof window === "undefined" || isServerPaginatedTab) {
       return;
     }
     const nextState: DialogueIndexQueryState = {
@@ -288,12 +400,7 @@
       chapter_style:
         queryState.tab === "chapters" && selectedChapterFamily === "LQ" ? selectedStyle : null,
       arc: queryState.tab === "chapters" && selectedChapterFamily === "AQ" ? selectedArc : null,
-      q:
-        queryState.tab === "chapters" ||
-        queryState.tab === "events" ||
-        queryState.tab === "anecdotes"
-          ? localFilter.trim()
-          : "",
+      q: isClientFilterTab ? localFilter.trim() : "",
       change: nextChange,
     };
     const nextUrl = buildDialogueIndexUrl(nextState);
@@ -321,6 +428,13 @@
       navigateQuests({ change: nextChange, page: 1 });
       return;
     }
+    if (isWorldNpcTab) {
+      if (nextChange === (queryState.change ?? "all")) {
+        return;
+      }
+      navigateWorldNpc({ change: nextChange, page: 1 });
+      return;
+    }
     selectedChange = nextChange;
     syncClientTabUrlImmediate(nextChange);
   }
@@ -342,11 +456,11 @@
         q:
           queryState.tab === "quests"
             ? questSearchInput.trim()
-            : queryState.tab === "chapters" ||
-                queryState.tab === "events" ||
-                queryState.tab === "anecdotes"
-              ? localFilter.trim()
-              : "",
+            : isWorldNpcTab
+              ? npcSearchInput.trim()
+              : isClientFilterTab
+                ? localFilter.trim()
+                : "",
         change: effectiveChange,
         page: 1,
       }),
@@ -370,11 +484,11 @@
         q:
           queryState.tab === "quests"
             ? questSearchInput.trim()
-            : queryState.tab === "chapters" ||
-                queryState.tab === "events" ||
-                queryState.tab === "anecdotes"
-              ? localFilter.trim()
-              : "",
+            : isWorldNpcTab
+              ? npcSearchInput.trim()
+              : isClientFilterTab
+                ? localFilter.trim()
+                : "",
         change: effectiveChange,
         page: 1,
       }),
@@ -392,6 +506,18 @@
     );
   }
 
+  function navigateWorldNpc(overrides: Partial<DialogueIndexPageProps["state"]>): void {
+    clearPendingUrlSync();
+    router.get(
+      buildDialogueIndexUrl({
+        ...queryState,
+        tab: "world",
+        sub: "npc",
+        ...overrides,
+      }),
+    );
+  }
+
   function handleQuestSearchSubmit(event: SubmitEvent): void {
     event.preventDefault();
     navigateQuests({ q: questSearchInput.trim(), page: 1 });
@@ -402,6 +528,23 @@
     if (queryState.q.length > 0) {
       navigateQuests({ q: "", page: 1 });
     }
+  }
+
+  function handleNpcSearchSubmit(event: SubmitEvent): void {
+    event.preventDefault();
+    navigateWorldNpc({ q: npcSearchInput.trim(), page: 1 });
+  }
+
+  function clearNpcSearch(): void {
+    npcSearchInput = "";
+    if (queryState.q.length > 0) {
+      navigateWorldNpc({ q: "", page: 1 });
+    }
+  }
+
+  function clearNpcFilters(): void {
+    npcSearchInput = "";
+    navigateWorldNpc({ q: "", change: "all", page: 1 });
   }
 
   function clearChapterFilters(): void {
@@ -596,8 +739,12 @@
               <Calendar class="size-4" aria-hidden="true" />
             {:else if tab.id === "anecdotes"}
               <Compass class="size-4" aria-hidden="true" />
-            {:else}
+            {:else if tab.id === "modes"}
+              <Gamepad2 class="size-4" aria-hidden="true" />
+            {:else if tab.id === "world"}
               <Globe class="size-4" aria-hidden="true" />
+            {:else}
+              <Archive class="size-4" aria-hidden="true" />
             {/if}
             <span>{tab.label}</span>
             <span
@@ -1228,13 +1375,380 @@
           </div>
         {/if}
       </section>
+    {:else if queryState.tab === "modes"}
+      <section class="flex flex-col gap-4">
+        <search class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <nav
+              aria-label={t.dialogue.subTabs.modesAriaLabel}
+              class="inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+            >
+              {#each modeSubItems as subItem (subItem.id)}
+                {@const active = activeModeSub === subItem.id}
+                <AppLink
+                  href={buildDialogueIndexUrl({
+                    channel: queryState.channel,
+                    tab: "modes",
+                    sub: subItem.id,
+                    locale: queryState.locale,
+                  })}
+                  prefetch
+                  aria-current={active ? "page" : undefined}
+                  class={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                    active
+                      ? "bg-primary font-semibold text-primary-foreground"
+                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <span>{subItem.label}</span>
+                  <span class="font-mono text-[11px] tabular-nums opacity-80">
+                    {formatCount(subItem.count)}
+                  </span>
+                </AppLink>
+              {/each}
+            </nav>
+            <p class="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+              {t.dialogue.browse.modesIntro}
+            </p>
+          </div>
+
+          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <SearchInput
+              bind:value={localFilter}
+              oninput={() => scheduleSyncClientTabUrl()}
+              onclear={() => syncClientTabUrlImmediate()}
+              placeholder={modeFilterPlaceholder}
+              ariaLabel={modeFilterPlaceholder}
+              surface="background"
+              class="flex-1"
+            />
+            {@render renderChangeFilterPills()}
+          </div>
+        </search>
+
+        <div class="text-xs text-muted-foreground">
+          {formatMessage(t.dialogue.browse.summaryCount, {
+            count: formatCount(filteredCollections.length),
+          })}
+        </div>
+
+        {#if filteredCollections.length === 0}
+          {@render renderEmptyState(hasActiveCollectionFilters, clearClientSearchAndChange)}
+        {:else}
+          <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {#each filteredCollections as item (item.collection_id)}
+              <AppLink
+                href={buildDialogueCollectionUrl(item.collection_id, {
+                  channel: queryState.channel,
+                  locale: queryState.locale,
+                })}
+                prefetch
+                class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              >
+                <div class="flex flex-col gap-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <Badge variant="secondary">{getCollectionKindLabel(item.kind, t)}</Badge>
+                    <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+                      {item.collection_id}
+                    </code>
+                    {@render renderStatusBadge(item.changelog_status)}
+                  </div>
+                  <h2
+                    lang={item.title ? dataLang : undefined}
+                    class="text-sm font-semibold text-foreground group-hover:text-primary"
+                  >
+                    {item.title ||
+                      formatMessage(t.dialogue.browse.untitledCollection, {
+                        id: item.collection_id,
+                      })}
+                  </h2>
+                </div>
+                <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span>
+                      {formatMessage(t.dialogue.browse.conversationsCount, {
+                        count: formatCount(item.conversation_count ?? 0),
+                      })}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {formatMessage(t.dialogue.browse.linesCount, {
+                        count: formatCount(item.line_count ?? 0),
+                      })}
+                    </span>
+                    {#if (item.redacted_line_count ?? 0) > 0}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                      >
+                        <EyeOff class="size-2.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                            count: formatCount(item.redacted_line_count ?? 0),
+                          })}
+                        </span>
+                      </span>
+                    {/if}
+                  </div>
+                  <ArrowRight
+                    class="size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5 group-hover:text-primary"
+                    aria-hidden="true"
+                  />
+                </div>
+              </AppLink>
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {:else if queryState.tab === "world"}
+      <section class="flex flex-col gap-4">
+        <search class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <nav
+              aria-label={t.dialogue.subTabs.worldAriaLabel}
+              class="inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+            >
+              {#each worldSubItems as subItem (subItem.id)}
+                {@const active = activeWorldSub === subItem.id}
+                <AppLink
+                  href={buildDialogueIndexUrl({
+                    channel: queryState.channel,
+                    tab: "world",
+                    sub: subItem.id,
+                    locale: queryState.locale,
+                  })}
+                  prefetch
+                  aria-current={active ? "page" : undefined}
+                  class={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                    active
+                      ? "bg-primary font-semibold text-primary-foreground"
+                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                >
+                  <span>{subItem.label}</span>
+                  <span class="font-mono text-[11px] tabular-nums opacity-80">
+                    {formatCount(subItem.count)}
+                  </span>
+                </AppLink>
+              {/each}
+            </nav>
+            <p class="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+              {isWorldNpcTab
+                ? t.dialogue.browse.worldNpcIntro
+                : t.dialogue.browse.worldInteractableIntro}
+            </p>
+          </div>
+
+          {#if isWorldNpcTab}
+            <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+              <form onsubmit={handleNpcSearchSubmit} class="flex min-w-0 flex-1 items-center gap-2">
+                <SearchInput
+                  bind:value={npcSearchInput}
+                  onclear={clearNpcSearch}
+                  clearLabel={t.dialogue.browse.clearNpcSearch}
+                  placeholder={t.dialogue.browse.filterNpcPlaceholder}
+                  ariaLabel={t.dialogue.browse.filterNpcPlaceholder}
+                  surface="background"
+                  class="flex-1"
+                />
+                <Button type="submit" variant="default" size="default">
+                  <Search class="size-3.5" aria-hidden="true" />
+                  <span>{t.search.submit}</span>
+                </Button>
+              </form>
+
+              {@render renderChangeFilterPills()}
+            </div>
+          {:else}
+            <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+              <SearchInput
+                bind:value={localFilter}
+                oninput={() => scheduleSyncClientTabUrl()}
+                onclear={() => syncClientTabUrlImmediate()}
+                placeholder={t.dialogue.browse.filterInteractablePlaceholder}
+                ariaLabel={t.dialogue.browse.filterInteractablePlaceholder}
+                surface="background"
+                class="flex-1"
+              />
+              {@render renderChangeFilterPills()}
+            </div>
+          {/if}
+        </search>
+
+        {#if isWorldNpcTab}
+          <div class="text-xs text-muted-foreground">{npcRangeText}</div>
+
+          {#if collections_page === null || (collections_page.items?.length ?? 0) === 0}
+            {@render renderEmptyState(hasActiveNpcFilters, clearNpcFilters)}
+          {:else}
+            <div
+              class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
+            >
+              {#each collections_page.items ?? [] as npc (npc.collection_id)}
+                {@const npcTitle =
+                  npc.title ||
+                  formatMessage(t.dialogue.browse.untitledCollection, {
+                    id: npc.collection_id,
+                  })}
+                <div
+                  class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+                    <AppLink
+                      href={buildDialogueCollectionUrl(npc.collection_id, {
+                        channel: queryState.channel,
+                        locale: queryState.locale,
+                      })}
+                      class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                    >
+                      <span lang={npc.title ? dataLang : undefined}>{npcTitle}</span>
+                    </AppLink>
+                    <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+                      {npc.collection_id}
+                    </code>
+                    {@render renderStatusBadge(npc.changelog_status)}
+                  </div>
+
+                  <div
+                    class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground"
+                  >
+                    <span>
+                      {formatMessage(t.dialogue.browse.conversationsCount, {
+                        count: formatCount(npc.conversation_count ?? 0),
+                      })}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {formatMessage(t.dialogue.browse.linesCount, {
+                        count: formatCount(npc.line_count ?? 0),
+                      })}
+                    </span>
+                    {#if (npc.redacted_line_count ?? 0) > 0}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                      >
+                        <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                        <span>
+                          {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                            count: formatCount(npc.redacted_line_count ?? 0),
+                          })}
+                        </span>
+                      </span>
+                    {/if}
+                    <AppLink
+                      href={buildDialogueCollectionUrl(npc.collection_id, {
+                        channel: queryState.channel,
+                        locale: queryState.locale,
+                      })}
+                      title={`${t.changelog.dialogue.openReader} — ${npcTitle}`}
+                      aria-label={`${t.changelog.dialogue.openReader}: ${npcTitle}`}
+                      class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:px-2.5"
+                    >
+                      <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
+                      <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
+                    </AppLink>
+                  </div>
+                </div>
+              {/each}
+            </div>
+
+            <PaginationBar
+              page={queryState.page}
+              total={collections_page.total}
+              limit={queryState.limit}
+              buildPageUrl={(targetPage) =>
+                buildDialogueIndexUrl({
+                  ...queryState,
+                  tab: "world",
+                  sub: "npc",
+                  page: targetPage,
+                })}
+            />
+          {/if}
+        {:else}
+          <div class="text-xs text-muted-foreground">
+            {formatMessage(t.dialogue.browse.summaryCount, {
+              count: formatCount(filteredCollections.length),
+            })}
+          </div>
+
+          {#if filteredCollections.length === 0}
+            {@render renderEmptyState(hasActiveCollectionFilters, clearClientSearchAndChange)}
+          {:else}
+            <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {#each filteredCollections as item (item.collection_id)}
+                <AppLink
+                  href={buildDialogueCollectionUrl(item.collection_id, {
+                    channel: queryState.channel,
+                    locale: queryState.locale,
+                  })}
+                  prefetch
+                  class="group flex flex-col justify-between gap-2.5 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  <div class="flex flex-col gap-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+                        {item.collection_id}
+                      </code>
+                      {@render renderStatusBadge(item.changelog_status)}
+                    </div>
+                    <h2
+                      lang={item.title ? dataLang : undefined}
+                      class="text-sm font-semibold text-foreground group-hover:text-primary"
+                    >
+                      {item.title ||
+                        formatMessage(t.dialogue.browse.untitledCollection, {
+                          id: item.collection_id,
+                        })}
+                    </h2>
+                  </div>
+                  <div
+                    class="flex items-center justify-between gap-2 text-xs text-muted-foreground"
+                  >
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span>
+                        {formatMessage(t.dialogue.browse.conversationsCount, {
+                          count: formatCount(item.conversation_count ?? 0),
+                        })}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {formatMessage(t.dialogue.browse.linesCount, {
+                          count: formatCount(item.line_count ?? 0),
+                        })}
+                      </span>
+                      {#if (item.redacted_line_count ?? 0) > 0}
+                        <span
+                          class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                        >
+                          <EyeOff class="size-2.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                              count: formatCount(item.redacted_line_count ?? 0),
+                            })}
+                          </span>
+                        </span>
+                      {/if}
+                    </div>
+                    <ArrowRight
+                      class="size-3.5 shrink-0 transition-transform group-hover:translate-x-0.5 group-hover:text-primary"
+                      aria-hidden="true"
+                    />
+                  </div>
+                </AppLink>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+      </section>
     {:else}
       <section class="flex flex-col gap-4">
         <div
           class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5"
         >
           <p class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
-            {t.dialogue.browse.poolsIntro}
+            {t.dialogue.browse.archivesIntro}
           </p>
           {@render renderChangeFilterPills()}
         </div>

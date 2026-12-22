@@ -137,6 +137,7 @@
     buildDialogueTagUrl,
     getCollectionDisplayTitle,
     getCollectionKindLabel,
+    getParentTabForCollection,
     getPoolDescription,
     getQuestTagLabel,
     hasCollectionChangelogUpdates,
@@ -254,6 +255,12 @@
     void locale;
     return null;
   });
+  let highlightedConvKey = $derived.by<string | null>(() => {
+    void channel;
+    void collectionId;
+    void locale;
+    return null;
+  });
   let highlightSource = $derived.by<HighlightSource>(() => {
     void channel;
     void collectionId;
@@ -275,6 +282,7 @@
   let voicePopover = $state<VoiceRefsPopover | null>(null);
 
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let convHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollOpId = 0;
   let speakerToggleOpId = 0;
   let lastLandedKey: string | null = null;
@@ -285,6 +293,10 @@
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
+    }
+    if (convHighlightTimer !== null) {
+      clearTimeout(convHighlightTimer);
+      convHighlightTimer = null;
     }
   });
 
@@ -644,18 +656,16 @@
 
   const rootDialogueHref = $derived(buildDialogueIndexUrl({ channel, locale }));
 
-  const parentTabHref = $derived.by(() => {
-    if (!detail.is_bounded) {
-      return buildDialogueIndexUrl({ channel, tab: "pools", locale });
-    }
-    if (collection.kind === "anecdote") {
-      return buildDialogueIndexUrl({ channel, tab: "anecdotes", locale });
-    }
-    if (collection.kind === "activity_talk") {
-      return buildDialogueIndexUrl({ channel, tab: "events", locale });
-    }
-    return buildDialogueIndexUrl({ channel, tab: "quests", locale });
-  });
+  const parentTab = $derived(getParentTabForCollection(collectionId, collection.kind));
+
+  const parentTabHref = $derived(
+    buildDialogueIndexUrl({
+      channel,
+      tab: parentTab.tab,
+      sub: parentTab.sub,
+      locale,
+    }),
+  );
 
   function findLineElement(convKey: string | null, nodeId: number): HTMLElement | null {
     if (typeof document === "undefined") {
@@ -680,7 +690,50 @@
     highlightedLineKey = null;
     highlightedLineSpeaker = null;
     highlightedSubtitleId = null;
+    highlightedConvKey = null;
     highlightSource = null;
+    if (convHighlightTimer !== null) {
+      clearTimeout(convHighlightTimer);
+      convHighlightTimer = null;
+    }
+  }
+
+  async function scrollToConversation(convKey: string): Promise<void> {
+    const opId = ++scrollOpId;
+    if (detail.is_bounded && (filterMatchingConvs || filterChangedConvs)) {
+      if (!visibleConvKeys.has(convKey)) {
+        filterMatchingConvs = false;
+        filterChangedConvs = false;
+        await tick();
+      }
+    }
+    if (destroyed || typeof document === "undefined" || opId !== scrollOpId) {
+      return;
+    }
+    const el = document.getElementById(`conv-${convKey}`);
+    if (el === null) {
+      return;
+    }
+    highlightedLineKey = null;
+    highlightedLineSpeaker = null;
+    highlightedSubtitleId = null;
+    highlightedConvKey = convKey;
+    highlightSource = "jump";
+    liveAnnouncement = t.dialogue.reader.jumpedToConversation;
+    if (convHighlightTimer !== null) {
+      clearTimeout(convHighlightTimer);
+    }
+    convHighlightTimer = setTimeout(() => {
+      if (highlightedConvKey === convKey) {
+        highlightedConvKey = null;
+      }
+      convHighlightTimer = null;
+    }, 2400);
+    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "start" });
+    if (opId !== scrollOpId) {
+      return;
+    }
+    el.focus({ preventScroll: true });
   }
 
   async function scrollToLine(
@@ -1546,7 +1599,7 @@
             href={parentTabHref}
             class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
-            {t.dialogue.tabs.pools}
+            {t.dialogue.tabs.archives}
           </AppLink>
         {:else}
           <ChevronRight class="size-3.5" aria-hidden="true" />
@@ -2175,6 +2228,7 @@
                         selectedSpeakers={selectedSpeakerSet}
                         {speakerColors}
                         highlightedLineKey={effectiveHighlightedLineKey}
+                        {highlightedConvKey}
                         {duplicateNodeIds}
                         onOpenHistory={(target) => {
                           historyTarget = target;
@@ -2187,6 +2241,9 @@
                             focus: true,
                             source: "jump",
                           });
+                        }}
+                        onJumpToConversation={(convKey) => {
+                          void scrollToConversation(convKey);
                         }}
                         onCopyPermalink={handleCopyPermalink}
                         onCopyLine={(id, text) => void copyText(id, text)}
@@ -2232,6 +2289,7 @@
                       selectedSpeakers={selectedSpeakerSet}
                       {speakerColors}
                       highlightedLineKey={effectiveHighlightedLineKey}
+                      {highlightedConvKey}
                       {duplicateNodeIds}
                       onOpenHistory={(target) => {
                         historyTarget = target;
@@ -2244,6 +2302,9 @@
                           focus: true,
                           source: "jump",
                         });
+                      }}
+                      onJumpToConversation={(convKey) => {
+                        void scrollToConversation(convKey);
                       }}
                       onCopyPermalink={handleCopyPermalink}
                       onCopyLine={(id, text) => void copyText(id, text)}
@@ -2307,6 +2368,7 @@
                     selectedSpeakers={selectedSpeakerSet}
                     {speakerColors}
                     highlightedLineKey={effectiveHighlightedLineKey}
+                    {highlightedConvKey}
                     {duplicateNodeIds}
                     onOpenHistory={(target) => {
                       historyTarget = target;
@@ -2319,6 +2381,9 @@
                         focus: true,
                         source: "jump",
                       });
+                    }}
+                    onJumpToConversation={(convKey) => {
+                      void scrollToConversation(convKey);
                     }}
                     onCopyPermalink={handleCopyPermalink}
                     onCopyLine={(id, text) => void copyText(id, text)}
@@ -2810,6 +2875,7 @@
                     {diffDisplayMode}
                     showConversationHeader={true}
                     highlightedLineKey={effectiveHighlightedLineKey}
+                    {highlightedConvKey}
                     duplicateNodeIds={poolDuplicateNodeIds}
                     onOpenHistory={(target) => {
                       historyTarget = target;
@@ -2822,6 +2888,9 @@
                         focus: true,
                         source: "jump",
                       });
+                    }}
+                    onJumpToConversation={(convKey) => {
+                      void scrollToConversation(convKey);
                     }}
                     onCopyPermalink={handleCopyPermalink}
                     onCopyLine={(id, text) => void copyText(id, text)}

@@ -7,6 +7,7 @@ import {
   matchesActivityQuery,
   matchesAnecdoteQuery,
   matchesChapterQuery,
+  matchesCollectionQuery,
   matchesNormalizedFields,
   matchesTagQuestQuery,
   matchQuickJumpPools,
@@ -136,15 +137,61 @@ describe("dialogue-filter", () => {
     expect(countDialogueChanges([])).toEqual({ changed: 0, new: 0 });
   });
 
-  it("matches quick-jump quest tags and localized pool labels with deduplication", () => {
+  it("matches bounded mode, npc, and interactable collections by prefixed ID, slug, and title", () => {
+    const teapot = {
+      collection_id: "homeworld:9047",
+      kind: "homeworld" as const,
+      source_id: 9047,
+      title: "Kaedehara Kazuha",
+    };
+    const gcg = {
+      collection_id: "gcg:9501",
+      kind: "gcg" as const,
+      source_id: 9501,
+      title: "Prince",
+    };
+    const rc = {
+      collection_id: "role_combat:9500",
+      kind: "role_combat" as const,
+      source_id: 9500,
+      title: "Wolfy",
+    };
+    const interactable = {
+      collection_id: "interactable:gadget_mondstadt",
+      kind: "interactable" as const,
+      source_id: null,
+      title: "Mondstadt Objects & Boards",
+    };
+
+    expect(matchesCollectionQuery(teapot, "homeworld:9047")).toBe(true);
+    expect(matchesCollectionQuery(teapot, "9047")).toBe(true);
+    expect(matchesCollectionQuery(teapot, "kazuha")).toBe(true);
+    expect(matchesCollectionQuery(teapot, "gcg:9047")).toBe(false);
+    expect(matchesCollectionQuery(gcg, "gcg:9501")).toBe(true);
+    expect(matchesCollectionQuery(rc, "role_combat:9500")).toBe(true);
+    expect(matchesCollectionQuery(interactable, "gadget_mondstadt")).toBe(true);
+    expect(matchesCollectionQuery(interactable, "mondstadt objects")).toBe(true);
+  });
+
+  it("matches quick-jump quest tags and residual archive pool labels with deduplication", () => {
     const en = getMessages("en");
     const zh = getMessages("zh-Hans");
 
-    expect(KNOWN_POOL_IDS).toHaveLength(8);
+    expect(KNOWN_POOL_IDS).toEqual([
+      "talk_type:NARRATOR",
+      "talk_type:OTHER",
+      "global_dialog",
+      "reminder",
+    ]);
     expect(isPoolCollectionKind("talk_type")).toBe(true);
     expect(isPoolCollectionKind("global_dialog")).toBe(true);
     expect(isPoolCollectionKind("reminder")).toBe(true);
     expect(isPoolCollectionKind("quest")).toBe(false);
+    expect(isPoolCollectionKind("homeworld")).toBe(false);
+    expect(isPoolCollectionKind("gcg")).toBe(false);
+    expect(isPoolCollectionKind("role_combat")).toBe(false);
+    expect(isPoolCollectionKind("npc")).toBe(false);
+    expect(isPoolCollectionKind("interactable")).toBe(false);
 
     expect(matchQuickJumpTags("", en)).toEqual([]);
     expect(matchQuickJumpTags("tribal chronicles", en).map((m) => m.tag)).toContain(
@@ -161,14 +208,12 @@ describe("dialogue-filter", () => {
     ).toEqual(["MAINQUEST_TAG_CUSTOM_FUTURE"]);
 
     expect(matchQuickJumpPools("", zh)).toEqual([]);
-    expect(matchQuickJumpPools("自由对话", zh)).toEqual([
-      { collectionId: "talk_type:FREE", label: "自由对话" },
+    expect(matchQuickJumpPools("未归类触发语音", zh)).toEqual([
+      { collectionId: "talk_type:NARRATOR", label: "未归类触发语音" },
     ]);
-    expect(matchQuickJumpPools("mining outcrop", en)).toEqual([
-      { collectionId: "talk_type:BLOSSOM", label: "Mining Outcrop Hints" },
-    ]);
-    expect(matchQuickJumpPools("FREE", en)[0]?.collectionId).toBe("talk_type:FREE");
-    expect(matchQuickJumpPools("FREE", en, new Set(["talk_type:FREE"]))).toEqual([]);
+    expect(matchQuickJumpPools("NARRATOR", en)[0]?.collectionId).toBe("talk_type:NARRATOR");
+    expect(matchQuickJumpPools("NARRATOR", en, new Set(["talk_type:NARRATOR"]))).toEqual([]);
+    expect(matchQuickJumpPools("FREE", en)).toEqual([]);
     expect(matchQuickJumpPools("reminder", zh)).toEqual([
       { collectionId: "reminder", label: "屏幕提示语音" },
     ]);

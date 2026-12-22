@@ -19,7 +19,7 @@
     TextSearchQueryState,
     VersionOption,
   } from "@/generated/types";
-  import { getPoolLabel } from "@/lib/dialogue-url.ts";
+  import { getCollectionKindLabel, getPoolLabel } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import {
     buildHelperUrl,
@@ -617,12 +617,10 @@
       return t.search.filters.matchKinds.activity;
     }
     const parts: string[] = [];
-    if (item.collection_kind === "anecdote") {
-      parts.push(t.dialogue.collectionKinds.anecdote);
-    } else if (item.collection_kind === "activity_talk") {
-      parts.push(t.dialogue.collectionKinds.activity_talk);
-    } else if (item.quest_family) {
+    if (item.quest_family) {
       parts.push(item.quest_family);
+    } else if (item.collection_kind && !isPoolHit(item)) {
+      parts.push(getCollectionKindLabel(item.collection_kind, t));
     } else if (!isPoolHit(item)) {
       parts.push(t.search.filters.matchKinds.collection);
     }

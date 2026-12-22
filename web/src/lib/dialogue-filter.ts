@@ -11,17 +11,22 @@ import type { Messages } from "@/lib/i18n.svelte.ts";
 export const MAX_AUTOCOMPLETE_QUERY_CHARS = 128;
 
 export const KNOWN_POOL_IDS: readonly string[] = [
-  "talk_type:FREE",
   "talk_type:NARRATOR",
-  "talk_type:GADGET",
-  "talk_type:BLOSSOM",
-  "talk_type:SCENERY",
   "talk_type:OTHER",
   "global_dialog",
   "reminder",
 ];
 
-export type DialogueIdPrefix = "chapter" | "activity" | "anecdote" | "quest";
+export type DialogueIdPrefix =
+  | "chapter"
+  | "activity"
+  | "anecdote"
+  | "quest"
+  | "npc"
+  | "homeworld"
+  | "gcg"
+  | "role_combat"
+  | "interactable";
 
 export interface PreparedFilterQuery {
   readonly raw: string;
@@ -225,6 +230,29 @@ export function matchesAnecdoteQuery(
     return true;
   }
   return matchesNormalizedFields([anecdote.title], prepared);
+}
+
+export function matchesCollectionQuery(
+  item: Pick<CollectionSummary, "collection_id" | "kind" | "source_id" | "title">,
+  query: string | PreparedFilterQuery,
+): boolean {
+  const prepared = ensurePrepared(query);
+  if (prepared.base.length === 0) {
+    return true;
+  }
+  if (
+    (item.kind === "quest" ||
+      item.kind === "anecdote" ||
+      item.kind === "homeworld" ||
+      item.kind === "gcg" ||
+      item.kind === "role_combat" ||
+      item.kind === "npc" ||
+      item.kind === "interactable") &&
+    matchesPrefixedOrNumericId(item.kind, item.source_id, item.collection_id, prepared)
+  ) {
+    return true;
+  }
+  return matchesNormalizedFields([item.title, item.collection_id], prepared);
 }
 
 export function matchesTagQuestQuery(

@@ -16,7 +16,7 @@
     SecondaryText,
     TextSearchQueryState,
   } from "@/generated/types";
-  import { buildDialogueRefUrl, getPoolLabel } from "@/lib/dialogue-url.ts";
+  import { buildDialogueRefUrl, getCollectionKindLabel, getPoolLabel } from "@/lib/dialogue-url.ts";
   import { buildExcelRefUrl } from "@/lib/excel-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
@@ -98,6 +98,15 @@
     if (isPoolCollectionKind(ref.collection_kind)) {
       return getPoolLabel(ref.collection_id, t);
     }
+    const title = ref.collection_title?.trim() ?? "";
+    if (
+      ref.collection_kind === "homeworld" ||
+      ref.collection_kind === "gcg" ||
+      ref.collection_kind === "role_combat"
+    ) {
+      const kindLabel = getCollectionKindLabel(ref.collection_kind, t);
+      return title.length > 0 ? `${kindLabel} · ${title}` : `${kindLabel} · ${ref.collection_id}`;
+    }
     const chapterParts: string[] = [];
     if (ref.chapter_num && ref.chapter_num.trim().length > 0) {
       chapterParts.push(ref.chapter_num.trim());
@@ -106,7 +115,6 @@
       chapterParts.push(ref.chapter_title.trim());
     }
     const chapterLabel = chapterParts.join(" ");
-    const title = ref.collection_title?.trim() ?? "";
     if (
       chapterLabel.length > 0 &&
       title.length > 0 &&

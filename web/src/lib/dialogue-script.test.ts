@@ -13,10 +13,14 @@ import {
   buildSpeakerSparklines,
   coalesceQuestSubquests,
   computeSpeakerVoicedBarPercents,
+  findNarratorDividerNodeIds,
   flattenBoundedScript,
   formatVoiceCueLabel,
+  getConversationNextTalks,
+  getRedactedMetadataCast,
   groupChangelogEntries,
   groupConversationLines,
+  hasConversationMetaStrip,
   matchesSpeakerQuery,
   NEUTRAL_MINIMAP_BAND_COLOR,
   orderVoiceRefs,
@@ -1147,5 +1151,106 @@ describe("dialogue-script", () => {
       { ids: [2], sec: null },
       { ids: [3, 4], sec: "Defeat the foe" },
     ]);
+  });
+
+  it("places narrator dashed dividers only on in-degree-0 chain starts when has_dialog_chains is true", () => {
+    const flatNarratorLines = [
+      makeLine({ seq_idx: 0, dialog_node_id: 110220401, next_dialog_ids: [] }),
+      makeLine({ seq_idx: 1, dialog_node_id: 110220402, next_dialog_ids: [] }),
+      makeLine({ seq_idx: 2, dialog_node_id: 110220403, next_dialog_ids: [] }),
+    ];
+    expect(
+      Array.from(
+        findNarratorDividerNodeIds({
+          origin_kind: "narrator",
+          has_dialog_chains: false,
+          lines: flatNarratorLines,
+        }),
+      ),
+    ).toEqual([]);
+
+    const chainedNarratorLines = [
+      makeLine({ seq_idx: 0, dialog_node_id: 10, next_dialog_ids: [11] }),
+      makeLine({ seq_idx: 1, dialog_node_id: 11, next_dialog_ids: [] }),
+      makeLine({ seq_idx: 2, dialog_node_id: 20, next_dialog_ids: [21, 20] }),
+      makeLine({ seq_idx: 3, dialog_node_id: 21, next_dialog_ids: [] }),
+      makeLine({ seq_idx: 4, dialog_node_id: 30, next_dialog_ids: [] }),
+    ];
+    expect(
+      Array.from(
+        findNarratorDividerNodeIds({
+          origin_kind: "narrator",
+          has_dialog_chains: true,
+          lines: chainedNarratorLines,
+        }),
+      ),
+    ).toEqual([20, 30]);
+
+    expect(
+      Array.from(
+        findNarratorDividerNodeIds({
+          origin_kind: "quest_optional",
+          has_dialog_chains: true,
+          lines: chainedNarratorLines,
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      Array.from(
+        findNarratorDividerNodeIds({
+          origin_kind: null,
+          has_dialog_chains: true,
+          lines: chainedNarratorLines,
+        }),
+      ),
+    ).toEqual([]);
+  });
+
+  it("extracts valid nextTalks jump targets, meta strip presence, and redacted metadata cast", () => {
+    expect(
+      getConversationNextTalks({
+        next_talks: [
+          { conv_key: "npc:1417/talk:1:10:0", talk_id: 1, label: "About the forge..." },
+          { conv_key: "  ", talk_id: 2, label: "Invalid empty key" },
+          { conv_key: "npc:1417/talk:3:30:0", talk_id: 3, label: "   " },
+        ],
+      }),
+    ).toEqual([{ conv_key: "npc:1417/talk:1:10:0", talk_id: 1, label: "About the forge..." }]);
+    expect(getConversationNextTalks({})).toEqual([]);
+
+    expect(hasConversationMetaStrip({})).toBe(false);
+    expect(
+      hasConversationMetaStrip({ origin_kind: null, origin_label: "  ", conditions: [] }),
+    ).toBe(false);
+    expect(hasConversationMetaStrip({ origin_kind: "blossom" })).toBe(true);
+    expect(hasConversationMetaStrip({ origin_kind: null, origin_label: "七天神像" })).toBe(true);
+    expect(
+      hasConversationMetaStrip({
+        origin_kind: null,
+        conditions: [{ kind: "time_night" }],
+      }),
+    ).toBe(true);
+
+    expect(
+      getRedactedMetadataCast({
+        has_unredacted_speakers: true,
+        metadata_speakers: ["迪奥娜", "班尼特"],
+      }),
+    ).toBeNull();
+    expect(
+      getRedactedMetadataCast({
+        has_unredacted_speakers: false,
+        metadata_speakers: [],
+      }),
+    ).toBeNull();
+    expect(
+      getRedactedMetadataCast({
+        has_unredacted_speakers: false,
+        metadata_speakers: ["迪奥娜", "班尼特", "菲谢尔", "米卡", "莉奈娅", "娜秋申卡", "塞琉斯"],
+      }),
+    ).toEqual({
+      visible: ["迪奥娜", "班尼特", "菲谢尔", "米卡", "莉奈娅"],
+      overflowCount: 2,
+    });
   });
 });

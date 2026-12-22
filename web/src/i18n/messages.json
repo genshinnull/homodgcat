@@ -1137,12 +1137,12 @@
       "zh-Hans": "面包屑导航"
     },
     "omniboxLabel": {
-      "en": "Quick jump to chapter, quest, event, Travelers' Tales, or speaker",
-      "zh-Hans": "快速跳转至章节、任务、活动、游逸旅闻或角色"
+      "en": "Quick jump to chapter, quest, event, mode, NPC, or speaker",
+      "zh-Hans": "快速跳转至章节、任务、活动、常驻玩法、NPC 或角色"
     },
     "omniboxPlaceholder": {
-      "en": "Jump to chapter, quest, event, Travelers' Tales, or speaker...",
-      "zh-Hans": "快速跳转章节、任务、活动、游逸旅闻或角色…"
+      "en": "Jump to chapter, quest, event, mode, NPC, or speaker...",
+      "zh-Hans": "快速跳转章节、任务、活动、常驻玩法、NPC 或角色…"
     },
     "omniboxShortPlaceholder": {
       "en": "Quick jump to any item or speaker...",
@@ -1153,16 +1153,16 @@
       "zh-Hans": "清空快速跳转"
     },
     "omniboxCollectionsGroup": {
-      "en": "Chapters, Quests & Events",
-      "zh-Hans": "章节、任务与活动"
+      "en": "Chapters, Quests & Collections",
+      "zh-Hans": "章节、任务与合集"
     },
     "omniboxTagsGroup": {
       "en": "Quest Tags",
       "zh-Hans": "任务标签"
     },
     "omniboxPoolsGroup": {
-      "en": "World & Other",
-      "zh-Hans": "大世界与其他"
+      "en": "Unlinked Archives",
+      "zh-Hans": "未归类"
     },
     "omniboxSpeakersGroup": {
       "en": "Speakers (Search in Text)",
@@ -1183,7 +1183,7 @@
       },
       "tags": {
         "en": "Quest Tags",
-        "zh-Hans": "任务标签"
+        "zh-Hans": "标签"
       },
       "events": {
         "en": "Events",
@@ -1191,11 +1191,49 @@
       },
       "anecdotes": {
         "en": "Travelers' Tales",
-        "zh-Hans": "游逸旅闻"
+        "zh-Hans": "逸闻"
       },
-      "pools": {
-        "en": "World & Other",
-        "zh-Hans": "大世界与其他"
+      "modes": {
+        "en": "Permanent Modes",
+        "zh-Hans": "常驻玩法"
+      },
+      "world": {
+        "en": "Open World",
+        "zh-Hans": "大世界"
+      },
+      "archives": {
+        "en": "Unlinked",
+        "zh-Hans": "未归类"
+      }
+    },
+    "subTabs": {
+      "modesAriaLabel": {
+        "en": "Permanent mode categories",
+        "zh-Hans": "常驻玩法分类"
+      },
+      "worldAriaLabel": {
+        "en": "Open world categories",
+        "zh-Hans": "大世界分类"
+      },
+      "homeworld": {
+        "en": "Serenitea Pot",
+        "zh-Hans": "尘歌壶"
+      },
+      "gcg": {
+        "en": "Genius Invokation TCG",
+        "zh-Hans": "七圣召唤"
+      },
+      "role_combat": {
+        "en": "Imaginarium Theater",
+        "zh-Hans": "幻想真境剧诗"
+      },
+      "npc": {
+        "en": "NPC",
+        "zh-Hans": "NPC"
+      },
+      "interactable": {
+        "en": "Objects & Boards",
+        "zh-Hans": "交互物与公告板"
       }
     },
     "families": {
@@ -1255,9 +1293,29 @@
         "en": "Event World Talks",
         "zh-Hans": "活动大世界对话"
       },
+      "homeworld": {
+        "en": "Serenitea Pot",
+        "zh-Hans": "尘歌壶"
+      },
+      "gcg": {
+        "en": "Genius Invokation TCG",
+        "zh-Hans": "七圣召唤"
+      },
+      "role_combat": {
+        "en": "Imaginarium Theater",
+        "zh-Hans": "幻想真境剧诗"
+      },
+      "npc": {
+        "en": "World NPC",
+        "zh-Hans": "大世界 NPC"
+      },
+      "interactable": {
+        "en": "Objects & Boards",
+        "zh-Hans": "交互物与公告板"
+      },
       "talk_type": {
-        "en": "World Dialogue Pool",
-        "zh-Hans": "大世界对话池"
+        "en": "Unlinked Pool",
+        "zh-Hans": "未归类对话池"
       },
       "global_dialog": {
         "en": "Global / Standalone Lines",
@@ -1308,29 +1366,13 @@
     },
     "pools": {
       "labels": {
-        "talk_type:FREE": {
-          "en": "Free-Roam Dialogue",
-          "zh-Hans": "自由对话"
-        },
         "talk_type:NARRATOR": {
-          "en": "Triggered Voiceovers",
-          "zh-Hans": "触发式语音"
-        },
-        "talk_type:GADGET": {
-          "en": "Object Interactions",
-          "zh-Hans": "物件交互对话"
-        },
-        "talk_type:BLOSSOM": {
-          "en": "Mining Outcrop Hints",
-          "zh-Hans": "矿点提示对话"
-        },
-        "talk_type:SCENERY": {
-          "en": "Scenic / Ambient NPCs",
-          "zh-Hans": "场景氛围对话"
+          "en": "Unlinked Voiceovers",
+          "zh-Hans": "未归类触发语音"
         },
         "talk_type:OTHER": {
-          "en": "Other & Furnishing Talks",
-          "zh-Hans": "其他 / 摆设对话"
+          "en": "Uncategorized Talks",
+          "zh-Hans": "其他未归类对话"
         },
         "global_dialog": {
           "en": "Global / Standalone Lines",
@@ -1342,29 +1384,13 @@
         }
       },
       "descriptions": {
-        "talk_type:FREE": {
-          "en": "Open-world NPC conversations, shops, and ambient chatter not bound to a quest.",
-          "zh-Hans": "不绑定具体任务的大世界 NPC 日常闲聊、商店与探索对话。"
-        },
         "talk_type:NARRATOR": {
-          "en": "Location-triggered exploration voiceovers and Paimon field commentary.",
-          "zh-Hans": "大世界探索或特定区域触发的语音旁白与派蒙随行评论。"
-        },
-        "talk_type:GADGET": {
-          "en": "Interactive mechanisms, puzzles, signposts, and gadget prompts.",
-          "zh-Hans": "机关、解谜、路牌与大世界可交互物件的对话内容。"
-        },
-        "talk_type:BLOSSOM": {
-          "en": "Blacksmith and NPC daily rich ore outcrop location hints.",
-          "zh-Hans": "铁匠与各地 NPC 提供的每日富矿点位置提示对话。"
-        },
-        "talk_type:SCENERY": {
-          "en": "Ambient background NPC talks tied to regional scenes and viewpoints.",
-          "zh-Hans": "与地区场景或特定氛围点位关联的环境 NPC 对话。"
+          "en": "Unlinked location-triggered exploration voiceovers and Paimon field commentary not bound to a quest.",
+          "zh-Hans": "未绑定具体任务的大世界探索语音旁白与派蒙随行评论。"
         },
         "talk_type:OTHER": {
-          "en": "Serenitea Pot interactive furnishing lines and uncategorized talks.",
-          "zh-Hans": "尘歌壶可交互摆设对话及其他未归类对话。"
+          "en": "Orphaned or uncategorized talks without a quest, permanent mode, or world entity owner.",
+          "zh-Hans": "未关联到任务、常驻玩法或大世界实体的散落与未归类对话。"
         },
         "global_dialog": {
           "en": "Standalone dialog nodes not referenced by a talk graph or quest.",
@@ -1374,6 +1400,62 @@
           "en": "On-screen subtitle reminders played during gameplay, domains, and combat.",
           "zh-Hans": "秘境、战斗与探索过程中在屏幕上方弹出的提示字幕与语音。"
         }
+      }
+    },
+    "origins": {
+      "narrator": {
+        "en": "Narrator",
+        "zh-Hans": "旁白"
+      },
+      "quest_optional": {
+        "en": "Optional Dialogue",
+        "zh-Hans": "可选对话"
+      },
+      "quest_followup": {
+        "en": "Post-Quest",
+        "zh-Hans": "任务后续"
+      },
+      "npc_other": {
+        "en": "Thoughts & Ambient",
+        "zh-Hans": "心声 / 闲聊"
+      },
+      "blossom": {
+        "en": "Crystal Outcrop",
+        "zh-Hans": "魔晶矿"
+      },
+      "gift_set": {
+        "en": "Gift Set: {label}",
+        "zh-Hans": "赠礼套装：{label}"
+      }
+    },
+    "conditions": {
+      "quest_complete": {
+        "en": "Unlocked after \"{title}\"",
+        "zh-Hans": "完成「{title}」后解锁"
+      },
+      "quest_active": {
+        "en": "During \"{title}\"",
+        "zh-Hans": "「{title}」进行中"
+      },
+      "time_day": {
+        "en": "Daytime",
+        "zh-Hans": "白天"
+      },
+      "time_night": {
+        "en": "Nighttime",
+        "zh-Hans": "夜晚"
+      },
+      "fetter_level": {
+        "en": "Friendship Lv.{level}",
+        "zh-Hans": "好感 Lv.{level}"
+      },
+      "active_avatar": {
+        "en": "Specific Character",
+        "zh-Hans": "特定角色"
+      },
+      "active_avatar_named": {
+        "en": "Character: {name}",
+        "zh-Hans": "特定角色：{name}"
       }
     },
     "browse": {
@@ -1400,6 +1482,30 @@
       "filterAnecdotesPlaceholder": {
         "en": "Filter Travelers' Tales by title or ID...",
         "zh-Hans": "按游逸旅闻标题或 ID 筛选…"
+      },
+      "filterHomeworldPlaceholder": {
+        "en": "Filter Serenitea Pot companions, spirits, or furnishings...",
+        "zh-Hans": "按尘歌壶同伴、壶灵、摆设或 ID 筛选…"
+      },
+      "filterGcgPlaceholder": {
+        "en": "Filter Genius Invokation TCG challengers by name or ID...",
+        "zh-Hans": "按七圣召唤牌手名或 ID 筛选…"
+      },
+      "filterRoleCombatPlaceholder": {
+        "en": "Filter Imaginarium Theater characters by name or ID...",
+        "zh-Hans": "按幻想真境剧诗角色名或 ID 筛选…"
+      },
+      "filterNpcPlaceholder": {
+        "en": "Search open-world NPCs by name or npc:ID...",
+        "zh-Hans": "按大世界 NPC 名称或 npc:ID 搜索…"
+      },
+      "clearNpcSearch": {
+        "en": "Clear NPC search",
+        "zh-Hans": "清空 NPC 搜索"
+      },
+      "filterInteractablePlaceholder": {
+        "en": "Filter world objects & boards by region or category...",
+        "zh-Hans": "按地区或分类筛选交互物与公告板…"
       },
       "questsCount": {
         "en": "{count} quests",
@@ -1460,6 +1566,22 @@
       "tagsIntro": {
         "en": "Quest tags classify themed quest groups across families, including quests without an assigned chapter. Select a tag to browse its quests.",
         "zh-Hans": "任务标签用于归类跨系列或未归属章节的专题任务，点击标签可浏览该类别下的全部任务。"
+      },
+      "modesIntro": {
+        "en": "Permanent gameplay mode dialogue organized by companion, challenger, and lobby character across Serenitea Pot, Genius Invokation TCG, and Imaginarium Theater.",
+        "zh-Hans": "收录尘歌壶同伴与摆设、七圣召唤牌手及幻想真境剧诗大厅角色的常驻玩法对话。"
+      },
+      "worldNpcIntro": {
+        "en": "Permanent open-world NPCs across Teyvat, combining regular conversations, ambient thoughts, and crystal outcrop hints.",
+        "zh-Hans": "收录提瓦特各地常驻大世界 NPC 的日常对话、心声闲聊与魔晶矿提示。"
+      },
+      "worldInteractableIntro": {
+        "en": "World noticeboards, statues, investigation points, and interactive objects grouped by region and category.",
+        "zh-Hans": "按地区与类别整理的各地公告板、七天神像、调查点与可交互物件对话。"
+      },
+      "archivesIntro": {
+        "en": "Residual unlinked archives without a quest, permanent mode, or world entity owner, including standalone voiceovers, screen reminders, and unlinked talks.",
+        "zh-Hans": "未归类对话池仅保留未关联到任务、常驻玩法或大世界实体的残余对话，支持分页浏览、按节点 ID 定位上下文窗口或直达文本搜索。"
       },
       "poolsIntro": {
         "en": "Unbounded pools collect open-world, ambient, and standalone lines outside quests. Browse by page, jump to a dialog node window, or filter speakers directly into Text Search.",
@@ -1827,6 +1949,14 @@
         "en": "Jumped to #{node}",
         "zh-Hans": "已定位至 #{node}"
       },
+      "nextTalksLabel": {
+        "en": "Follow-up",
+        "zh-Hans": "后续对话"
+      },
+      "jumpedToConversation": {
+        "en": "Jumped to conversation",
+        "zh-Hans": "已定位至目标对话段"
+      },
       "redactedBadge": {
         "en": "{count} redacted",
         "zh-Hans": "{count} 句隐藏"
@@ -1966,6 +2096,18 @@
       "speakersRecoveredBadge": {
         "en": "Speakers in metadata",
         "zh-Hans": "含角色名"
+      },
+      "metadataParticipantsLabel": {
+        "en": "Metadata cast",
+        "zh-Hans": "元数据参与角色"
+      },
+      "metadataParticipantsTooltip": {
+        "en": "Participant NPCs recovered from talk metadata (line-level speakers redacted)",
+        "zh-Hans": "由对话元数据恢复的参与角色（逐句说话人已隐藏）"
+      },
+      "metadataParticipantsOverflow": {
+        "en": "+{count}",
+        "zh-Hans": "+{count}"
       },
       "unattachedRedactedHeading": {
         "en": "Additional Redacted Conversations",

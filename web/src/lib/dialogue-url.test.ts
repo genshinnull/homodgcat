@@ -13,7 +13,10 @@ import {
   buildDuplicateNodeRefKeys,
   encodePathSegment,
   getCollectionDisplayTitle,
+  getCollectionKindLabel,
   getKnownChapterStyleBadge,
+  getParentTabForCollection,
+  getPoolDescription,
   getPoolLabel,
   getQuestTagLabel,
   hasCollectionChangelogUpdates,
@@ -181,9 +184,23 @@ describe("dialogue-url", () => {
         page: 2,
       }),
     ).toBe("/dialogue?channel=BETA&locale=EN&tab=quests&change=new&page=2");
-    expect(buildDialogueIndexUrl({ tab: "pools", change: "changed" })).toBe(
-      "/dialogue?tab=pools&change=changed",
+    expect(buildDialogueIndexUrl({ tab: "archives", change: "changed" })).toBe(
+      "/dialogue?tab=archives&change=changed",
     );
+    expect(buildDialogueIndexUrl({ tab: "modes" })).toBe("/dialogue?tab=modes");
+    expect(buildDialogueIndexUrl({ tab: "modes", sub: "homeworld" })).toBe("/dialogue?tab=modes");
+    expect(buildDialogueIndexUrl({ tab: "modes", sub: "gcg" })).toBe("/dialogue?tab=modes&sub=gcg");
+    expect(buildDialogueIndexUrl({ tab: "modes", sub: "role_combat", locale: "EN" })).toBe(
+      "/dialogue?locale=EN&tab=modes&sub=role_combat",
+    );
+    expect(buildDialogueIndexUrl({ tab: "world" })).toBe("/dialogue?tab=world");
+    expect(buildDialogueIndexUrl({ tab: "world", sub: "npc", page: 2 })).toBe(
+      "/dialogue?tab=world&page=2",
+    );
+    expect(buildDialogueIndexUrl({ tab: "world", sub: "interactable" })).toBe(
+      "/dialogue?tab=world&sub=interactable",
+    );
+    expect(buildDialogueIndexUrl({ tab: "chapters", sub: "gcg" })).toBe("/dialogue");
 
     expect(buildDialogueChapterUrl(10280, "CHS", "REL")).toBe("/dialogue/chapters/10280");
     expect(buildDialogueChapterUrl(10280, "EN", "BETA")).toBe(
@@ -383,15 +400,25 @@ describe("dialogue-url", () => {
   it("resolves verified bilingual terminology with raw-ID fallback for unknown tags", () => {
     const zh = getMessages("zh-Hans");
     const en = getMessages("en");
-    expect(zh.dialogue.tabs.anecdotes).toBe("游逸旅闻");
+    expect(zh.dialogue.tabs.anecdotes).toBe("逸闻");
     expect(en.dialogue.tabs.anecdotes).toBe("Travelers' Tales");
+    expect(zh.dialogue.tabs.modes).toBe("常驻玩法");
+    expect(zh.dialogue.tabs.world).toBe("大世界");
+    expect(zh.dialogue.tabs.archives).toBe("未归类");
+    expect(getCollectionKindLabel("homeworld", zh)).toBe("尘歌壶");
+    expect(getCollectionKindLabel("gcg", zh)).toBe("七圣召唤");
+    expect(getCollectionKindLabel("role_combat", zh)).toBe("幻想真境剧诗");
+    expect(getCollectionKindLabel("npc", zh)).toBe("大世界 NPC");
+    expect(getCollectionKindLabel("interactable", zh)).toBe("交互物与公告板");
     expect(getQuestTagLabel("MAINQUEST_TAG_FLOWERLAND", zh)).toBe("伴月纪闻");
     expect(getQuestTagLabel("MAINQUEST_TAG_FLOWERLAND", en)).toBe("Selenic Chronicles");
     expect(getQuestTagLabel("MAINQUEST_TAG_FUTURE_UNKNOWN", zh)).toBe(
       "MAINQUEST_TAG_FUTURE_UNKNOWN",
     );
-    expect(getPoolLabel("talk_type:BLOSSOM", zh)).toBe("矿点提示对话");
-    expect(getPoolLabel("talk_type:BLOSSOM", en)).toBe("Mining Outcrop Hints");
+    expect(getPoolLabel("talk_type:NARRATOR", zh)).toBe("未归类触发语音");
+    expect(getPoolLabel("talk_type:NARRATOR", en)).toBe("Unlinked Voiceovers");
+    expect(getPoolDescription("talk_type:OTHER", zh)).toBeTruthy();
+    expect(getPoolDescription("talk_type:FREE", zh)).toBeNull();
     expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_AQ", zh)).toBeNull();
     expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_PERSONALLINE", zh)).toBe("传说任务");
     expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_TRIBAL", en)).toBe("Tribal Chronicles");
@@ -408,7 +435,64 @@ describe("dialogue-url", () => {
       ),
     ).toBe("A New Star Approaches");
     expect(
-      getCollectionDisplayTitle({ collection_id: "talk_type:BLOSSOM", kind: "talk_type" }, zh),
-    ).toBe("矿点提示对话");
+      getCollectionDisplayTitle({ collection_id: "talk_type:NARRATOR", kind: "talk_type" }, zh),
+    ).toBe("未归类触发语音");
+  });
+
+  it("maps every collection kind to its exact parent browse tab and sub-switcher", () => {
+    expect(getParentTabForCollection("quest:306", "quest")).toEqual({ tab: "quests", sub: null });
+    expect(getParentTabForCollection("anecdote:101", "anecdote")).toEqual({
+      tab: "anecdotes",
+      sub: null,
+    });
+    expect(getParentTabForCollection("activity_talk:2045", "activity_talk")).toEqual({
+      tab: "events",
+      sub: null,
+    });
+    expect(getParentTabForCollection("homeworld:9047", "homeworld")).toEqual({
+      tab: "modes",
+      sub: "homeworld",
+    });
+    expect(getParentTabForCollection("gcg:9501", "gcg")).toEqual({
+      tab: "modes",
+      sub: "gcg",
+    });
+    expect(getParentTabForCollection("role_combat:9500", "role_combat")).toEqual({
+      tab: "modes",
+      sub: "role_combat",
+    });
+    expect(getParentTabForCollection("npc:1417", "npc")).toEqual({
+      tab: "world",
+      sub: "npc",
+    });
+    expect(getParentTabForCollection("interactable:gadget_mondstadt", "interactable")).toEqual({
+      tab: "world",
+      sub: "interactable",
+    });
+    expect(getParentTabForCollection("talk_type:NARRATOR", "talk_type")).toEqual({
+      tab: "archives",
+      sub: null,
+    });
+    expect(getParentTabForCollection("global_dialog", "global_dialog")).toEqual({
+      tab: "archives",
+      sub: null,
+    });
+    expect(getParentTabForCollection("reminder", "reminder")).toEqual({
+      tab: "archives",
+      sub: null,
+    });
+
+    const gcgParent = getParentTabForCollection("gcg:9501", "gcg");
+    expect(buildDialogueIndexUrl({ tab: gcgParent.tab, sub: gcgParent.sub })).toBe(
+      "/dialogue?tab=modes&sub=gcg",
+    );
+    const interParent = getParentTabForCollection("interactable:readable_boards", "interactable");
+    expect(buildDialogueIndexUrl({ tab: interParent.tab, sub: interParent.sub })).toBe(
+      "/dialogue?tab=world&sub=interactable",
+    );
+    const poolParent = getParentTabForCollection("reminder", "reminder");
+    expect(buildDialogueIndexUrl({ tab: poolParent.tab, sub: poolParent.sub })).toBe(
+      "/dialogue?tab=archives",
+    );
   });
 });

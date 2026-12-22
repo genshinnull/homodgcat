@@ -1,5 +1,6 @@
 import type {
   CollectionSpeakerBreakdown,
+  ConversationJumpTarget,
   ConversationView,
   DialogueChangelogEntry,
   DialogueLineView,
@@ -1133,6 +1134,77 @@ export function computeSpeakerVoicedBarPercents(
     Math.min(100, Math.round((clampedVoiced / newLineCount) * 100)),
   );
   return { totalPct, voicedOfBarPct };
+}
+
+export const MAX_VISIBLE_REDACTED_METADATA_SPEAKERS = 5;
+
+export interface RedactedMetadataCastView {
+  readonly visible: readonly string[];
+  readonly overflowCount: number;
+}
+
+export function findNarratorDividerNodeIds(
+  conversation: Pick<ConversationView, "origin_kind" | "has_dialog_chains" | "lines">,
+): ReadonlySet<number> {
+  if (conversation.origin_kind !== "narrator" || !conversation.has_dialog_chains) {
+    return new Set<number>();
+  }
+  const lines = conversation.lines ?? [];
+  if (lines.length <= 1) {
+    return new Set<number>();
+  }
+  const referenced = new Set<number>();
+  for (const line of lines) {
+    for (const targetId of line.next_dialog_ids ?? []) {
+      if (targetId !== line.dialog_node_id) {
+        referenced.add(targetId);
+      }
+    }
+  }
+  const dividerNodeIds = new Set<number>();
+  for (let i = 1; i < lines.length; i += 1) {
+    const nodeId = lines[i]!.dialog_node_id;
+    if (!referenced.has(nodeId)) {
+      dividerNodeIds.add(nodeId);
+    }
+  }
+  return dividerNodeIds;
+}
+
+export function getConversationNextTalks(
+  conversation: Pick<ConversationView, "next_talks">,
+): readonly ConversationJumpTarget[] {
+  return (conversation.next_talks ?? []).filter(
+    (target) => target.conv_key.trim().length > 0 && target.label.trim().length > 0,
+  );
+}
+
+export function hasConversationMetaStrip(
+  conversation: Pick<ConversationView, "origin_kind" | "origin_label" | "conditions">,
+): boolean {
+  return (
+    (conversation.origin_kind !== null && conversation.origin_kind !== undefined) ||
+    Boolean(conversation.origin_label && conversation.origin_label.trim().length > 0) ||
+    (conversation.conditions?.length ?? 0) > 0
+  );
+}
+
+export function getRedactedMetadataCast(
+  talk: Pick<RedactedTalkView, "has_unredacted_speakers" | "metadata_speakers">,
+  maxVisible = MAX_VISIBLE_REDACTED_METADATA_SPEAKERS,
+): RedactedMetadataCastView | null {
+  if (talk.has_unredacted_speakers) {
+    return null;
+  }
+  const names = (talk.metadata_speakers ?? []).filter((name) => name.trim().length > 0);
+  if (names.length === 0) {
+    return null;
+  }
+  const limit = Math.max(1, maxVisible);
+  return {
+    visible: names.slice(0, limit),
+    overflowCount: Math.max(0, names.length - limit),
+  };
 }
 
 export function scrollElementIntoViewAsync(

@@ -29,6 +29,7 @@
     buildDialogueIndexUrl,
     getCollectionDisplayTitle,
     getCollectionKindLabel,
+    getParentTabForCollection,
   } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
@@ -114,15 +115,7 @@
     el.focus({ preventScroll: true });
   }
 
-  const parentTab = $derived(
-    isPool
-      ? "pools"
-      : data.collection_kind === "anecdote"
-        ? "anecdotes"
-        : data.collection_kind === "activity_talk"
-          ? "events"
-          : "quests",
-  );
+  const parentTab = $derived(getParentTabForCollection(conv.collection_id, data.collection_kind));
 
   async function applyHashLanding(): Promise<void> {
     if (destroyed || typeof window === "undefined") {
@@ -243,7 +236,12 @@
         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
       >
         <AppLink
-          href={buildDialogueIndexUrl({ channel, tab: parentTab, locale })}
+          href={buildDialogueIndexUrl({
+            channel,
+            tab: parentTab.tab,
+            sub: parentTab.sub,
+            locale,
+          })}
           class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
         >
           {t.dialogue.chapterPage.breadcrumbRoot}

@@ -13,9 +13,20 @@ import type { Channel, Locale } from "@/lib/search-url.ts";
 export type CollectionKind = CollectionSummary["kind"];
 export type QuestFamily = NonNullable<CollectionSummary["quest_family"]>;
 export type DialogueTab = DialogueIndexQueryState["tab"];
+export type DialogueModeSub = "homeworld" | "gcg" | "role_combat";
+export type DialogueWorldSub = "npc" | "interactable";
+export type DialogueSub = DialogueModeSub | DialogueWorldSub;
 export type DialogueChangeFilter = NonNullable<DialogueIndexQueryState["change"]>;
 export type DialogueChangelogSubView = DialogueChangelogQueryState["view"];
 export type DialogueCollectionView = NonNullable<DialogueCollectionQueryState["view"]>;
+
+export const DEFAULT_MODE_SUB: DialogueModeSub = "homeworld";
+export const DEFAULT_WORLD_SUB: DialogueWorldSub = "npc";
+
+export interface CollectionParentTab {
+  readonly tab: DialogueTab;
+  readonly sub: DialogueSub | null;
+}
 
 const DEFAULT_DIALOGUE_PAGE_SIZE = 50;
 const DEFAULT_POOL_RADIUS = 25;
@@ -57,6 +68,11 @@ export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): 
   appendCommonParams(params, { channel: state.channel, locale: state.locale });
   if (state.tab !== undefined && state.tab !== "chapters") {
     params.set("tab", state.tab);
+  }
+  if (state.tab === "modes" && (state.sub === "gcg" || state.sub === "role_combat")) {
+    params.set("sub", state.sub);
+  } else if (state.tab === "world" && state.sub === "interactable") {
+    params.set("sub", state.sub);
   }
   if (state.quest_family) {
     params.set("family", state.quest_family);
@@ -354,6 +370,34 @@ export function getQuestFamilyLabel(family: QuestFamily, t: Messages): string {
 
 export function getCollectionKindLabel(kind: CollectionKind, t: Messages): string {
   return t.dialogue.collectionKinds[kind];
+}
+
+export function getParentTabForCollection(
+  _collectionId: string,
+  kind: CollectionKind,
+): CollectionParentTab {
+  switch (kind) {
+    case "anecdote":
+      return { tab: "anecdotes", sub: null };
+    case "activity_talk":
+      return { tab: "events", sub: null };
+    case "homeworld":
+      return { tab: "modes", sub: "homeworld" };
+    case "gcg":
+      return { tab: "modes", sub: "gcg" };
+    case "role_combat":
+      return { tab: "modes", sub: "role_combat" };
+    case "npc":
+      return { tab: "world", sub: "npc" };
+    case "interactable":
+      return { tab: "world", sub: "interactable" };
+    case "talk_type":
+    case "global_dialog":
+    case "reminder":
+      return { tab: "archives", sub: null };
+    case "quest":
+      return { tab: "quests", sub: null };
+  }
 }
 
 export function getCollectionDisplayTitle(
