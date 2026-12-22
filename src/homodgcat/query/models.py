@@ -34,6 +34,8 @@ from homodgcat.core.types import (
     ChangelogFilter,
     Channel,
     CollectionKind,
+    ConditionBadgeKind,
+    ConversationOriginKind,
     ConversationSourceKind,
     DialogueChangeFilter,
     DialogueChangelogStatus,
@@ -363,6 +365,7 @@ class RedactedTalkView(Struct, frozen=True, kw_only=True):
     line_count: int = 0
     voiced_line_count: int = 0
     has_unredacted_speakers: bool = False
+    metadata_speakers: list[str] = field(default_factory=list)
     lines: list[RedactedLineView] = field(default_factory=list)
 
 
@@ -405,6 +408,20 @@ class DialogueLineView(Struct, frozen=True, kw_only=True):
     change: HitChange | None = None
 
 
+class ConditionBadgeView(Struct, frozen=True, kw_only=True, gc=False):
+    kind: ConditionBadgeKind
+    quest_id: int | None = None
+    quest_title: str | None = None
+    level: int | None = None
+    label: str | None = None
+
+
+class ConversationJumpTarget(Struct, frozen=True, kw_only=True, gc=False):
+    conv_key: str
+    talk_id: int
+    label: str
+
+
 class ConversationView(Struct, frozen=True, kw_only=True):
     conversation_key: str
     collection_id: str
@@ -415,6 +432,11 @@ class ConversationView(Struct, frozen=True, kw_only=True):
     seq_idx: int = 0
     line_count: int = 0
     lines: list[DialogueLineView] = field(default_factory=list)
+    origin_kind: ConversationOriginKind | None = None
+    origin_label: str | None = None
+    has_dialog_chains: bool = False
+    conditions: list[ConditionBadgeView] = field(default_factory=list)
+    next_talks: list[ConversationJumpTarget] = field(default_factory=list)
 
 
 class SubtitleSecondary(Struct, frozen=True, kw_only=True):
@@ -597,6 +619,20 @@ class DialogueBrowseCounts(Struct, frozen=True, kw_only=True, gc=False):
     activities: int
     anecdotes: int
     pools: int
+    homeworld: int = 0
+    gcg: int = 0
+    role_combat: int = 0
+    npc: int = 0
+    interactable: int = 0
+
+
+class CollectionListPage(Struct, frozen=True, kw_only=True):
+    kind: CollectionKind
+    items: list[CollectionSummary] = field(default_factory=list)
+    total: int
+    page: int
+    limit: int
+    change_counts: DialogueChangeFilterCounts | None = None
 
 
 class QuestListPage(Struct, frozen=True, kw_only=True):
@@ -947,10 +983,15 @@ __all__ = [
     "ChapterSummary",
     "CollectionDetail",
     "CollectionKind",
+    "CollectionListPage",
     "CollectionSearchHit",
     "CollectionSpeakerBreakdown",
     "CollectionSummary",
+    "ConditionBadgeKind",
+    "ConditionBadgeView",
     "ConversationContextSecondary",
+    "ConversationJumpTarget",
+    "ConversationOriginKind",
     "ConversationResponse",
     "ConversationSourceKind",
     "ConversationView",

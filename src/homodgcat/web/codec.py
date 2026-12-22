@@ -37,7 +37,9 @@ from homodgcat.web.models import (
     DialogueCollectionQueryState,
     DialogueCollectionView,
     DialogueIndexQueryState,
+    DialogueModeSub,
     DialogueTab,
+    DialogueWorldSub,
     ExcelChangelogQueryState,
     ExcelDiffQueryState,
     ExcelFileQueryState,
@@ -96,6 +98,11 @@ _COLLECTION_KIND_LOOKUP: dict[str, CollectionKind] = {
     "quest": "quest",
     "anecdote": "anecdote",
     "activity_talk": "activity_talk",
+    "homeworld": "homeworld",
+    "gcg": "gcg",
+    "role_combat": "role_combat",
+    "npc": "npc",
+    "interactable": "interactable",
     "talk_type": "talk_type",
     "global_dialog": "global_dialog",
     "reminder": "reminder",
@@ -113,7 +120,19 @@ _DIALOGUE_TAB_LOOKUP: dict[str, DialogueTab] = {
     "tags": "tags",
     "events": "events",
     "anecdotes": "anecdotes",
-    "pools": "pools",
+    "modes": "modes",
+    "world": "world",
+    "archives": "archives",
+    "pools": "archives",
+}
+_DIALOGUE_MODE_SUB_LOOKUP: dict[str, DialogueModeSub] = {
+    "homeworld": "homeworld",
+    "gcg": "gcg",
+    "role_combat": "role_combat",
+}
+_DIALOGUE_WORLD_SUB_LOOKUP: dict[str, DialogueWorldSub] = {
+    "npc": "npc",
+    "interactable": "interactable",
 }
 _DIALOGUE_CL_VIEW_LOOKUP: dict[str, DialogueChangelogSubView] = {
     "collections": "collections",
@@ -828,6 +847,12 @@ def decode_dialogue_index(
     channel = parse_page_channel(params.get("channel"), has_beta=has_beta, has_rel=has_rel)
     raw_tab = (_first_param(params, "tab") or "chapters").strip().lower()
     tab: DialogueTab = _DIALOGUE_TAB_LOOKUP.get(raw_tab, "chapters")
+    raw_sub = (_first_param(params, "sub") or "").strip().lower()
+    sub: DialogueModeSub | DialogueWorldSub | None = None
+    if tab == "modes":
+        sub = _DIALOGUE_MODE_SUB_LOOKUP.get(raw_sub, "homeworld")
+    elif tab == "world":
+        sub = _DIALOGUE_WORLD_SUB_LOOKUP.get(raw_sub, "npc")
     locale = parse_locale(_first_param(params, "locale"))
     quest_family = parse_quest_family(_first_param(params, "family"))
     chapter_style = _parse_bounded_str(_first_param(params, "style"), "style")
@@ -852,6 +877,7 @@ def decode_dialogue_index(
     return DialogueIndexQueryState(
         channel=channel,
         tab=tab,
+        sub=sub,
         locale=locale,
         quest_family=quest_family,
         chapter_style=chapter_style,

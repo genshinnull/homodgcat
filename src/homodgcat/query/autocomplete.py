@@ -7,12 +7,33 @@ import msgspec
 
 from homodgcat.bundle.connection import SqliteConnectionPool
 from homodgcat.core.tokenize import normalize_for_search
-from homodgcat.core.types import Channel, CollectionKind, Locale, QuestFamily, is_ascii_int
+from homodgcat.core.types import (
+    BOUNDED_COLLECTION_KINDS,
+    Channel,
+    CollectionKind,
+    Locale,
+    QuestFamily,
+    is_ascii_int,
+)
 from homodgcat.query import _sql, _validation
 from homodgcat.query import models as m
 
 MAX_AUTOCOMPLETE_QUERY_CHARS = 128
 _STR_LIST_DECODER = msgspec.json.Decoder(list[str])
+_PREFIXED_COLLECTION_KINDS: frozenset[str] = frozenset(BOUNDED_COLLECTION_KINDS)
+_AUTOCOMPLETE_KIND_PRIORITY: dict[str, int] = {
+    "anecdote": 0,
+    "quest": 1,
+    "activity_talk": 2,
+    "homeworld": 3,
+    "gcg": 4,
+    "role_combat": 5,
+    "npc": 6,
+    "interactable": 7,
+    "talk_type": 8,
+    "global_dialog": 9,
+    "reminder": 10,
+}
 
 
 class _NormQuery(NamedTuple):
@@ -26,6 +47,19 @@ def _parse_int(text: str, prefix: str = "") -> int | None:
         return None
     val = int(body)
     return val if str(val) == body else None
+
+
+def _parse_prefixed_id(text: str) -> tuple[str, str] | None:
+    prefix, sep, body = text.partition(":")
+    if not sep:
+        return None
+    cleaned_prefix = prefix.strip().lower()
+    cleaned_body = body.strip()
+    if not cleaned_body:
+        return None
+    if cleaned_prefix in _PREFIXED_COLLECTION_KINDS or cleaned_prefix in {"chapter", "activity"}:
+        return cleaned_prefix, cleaned_body
+    return None
 
 
 def _match_sql(
@@ -236,6 +270,24 @@ class AutocompleteService:
                 )
 
         with self._db_conn.acquire() as conn:
+            prefixed = _parse_prefixed_id(norm_query.lower)
+            prefixed_coll_kind = (
+                prefixed[0]
+                if prefixed is not None and prefixed[0] in _PREFIXED_COLLECTION_KINDS
+                else None
+            )
+            prefixed_body = prefixed[1] if prefixed is not None else None
+            canonical_coll_id = (
+                f"{prefixed_coll_kind}:{prefixed_body}"
+                if prefixed_coll_kind is not None and prefixed_body is not None
+                else norm_query.lower
+            )
+            prefixed_source_id = (
+                _parse_int(prefixed_body)
+                if prefixed_coll_kind is not None and prefixed_body is not None
+                else None
+            )
+            plain_int = _parse_int(norm_query.lower)
             filter_clauses, filter_params = _sql.collection_filter_sql(
                 kind, quest_family, prefix="dc."
             )
@@ -243,14 +295,26 @@ class AutocompleteService:
             filter_params.insert(0, channel)
             if kind is None:
                 filter_clauses.append("(dc.kind != 'activity_talk' OR LOWER(dc.collection_id) = ?)")
-                filter_params.append(norm_query.lower)
-            id_predicates = (
-                ("LOWER(dc.collection_id) = ?", norm_query.lower),
-                ("dc.source_id = ?", _parse_int(norm_query.lower)),
-            )
+                filter_params.append(canonical_coll_id)
+            id_predicates: list[tuple[str, object | None]] = [
+                ("LOWER(dc.collection_id) = ?", canonical_coll_id),
+                ("dc.source_id = ?", plain_int),
+            ]
+            extra_match_clauses: list[str] = []
+            extra_match_params: list[object] = []
+            if prefixed_coll_kind is not None:
+                if prefixed_source_id is not None:
+                    extra_match_clauses.append("(dc.kind = ? AND dc.source_id = ?)")
+                    extra_match_params.extend((prefixed_coll_kind, prefixed_source_id))
+                else:
+                    extra_match_clauses.append("INSTR(LOWER(dc.collection_id), ?) = 1")
+                    extra_match_params.append(canonical_coll_id)
             match_where, match_params = _match_sql(
                 norm_query, (f"dc.title_{loc_suffix}_norm",), id_predicates
             )
+            if extra_match_clauses:
+                match_where = f"({match_where[1:-1]} OR {' OR '.join(extra_match_clauses)})"
+                match_params.extend(extra_match_params)
             where_parts = [*filter_clauses, match_where]
             sql = (
                 f"SELECT dc.collection_id, dc.kind AS collection_kind, dc.quest_family, "
@@ -266,21 +330,43 @@ class AutocompleteService:
             )
             for row in _sql.query_dicts(conn, sql, [*filter_params, *match_params]):
                 collection_id = str(row["collection_id"])
+                coll_kind = str(row["collection_kind"])
                 source_id = _validation.opt_int(row["source_id"])
-                id_hit = norm_query.lower == collection_id.lower() or (
-                    source_id is not None and norm_query.lower == str(source_id)
+                lower_cid = collection_id.lower()
+                id_hit = (
+                    canonical_coll_id == lower_cid
+                    or (source_id is not None and plain_int == source_id)
+                    or (
+                        prefixed_coll_kind == coll_kind
+                        and prefixed_source_id is not None
+                        and source_id == prefixed_source_id
+                    )
                 )
-                best_tier = 0 if id_hit else _match_tier(norm_query, row)
+                if id_hit:
+                    best_tier: int | None = 0
+                elif (
+                    prefixed_coll_kind is not None
+                    and prefixed_source_id is None
+                    and lower_cid.startswith(canonical_coll_id)
+                ):
+                    best_tier = 2
+                else:
+                    best_tier = _match_tier(norm_query, row)
                 row["match_kind"] = "collection"
                 _add_hit(
                     best_tier,
-                    1 if row["collection_kind"] == "quest" else 0,
+                    _AUTOCOMPLETE_KIND_PRIORITY.get(coll_kind, len(_AUTOCOMPLETE_KIND_PRIORITY)),
                     _validation.as_int(row["sort_order"]),
                     collection_id,
                     row,
                 )
 
             if kind is None:
+                ch_id_query = (
+                    _parse_int(prefixed_body)
+                    if prefixed is not None and prefixed[0] == "chapter" and prefixed_body
+                    else plain_int
+                )
                 ch_clauses: list[str] = ["channel = ?"]
                 ch_params: list[object] = [channel]
                 if quest_family is not None:
@@ -293,7 +379,7 @@ class AutocompleteService:
                         f"num_{loc_suffix}_norm",
                         f"image_title_{loc_suffix}_norm",
                     ),
-                    (("chapter_id = ?", _parse_int(norm_query.lower, "chapter:")),),
+                    (("chapter_id = ?", ch_id_query),),
                 )
                 ch_clauses.append(ch_match_where)
                 ch_sql = (
@@ -305,7 +391,7 @@ class AutocompleteService:
                 )
                 for row in _sql.query_dicts(conn, ch_sql, [*ch_params, *ch_match_params]):
                     chapter_id = _validation.as_int(row["chapter_id"])
-                    id_hit = norm_query.lower in (str(chapter_id), f"chapter:{chapter_id}")
+                    id_hit = ch_id_query is not None and chapter_id == ch_id_query
                     tiers = (
                         tier
                         for col in ("norm", "num_norm", "img_norm")
@@ -316,10 +402,15 @@ class AutocompleteService:
                     _add_hit(best_tier, 0, chapter_id, f"chapter:{chapter_id}", row)
 
             if kind is None and quest_family is None:
+                act_id_query = (
+                    _parse_int(prefixed_body)
+                    if prefixed is not None and prefixed[0] == "activity" and prefixed_body
+                    else plain_int
+                )
                 act_match_where, act_match_params = _match_sql(
                     norm_query,
                     (f"a.name_{loc_suffix}_norm",),
-                    (("a.activity_id = ?", _parse_int(norm_query.lower, "activity:")),),
+                    (("a.activity_id = ?", act_id_query),),
                 )
                 act_sql = (
                     f"SELECT a.activity_id, a.name_{loc_suffix} AS title, "
@@ -334,7 +425,7 @@ class AutocompleteService:
                     activity_id = _validation.as_int(row["activity_id"])
                     has_direct = bool(row["has_direct"])
                     direct_cid = f"activity_talk:{activity_id}" if has_direct else None
-                    id_hit = norm_query.lower in (str(activity_id), f"activity:{activity_id}")
+                    id_hit = act_id_query is not None and activity_id == act_id_query
                     best_tier = 0 if id_hit else _match_tier(norm_query, row)
                     row["match_kind"], row["sort_order"] = "activity", activity_id
                     row["direct_collection_id"] = direct_cid

@@ -1841,27 +1841,44 @@ async def test_inertia_once_props_and_dialogue_routes_end_to_end(
         assert once_expected.isdisjoint(cached_props)
         assert "archive_stats" in cached_props
 
-        for tab in ("chapters", "quests", "tags", "events", "anecdotes", "pools"):
+        for raw_tab, expected_tab, expected_sub in (
+            ("chapters", "chapters", None),
+            ("quests", "quests", None),
+            ("tags", "tags", None),
+            ("events", "events", None),
+            ("anecdotes", "anecdotes", None),
+            ("modes", "modes", "homeworld"),
+            ("world", "world", "npc"),
+            ("archives", "archives", None),
+            ("pools", "archives", None),
+        ):
             tab_resp = await client.get(
                 "/dialogue",
-                params={"tab": tab},
+                params={"tab": raw_tab},
                 headers={"X-Inertia": "true"},
             )
             assert tab_resp.status_code == 200
             assert tab_resp.headers.get("x-robots-tag") == "noindex, nofollow"
             body = tab_resp.json()
             assert body["component"] == "DialogueIndex"
-            assert body["props"]["state"]["tab"] == tab
+            assert body["props"]["state"]["tab"] == expected_tab
+            assert body["props"]["state"]["sub"] == expected_sub
             assert once_expected <= set(body.get("onceProps", {}))
-            if tab == "quests":
+            if raw_tab == "quests":
                 qp = body["props"]["quests_page"]
                 assert isinstance(qp, dict)
                 assert isinstance(qp["quests"], list)
                 assert isinstance(qp["total"], int)
                 assert qp["offset"] == 0
-            if tab == "tags":
+            if raw_tab == "tags":
                 assert isinstance(body["props"]["quest_tags"], list)
                 assert body["props"]["counts"]["quest_tags"] == len(tags)
+            if raw_tab == "world":
+                cp = body["props"]["collections_page"]
+                assert isinstance(cp, dict)
+                assert cp["kind"] == "npc"
+                assert isinstance(cp["items"], list)
+                assert cp["page"] == 1
 
         huge_quests_resp = await client.get(
             "/dialogue",

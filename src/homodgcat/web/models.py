@@ -36,9 +36,12 @@ from homodgcat.query.models import (
     ChapterResponse,
     ChapterSummary,
     CollectionDetail,
+    CollectionListPage,
     CollectionSearchHit,
     CollectionSpeakerBreakdown,
     CollectionSummary,
+    ConditionBadgeView,
+    ConversationJumpTarget,
     ConversationResponse,
     DialogueBrowseCounts,
     DialogueChangeFilterCounts,
@@ -71,7 +74,18 @@ BUNDLE_DOWNLOAD_URL = DEFAULT_BUNDLE_URL
 
 type SearchInputMode = Literal["fuzzy", "exact", "key"]
 type ChangelogTab = Literal["excel", "text", "dialogue"]
-type DialogueTab = Literal["chapters", "quests", "tags", "events", "anecdotes", "pools"]
+type DialogueTab = Literal[
+    "chapters",
+    "quests",
+    "tags",
+    "events",
+    "anecdotes",
+    "modes",
+    "world",
+    "archives",
+]
+type DialogueModeSub = Literal["homeworld", "gcg", "role_combat"]
+type DialogueWorldSub = Literal["npc", "interactable"]
 type DialogueChangelogSubView = Literal["collections", "speakers"]
 type DialogueCollectionView = Literal["conversations", "redacted"]
 type ExcelViewMode = Literal["records", "json"]
@@ -424,6 +438,7 @@ class ChangelogPageProps(msgspec.Struct, frozen=True, kw_only=True):
 class DialogueIndexQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     channel: Channel
     tab: DialogueTab
+    sub: str | None = None
     locale: Locale
     quest_family: QuestFamily | None
     chapter_style: str | None
@@ -446,6 +461,8 @@ class DialogueIndexPageProps(msgspec.Struct, frozen=True, kw_only=True):
     quests_page: QuestListPage | None
     activities: list[ActivitySummary]
     anecdotes: list[CollectionSummary]
+    collections: list[CollectionSummary] = msgspec.field(default_factory=list)
+    collections_page: CollectionListPage | None = None
     pools: list[CollectionSummary]
 
 
@@ -690,7 +707,10 @@ WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     ChangelogPageProps,
     ChangelogSpeakerCollectionsResponse,
     CollectionAutocompleteResponse,
+    CollectionListPage,
     CollectionSpeakersResponse,
+    ConditionBadgeView,
+    ConversationJumpTarget,
     DialogueActivityPageProps,
     DialogueChangelogQueryState,
     DialogueChapterPageProps,

@@ -16,7 +16,11 @@ from homodgcat.bundle.models import (
     VOICE_NS_REMINDER,
     Manifest,
     SpeakerVariantCount,
+    StoredConditionBadge,
+    decode_condition_badges,
+    decode_int_list,
     decode_speaker_variants,
+    decode_str_list,
     unbounded_pool_collection_sql,
 )
 from homodgcat.core.diff import compute_diff_blocks, decode_diff_json
@@ -41,8 +45,11 @@ from homodgcat.query.autocomplete import AutocompleteService
 
 _CONVERSATION_COLUMNS = (
     "conversation_id, conv_key AS conversation_key, collection_id, subquest_id, "
-    "source_kind, talk_id, talk_type, seq_idx, line_count"
+    "source_kind, talk_id, talk_type, seq_idx, line_count, "
+    "origin_kind, origin_label_chs, origin_label_en, has_dialog_chains, "
+    "conds_json, next_talk_ids_json"
 )
+_MAX_SQLITE_INT = (1 << 63) - 1
 _SPEAKER_ID_COLUMNS = ("speaker_id", "override_speaker_id", "title_speaker_id")
 _CN_DIGITS: dict[str, int] = {
     "一": 1,
@@ -886,7 +893,8 @@ def _hydrate_redacted_talks(
         return []
     talk_sql = (
         "SELECT redacted_talk_id, collection_id, seq_idx, subquest_id, source_kind, "
-        "talk_id, line_count, voiced_line_count, has_unredacted_speakers "
+        "talk_id, line_count, voiced_line_count, has_unredacted_speakers, "
+        f"metadata_speakers_{loc_suffix}_json AS metadata_speakers_json "
         "FROM redacted_talks "
         "WHERE channel = ? AND collection_id = ? "
         "ORDER BY seq_idx ASC, redacted_talk_id ASC"
@@ -943,9 +951,209 @@ def _hydrate_redacted_talks(
 
     for talk_row in talk_rows:
         tid = _validation.as_int(talk_row["redacted_talk_id"])
-        talk_row["has_unredacted_speakers"] = bool(talk_row["has_unredacted_speakers"])
+        has_unredacted = bool(talk_row["has_unredacted_speakers"])
+        talk_row["has_unredacted_speakers"] = has_unredacted
+        raw_meta = str(talk_row.get("metadata_speakers_json") or "")
+        talk_row["metadata_speakers"] = (
+            [] if has_unredacted or not raw_meta else decode_str_list(raw_meta)
+        )
         talk_row["lines"] = lines_map.get(tid, [])
     return _sql.convert_rows(m.RedactedTalkView, talk_rows)
+
+
+def _extract_opening_label(
+    lines: Sequence[tuple[bool, str]],
+    talk_id: int,
+    *,
+    locale: Locale,
+) -> str:
+    chosen = ""
+    for is_choice, raw_text in lines[:2]:
+        if is_choice and raw_text.strip():
+            chosen = raw_text
+            break
+    if not chosen:
+        for _, raw_text in lines:
+            if raw_text.strip():
+                chosen = raw_text
+                break
+    cleaned = " ".join(chosen.split())
+    if not cleaned:
+        return f"#{talk_id}"
+    max_chars = 36 if locale == "CHS" else 48
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return f"{cleaned[:max_chars].rstrip()}…"
+
+
+def _hydrate_condition_badges(
+    conn: sqlite3.Connection,
+    conv_rows: Sequence[Mapping[str, object]],
+    loc_suffix: str,
+    *,
+    channel: Channel,
+) -> dict[int, list[m.ConditionBadgeView]]:
+    decoded_by_conv: dict[int, tuple[StoredConditionBadge, ...]] = {}
+    quest_ids: set[int] = set()
+    for row in conv_rows:
+        raw_conds = str(row.get("conds_json") or "")
+        if not raw_conds:
+            continue
+        badges = decode_condition_badges(raw_conds)
+        if not badges:
+            continue
+        cid = _validation.as_int(row["conversation_id"])
+        decoded_by_conv[cid] = badges
+        for badge in badges:
+            if badge.quest_id is not None:
+                quest_ids.add(badge.quest_id)
+    if not decoded_by_conv:
+        return {}
+    quest_titles: dict[int, str] = {}
+    if quest_ids:
+        quest_cids = [f"quest:{qid}" for qid in sorted(quest_ids)]
+        title_sql = (
+            f"SELECT collection_id, title_{loc_suffix} FROM dialogue_collections "
+            "WHERE channel = ? AND collection_id IN ({ph})"
+        )
+        for coll_id, title in _sql.iter_chunked(conn, title_sql, quest_cids, prefix=(channel,)):
+            title_str = str(title)
+            if title_str:
+                raw_id = str(coll_id).removeprefix("quest:")
+                if is_ascii_int(raw_id):
+                    quest_titles[int(raw_id)] = title_str
+    result: dict[int, list[m.ConditionBadgeView]] = {}
+    for cid, badges in decoded_by_conv.items():
+        views: list[m.ConditionBadgeView] = []
+        for badge in badges:
+            raw_lbl = badge.label_chs if loc_suffix == "chs" else badge.label_en
+            views.append(
+                m.ConditionBadgeView(
+                    kind=badge.kind,
+                    quest_id=badge.quest_id,
+                    quest_title=(
+                        quest_titles.get(badge.quest_id) if badge.quest_id is not None else None
+                    ),
+                    level=badge.level,
+                    label=raw_lbl or None,
+                )
+            )
+        result[cid] = views
+    return result
+
+
+def _hydrate_next_talks(
+    conn: sqlite3.Connection,
+    conv_rows: Sequence[Mapping[str, object]],
+    lines_map: Mapping[int, list[m.DialogueLineView]],
+    loc_suffix: str,
+    *,
+    channel: Channel,
+    locale: Locale,
+    fetch_missing: bool = False,
+) -> dict[int, list[m.ConversationJumpTarget]]:
+    raw_next_by_conv: dict[int, list[int]] = {}
+    for row in conv_rows:
+        raw_next = str(row.get("next_talk_ids_json") or "")
+        if not raw_next:
+            continue
+        parsed = decode_int_list(raw_next)
+        if parsed:
+            raw_next_by_conv[_validation.as_int(row["conversation_id"])] = parsed
+    if not raw_next_by_conv:
+        return {}
+    by_coll_talk: dict[tuple[str, int], tuple[int, str, int, list[tuple[bool, str]]]] = {}
+    for row in conv_rows:
+        tid = _validation.opt_int(row.get("talk_id"))
+        if tid is None:
+            continue
+        cid = _validation.as_int(row["conversation_id"])
+        coll_id = str(row["collection_id"])
+        by_coll_talk.setdefault(
+            (coll_id, tid),
+            (
+                _validation.as_int(row["seq_idx"]),
+                str(row["conversation_key"]),
+                tid,
+                [(line.is_choice, line.text) for line in lines_map.get(cid, ())],
+            ),
+        )
+    if fetch_missing:
+        missing_by_coll: dict[str, set[int]] = defaultdict(set)
+        for row in conv_rows:
+            cid = _validation.as_int(row["conversation_id"])
+            coll_id = str(row["collection_id"])
+            for tid in raw_next_by_conv.get(cid, ()):
+                if (coll_id, tid) not in by_coll_talk:
+                    missing_by_coll[coll_id].add(tid)
+        if missing_by_coll:
+            flag_col = _sql.channel_flag_col(channel)
+            fetched_rows: list[dict[str, object]] = []
+            for coll_id, missing_tids in missing_by_coll.items():
+                fetch_sql = (
+                    "SELECT conversation_id, conv_key AS conversation_key, "
+                    "collection_id, talk_id, seq_idx FROM conversations "
+                    f"WHERE collection_id = ? AND {flag_col} = 1 AND talk_id IN ({{ph}}) "
+                    "ORDER BY seq_idx ASC, conversation_id ASC"
+                )
+                fetched_rows.extend(
+                    _sql.chunked_dicts(conn, fetch_sql, sorted(missing_tids), prefix=(coll_id,))
+                )
+            if fetched_rows:
+                fetched_cids = [_validation.as_int(r["conversation_id"]) for r in fetched_rows]
+                line_sql = (
+                    "SELECT dl.conversation_id, dl.is_choice, COALESCE(d.text, '') AS text "
+                    "FROM dialogue_lines dl "
+                    f"LEFT JOIN distinct_texts d ON d.doc_id = dl.doc_id_{loc_suffix} "
+                    f"WHERE dl.conversation_id IN ({{ph}}) AND dl.{flag_col} = 1 "
+                    "ORDER BY dl.conversation_id ASC, dl.seq_idx ASC, dl.line_id ASC"
+                )
+                fetched_lines: dict[int, list[tuple[bool, str]]] = defaultdict(list)
+                for f_cid, is_choice, text in _sql.iter_chunked(conn, line_sql, fetched_cids):
+                    fetched_lines[_validation.as_int(f_cid)].append((bool(is_choice), str(text)))
+                for f_row in fetched_rows:
+                    f_tid = _validation.opt_int(f_row.get("talk_id"))
+                    if f_tid is None:
+                        continue
+                    f_cid = _validation.as_int(f_row["conversation_id"])
+                    by_coll_talk.setdefault(
+                        (str(f_row["collection_id"]), f_tid),
+                        (
+                            _validation.as_int(f_row["seq_idx"]),
+                            str(f_row["conversation_key"]),
+                            f_tid,
+                            fetched_lines.get(f_cid, []),
+                        ),
+                    )
+    result: dict[int, list[m.ConversationJumpTarget]] = {}
+    for row in conv_rows:
+        cid = _validation.as_int(row["conversation_id"])
+        next_ids = raw_next_by_conv.get(cid)
+        if not next_ids:
+            continue
+        coll_id = str(row["collection_id"])
+        conv_key = str(row["conversation_key"])
+        seq_idx = _validation.as_int(row["seq_idx"])
+        seen_tids: set[int] = set()
+        targets: list[tuple[int, str, int, list[tuple[bool, str]]]] = []
+        for tid in next_ids:
+            if tid in seen_tids:
+                continue
+            seen_tids.add(tid)
+            if (target := by_coll_talk.get((coll_id, tid))) is not None and target[1] != conv_key:
+                targets.append(target)
+        if not targets or (len(targets) == 1 and targets[0][0] == seq_idx + 1):
+            result[cid] = []
+            continue
+        result[cid] = [
+            m.ConversationJumpTarget(
+                conv_key=target_key,
+                talk_id=target_tid,
+                label=_extract_opening_label(target_lines, target_tid, locale=locale),
+            )
+            for _, target_key, target_tid, target_lines in targets
+        ]
+    return result
 
 
 def _hydrate_conversations(
@@ -959,6 +1167,7 @@ def _hydrate_conversations(
     include_changes: bool = False,
     locale: Locale = "CHS",
     sec_locale: Locale | None = None,
+    fetch_external_next_talks: bool = False,
 ) -> list[m.ConversationView]:
     conv_ids = [_validation.as_int(row["conversation_id"]) for row in conv_rows]
     if not conv_ids:
@@ -1062,8 +1271,24 @@ def _hydrate_conversations(
                     else None,
                 )
         lines_map[conv_id] = _sql.convert_rows(m.DialogueLineView, rows)
+    conds_map = _hydrate_condition_badges(conn, conv_rows, loc_suffix, channel=channel)
+    next_talks_map = _hydrate_next_talks(
+        conn,
+        conv_rows,
+        lines_map,
+        loc_suffix,
+        channel=channel,
+        locale=locale,
+        fetch_missing=fetch_external_next_talks,
+    )
+    origin_label_col = f"origin_label_{loc_suffix}"
     for row in conv_rows:
-        row["lines"] = lines_map.get(_validation.as_int(row["conversation_id"]), [])
+        cid = _validation.as_int(row["conversation_id"])
+        row["lines"] = lines_map.get(cid, [])
+        row["origin_label"] = str(row.get(origin_label_col) or "") or None
+        row["has_dialog_chains"] = bool(row.get("has_dialog_chains"))
+        row["conditions"] = conds_map.get(cid, [])
+        row["next_talks"] = next_talks_map.get(cid, [])
     return _sql.convert_rows(m.ConversationView, conv_rows)
 
 
@@ -1410,11 +1635,14 @@ class DialogueService:
             chapters = _sql.scalar_int(
                 conn, "SELECT COUNT(*) FROM chapters WHERE channel = ?", (resolved_channel,)
             )
-            quests = _sql.scalar_int(
-                conn,
-                "SELECT COUNT(*) FROM dialogue_collections WHERE channel = ? AND kind = 'quest'",
-                (resolved_channel,),
-            )
+            by_kind = {
+                str(kind): _validation.as_int(count)
+                for kind, count in conn.execute(
+                    "SELECT kind, COUNT(*) FROM dialogue_collections "
+                    "WHERE channel = ? GROUP BY kind",
+                    (resolved_channel,),
+                )
+            }
             non_empty_quests = _sql.scalar_int(
                 conn,
                 "SELECT COUNT(*) FROM dialogue_collections dc "
@@ -1435,25 +1663,24 @@ class DialogueService:
             activities = _sql.scalar_int(
                 conn, "SELECT COUNT(*) FROM activities WHERE channel = ?", (resolved_channel,)
             )
-            anecdotes = _sql.scalar_int(
-                conn,
-                "SELECT COUNT(*) FROM dialogue_collections WHERE channel = ? AND kind = 'anecdote'",
-                (resolved_channel,),
-            )
-            pools = _sql.scalar_int(
-                conn,
-                "SELECT COUNT(*) FROM dialogue_collections "
-                f"WHERE channel = ? AND {unbounded_pool_collection_sql('collection_id')}",
-                (resolved_channel,),
-            )
+        pools = (
+            by_kind.get("talk_type", 0)
+            + by_kind.get("global_dialog", 0)
+            + by_kind.get("reminder", 0)
+        )
         return m.DialogueBrowseCounts(
             chapters=chapters,
-            quests=quests,
+            quests=by_kind.get("quest", 0),
             non_empty_quests=non_empty_quests,
             quest_tags=quest_tags,
             activities=activities,
-            anecdotes=anecdotes,
+            anecdotes=by_kind.get("anecdote", 0),
             pools=pools,
+            homeworld=by_kind.get("homeworld", 0),
+            gcg=by_kind.get("gcg", 0),
+            role_combat=by_kind.get("role_combat", 0),
+            npc=by_kind.get("npc", 0),
+            interactable=by_kind.get("interactable", 0),
         )
 
     def list_quests(
@@ -1578,6 +1805,100 @@ class DialogueService:
             offset=offset,
             quests=items,
             filter_counts=filter_counts,
+        )
+
+    def list_collections_page(
+        self,
+        kind: CollectionKind,
+        *,
+        locale: Locale = "CHS",
+        channel: Channel = "REL",
+        query: str | None = None,
+        change: DialogueChangeFilter = "all",
+        page: int = 1,
+        limit: int = 50,
+    ) -> m.CollectionListPage:
+        resolved_channel = self._validate_channel(channel)
+        _validation.validate_collection_kind(kind)
+        loc_suffix = _validation.locale_suffix(locale)
+        resolved_change = _validation.validate_dialogue_change_filter(change)
+        if page < 1:
+            raise ValueError("page must be >= 1")
+        _validation.validate_limit(limit, self._limits.max_collection_limit, name="limit")
+        offset = (page - 1) * limit
+        clauses: list[str] = ["dc.channel = ?", "dc.kind = ?"]
+        params: list[object] = [resolved_channel, kind]
+        if query is not None and query.strip():
+            raw_q = query.strip()
+            lower_q = raw_q.lower()
+            norm_q = normalize_for_search(raw_q).strip()
+            sub_clauses: list[str] = ["LOWER(dc.collection_id) = ?"]
+            params.append(lower_q)
+            if norm_q:
+                like_pat = f"%{_escape_like(norm_q)}%"
+                sub_clauses.append(f"dc.title_{loc_suffix}_norm LIKE ? ESCAPE '\\'")
+                params.append(like_pat)
+            prefix = f"{kind}:"
+            raw_id = raw_q[len(prefix) :].strip() if lower_q.startswith(prefix) else raw_q
+            if is_ascii_int(raw_id):
+                id_val = int(raw_id)
+                if id_val <= _MAX_SQLITE_INT:
+                    sub_clauses.append("dc.source_id = ?")
+                    params.append(id_val)
+            clauses.append(f"({' OR '.join(sub_clauses)})")
+        base_where_sql = f"WHERE {' AND '.join(clauses)}"
+        item_clauses = list(clauses)
+        if resolved_change == "changed":
+            item_clauses.append("dcc.collection_id IS NOT NULL")
+        elif resolved_change == "new":
+            item_clauses.append("dcc.collection_id IS NOT NULL AND dcc.is_new_collection = 1")
+        item_where_sql = f"WHERE {' AND '.join(item_clauses)}"
+        count_sql = (
+            "SELECT COUNT(*), "
+            "COALESCE(SUM(CASE WHEN dcc.collection_id IS NOT NULL THEN 1 ELSE 0 END), 0), "
+            "COALESCE(SUM(CASE WHEN dcc.collection_id IS NOT NULL "
+            "AND dcc.is_new_collection = 1 THEN 1 ELSE 0 END), 0) "
+            "FROM dialogue_collections dc "
+            "LEFT JOIN dialogue_changelog_collections dcc "
+            "ON dcc.channel = dc.channel AND dcc.collection_id = dc.collection_id "
+            f"AND {_active_cl_sql('dcc', loc_suffix)} "
+            f"{base_where_sql}"
+        )
+        items_sql = (
+            f"{_collection_summary_from(loc_suffix, include_changelog_status=True)} "
+            f"{item_where_sql} "
+            "ORDER BY dc.sort_order ASC, dc.collection_id ASC LIMIT ? OFFSET ?"
+        )
+        with self._db_conn.acquire() as conn:
+            cnt_row = conn.execute(count_sql, params).fetchone()
+            all_count = _validation.as_int(cnt_row[0]) if cnt_row is not None else 0
+            changed_count = _validation.as_int(cnt_row[1]) if cnt_row is not None else 0
+            new_count = _validation.as_int(cnt_row[2]) if cnt_row is not None else 0
+            change_counts = m.DialogueChangeFilterCounts(
+                all=all_count, changed=changed_count, new=new_count
+            )
+            total = (
+                changed_count
+                if resolved_change == "changed"
+                else (new_count if resolved_change == "new" else all_count)
+            )
+            items = (
+                []
+                if limit == 0 or offset > _MAX_SQLITE_INT
+                else _sql.query_structs(
+                    conn,
+                    m.CollectionSummary,
+                    items_sql,
+                    [*params, limit, offset],
+                )
+            )
+        return m.CollectionListPage(
+            kind=kind,
+            items=items,
+            total=total,
+            page=page,
+            limit=limit,
+            change_counts=change_counts,
         )
 
     def list_collections(
@@ -2085,6 +2406,8 @@ class DialogueService:
                         self._db_conn.talk_role_types,
                         channel=resolved_channel,
                         sec_suffix=sec_suffix,
+                        locale=locale,
+                        sec_locale=sec_locale,
                     )
             redacted_voice_cues = (
                 _hydrate_redacted_voice_cues(
@@ -2276,6 +2599,8 @@ class DialogueService:
         sql = (
             f"SELECT c.conversation_id, c.conv_key AS conversation_key, c.collection_id, "
             f"c.subquest_id, c.source_kind, c.talk_id, c.talk_type, c.seq_idx, c.line_count, "
+            f"c.origin_kind, c.origin_label_chs, c.origin_label_en, c.has_dialog_chains, "
+            f"c.conds_json, c.next_talk_ids_json, "
             f"dc.kind AS collection_kind, dc.source_id, dc.quest_family, "
             f"dc.title_{loc_suffix} AS collection_title, "
             f"q.quest_id, q.chapter_id, q.activity_id AS quest_activity_id, "
@@ -2311,6 +2636,9 @@ class DialogueService:
                 self._db_conn.talk_role_types,
                 channel=resolved_channel,
                 sec_suffix=sec_suffix,
+                locale=locale,
+                sec_locale=sec_locale,
+                fetch_external_next_talks=True,
             )[0]
             row["channel"] = resolved_channel
             row["locale"] = locale
