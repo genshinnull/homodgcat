@@ -438,7 +438,9 @@ def _insert_dialogue_data(
             "INSERT INTO quest_subtitles VALUES ('REL', 100, 10001, 9001, 'sub_shared', 0, 9, 10)",
         )
         conn.execute(
-            "INSERT INTO conversations VALUES "
+            "INSERT INTO conversations "
+            "(conversation_id, conv_key, collection_id, subquest_id, source_kind, "
+            "talk_id, talk_type, seq_idx, line_count, in_rel, in_beta) VALUES "
             "(1, 'talk:1001', 'quest:100', 10001, 'talk', 1001, 'QUEST', 0, 2, 1, 0)",
         )
         conn.executemany(
@@ -653,7 +655,10 @@ def _insert_dialogue_data(
             "INSERT INTO quest_subtitles VALUES ('BETA', 200, 20001, 9002, 'sub_shared', 0, 9, 10)",
         )
         conn.executemany(
-            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversations "
+            "(conversation_id, conv_key, collection_id, subquest_id, source_kind, "
+            "talk_id, talk_type, seq_idx, line_count, in_rel, in_beta) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (2, "talk:2001", "quest:200", 20001, "talk", 2001, "QUEST", 0, 2, 0, 1),
                 (
@@ -1356,7 +1361,9 @@ def test_shared_conversation_dedup_renders_channel_specific_context(tmp_path: Pa
             ],
         )
         conn.execute(
-            "INSERT INTO conversations VALUES "
+            "INSERT INTO conversations "
+            "(conversation_id, conv_key, collection_id, subquest_id, source_kind, "
+            "talk_id, talk_type, seq_idx, line_count, in_rel, in_beta) VALUES "
             "(10, 'talk:3001', 'quest:300', NULL, 'talk', 3001, 'QUEST', 0, 1, 1, 1)",
         )
         conn.execute(

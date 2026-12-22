@@ -536,7 +536,10 @@ def _insert_dialogue(
             "INSERT INTO quest_subtitles VALUES ('REL', 100, 10001, 9001, 'sub_shared', 0, 9, 10)"
         )
         conn.executemany(
-            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversations "
+            "(conversation_id, conv_key, collection_id, subquest_id, source_kind, "
+            "talk_id, talk_type, seq_idx, line_count, in_rel, in_beta) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (1, "talk:shared_conv", "quest:100", 10001, "talk", 1001, "QUEST", 0, 2, 1, 0),
                 (2, "talk:rel_only", "quest:101", 10101, "talk", 1002, "QUEST", 0, 1, 1, 0),
@@ -805,7 +808,10 @@ def _insert_dialogue(
             "INSERT INTO quest_subtitles VALUES ('BETA', 200, 20001, 9002, 'sub_shared', 0, 9, 10)"
         )
         conn.executemany(
-            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO conversations "
+            "(conversation_id, conv_key, collection_id, subquest_id, source_kind, "
+            "talk_id, talk_type, seq_idx, line_count, in_rel, in_beta) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (10, "talk:shared_conv", "quest:100", 10001, "talk", 1001, "QUEST", 0, 1, 0, 1),
                 (11, "talk:beta_only", "quest:200", 20001, "talk", 2001, "QUEST", 0, 2, 0, 1),
@@ -1916,7 +1922,10 @@ async def test_web_redacted_talks_view_quest_search_and_changelog_tag_scoping(
             "('BETA', 'quest:300', 1, 0, 0, 0, 0, 2)"
         )
         conn.executemany(
-            "INSERT INTO redacted_talks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO redacted_talks "
+            "(redacted_talk_id, channel, collection_id, seq_idx, subquest_id, "
+            "source_kind, talk_id, line_count, voiced_line_count, has_unredacted_speakers) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (1, "BETA", "global_dialog", 0, None, "global_dialog", None, 1, 0, 1),
                 (2, "BETA", "global_dialog", 1, None, "global_dialog", None, 1, 0, 1),

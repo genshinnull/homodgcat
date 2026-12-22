@@ -26,7 +26,33 @@ RefKind = Literal["excel", "dialogue", "none"]
 JumpKind = Literal["collection", "conversation", "window"]
 QuestFamily = Literal["AQ", "LQ", "EQ", "WQ", "IQ"]
 CollectionKind = Literal[
-    "quest", "anecdote", "activity_talk", "talk_type", "global_dialog", "reminder"
+    "quest",
+    "anecdote",
+    "activity_talk",
+    "homeworld",
+    "gcg",
+    "role_combat",
+    "npc",
+    "interactable",
+    "talk_type",
+    "global_dialog",
+    "reminder",
+]
+ConversationOriginKind = Literal[
+    "narrator",
+    "quest_optional",
+    "quest_followup",
+    "npc_other",
+    "blossom",
+    "gift_set",
+]
+ConditionBadgeKind = Literal[
+    "quest_complete",
+    "quest_active",
+    "time_day",
+    "time_night",
+    "fetter_level",
+    "active_avatar",
 ]
 ConversationSourceKind = Literal["talk", "quest_dialog", "global_dialog", "reminder"]
 DialogueRefSourceKind = Literal["talk", "quest_dialog", "global_dialog", "reminder", "subtitle"]
@@ -38,15 +64,29 @@ TEXT_SOURCES: tuple[TextSource, ...] = ("TextMap", "Readable", "Subtitle")
 TEXT_SOURCE_RANK: dict[TextSource, int] = {"Readable": 0, "Subtitle": 1, "TextMap": 2}
 QUEST_FAMILIES: tuple[QuestFamily, ...] = ("AQ", "LQ", "EQ", "WQ", "IQ")
 BOUNDED_COLLECTION_KINDS: frozenset[CollectionKind] = frozenset(
-    {"quest", "anecdote", "activity_talk"}
+    {
+        "quest",
+        "anecdote",
+        "activity_talk",
+        "homeworld",
+        "gcg",
+        "role_combat",
+        "npc",
+        "interactable",
+    }
 )
 COLLECTION_KIND_ORDER: dict[CollectionKind, int] = {
     "quest": 0,
     "anecdote": 1,
     "activity_talk": 2,
-    "talk_type": 3,
-    "global_dialog": 4,
-    "reminder": 5,
+    "homeworld": 3,
+    "gcg": 4,
+    "role_combat": 5,
+    "npc": 6,
+    "interactable": 7,
+    "talk_type": 8,
+    "global_dialog": 9,
+    "reminder": 10,
 }
 QUEST_FAMILY_PRIORITY: dict[QuestFamily, int] = {
     family: idx for idx, family in enumerate(QUEST_FAMILIES)

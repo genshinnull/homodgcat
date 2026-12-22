@@ -898,6 +898,8 @@ def write_dialogue_tables(
                     talk.line_count,
                     talk.voiced_line_count,
                     int(talk.has_unredacted_speakers),
+                    "",
+                    "",
                 )
             )
         for line in sorted(
@@ -1080,7 +1082,7 @@ def write_dialogue_tables(
             conn,
             "conversations",
             (
-                (conv_id, *header, in_rel, in_beta)
+                (conv_id, *header, in_rel, in_beta, None, "", "", 0, "", "")
                 for conv_id, header, in_rel, in_beta in unified_convs
             ),
             bulk=True,

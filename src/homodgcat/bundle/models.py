@@ -176,16 +176,51 @@ class SpeakerVariantCount(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     line_count: int
 
 
-_VARIANT_ENCODER = msgspec.json.Encoder()
+class StoredConditionBadge(msgspec.Struct, frozen=True, kw_only=True, gc=False, omit_defaults=True):
+    kind: core_types.ConditionBadgeKind
+    quest_id: int | None = None
+    level: int | None = None
+    label_chs: str = ""
+    label_en: str = ""
+
+
+_JSON_ENCODER = msgspec.json.Encoder()
 _VARIANT_DECODER = msgspec.json.Decoder(tuple[SpeakerVariantCount, ...])
+_CONDITION_BADGES_DECODER = msgspec.json.Decoder(tuple[StoredConditionBadge, ...])
+_INT_LIST_DECODER = msgspec.json.Decoder(list[int])
+_STR_LIST_DECODER = msgspec.json.Decoder(list[str])
 
 
 def encode_speaker_variants(variants: Sequence[SpeakerVariantCount]) -> str:
-    return _VARIANT_ENCODER.encode(variants).decode("utf-8") if variants else ""
+    return _JSON_ENCODER.encode(variants).decode("utf-8") if variants else ""
 
 
 def decode_speaker_variants(raw_json: str) -> tuple[SpeakerVariantCount, ...]:
     return _VARIANT_DECODER.decode(raw_json) if raw_json else ()
+
+
+def encode_condition_badges(badges: Sequence[StoredConditionBadge]) -> str:
+    return _JSON_ENCODER.encode(badges).decode("utf-8") if badges else ""
+
+
+def decode_condition_badges(raw_json: str) -> tuple[StoredConditionBadge, ...]:
+    return _CONDITION_BADGES_DECODER.decode(raw_json) if raw_json else ()
+
+
+def encode_int_list(values: Sequence[int]) -> str:
+    return _JSON_ENCODER.encode(values).decode("utf-8") if values else ""
+
+
+def decode_int_list(raw_json: str) -> list[int]:
+    return _INT_LIST_DECODER.decode(raw_json) if raw_json else []
+
+
+def encode_str_list(values: Sequence[str]) -> str:
+    return _JSON_ENCODER.encode(values).decode("utf-8") if values else ""
+
+
+def decode_str_list(raw_json: str) -> list[str]:
+    return _STR_LIST_DECODER.decode(raw_json) if raw_json else []
 
 
 class EffectiveLatestChannel(msgspec.Struct, frozen=True, kw_only=True, gc=False):
