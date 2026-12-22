@@ -69,8 +69,7 @@ def create_schema(locale: Locale) -> tantivy.Schema:
     _add_u64_field(
         builder,
         "pair_first_seen_codes_latest_rel pair_first_seen_codes_latest_beta "
-        "pair_first_seen_codes_rel pair_first_seen_codes_all "
-        "exact_value_hash exact_ruby_hash",
+        "pair_first_seen_codes_rel pair_first_seen_codes_all",
         indexed=True,
         fast=False,
     )
@@ -84,12 +83,11 @@ def create_schema(locale: Locale) -> tantivy.Schema:
     if locale == "CHS":
         _add_text_field(
             builder,
-            "lit_bi lit_uni ruby_lit_bi ruby_lit_uni",
+            "lit_uni ruby_lit_uni",
             tokenizer_name="whitespace",
             index_option="position",
         )
     else:
-        _add_u64_field(builder, "exact_value_cs_hash exact_ruby_cs_hash", indexed=True, fast=False)
         _add_text_field(
             builder,
             "lit_bi lit_bi_cs ruby_lit_bi ruby_lit_bi_cs",
@@ -100,7 +98,7 @@ def create_schema(locale: Locale) -> tantivy.Schema:
             builder,
             "lit_uni lit_uni_cs ruby_lit_uni ruby_lit_uni_cs",
             tokenizer_name="whitespace",
-            index_option="freq",
+            index_option="basic",
         )
         _add_text_field(
             builder, "value_stem ruby_stem", tokenizer_name="en_stem", index_option="freq"
@@ -108,35 +106,17 @@ def create_schema(locale: Locale) -> tantivy.Schema:
     return builder.build()
 
 
-def _tokenize_fields(
-    text: str, *, is_chs: bool
-) -> tuple[int | None, int | None, str, str, str, str, str]:
-    value_hash, value_cs_hash = tok.exact_literal_hashes(text, include_case_sensitive=not is_chs)
+def _tokenize_fields(text: str, *, is_chs: bool) -> tuple[str, str, str, str, str]:
     if is_chs:
-        bigrams, unigrams = tok.tokenize_literal(text)
-        return value_hash, value_cs_hash, bigrams, unigrams, "", "", ""
+        return "", tok.tokenize_literal_unigrams(text), "", "", ""
     bigrams, unigrams, bigrams_cs, unigrams_cs = tok.tokenize_literal_pair(text)
-    return (
-        value_hash,
-        value_cs_hash,
-        bigrams,
-        unigrams,
-        bigrams_cs,
-        unigrams_cs,
-        tok.tokenize_stem_input(text),
-    )
+    return bigrams, unigrams, bigrams_cs, unigrams_cs, tok.tokenize_stem_input(text)
 
 
 def _populate_text_tokens(
     doc: dict[str, object], text: str, ruby_json: str, *, is_chs: bool
 ) -> dict[str, object]:
-    value_hash, value_cs_hash, bigrams, unigrams, bigrams_cs, unigrams_cs, stem = _tokenize_fields(
-        text, is_chs=is_chs
-    )
-    if value_hash is not None:
-        doc["exact_value_hash"] = value_hash
-    if not is_chs and value_cs_hash is not None:
-        doc["exact_value_cs_hash"] = value_cs_hash
+    bigrams, unigrams, bigrams_cs, unigrams_cs, stem = _tokenize_fields(text, is_chs=is_chs)
     if bigrams:
         doc["lit_bi"] = bigrams
     if unigrams:
@@ -149,18 +129,11 @@ def _populate_text_tokens(
         doc["value_stem"] = stem
     if not ruby_json or not (rubies := decode_ruby_annotations(ruby_json)):
         return doc
-    ruby_ints: dict[str, list[int]] = defaultdict(list)
     ruby_strs: dict[str, list[str]] = defaultdict(list)
     for annotation in rubies:
         if not annotation.text.strip():
             continue
-        ruby_hash, ruby_cs_hash, t_bi, t_uni, t_bi_cs, t_uni_cs, t_stem = _tokenize_fields(
-            annotation.text, is_chs=is_chs
-        )
-        if ruby_hash is not None:
-            ruby_ints["exact_ruby_hash"].append(ruby_hash)
-        if not is_chs and ruby_cs_hash is not None:
-            ruby_ints["exact_ruby_cs_hash"].append(ruby_cs_hash)
+        t_bi, t_uni, t_bi_cs, t_uni_cs, t_stem = _tokenize_fields(annotation.text, is_chs=is_chs)
         for key, value, needs_gap in (
             ("ruby_lit_bi", t_bi, True),
             ("ruby_lit_uni", t_uni, is_chs),
@@ -173,7 +146,6 @@ def _populate_text_tokens(
                 if needs_gap and bucket:
                     bucket.append(_RUBY_GAP_SENTINEL)
                 bucket.append(value)
-    doc.update(ruby_ints)
     doc.update(ruby_strs)
     return doc
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import functools
-import hashlib
 import importlib.util
 import operator
 import re
@@ -13,7 +12,7 @@ import msgspec
 
 _SEGMENT_RE = re.compile(r"[^\W_]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
-_SENTINEL_RE = re.compile(r"[\x01-\x06\x1f]")
+_SENTINEL_RE = re.compile(r"[\x01-\x07\x1f]")
 _FUZZY_QUERY_RE = re.compile(r'"([^"]*)"|([^"\s]+)')
 _ADD = operator.add
 
@@ -21,6 +20,7 @@ MAX_SEARCH_QUERY_CHARS = 256
 MAX_EXACT_TERMS = 32
 MAX_EXACT_DEPTH = 6
 LITERAL_START_PREFIX = "\x04"
+LITERAL_END_SUFFIX = "\x07"
 
 _LITERAL_WHITESPACE_TABLE = str.maketrans(" \n\t\r\x0c", "\x01\x02\x03\x05\x06")
 _ASCII_NON_ALNUM = {cp: " " for cp in range(128) if not (48 <= cp <= 57 or 97 <= cp <= 122)}
@@ -61,39 +61,7 @@ def normalize_for_search(text: str) -> str:
     return unicodedata.normalize("NFKC", text).lower()
 
 
-def exact_literal_hashes(
-    text: str, *, include_case_sensitive: bool, max_len: int | None = MAX_SEARCH_QUERY_CHARS
-) -> tuple[int | None, int | None]:
-    if (
-        not text
-        or (max_len is not None and len(text) > max_len)
-        or not text.strip()
-        or _SENTINEL_RE.search(text)
-    ):
-        return None, None
-
-    def _u64_hash(value: str) -> int:
-        return int.from_bytes(hashlib.blake2b(value.encode(), digest_size=8).digest(), "little")
-
-    lowered = text.lower()
-    ci_hash = _u64_hash(lowered)
-    return (
-        (ci_hash, ci_hash if lowered == text else _u64_hash(text))
-        if include_case_sensitive
-        else (ci_hash, None)
-    )
-
-
-def exact_literal_hash(
-    text: str, *, case_sensitive: bool = False, max_len: int | None = MAX_SEARCH_QUERY_CHARS
-) -> int | None:
-    ci_hash, cs_hash = exact_literal_hashes(
-        text, include_case_sensitive=case_sensitive, max_len=max_len
-    )
-    return cs_hash if case_sensitive else ci_hash
-
-
-def _prepare_literal(text: str, *, case_sensitive: bool) -> str | None:
+def _prepare_literal(text: str, *, case_sensitive: bool = False) -> str | None:
     if not text or _SENTINEL_RE.search(text):
         return None
     return (text if case_sensitive else text.lower()).translate(_LITERAL_WHITESPACE_TABLE)
@@ -104,11 +72,11 @@ def tokenize_literal(text: str, *, case_sensitive: bool = False) -> tuple[str, s
         return "", ""
     escaped = (text if case_sensitive else text.lower()).translate(_LITERAL_WHITESPACE_TABLE)
     start_token = f"{LITERAL_START_PREFIX}{escaped[0]}"
+    end_token = f"{escaped[-1]}{LITERAL_END_SUFFIX}"
     if len(escaped) == 1:
-        return start_token, escaped
-    return f"{start_token} {' '.join(map(_ADD, escaped, escaped[1:], strict=False))}", " ".join(
-        escaped
-    )
+        return f"{start_token} {end_token}", escaped
+    bigrams = f"{start_token} {' '.join(map(_ADD, escaped, escaped[1:], strict=False))} {end_token}"
+    return bigrams, " ".join(dict.fromkeys(escaped))
 
 
 def tokenize_literal_pair(text: str) -> tuple[str, str, str, str]:
@@ -117,12 +85,21 @@ def tokenize_literal_pair(text: str) -> tuple[str, str, str, str]:
     bigrams_cs, unigrams_cs = tokenize_literal(text, case_sensitive=True)
     if (lowered := text.lower()) == text:
         return bigrams_cs, unigrams_cs, bigrams_cs, unigrams_cs
-    bigrams_ci, unigrams_ci = (
-        (bigrams_cs.lower(), unigrams_cs.lower())
-        if text.isascii()
-        else tokenize_literal(lowered, case_sensitive=True)
-    )
+    if text.isascii():
+        bigrams_ci = bigrams_cs.lower()
+        unigrams_ci = " ".join(dict.fromkeys(unigrams_cs.lower().split(" ")))
+        return bigrams_ci, unigrams_ci, bigrams_cs, unigrams_cs
+    bigrams_ci, unigrams_ci = tokenize_literal(lowered, case_sensitive=True)
     return bigrams_ci, unigrams_ci, bigrams_cs, unigrams_cs
+
+
+def tokenize_literal_unigrams(text: str) -> str:
+    if not text:
+        return ""
+    escaped = text.lower().translate(_LITERAL_WHITESPACE_TABLE)
+    return (
+        f"{LITERAL_START_PREFIX}{escaped[0]} {' '.join(escaped)} {escaped[-1]}{LITERAL_END_SUFFIX}"
+    )
 
 
 def literal_bigram_tokens(text: str, *, case_sensitive: bool = False) -> list[str]:
@@ -146,6 +123,41 @@ def literal_starts_with_tokens(text: str, *, case_sensitive: bool = False) -> li
         if len(escaped) == 1
         else [start_token, *map(_ADD, escaped, escaped[1:], strict=False)]
     )
+
+
+def literal_exact_tokens(text: str, *, case_sensitive: bool = False) -> list[str]:
+    if not text.strip() or not (escaped := _prepare_literal(text, case_sensitive=case_sensitive)):
+        return []
+    start_token = f"{LITERAL_START_PREFIX}{escaped[0]}"
+    end_token = f"{escaped[-1]}{LITERAL_END_SUFFIX}"
+    return (
+        [start_token, end_token]
+        if len(escaped) == 1
+        else [start_token, *map(_ADD, escaped, escaped[1:], strict=False), end_token]
+    )
+
+
+def literal_unigram_starts_with_tokens(text: str) -> list[tuple[int, str]]:
+    if not (escaped := _prepare_literal(text)):
+        return []
+    start_token = f"{LITERAL_START_PREFIX}{escaped[0]}"
+    if len(escaped) == 1:
+        return [(0, start_token)]
+    return [(0, start_token), *((idx + 1, ch) for idx, ch in enumerate(escaped[1:], start=1))]
+
+
+def literal_unigram_exact_tokens(text: str) -> list[tuple[int, str]]:
+    if not text.strip() or not (escaped := _prepare_literal(text)):
+        return []
+    start_token = f"{LITERAL_START_PREFIX}{escaped[0]}"
+    end_token = f"{escaped[-1]}{LITERAL_END_SUFFIX}"
+    if len(escaped) <= 2:
+        return [(0, start_token), (len(escaped) + 1, end_token)]
+    return [
+        (0, start_token),
+        *((idx + 1, ch) for idx, ch in enumerate(escaped[1:-1], start=1)),
+        (len(escaped) + 1, end_token),
+    ]
 
 
 def parse_fuzzy_query(text: str) -> list[FuzzyQueryPart]:

@@ -12,7 +12,7 @@ zstd_decompress = zstd.decompress
 encode_msgpack = _MSGPACK_ENCODER.encode
 
 
-def zstd_compress(raw: bytes, *, level: int = 3) -> bytes:
+def zstd_compress(raw: bytes, *, level: int = 9) -> bytes:
     return zstd.compress(raw, level=level)
 
 
@@ -20,7 +20,7 @@ def decode_msgpack[T](raw: bytes, target_type: type[T]) -> T:
     return msgspec.msgpack.decode(raw, type=target_type)
 
 
-def encode_zstd_msgpack(obj: object, *, level: int = 3) -> bytes:
+def encode_zstd_msgpack(obj: object, *, level: int = 9) -> bytes:
     return zstd.compress(_MSGPACK_ENCODER.encode(obj), level=level)
 
 

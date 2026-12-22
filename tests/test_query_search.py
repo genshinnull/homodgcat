@@ -17,7 +17,6 @@ from homodgcat.bundle.manifest import compute_file_sha256, read_sqlite_stats
 from homodgcat.core import excel_localize as xl_loc
 from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
 from homodgcat.core.ruby import encode_ruby_annotations
-from homodgcat.core.tokenize import exact_literal_hash
 from homodgcat.core.types import TEXT_SOURCE_RANK, CollectionKind
 from homodgcat.core.version import encode_version
 from homodgcat.dialogue import models as dm
@@ -717,12 +716,7 @@ def _multi_key(tmp_path_factory: pytest.TempPathFactory) -> Generator[BundleSear
         yield s
 
 
-_HIGH_U64 = next(
-    c
-    for i in range(64)
-    for c in (f"highbit{i}",)
-    if (h := exact_literal_hash(c)) is not None and h >= (1 << 63)
-)
+_EXACT_PROBE = "exact_match_probe"
 _EXACT_256 = "风" * qm.MAX_SEARCH_QUERY_CHARS
 _OVER_256 = "风" * (qm.MAX_SEARCH_QUERY_CHARS + 5)
 
@@ -768,7 +762,7 @@ _FUZZY_SLICE_CORPUS: dict[str, tuple[Sequence[_DocSpec], Sequence[_DocSpec], int
 _EXACT_SLICE_CORPUS: dict[str, tuple[Sequence[_DocSpec], Sequence[_DocSpec], int]] = {
     "exact_hash": (
         ["派蒙", "派蒙！", "派蒙…派蒙！", "派蒙 派蒙", "「派蒙」", _EXACT_256, _OVER_256],
-        [("unrelated host", [_HIGH_U64]), _HIGH_U64, f"{_HIGH_U64} trailing words"],
+        [("unrelated host", [_EXACT_PROBE]), _EXACT_PROBE, f"{_EXACT_PROBE} trailing words"],
         101,
     ),
     "exact_punct": (
@@ -2398,7 +2392,7 @@ def test_exact_hash_punctuation_strict_repeated_word_and_high_u64(_slices: _Slic
     assert set(bare) == {1, 2, 3, 4, 5} and all(bare[1] > bare[k] for k in (2, 3, 4, 5))
     punct = sv.scores(_ex("派蒙！"))
     assert set(punct) == {2, 3} and punct[2] > punct[3] and sv.ids(_ex("「派蒙」")) == [5]
-    cap, hi = sv.scores(_ex(_EXACT_256)), sv.scores(_ex(_HIGH_U64), "EN")
+    cap, hi = sv.scores(_ex(_EXACT_256)), sv.scores(_ex(_EXACT_PROBE), "EN")
     assert cap[6] > cap[7] and hi[101] > hi[102] > hi[103]
 
 
@@ -2792,6 +2786,8 @@ def test_exact_query_case_sensitivity_en_only_and_exclude(_slices: _SliceBank) -
     ):
         assert sv.ids(_ex(term, cs=True), "EN") == exp
     assert sv.ids(_ex(_and("breeze", excl=["Wind"]), cs=True), "EN") == [109]
+    assert set(sv.ids(_ex(_or("Venti", "HP"), cs=True), "EN")) == {101, 106}
+    assert sv.ids(_ex(_or("HP", "\x07"), cs=True), "EN") == [101]
 
 
 def test_exact_query_boolean_ast_semantics_and_ranking(_slices: _SliceBank) -> None:
@@ -2852,7 +2848,7 @@ def test_exact_query_sorts_and_modified_changelog_with_exclude_and_cs(tmp_path: 
         ("7.1", "7.2"),
         [_dt(d, txt, "EN", ver=v, rel=r) for d, txt, _, v, _, r in rows],
         [_tr(d, k, "EN", ver=v, spans=sp, rel=r) for d, _, k, v, sp, r in rows],
-        cl=[_cl("k1", 2, 1, loc="EN"), _cl("k2", 4, 3, loc="EN")],
+        cl=[_cl("k1", 2, 1, loc="EN"), _cl("k2", 4, 3, loc="EN"), _cl("k4", 6, loc="EN")],
     )
     with BundleSearcher(out, manifest_sha256=None) as s:
         cs_hp = _ex("HP", cs=True)
@@ -2864,6 +2860,11 @@ def test_exact_query_sorts_and_modified_changelog_with_exclude_and_cs(tmp_path: 
         assert len(nw) == 3 and nw[-1] == 5 and len(od) == 3 and od[0] == 5
         assert _sids("length_asc") == [5, 6, 4] and _sids("length_desc") == [4, 6, 5]
         assert _sids("alpha_asc") == [5, 4, 6] and _sids("alpha_desc") == [6, 4, 5]
+        assert s.text.search(_search_req(cs_hp, "EN", limit=0)).total == 3
+        paged = s.text.search(_search_req(cs_hp, "EN", sort="alpha_asc", limit=1, offset=1))
+        assert paged.total == 3 and [h.doc_id for h in paged.hits] == [4]
+        rel_paged = s.text.search(_search_req(cs_hp, "EN", sort="relevance", limit=1, offset=1))
+        assert rel_paged.total == 3 and len(rel_paged.hits) == 1
         mod = s.text.search(
             _search_req(_ex(_and("HP", excl=["deprecated"]), cs=True), "EN", changelog="modified")
         )
@@ -2871,6 +2872,112 @@ def test_exact_query_sorts_and_modified_changelog_with_exclude_and_cs(tmp_path: 
         assert mod.total == 1 and hit.doc_id == 2 and isinstance(hit.change, qm.ModifiedChange)
         assert hit.change.old_doc_id == 1 and hit.text_highlights == []
         assert _slice_spans("Old HP shield", hit.change.old_text_highlights) == ["HP"]
+        mod_alpha = s.text.search(_search_req(cs_hp, "EN", changelog="modified", sort="alpha_asc"))
+        assert [h.doc_id for h in mod_alpha.hits] == [2, 4]
+        cl_all = s.text.search(_search_req(cs_hp, "EN", changelog="all"))
+        assert cl_all.total == 3 and {h.doc_id for h in cl_all.hits} == {2, 4, 6}
+        overfetch = s.text.search(
+            _search_req(
+                cs_hp,
+                "EN",
+                first_seen_kind="pair",
+                first_seen_min="7.2",
+                ref_kinds=["none"],
+                limit=1,
+                offset=1,
+            )
+        )
+        assert overfetch.total == 2 and len(overfetch.hits) == 1
+        assert (
+            s.text.search(
+                _search_req(
+                    cs_hp,
+                    "EN",
+                    first_seen_kind="pair",
+                    first_seen_min="7.2",
+                    ref_kinds=["none"],
+                    limit=0,
+                )
+            ).total
+            == 2
+        )
+
+
+def test_cs_sigma_ruby_exact_boundaries_and_chs_partial_bigram_negatives(tmp_path: Path) -> None:
+    chs_docs = (
+        (1, "风", ""),
+        (2, "风风", ""),
+        (3, "法厄同", ""),
+        (4, "法甲厄乙", ""),
+        (5, "厄法同", ""),
+    )
+    en_docs = (
+        (101, "a", ""),
+        (102, "aa", ""),
+        (103, "aba", ""),
+        (104, "\u0391\u03a1\u0397\u03a3", ""),
+        (105, "\u039f\u0394\u03a5\u03a3\u03a3\u0395\u03a5\u03a3", ""),
+        (106, "A\u03a3B", ""),
+        (
+            107,
+            "host text",
+            encode_ruby_annotations([qm.RubyAnnotation(offset=0, text="Archon Badge")]),
+        ),
+        (
+            108,
+            "host text",
+            encode_ruby_annotations([qm.RubyAnnotation(offset=0, text="archon badge")]),
+        ),
+        (
+            109,
+            "host text",
+            encode_ruby_annotations([qm.RubyAnnotation(offset=0, text="Archon Badge Secret")]),
+        ),
+        (110, "A", ""),
+        (111, "AA", ""),
+        (112, "bAb", ""),
+    )
+    all_dt = [
+        *(
+            msgspec.structs.replace(_dt(d, t, "CHS", ver=_V72), ruby_json=rj)
+            for d, t, rj in chs_docs
+        ),
+        *(msgspec.structs.replace(_dt(d, t, "EN", ver=_V72), ruby_json=rj) for d, t, rj in en_docs),
+    ]
+    all_tr = [
+        *(_tr(d, f"c{d}", "CHS", ver=_V72, spans="7.2") for d, _, _ in chs_docs),
+        *(_tr(d, f"e{d}", "EN", ver=_V72, spans="7.2") for d, _, _ in en_docs),
+    ]
+    out = _quick_bundle(tmp_path / "edge_boundaries", ("7.2",), all_dt, all_tr)
+    with BundleSearcher(out, manifest_sha256=None) as s:
+        chs_1 = {h.doc_id: h.score for h in s.text.search(_search_req(_ex("风"))).hits}
+        assert chs_1[1] >= 10_000.0 and 6_000.0 <= chs_1[2] < 10_000.0
+        en_1 = {h.doc_id: h.score for h in s.text.search(_search_req(_ex("a"), "EN")).hits}
+        assert en_1[101] >= 10_000.0
+        assert 6_000.0 <= en_1[102] < 10_000.0 and 6_000.0 <= en_1[103] < 10_000.0
+        en_1_cs = {
+            h.doc_id: h.score for h in s.text.search(_search_req(_ex("A", cs=True), "EN")).hits
+        }
+        assert en_1_cs[110] >= 10_000.0
+        assert 6_000.0 <= en_1_cs[111] < 10_000.0 and 1_000.0 <= en_1_cs[112] < 6_000.0
+        assert 101 not in en_1_cs and 102 not in en_1_cs and 103 not in en_1_cs
+        chs_fz = {h.doc_id: h.score for h in s.text.search(_search_req(_fz("法厄通"))).hits}
+        assert chs_fz[3] >= 50.0 and chs_fz[4] < 50.0 and chs_fz[5] < 50.0
+        for term, expected in (
+            ("\u03a3", {104, 105, 106}),
+            ("\u039f\u0394\u03a5\u03a3", {105}),
+            ("A\u03a3", {106}),
+        ):
+            hits = s.text.search(_search_req(_ex(term, cs=True), "EN")).hits
+            assert {h.doc_id for h in hits} == expected
+        ruby_cs = s.text.search(
+            _search_req(_ex(_and("Archon", excl=["Secret"]), cs=True), "EN")
+        ).hits
+        assert [h.doc_id for h in ruby_cs] == [107]
+        ruby_excl_ci_mismatch = s.text.search(
+            _search_req(_ex(_and("Archon", excl=["secret"]), cs=True), "EN")
+        ).hits
+        assert {h.doc_id for h in ruby_excl_ci_mismatch} == {107, 109}
 
 
 def test_fuzzy_query_quoted_literals_edge_cases_and_punctuated_terms(_slices: _SliceBank) -> None:
@@ -2917,12 +3024,24 @@ def test_exact_highlighting_case_sensitivity_exclude_rubies_and_unicode_shift(
 
 def test_exact_query_sentinel_control_chars_never_leak(_slices: _SliceBank) -> None:
     sv = _slices["sentinel"]
-    for ch_str in ("\x01", "\x02", "\x03", "\x04派", "\x04P", "\x05", "\x06", "\x1f"):
+    for ch_str in (
+        "\x01",
+        "\x02",
+        "\x03",
+        "\x04派",
+        "\x04P",
+        "\x05",
+        "\x06",
+        "\x07",
+        "P\x07",
+        "\x1f",
+    ):
         assert sv.search(_ex(ch_str)).total == 0
         assert sv.search(_ex(ch_str), "EN").total == 0
         assert sv.search(_ex(ch_str, cs=True), "EN").total == 0
-    for ch_str in ("\x01", "\x04P", "\x1f"):
+    for ch_str in ("\x01", "\x04P", "\x07", "\x1f"):
         assert sv.ids(_ex(_and("Paimon", excl=[ch_str])), "EN") == [101]
+        assert sv.ids(_ex(_and("Paimon", excl=[ch_str]), cs=True), "EN") == [101]
         assert sv.ids(_ex(_and("派蒙", excl=[ch_str]))) == [1]
     assert sv.search(_fz('"\x01"'), "EN").total == 0
     assert sv.search(_fz('Paimon "\x01"', "and"), "EN").total == 0

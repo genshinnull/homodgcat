@@ -62,11 +62,14 @@ def _combine_queries(queries: Sequence[Query], occur: Occur = Occur.Should) -> Q
     )
 
 
-def _phrase_or_term(schema: Schema, field_name: str, tokens: list[str], slop: int = 0) -> Query:
+def _phrase_or_term(
+    schema: Schema, field_name: str, tokens: Sequence[str | tuple[int, str]], slop: int = 0
+) -> Query:
     if not tokens:
         return Query.empty_query()
     if len(tokens) == 1:
-        return Query.term_query(schema, field_name, tokens[0])
+        only = tokens[0]
+        return Query.term_query(schema, field_name, only[1] if isinstance(only, tuple) else only)
     words: list[str | tuple[int, str]] = list(tokens)
     return Query.phrase_query(schema, field_name, words, slop=slop)
 
@@ -125,24 +128,24 @@ def _append_partial_tier(
     base_floor: float,
     span: float,
     term_count: int,
+    as_phrases: bool = False,
 ) -> None:
     if not tokens:
         return
     unit = span / (term_count * len(tokens))
-    bm25_boost = (0.35 * unit) / (len(tokens) * 100.0)
+    bm25_boost = (0.35 * unit) / (len(tokens) * (200.0 if as_phrases else 100.0))
     for field_name, floor, scale in (
         (ruby_field, base_floor / term_count + 0.35 * unit, _RUBY_SCALE),
         (base_field, base_floor / term_count, 1.0),
     ):
-        unit_query = _combine_queries(
-            [
-                Query.const_score_query(Query.term_query(schema, field_name, token), unit)
-                for token in tokens
-            ]
-        )
-        bm25_query = _combine_queries(
-            [Query.term_query(schema, field_name, token) for token in tokens]
-        )
+        sub_queries = [
+            _phrase_or_term(schema, field_name, list(token))
+            if as_phrases
+            else Query.term_query(schema, field_name, token)
+            for token in tokens
+        ]
+        unit_query = _combine_queries([Query.const_score_query(q, unit) for q in sub_queries])
+        bm25_query = _combine_queries(sub_queries)
         clauses: list[tuple[Occur, Query]] = [
             (Occur.Must, unit_query),
             (Occur.Should, Query.boost_query(bm25_query, bm25_boost * scale)),
@@ -153,8 +156,20 @@ def _append_partial_tier(
 
 
 def _literal_substring_query(
-    schema: Schema, field_prefix: str, text: str, case_sensitive: bool = False
+    schema: Schema,
+    field_prefix: str,
+    text: str,
+    *,
+    locale: Locale,
+    case_sensitive: bool = False,
 ) -> tuple[Query, int] | None:
+    if locale == "CHS":
+        unigrams = tok.literal_unigram_tokens(text)
+        return (
+            (_phrase_or_term(schema, f"{field_prefix}lit_uni", unigrams), len(unigrams))
+            if unigrams
+            else None
+        )
     suffix = "_cs" if case_sensitive else ""
     if bigrams := tok.literal_bigram_tokens(text, case_sensitive=case_sensitive):
         return _phrase_or_term(schema, f"{field_prefix}lit_bi{suffix}", bigrams), len(bigrams)
@@ -167,8 +182,20 @@ def _literal_substring_query(
 
 
 def _literal_starts_with_query(
-    schema: Schema, field_prefix: str, text: str, case_sensitive: bool = False
+    schema: Schema,
+    field_prefix: str,
+    text: str,
+    *,
+    locale: Locale,
+    case_sensitive: bool = False,
 ) -> tuple[Query, int] | None:
+    if locale == "CHS":
+        tokens = tok.literal_unigram_starts_with_tokens(text)
+        return (
+            (_phrase_or_term(schema, f"{field_prefix}lit_uni", tokens), len(tokens))
+            if tokens
+            else None
+        )
     suffix = "_cs" if case_sensitive else ""
     tokens = tok.literal_starts_with_tokens(text, case_sensitive=case_sensitive)
     return (
@@ -178,39 +205,56 @@ def _literal_starts_with_query(
     )
 
 
-def _add_exact_hash_branches(
+def _literal_exact_match_query(
+    schema: Schema,
+    field_prefix: str,
+    text: str,
+    *,
+    locale: Locale,
+    case_sensitive: bool = False,
+) -> Query | None:
+    if locale == "CHS":
+        tokens = tok.literal_unigram_exact_tokens(text)
+        return _phrase_or_term(schema, f"{field_prefix}lit_uni", tokens) if tokens else None
+    suffix = "_cs" if case_sensitive else ""
+    tokens = tok.literal_exact_tokens(text, case_sensitive=case_sensitive)
+    return _phrase_or_term(schema, f"{field_prefix}lit_bi{suffix}", tokens) if tokens else None
+
+
+def _add_exact_match_branches(
     branches: list[Query],
     schema: Schema,
     text: str,
     scale: float,
+    *,
+    locale: Locale,
     case_sensitive: bool = False,
 ) -> None:
-    if (query_hash := tok.exact_literal_hash(text, case_sensitive=case_sensitive)) is not None:
-        suffix = "_cs" if case_sensitive else ""
-        for field_name, score in (
-            (f"exact_ruby{suffix}_hash", 10_500.0),
-            (f"exact_value{suffix}_hash", 10_000.0),
-        ):
-            branches.append(
-                Query.const_score_query(
-                    Query.term_query(schema, field_name, query_hash), scale * score
-                )
+    for field_prefix, score in (("ruby_", 10_500.0), ("", 10_000.0)):
+        if (
+            exact_query := _literal_exact_match_query(
+                schema, field_prefix, text, locale=locale, case_sensitive=case_sensitive
             )
+        ) is not None:
+            branches.append(Query.const_score_query(exact_query, scale * score))
 
 
 def _literal_exact_branches(
     schema: Schema,
     term: str,
     scale: float,
-    case_sensitive: bool = False,
     *,
+    locale: Locale,
+    case_sensitive: bool = False,
     ruby_floor: float = 1_050.0,
     base_floor: float = 1_000.0,
 ) -> list[Query]:
     branches: list[Query] = []
     for field_prefix, floor, weight in (("ruby_", ruby_floor, _RUBY_SCALE), ("", base_floor, 1.0)):
         if (
-            result := _literal_substring_query(schema, field_prefix, term, case_sensitive)
+            result := _literal_substring_query(
+                schema, field_prefix, term, locale=locale, case_sensitive=case_sensitive
+            )
         ) is not None:
             branches.append(
                 _floored_query(result[0], scale * floor, (scale * _EXACT_BM25 * weight) / result[1])
@@ -222,18 +266,22 @@ def _unquoted_exact_branches(
     schema: Schema, term: str, term_count: int, *, locale: Locale
 ) -> list[Query]:
     scale = 1.0 / term_count
-    branches = _literal_exact_branches(schema, term, scale)
+    branches = _literal_exact_branches(schema, term, scale, locale=locale)
     if "\u2019" in term:
-        branches.extend(_literal_exact_branches(schema, term.replace("\u2019", "'"), scale))
+        branches.extend(
+            _literal_exact_branches(schema, term.replace("\u2019", "'"), scale, locale=locale)
+        )
     segments = _SEGMENT_RE.findall(term)
     if len(segments) == 1 and segments[0] != term:
         branches.extend(
-            _literal_exact_branches(schema, segments[0], scale, ruby_floor=840.0, base_floor=800.0)
+            _literal_exact_branches(
+                schema, segments[0], scale, locale=locale, ruby_floor=840.0, base_floor=800.0
+            )
         )
     elif locale == "EN" and len(segments) >= 2 and all(len(seg) >= 2 for seg in segments):
         branches.extend(
             _literal_exact_branches(
-                schema, "".join(segments), scale, ruby_floor=840.0, base_floor=800.0
+                schema, "".join(segments), scale, locale=locale, ruby_floor=840.0, base_floor=800.0
             )
         )
     return branches
@@ -247,7 +295,12 @@ def _max_leaves(expr: ExactExpr) -> int:
 
 
 def _compile_exact_expr(
-    schema: Schema, expr: ExactExpr, case_sensitive: bool, budget: float | None
+    schema: Schema,
+    expr: ExactExpr,
+    budget: float | None,
+    *,
+    locale: Locale,
+    case_sensitive: bool = False,
 ) -> Query:
     if isinstance(expr, ExactTerm):
         if budget is None:
@@ -257,18 +310,24 @@ def _compile_exact_expr(
                     for field_prefix in ("", "ruby_")
                     if (
                         result := _literal_substring_query(
-                            schema, field_prefix, expr.text, case_sensitive
+                            schema,
+                            field_prefix,
+                            expr.text,
+                            locale=locale,
+                            case_sensitive=case_sensitive,
                         )
                     )
                     is not None
                 ]
             )
         branches: list[Query] = []
-        _add_exact_hash_branches(branches, schema, expr.text, budget, case_sensitive)
+        _add_exact_match_branches(
+            branches, schema, expr.text, budget, locale=locale, case_sensitive=case_sensitive
+        )
         for field_prefix, floor, weight in (("ruby_", 6_300.0, _RUBY_SCALE), ("", 6_000.0, 1.0)):
             if (
                 starts_with := _literal_starts_with_query(
-                    schema, field_prefix, expr.text, case_sensitive
+                    schema, field_prefix, expr.text, locale=locale, case_sensitive=case_sensitive
                 )
             ) is not None:
                 branches.append(
@@ -278,11 +337,18 @@ def _compile_exact_expr(
                         (budget * _EXACT_BM25 * weight) / starts_with[1],
                     )
                 )
-        branches.extend(_literal_exact_branches(schema, expr.text, budget, case_sensitive))
+        branches.extend(
+            _literal_exact_branches(
+                schema, expr.text, budget, locale=locale, case_sensitive=case_sensitive
+            )
+        )
         return _disjunction_max(branches) or Query.empty_query()
     if isinstance(expr, ExactOr):
         or_branches = [
-            _compile_exact_expr(schema, clause, case_sensitive, budget) for clause in expr.clauses
+            _compile_exact_expr(
+                schema, clause, budget, locale=locale, case_sensitive=case_sensitive
+            )
+            for clause in expr.clauses
         ]
         return (
             _combine_queries(or_branches)
@@ -291,7 +357,12 @@ def _compile_exact_expr(
         )
     if budget is None:
         clauses = [
-            (Occur.Must, _compile_exact_expr(schema, clause, case_sensitive, None))
+            (
+                Occur.Must,
+                _compile_exact_expr(
+                    schema, clause, None, locale=locale, case_sensitive=case_sensitive
+                ),
+            )
             for clause in expr.clauses
         ]
     else:
@@ -303,7 +374,11 @@ def _compile_exact_expr(
             (
                 Occur.Must,
                 _compile_exact_expr(
-                    schema, clause, case_sensitive, budget * (weight / total_weight)
+                    schema,
+                    clause,
+                    budget * (weight / total_weight),
+                    locale=locale,
+                    case_sensitive=case_sensitive,
                 ),
             )
             for clause, weight in zip(expr.clauses, weights, strict=True)
@@ -311,7 +386,12 @@ def _compile_exact_expr(
     clauses.extend(
         (
             Occur.MustNot,
-            Query.const_score_query(_compile_exact_expr(schema, excl, case_sensitive, None), 0.0),
+            Query.const_score_query(
+                _compile_exact_expr(
+                    schema, excl, None, locale=locale, case_sensitive=case_sensitive
+                ),
+                0.0,
+            ),
         )
         for excl in expr.exclude
     )
@@ -370,12 +450,13 @@ def _build_chs_fuzzy_term_query(schema: Schema, term: str, term_count: int) -> Q
             _append_partial_tier(
                 branches,
                 schema,
-                "lit_bi",
-                "ruby_lit_bi",
+                "lit_uni",
+                "ruby_lit_uni",
                 unique_bigrams,
                 base_floor=50.0,
                 span=100.0,
                 term_count=term_count,
+                as_phrases=True,
             )
     if 2 <= len(unigrams) <= 6 and (
         non_ascii_chars := [ch for ch in dict.fromkeys(unigrams) if not ch.isascii()]
@@ -475,7 +556,9 @@ def _build_fuzzy_query(index: tantivy.Index, query: FuzzyQuery, *, locale: Local
     for part in parts:
         if part.quoted:
             sub_query: Query | None = (
-                _disjunction_max(_literal_exact_branches(schema, part.text, 1.0 / term_count))
+                _disjunction_max(
+                    _literal_exact_branches(schema, part.text, 1.0 / term_count, locale=locale)
+                )
                 or Query.empty_query()
             )
         elif locale == "CHS":
@@ -520,17 +603,21 @@ def _build_fuzzy_query(index: tantivy.Index, query: FuzzyQuery, *, locale: Local
 
     bonuses: list[Query] = []
     for candidate in hash_candidates:
-        _add_exact_hash_branches(bonuses, schema, candidate, 1.0)
+        _add_exact_match_branches(bonuses, schema, candidate, 1.0, locale=locale)
     for candidate in span_candidates:
         for field_prefix, floor in (("ruby_", 6_300.0), ("", 6_000.0)):
             if (
-                starts_with := _literal_starts_with_query(schema, field_prefix, candidate)
+                starts_with := _literal_starts_with_query(
+                    schema, field_prefix, candidate, locale=locale
+                )
             ) is not None:
                 bonuses.append(Query.const_score_query(starts_with[0], floor))
         if term_count >= 2:
             for field_prefix, floor in (("ruby_", 2_650.0), ("", 2_500.0)):
                 if (
-                    sub_match := _literal_substring_query(schema, field_prefix, candidate)
+                    sub_match := _literal_substring_query(
+                        schema, field_prefix, candidate, locale=locale
+                    )
                 ) is not None:
                     bonuses.append(Query.const_score_query(sub_match[0], floor))
     bonus_query = _disjunction_max(bonuses)
@@ -562,7 +649,9 @@ def _build_text_query(index: tantivy.Index, query: TextQuery | None, locale: Loc
     if isinstance(query, ExactQuery):
         if query.case_sensitive and locale == "CHS":
             raise ValueError("case_sensitive=True is only supported for locale='EN'")
-        return _compile_exact_expr(index.schema, query.expr, query.case_sensitive, 1.0)
+        return _compile_exact_expr(
+            index.schema, query.expr, 1.0, locale=locale, case_sensitive=query.case_sensitive
+        )
     return _build_fuzzy_query(index, query, locale=locale)
 
 

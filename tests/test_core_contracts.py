@@ -267,20 +267,41 @@ class TestCoreContracts:
     def test_normalize_for_search(self, raw: str, expected: str) -> None:
         assert tokenize_mod.normalize_for_search(raw) == expected
 
-    def test_exact_literal_hash_contract_bounds_and_u64_range(self) -> None:
-        eh, n = tokenize_mod.exact_literal_hash, tokenize_mod.MAX_SEARCH_QUERY_CHARS
-        assert (n, tokenize_mod.MAX_EXACT_TERMS, tokenize_mod.MAX_EXACT_DEPTH) == (256, 32, 6)
-        assert eh("") is None and eh("   \t\n  ") is None
-        hp, hpunct, hpad = eh("派蒙"), eh("派蒙！"), eh("  派蒙  ")
-        assert hp is not None and hpunct is not None and hpad is not None
-        assert hp not in (hpunct, hpad) and eh("ＰＡＩＭＯＮ") != eh("paimon")
-        assert eh("Caf\u0065\u0301") != eh("caf\u00e9") and eh("Paimon") == eh("paimon")
-        assert eh("Paimon", case_sensitive=True) != eh("paimon", case_sensitive=True)
-        assert eh("a" * n) is not None and eh("a" * (n + 1)) is None
-        assert eh("a" * (n + 1), max_len=None) is not None
-        hs = [eh(f"probe-{i}") for i in range(64)]
-        assert all(h is not None and 0 <= h < (1 << 64) for h in hs)
-        assert any(h is not None and h >= (1 << 63) for h in hs)
+    def test_literal_token_bounds_and_sentinel_helpers(self) -> None:
+        assert (
+            tokenize_mod.MAX_SEARCH_QUERY_CHARS,
+            tokenize_mod.MAX_EXACT_TERMS,
+            tokenize_mod.MAX_EXACT_DEPTH,
+        ) == (256, 32, 6)
+        assert tokenize_mod.literal_exact_tokens("") == []
+        assert tokenize_mod.literal_exact_tokens("   \t\n  ") == []
+        assert tokenize_mod.literal_unigram_exact_tokens("") == []
+        assert tokenize_mod.literal_unigram_exact_tokens("   \t\n  ") == []
+        assert tokenize_mod.literal_exact_tokens("Paimon") == tokenize_mod.literal_exact_tokens(
+            "paimon"
+        )
+        assert tokenize_mod.literal_exact_tokens(
+            "Paimon", case_sensitive=True
+        ) != tokenize_mod.literal_exact_tokens("paimon", case_sensitive=True)
+        assert tokenize_mod.literal_exact_tokens("派蒙") != tokenize_mod.literal_exact_tokens(
+            "派蒙！"
+        )
+        assert tokenize_mod.literal_exact_tokens("Caf\u0065\u0301") != (
+            tokenize_mod.literal_exact_tokens("caf\u00e9")
+        )
+        assert tokenize_mod.literal_unigram_exact_tokens("派蒙") == [
+            (0, f"{tokenize_mod.LITERAL_START_PREFIX}派"),
+            (3, f"蒙{tokenize_mod.LITERAL_END_SUFFIX}"),
+        ]
+        assert tokenize_mod.literal_unigram_exact_tokens("旅行者") == [
+            (0, f"{tokenize_mod.LITERAL_START_PREFIX}旅"),
+            (2, "行"),
+            (4, f"者{tokenize_mod.LITERAL_END_SUFFIX}"),
+        ]
+        assert tokenize_mod.literal_unigram_starts_with_tokens("派蒙") == [
+            (0, f"{tokenize_mod.LITERAL_START_PREFIX}派"),
+            (2, "蒙"),
+        ]
 
     def test_tokenizers_and_cjk_detection(self) -> None:
         assert tokenize_mod.has_cjk("温迪Venti") is True
@@ -310,63 +331,124 @@ class TestCoreContracts:
         )
         assert proc.returncode == 0, proc.stderr
 
-    def test_paired_hash_and_literal_helpers_match_single_helpers(self) -> None:
-        n = tokenize_mod.MAX_SEARCH_QUERY_CHARS
+    def test_paired_literal_helpers_match_single_helpers(self) -> None:
         samples = [
-            *("", "   ", "a", "A", "plain lowercase 123", "Mixed Case\nLine\tTwo!"),
-            *("İ", "İ" + "a" * (n - 1), " " + "a" * n, "a\x01b", "派蒙Paimon"),
+            "",
+            "   ",
+            "a",
+            "A",
+            "Aa",
+            "A\x0ba",
+            "plain lowercase 123",
+            "Mixed Case\nLine\tTwo!",
+            "İ",
+            "a\x01b",
+            "派蒙Paimon",
         ]
         for s in samples:
-            ci_h, cs_h = tokenize_mod.exact_literal_hashes(s, include_case_sensitive=True)
-            assert ci_h == tokenize_mod.exact_literal_hash(s, case_sensitive=False)
-            assert cs_h == tokenize_mod.exact_literal_hash(s, case_sensitive=True)
-            assert tokenize_mod.exact_literal_hashes(s, include_case_sensitive=False) == (
-                ci_h,
-                None,
-            )
             bi_ci, uni_ci, bi_cs, uni_cs = tokenize_mod.tokenize_literal_pair(s)
             assert (bi_ci, uni_ci) == tokenize_mod.tokenize_literal(s, case_sensitive=False)
             assert (bi_cs, uni_cs) == tokenize_mod.tokenize_literal(s, case_sensitive=True)
 
     def test_literal_tokenizers_and_sentinel_guards(self) -> None:
         p = tokenize_mod.LITERAL_START_PREFIX
+        e = tokenize_mod.LITERAL_END_SUFFIX
         assert tokenize_mod.literal_unigram_tokens("a b\nc\td\re\x0cf") == list(
             "a\x01b\x02c\x03d\x05e\x06f"
         )
         assert tokenize_mod.tokenize_literal("") == ("", "")
+        assert tokenize_mod.tokenize_literal_unigrams("") == ""
         assert tokenize_mod.literal_bigram_tokens("") == []
         assert tokenize_mod.literal_unigram_tokens("") == []
         assert tokenize_mod.literal_starts_with_tokens("") == []
-        bads = ("\x01", "\x02", "\x03", "\x04", "\x04P", "\x05", "\x06", "\x1f", "a\x01b", "a\x1fb")
+        assert tokenize_mod.literal_exact_tokens("") == []
+        assert tokenize_mod.literal_unigram_starts_with_tokens("") == []
+        assert tokenize_mod.literal_unigram_exact_tokens("") == []
+        bads = (
+            "\x01",
+            "\x02",
+            "\x03",
+            "\x04",
+            "\x04P",
+            "\x05",
+            "\x06",
+            "\x07",
+            "P\x07",
+            "\x1f",
+            "a\x01b",
+            "a\x1fb",
+        )
         for bad in bads:
             for cs in (False, True):
-                assert tokenize_mod.exact_literal_hash(bad, case_sensitive=cs) is None
                 assert tokenize_mod.literal_bigram_tokens(bad, case_sensitive=cs) == []
                 assert tokenize_mod.literal_unigram_tokens(bad, case_sensitive=cs) == []
                 assert tokenize_mod.literal_starts_with_tokens(bad, case_sensitive=cs) == []
-        assert tokenize_mod.tokenize_literal("风") == (f"{p}风", "风")
+                assert tokenize_mod.literal_exact_tokens(bad, case_sensitive=cs) == []
+            assert tokenize_mod.literal_unigram_starts_with_tokens(bad) == []
+            assert tokenize_mod.literal_unigram_exact_tokens(bad) == []
+        assert tokenize_mod.tokenize_literal("风") == (f"{p}风 风{e}", "风")
+        assert tokenize_mod.tokenize_literal_unigrams("风") == f"{p}风 风 风{e}"
+        assert tokenize_mod.tokenize_literal_unigrams("派蒙") == f"{p}派 派 蒙 蒙{e}"
         assert tokenize_mod.literal_bigram_tokens("风") == []
         assert tokenize_mod.literal_unigram_tokens("风") == ["风"]
         assert tokenize_mod.literal_starts_with_tokens("风") == [f"{p}风"]
-        assert tokenize_mod.tokenize_literal("İ", case_sensitive=False) == (
-            f"{p}i i\u0307",
+        assert tokenize_mod.literal_exact_tokens("风") == [f"{p}风", f"风{e}"]
+        assert tokenize_mod.literal_unigram_starts_with_tokens("风") == [(0, f"{p}风")]
+        assert tokenize_mod.literal_unigram_exact_tokens("风") == [(0, f"{p}风"), (2, f"风{e}")]
+        assert tokenize_mod.tokenize_literal("İ") == (
+            f"{p}i i\u0307 \u0307{e}",
             "i \u0307",
         )
-        assert tokenize_mod.tokenize_literal("İ", case_sensitive=True) == (f"{p}İ", "İ")
-        for cs, ch in ((False, "a"), (True, "A")):
-            assert tokenize_mod.tokenize_literal("A b!", case_sensitive=cs) == (
-                f"{p}{ch} {ch}\x01 \x01b b!",
-                f"{ch} \x01 b !",
-            )
-            sw = [f"{p}{ch}", f"{ch}\x01", "\x01b", "b!"]
-            assert tokenize_mod.literal_starts_with_tokens("A b!", case_sensitive=cs) == sw
-        assert tokenize_mod.literal_bigram_tokens("A b!", case_sensitive=False) == [
-            "a\x01",
+        assert tokenize_mod.tokenize_literal("İ", case_sensitive=True) == (
+            f"{p}İ İ{e}",
+            "İ",
+        )
+        assert tokenize_mod.tokenize_literal("A b!a") == (
+            f"{p}a a\x01 \x01b b! !a a{e}",
+            "a \x01 b !",
+        )
+        assert tokenize_mod.tokenize_literal("A b!a", case_sensitive=True) == (
+            f"{p}A A\x01 \x01b b! !a a{e}",
+            "A \x01 b ! a",
+        )
+        assert tokenize_mod.tokenize_literal("A b!") == (
+            f"{p}a a\x01 \x01b b! !{e}",
+            "a \x01 b !",
+        )
+        assert tokenize_mod.tokenize_literal("A b!", case_sensitive=True) == (
+            f"{p}A A\x01 \x01b b! !{e}",
+            "A \x01 b !",
+        )
+        assert tokenize_mod.literal_starts_with_tokens("A b!") == [f"{p}a", "a\x01", "\x01b", "b!"]
+        assert tokenize_mod.literal_starts_with_tokens("A b!", case_sensitive=True) == [
+            f"{p}A",
+            "A\x01",
             "\x01b",
             "b!",
         ]
-        assert tokenize_mod.literal_unigram_tokens("A b!", case_sensitive=False) == [
-            "a",
+        assert tokenize_mod.literal_exact_tokens("A b!") == [
+            f"{p}a",
+            "a\x01",
+            "\x01b",
+            "b!",
+            f"!{e}",
+        ]
+        assert tokenize_mod.literal_exact_tokens("A b!", case_sensitive=True) == [
+            f"{p}A",
+            "A\x01",
+            "\x01b",
+            "b!",
+            f"!{e}",
+        ]
+        assert tokenize_mod.literal_bigram_tokens("A b!") == ["a\x01", "\x01b", "b!"]
+        assert tokenize_mod.literal_bigram_tokens("A b!", case_sensitive=True) == [
+            "A\x01",
+            "\x01b",
+            "b!",
+        ]
+        assert tokenize_mod.literal_unigram_tokens("A b!") == ["a", "\x01", "b", "!"]
+        assert tokenize_mod.literal_unigram_tokens("A b!", case_sensitive=True) == [
+            "A",
             "\x01",
             "b",
             "!",
@@ -414,6 +496,9 @@ class TestCoreContracts:
         s = excel_loc.summarize_line_hashes(lh)
         assert (s["2002"][1], s["1001"][1]) == (2, 1)
         assert excel_loc.decode_line_hashes(excel_loc.encode_line_hashes(lh)) == lh
+        assert excel_loc.decode_line_hashes(excel_loc.encode_line_hashes([])) == []
+        edge_lh = [(1, "4294967295"), (1, "-12345"), (1000, "0"), (1005, "non_int_key")]
+        assert excel_loc.decode_line_hashes(excel_loc.encode_line_hashes(edge_lh)) == edge_lh
         spans = excel_loc.find_top_level_record_spans(lines)
         assert spans == [(2, len(lines) - 1)]
         tp = {("nameTextMapHash",), ("tipsTextMapHashList",), ("OBFUSCATEDK",)}

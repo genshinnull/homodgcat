@@ -139,11 +139,28 @@ def sha256_hex(raw: bytes) -> str:
 
 
 def encode_line_hashes(line_hashes: Sequence[tuple[int, str]]) -> bytes:
-    return codec.encode_zstd_msgpack(list(line_hashes)) if line_hashes else b""
+    if not line_hashes:
+        return b""
+    deltas: list[int] = []
+    hashes: list[int | str] = []
+    prev = 0
+    for line_no, text_key in line_hashes:
+        deltas.append(line_no - prev)
+        prev = line_no
+        hashes.append(int(text_key) if is_ascii_int(text_key, allow_negative=True) else text_key)
+    return codec.encode_zstd_msgpack((deltas, hashes))
 
 
 def decode_line_hashes(raw: bytes) -> list[tuple[int, str]]:
-    return codec.decode_zstd_msgpack(raw, list[tuple[int, str]]) if raw else []
+    if not raw:
+        return []
+    deltas, hashes = codec.decode_zstd_msgpack(raw, tuple[list[int], list[int | str]])
+    out: list[tuple[int, str]] = []
+    line_no = 0
+    for delta, key in zip(deltas, hashes, strict=True):
+        line_no += delta
+        out.append((line_no, str(key)))
+    return out
 
 
 def decode_excel_diff_blob(raw: bytes) -> ExcelDiffBlob:
