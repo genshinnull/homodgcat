@@ -1218,7 +1218,7 @@
       {/if}
     </div>
     {#if counterpartHasChanges && detail.counterpart_locale}
-      {@const targetCounterpart = detail.counterpart_locale}
+      {const targetCounterpart = $derived(detail.counterpart_locale)}
       <div class="flex flex-wrap items-center gap-2">
         <Button
           size="xs"
@@ -1282,13 +1282,14 @@
 
       <div class="flex flex-wrap items-center gap-1.5">
         {#each redactedVoiceCues as cue (`${cue.voice_dir}:${cue.voice_token}`)}
-          {@const cueKey = `${cue.voice_dir}:${cue.voice_token}`}
-          {@const cueCountLabel =
+          {const cueKey = $derived(`${cue.voice_dir}:${cue.voice_token}`)}
+          {const cueCountLabel = $derived(
             uiLang === "zh-Hans"
               ? `（${numberFormatter.format(cue.voiced_line_count)}）`
-              : `(${numberFormatter.format(cue.voiced_line_count)})`}
+              : `(${numberFormatter.format(cue.voiced_line_count)})`,
+          )}
           {#if interactive}
-            {@const isSelected = activeVoiceCueKey === cueKey}
+            {const isSelected = $derived(activeVoiceCueKey === cueKey)}
             <button
               type="button"
               aria-pressed={isSelected}
@@ -1381,9 +1382,9 @@
 {/snippet}
 
 {#snippet renderSubtitleBlock(sub: SubtitleView)}
-  {@const domId = `subtitle-${sub.cutscene_id}-${sub.text_key}`}
-  {@const subChangeKind = resolveSubtitleChangeKind(sub)}
-  {@const isTarget = effectiveHighlightedSubtitleId === domId}
+  {const domId = $derived(`subtitle-${sub.cutscene_id}-${sub.text_key}`)}
+  {const subChangeKind = $derived(resolveSubtitleChangeKind(sub))}
+  {const isTarget = $derived(effectiveHighlightedSubtitleId === domId)}
   <article
     id={domId}
     tabindex="-1"
@@ -1900,7 +1901,7 @@
                 >
                   <div class="flex flex-wrap items-center gap-1.5">
                     {#each selectedSpeakers as spName (spName)}
-                      {@const color = speakerColors.get(spName)}
+                      {const color = $derived(speakerColors.get(spName))}
                       <button
                         type="button"
                         aria-label={formatMessage(t.search.filters.chipRemove, { label: spName })}
@@ -1919,7 +1920,7 @@
                       </button>
                     {/each}
                     {#if selectedSpeakers.length === 1}
-                      {@const onlySpeaker = selectedSpeakers[0]!}
+                      {const onlySpeaker = $derived(selectedSpeakers[0]!)}
                       <AppLink
                         href={buildTextSearchUrl(
                           createDefaultSearchState({
@@ -2125,27 +2126,32 @@
                 </div>
               {/if}
             {:else if bounded_content.content_kind === "quest"}
-              {@const steps = flattened?.steps ?? []}
-              {@const unattachedConvs = (bounded_content.unattached_conversations ?? []).filter(
-                (c) => visibleConvKeys.has(c.conversation_key),
+              {const steps = $derived(flattened?.steps ?? [])}
+              {const unattachedConvs = $derived(
+                (bounded_content.unattached_conversations ?? []).filter((c) =>
+                  visibleConvKeys.has(c.conversation_key),
+                ),
               )}
-              {@const unattachedSubs = (bounded_content.unattached_subtitles ?? []).filter(
-                subtitleMatchesFilters,
+              {const unattachedSubs = $derived(
+                (bounded_content.unattached_subtitles ?? []).filter(subtitleMatchesFilters),
               )}
-              {@const unattachedRedacted =
+              {const unattachedRedacted = $derived(
                 !filterMatchingConvs && !filterChangedConvs
                   ? (bounded_content.unattached_redacted_talks ?? [])
-                  : []}
-              {@const hasVisibleSubquest = steps.some((step) => {
-                if (!step.hasContent) {
-                  return !filterMatchingConvs && !filterChangedConvs;
-                }
-                return (
-                  step.conversations.some((c) => visibleConvKeys.has(c.conversation_key)) ||
-                  step.subtitles.some(subtitleMatchesFilters) ||
-                  (!filterMatchingConvs && !filterChangedConvs && step.redactedTalks.length > 0)
-                );
-              })}
+                  : [],
+              )}
+              {const hasVisibleSubquest = $derived(
+                steps.some((step) => {
+                  if (!step.hasContent) {
+                    return !filterMatchingConvs && !filterChangedConvs;
+                  }
+                  return (
+                    step.conversations.some((c) => visibleConvKeys.has(c.conversation_key)) ||
+                    step.subtitles.some(subtitleMatchesFilters) ||
+                    (!filterMatchingConvs && !filterChangedConvs && step.redactedTalks.length > 0)
+                  );
+                }),
+              )}
 
               {#if !hasVisibleSubquest && unattachedConvs.length === 0 && unattachedSubs.length === 0 && unattachedRedacted.length === 0 && !isFullyRedacted}
                 <div
@@ -2156,12 +2162,13 @@
               {/if}
 
               {#each steps as step, stepIdx (step.subquestId)}
-                {@const sqConvs = step.conversations.filter((c) =>
-                  visibleConvKeys.has(c.conversation_key),
+                {const sqConvs = $derived(
+                  step.conversations.filter((c) => visibleConvKeys.has(c.conversation_key)),
                 )}
-                {@const sqSubs = step.subtitles.filter(subtitleMatchesFilters)}
-                {@const sqRedacted =
-                  !filterMatchingConvs && !filterChangedConvs ? step.redactedTalks : []}
+                {const sqSubs = $derived(step.subtitles.filter(subtitleMatchesFilters))}
+                {const sqRedacted = $derived(
+                  !filterMatchingConvs && !filterChangedConvs ? step.redactedTalks : [],
+                )}
 
                 {#if !step.hasContent}
                   {#if !filterMatchingConvs && !filterChangedConvs}
@@ -2265,86 +2272,80 @@
                 {/if}
               {/each}
 
-              {#if unattachedConvs.length > 0}
-                {@const unattachedConvLineCount = unattachedConvs.reduce(
-                  (acc, conv) => acc + (conv.lines?.length ?? conv.line_count ?? 0),
-                  0,
-                )}
-                <section
+              {#if unattachedConvs.length > 0 || unattachedSubs.length > 0 || unattachedRedacted.length > 0}
+                <div
                   id="unattached-conversations"
                   tabindex="-1"
-                  class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
+                  class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-4 outline-none"
                 >
-                  <div
-                    class="flex flex-wrap items-baseline justify-between gap-2 border-b border-border-subtle pb-1.5"
-                  >
-                    <h2 class="text-sm font-semibold text-foreground">
-                      {t.dialogue.reader.unattachedConversations}
-                    </h2>
-                    <span class="font-mono text-xs text-muted-foreground tabular-nums">
-                      {formatMessage(t.dialogue.reader.unattachedSectionSummary, {
-                        convs: numberFormatter.format(unattachedConvs.length),
-                        lines: numberFormatter.format(unattachedConvLineCount),
-                      })}
-                    </span>
-                  </div>
-                  {#each unattachedConvs as conv (conv.conversation_key)}
-                    <PlayscriptConversation
-                      {channel}
-                      conversation={conv}
-                      {locale}
-                      {secondaryLocale}
-                      {showTechIds}
-                      changesMode={queryState.changes}
-                      {diffDisplayMode}
-                      selectedSpeakers={selectedSpeakerSet}
-                      {speakerColors}
-                      highlightedLineKey={effectiveHighlightedLineKey}
-                      {duplicateNodeIds}
-                      onOpenHistory={(target) => {
-                        historyTarget = target;
-                      }}
-                      onOpenSpeakerMenu={openSpeakerMenu}
-                      {voiceMenu}
-                      onJumpToNode={(convKey, nodeId) => {
-                        void scrollToLine(convKey, nodeId, {
-                          highlight: true,
-                          focus: true,
-                          source: "jump",
-                        });
-                      }}
-                      onCopyPermalink={handleCopyPermalink}
-                      onCopyLine={(id, text) => void copyText(id, text)}
-                      {copiedId}
-                    />
-                  {/each}
-                </section>
-              {/if}
+                  {#if unattachedConvs.length > 0}
+                    {const unattachedConvLineCount = $derived(
+                      unattachedConvs.reduce(
+                        (acc, conv) => acc + (conv.lines?.length ?? conv.line_count ?? 0),
+                        0,
+                      ),
+                    )}
+                    <section class="flex flex-col gap-2.5">
+                      <div
+                        class="flex flex-wrap items-baseline justify-between gap-2 border-b border-border-subtle pb-1.5"
+                      >
+                        <h2 class="text-sm font-semibold text-foreground">
+                          {t.dialogue.reader.unattachedConversations}
+                        </h2>
+                        <span class="font-mono text-xs text-muted-foreground tabular-nums">
+                          {formatMessage(t.dialogue.reader.unattachedSectionSummary, {
+                            convs: numberFormatter.format(unattachedConvs.length),
+                            lines: numberFormatter.format(unattachedConvLineCount),
+                          })}
+                        </span>
+                      </div>
+                      {#each unattachedConvs as conv (conv.conversation_key)}
+                        <PlayscriptConversation
+                          {channel}
+                          conversation={conv}
+                          {locale}
+                          {secondaryLocale}
+                          {showTechIds}
+                          changesMode={queryState.changes}
+                          {diffDisplayMode}
+                          selectedSpeakers={selectedSpeakerSet}
+                          {speakerColors}
+                          highlightedLineKey={effectiveHighlightedLineKey}
+                          {duplicateNodeIds}
+                          onOpenHistory={(target) => {
+                            historyTarget = target;
+                          }}
+                          onOpenSpeakerMenu={openSpeakerMenu}
+                          {voiceMenu}
+                          onJumpToNode={(convKey, nodeId) => {
+                            void scrollToLine(convKey, nodeId, {
+                              highlight: true,
+                              focus: true,
+                              source: "jump",
+                            });
+                          }}
+                          onCopyPermalink={handleCopyPermalink}
+                          onCopyLine={(id, text) => void copyText(id, text)}
+                          {copiedId}
+                        />
+                      {/each}
+                    </section>
+                  {/if}
 
-              {#if unattachedSubs.length > 0}
-                <section
-                  id={unattachedConvs.length === 0 ? "unattached-conversations" : undefined}
-                  tabindex={unattachedConvs.length === 0 ? -1 : undefined}
-                  class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
-                >
-                  <h2
-                    class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
-                  >
-                    {t.dialogue.reader.unattachedSubtitles}
-                  </h2>
-                  {#each unattachedSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}
-                    {@render renderSubtitleBlock(sub)}
-                  {/each}
-                </section>
-              {/if}
+                  {#if unattachedSubs.length > 0}
+                    <section class="flex flex-col gap-2.5">
+                      <h2
+                        class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
+                      >
+                        {t.dialogue.reader.unattachedSubtitles}
+                      </h2>
+                      {#each unattachedSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}
+                        {@render renderSubtitleBlock(sub)}
+                      {/each}
+                    </section>
+                  {/if}
 
-              {#if unattachedRedacted.length > 0}
-                {#if unattachedConvs.length === 0 && unattachedSubs.length === 0}
-                  <section
-                    id="unattached-conversations"
-                    tabindex="-1"
-                    class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
-                  >
+                  {#if unattachedRedacted.length > 0}
                     <RedactedTalksSection
                       talks={unattachedRedacted}
                       {locale}
@@ -2355,28 +2356,20 @@
                       framed={true}
                       onCopyText={(id, value) => void copyText(id, value)}
                     />
-                  </section>
-                {:else}
-                  <RedactedTalksSection
-                    talks={unattachedRedacted}
-                    {locale}
-                    {secondaryLocale}
-                    {showTechIds}
-                    {copiedId}
-                    heading={t.dialogue.redacted.unattachedRedactedHeading}
-                    framed={true}
-                    onCopyText={(id, value) => void copyText(id, value)}
-                  />
-                {/if}
+                  {/if}
+                </div>
               {/if}
             {:else}
-              {@const flatConvs = (bounded_content.conversations ?? []).filter((c) =>
-                visibleConvKeys.has(c.conversation_key),
+              {const flatConvs = $derived(
+                (bounded_content.conversations ?? []).filter((c) =>
+                  visibleConvKeys.has(c.conversation_key),
+                ),
               )}
-              {@const flatRedacted =
+              {const flatRedacted = $derived(
                 !filterMatchingConvs && !filterChangedConvs
                   ? (bounded_content.redacted_talks ?? [])
-                  : []}
+                  : [],
+              )}
               {#if flatConvs.length === 0 && flatRedacted.length === 0}
                 {#if !isFullyRedacted}
                   <div

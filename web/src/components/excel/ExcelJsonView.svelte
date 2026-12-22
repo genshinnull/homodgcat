@@ -1309,7 +1309,7 @@
   {#if spans.length === 0}
     <span lang="en" class={tokenClass}>{token}</span>
   {:else}
-    {@const segs = splitTokenWithHighlights(token, startCol, spans)}
+    {const segs = $derived(splitTokenWithHighlights(token, startCol, spans))}
     <span lang="en" class={tokenClass}>
       {#each segs as seg, segIdx (segIdx)}{#if seg.hit}<mark
             class={cn(
@@ -1721,8 +1721,9 @@
             class="absolute top-0 left-0 w-max min-w-full translate-y-[var(--list-y)]"
           >
             {#each visibleRowIndices as rowIdx (rowIdx)}
-              {@const rawEntry =
-                projection.rows === null ? rowIdx : (projection.rows[rowIdx] ?? -1)}
+              {const rawEntry = $derived(
+                projection.rows === null ? rowIdx : (projection.rows[rowIdx] ?? -1),
+              )}
               {#if rawEntry < 0}
                 <div
                   data-row-index={rowIdx}
@@ -1737,23 +1738,27 @@
                   </span>
                 </div>
               {:else}
-                {@const lineNo = rawEntry + 1}
-                {@const rawLine = getExcelLine(activeContent.index, rawEntry)}
-                {@const parsed = parseCanonicalJsonLine(rawLine)}
-                {@const lineSpans = isQueryActive
-                  ? getLineMatchSpans(rawLine, rawEntry, searchResult, activeMatchIdx)
-                  : []}
-                {@const ann = resolveAnnotationForLine(lineNo)}
-                {@const isTarget = highlightLine === lineNo}
-                {@const inlineAnn =
+                {const lineNo = $derived(rawEntry + 1)}
+                {const rawLine = $derived(getExcelLine(activeContent.index, rawEntry))}
+                {const parsed = $derived(parseCanonicalJsonLine(rawLine))}
+                {const lineSpans = $derived(
+                  isQueryActive
+                    ? getLineMatchSpans(rawLine, rawEntry, searchResult, activeMatchIdx)
+                    : [],
+                )}
+                {const ann = $derived(resolveAnnotationForLine(lineNo))}
+                {const isTarget = $derived(highlightLine === lineNo)}
+                {const inlineAnn = $derived(
                   showAnnotations &&
-                  ann !== null &&
-                  shouldInlineAnnotation(ann.text, ann.secondaryText, hasSecondary)}
-                {@const indentEnd = parsed.indent.length}
-                {@const keyEnd =
-                  indentEnd + (parsed.keyToken !== null ? parsed.keyToken.length : 0)}
-                {@const colonEnd = keyEnd + parsed.colon.length}
-                {@const valEnd = colonEnd + parsed.valueToken.length}
+                    ann !== null &&
+                    shouldInlineAnnotation(ann.text, ann.secondaryText, hasSecondary),
+                )}
+                {const indentEnd = $derived(parsed.indent.length)}
+                {const keyEnd = $derived(
+                  indentEnd + (parsed.keyToken !== null ? parsed.keyToken.length : 0),
+                )}
+                {const colonEnd = $derived(keyEnd + parsed.colon.length)}
+                {const valEnd = $derived(colonEnd + parsed.valueToken.length)}
                 <div
                   data-row-index={rowIdx}
                   {@attach attachObservedRow}

@@ -651,7 +651,7 @@
               {t.dialogue.omniboxCollectionsGroup}
             </div>
             {#each collectionOptions as opt (opt.id)}
-              {@const idx = globalIndexOf(opt.id)}
+              {const idx = $derived(globalIndexOf(opt.id))}
               <button
                 type="button"
                 id={`dialogue-quick-jump-opt-${idx}`}
@@ -715,7 +715,7 @@
               {t.dialogue.omniboxTagsGroup}
             </div>
             {#each tagOptions as opt (opt.id)}
-              {@const idx = globalIndexOf(opt.id)}
+              {const idx = $derived(globalIndexOf(opt.id))}
               <button
                 type="button"
                 id={`dialogue-quick-jump-opt-${idx}`}
@@ -760,7 +760,7 @@
               {t.dialogue.omniboxPoolsGroup}
             </div>
             {#each poolOptions as opt (opt.id)}
-              {@const idx = globalIndexOf(opt.id)}
+              {const idx = $derived(globalIndexOf(opt.id))}
               <button
                 type="button"
                 id={`dialogue-quick-jump-opt-${idx}`}
@@ -805,7 +805,7 @@
               {t.dialogue.omniboxSpeakersGroup}
             </div>
             {#each speakerOptions as opt (opt.id)}
-              {@const idx = globalIndexOf(opt.id)}
+              {const idx = $derived(globalIndexOf(opt.id))}
               <button
                 type="button"
                 id={`dialogue-quick-jump-opt-${idx}`}

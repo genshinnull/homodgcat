@@ -225,11 +225,12 @@
             class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
           >
             {#each filteredQuests as q (q.collection_id)}
-              {@const questTitle =
+              {const questTitle = $derived(
                 q.title ||
-                formatMessage(t.dialogue.browse.untitledCollection, {
-                  id: q.collection_id,
-                })}
+                  formatMessage(t.dialogue.browse.untitledCollection, {
+                    id: q.collection_id,
+                  }),
+              )}
               <div
                 class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
               >

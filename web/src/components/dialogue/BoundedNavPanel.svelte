@@ -128,7 +128,7 @@
 </script>
 
 {#snippet panelBody(isDrawer: boolean)}
-  {@const idPrefix = isDrawer ? "drawer" : "aside"}
+  {const idPrefix = $derived(isDrawer ? "drawer" : "aside")}
   <div class="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
     <div
       role="tablist"
@@ -252,7 +252,7 @@
         {:else}
           <ul class="flex flex-col gap-1">
             {#each filteredSpeakers as sp (sp.name)}
-              {@const isFallback = Boolean(sp.is_metadata_fallback)}
+              {const isFallback = $derived(Boolean(sp.is_metadata_fallback))}
               {#if isFallback}
                 <li
                   title={t.dialogue.reader.metadataFallbackTooltip}
@@ -274,11 +274,11 @@
                   </span>
                 </li>
               {:else}
-                {@const isSelected = selectedSet.has(sp.name)}
-                {@const color = speakerColors.get(sp.name) ?? null}
-                {@const bins = sparklines.get(sp.name) ?? []}
-                {@const overrides = sp.override_variants ?? []}
-                {@const titles = sp.title_variants ?? []}
+                {const isSelected = $derived(selectedSet.has(sp.name))}
+                {const color = $derived(speakerColors.get(sp.name) ?? null)}
+                {const bins = $derived(sparklines.get(sp.name) ?? [])}
+                {const overrides = $derived(sp.override_variants ?? [])}
+                {const titles = $derived(sp.title_variants ?? [])}
                 <li>
                   <button
                     type="button"

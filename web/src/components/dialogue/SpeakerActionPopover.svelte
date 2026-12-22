@@ -352,7 +352,7 @@
 
     <div class="mt-1 flex flex-col gap-0.5 text-xs">
       {#if canSpotlight && spotlightName !== null}
-        {@const spName = spotlightName}
+        {const spName = $derived(spotlightName)}
         <button
           type="button"
           data-popover-action=""

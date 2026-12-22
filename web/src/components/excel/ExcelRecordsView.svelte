@@ -442,14 +442,15 @@
   {:else}
     <div class="flex flex-col gap-3">
       {#each records as rec, idx (`rec-${filename}-${rec.record_index}-${rec.start_line}`)}
-        {@const isTargetRecord = data.highlight_record_index === rec.record_index}
-        {@const statusLabel = statusBadgeLabel(rec.change_kind)}
-        {@const textFields = rec.text_fields ?? []}
-        {@const hasTargetField =
-          isTargetRecord && textFields.some((fld) => data.highlight_line === fld.line)}
-        {@const rawKey = `raw-${rec.record_index}-${rec.start_line}`}
-        {@const isRawOpen = Boolean(expandedRawJson[rawKey])}
-        {@const jsonCopyKey = `raw-json:${rec.record_index}`}
+        {const isTargetRecord = $derived(data.highlight_record_index === rec.record_index)}
+        {const statusLabel = $derived(statusBadgeLabel(rec.change_kind))}
+        {const textFields = $derived(rec.text_fields ?? [])}
+        {const hasTargetField = $derived(
+          isTargetRecord && textFields.some((fld) => data.highlight_line === fld.line),
+        )}
+        {const rawKey = $derived(`raw-${rec.record_index}-${rec.start_line}`)}
+        {const isRawOpen = $derived(Boolean(expandedRawJson[rawKey]))}
+        {const jsonCopyKey = $derived(`raw-json:${rec.record_index}`)}
         <article
           {@attach isTargetRecord && !hasTargetField ? scrollTargetIntoView : undefined}
           class={cn(
@@ -535,10 +536,14 @@
               </p>
             {:else}
               {#each textFields as fld (`fld-${rec.record_index}-${fld.line}-${fld.text_key}`)}
-                {@const isTargetField = data.highlight_line === fld.line}
-                {@const hashCopyKey = `hash:${rec.record_index}:${fld.line}:${fld.text_key}`}
-                {@const textCopyKey = `txt:${rec.record_index}:${fld.line}:${fld.text_key}`}
-                {@const secObj = toSecondaryText(fld)}
+                {const isTargetField = $derived(data.highlight_line === fld.line)}
+                {const hashCopyKey = $derived(
+                  `hash:${rec.record_index}:${fld.line}:${fld.text_key}`,
+                )}
+                {const textCopyKey = $derived(
+                  `txt:${rec.record_index}:${fld.line}:${fld.text_key}`,
+                )}
+                {const secObj = $derived(toSecondaryText(fld))}
                 <div
                   {@attach isTargetField ? scrollTargetIntoView : undefined}
                   class={cn(
@@ -728,7 +733,7 @@
             </summary>
 
             {#if isRawOpen}
-              {@const rawJsonLines = (rec.raw_json ?? "").split("\n")}
+              {const rawJsonLines = $derived((rec.raw_json ?? "").split("\n"))}
               <div class="relative border-t border-border-subtle bg-card">
                 <div
                   class="flex justify-end border-b border-border-subtle bg-surface-subtle/50 px-3 py-1.5"
@@ -750,8 +755,8 @@
                 <div class="overflow-x-auto px-3 py-2.5">
                   <pre
                     lang="en"
-                    class="font-mono text-xs leading-relaxed">{#each rawJsonLines as rawLine, lineOffset (`raw-${rec.record_index}-${lineOffset}`)}{@const parsed =
-                        parseCanonicalJsonLine(rawLine)}<span class="block"
+                    class="font-mono text-xs leading-relaxed">{#each rawJsonLines as rawLine, lineOffset (`raw-${rec.record_index}-${lineOffset}`)}{const parsed =
+                        $derived(parseCanonicalJsonLine(rawLine))}<span class="block"
                         ><span
                           class="mr-3 inline-block w-14 text-right text-muted-foreground/60 tabular-nums select-none"
                           >{rec.start_line + lineOffset}</span

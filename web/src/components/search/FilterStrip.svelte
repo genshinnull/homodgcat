@@ -861,8 +861,8 @@
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           {#each TEXT_SOURCES as source (source)}
-            {@const active = queryState.text_sources.includes(source)}
-            {@const lagItem = laggingBySource.get(source) ?? null}
+            {const active = $derived(queryState.text_sources.includes(source))}
+            {const lagItem = $derived(laggingBySource.get(source) ?? null)}
             <button
               type="button"
               aria-pressed={active}
@@ -904,8 +904,8 @@
             <span class="text-xs font-semibold text-foreground">{t.search.filters.refKinds}</span>
             <div class="flex flex-wrap items-center gap-1.5">
               {#each REF_KINDS as kind (kind)}
-                {@const disabled = isRefKindDisabled(kind)}
-                {@const active = queryState.ref_kinds.includes(kind)}
+                {const disabled = $derived(isRefKindDisabled(kind))}
+                {const active = $derived(queryState.ref_kinds.includes(kind))}
                 <button
                   type="button"
                   aria-pressed={active}

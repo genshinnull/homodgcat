@@ -155,12 +155,12 @@
 {#snippet renderTalkList()}
   <div class="flex flex-col gap-2.5">
     {#each talks as talk (talk.redacted_talk_id)}
-      {@const hasHelpfulMeta = shouldAutoExpandRedactedTalk(talk)}
-      {@const isOpen = openIds.has(talk.redacted_talk_id)}
-      {@const talkLines = talk.lines ?? []}
-      {@const talkLineCount = talk.line_count ?? talkLines.length}
-      {@const talkVoicedCount = talk.voiced_line_count ?? 0}
-      {@const showLineTextKey = showTechIds || !hasHelpfulMeta}
+      {const hasHelpfulMeta = $derived(shouldAutoExpandRedactedTalk(talk))}
+      {const isOpen = $derived(openIds.has(talk.redacted_talk_id))}
+      {const talkLines = $derived(talk.lines ?? [])}
+      {const talkLineCount = $derived(talk.line_count ?? talkLines.length)}
+      {const talkVoicedCount = $derived(talk.voiced_line_count ?? 0)}
+      {const showLineTextKey = $derived(showTechIds || !hasHelpfulMeta)}
       <details
         open={isOpen}
         ontoggle={(event) => handleTalkToggle(talk.redacted_talk_id, event.currentTarget.open)}
@@ -202,7 +202,7 @@
                 {t.dialogue.redacted.speakersRecoveredBadge}
               </span>
             {:else}
-              {@const metadataCast = getRedactedMetadataCast(talk)}
+              {const metadataCast = $derived(getRedactedMetadataCast(talk))}
               {#if metadataCast !== null}
                 <span
                   title={t.dialogue.redacted.metadataParticipantsTooltip}
@@ -233,18 +233,20 @@
         {#if talkLines.length > 0}
           <ol class="flex flex-col gap-1 border-t border-warning-border/40 px-3 py-2.5">
             {#each talkLines as line, idx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${line.seq_idx}`)}
-              {@const clampedDepth = Math.min(line.branch_depth ?? 0, 4)}
-              {@const voices = orderVoiceRefs(line.voices)}
-              {@const hasTravelerLabels = voices.some(
-                (voice) => voice.gender === 1 || voice.gender === 2,
+              {const clampedDepth = $derived(Math.min(line.branch_depth ?? 0, 4))}
+              {const voices = $derived(orderVoiceRefs(line.voices))}
+              {const hasTravelerLabels = $derived(
+                voices.some((voice) => voice.gender === 1 || voice.gender === 2),
               )}
-              {@const branchTargets = resolveBranchTargets(talkLines, idx)}
-              {@const backEdges = line.back_edge_ids ?? []}
-              {@const hasPrimarySpeaker = Boolean(line.speaker_name)}
-              {@const hasSecondarySpeaker =
-                secondaryLocale !== null && Boolean(line.secondary_speaker_name)}
-              {@const isHighlighted =
-                highlightedKey === `${talk.redacted_talk_id}:${line.dialog_node_id}`}
+              {const branchTargets = $derived(resolveBranchTargets(talkLines, idx))}
+              {const backEdges = $derived(line.back_edge_ids ?? [])}
+              {const hasPrimarySpeaker = $derived(Boolean(line.speaker_name))}
+              {const hasSecondarySpeaker = $derived(
+                secondaryLocale !== null && Boolean(line.secondary_speaker_name),
+              )}
+              {const isHighlighted = $derived(
+                highlightedKey === `${talk.redacted_talk_id}:${line.dialog_node_id}`,
+              )}
               <li
                 tabindex="-1"
                 data-redacted-talk-id={String(talk.redacted_talk_id)}
@@ -306,9 +308,11 @@
                 {#if voices.length > 0}
                   <div class="flex flex-col gap-1 pl-1">
                     {#each voices as voice, vIdx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${vIdx}:${voice.source_file}`)}
-                      {@const copyId = `redacted-voice:${talk.redacted_talk_id}:${line.dialog_node_id}:${vIdx}`}
-                      {@const label = travelerLabel(voice.gender)}
-                      {@const pathParts = splitVoicePath(voice.source_file)}
+                      {const copyId = $derived(
+                        `redacted-voice:${talk.redacted_talk_id}:${line.dialog_node_id}:${vIdx}`,
+                      )}
+                      {const label = $derived(travelerLabel(voice.gender))}
+                      {const pathParts = $derived(splitVoicePath(voice.source_file))}
                       <div class="flex min-w-0 items-center gap-1.5">
                         <Volume2
                           class="size-3 shrink-0 text-muted-foreground/80"

@@ -164,8 +164,8 @@
   textToCopy: string | null,
   badgeText: string | null,
 )}
-  {@const isCopied = copiedSlot === slot}
-  {@const copyLabel = formatMessage(t.search.results.copyLocaleText, { locale })}
+  {const isCopied = $derived(copiedSlot === slot)}
+  {const copyLabel = $derived(formatMessage(t.search.results.copyLocaleText, { locale }))}
   <div class="flex items-center gap-1.5">
     <span lang="en" class="font-mono text-xs font-medium text-muted-foreground">{locale}</span>
     {#if badgeText !== null}
@@ -176,8 +176,8 @@
       </span>
     {/if}
     {#if textToCopy !== null && onCopyText !== undefined}
-      {@const handleCopy = onCopyText}
-      {@const copyValue = textToCopy}
+      {const handleCopy = $derived(onCopyText)}
+      {const copyValue = $derived(textToCopy)}
       <button
         type="button"
         onclick={() => handleCopy(slot, copyValue)}
@@ -250,8 +250,8 @@
 {/snippet}
 
 {#snippet alignedRow(row: BilingualDiffRow)}
-  {@const isPinned = !row.isBlank && pinnedRow === row.index}
-  {@const isHovered = !row.isBlank && !isPinned && hoveredRow === row.index}
+  {const isPinned = $derived(!row.isBlank && pinnedRow === row.index)}
+  {const isHovered = $derived(!row.isBlank && !isPinned && hoveredRow === row.index)}
   <div
     lang={primaryLang}
     data-bilingual-row={row.isBlank ? undefined : row.index}

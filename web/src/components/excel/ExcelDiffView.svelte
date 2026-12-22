@@ -471,7 +471,7 @@
             {t.excel.diff.allFields}
           </button>
           {#each fieldSummaries as fs (fs.field)}
-            {@const isSelected = queryState.field === fs.field}
+            {const isSelected = $derived(queryState.field === fs.field)}
             <button
               type="button"
               aria-pressed={isSelected}
@@ -543,7 +543,7 @@
     {:else}
       <div class="flex flex-col gap-3">
         {#each records as rec, idx (`diff-rec-${idx}-${rec.record_id ?? "none"}-${rec.new_line ?? "none"}`)}
-          {@const { contextFields, changedFields } = splitRecordFields(rec)}
+          {const { contextFields, changedFields } = $derived(splitRecordFields(rec))}
           <article
             class={cn(
               "flex flex-col overflow-hidden rounded-xl border border-border bg-card",
@@ -614,7 +614,7 @@
                 </span>
                 <div class="flex flex-col gap-1">
                   {#each contextFields as ctx (`ctx-${idx}-${ctx.field}-${ctx.text_key}`)}
-                    {@const secInfo = extractSecondaryPayload(ctx)}
+                    {const secInfo = $derived(extractSecondaryPayload(ctx))}
                     <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                       <code lang="en" class="font-mono text-[11px] text-muted-foreground">
                         {ctx.field}
@@ -649,8 +649,10 @@
 
             <div class="flex flex-col divide-y divide-border-subtle">
               {#each changedFields as fld, fIdx (`ch-${idx}-${fIdx}-${fld.field}`)}
-                {@const historyKey = fld.kind === "modified" ? fld.new_text_key : fld.text_key}
-                {@const secInfo = extractSecondaryPayload(fld)}
+                {const historyKey = $derived(
+                  fld.kind === "modified" ? fld.new_text_key : fld.text_key,
+                )}
+                {const secInfo = $derived(extractSecondaryPayload(fld))}
                 <div class="flex flex-col gap-2 px-4 py-3">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -688,7 +690,7 @@
                   </div>
 
                   {#if fld.kind === "modified"}
-                    {@const latestPrimary = reconstructTextFromDiffBlocks(fld.diff, "new")}
+                    {const latestPrimary = $derived(reconstructTextFromDiffBlocks(fld.diff, "new"))}
                     {#if viewMode === "latest"}
                       {#if secondaryLocale !== null}
                         {#if secInfo.secondaryRemoved}

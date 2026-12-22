@@ -298,7 +298,7 @@
       {:else}
         <ul id={listboxId} role="listbox" aria-label={label}>
           {#each items as item, index (getItemKey(item))}
-            {@const meta = getItemMeta?.(item)}
+            {const meta = $derived(getItemMeta?.(item))}
             <li role="none">
               <button
                 type="button"

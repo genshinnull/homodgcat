@@ -234,8 +234,8 @@
     {:else}
       <ul class="flex flex-col gap-1">
         {#each visibleSpeakers as sp (sp.name)}
-          {@const overrides = sp.override_variants ?? []}
-          {@const titles = sp.title_variants ?? []}
+          {const overrides = $derived(sp.override_variants ?? [])}
+          {const titles = $derived(sp.title_variants ?? [])}
           <li>
             <AppLink
               href={buildSpeakerSearchHref(sp.name)}

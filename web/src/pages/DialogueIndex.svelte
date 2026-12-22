@@ -713,7 +713,7 @@
         class="-mb-px flex items-center gap-1 overflow-x-auto border-b border-border"
       >
         {#each tabItems as tab (tab.id)}
-          {@const active = queryState.tab === tab.id}
+          {const active = $derived(queryState.tab === tab.id)}
           <AppLink
             href={buildDialogueIndexUrl({
               channel: queryState.channel,
@@ -903,7 +903,7 @@
         {:else}
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredChapters as ch (ch.chapter_id)}
-              {@const styleBadge = getKnownChapterStyleBadge(ch.chapter_style, t)}
+              {const styleBadge = $derived(getKnownChapterStyleBadge(ch.chapter_style, t))}
               <AppLink
                 href={buildDialogueChapterUrl(ch.chapter_id, queryState.locale, queryState.channel)}
                 prefetch
@@ -1035,11 +1035,12 @@
             class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
           >
             {#each quests_page.quests ?? [] as quest (quest.collection_id)}
-              {@const questTitle =
+              {const questTitle = $derived(
                 quest.title ||
-                formatMessage(t.dialogue.browse.untitledCollection, {
-                  id: quest.collection_id,
-                })}
+                  formatMessage(t.dialogue.browse.untitledCollection, {
+                    id: quest.collection_id,
+                  }),
+              )}
               <div
                 class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
               >
@@ -1541,11 +1542,12 @@
             class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
           >
             {#each collections_page.items ?? [] as npc (npc.collection_id)}
-              {@const npcTitle =
+              {const npcTitle = $derived(
                 npc.title ||
-                formatMessage(t.dialogue.browse.untitledCollection, {
-                  id: npc.collection_id,
-                })}
+                  formatMessage(t.dialogue.browse.untitledCollection, {
+                    id: npc.collection_id,
+                  }),
+              )}
               <div
                 class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
               >
@@ -1643,7 +1645,7 @@
         {:else}
           <div class="grid gap-3 sm:grid-cols-2">
             {#each filteredPools as pool (pool.collection_id)}
-              {@const desc = getPoolDescription(pool.collection_id, t)}
+              {const desc = $derived(getPoolDescription(pool.collection_id, t))}
               <AppLink
                 href={buildDialogueCollectionUrl(pool.collection_id, {
                   channel: queryState.channel,

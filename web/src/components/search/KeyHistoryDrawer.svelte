@@ -348,8 +348,8 @@
 </script>
 
 {#snippet renderCopyButton(copyId: string, locale: Locale, textToCopy: string)}
-  {@const isCopied = copiedId === copyId}
-  {@const copyLabel = formatMessage(t.search.results.copyLocaleText, { locale })}
+  {const isCopied = $derived(copiedId === copyId)}
+  {const copyLabel = $derived(formatMessage(t.search.results.copyLocaleText, { locale }))}
   <button
     type="button"
     onclick={() => void copyToClipboard(copyId, textToCopy)}
@@ -366,8 +366,9 @@
 {/snippet}
 
 {#snippet renderVersionMeta(entry: KeyHistoryEntry, localeBadge: Locale | null)}
-  {@const hasDistinctValueDebut =
-    Boolean(entry.value_first_seen) && entry.value_first_seen !== entry.pair_first_seen}
+  {const hasDistinctValueDebut = $derived(
+    Boolean(entry.value_first_seen) && entry.value_first_seen !== entry.pair_first_seen,
+  )}
   <div class="flex flex-wrap items-center gap-2">
     {#if localeBadge !== null}
       <span lang="en" class="font-mono text-xs font-medium text-muted-foreground">
@@ -420,9 +421,9 @@
   copyId: string,
   showLocaleBadge: boolean,
 )}
-  {@const hasDiff = entryHasAnyDiff(entry, prevEntry)}
-  {@const diffBlocks = resolveEntryDiffBlocks(entry, prevEntry)}
-  {@const entryLang = entryLocale === "CHS" ? "zh-Hans" : "en"}
+  {const hasDiff = $derived(entryHasAnyDiff(entry, prevEntry))}
+  {const diffBlocks = $derived(resolveEntryDiffBlocks(entry, prevEntry))}
+  {const entryLang = $derived(entryLocale === "CHS" ? "zh-Hans" : "en")}
   <article
     class="flex flex-col gap-2.5 rounded-lg border border-border-subtle bg-surface-subtle p-3.5"
   >
@@ -456,15 +457,16 @@
   primaryLocale: Locale,
   secondaryLocale: Locale,
 )}
-  {@const primaryHasDiff = entryHasAnyDiff(band.primary, band.primaryPrev)}
-  {@const secondaryHasDiff = entryHasAnyDiff(band.secondary, band.secondaryPrev)}
-  {@const bandHasDiff = primaryHasDiff || secondaryHasDiff}
-  {@const primaryDiffBlocks = resolveEntryDiffBlocks(band.primary, band.primaryPrev)}
-  {@const secondaryDiffBlocks = resolveEntryDiffBlocks(band.secondary, band.secondaryPrev)}
-  {@const primaryCopyId = `${band.id}:primary`}
-  {@const secondaryCopyId = `${band.id}:secondary`}
-  {@const activeCopiedSlot =
-    copiedId === primaryCopyId ? "primary" : copiedId === secondaryCopyId ? "secondary" : null}
+  {const primaryHasDiff = $derived(entryHasAnyDiff(band.primary, band.primaryPrev))}
+  {const secondaryHasDiff = $derived(entryHasAnyDiff(band.secondary, band.secondaryPrev))}
+  {const bandHasDiff = $derived(primaryHasDiff || secondaryHasDiff)}
+  {const primaryDiffBlocks = $derived(resolveEntryDiffBlocks(band.primary, band.primaryPrev))}
+  {const secondaryDiffBlocks = $derived(resolveEntryDiffBlocks(band.secondary, band.secondaryPrev))}
+  {const primaryCopyId = $derived(`${band.id}:primary`)}
+  {const secondaryCopyId = $derived(`${band.id}:secondary`)}
+  {const activeCopiedSlot = $derived(
+    copiedId === primaryCopyId ? "primary" : copiedId === secondaryCopyId ? "secondary" : null,
+  )}
   {#if band.exactSpanMatch && (band.primary.value_first_seen ?? null) === (band.secondary.value_first_seen ?? null)}
     <article
       class="flex flex-col gap-2.5 rounded-lg border border-border-subtle bg-surface-subtle p-4"
@@ -594,7 +596,7 @@
         {formatMessage(t.search.historyDrawer.notPresentInLocale, { locale: primaryLocale })}
       </div>
     {:else if band.primaryItems.length === 1 && band.secondaryItems.length > 1}
-      {@const item = band.primaryItems[0]!}
+      {const item = $derived(band.primaryItems[0]!)}
       <div class="min-w-0 md:sticky md:top-0">
         {@render renderTimelineEntry(
           item.entry,
@@ -625,7 +627,7 @@
         {formatMessage(t.search.historyDrawer.notPresentInLocale, { locale: secondaryLocale })}
       </div>
     {:else if band.secondaryItems.length === 1 && band.primaryItems.length > 1}
-      {@const item = band.secondaryItems[0]!}
+      {const item = $derived(band.secondaryItems[0]!)}
       <div class="min-w-0 md:sticky md:top-0">
         {@render renderTimelineEntry(
           item.entry,
@@ -652,7 +654,7 @@
 
   <div class="flex flex-col gap-2.5 md:hidden">
     {#each band.chronological as item (`m-${item.side}-${item.sourceIndex}-${item.entry.doc_id}`)}
-      {@const itemLocale = item.side === "primary" ? primaryLocale : secondaryLocale}
+      {const itemLocale = $derived(item.side === "primary" ? primaryLocale : secondaryLocale)}
       {@render renderTimelineEntry(
         item.entry,
         item.prevEntry,

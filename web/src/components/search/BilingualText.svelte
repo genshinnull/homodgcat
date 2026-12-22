@@ -138,8 +138,8 @@
   textToCopy: string | null,
   badgeText: string | null = null,
 )}
-  {@const isCopied = copiedSlot === slot}
-  {@const copyLabel = formatMessage(t.search.results.copyLocaleText, { locale })}
+  {const isCopied = $derived(copiedSlot === slot)}
+  {const copyLabel = $derived(formatMessage(t.search.results.copyLocaleText, { locale }))}
   <div class="flex items-center gap-1.5">
     <span lang="en" class="font-mono text-xs font-medium text-muted-foreground">{locale}</span>
     {#if badgeText !== null}
@@ -150,8 +150,8 @@
       </span>
     {/if}
     {#if textToCopy !== null && onCopyText !== undefined}
-      {@const handleCopy = onCopyText}
-      {@const copyValue = textToCopy}
+      {const handleCopy = $derived(onCopyText)}
+      {const copyValue = $derived(textToCopy)}
       <button
         type="button"
         onclick={() => handleCopy(slot, copyValue)}
@@ -294,9 +294,9 @@
         </div>
       {/if}
       {#each alignment.rows as row (row.index)}
-        {@const isBlank = row.primaryText.length === 0 && row.secondaryText.length === 0}
-        {@const isPinned = !isBlank && pinnedRow === row.index}
-        {@const isHovered = !isBlank && !isPinned && hoveredRow === row.index}
+        {const isBlank = $derived(row.primaryText.length === 0 && row.secondaryText.length === 0)}
+        {const isPinned = $derived(!isBlank && pinnedRow === row.index)}
+        {const isHovered = $derived(!isBlank && !isPinned && hoveredRow === row.index)}
         <div
           lang={primaryLang}
           data-bilingual-row={isBlank ? undefined : row.index}

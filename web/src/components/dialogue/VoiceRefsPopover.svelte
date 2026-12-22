@@ -410,9 +410,9 @@
   {#if target !== null}
     <ul class="flex flex-col gap-1">
       {#each orderedVoices as voice, idx (`${target.lineKey}:${idx}:${voice.source_file}`)}
-        {@const copyId = `voice-pop:${target.lineKey}:${idx}`}
-        {@const label = travelerLabel(voice.gender)}
-        {@const pathParts = splitVoicePath(voice.source_file)}
+        {const copyId = $derived(`voice-pop:${target.lineKey}:${idx}`)}
+        {const label = $derived(travelerLabel(voice.gender))}
+        {const pathParts = $derived(splitVoicePath(voice.source_file))}
         <li
           class="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-subtle/75 px-2 py-1"
         >

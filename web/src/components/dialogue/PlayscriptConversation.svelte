@@ -226,7 +226,7 @@
 <svelte:window onresize={handleWindowResize} />
 
 {#snippet renderVoiceButton(line: DialogueLineView, key: string)}
-  {@const voices = orderVoiceRefs(line.voices)}
+  {const voices = $derived(orderVoiceRefs(line.voices))}
   {#if !showTechIds && voices.length > 0 && voiceMenu !== undefined}
     <button
       type="button"
@@ -321,10 +321,12 @@
 {/snippet}
 
 {#snippet renderTechFooterStrip(line: DialogueLineView)}
-  {@const voices = orderVoiceRefs(line.voices)}
-  {@const hasTravelerLabels = voices.some((voice) => voice.gender === 1 || voice.gender === 2)}
-  {@const copyLineId = `line:${conversation.conversation_key}:${line.dialog_node_id}`}
-  {@const copyLinkId = `link:${conversation.conversation_key}:${line.dialog_node_id}`}
+  {const voices = $derived(orderVoiceRefs(line.voices))}
+  {const hasTravelerLabels = $derived(
+    voices.some((voice) => voice.gender === 1 || voice.gender === 2),
+  )}
+  {const copyLineId = $derived(`line:${conversation.conversation_key}:${line.dialog_node_id}`)}
+  {const copyLinkId = $derived(`link:${conversation.conversation_key}:${line.dialog_node_id}`)}
   <div class="mt-1.5 flex flex-col gap-1.5 border-t border-border-subtle/70 pt-1.5">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="flex min-w-0 flex-wrap items-center gap-1">
@@ -349,9 +351,11 @@
     {#if voices.length > 0}
       <ul class="flex flex-col gap-1">
         {#each voices as voice, idx (`tech-voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}:${voice.source_file}`)}
-          {@const voiceCopyId = `voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}`}
-          {@const genderLabel = travelerLabel(voice.gender)}
-          {@const pathParts = splitVoicePath(voice.source_file)}
+          {const voiceCopyId = $derived(
+            `voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}`,
+          )}
+          {const genderLabel = $derived(travelerLabel(voice.gender))}
+          {const pathParts = $derived(splitVoicePath(voice.source_file))}
           <li class="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
             <Volume2 class="size-3 shrink-0 text-muted-foreground/75" aria-hidden="true" />
             {#if hasTravelerLabels}
@@ -398,8 +402,8 @@
 
 {#snippet renderLineBody(line: DialogueLineView, side: "primary" | "secondary")}
   {#if side === "primary"}
-    {@const change = changesMode ? (line.change ?? null) : null}
-    {@const primaryText = line.text ?? ""}
+    {const change = $derived(changesMode ? (line.change ?? null) : null)}
+    {const primaryText = $derived(line.text ?? "")}
     {#if change?.kind === "modified" && diffDisplayMode === "diff" && (change.diff?.length ?? 0) > 0}
       <DiffView
         blocks={change.diff ?? []}
@@ -414,8 +418,8 @@
       </div>
     {/if}
   {:else if line.secondary}
-    {@const secChange = changesMode ? (line.secondary.change ?? null) : null}
-    {@const secText = line.secondary.text ?? ""}
+    {const secChange = $derived(changesMode ? (line.secondary.change ?? null) : null)}
+    {const secText = $derived(line.secondary.text ?? "")}
     {#if secChange?.kind === "modified" && diffDisplayMode === "diff" && (secChange.diff?.length ?? 0) > 0}
       <DiffView
         blocks={secChange.diff ?? []}
@@ -445,8 +449,8 @@
   mode: "choice" | "floating",
   hasVoiceButton = false,
 )}
-  {@const copyLineId = `line:${conversation.conversation_key}:${line.dialog_node_id}`}
-  {@const copyLinkId = `link:${conversation.conversation_key}:${line.dialog_node_id}`}
+  {const copyLineId = $derived(`line:${conversation.conversation_key}:${line.dialog_node_id}`)}
+  {const copyLinkId = $derived(`link:${conversation.conversation_key}:${line.dialog_node_id}`)}
   <div
     class={cn(
       mode === "floating"
@@ -482,10 +486,11 @@
   {#if hints.length > 0}
     <div class="mt-1 flex flex-wrap items-center gap-1.5">
       {#each hints as hint (`exit-${side}-${hint.targetNodeId}`)}
-        {@const hintLabel =
+        {const hintLabel = $derived(
           side === "secondary"
             ? hint.secondaryText || hint.text || `#${hint.targetNodeId}`
-            : hint.text || `#${hint.targetNodeId}`}
+            : hint.text || `#${hint.targetNodeId}`,
+        )}
         <button
           type="button"
           onclick={() => onJumpToNode(conversation.conversation_key, hint.targetNodeId)}
@@ -572,7 +577,7 @@
 
       {#each conditions as cond, cIdx (`cond:${conversation.conversation_key}:${cond.kind}:${cond.quest_id ?? ""}:${cond.level ?? ""}:${cond.label ?? ""}:${cIdx}`)}
         {#if (cond.kind === "quest_complete" || cond.kind === "quest_active") && cond.quest_id !== null && cond.quest_id !== undefined}
-          {@const questTitle = cond.quest_title?.trim() || `quest:${cond.quest_id}`}
+          {const questTitle = $derived(cond.quest_title?.trim() || `quest:${cond.quest_id}`)}
           <AppLink
             href={buildDialogueCollectionUrl(`quest:${cond.quest_id}`, {
               channel,
@@ -634,10 +639,10 @@
 
   <div {@attach attachBilingualRows} class="flex flex-col gap-3">
     {#each groups as group, groupIdx (group.id)}
-      {@const clampedDepth = Math.min(group.branchDepth, 4)}
-      {@const accentColor = getSpotlightColor(group.speakerName)}
-      {@const showMutedDot = speakerColors.size > 0 && group.speakerName !== null}
-      {@const firstGroupLine = group.lines[0]}
+      {const clampedDepth = $derived(Math.min(group.branchDepth, 4))}
+      {const accentColor = $derived(getSpotlightColor(group.speakerName))}
+      {const showMutedDot = $derived(speakerColors.size > 0 && group.speakerName !== null)}
+      {const firstGroupLine = $derived(group.lines[0])}
       {#if groupIdx > 0 && firstGroupLine !== undefined && narratorDividerNodeIds.has(firstGroupLine.dialog_node_id)}
         <hr class="my-1.5 border-0 border-t border-dashed border-border-subtle" />
       {/if}
@@ -656,7 +661,7 @@
       >
         {#if !group.isChoice}
           {#if hasSecondary && secondaryLocale !== null}
-            {@const hasSecSpeaker = groupHasSecondarySpeaker(group)}
+            {const hasSecSpeaker = $derived(groupHasSecondarySpeaker(group))}
             <div
               class={cn("hidden border-l-2 border-transparent px-2.5 md:grid", bilingualGridClass)}
             >
@@ -744,24 +749,28 @@
             {#if lineIdx > 0 && narratorDividerNodeIds.has(line.dialog_node_id)}
               <hr class="my-1.5 border-0 border-t border-dashed border-border-subtle" />
             {/if}
-            {@const key = lineKey(line.dialog_node_id)}
-            {@const changeKind = resolveLineChangeKind(line)}
-            {@const primaryChangeKind = line.change?.kind ?? null}
-            {@const secondaryChangeKind = line.secondary?.change?.kind ?? null}
-            {@const isTarget = highlightedLineKey === key}
-            {@const isSpotlight = isLineSpotlighted(line)}
-            {@const spotColor =
-              isSpotlight && line.speaker_name ? speakerColors.get(line.speaker_name) : undefined}
-            {@const isPinned = hasSecondary && pinnedRowIdx === line.seq_idx}
-            {@const isHovered = hasSecondary && !isPinned && hoveredRowIdx === line.seq_idx}
-            {@const hasVoiceButton =
+            {const key = $derived(lineKey(line.dialog_node_id))}
+            {const changeKind = $derived(resolveLineChangeKind(line))}
+            {const primaryChangeKind = $derived(line.change?.kind ?? null)}
+            {const secondaryChangeKind = $derived(line.secondary?.change?.kind ?? null)}
+            {const isTarget = $derived(highlightedLineKey === key)}
+            {const isSpotlight = $derived(isLineSpotlighted(line))}
+            {const spotColor = $derived(
+              isSpotlight && line.speaker_name ? speakerColors.get(line.speaker_name) : undefined,
+            )}
+            {const isPinned = $derived(hasSecondary && pinnedRowIdx === line.seq_idx)}
+            {const isHovered = $derived(
+              hasSecondary && !isPinned && hoveredRowIdx === line.seq_idx,
+            )}
+            {const hasVoiceButton = $derived(
               !group.isChoice &&
-              !showTechIds &&
-              (line.voices?.length ?? 0) > 0 &&
-              voiceMenu !== undefined}
-            {@const domId = duplicateNodeIds.has(line.dialog_node_id)
-              ? undefined
-              : `node-${line.dialog_node_id}`}
+                !showTechIds &&
+                (line.voices?.length ?? 0) > 0 &&
+                voiceMenu !== undefined,
+            )}
+            {const domId = $derived(
+              duplicateNodeIds.has(line.dialog_node_id) ? undefined : `node-${line.dialog_node_id}`,
+            )}
             <div
               id={domId}
               tabindex="-1"

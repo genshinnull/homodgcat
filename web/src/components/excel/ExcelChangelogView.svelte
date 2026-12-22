@@ -154,15 +154,19 @@
         </thead>
         <tbody class="divide-y divide-border-subtle">
           {#each rows as entry, idx (entry.filename)}
-            {@const [stem, suffix] = splitExcelFilename(entry.filename)}
-            {@const diffHref = buildExcelDiffUrl(entry.filename, {
-              channel: queryState.channel,
-              locale: queryState.locale,
-            })}
-            {@const fileHref = buildExcelFileUrl(entry.filename, {
-              channel: queryState.channel,
-              locale: queryState.locale,
-            })}
+            {const [stem, suffix] = $derived(splitExcelFilename(entry.filename))}
+            {const diffHref = $derived(
+              buildExcelDiffUrl(entry.filename, {
+                channel: queryState.channel,
+                locale: queryState.locale,
+              }),
+            )}
+            {const fileHref = $derived(
+              buildExcelFileUrl(entry.filename, {
+                channel: queryState.channel,
+                locale: queryState.locale,
+              }),
+            )}
             <tr
               class={cn(
                 "transition-colors hover:bg-surface-subtle/70",

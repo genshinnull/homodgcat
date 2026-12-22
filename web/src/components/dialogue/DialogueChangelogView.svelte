@@ -410,14 +410,14 @@
 {/snippet}
 
 {#snippet renderTopSpeakers(entry: DialogueChangelogEntry)}
-  {@const allChips = buildEntrySpeakerChips(entry)}
+  {const allChips = $derived(buildEntrySpeakerChips(entry))}
   {#if allChips.length > 0}
-    {@const expandKey = `${filterScopeKey}:${entry.collection.collection_id}`}
-    {@const isExpanded = Boolean(expandedEntrySpeakers[expandKey])}
-    {@const visibleChips = isExpanded
-      ? allChips
-      : allChips.slice(0, DEFAULT_VISIBLE_ENTRY_SPEAKERS)}
-    {@const hiddenCount = Math.max(0, allChips.length - DEFAULT_VISIBLE_ENTRY_SPEAKERS)}
+    {const expandKey = $derived(`${filterScopeKey}:${entry.collection.collection_id}`)}
+    {const isExpanded = $derived(Boolean(expandedEntrySpeakers[expandKey]))}
+    {const visibleChips = $derived(
+      isExpanded ? allChips : allChips.slice(0, DEFAULT_VISIBLE_ENTRY_SPEAKERS),
+    )}
+    {const hiddenCount = $derived(Math.max(0, allChips.length - DEFAULT_VISIBLE_ENTRY_SPEAKERS))}
     <div
       lang={dataLang}
       class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
@@ -469,7 +469,7 @@
         class="inline-flex h-8 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
       >
         {#each ["collections", "speakers"] as const as viewId (viewId)}
-          {@const active = clState.view === viewId}
+          {const active = $derived(clState.view === viewId)}
           <button
             id={`dialogue-cl-tab-${viewId}`}
             type="button"
@@ -562,9 +562,10 @@
         </div>
 
         {#if questTags.length > 0 || Boolean(clState.quest_tag)}
-          {@const activeTag = clState.quest_tag ?? null}
-          {@const activeTagMissing =
-            activeTag !== null && !questTags.some((item) => item.tag === activeTag)}
+          {const activeTag = $derived(clState.quest_tag ?? null)}
+          {const activeTagMissing = $derived(
+            activeTag !== null && !questTags.some((item) => item.tag === activeTag),
+          )}
           <div class="relative inline-flex max-w-full items-center">
             <select
               aria-label={t.changelog.dialogue.allTags}
@@ -730,8 +731,10 @@
               class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
             >
               {#each grouped.updatedBounded as entry (entry.collection.collection_id)}
-                {@const coll = entry.collection}
-                {@const hasReadableDiff = entry.new_line_count > 0 || entry.modified_line_count > 0}
+                {const coll = $derived(entry.collection)}
+                {const hasReadableDiff = $derived(
+                  entry.new_line_count > 0 || entry.modified_line_count > 0,
+                )}
                 <div
                   class="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
                 >
@@ -872,7 +875,7 @@
 
                   <div class="flex flex-col divide-y divide-border-subtle">
                     {#each group.entries as entry (entry.collection.collection_id)}
-                      {@const coll = entry.collection}
+                      {const coll = $derived(entry.collection)}
                       <div
                         class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
                       >
@@ -960,7 +963,7 @@
 
                   <div class="flex flex-col divide-y divide-border-subtle">
                     {#each tagGroup.entries as entry (entry.collection.collection_id)}
-                      {@const coll = entry.collection}
+                      {const coll = $derived(entry.collection)}
                       <div
                         class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
                       >
@@ -1016,7 +1019,7 @@
                   </div>
                   <div class="flex flex-col divide-y divide-border-subtle">
                     {#each grouped.newStandalone as entry (entry.collection.collection_id)}
-                      {@const coll = entry.collection}
+                      {const coll = $derived(entry.collection)}
                       <div
                         class="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
                       >
@@ -1082,8 +1085,10 @@
               class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
             >
               {#each grouped.unboundedPools as entry (entry.collection.collection_id)}
-                {@const coll = entry.collection}
-                {@const hasReadableDiff = entry.new_line_count > 0 || entry.modified_line_count > 0}
+                {const coll = $derived(entry.collection)}
+                {const hasReadableDiff = $derived(
+                  entry.new_line_count > 0 || entry.modified_line_count > 0,
+                )}
                 <div
                   class="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
                 >
@@ -1183,19 +1188,21 @@
           class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
         >
           {#each filteredSpeakers as ranked, rowIdx (ranked.speaker.name)}
-            {@const sp = ranked.speaker}
-            {@const isExpanded = expandedSpeaker === sp.name}
-            {@const key = breakdownCacheKey(sp.name)}
-            {@const items = breakdownCache[key] ?? null}
-            {@const isLoading = breakdownLoadingKey === key}
-            {@const isError = breakdownErrorKey === key}
-            {@const overrides = sp.override_variants ?? []}
-            {@const titles = sp.title_variants ?? []}
-            {@const voicedNewLines = sp.new_voiced_line_count ?? 0}
-            {@const barPercents = computeSpeakerVoicedBarPercents(
-              sp.new_line_count,
-              voicedNewLines,
-              maxSpeakerNewLines,
+            {const sp = $derived(ranked.speaker)}
+            {const isExpanded = $derived(expandedSpeaker === sp.name)}
+            {const key = $derived(breakdownCacheKey(sp.name))}
+            {const items = $derived(breakdownCache[key] ?? null)}
+            {const isLoading = $derived(breakdownLoadingKey === key)}
+            {const isError = $derived(breakdownErrorKey === key)}
+            {const overrides = $derived(sp.override_variants ?? [])}
+            {const titles = $derived(sp.title_variants ?? [])}
+            {const voicedNewLines = $derived(sp.new_voiced_line_count ?? 0)}
+            {const barPercents = $derived(
+              computeSpeakerVoicedBarPercents(
+                sp.new_line_count,
+                voicedNewLines,
+                maxSpeakerNewLines,
+              ),
             )}
 
             <div class={cn("flex flex-col", rowIdx >= 20 ? "leaderboard-row-deferred" : "")}>
@@ -1324,9 +1331,10 @@
                   {:else if items !== null}
                     <ul class="flex flex-col gap-1.5">
                       {#each items as item (item.collection_id)}
-                        {@const itemHasReadableLines =
-                          (item.new_line_count ?? 0) > 0 || (item.modified_line_count ?? 0) > 0}
-                        {@const itemVoicedNewLines = item.new_voiced_line_count ?? 0}
+                        {const itemHasReadableLines = $derived(
+                          (item.new_line_count ?? 0) > 0 || (item.modified_line_count ?? 0) > 0,
+                        )}
+                        {const itemVoicedNewLines = $derived(item.new_voiced_line_count ?? 0)}
                         <li
                           class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border-subtle bg-card px-3 py-2 text-xs"
                         >
