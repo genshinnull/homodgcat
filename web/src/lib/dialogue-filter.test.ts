@@ -10,6 +10,7 @@ import {
   matchesChapterQuery,
   matchesCollectionQuery,
   matchesNormalizedFields,
+  matchesQuestSeriesQuery,
   matchesTagQuestQuery,
   matchQuickJumpPools,
   matchQuickJumpTags,
@@ -47,12 +48,16 @@ describe("dialogue-filter", () => {
       num: "Chapter IV: Act V",
       title: "Masquerade of the Guilty",
       image_title: "Fontaine",
+      quest_titles: ["Deluge of Wrathful Waters", "Finale"],
+      series_ids: [4010],
     };
     const ch100 = {
       chapter_id: 100,
       num: "Prologue: Act I",
       title: "The Outlander Who Caught the Wind",
       image_title: "Mondstadt",
+      quest_titles: ["Wind-Riding Knight"],
+      series_ids: [],
     };
 
     expect(matchesChapterQuery(ch10, "chapter:10")).toBe(true);
@@ -63,7 +68,22 @@ describe("dialogue-filter", () => {
     expect(matchesChapterQuery(ch100, "10")).toBe(true);
     expect(matchesChapterQuery(ch10, "chapter iv act v masquerade")).toBe(true);
     expect(matchesChapterQuery(ch10, "fontaine")).toBe(true);
+    expect(matchesChapterQuery(ch10, "wrathful waters")).toBe(true);
+    expect(matchesChapterQuery(ch10, "series:4010")).toBe(true);
+    expect(matchesChapterQuery(ch100, "series:4010")).toBe(false);
     expect(matchesChapterQuery(ch10, "natlan")).toBe(false);
+
+    const series77259 = {
+      series_id: 77259,
+      title: "宫廷女仆的自我修养",
+      quest_titles: ["宫廷女仆的自我修养·其一", "宫廷女仆的自我修养·其二"],
+    };
+    expect(matchesQuestSeriesQuery(series77259, "series:77259")).toBe(true);
+    expect(matchesQuestSeriesQuery(series77259, "SERIES：77259")).toBe(true);
+    expect(matchesQuestSeriesQuery(series77259, "chapter:77259")).toBe(false);
+    expect(matchesQuestSeriesQuery(series77259, "77259")).toBe(true);
+    expect(matchesQuestSeriesQuery(series77259, "其二")).toBe(true);
+    expect(matchesQuestSeriesQuery(series77259, "蒙德")).toBe(false);
   });
 
   it("matches activities by prefixed ID, numeric ID, and normalized title", () => {

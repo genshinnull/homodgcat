@@ -45,6 +45,41 @@
     };
   }
 
+  export type ChangeJumpTarget =
+    | { readonly kind: "line"; readonly convKey: string; readonly nodeId: number }
+    | { readonly kind: "subtitle"; readonly domId: string };
+
+  export interface SpeakerChangeLandingTarget {
+    readonly matchIdx: number;
+    readonly changeIdx: number | null;
+    readonly match: FlatScriptLine;
+  }
+
+  export function resolveSpeakerChangeLandingTarget(
+    speakerMatches: readonly FlatScriptLine[],
+    changeTargets: readonly ChangeJumpTarget[],
+  ): SpeakerChangeLandingTarget | null {
+    if (speakerMatches.length === 0) {
+      return null;
+    }
+    const changedIdx = speakerMatches.findIndex((item) => item.changeKind !== null);
+    const matchIdx = changedIdx >= 0 ? changedIdx : 0;
+    const match = speakerMatches[matchIdx]!;
+    let changeIdx: number | null = null;
+    if (changedIdx >= 0) {
+      const found = changeTargets.findIndex(
+        (target) =>
+          target.kind === "line" &&
+          target.convKey === match.convKey &&
+          target.nodeId === match.nodeId,
+      );
+      if (found >= 0) {
+        changeIdx = found;
+      }
+    }
+    return { matchIdx, changeIdx, match };
+  }
+
   export function resolveSpeakerMatchIndex(
     matches: readonly Pick<FlatScriptLine, "convKey" | "nodeId">[],
     anchor: SpeakerMatchAnchor | null | undefined,
@@ -75,13 +110,14 @@
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Film from "@lucide/svelte/icons/film";
   import Hash from "@lucide/svelte/icons/hash";
+  import Layers from "@lucide/svelte/icons/layers";
   import Link2 from "@lucide/svelte/icons/link-2";
   import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
   import Search from "@lucide/svelte/icons/search";
   import Tag from "@lucide/svelte/icons/tag";
   import Volume2 from "@lucide/svelte/icons/volume-2";
   import X from "@lucide/svelte/icons/x";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
@@ -118,16 +154,26 @@
   } from "@/generated/types";
   import {
     assignSpeakerColors,
+    assignVoiceCueColors,
     buildMinimapModel,
+    buildRedactedMinimapModel,
     buildSpeakerSparklines,
+    DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
     findDuplicateConversationNodeIds,
     flattenBoundedScript,
+    flattenRedactedScript,
     formatVoiceCueLabel,
+    redactedTalkMatchesAnyVoiceCue,
     redactedTalkMatchesVoiceCue,
     resolveLineChangeKind,
     resolveSubtitleChangeKind,
+    resolveVoiceCueParam,
     scrollElementIntoViewAsync,
+    shouldInitiallyExpandRedactedTalk,
+    voiceCueKey,
     type CoalescedSubquestStep,
+    type FlatRedactedLine,
+    type MinimapLineEntry,
   } from "@/lib/dialogue-script.ts";
   import {
     buildDialogueActivityUrl,
@@ -135,6 +181,7 @@
     buildDialogueCollectionUrl,
     buildDialogueConversationUrl,
     buildDialogueIndexUrl,
+    buildDialogueSeriesUrl,
     buildDialogueTagUrl,
     getCollectionDisplayTitle,
     getCollectionKindLabel,
@@ -193,6 +240,10 @@
   );
   const redactedVoiceCues = $derived(detail.redacted_voice_cues ?? []);
   const isFullyRedacted = $derived(redactedLineCount > 0 && lineCount === 0);
+  const hasRedactedVoiceCues = $derived(detail.is_bounded && redactedVoiceCues.length > 0);
+  const isRedactedVoiceMode = $derived(
+    detail.is_bounded && isFullyRedacted && redactedVoiceCues.length > 0,
+  );
   const hasSearchableContent = $derived(lineCount > 0 || (detail.subtitle_count ?? 0) > 0);
 
   const uiLang = $derived(getUiLang());
@@ -200,6 +251,7 @@
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
 
   const urlSpeaker = $derived(queryState.speaker);
+  const urlCue = $derived(queryState.cue ?? null);
   const urlChanges = $derived(queryState.changes);
   const urlConv = $derived(queryState.conv);
   const urlNode = $derived(queryState.node);
@@ -214,7 +266,16 @@
     void locale;
     return urlSpeaker ? [urlSpeaker] : [];
   });
+  let selectedVoiceCues = $derived.by<string[]>(() => {
+    void channel;
+    void collectionId;
+    const targetCue = urlCue;
+    const cues = untrack(() => redactedVoiceCues);
+    const resolved = resolveVoiceCueParam(cues, targetCue);
+    return resolved !== null ? [resolved] : [];
+  });
   let hoveredSpeaker = $state<string | null>(null);
+  let hoveredVoiceCue = $state<string | null>(null);
   let filterMatchingConvs = $derived.by(() => {
     void channel;
     void collectionId;
@@ -231,6 +292,10 @@
     void selectedSpeakers;
     return 0;
   });
+  let activeVoiceCueMatchIdx = $derived.by(() => {
+    void selectedVoiceCues;
+    return 0;
+  });
   let activeChangeIdx = $derived.by(() => {
     void channel;
     void collectionId;
@@ -245,6 +310,18 @@
     return null;
   });
   let highlightedLineSpeaker = $derived.by<string | null>(() => {
+    void channel;
+    void collectionId;
+    void locale;
+    return null;
+  });
+  let highlightedRedactedKey = $derived.by<string | null>(() => {
+    void channel;
+    void collectionId;
+    void locale;
+    return null;
+  });
+  let highlightedRedactedCueKey = $derived.by<string | null>(() => {
     void channel;
     void collectionId;
     void locale;
@@ -359,6 +436,115 @@
   const flattened = $derived(
     bounded_content !== null ? flattenBoundedScript(bounded_content) : null,
   );
+  const flattenedRedacted = $derived(
+    bounded_content !== null && redactedLineCount > 0
+      ? flattenRedactedScript(bounded_content, flattened?.steps ?? [])
+      : null,
+  );
+  const allBoundedRedactedTalks = $derived.by<readonly RedactedTalkView[]>(() => {
+    if (bounded_content === null) {
+      return [];
+    }
+    if (bounded_content.content_kind === "quest") {
+      const out: RedactedTalkView[] = [];
+      for (const step of flattened?.steps ?? []) {
+        out.push(...step.redactedTalks);
+      }
+      out.push(...(bounded_content.unattached_redacted_talks ?? []));
+      return out;
+    }
+    return bounded_content.redacted_talks ?? [];
+  });
+  const boundedRedactedSignature = $derived(
+    allBoundedRedactedTalks.map((talk) => talk.redacted_talk_id).join(","),
+  );
+  let openRedactedTalkIds = $derived.by<readonly number[]>(() => {
+    void boundedRedactedSignature;
+    return untrack(() =>
+      allBoundedRedactedTalks
+        .filter((talk) =>
+          shouldInitiallyExpandRedactedTalk(
+            talk,
+            allBoundedRedactedTalks.length,
+            DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+          ),
+        )
+        .map((talk) => talk.redacted_talk_id),
+    );
+  });
+  const openRedactedTalkIdSet = $derived(new Set(openRedactedTalkIds));
+  const selectedVoiceCueSet = $derived(new Set(selectedVoiceCues));
+  const voiceCueLabelByKey = $derived<ReadonlyMap<string, string>>(
+    new Map(redactedVoiceCues.map((cue) => [voiceCueKey(cue), formatVoiceCueLabel(cue)] as const)),
+  );
+  const voiceCueColors = $derived(
+    assignVoiceCueColors(redactedVoiceCues, selectedVoiceCues, hoveredVoiceCue),
+  );
+  const voiceCueSparklines = $derived(
+    flattenedRedacted !== null
+      ? buildSpeakerSparklines(flattenedRedacted.lines.length, flattenedRedacted.cueLineIndices)
+      : new Map<string, readonly number[]>(),
+  );
+  const visibleRedactedTalkIds = $derived.by<ReadonlySet<number>>(() => {
+    if (!isRedactedVoiceMode && (filterMatchingConvs || filterChangedConvs)) {
+      return new Set<number>();
+    }
+    const ids: number[] = [];
+    for (const talk of allBoundedRedactedTalks) {
+      if (
+        !isRedactedVoiceMode ||
+        !filterMatchingConvs ||
+        selectedVoiceCueSet.size === 0 ||
+        redactedTalkMatchesAnyVoiceCue(talk, selectedVoiceCueSet)
+      ) {
+        ids.push(talk.redacted_talk_id);
+      }
+    }
+    return new Set(ids);
+  });
+  const visibleBoundedRedactedTalks = $derived(
+    allBoundedRedactedTalks.filter((talk) => visibleRedactedTalkIds.has(talk.redacted_talk_id)),
+  );
+  const openVisibleRedactedCount = $derived(
+    visibleBoundedRedactedTalks.filter((talk) => openRedactedTalkIdSet.has(talk.redacted_talk_id))
+      .length,
+  );
+  const allVisibleRedactedExpanded = $derived(
+    visibleBoundedRedactedTalks.length > 0 &&
+      openVisibleRedactedCount === visibleBoundedRedactedTalks.length,
+  );
+  const visibleRedactedLines = $derived<readonly FlatRedactedLine[]>(
+    flattenedRedacted !== null
+      ? flattenedRedacted.lines.filter((line) => visibleRedactedTalkIds.has(line.redactedTalkId))
+      : [],
+  );
+  const redactedMinimapModel = $derived(
+    buildRedactedMinimapModel(
+      visibleRedactedLines,
+      voiceCueColors,
+      selectedVoiceCueSet,
+      hoveredVoiceCue,
+    ),
+  );
+  const visibleVoiceCueMatches = $derived<readonly FlatRedactedLine[]>(
+    selectedVoiceCueSet.size > 0
+      ? visibleRedactedLines.filter((line) =>
+          line.cueKeys.some((key) => selectedVoiceCueSet.has(key)),
+        )
+      : [],
+  );
+  const safeVoiceCueMatchIdx = $derived(
+    visibleVoiceCueMatches.length > 0
+      ? Math.min(activeVoiceCueMatchIdx, visibleVoiceCueMatches.length - 1)
+      : 0,
+  );
+  const effectiveHighlightedRedactedKey = $derived(
+    highlightSource === "speaker" &&
+      (selectedVoiceCues.length === 0 ||
+        (highlightedRedactedCueKey !== null && !selectedVoiceCueSet.has(highlightedRedactedCueKey)))
+      ? null
+      : highlightedRedactedKey,
+  );
   const duplicateNodeIds = $derived<ReadonlySet<number>>(
     flattened?.duplicateNodeIds ?? new Set<number>(),
   );
@@ -462,10 +648,6 @@
     queryState.changes ? visibleLines.filter((item) => item.changeKind !== null) : [],
   );
 
-  type ChangeJumpTarget =
-    | { readonly kind: "line"; readonly convKey: string; readonly nodeId: number }
-    | { readonly kind: "subtitle"; readonly domId: string };
-
   const visibleChangeTargets = $derived.by<readonly ChangeJumpTarget[]>(() => {
     if (!queryState.changes) {
       return [];
@@ -496,13 +678,32 @@
 
   const unattachedSummary = $derived(flattened?.unattachedSummary ?? null);
   const hasBoundedNav = $derived(
-    speakers.length > 0 || (flattened?.outline.length ?? 0) > 0 || unattachedSummary !== null,
+    speakers.length > 0 ||
+      isRedactedVoiceMode ||
+      (flattened?.outline.length ?? 0) > 0 ||
+      unattachedSummary !== null,
   );
   const hasAnyNavPanel = $derived(
     detail.is_bounded ? hasBoundedNav : (detail.speaker_count ?? 0) > 0,
   );
+  const navPanelCount = $derived(
+    isRedactedVoiceMode ? redactedVoiceCues.length : (detail.speaker_count ?? speakers.length),
+  );
+  const activeMinimapModel = $derived(isRedactedVoiceMode ? redactedMinimapModel : minimapModel);
+  const activeMinimapLines = $derived<readonly MinimapLineEntry[]>(
+    isRedactedVoiceMode ? visibleRedactedLines : visibleLines,
+  );
 
   const targetVisibleIndex = $derived.by<number | null>(() => {
+    if (isRedactedVoiceMode) {
+      if (effectiveHighlightedRedactedKey === null || visibleRedactedLines.length === 0) {
+        return null;
+      }
+      const idx = visibleRedactedLines.findIndex(
+        (item) => item.domKey === effectiveHighlightedRedactedKey,
+      );
+      return idx >= 0 ? idx : null;
+    }
     if (effectiveHighlightedLineKey === null || visibleLines.length === 0) {
       return null;
     }
@@ -682,8 +883,173 @@
     }
     highlightedLineKey = null;
     highlightedLineSpeaker = null;
+    highlightedRedactedKey = null;
+    highlightedRedactedCueKey = null;
     highlightedSubtitleId = null;
     highlightSource = null;
+  }
+
+  function handleRedactedTalkToggle(talkId: number, isOpen: boolean): void {
+    if (openRedactedTalkIdSet.has(talkId) === isOpen) {
+      return;
+    }
+    openRedactedTalkIds = isOpen
+      ? [...openRedactedTalkIds, talkId]
+      : openRedactedTalkIds.filter((id) => id !== talkId);
+  }
+
+  function toggleAllBoundedRedactedTalks(): void {
+    if (allVisibleRedactedExpanded) {
+      const visibleIds = new Set(visibleBoundedRedactedTalks.map((talk) => talk.redacted_talk_id));
+      openRedactedTalkIds = openRedactedTalkIds.filter((id) => !visibleIds.has(id));
+      return;
+    }
+    openRedactedTalkIds = [
+      ...new Set([
+        ...openRedactedTalkIds,
+        ...visibleBoundedRedactedTalks.map((talk) => talk.redacted_talk_id),
+      ]),
+    ];
+  }
+
+  async function scrollToRedactedLine(
+    line: FlatRedactedLine,
+    options: {
+      readonly highlight?: boolean;
+      readonly focus?: boolean;
+      readonly source?: HighlightSource;
+      readonly cueKey?: string | null;
+      readonly autoOpen?: boolean;
+    } = {},
+  ): Promise<void> {
+    const highlight = options.highlight ?? true;
+    const shouldFocus = options.focus ?? false;
+    const autoOpen = options.autoOpen ?? true;
+    const opId = ++scrollOpId;
+
+    let needsTick = false;
+    if (filterMatchingConvs && !visibleRedactedTalkIds.has(line.redactedTalkId)) {
+      filterMatchingConvs = false;
+      needsTick = true;
+    }
+    if (filterChangedConvs && !visibleRedactedTalkIds.has(line.redactedTalkId)) {
+      filterChangedConvs = false;
+      needsTick = true;
+    }
+    const talkIsOpen = openRedactedTalkIdSet.has(line.redactedTalkId);
+    if (autoOpen && !talkIsOpen) {
+      openRedactedTalkIds = [...openRedactedTalkIds, line.redactedTalkId];
+      needsTick = true;
+    }
+    if (needsTick) {
+      await tick();
+    }
+    if (typeof document === "undefined" || opId !== scrollOpId) {
+      return;
+    }
+    const root: HTMLElement | Document = scriptContainer ?? document;
+    const selector =
+      autoOpen || talkIsOpen
+        ? `[data-redacted-dom-key="${CSS.escape(line.domKey)}"]`
+        : `[data-redacted-talk-details="${line.redactedTalkId}"]`;
+    const el = root.querySelector<HTMLElement>(selector);
+    if (el === null || opId !== scrollOpId) {
+      return;
+    }
+    if (highlight) {
+      highlightedLineKey = null;
+      highlightedLineSpeaker = null;
+      highlightedSubtitleId = null;
+      highlightedRedactedKey = line.domKey;
+      highlightedRedactedCueKey = options.cueKey ?? line.primaryCueKey;
+      highlightSource = options.source ?? null;
+      liveAnnouncement = formatMessage(t.dialogue.reader.targetNodeHighlighted, {
+        node: line.nodeId,
+      });
+    }
+    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "center" });
+    if (opId !== scrollOpId) {
+      return;
+    }
+    if (shouldFocus) {
+      el.focus({ preventScroll: true });
+    }
+  }
+
+  async function toggleVoiceCueSelection(
+    cueKey: string,
+    origin: SpeakerToggleOrigin,
+    anchorDomKey?: string | null,
+  ): Promise<void> {
+    const toggleOpId = ++speakerToggleOpId;
+    const transition = resolveSpeakerToggleTransition(selectedVoiceCues, cueKey, origin);
+    selectedVoiceCues = [...transition.nextSpeakers];
+
+    if (transition.removedSpeaker !== null) {
+      if (selectedVoiceCues.length === 0) {
+        filterMatchingConvs = false;
+      }
+      if (
+        highlightSource === "speaker" &&
+        (selectedVoiceCues.length === 0 || highlightedRedactedCueKey === transition.removedSpeaker)
+      ) {
+        clearHighlight("speaker");
+      }
+      activeVoiceCueMatchIdx = 0;
+      return;
+    }
+
+    if (transition.shouldSyncMatchToAnchor) {
+      const matchIdx =
+        anchorDomKey !== null && anchorDomKey !== undefined
+          ? visibleVoiceCueMatches.findIndex((item) => item.domKey === anchorDomKey)
+          : -1;
+      activeVoiceCueMatchIdx = matchIdx >= 0 ? matchIdx : 0;
+      return;
+    }
+
+    activeVoiceCueMatchIdx = 0;
+
+    if (transition.shouldCloseMobileDrawer) {
+      hoveredVoiceCue = null;
+      mobilePanelOpen = false;
+    }
+
+    if (!transition.shouldAutoScroll) {
+      return;
+    }
+
+    await tick();
+    if (destroyed || toggleOpId !== speakerToggleOpId || !selectedVoiceCueSet.has(cueKey)) {
+      return;
+    }
+    const firstHit = visibleVoiceCueMatches[0];
+    if (firstHit === undefined) {
+      return;
+    }
+    await scrollToRedactedLine(firstHit, {
+      highlight: true,
+      focus: false,
+      source: "speaker",
+      cueKey,
+    });
+  }
+
+  function stepVoiceCueMatch(delta: -1 | 1): void {
+    if (visibleVoiceCueMatches.length === 0) {
+      return;
+    }
+    const nextIdx =
+      (safeVoiceCueMatchIdx + delta + visibleVoiceCueMatches.length) %
+      visibleVoiceCueMatches.length;
+    activeVoiceCueMatchIdx = nextIdx;
+    const item = visibleVoiceCueMatches[nextIdx]!;
+    void scrollToRedactedLine(item, {
+      highlight: true,
+      focus: false,
+      source: "speaker",
+      cueKey: item.cueKeys.find((key) => selectedVoiceCueSet.has(key)) ?? item.primaryCueKey,
+    });
   }
 
   async function scrollToLine(
@@ -847,7 +1213,7 @@
 
   const runInitialLanding: Attachment<HTMLElement> = (node) => {
     scriptContainer = node;
-    const landingKey = `${channel}:${collectionId}:${activeView}:${urlChanges}:${urlConv ?? ""}:${urlNode ?? ""}`;
+    const landingKey = `${channel}:${collectionId}:${activeView}:${urlChanges}:${urlSpeaker ?? ""}:${urlConv ?? ""}:${urlNode ?? ""}:${urlCue ?? ""}`;
     if (landingKey === lastLandedKey) {
       return () => {
         if (scriptContainer === node) {
@@ -872,6 +1238,25 @@
         });
         return;
       }
+      if (urlChanges && urlSpeaker && visibleSpeakerMatches.length > 0) {
+        const landing = resolveSpeakerChangeLandingTarget(
+          visibleSpeakerMatches,
+          visibleChangeTargets,
+        );
+        if (landing !== null) {
+          activeSpeakerMatchIdx = landing.matchIdx;
+          if (landing.changeIdx !== null) {
+            activeChangeIdx = landing.changeIdx;
+          }
+          await scrollToLine(landing.match.convKey, landing.match.nodeId, {
+            highlight: true,
+            focus: false,
+            source: "speaker",
+            speakerName: landing.match.line.speaker_name ?? urlSpeaker,
+          });
+          return;
+        }
+      }
       if (urlChanges && visibleChangeTargets.length > 0) {
         const firstChange = visibleChangeTargets[0]!;
         activeChangeIdx = 0;
@@ -894,6 +1279,18 @@
           focus: false,
           source: "speaker",
           speakerName: firstHit.line.speaker_name ?? urlSpeaker,
+        });
+        return;
+      }
+      if (hasRedactedVoiceCues && urlCue && visibleVoiceCueMatches.length > 0) {
+        const firstHit = visibleVoiceCueMatches[0]!;
+        activeVoiceCueMatchIdx = 0;
+        await scrollToRedactedLine(firstHit, {
+          highlight: true,
+          focus: false,
+          source: "speaker",
+          cueKey:
+            firstHit.cueKeys.find((key) => selectedVoiceCueSet.has(key)) ?? firstHit.primaryCueKey,
         });
       }
     });
@@ -1116,6 +1513,21 @@
           : urlSpeaker !== null && selectedSpeakerSet.has(urlSpeaker)
             ? urlSpeaker
             : null;
+    const urlCueKey = resolveVoiceCueParam(redactedVoiceCues, urlCue);
+    const nextCue =
+      selectedVoiceCues.length === 0
+        ? null
+        : selectedVoiceCues.length === 1
+          ? (voiceCueLabelByKey.get(selectedVoiceCues[0]!) ?? urlCue)
+          : urlCueKey !== null && selectedVoiceCueSet.has(urlCueKey)
+            ? (voiceCueLabelByKey.get(urlCueKey) ?? urlCue)
+            : null;
+    const serializedCue = hasRedactedVoiceCues ? nextCue : null;
+    const nextConv = keepPosition ? queryState.conv : null;
+    const shouldPreserveScroll = keepPosition && overrides.changes === undefined;
+    if (shouldPreserveScroll) {
+      lastLandedKey = `${channel}:${collectionId}:${nextView}:${nextChanges}:${nextSpeaker ?? ""}:${nextConv ?? ""}:${nextNode ?? ""}:${serializedCue ?? ""}`;
+    }
     router.get(
       buildDialogueCollectionUrl(collectionId, {
         channel,
@@ -1124,7 +1536,8 @@
         view: nextView,
         changes: nextChanges,
         speaker: nextSpeaker,
-        conv: keepPosition ? queryState.conv : null,
+        cue: serializedCue,
+        conv: nextConv,
         node: nextNode,
         radius: queryState.radius,
         page: nextPage,
@@ -1134,7 +1547,7 @@
       {},
       {
         preserveState: keepPosition,
-        preserveScroll: keepPosition && overrides.changes === undefined,
+        preserveScroll: shouldPreserveScroll,
       },
     );
   }
@@ -1541,7 +1954,7 @@
   <div
     class={cn(
       "flex flex-col gap-5",
-      detail.is_bounded && visibleLines.length > 0 ? "lg:pr-8 2xl:pr-0" : "",
+      detail.is_bounded && activeMinimapLines.length > 0 ? "lg:pr-8 2xl:pr-0" : "",
     )}
   >
     <header class="flex flex-col gap-3 border-b border-border pb-4">
@@ -1616,6 +2029,22 @@
                 <span lang="en" class="font-mono text-[10px] opacity-75">
                   {collection.quest_tag}
                 </span>
+              </AppLink>
+            {/if}
+            {#if detail.series_ref !== null && detail.series_ref !== undefined}
+              <AppLink
+                href={buildDialogueSeriesUrl(detail.series_ref.series_id, locale, channel)}
+                class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+              >
+                <Layers class="size-3 shrink-0" aria-hidden="true" />
+                <span lang="en" class="font-mono text-[10px]">
+                  series:{detail.series_ref.series_id}
+                </span>
+                {#if detail.series_ref.title}
+                  <span lang={primaryLang} class="max-w-44 truncate">
+                    {detail.series_ref.title}
+                  </span>
+                {/if}
               </AppLink>
             {/if}
             {#if detail.is_new_in_changelog && channelVersion}
@@ -1707,6 +2136,19 @@
                   })}
                 </span>
               </span>
+              {#if redactedVoicedLineCount > 0}
+                <span
+                  title={t.dialogue.voice.voicedBadgeTooltip}
+                  class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px font-mono text-[11px] text-foreground tabular-nums"
+                >
+                  <Volume2 class="size-3 shrink-0 text-primary" aria-hidden="true" />
+                  <span>
+                    {formatMessage(t.dialogue.redacted.voicedSummaryBadge, {
+                      count: numberFormatter.format(redactedVoicedLineCount),
+                    })}
+                  </span>
+                </span>
+              {/if}
             {/if}
             {#if bounded_content?.content_kind === "quest" && unattachedSummary !== null}
               <span aria-hidden="true">·</span>
@@ -1809,9 +2251,14 @@
             >
               <PanelRightOpen class="size-3.5" aria-hidden="true" />
               <span>
-                {formatMessage(t.dialogue.reader.navPanelOpen, {
-                  count: numberFormatter.format(detail.speaker_count ?? speakers.length),
-                })}
+                {formatMessage(
+                  isRedactedVoiceMode
+                    ? t.dialogue.reader.navPanelOpenVoiceCues
+                    : t.dialogue.reader.navPanelOpen,
+                  {
+                    count: numberFormatter.format(navPanelCount),
+                  },
+                )}
               </span>
             </button>
 
@@ -1825,16 +2272,21 @@
             >
               <PanelRightOpen class="size-3.5" aria-hidden="true" />
               <span>
-                {formatMessage(t.dialogue.reader.navPanelOpen, {
-                  count: numberFormatter.format(detail.speaker_count ?? speakers.length),
-                })}
+                {formatMessage(
+                  isRedactedVoiceMode
+                    ? t.dialogue.reader.navPanelOpenVoiceCues
+                    : t.dialogue.reader.navPanelOpen,
+                  {
+                    count: numberFormatter.format(navPanelCount),
+                  },
+                )}
               </span>
             </button>
           {/if}
         </div>
       </div>
 
-      {#if (detail.activities?.length ?? 0) > 0 || detail.chapter?.prev_quest_id || detail.chapter?.next_quest_id}
+      {#if (detail.activities?.length ?? 0) > 0 || detail.chapter?.prev_quest_id || detail.chapter?.next_quest_id || (detail.series_ref !== null && detail.series_ref !== undefined && (detail.series_ref.prev_quest_id || detail.series_ref.next_quest_id))}
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
           <div class="flex flex-wrap items-center gap-2">
             {#each detail.activities ?? [] as act (act.activity_id)}
@@ -1880,6 +2332,44 @@
                 </AppLink>
               {/if}
             </div>
+          {:else if detail.series_ref !== null && detail.series_ref !== undefined && (detail.series_ref.prev_quest_id || detail.series_ref.next_quest_id)}
+            <div class="flex items-center gap-2">
+              {#if detail.series_ref.prev_quest_id}
+                <AppLink
+                  href={buildDialogueCollectionUrl(`quest:${detail.series_ref.prev_quest_id}`, {
+                    channel,
+                    locale,
+                    secondaryLocale,
+                  })}
+                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                >
+                  <ArrowLeft class="size-3" aria-hidden="true" />
+                  <span>{t.dialogue.reader.prevSeriesQuest}</span>
+                </AppLink>
+              {/if}
+              <AppLink
+                href={buildDialogueSeriesUrl(detail.series_ref.series_id, locale, channel)}
+                class="font-mono text-[11px] text-muted-foreground tabular-nums hover:text-primary hover:underline"
+              >
+                {formatMessage(t.dialogue.reader.stepCounter, {
+                  current: (detail.series_ref.seq_idx ?? 0) + 1,
+                  total: detail.series_ref.quest_count ?? 0,
+                })}
+              </AppLink>
+              {#if detail.series_ref.next_quest_id}
+                <AppLink
+                  href={buildDialogueCollectionUrl(`quest:${detail.series_ref.next_quest_id}`, {
+                    channel,
+                    locale,
+                    secondaryLocale,
+                  })}
+                  class="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                >
+                  <span>{t.dialogue.reader.nextSeriesQuest}</span>
+                  <ArrowRight class="size-3" aria-hidden="true" />
+                </AppLink>
+              {/if}
+            </div>
           {/if}
         </div>
       {/if}
@@ -1888,13 +2378,92 @@
     {#if detail.is_bounded}
       <div class="flex items-start gap-5">
         <div class="flex min-w-0 flex-1 flex-col gap-4">
-          {#if queryState.changes || selectedSpeakers.length > 0 || visibleLines.length > 0}
+          {#if queryState.changes || selectedSpeakers.length > 0 || (hasRedactedVoiceCues && selectedVoiceCues.length > 0) || activeMinimapLines.length > 0}
             <div
               class={cn(
                 "sticky top-0 z-20 flex flex-col gap-1.5 pt-1 lg:top-[var(--sticky-header-offset)]",
-                !queryState.changes && selectedSpeakers.length === 0 ? "lg:contents" : "",
+                !queryState.changes &&
+                  selectedSpeakers.length === 0 &&
+                  !(hasRedactedVoiceCues && selectedVoiceCues.length > 0)
+                  ? "lg:contents"
+                  : "",
               )}
             >
+              {#if hasRedactedVoiceCues && selectedVoiceCues.length > 0}
+                <div
+                  class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-card/95 px-3.5 py-2 text-xs shadow-sm backdrop-blur-md"
+                >
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    {#each selectedVoiceCues as cueKey (cueKey)}
+                      {const color = $derived(voiceCueColors.get(cueKey))}
+                      {const cueLabel = $derived(voiceCueLabelByKey.get(cueKey) ?? cueKey)}
+                      <button
+                        type="button"
+                        aria-label={formatMessage(t.search.filters.chipRemove, { label: cueLabel })}
+                        onclick={() => {
+                          void toggleVoiceCueSelection(cueKey, "chip");
+                        }}
+                        class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-mono font-medium text-foreground transition-colors hover:border-primary/50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                      >
+                        <span
+                          class="size-2 rounded-full bg-[var(--dot-color)]"
+                          style:--dot-color={color ?? "var(--primary)"}
+                          aria-hidden="true"
+                        ></span>
+                        <code lang="en">{cueLabel}</code>
+                        <X class="size-3 text-muted-foreground" aria-hidden="true" />
+                      </button>
+                    {/each}
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-2">
+                    <div class="inline-flex items-center gap-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={visibleVoiceCueMatches.length === 0}
+                        onclick={() => stepVoiceCueMatch(-1)}
+                        aria-label={t.dialogue.reader.prevMatch}
+                      >
+                        <ChevronLeft class="size-3.5" aria-hidden="true" />
+                        <span>{t.dialogue.reader.prevMatch}</span>
+                      </Button>
+                      <span
+                        class="min-w-12 text-center font-mono text-[11px] text-muted-foreground"
+                      >
+                        {visibleVoiceCueMatches.length > 0
+                          ? formatMessage(t.dialogue.reader.stepCounter, {
+                              current: safeVoiceCueMatchIdx + 1,
+                              total: visibleVoiceCueMatches.length,
+                            })
+                          : "0 / 0"}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={visibleVoiceCueMatches.length === 0}
+                        onclick={() => stepVoiceCueMatch(1)}
+                        aria-label={t.dialogue.reader.nextMatch}
+                      >
+                        <span>{t.dialogue.reader.nextMatch}</span>
+                        <ChevronRight class="size-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+
+                    {#if isRedactedVoiceMode}
+                      <label class="inline-flex cursor-pointer items-center gap-1.5 select-none">
+                        <input
+                          type="checkbox"
+                          bind:checked={filterMatchingConvs}
+                          class="size-3.5 rounded border-input accent-primary"
+                        />
+                        <span>{t.dialogue.reader.filterMatchingConvs}</span>
+                      </label>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
+
               {#if selectedSpeakers.length > 0}
                 <div
                   class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-card/95 px-3.5 py-2 text-xs shadow-sm backdrop-blur-md"
@@ -2079,14 +2648,25 @@
               {/if}
 
               <VerticalMinimap
-                model={minimapModel}
-                {visibleLines}
+                model={activeMinimapModel}
+                visibleLines={activeMinimapLines}
                 {scriptContainer}
-                changesMode={queryState.changes}
+                changesMode={isRedactedVoiceMode ? false : queryState.changes}
                 targetLineIndex={targetVisibleIndex}
                 stickyMobile={false}
-                onScrubToLine={(item) => {
-                  void scrollToLine(item.convKey, item.nodeId, { highlight: false, focus: false });
+                onScrubToLine={(item, opts) => {
+                  if ("line" in item) {
+                    void scrollToLine(item.convKey, item.nodeId, {
+                      highlight: false,
+                      focus: false,
+                    });
+                  } else {
+                    void scrollToRedactedLine(item, {
+                      highlight: false,
+                      focus: false,
+                      autoOpen: !(opts?.dragging ?? false),
+                    });
+                  }
                 }}
               />
             </div>
@@ -2098,22 +2678,42 @@
 
           {#if redactedLineCount > 0}
             <div
-              role="status"
-              class="flex items-start gap-2.5 rounded-xl border border-warning-border bg-warning/70 px-4 py-3 text-xs leading-relaxed text-warning-foreground"
+              class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-border bg-warning/70 px-4 py-3 text-xs leading-relaxed text-warning-foreground"
             >
-              <EyeOff class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <p class="min-w-0 flex-1">
-                {formatMessage(
-                  isFullyRedacted
-                    ? speakers.length > 0
-                      ? t.dialogue.reader.redactedBannerFull
-                      : t.dialogue.reader.redactedBannerFullNoCast
-                    : t.dialogue.reader.redactedBannerPartial,
-                  { count: numberFormatter.format(redactedLineCount) },
-                )}
-              </p>
+              <div class="flex min-w-0 flex-1 items-start gap-2.5">
+                <EyeOff class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <p class="min-w-0 flex-1">
+                  {formatMessage(
+                    isFullyRedacted
+                      ? speakers.length > 0
+                        ? t.dialogue.reader.redactedBannerFull
+                        : t.dialogue.reader.redactedBannerFullNoCast
+                      : t.dialogue.reader.redactedBannerPartial,
+                    { count: numberFormatter.format(redactedLineCount) },
+                  )}
+                </p>
+              </div>
+              {#if visibleBoundedRedactedTalks.length > 0}
+                <div class="flex shrink-0 items-center gap-2">
+                  <span class="font-mono text-[11px] tabular-nums opacity-85">
+                    {formatMessage(t.dialogue.redacted.openTalksCount, {
+                      open: numberFormatter.format(openVisibleRedactedCount),
+                      total: numberFormatter.format(visibleBoundedRedactedTalks.length),
+                    })}
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    aria-expanded={allVisibleRedactedExpanded}
+                    onclick={toggleAllBoundedRedactedTalks}
+                  >
+                    {allVisibleRedactedExpanded
+                      ? t.dialogue.redacted.collapseAll
+                      : t.dialogue.redacted.expandAll}
+                  </Button>
+                </div>
+              {/if}
             </div>
-            {@render renderRedactedVoiceCuesCard(false)}
           {/if}
 
           <div {@attach runInitialLanding} class="flex flex-col gap-4">
@@ -2136,9 +2736,13 @@
                 (bounded_content.unattached_subtitles ?? []).filter(subtitleMatchesFilters),
               )}
               {const unattachedRedacted = $derived(
-                !filterMatchingConvs && !filterChangedConvs
-                  ? (bounded_content.unattached_redacted_talks ?? [])
-                  : [],
+                isRedactedVoiceMode
+                  ? (bounded_content.unattached_redacted_talks ?? []).filter((talk) =>
+                      visibleRedactedTalkIds.has(talk.redacted_talk_id),
+                    )
+                  : !filterMatchingConvs && !filterChangedConvs
+                    ? (bounded_content.unattached_redacted_talks ?? [])
+                    : [],
               )}
               {const hasVisibleSubquest = $derived(
                 steps.some((step) => {
@@ -2148,7 +2752,13 @@
                   return (
                     step.conversations.some((c) => visibleConvKeys.has(c.conversation_key)) ||
                     step.subtitles.some(subtitleMatchesFilters) ||
-                    (!filterMatchingConvs && !filterChangedConvs && step.redactedTalks.length > 0)
+                    (isRedactedVoiceMode
+                      ? step.redactedTalks.some((talk) =>
+                          visibleRedactedTalkIds.has(talk.redacted_talk_id),
+                        )
+                      : !filterMatchingConvs &&
+                        !filterChangedConvs &&
+                        step.redactedTalks.length > 0)
                   );
                 }),
               )}
@@ -2167,7 +2777,13 @@
                 )}
                 {const sqSubs = $derived(step.subtitles.filter(subtitleMatchesFilters))}
                 {const sqRedacted = $derived(
-                  !filterMatchingConvs && !filterChangedConvs ? step.redactedTalks : [],
+                  isRedactedVoiceMode
+                    ? step.redactedTalks.filter((talk) =>
+                        visibleRedactedTalkIds.has(talk.redacted_talk_id),
+                      )
+                    : !filterMatchingConvs && !filterChangedConvs
+                      ? step.redactedTalks
+                      : [],
                 )}
 
                 {#if !step.hasContent}
@@ -2265,6 +2881,17 @@
                         {showTechIds}
                         {copiedId}
                         framed={true}
+                        openTalkIds={openRedactedTalkIdSet}
+                        onToggleTalk={handleRedactedTalkToggle}
+                        hideHeaderExpandButton={true}
+                        selectedVoiceCues={hasRedactedVoiceCues ? selectedVoiceCueSet : undefined}
+                        voiceCueColors={hasRedactedVoiceCues ? voiceCueColors : undefined}
+                        highlightedRedactedKey={effectiveHighlightedRedactedKey}
+                        onToggleVoiceCue={hasRedactedVoiceCues
+                          ? (cueKey, domKey) => {
+                              void toggleVoiceCueSelection(cueKey, "inline-popover", domKey);
+                            }
+                          : undefined}
                         onCopyText={(id, value) => void copyText(id, value)}
                       />
                     {/if}
@@ -2354,6 +2981,17 @@
                       {copiedId}
                       heading={t.dialogue.redacted.unattachedRedactedHeading}
                       framed={true}
+                      openTalkIds={openRedactedTalkIdSet}
+                      onToggleTalk={handleRedactedTalkToggle}
+                      hideHeaderExpandButton={true}
+                      selectedVoiceCues={hasRedactedVoiceCues ? selectedVoiceCueSet : undefined}
+                      voiceCueColors={hasRedactedVoiceCues ? voiceCueColors : undefined}
+                      highlightedRedactedKey={effectiveHighlightedRedactedKey}
+                      onToggleVoiceCue={hasRedactedVoiceCues
+                        ? (cueKey, domKey) => {
+                            void toggleVoiceCueSelection(cueKey, "inline-popover", domKey);
+                          }
+                        : undefined}
                       onCopyText={(id, value) => void copyText(id, value)}
                     />
                   {/if}
@@ -2366,9 +3004,13 @@
                 ),
               )}
               {const flatRedacted = $derived(
-                !filterMatchingConvs && !filterChangedConvs
-                  ? (bounded_content.redacted_talks ?? [])
-                  : [],
+                isRedactedVoiceMode
+                  ? (bounded_content.redacted_talks ?? []).filter((talk) =>
+                      visibleRedactedTalkIds.has(talk.redacted_talk_id),
+                    )
+                  : !filterMatchingConvs && !filterChangedConvs
+                    ? (bounded_content.redacted_talks ?? [])
+                    : [],
               )}
               {#if flatConvs.length === 0 && flatRedacted.length === 0}
                 {#if !isFullyRedacted}
@@ -2417,6 +3059,17 @@
                     {showTechIds}
                     {copiedId}
                     framed={true}
+                    openTalkIds={openRedactedTalkIdSet}
+                    onToggleTalk={handleRedactedTalkToggle}
+                    hideHeaderExpandButton={true}
+                    selectedVoiceCues={hasRedactedVoiceCues ? selectedVoiceCueSet : undefined}
+                    voiceCueColors={hasRedactedVoiceCues ? voiceCueColors : undefined}
+                    highlightedRedactedKey={effectiveHighlightedRedactedKey}
+                    onToggleVoiceCue={hasRedactedVoiceCues
+                      ? (cueKey, domKey) => {
+                          void toggleVoiceCueSelection(cueKey, "inline-popover", domKey);
+                        }
+                      : undefined}
                     onCopyText={(id, value) => void copyText(id, value)}
                   />
                 {/if}
@@ -2429,11 +3082,15 @@
           <BoundedNavPanel
             {locale}
             {speakers}
+            voiceCues={isRedactedVoiceMode ? redactedVoiceCues : []}
             outline={flattened?.outline ?? []}
             {unattachedSummary}
             {sparklines}
             {speakerColors}
             {selectedSpeakers}
+            {voiceCueSparklines}
+            {voiceCueColors}
+            {selectedVoiceCues}
             desktopOpen={desktopPanelOpen}
             mobileOpen={mobilePanelOpen}
             onCloseDesktop={() => {
@@ -2453,6 +3110,20 @@
             }}
             onHoverSpeaker={(name) => {
               hoveredSpeaker = name;
+            }}
+            onToggleVoiceCue={isRedactedVoiceMode
+              ? (cueKey, fromDrawer) => {
+                  void toggleVoiceCueSelection(cueKey, fromDrawer ? "cast-drawer" : "cast-sidebar");
+                }
+              : undefined}
+            onClearVoiceCues={() => {
+              speakerToggleOpId += 1;
+              selectedVoiceCues = [];
+              filterMatchingConvs = false;
+              clearHighlight("speaker");
+            }}
+            onHoverVoiceCue={(cueKey) => {
+              hoveredVoiceCue = cueKey;
             }}
             onJumpToSubquest={(subquestId) => {
               void scrollToSubquest(subquestId);

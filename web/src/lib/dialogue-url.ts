@@ -14,6 +14,7 @@ export type CollectionKind = CollectionSummary["kind"];
 export type QuestFamily = NonNullable<CollectionSummary["quest_family"]>;
 export type DialogueTab = DialogueIndexQueryState["tab"];
 export type DialogueModeSub = "homeworld" | "gcg" | "role_combat";
+export type DialogueQuestsView = NonNullable<DialogueIndexQueryState["quests_view"]>;
 export type DialogueChangeFilter = NonNullable<DialogueIndexQueryState["change"]>;
 export type DialogueChangelogSubView = DialogueChangelogQueryState["view"];
 export type DialogueCollectionView = NonNullable<DialogueCollectionQueryState["view"]>;
@@ -70,6 +71,9 @@ export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): 
   ) {
     params.set("sub", state.sub);
   }
+  if (state.tab === "quests" && state.quests_view === "series") {
+    params.set("view", "series");
+  }
   if (state.quest_family) {
     params.set("family", state.quest_family);
   }
@@ -85,10 +89,12 @@ export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): 
   if (state.change && state.change !== "all") {
     params.set("change", state.change);
   }
-  if (state.page !== undefined && state.page > 1) {
+  const isPaginatedTab =
+    state.tab === "npc" || (state.tab === "quests" && state.quests_view !== "series");
+  if (isPaginatedTab && state.page !== undefined && state.page > 1) {
     params.set("page", String(state.page));
   }
-  if (state.limit !== undefined && state.limit !== DEFAULT_DIALOGUE_PAGE_SIZE) {
+  if (isPaginatedTab && state.limit !== undefined && state.limit !== DEFAULT_DIALOGUE_PAGE_SIZE) {
     params.set("limit", String(state.limit));
   }
   const qs = params.toString();
@@ -104,6 +110,18 @@ export function buildDialogueChapterUrl(
   appendCommonParams(params, { channel, locale });
   const qs = params.toString();
   const base = `/dialogue/chapters/${chapterId}`;
+  return qs ? `${base}?${qs}` : base;
+}
+
+export function buildDialogueSeriesUrl(
+  seriesId: number,
+  locale: Locale = "CHS",
+  channel: Channel = "REL",
+): string {
+  const params = new URLSearchParams();
+  appendCommonParams(params, { channel, locale });
+  const qs = params.toString();
+  const base = `/dialogue/series/${seriesId}`;
   return qs ? `${base}?${qs}` : base;
 }
 
@@ -142,6 +160,7 @@ interface CollectionUrlOptions {
   readonly view?: DialogueCollectionView;
   readonly changes?: boolean;
   readonly speaker?: string | null;
+  readonly cue?: string | null;
   readonly conv?: string | null;
   readonly node?: number | null;
   readonly radius?: number | null;
@@ -164,6 +183,9 @@ export function buildDialogueCollectionUrl(
   }
   if (options.speaker && options.speaker.trim().length > 0) {
     params.set("speaker", options.speaker.trim());
+  }
+  if (options.cue && options.cue.trim().length > 0) {
+    params.set("cue", options.cue.trim());
   }
   if (options.conv && options.conv.trim().length > 0) {
     params.set("conv", stripCollectionConvPrefix(collectionId, options.conv.trim()));
@@ -220,8 +242,8 @@ export function buildDialogueConversationUrl(
 export function buildDialogueChangelogUrl(state: Partial<DialogueChangelogQueryState>): string {
   const params = new URLSearchParams();
   appendCommonParams(params, { channel: state.channel, locale: state.locale });
-  if (state.view === "speakers") {
-    params.set("view", "speakers");
+  if (state.view === "speakers" || state.view === "redacted_voice") {
+    params.set("view", state.view);
   }
   if (state.kind) {
     params.set("kind", state.kind);

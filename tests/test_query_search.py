@@ -1573,7 +1573,7 @@ def test_autocomplete_validation_and_lookup_contracts(_rel_beta_searcher: Bundle
         assert ac_s(q, locale=loc, limit=10) == []
     assert [x.name for x in ac_s(str(fx.NPC_AMBER), locale="EN")] == ["Amber"]
     wind = ac_c("风", limit=20)
-    assert {h.match_kind for h in wind} == {"collection", "chapter", "activity"}
+    assert {h.match_kind for h in wind} == {"collection", "chapter", "activity", "series"}
     quest_hit = next(h for h in wind if h.collection_id == _MQ_CID)
     assert (
         quest_hit.match_kind,

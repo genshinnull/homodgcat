@@ -1,19 +1,19 @@
 <script lang="ts">
   import type { Attachment } from "svelte/attachments";
 
-  import type { FlatScriptLine, MinimapModel } from "@/lib/dialogue-script.ts";
+  import type { MinimapLineEntry, MinimapModel } from "@/lib/dialogue-script.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { formatDialogueSpeaker } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
     model: MinimapModel;
-    visibleLines: readonly FlatScriptLine[];
+    visibleLines: readonly MinimapLineEntry[];
     scriptContainer: HTMLElement | null;
     changesMode: boolean;
     targetLineIndex: number | null;
     stickyMobile?: boolean;
-    onScrubToLine: (line: FlatScriptLine) => void;
+    onScrubToLine: (line: MinimapLineEntry, options?: { readonly dragging: boolean }) => void;
   }
 
   let {
@@ -31,6 +31,7 @@
   let hoverFrac = $state<number | null>(null);
   let dragging = $state(false);
   let rafId: number | null = null;
+  let lastScrubbedLine: MinimapLineEntry | null = null;
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
@@ -57,7 +58,10 @@
       return "";
     }
     const speaker =
-      formatDialogueSpeaker(hoverLine.item.line)?.displayName ?? t.dialogue.reader.narratorLabel;
+      "line" in hoverLine.item
+        ? (formatDialogueSpeaker(hoverLine.item.line)?.displayName ??
+          t.dialogue.reader.narratorLabel)
+        : (hoverLine.item.primaryCueLabel ?? t.dialogue.reader.unvoicedLineLabel);
     const stepLabel = hoverLine.item.subquestLabel
       ? hoverLine.item.subquestLabel
       : hoverLine.item.isUnattached
@@ -153,7 +157,7 @@
     };
   };
 
-  function scrubAtFraction(frac: number): void {
+  function scrubAtFraction(frac: number, isDragging: boolean): void {
     if (visibleLines.length === 0) {
       return;
     }
@@ -161,7 +165,8 @@
     const idx = Math.floor(clamped * visibleLines.length);
     const target = visibleLines[idx];
     if (target !== undefined) {
-      onScrubToLine(target);
+      lastScrubbedLine = target;
+      onScrubToLine(target, { dragging: isDragging });
     }
   }
 
@@ -177,17 +182,18 @@
 
   function handleVerticalPointerDown(event: PointerEvent & { currentTarget: HTMLElement }): void {
     dragging = true;
+    lastScrubbedLine = null;
     event.currentTarget.setPointerCapture(event.pointerId);
     const frac = fractionFromVerticalEvent(event, event.currentTarget);
     hoverFrac = frac;
-    scrubAtFraction(frac);
+    scrubAtFraction(frac, true);
   }
 
   function handleVerticalPointerMove(event: PointerEvent & { currentTarget: HTMLElement }): void {
     const frac = fractionFromVerticalEvent(event, event.currentTarget);
     hoverFrac = frac;
     if (dragging) {
-      scrubAtFraction(frac);
+      scrubAtFraction(frac, true);
     }
   }
 
@@ -197,18 +203,24 @@
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
         event.currentTarget.releasePointerCapture(event.pointerId);
       }
+      if (lastScrubbedLine !== null) {
+        const finalTarget = lastScrubbedLine;
+        lastScrubbedLine = null;
+        onScrubToLine(finalTarget, { dragging: false });
+      }
     }
   }
 
   function handleHorizontalPointerDown(event: PointerEvent & { currentTarget: HTMLElement }): void {
     dragging = true;
+    lastScrubbedLine = null;
     event.currentTarget.setPointerCapture(event.pointerId);
-    scrubAtFraction(fractionFromHorizontalEvent(event, event.currentTarget));
+    scrubAtFraction(fractionFromHorizontalEvent(event, event.currentTarget), true);
   }
 
   function handleHorizontalPointerMove(event: PointerEvent & { currentTarget: HTMLElement }): void {
     if (dragging) {
-      scrubAtFraction(fractionFromHorizontalEvent(event, event.currentTarget));
+      scrubAtFraction(fractionFromHorizontalEvent(event, event.currentTarget), true);
     }
   }
 </script>
@@ -254,11 +266,11 @@
         if (event.key === "ArrowDown" || event.key === "PageDown") {
           event.preventDefault();
           const next = visibleLines[Math.min(model.totalVisibleLines - 1, currentIdx + step)];
-          if (next) onScrubToLine(next);
+          if (next) onScrubToLine(next, { dragging: false });
         } else if (event.key === "ArrowUp" || event.key === "PageUp") {
           event.preventDefault();
           const prev = visibleLines[Math.max(0, currentIdx - step)];
-          if (prev) onScrubToLine(prev);
+          if (prev) onScrubToLine(prev, { dragging: false });
         }
       }}
       class={cn(
@@ -362,11 +374,11 @@
         if (event.key === "ArrowRight" || event.key === "ArrowDown" || event.key === "PageDown") {
           event.preventDefault();
           const next = visibleLines[Math.min(model.totalVisibleLines - 1, currentIdx + step)];
-          if (next) onScrubToLine(next);
+          if (next) onScrubToLine(next, { dragging: false });
         } else if (event.key === "ArrowLeft" || event.key === "ArrowUp" || event.key === "PageUp") {
           event.preventDefault();
           const prev = visibleLines[Math.max(0, currentIdx - step)];
-          if (prev) onScrubToLine(prev);
+          if (prev) onScrubToLine(prev, { dragging: false });
         }
       }}
       class="relative flex cursor-pointer flex-col gap-0.5 overflow-hidden rounded-full border border-border bg-card p-0.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"

@@ -5,12 +5,15 @@
   import Users from "@lucide/svelte/icons/users";
   import Volume2 from "@lucide/svelte/icons/volume-2";
   import X from "@lucide/svelte/icons/x";
+  import { tick } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import { SearchInput } from "@/components/shared";
-  import type { CollectionSpeakerBreakdown } from "@/generated/types";
+  import type { CollectionSpeakerBreakdown, RedactedVoiceCueView } from "@/generated/types";
   import {
+    formatVoiceCueLabel,
     matchesSpeakerQuery,
+    voiceCueKey,
     type SubquestOutlineItem,
     type UnattachedOutlineSummary,
   } from "@/lib/dialogue-script.ts";
@@ -21,11 +24,15 @@
   interface Props {
     locale: Locale;
     speakers: readonly CollectionSpeakerBreakdown[];
+    voiceCues?: readonly RedactedVoiceCueView[];
     outline: readonly SubquestOutlineItem[];
     unattachedSummary?: UnattachedOutlineSummary | null;
     sparklines: ReadonlyMap<string, readonly number[]>;
     speakerColors: ReadonlyMap<string, string>;
     selectedSpeakers: readonly string[];
+    voiceCueSparklines?: ReadonlyMap<string, readonly number[]>;
+    voiceCueColors?: ReadonlyMap<string, string>;
+    selectedVoiceCues?: readonly string[];
     desktopOpen: boolean;
     mobileOpen: boolean;
     onCloseDesktop: () => void;
@@ -33,6 +40,9 @@
     onToggleSpeaker: (name: string, fromDrawer: boolean) => void;
     onClearSpeakers: () => void;
     onHoverSpeaker: (name: string | null) => void;
+    onToggleVoiceCue?: (cueKey: string, fromDrawer: boolean) => void;
+    onClearVoiceCues?: () => void;
+    onHoverVoiceCue?: (cueKey: string | null) => void;
     onJumpToSubquest: (subquestId: number) => void;
     onJumpToUnattached?: () => void;
   }
@@ -40,11 +50,15 @@
   let {
     locale,
     speakers,
+    voiceCues = [],
     outline,
     unattachedSummary = null,
     sparklines,
     speakerColors,
     selectedSpeakers,
+    voiceCueSparklines = new Map<string, readonly number[]>(),
+    voiceCueColors = new Map<string, string>(),
+    selectedVoiceCues = [],
     desktopOpen,
     mobileOpen,
     onCloseDesktop,
@@ -52,6 +66,9 @@
     onToggleSpeaker,
     onClearSpeakers,
     onHoverSpeaker,
+    onToggleVoiceCue,
+    onClearVoiceCues,
+    onHoverVoiceCue,
     onJumpToSubquest,
     onJumpToUnattached,
   }: Props = $props();
@@ -66,19 +83,45 @@
   const t = $derived(getMessages(uiLang));
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
+  const isVoiceCueMode = $derived(voiceCues.length > 0 && onToggleVoiceCue !== undefined);
   const selectedSet = $derived(new Set(selectedSpeakers));
+  const selectedVoiceCueSet = $derived(new Set(selectedVoiceCues));
   const hasOutline = $derived(outline.length > 0 || unattachedSummary !== null);
-  const hasSpeakers = $derived(speakers.length > 0);
+  const hasCastEntries = $derived(isVoiceCueMode ? voiceCues.length > 0 : speakers.length > 0);
   const effectiveTab = $derived<"cast" | "outline">(
-    !hasSpeakers && hasOutline
+    !hasCastEntries && hasOutline
       ? "outline"
       : activeTab === "outline" && !hasOutline
         ? "cast"
         : activeTab,
   );
   const filteredSpeakers = $derived(speakers.filter((sp) => matchesSpeakerQuery(sp, filterQuery)));
+  const metadataFallbackSpeakers = $derived(
+    speakers.filter((sp) => Boolean(sp.is_metadata_fallback)),
+  );
+  const filteredVoiceCues = $derived.by(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (q.length === 0) {
+      return voiceCues;
+    }
+    return voiceCues.filter((cue) => {
+      const label = formatVoiceCueLabel(cue).toLowerCase();
+      return (
+        label.includes(q) ||
+        cue.voice_dir.toLowerCase().includes(q) ||
+        cue.voice_token.toLowerCase().includes(q) ||
+        cue.sample_file.toLowerCase().includes(q)
+      );
+    });
+  });
   const selectedLineTotal = $derived(
-    speakers.filter((sp) => selectedSet.has(sp.name)).reduce((acc, sp) => acc + sp.line_count, 0),
+    isVoiceCueMode
+      ? voiceCues
+          .filter((cue) => selectedVoiceCueSet.has(voiceCueKey(cue)))
+          .reduce((acc, cue) => acc + cue.voiced_line_count, 0)
+      : speakers
+          .filter((sp) => selectedSet.has(sp.name))
+          .reduce((acc, sp) => acc + sp.line_count, 0),
   );
 
   let pointerDownOutside = false;
@@ -106,14 +149,29 @@
     };
   };
 
-  function handleTabKeydown(event: KeyboardEvent): void {
-    if (!hasOutline || !hasSpeakers) {
+  function handleTabKeydown(event: KeyboardEvent, idPrefix: string): void {
+    if (!hasOutline || !hasCastEntries) {
       return;
     }
+    let nextTab: "cast" | "outline" | null = null;
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-      event.preventDefault();
-      activeTab = effectiveTab === "cast" ? "outline" : "cast";
+      nextTab = effectiveTab === "cast" ? "outline" : "cast";
+    } else if (event.key === "Home") {
+      nextTab = "cast";
+    } else if (event.key === "End") {
+      nextTab = "outline";
     }
+    if (nextTab === null) {
+      return;
+    }
+    event.preventDefault();
+    activeTab = nextTab;
+    const targetId = `bounded-tab-${nextTab}-${idPrefix}`;
+    void tick().then(() => {
+      if (typeof document !== "undefined") {
+        document.getElementById(targetId)?.focus();
+      }
+    });
   }
 
   function formatTitleVariant(name: string): string {
@@ -135,14 +193,15 @@
       aria-label={t.dialogue.reader.navPanelAriaLabel}
       class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
     >
-      {#if hasSpeakers || !hasOutline}
+      {#if hasCastEntries || !hasOutline}
         <button
           id={`bounded-tab-cast-${idPrefix}`}
           type="button"
           role="tab"
+          tabindex={effectiveTab === "cast" ? 0 : -1}
           aria-selected={effectiveTab === "cast"}
           aria-controls={`bounded-panel-cast-${idPrefix}`}
-          onkeydown={handleTabKeydown}
+          onkeydown={(event) => handleTabKeydown(event, idPrefix)}
           onclick={() => {
             activeTab = "cast";
           }}
@@ -153,12 +212,21 @@
               : "text-muted-foreground hover:bg-muted hover:text-foreground",
           )}
         >
-          <Users class="size-3.5" aria-hidden="true" />
-          <span>
-            {formatMessage(t.dialogue.reader.navTabCast, {
-              count: numberFormatter.format(speakers.length),
-            })}
-          </span>
+          {#if isVoiceCueMode}
+            <Volume2 class="size-3.5" aria-hidden="true" />
+            <span>
+              {formatMessage(t.dialogue.reader.navTabVoiceCues, {
+                count: numberFormatter.format(voiceCues.length),
+              })}
+            </span>
+          {:else}
+            <Users class="size-3.5" aria-hidden="true" />
+            <span>
+              {formatMessage(t.dialogue.reader.navTabCast, {
+                count: numberFormatter.format(speakers.length),
+              })}
+            </span>
+          {/if}
         </button>
       {/if}
       {#if hasOutline}
@@ -166,9 +234,10 @@
           id={`bounded-tab-outline-${idPrefix}`}
           type="button"
           role="tab"
+          tabindex={effectiveTab === "outline" ? 0 : -1}
           aria-selected={effectiveTab === "outline"}
           aria-controls={`bounded-panel-outline-${idPrefix}`}
-          onkeydown={handleTabKeydown}
+          onkeydown={(event) => handleTabKeydown(event, idPrefix)}
           onclick={() => {
             activeTab = "outline";
           }}
@@ -189,6 +258,7 @@
       type="button"
       onclick={() => {
         onHoverSpeaker(null);
+        onHoverVoiceCue?.(null);
         if (isDrawer) {
           onCloseMobile();
         } else {
@@ -217,27 +287,42 @@
       <div class="flex flex-col gap-2 border-b border-border-subtle px-3 py-2.5">
         <SearchInput
           bind:value={filterQuery}
-          ariaLabel={t.dialogue.reader.filterSpeakersPlaceholder}
-          placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
+          ariaLabel={isVoiceCueMode
+            ? t.dialogue.reader.filterVoiceCuesPlaceholder
+            : t.dialogue.reader.filterSpeakersPlaceholder}
+          placeholder={isVoiceCueMode
+            ? t.dialogue.reader.filterVoiceCuesPlaceholder
+            : t.dialogue.reader.filterSpeakersPlaceholder}
         />
 
-        {#if selectedSpeakers.length > 0}
+        {#if isVoiceCueMode ? selectedVoiceCues.length > 0 : selectedSpeakers.length > 0}
           <div
             class="flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/35 px-2.5 py-1.5 text-xs"
           >
             <span class="font-medium text-foreground">
-              {formatMessage(t.dialogue.reader.selectedSpeakersCount, {
-                count: selectedSpeakers.length,
-                lines: numberFormatter.format(selectedLineTotal),
-              })}
+              {formatMessage(
+                isVoiceCueMode
+                  ? t.dialogue.reader.selectedVoiceCuesCount
+                  : t.dialogue.reader.selectedSpeakersCount,
+                {
+                  count: isVoiceCueMode ? selectedVoiceCues.length : selectedSpeakers.length,
+                  lines: numberFormatter.format(selectedLineTotal),
+                },
+              )}
             </span>
             <button
               type="button"
-              onclick={onClearSpeakers}
+              onclick={() => {
+                if (isVoiceCueMode) {
+                  onClearVoiceCues?.();
+                } else {
+                  onClearSpeakers();
+                }
+              }}
               class="shrink-0 text-[11px] font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
               {formatMessage(t.dialogue.reader.clearSpeakerSelection, {
-                count: selectedSpeakers.length,
+                count: isVoiceCueMode ? selectedVoiceCues.length : selectedSpeakers.length,
               })}
             </button>
           </div>
@@ -245,7 +330,112 @@
       </div>
 
       <div class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-        {#if filteredSpeakers.length === 0}
+        {#if isVoiceCueMode}
+          {#if filteredVoiceCues.length === 0}
+            <p class="px-2 py-6 text-center text-xs text-muted-foreground">
+              {t.dialogue.browse.emptyResults}
+            </p>
+          {:else}
+            <ul class="flex flex-col gap-1">
+              {#each filteredVoiceCues as cue (voiceCueKey(cue))}
+                {const cueKey = $derived(voiceCueKey(cue))}
+                {const cueLabel = $derived(formatVoiceCueLabel(cue))}
+                {const isSelected = $derived(selectedVoiceCueSet.has(cueKey))}
+                {const color = $derived(voiceCueColors.get(cueKey) ?? null)}
+                {const bins = $derived(voiceCueSparklines.get(cueKey) ?? [])}
+                <li>
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    title={cue.sample_file}
+                    onclick={() => onToggleVoiceCue?.(cueKey, isDrawer)}
+                    onpointerenter={(event) => {
+                      if (event.pointerType === "mouse") {
+                        onHoverVoiceCue?.(cueKey);
+                      }
+                    }}
+                    onpointerleave={() => onHoverVoiceCue?.(null)}
+                    class={cn(
+                      "flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                      isSelected
+                        ? "border-primary/50 bg-accent/60"
+                        : "border-transparent hover:border-border-subtle hover:bg-surface-subtle",
+                    )}
+                  >
+                    <div class="flex items-center justify-between gap-2">
+                      <span class="flex min-w-0 items-center gap-1.5">
+                        <span
+                          class="size-2 shrink-0 rounded-full bg-[var(--dot-color)] opacity-[var(--dot-op)]"
+                          style:--dot-color={color ?? "var(--muted-foreground)"}
+                          style:--dot-op={color ? "1" : "0.4"}
+                          aria-hidden="true"
+                        ></span>
+                        <code
+                          lang="en"
+                          class="truncate font-mono text-xs font-medium text-foreground"
+                        >
+                          {cueLabel}
+                        </code>
+                      </span>
+                      <span
+                        class="flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums"
+                      >
+                        <Volume2 class="size-2.5 shrink-0 opacity-80" aria-hidden="true" />
+                        <span>{numberFormatter.format(cue.voiced_line_count)}</span>
+                      </span>
+                    </div>
+
+                    {#if bins.length > 0}
+                      <div
+                        class="mt-0.5 flex h-2.5 w-full items-end gap-px overflow-hidden rounded-xs bg-surface-subtle/90 px-0.5 pt-0.5"
+                        aria-hidden="true"
+                      >
+                        {#each bins as level, binIdx (`vc-${cueKey}-${binIdx}`)}
+                          <span
+                            class="h-[var(--bar-h)] flex-1 rounded-t-[1px] bg-[var(--bar-bg)] opacity-[var(--bar-op)]"
+                            style:--bar-h={level > 0 ? `${Math.round(level * 100)}%` : "0%"}
+                            style:--bar-bg={color ?? "var(--muted-foreground)"}
+                            style:--bar-op={level > 0
+                              ? isSelected
+                                ? "0.95"
+                                : color
+                                  ? "0.75"
+                                  : "0.42"
+                              : "0"}
+                          ></span>
+                        {/each}
+                      </div>
+                    {/if}
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+
+          {#if metadataFallbackSpeakers.length > 0}
+            <div class="mt-3 border-t border-border-subtle px-1 pt-2.5">
+              <div class="mb-1.5 flex items-center justify-between gap-2 px-1">
+                <span class="text-[11px] font-medium text-muted-foreground">
+                  {t.dialogue.reader.metadataFallbackSection}
+                </span>
+                <span class="font-mono text-[10px] text-muted-foreground tabular-nums">
+                  {numberFormatter.format(metadataFallbackSpeakers.length)}
+                </span>
+              </div>
+              <div class="flex flex-wrap gap-1 px-1">
+                {#each metadataFallbackSpeakers as sp (sp.name)}
+                  <span
+                    lang={primaryLang}
+                    title={t.dialogue.reader.metadataFallbackTooltip}
+                    class="inline-flex items-center rounded-full border border-warning-border/75 bg-warning/35 px-2 py-0.5 text-[11px] text-warning-foreground"
+                  >
+                    {sp.name}
+                  </span>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        {:else if filteredSpeakers.length === 0}
           <p class="px-2 py-6 text-center text-xs text-muted-foreground">
             {t.dialogue.browse.emptyResults}
           </p>
@@ -485,6 +675,7 @@
   aria-label={t.dialogue.reader.navPanelAriaLabel}
   onclose={() => {
     onHoverSpeaker(null);
+    onHoverVoiceCue?.(null);
     if (mobileOpen) {
       onCloseMobile();
     }

@@ -15,7 +15,7 @@ from homodgcat.core.types import (
     QuestFamily,
     is_ascii_int,
 )
-from homodgcat.query import _sql, _validation
+from homodgcat.query import _series, _sql, _validation
 from homodgcat.query import models as m
 
 MAX_AUTOCOMPLETE_QUERY_CHARS = 128
@@ -56,7 +56,11 @@ def _parse_prefixed_id(text: str) -> tuple[str, str] | None:
     cleaned_body = body.strip()
     if not cleaned_body:
         return None
-    if cleaned_prefix in _PREFIXED_COLLECTION_KINDS or cleaned_prefix in {"chapter", "activity"}:
+    if cleaned_prefix in _PREFIXED_COLLECTION_KINDS or cleaned_prefix in {
+        "chapter",
+        "activity",
+        "series",
+    }:
         return cleaned_prefix, cleaned_body
     return None
 
@@ -243,6 +247,7 @@ class AutocompleteService:
         kind: CollectionKind | None = None,
         quest_family: QuestFamily | None = None,
         limit: int | None = 20,
+        include_series: bool = True,
     ) -> list[m.CollectionSearchHit]:
         _validation.validate_channel(channel)
         if kind is not None:
@@ -399,6 +404,69 @@ class AutocompleteService:
                     best_tier = 0 if id_hit else min(tiers, default=None)
                     row["match_kind"], row["sort_order"] = "chapter", chapter_id
                     _add_hit(best_tier, 0, chapter_id, f"chapter:{chapter_id}", row)
+
+                should_scan_series = include_series and (
+                    prefixed is None or prefixed[0] == "series"
+                )
+                if should_scan_series:
+                    series_id_query = (
+                        _parse_int(prefixed_body)
+                        if prefixed is not None and prefixed[0] == "series" and prefixed_body
+                        else plain_int
+                    )
+                    target_series_id = (
+                        series_id_query
+                        if prefixed is not None and prefixed[0] == "series"
+                        else None
+                    )
+                    _, quest_activities = self._db_conn.primary_activity_maps_by_channel[channel]
+                    for entry in _series.load_series_catalog(
+                        conn,
+                        channel=channel,
+                        loc_suffix=loc_suffix,
+                        series_id=target_series_id,
+                        quest_activities=quest_activities,
+                    ):
+                        if quest_family is not None and quest_family not in entry.quest_families:
+                            continue
+                        id_hit = series_id_query is not None and entry.series_id == series_id_query
+                        title_norm = (
+                            normalize_for_search(entry.title).strip() if entry.title else ""
+                        )
+                        if id_hit:
+                            best_tier = 0
+                        else:
+                            title_tier = _match_tier(norm_query, {"norm": title_norm})
+                            if title_tier is not None:
+                                best_tier = title_tier
+                            elif any(
+                                norm_query.norm in q.title_norm
+                                for q in entry.quests
+                                if quest_family is None or q.quest_family == quest_family
+                            ):
+                                best_tier = 3
+                            else:
+                                best_tier = None
+                        if best_tier is None:
+                            continue
+                        primary_family = (
+                            quest_family
+                            if quest_family is not None
+                            else (entry.quest_families[0] if entry.quest_families else None)
+                        )
+                        _add_hit(
+                            best_tier,
+                            1,
+                            entry.series_id,
+                            f"series:{entry.series_id}",
+                            {
+                                "match_kind": "series",
+                                "series_id": entry.series_id,
+                                "quest_family": primary_family,
+                                "title": entry.title,
+                                "sort_order": entry.series_id,
+                            },
+                        )
 
             if kind is None and quest_family is None:
                 act_id_query = (

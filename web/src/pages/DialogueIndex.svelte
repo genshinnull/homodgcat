@@ -7,10 +7,12 @@
   import Compass from "@lucide/svelte/icons/compass";
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import Gamepad2 from "@lucide/svelte/icons/gamepad-2";
+  import Layers from "@lucide/svelte/icons/layers";
   import ListChecks from "@lucide/svelte/icons/list-checks";
   import Search from "@lucide/svelte/icons/search";
   import Tag from "@lucide/svelte/icons/tag";
   import Users from "@lucide/svelte/icons/users";
+  import Volume2 from "@lucide/svelte/icons/volume-2";
   import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
@@ -26,6 +28,7 @@
     matchesActivityQuery,
     matchesAnecdoteQuery,
     matchesChapterQuery,
+    matchesQuestSeriesQuery,
     prepareFilterQuery,
   } from "@/lib/dialogue-filter.ts";
   import {
@@ -33,6 +36,7 @@
     buildDialogueChapterUrl,
     buildDialogueCollectionUrl,
     buildDialogueIndexUrl,
+    buildDialogueSeriesUrl,
     buildDialogueTagUrl,
     getChapterStyleLabel,
     getCollectionKindLabel,
@@ -44,6 +48,7 @@
     matchesDialogueChangeFilter,
     type DialogueChangeFilter,
     type DialogueModeSub,
+    type DialogueQuestsView,
     type DialogueTab,
     type QuestFamily,
   } from "@/lib/dialogue-url.ts";
@@ -71,6 +76,7 @@
     quest_tags,
     chapters,
     quests_page,
+    quest_series = [],
     activities,
     anecdotes,
     collections = [],
@@ -78,9 +84,16 @@
     pools,
   }: DialogueIndexPageProps = $props();
 
-  const isServerPaginatedTab = $derived(queryState.tab === "quests" || queryState.tab === "npc");
+  const activeQuestsView = $derived<DialogueQuestsView>(
+    queryState.tab === "quests" && queryState.quests_view === "series" ? "series" : "quests",
+  );
+  const isSeriesBrowseMode = $derived(queryState.tab === "quests" && activeQuestsView === "series");
+  const isServerPaginatedTab = $derived(
+    (queryState.tab === "quests" && !isSeriesBrowseMode) || queryState.tab === "npc",
+  );
   const isClientFilterTab = $derived(
     queryState.tab === "chapters" ||
+      isSeriesBrowseMode ||
       queryState.tab === "events" ||
       queryState.tab === "anecdotes" ||
       queryState.tab === "modes",
@@ -102,6 +115,7 @@
     void queryState.channel;
     void queryState.tab;
     void queryState.sub;
+    void queryState.quests_view;
     void queryState.locale;
     return queryState.q;
   });
@@ -109,10 +123,18 @@
     void queryState.channel;
     void queryState.tab;
     void queryState.sub;
+    void queryState.quests_view;
     void queryState.locale;
     return queryState.change ?? "all";
   });
   let selectedChapterFamily = $derived<QuestFamily | null>(queryState.quest_family);
+  let selectedSeriesFamily = $derived.by<QuestFamily | null>(() => {
+    void queryState.channel;
+    void queryState.tab;
+    void queryState.quests_view;
+    void queryState.locale;
+    return queryState.quest_family;
+  });
   let selectedArc = $derived<string | null>(queryState.arc);
   let selectedStyle = $derived<string | null>(queryState.chapter_style);
   let questSearchInput = $derived(queryState.q);
@@ -203,6 +225,18 @@
     filterModeCollections(collections, selectedModeSub, preparedLocalFilter),
   );
 
+  const baseFilteredQuestSeries = $derived.by(() => {
+    return quest_series.filter((item) => {
+      if (
+        selectedSeriesFamily !== null &&
+        !(item.quest_families ?? []).includes(selectedSeriesFamily)
+      ) {
+        return false;
+      }
+      return matchesQuestSeriesQuery(item, preparedLocalFilter);
+    });
+  });
+
   const activeChangeCounts = $derived.by(() => {
     if (isServerPaginatedTab) {
       return {
@@ -212,6 +246,9 @@
     }
     if (queryState.tab === "chapters") {
       return countDialogueChanges(baseFilteredChapters);
+    }
+    if (isSeriesBrowseMode) {
+      return countDialogueChanges(baseFilteredQuestSeries);
     }
     if (queryState.tab === "events") {
       return countDialogueChanges(baseFilteredActivities);
@@ -276,12 +313,21 @@
     pools.filter((pool) => matchesDialogueChangeFilter(pool.changelog_status, effectiveChange)),
   );
 
+  const filteredQuestSeries = $derived(
+    baseFilteredQuestSeries.filter((item) =>
+      matchesDialogueChangeFilter(item.changelog_status, effectiveChange),
+    ),
+  );
+
   const hasActiveChapterFilters = $derived(
     localFilter.trim().length > 0 ||
       selectedChapterFamily !== null ||
       selectedArc !== null ||
       selectedStyle !== null ||
       effectiveChange !== "all",
+  );
+  const hasActiveSeriesFilters = $derived(
+    localFilter.trim().length > 0 || selectedSeriesFamily !== null || effectiveChange !== "all",
   );
   const hasActiveQuestFilters = $derived(
     queryState.q.trim().length > 0 ||
@@ -387,7 +433,13 @@
       ...queryState,
       channel: queryState.channel,
       sub: queryState.tab === "modes" ? selectedModeSub : null,
-      quest_family: queryState.tab === "chapters" ? selectedChapterFamily : null,
+      quests_view: queryState.tab === "quests" ? activeQuestsView : "quests",
+      quest_family:
+        queryState.tab === "chapters"
+          ? selectedChapterFamily
+          : isSeriesBrowseMode
+            ? selectedSeriesFamily
+            : null,
       chapter_style:
         queryState.tab === "chapters" && selectedChapterFamily === "LQ" ? selectedStyle : null,
       arc: queryState.tab === "chapters" && selectedChapterFamily === "AQ" ? selectedArc : null,
@@ -412,7 +464,7 @@
   }
 
   function selectChangeFilter(nextChange: DialogueChangeFilter): void {
-    if (queryState.tab === "quests") {
+    if (queryState.tab === "quests" && !isSeriesBrowseMode) {
       if (nextChange === (queryState.change ?? "all")) {
         return;
       }
@@ -440,13 +492,18 @@
         ...queryState,
         channel: next,
         sub: queryState.tab === "modes" ? selectedModeSub : null,
+        quests_view: queryState.tab === "quests" ? activeQuestsView : "quests",
         quest_family:
-          queryState.tab === "chapters" ? selectedChapterFamily : queryState.quest_family,
+          queryState.tab === "chapters"
+            ? selectedChapterFamily
+            : isSeriesBrowseMode
+              ? selectedSeriesFamily
+              : queryState.quest_family,
         chapter_style:
           queryState.tab === "chapters" && selectedChapterFamily === "LQ" ? selectedStyle : null,
         arc: queryState.tab === "chapters" && selectedChapterFamily === "AQ" ? selectedArc : null,
         q:
-          queryState.tab === "quests"
+          queryState.tab === "quests" && !isSeriesBrowseMode
             ? questSearchInput.trim()
             : queryState.tab === "npc"
               ? npcSearchInput.trim()
@@ -469,13 +526,18 @@
         ...queryState,
         locale: next,
         sub: queryState.tab === "modes" ? selectedModeSub : null,
+        quests_view: queryState.tab === "quests" ? activeQuestsView : "quests",
         quest_family:
-          queryState.tab === "chapters" ? selectedChapterFamily : queryState.quest_family,
+          queryState.tab === "chapters"
+            ? selectedChapterFamily
+            : isSeriesBrowseMode
+              ? selectedSeriesFamily
+              : queryState.quest_family,
         chapter_style:
           queryState.tab === "chapters" && selectedChapterFamily === "LQ" ? selectedStyle : null,
         arc: null,
         q:
-          queryState.tab === "quests"
+          queryState.tab === "quests" && !isSeriesBrowseMode
             ? questSearchInput.trim()
             : queryState.tab === "npc"
               ? npcSearchInput.trim()
@@ -559,6 +621,29 @@
   function clearQuestFilters(): void {
     questSearchInput = "";
     navigateQuests({ q: "", quest_family: null, change: "all", page: 1 });
+  }
+
+  function clearSeriesFilters(): void {
+    localFilter = "";
+    selectedSeriesFamily = null;
+    selectedChange = "all";
+    syncClientTabUrlImmediate("all");
+  }
+
+  function formatChapterQuestSubtitle(
+    chapterTitle: string | null | undefined,
+    questTitles: readonly string[] | undefined,
+  ): string | null {
+    const cleaned = (questTitles ?? [])
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (cleaned.length === 0) {
+      return null;
+    }
+    if (cleaned.length === 1 && cleaned[0] === (chapterTitle ?? "").trim()) {
+      return null;
+    }
+    return cleaned.join(" · ");
   }
 
   function clearClientSearchAndChange(): void {
@@ -904,10 +989,12 @@
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {#each filteredChapters as ch (ch.chapter_id)}
               {const styleBadge = $derived(getKnownChapterStyleBadge(ch.chapter_style, t))}
-              <AppLink
-                href={buildDialogueChapterUrl(ch.chapter_id, queryState.locale, queryState.channel)}
-                prefetch
-                class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+              {const questSubtitle = $derived(
+                formatChapterQuestSubtitle(ch.title, ch.quest_titles),
+              )}
+              {const chapterSeriesIds = $derived(ch.series_ids ?? [])}
+              <div
+                class="relative flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors has-[[data-card-link]:focus-visible]:outline-2 has-[[data-card-link]:focus-visible]:outline-offset-2 has-[[data-card-link]:focus-visible]:outline-ring has-[[data-card-link]:hover]:border-primary/50 has-[[data-card-link]:hover]:bg-surface-subtle [&:has([data-card-link]:hover)_[data-card-arrow]]:translate-x-0.5 [&:has([data-card-link]:hover)_[data-card-arrow]]:text-primary [&:has([data-card-link]:hover)_[data-card-title]]:text-primary"
               >
                 <div class="flex flex-col gap-1.5">
                   <div class="flex flex-wrap items-center gap-1.5">
@@ -926,12 +1013,47 @@
                     <span lang={dataLang} class="text-xs text-muted-foreground">{ch.num}</span>
                   {/if}
                   <h2
-                    lang={ch.title ? dataLang : undefined}
-                    class="text-sm font-semibold text-foreground transition-colors group-hover:text-primary"
+                    data-card-title=""
+                    class="text-sm font-semibold text-foreground transition-colors"
                   >
-                    {ch.title ||
-                      formatMessage(t.dialogue.browse.untitledChapter, { id: ch.chapter_id })}
+                    <AppLink
+                      href={buildDialogueChapterUrl(
+                        ch.chapter_id,
+                        queryState.locale,
+                        queryState.channel,
+                      )}
+                      prefetch
+                      data-card-link=""
+                      title={questSubtitle ?? undefined}
+                      class="outline-none after:absolute after:inset-0"
+                    >
+                      <span lang={ch.title ? dataLang : undefined}>
+                        {ch.title ||
+                          formatMessage(t.dialogue.browse.untitledChapter, { id: ch.chapter_id })}
+                      </span>
+                    </AppLink>
                   </h2>
+                  {#if questSubtitle !== null}
+                    <p
+                      lang={dataLang}
+                      class="line-clamp-2 text-xs leading-relaxed text-muted-foreground"
+                    >
+                      {questSubtitle}
+                    </p>
+                  {/if}
+                  {#if chapterSeriesIds.length > 0}
+                    <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {#each chapterSeriesIds as sid (sid)}
+                        <AppLink
+                          href={buildDialogueSeriesUrl(sid, queryState.locale, queryState.channel)}
+                          class="relative z-10 inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px font-mono text-[10px] text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                        >
+                          <Layers class="size-2.5 shrink-0" aria-hidden="true" />
+                          <span lang="en">series:{sid}</span>
+                        </AppLink>
+                      {/each}
+                    </div>
+                  {/if}
                 </div>
 
                 <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -959,13 +1081,26 @@
                         </span>
                       </span>
                     {/if}
+                    {#if (ch.redacted_voiced_line_count ?? 0) > 0}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-1.5 py-px text-[11px] font-medium text-primary tabular-nums"
+                      >
+                        <Volume2 class="size-2.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {formatMessage(t.dialogue.redacted.voicedSummaryBadge, {
+                            count: formatCount(ch.redacted_voiced_line_count ?? 0),
+                          })}
+                        </span>
+                      </span>
+                    {/if}
                   </div>
                   <ArrowRight
-                    class="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary"
+                    data-card-arrow=""
+                    class="size-3.5 shrink-0 text-muted-foreground transition-transform"
                     aria-hidden="true"
                   />
                 </div>
-              </AppLink>
+              </div>
             {/each}
           </div>
         {/if}
@@ -973,186 +1108,439 @@
     {:else if queryState.tab === "quests"}
       <section class="flex flex-col gap-4">
         <search class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
-          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
-            <form onsubmit={handleQuestSearchSubmit} class="flex min-w-0 flex-1 items-center gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2.5">
+            <div
+              role="group"
+              aria-label={t.dialogue.browse.questsViewAriaLabel}
+              class="inline-flex h-8 items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
+            >
+              <button
+                type="button"
+                aria-pressed={!isSeriesBrowseMode}
+                onclick={() => {
+                  if (isSeriesBrowseMode) {
+                    navigateQuests({
+                      quests_view: "quests",
+                      quest_family: selectedSeriesFamily,
+                      q: "",
+                      change: effectiveChange,
+                      page: 1,
+                    });
+                  }
+                }}
+                class={cn(
+                  "inline-flex h-full items-center gap-1.5 rounded-md px-3 text-xs whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  !isSeriesBrowseMode
+                    ? "bg-primary font-semibold text-primary-foreground"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+              >
+                <ListChecks class="size-3.5" aria-hidden="true" />
+                <span>{t.dialogue.browse.questsViewAll}</span>
+                <span class="font-mono text-[11px] opacity-80">{formatCount(counts.quests)}</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={isSeriesBrowseMode}
+                onclick={() => {
+                  if (!isSeriesBrowseMode) {
+                    navigateQuests({
+                      quests_view: "series",
+                      quest_family: queryState.quest_family,
+                      q: "",
+                      change: effectiveChange,
+                      page: 1,
+                    });
+                  }
+                }}
+                class={cn(
+                  "inline-flex h-full items-center gap-1.5 rounded-md px-3 text-xs whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  isSeriesBrowseMode
+                    ? "bg-primary font-semibold text-primary-foreground"
+                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                )}
+              >
+                <Layers class="size-3.5" aria-hidden="true" />
+                <span>{t.dialogue.browse.questsViewSeries}</span>
+                <span class="font-mono text-[11px] opacity-80">
+                  {formatCount(counts.quest_series ?? quest_series.length)}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {#if isSeriesBrowseMode}
+            <div
+              class="flex flex-col gap-2.5 border-t border-border-subtle pt-2.5 lg:flex-row lg:items-center"
+            >
               <SearchInput
-                bind:value={questSearchInput}
-                onclear={clearQuestSearch}
-                clearLabel={t.dialogue.browse.clearQuestSearch}
-                placeholder={t.dialogue.browse.filterQuestsPlaceholder}
-                ariaLabel={t.dialogue.browse.filterQuestsPlaceholder}
+                bind:value={localFilter}
+                oninput={() => scheduleSyncClientTabUrl()}
+                onclear={() => syncClientTabUrlImmediate()}
+                placeholder={t.dialogue.browse.filterSeriesPlaceholder}
+                ariaLabel={t.dialogue.browse.filterSeriesPlaceholder}
                 surface="background"
                 class="flex-1"
               />
-              <Button type="submit" variant="default" size="default">
-                <Search class="size-3.5" aria-hidden="true" />
-                <span>{t.search.submit}</span>
-              </Button>
-            </form>
+              {@render renderChangeFilterPills()}
+            </div>
 
-            {@render renderChangeFilterPills()}
-          </div>
-
-          <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
-            <button
-              type="button"
-              aria-pressed={queryState.quest_family === null}
-              onclick={() => navigateQuests({ quest_family: null, page: 1 })}
-              class={cn(
-                "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                queryState.quest_family === null
-                  ? "border-primary bg-primary text-primary-foreground"
-                  : "border-border bg-surface-subtle text-foreground hover:bg-muted",
-              )}
-            >
-              {t.dialogue.families.all}
-            </button>
-            {#each QUEST_FAMILIES as fam (fam)}
+            <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
               <button
                 type="button"
-                aria-pressed={queryState.quest_family === fam}
-                onclick={() => navigateQuests({ quest_family: fam, page: 1 })}
+                aria-pressed={selectedSeriesFamily === null}
+                onclick={() => {
+                  selectedSeriesFamily = null;
+                  syncClientTabUrlImmediate();
+                }}
                 class={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                  queryState.quest_family === fam
+                  "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  selectedSeriesFamily === null
                     ? "border-primary bg-primary text-primary-foreground"
                     : "border-border bg-surface-subtle text-foreground hover:bg-muted",
                 )}
               >
-                <span>{getQuestFamilyLabel(fam, t)}</span>
-                <span lang="en" class="font-mono text-[10px] opacity-75">{fam}</span>
+                {t.dialogue.families.all}
               </button>
-            {/each}
-          </div>
+              {#each QUEST_FAMILIES as fam (fam)}
+                <button
+                  type="button"
+                  aria-pressed={selectedSeriesFamily === fam}
+                  onclick={() => {
+                    selectedSeriesFamily = fam;
+                    syncClientTabUrlImmediate();
+                  }}
+                  class={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                    selectedSeriesFamily === fam
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+                  )}
+                >
+                  <span>{getQuestFamilyLabel(fam, t)}</span>
+                  <span lang="en" class="font-mono text-[10px] opacity-75">{fam}</span>
+                </button>
+              {/each}
+            </div>
+          {:else}
+            <div
+              class="flex flex-col gap-2.5 border-t border-border-subtle pt-2.5 lg:flex-row lg:items-center"
+            >
+              <form
+                onsubmit={handleQuestSearchSubmit}
+                class="flex min-w-0 flex-1 items-center gap-2"
+              >
+                <SearchInput
+                  bind:value={questSearchInput}
+                  onclear={clearQuestSearch}
+                  clearLabel={t.dialogue.browse.clearQuestSearch}
+                  placeholder={t.dialogue.browse.filterQuestsPlaceholder}
+                  ariaLabel={t.dialogue.browse.filterQuestsPlaceholder}
+                  surface="background"
+                  class="flex-1"
+                />
+                <Button type="submit" variant="default" size="default">
+                  <Search class="size-3.5" aria-hidden="true" />
+                  <span>{t.search.submit}</span>
+                </Button>
+              </form>
+
+              {@render renderChangeFilterPills()}
+            </div>
+
+            <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
+              <button
+                type="button"
+                aria-pressed={queryState.quest_family === null}
+                onclick={() => navigateQuests({ quest_family: null, page: 1 })}
+                class={cn(
+                  "inline-flex h-7 items-center rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  queryState.quest_family === null
+                    ? "border-primary bg-primary text-primary-foreground"
+                    : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+                )}
+              >
+                {t.dialogue.families.all}
+              </button>
+              {#each QUEST_FAMILIES as fam (fam)}
+                <button
+                  type="button"
+                  aria-pressed={queryState.quest_family === fam}
+                  onclick={() => navigateQuests({ quest_family: fam, page: 1 })}
+                  class={cn(
+                    "inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                    queryState.quest_family === fam
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-surface-subtle text-foreground hover:bg-muted",
+                  )}
+                >
+                  <span>{getQuestFamilyLabel(fam, t)}</span>
+                  <span lang="en" class="font-mono text-[10px] opacity-75">{fam}</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
         </search>
 
-        <div class="text-xs text-muted-foreground">{questRangeText}</div>
+        {#if isSeriesBrowseMode}
+          <div class="text-xs text-muted-foreground">
+            {formatMessage(t.dialogue.browse.summaryCount, {
+              count: formatCount(filteredQuestSeries.length),
+            })}
+          </div>
 
-        {#if quests_page === null || (quests_page.quests?.length ?? 0) === 0}
-          {@render renderEmptyState(hasActiveQuestFilters, clearQuestFilters)}
+          {#if filteredQuestSeries.length === 0}
+            {@render renderEmptyState(hasActiveSeriesFilters, clearSeriesFilters)}
+          {:else}
+            <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {#each filteredQuestSeries as seriesItem (seriesItem.series_id)}
+                {const questPreview = $derived(
+                  (seriesItem.quest_titles ?? [])
+                    .map((item) => item.trim())
+                    .filter((item) => item.length > 0)
+                    .join(" · "),
+                )}
+                <AppLink
+                  href={buildDialogueSeriesUrl(
+                    seriesItem.series_id,
+                    queryState.locale,
+                    queryState.channel,
+                  )}
+                  prefetch
+                  class="group flex flex-col justify-between gap-3 rounded-xl border border-border bg-card p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                >
+                  <div class="flex flex-col gap-1.5">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#each seriesItem.quest_families ?? [] as fam (fam)}
+                        <Badge variant="secondary" class="font-mono" lang="en">{fam}</Badge>
+                      {/each}
+                      <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+                        series:{seriesItem.series_id}
+                      </code>
+                      {@render renderStatusBadge(seriesItem.changelog_status)}
+                    </div>
+                    <h2
+                      lang={seriesItem.title && seriesItem.title.trim().length > 0
+                        ? dataLang
+                        : undefined}
+                      class="text-sm font-semibold text-foreground transition-colors group-hover:text-primary"
+                    >
+                      {seriesItem.title && seriesItem.title.trim().length > 0
+                        ? seriesItem.title
+                        : formatMessage(t.dialogue.browse.untitledSeries, {
+                            id: seriesItem.series_id,
+                          })}
+                    </h2>
+                    {#if questPreview.length > 0}
+                      <p
+                        lang={dataLang}
+                        title={questPreview}
+                        class="line-clamp-2 text-xs leading-relaxed text-muted-foreground"
+                      >
+                        {questPreview}
+                      </p>
+                    {/if}
+                  </div>
+
+                  <div
+                    class="flex items-center justify-between gap-2 text-xs text-muted-foreground"
+                  >
+                    <div class="flex flex-wrap items-center gap-2">
+                      <span>
+                        {formatMessage(t.dialogue.browse.questsCount, {
+                          count: formatCount(seriesItem.quest_count ?? 0),
+                        })}
+                      </span>
+                      {#if (seriesItem.chapter_count ?? 0) > 0}
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          {formatMessage(t.dialogue.browse.chaptersCount, {
+                            count: formatCount(seriesItem.chapter_count ?? 0),
+                          })}
+                        </span>
+                      {/if}
+                      <span aria-hidden="true">·</span>
+                      <span>
+                        {formatMessage(t.dialogue.browse.linesCount, {
+                          count: formatCount(seriesItem.line_count ?? 0),
+                        })}
+                      </span>
+                      {#if (seriesItem.redacted_line_count ?? 0) > 0}
+                        <span
+                          class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-1.5 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                        >
+                          <EyeOff class="size-2.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                              count: formatCount(seriesItem.redacted_line_count ?? 0),
+                            })}
+                          </span>
+                        </span>
+                      {/if}
+                      {#if (seriesItem.redacted_voiced_line_count ?? 0) > 0}
+                        <span
+                          class="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary/10 px-1.5 py-px text-[11px] font-medium text-primary tabular-nums"
+                        >
+                          <Volume2 class="size-2.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            {formatMessage(t.dialogue.redacted.voicedSummaryBadge, {
+                              count: formatCount(seriesItem.redacted_voiced_line_count ?? 0),
+                            })}
+                          </span>
+                        </span>
+                      {/if}
+                    </div>
+                    <ArrowRight
+                      class="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary"
+                      aria-hidden="true"
+                    />
+                  </div>
+                </AppLink>
+              {/each}
+            </div>
+          {/if}
         {:else}
-          <div
-            class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
-          >
-            {#each quests_page.quests ?? [] as quest (quest.collection_id)}
-              {const questTitle = $derived(
-                quest.title ||
-                  formatMessage(t.dialogue.browse.untitledCollection, {
-                    id: quest.collection_id,
-                  }),
-              )}
-              <div
-                class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div class="flex min-w-0 flex-col gap-1">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    {#if quest.quest_family}
-                      <Badge variant="secondary" class="font-mono" lang="en">
-                        {quest.quest_family}
-                      </Badge>
+          <div class="text-xs text-muted-foreground">{questRangeText}</div>
+
+          {#if quests_page === null || (quests_page.quests?.length ?? 0) === 0}
+            {@render renderEmptyState(hasActiveQuestFilters, clearQuestFilters)}
+          {:else}
+            <div
+              class="flex flex-col divide-y divide-border-subtle overflow-hidden rounded-xl border border-border bg-card"
+            >
+              {#each quests_page.quests ?? [] as quest (quest.collection_id)}
+                {const questTitle = $derived(
+                  quest.title ||
+                    formatMessage(t.dialogue.browse.untitledCollection, {
+                      id: quest.collection_id,
+                    }),
+                )}
+                <div
+                  class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
+                >
+                  <div class="flex min-w-0 flex-col gap-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      {#if quest.quest_family}
+                        <Badge variant="secondary" class="font-mono" lang="en">
+                          {quest.quest_family}
+                        </Badge>
+                      {/if}
+                      <AppLink
+                        href={buildDialogueCollectionUrl(quest.collection_id, {
+                          channel: queryState.channel,
+                          locale: queryState.locale,
+                        })}
+                        class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                      >
+                        <span lang={quest.title ? dataLang : undefined}>{questTitle}</span>
+                      </AppLink>
+                      <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+                        {quest.collection_id}
+                      </code>
+                      {@render renderStatusBadge(quest.changelog_status)}
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                      {#if quest.chapter_id !== null && quest.chapter_id !== undefined}
+                        <AppLink
+                          href={buildDialogueChapterUrl(
+                            quest.chapter_id,
+                            queryState.locale,
+                            queryState.channel,
+                          )}
+                          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                        >
+                          <span lang={dataLang}>
+                            {[quest.chapter_num, quest.chapter_title].filter(Boolean).join(" ")}
+                          </span>
+                        </AppLink>
+                      {/if}
+                      {#if quest.series !== null && quest.series !== undefined && (quest.series_quest_count ?? 0) >= 2}
+                        <AppLink
+                          href={buildDialogueSeriesUrl(
+                            quest.series,
+                            queryState.locale,
+                            queryState.channel,
+                          )}
+                          class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px font-mono text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                        >
+                          <Layers class="size-3 shrink-0" aria-hidden="true" />
+                          <span lang="en">series:{quest.series}</span>
+                        </AppLink>
+                      {/if}
+                      {#if quest.quest_tag}
+                        <AppLink
+                          href={buildDialogueTagUrl(
+                            quest.quest_tag,
+                            queryState.locale,
+                            queryState.channel,
+                          )}
+                          class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                        >
+                          <Tag class="size-3" aria-hidden="true" />
+                          <span>{getQuestTagLabel(quest.quest_tag, t)}</span>
+                          <span lang="en" class="font-mono text-[10px] opacity-75">
+                            {quest.quest_tag}
+                          </span>
+                        </AppLink>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div
+                    class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground"
+                  >
+                    <span>
+                      {formatMessage(t.dialogue.browse.linesCount, {
+                        count: formatCount(quest.line_count ?? 0),
+                      })}
+                    </span>
+                    {#if (quest.redacted_line_count ?? 0) > 0}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
+                      >
+                        <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                        <span>
+                          {formatMessage(t.dialogue.browse.redactedLinesCount, {
+                            count: formatCount(quest.redacted_line_count ?? 0),
+                          })}
+                        </span>
+                      </span>
+                    {/if}
+                    {#if (quest.subtitle_count ?? 0) > 0}
+                      <span
+                        class="rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px]"
+                      >
+                        {formatMessage(t.dialogue.browse.subtitlesCount, {
+                          count: formatCount(quest.subtitle_count ?? 0),
+                        })}
+                      </span>
                     {/if}
                     <AppLink
                       href={buildDialogueCollectionUrl(quest.collection_id, {
                         channel: queryState.channel,
                         locale: queryState.locale,
                       })}
-                      class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                      title={`${t.changelog.dialogue.openReader} — ${questTitle}`}
+                      aria-label={`${t.changelog.dialogue.openReader}: ${questTitle}`}
+                      class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:px-2.5"
                     >
-                      <span lang={quest.title ? dataLang : undefined}>{questTitle}</span>
+                      <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
+                      <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
                     </AppLink>
-                    <code lang="en" class="font-mono text-[11px] text-muted-foreground">
-                      {quest.collection_id}
-                    </code>
-                    {@render renderStatusBadge(quest.changelog_status)}
-                  </div>
-
-                  <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    {#if quest.chapter_id !== null && quest.chapter_id !== undefined}
-                      <AppLink
-                        href={buildDialogueChapterUrl(
-                          quest.chapter_id,
-                          queryState.locale,
-                          queryState.channel,
-                        )}
-                        class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                      >
-                        <span lang={dataLang}>
-                          {[quest.chapter_num, quest.chapter_title].filter(Boolean).join(" ")}
-                        </span>
-                      </AppLink>
-                    {/if}
-                    {#if quest.quest_tag}
-                      <AppLink
-                        href={buildDialogueTagUrl(
-                          quest.quest_tag,
-                          queryState.locale,
-                          queryState.channel,
-                        )}
-                        class="inline-flex items-center gap-1 rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                      >
-                        <Tag class="size-3" aria-hidden="true" />
-                        <span>{getQuestTagLabel(quest.quest_tag, t)}</span>
-                        <span lang="en" class="font-mono text-[10px] opacity-75">
-                          {quest.quest_tag}
-                        </span>
-                      </AppLink>
-                    {/if}
                   </div>
                 </div>
+              {/each}
+            </div>
 
-                <div
-                  class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground"
-                >
-                  <span>
-                    {formatMessage(t.dialogue.browse.linesCount, {
-                      count: formatCount(quest.line_count ?? 0),
-                    })}
-                  </span>
-                  {#if (quest.redacted_line_count ?? 0) > 0}
-                    <span
-                      class="inline-flex items-center gap-1 rounded-full border border-warning-border bg-warning px-2 py-px text-[11px] font-medium text-warning-foreground tabular-nums"
-                    >
-                      <EyeOff class="size-3 shrink-0" aria-hidden="true" />
-                      <span>
-                        {formatMessage(t.dialogue.browse.redactedLinesCount, {
-                          count: formatCount(quest.redacted_line_count ?? 0),
-                        })}
-                      </span>
-                    </span>
-                  {/if}
-                  {#if (quest.subtitle_count ?? 0) > 0}
-                    <span
-                      class="rounded-full border border-border-subtle bg-surface-subtle px-2 py-px text-[11px]"
-                    >
-                      {formatMessage(t.dialogue.browse.subtitlesCount, {
-                        count: formatCount(quest.subtitle_count ?? 0),
-                      })}
-                    </span>
-                  {/if}
-                  <AppLink
-                    href={buildDialogueCollectionUrl(quest.collection_id, {
-                      channel: queryState.channel,
-                      locale: queryState.locale,
-                    })}
-                    title={`${t.changelog.dialogue.openReader} — ${questTitle}`}
-                    aria-label={`${t.changelog.dialogue.openReader}: ${questTitle}`}
-                    class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 text-xs font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:bg-muted hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:px-2.5"
-                  >
-                    <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
-                    <span class="hidden sm:inline">{t.changelog.dialogue.openReader}</span>
-                  </AppLink>
-                </div>
-              </div>
-            {/each}
-          </div>
-
-          <PaginationBar
-            page={queryState.page}
-            total={quests_page.total}
-            limit={queryState.limit}
-            buildPageUrl={(targetPage) =>
-              buildDialogueIndexUrl({ ...queryState, tab: "quests", page: targetPage })}
-          />
+            <PaginationBar
+              page={queryState.page}
+              total={quests_page.total}
+              limit={queryState.limit}
+              buildPageUrl={(targetPage) =>
+                buildDialogueIndexUrl({ ...queryState, tab: "quests", page: targetPage })}
+            />
+          {/if}
         {/if}
       </section>
     {:else if queryState.tab === "tags"}

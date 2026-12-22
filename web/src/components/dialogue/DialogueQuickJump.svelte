@@ -4,6 +4,7 @@
   import BookOpen from "@lucide/svelte/icons/book-open";
   import Calendar from "@lucide/svelte/icons/calendar";
   import Globe from "@lucide/svelte/icons/globe";
+  import Layers from "@lucide/svelte/icons/layers";
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import Search from "@lucide/svelte/icons/search";
@@ -28,6 +29,7 @@
     buildDialogueActivityUrl,
     buildDialogueChapterUrl,
     buildDialogueCollectionUrl,
+    buildDialogueSeriesUrl,
     buildDialogueTagUrl,
     getCollectionKindLabel,
     getPoolLabel,
@@ -241,6 +243,25 @@
         metaCode: null,
         href: buildDialogueChapterUrl(hit.chapter_id, locale, channel),
         matchKind: "chapter",
+      };
+    }
+    if (hit.match_kind === "series" && hit.series_id !== null && hit.series_id !== undefined) {
+      const rawTitle = hit.title?.trim() ?? "";
+      const hasDataLabel = rawTitle.length > 0;
+      return {
+        id: `series-${hit.series_id}-${idx}`,
+        group: "collection",
+        label: hasDataLabel
+          ? rawTitle
+          : formatMessage(t.dialogue.browse.untitledSeries, { id: hit.series_id }),
+        labelIsData: hasDataLabel,
+        metaPrefix: hit.quest_family
+          ? `${t.search.filters.matchKinds.series} · ${hit.quest_family}`
+          : t.search.filters.matchKinds.series,
+        metaDataTitle: null,
+        metaCode: `series:${hit.series_id}`,
+        href: buildDialogueSeriesUrl(hit.series_id, locale, channel),
+        matchKind: "series",
       };
     }
     if (
@@ -673,6 +694,8 @@
                 <span class="flex min-w-0 items-center gap-2">
                   {#if opt.matchKind === "chapter"}
                     <BookOpen class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                  {:else if opt.matchKind === "series"}
+                    <Layers class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
                   {:else if opt.matchKind === "activity"}
                     <Calendar class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
                   {:else}

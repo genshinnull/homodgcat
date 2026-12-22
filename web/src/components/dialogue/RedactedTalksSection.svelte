@@ -12,7 +12,9 @@
   import type { RedactedLineView, RedactedTalkView } from "@/generated/types";
   import {
     DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+    extractNodeVoiceCues,
     getRedactedMetadataCast,
+    getRedactedTalkVoiceCues,
     orderVoiceRefs,
     scrollElementIntoViewAsync,
     shouldAutoExpandRedactedTalk,
@@ -22,6 +24,8 @@
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
+
+  const MAX_SUMMARY_VOICE_CUES = 4;
 
   interface Props {
     talks: readonly RedactedTalkView[];
@@ -33,6 +37,13 @@
     heading?: string;
     framed?: boolean;
     autoExpandLimit?: number;
+    openTalkIds?: ReadonlySet<number>;
+    onToggleTalk?: (talkId: number, isOpen: boolean) => void;
+    hideHeaderExpandButton?: boolean;
+    selectedVoiceCues?: ReadonlySet<string>;
+    voiceCueColors?: ReadonlyMap<string, string>;
+    highlightedRedactedKey?: string | null;
+    onToggleVoiceCue?: (cueKey: string, domKey?: string) => void;
   }
 
   let {
@@ -45,6 +56,13 @@
     heading,
     framed = false,
     autoExpandLimit = DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+    openTalkIds: controlledOpenTalkIds,
+    onToggleTalk,
+    hideHeaderExpandButton = false,
+    selectedVoiceCues = new Set<string>(),
+    voiceCueColors = new Map<string, string>(),
+    highlightedRedactedKey = null,
+    onToggleVoiceCue,
   }: Props = $props();
 
   let containerEl = $state<HTMLElement | null>(null);
@@ -61,7 +79,7 @@
   );
   const talksSignature = $derived(talks.map((talk) => talk.redacted_talk_id).join(","));
 
-  let openTalkIds = $derived.by<readonly number[]>(() => {
+  let localOpenTalkIds = $derived.by<readonly number[]>(() => {
     void talksSignature;
     void autoExpandLimit;
     return untrack(() =>
@@ -71,20 +89,33 @@
     );
   });
 
-  const openIds = $derived(new Set(openTalkIds));
+  const openIds = $derived(controlledOpenTalkIds ?? new Set(localOpenTalkIds));
   const allExpanded = $derived(
     talks.length > 0 && talks.every((talk) => openIds.has(talk.redacted_talk_id)),
   );
 
   function handleTalkToggle(talkId: number, isOpen: boolean): void {
+    if (onToggleTalk !== undefined) {
+      onToggleTalk(talkId, isOpen);
+      return;
+    }
     if (openIds.has(talkId) === isOpen) {
       return;
     }
-    openTalkIds = isOpen ? [...openTalkIds, talkId] : openTalkIds.filter((id) => id !== talkId);
+    localOpenTalkIds = isOpen
+      ? [...localOpenTalkIds, talkId]
+      : localOpenTalkIds.filter((id) => id !== talkId);
   }
 
   function toggleExpandAll(): void {
-    openTalkIds = allExpanded ? [] : talks.map((talk) => talk.redacted_talk_id);
+    if (onToggleTalk !== undefined) {
+      const nextOpen = !allExpanded;
+      for (const talk of talks) {
+        onToggleTalk(talk.redacted_talk_id, nextOpen);
+      }
+      return;
+    }
+    localOpenTalkIds = allExpanded ? [] : talks.map((talk) => talk.redacted_talk_id);
   }
 
   function formatTalkLabel(talk: RedactedTalkView): string {
@@ -160,9 +191,15 @@
       {const talkLines = $derived(talk.lines ?? [])}
       {const talkLineCount = $derived(talk.line_count ?? talkLines.length)}
       {const talkVoicedCount = $derived(talk.voiced_line_count ?? 0)}
+      {const talkVoiceCues = $derived(getRedactedTalkVoiceCues(talk))}
+      {const visibleSummaryCues = $derived(talkVoiceCues.slice(0, MAX_SUMMARY_VOICE_CUES))}
+      {const overflowSummaryCues = $derived(
+        Math.max(0, talkVoiceCues.length - MAX_SUMMARY_VOICE_CUES),
+      )}
       {const showLineTextKey = $derived(showTechIds || !hasHelpfulMeta)}
       <details
         open={isOpen}
+        data-redacted-talk-details={String(talk.redacted_talk_id)}
         ontoggle={(event) => handleTalkToggle(talk.redacted_talk_id, event.currentTarget.open)}
         class="details-disclosure overflow-hidden rounded-xl border border-warning-border/70 bg-card/75"
       >
@@ -195,7 +232,37 @@
                 <span class="sr-only">{t.dialogue.voice.voicedLinesSr}</span>
               </span>
             {/if}
-            {#if talk.has_unredacted_speakers}
+            {#if visibleSummaryCues.length > 0}
+              {#each visibleSummaryCues as cue (`sum-${talk.redacted_talk_id}-${cue.key}`)}
+                {const cueColor = $derived(voiceCueColors.get(cue.key) ?? null)}
+                {const isSelectedCue = $derived(selectedVoiceCues.has(cue.key))}
+                <span
+                  class={cn(
+                    "inline-flex items-center gap-1 rounded-full border px-2 py-px font-mono text-[10px] tabular-nums",
+                    isSelectedCue
+                      ? "border-primary/60 bg-accent font-semibold text-accent-foreground"
+                      : "border-border-subtle bg-card/90 text-foreground",
+                  )}
+                >
+                  {#if cueColor !== null}
+                    <span
+                      class="size-1.5 shrink-0 rounded-full bg-[var(--dot-color)]"
+                      style:--dot-color={cueColor}
+                      aria-hidden="true"
+                    ></span>
+                  {/if}
+                  <code lang="en">{cue.label}</code>
+                  <span class="text-muted-foreground">×{numberFormatter.format(cue.count)}</span>
+                </span>
+              {/each}
+              {#if overflowSummaryCues > 0}
+                <span
+                  class="inline-flex items-center rounded-full border border-border-subtle bg-card/80 px-1.5 py-px font-mono text-[10px] text-muted-foreground tabular-nums"
+                >
+                  +{numberFormatter.format(overflowSummaryCues)}
+                </span>
+              {/if}
+            {:else if talk.has_unredacted_speakers}
               <span
                 class="inline-flex items-center rounded-full border border-border bg-surface-subtle px-2 py-px text-[10px] font-medium text-foreground"
               >
@@ -235,6 +302,7 @@
             {#each talkLines as line, idx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${line.seq_idx}`)}
               {const clampedDepth = $derived(Math.min(line.branch_depth ?? 0, 4))}
               {const voices = $derived(orderVoiceRefs(line.voices))}
+              {const lineCues = $derived(extractNodeVoiceCues(line.voices))}
               {const hasTravelerLabels = $derived(
                 voices.some((voice) => voice.gender === 1 || voice.gender === 2),
               )}
@@ -244,16 +312,35 @@
               {const hasSecondarySpeaker = $derived(
                 secondaryLocale !== null && Boolean(line.secondary_speaker_name),
               )}
+              {const domKey = $derived(
+                `redacted-${talk.redacted_talk_id}-${line.dialog_node_id}-${line.seq_idx}`,
+              )}
+              {const matchesSelectedCue = $derived(
+                selectedVoiceCues.size > 0 &&
+                  lineCues.some((cue) => selectedVoiceCues.has(cue.key)),
+              )}
+              {const isDimmed = $derived(selectedVoiceCues.size > 0 && !matchesSelectedCue)}
+              {const primaryCueColor = $derived(
+                lineCues.length > 0 ? (voiceCueColors.get(lineCues[0]!.key) ?? null) : null,
+              )}
               {const isHighlighted = $derived(
-                highlightedKey === `${talk.redacted_talk_id}:${line.dialog_node_id}`,
+                highlightedKey === `${talk.redacted_talk_id}:${line.dialog_node_id}` ||
+                  highlightedRedactedKey === domKey,
               )}
               <li
                 tabindex="-1"
                 data-redacted-talk-id={String(talk.redacted_talk_id)}
                 data-redacted-node-id={String(line.dialog_node_id)}
+                data-redacted-dom-key={domKey}
+                style:--cue-accent={matchesSelectedCue
+                  ? (primaryCueColor ?? "var(--primary)")
+                  : undefined}
                 class={cn(
                   "flex scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] flex-col gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors outline-none",
                   clampedDepth > 0 ? "border-l-2 border-warning-border/65 pl-3" : "",
+                  matchesSelectedCue && clampedDepth === 0
+                    ? "border-l-2 border-[var(--cue-accent)] bg-accent/25 pl-2.5"
+                    : "",
                   clampedDepth === 2
                     ? "ml-3"
                     : clampedDepth === 3
@@ -261,6 +348,7 @@
                       : clampedDepth >= 4
                         ? "ml-9"
                         : "",
+                  isDimmed ? "opacity-45" : "",
                   isHighlighted
                     ? "bg-accent/45 ring-2 ring-primary/60"
                     : "hover:bg-surface-subtle/65",
@@ -273,6 +361,45 @@
                   >
                     #{line.dialog_node_id}
                   </code>
+                  {#each lineCues as cue (`line-${domKey}-${cue.key}`)}
+                    {const cueColor = $derived(voiceCueColors.get(cue.key) ?? null)}
+                    {const isSelected = $derived(selectedVoiceCues.has(cue.key))}
+                    {#if onToggleVoiceCue !== undefined}
+                      <button
+                        type="button"
+                        aria-pressed={isSelected}
+                        onclick={() => onToggleVoiceCue(cue.key, domKey)}
+                        class={cn(
+                          "inline-flex items-center gap-1 rounded-md border px-1.5 py-px font-mono text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                          isSelected
+                            ? "border-primary bg-accent text-accent-foreground"
+                            : "border-border bg-surface-subtle text-foreground hover:border-primary/50 hover:bg-muted",
+                        )}
+                      >
+                        {#if cueColor !== null}
+                          <span
+                            class="size-1.5 shrink-0 rounded-full bg-[var(--dot-color)]"
+                            style:--dot-color={cueColor}
+                            aria-hidden="true"
+                          ></span>
+                        {/if}
+                        <code lang="en">{cue.label}</code>
+                      </button>
+                    {:else}
+                      <span
+                        class="inline-flex items-center gap-1 rounded-md border border-border bg-surface-subtle px-1.5 py-px font-mono text-[11px] font-medium text-foreground"
+                      >
+                        {#if cueColor !== null}
+                          <span
+                            class="size-1.5 shrink-0 rounded-full bg-[var(--dot-color)]"
+                            style:--dot-color={cueColor}
+                            aria-hidden="true"
+                          ></span>
+                        {/if}
+                        <code lang="en">{cue.label}</code>
+                      </span>
+                    {/if}
+                  {/each}
                   {#if talk.has_unredacted_speakers && (hasPrimarySpeaker || hasSecondarySpeaker)}
                     <span
                       class="inline-flex flex-wrap items-center gap-1 rounded-md border border-border bg-surface-subtle px-1.5 py-px text-[11px] font-semibold text-foreground"
@@ -420,9 +547,11 @@
             })}
           </span>
         </div>
-        <Button variant="outline" size="xs" onclick={toggleExpandAll}>
-          {allExpanded ? t.dialogue.redacted.collapseAll : t.dialogue.redacted.expandAll}
-        </Button>
+        {#if !hideHeaderExpandButton}
+          <Button variant="outline" size="xs" aria-expanded={allExpanded} onclick={toggleExpandAll}>
+            {allExpanded ? t.dialogue.redacted.collapseAll : t.dialogue.redacted.expandAll}
+          </Button>
+        {/if}
       </div>
       {@render renderTalkList()}
     </div>
@@ -441,9 +570,11 @@
             })}
           </span>
         {/if}
-        <Button variant="outline" size="xs" onclick={toggleExpandAll}>
-          {allExpanded ? t.dialogue.redacted.collapseAll : t.dialogue.redacted.expandAll}
-        </Button>
+        {#if !hideHeaderExpandButton}
+          <Button variant="outline" size="xs" aria-expanded={allExpanded} onclick={toggleExpandAll}>
+            {allExpanded ? t.dialogue.redacted.collapseAll : t.dialogue.redacted.expandAll}
+          </Button>
+        {/if}
       </div>
       {@render renderTalkList()}
     </div>

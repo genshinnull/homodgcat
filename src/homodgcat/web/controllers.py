@@ -25,6 +25,7 @@ from homodgcat.query.autocomplete import MAX_AUTOCOMPLETE_QUERY_CHARS
 from homodgcat.query.models import (
     ActivitySummary,
     BoundedCollectionContent,
+    ChangelogRedactedVoiceCue,
     ChangelogSpeakerBreakdown,
     ChapterSummary,
     CollectionListPage,
@@ -39,6 +40,7 @@ from homodgcat.query.models import (
     PoolPageResponse,
     PoolWindowResponse,
     QuestListPage,
+    QuestSeriesSummary,
     QuestTagSummary,
     RedactedTalksPageResponse,
     SearchResponse,
@@ -67,6 +69,7 @@ from homodgcat.web.models import (
     GITHUB_REPO_URL,
     BundleInfo,
     ChangelogPageProps,
+    ChangelogRedactedVoiceCollectionsResponse,
     ChangelogSpeakerCollectionsResponse,
     ChangelogTab,
     CollectionAutocompleteResponse,
@@ -76,6 +79,7 @@ from homodgcat.web.models import (
     DialogueCollectionPageProps,
     DialogueConversationPageProps,
     DialogueIndexPageProps,
+    DialogueSeriesPageProps,
     DialogueTagPageProps,
     ExcelDiffPageProps,
     ExcelFileAnnotationsResponse,
@@ -291,6 +295,38 @@ async def _find_other_channel_chapter_match(
     )
 
 
+async def _find_other_channel_series_match(
+    runtime: WebRuntime,
+    series_id: int,
+    *,
+    current_channel: Channel,
+    locale: Locale,
+) -> NotFoundChannelMatch | None:
+    info = runtime.bundle_info
+    other_channel = _other_channel(current_channel)
+    if not info.has_dialogue(other_channel):
+        return None
+    try:
+        await runtime.cache.run_cached(
+            _cache_key(runtime, "dialogue_series", (series_id, other_channel, locale)),
+            lambda: runtime.searcher.dialogue.get_quest_series(
+                series_id, channel=other_channel, locale=locale
+            ),
+        )
+    except KeyError:
+        return None
+    return NotFoundChannelMatch(
+        channel=other_channel,
+        version=_channel_version(info, other_channel),
+        url=_build_match_url(
+            f"/dialogue/series/{series_id}",
+            channel=other_channel,
+            locale=locale,
+        ),
+        is_diff=False,
+    )
+
+
 async def _find_other_channel_activity_match(
     runtime: WebRuntime,
     activity_id: int,
@@ -466,7 +502,9 @@ def _load_unbounded_pools(
 
 
 def _count_changelog_statuses(
-    items: Sequence[ChapterSummary | ActivitySummary | QuestTagSummary | CollectionSummary],
+    items: Sequence[
+        ChapterSummary | ActivitySummary | QuestTagSummary | QuestSeriesSummary | CollectionSummary
+    ],
 ) -> DialogueChangeFilterCounts:
     changed = 0
     new = 0
@@ -806,6 +844,7 @@ class PageController(Controller):
         quest_tags: list[QuestTagSummary] = []
         chapters: list[ChapterSummary] = []
         quests_page: QuestListPage | None = None
+        quest_series: list[QuestSeriesSummary] = []
         activities: list[ActivitySummary] = []
         anecdotes: list[CollectionSummary] = []
         collections: list[CollectionSummary] = []
@@ -820,33 +859,40 @@ class PageController(Controller):
             )
             filter_counts = _count_changelog_statuses(chapters)
         elif state.tab == "quests":
-            offset = (state.page - 1) * state.limit
-            quests_page = await runtime.cache.run_cached(
-                _cache_key(
-                    runtime,
-                    "dialogue_quests_page",
-                    (
-                        state.channel,
-                        state.locale,
-                        state.quest_family,
-                        state.q,
-                        state.change,
-                        state.limit,
-                        offset,
+            if state.quests_view == "series":
+                quest_series = await runtime.cache.run_cached(
+                    _cache_key(runtime, "dialogue_quest_series", (state.channel, state.locale)),
+                    lambda: dialogue.list_quest_series(channel=state.channel, locale=state.locale),
+                )
+                filter_counts = _count_changelog_statuses(quest_series)
+            else:
+                offset = (state.page - 1) * state.limit
+                quests_page = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "dialogue_quests_page",
+                        (
+                            state.channel,
+                            state.locale,
+                            state.quest_family,
+                            state.q,
+                            state.change,
+                            state.limit,
+                            offset,
+                        ),
                     ),
-                ),
-                lambda: dialogue.list_quests(
-                    channel=state.channel,
-                    locale=state.locale,
-                    quest_family=state.quest_family,
-                    query=state.q or None,
-                    include_empty=True,
-                    change_filter=state.change,
-                    limit=state.limit,
-                    offset=offset,
-                ),
-            )
-            filter_counts = quests_page.filter_counts
+                    lambda: dialogue.list_quests(
+                        channel=state.channel,
+                        locale=state.locale,
+                        quest_family=state.quest_family,
+                        query=state.q or None,
+                        include_empty=True,
+                        change_filter=state.change,
+                        limit=state.limit,
+                        offset=offset,
+                    ),
+                )
+                filter_counts = quests_page.filter_counts
         elif state.tab == "tags":
             quest_tags = await runtime.cache.run_cached(
                 _cache_key(runtime, "dialogue_quest_tags", (state.channel, state.locale)),
@@ -924,6 +970,7 @@ class PageController(Controller):
                 quest_tags=quest_tags,
                 chapters=chapters,
                 quests_page=quests_page,
+                quest_series=quest_series,
                 activities=activities,
                 anecdotes=anecdotes,
                 collections=collections,
@@ -997,6 +1044,73 @@ class PageController(Controller):
                 channel=resolved_channel,
                 locale=resolved_locale,
                 chapter=chapter_data,
+            ),
+        )
+
+    @get(
+        "/dialogue/series/{series_id:int}",
+        name="dialogue_series",
+        component="DialogueSeries",
+    )
+    async def dialogue_series(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        series_id: FromPath[int],
+    ) -> dict[str, object]:
+        info = runtime.bundle_info
+        resolved_channel = parse_page_channel(
+            request.query_params.getall("channel", []),
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
+        )
+        resolved_locale = parse_locale(request.query_params.get("locale"))
+        if series_id <= 0 or series_id > (1 << 63) - 1:
+            raise PageNotFoundError(
+                f"Quest series not found: {series_id}",
+                reason="dialogue_series",
+                resource_id=str(series_id),
+                channel=resolved_channel,
+            )
+        try:
+            series_data = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime, "dialogue_series", (series_id, resolved_channel, resolved_locale)
+                ),
+                lambda: runtime.searcher.dialogue.get_quest_series(
+                    series_id, channel=resolved_channel, locale=resolved_locale
+                ),
+            )
+        except KeyError as exc:
+            other_match = await _find_other_channel_series_match(
+                runtime,
+                series_id,
+                current_channel=resolved_channel,
+                locale=resolved_locale,
+            )
+            raise PageNotFoundError(
+                _key_error_detail(exc),
+                reason="dialogue_series",
+                resource_id=str(series_id),
+                channel=resolved_channel,
+                other_channel_match=other_match,
+            ) from exc
+        heading = series_data.series.title or f"Series {series_id}"
+        set_page_meta(
+            request,
+            title=f"{heading} — Dialogue — {DEFAULT_SITE_TITLE}",
+            description=DEFAULT_SITE_DESCRIPTION,
+        )
+        return inertia_page_content(
+            request,
+            runtime,
+            DialogueSeriesPageProps(
+                bundle=info,
+                supported_locales=list(LOCALES),
+                versions=runtime.versions,
+                channel=resolved_channel,
+                locale=resolved_locale,
+                series=series_data,
             ),
         )
 
@@ -1884,6 +1998,8 @@ class PageController(Controller):
             dialogue = runtime.searcher.dialogue
             dialogue_changelog: DialogueChangelogResponse | None = None
             dialogue_speakers: list[ChangelogSpeakerBreakdown] = []
+            dialogue_redacted_voice_cues: list[ChangelogRedactedVoiceCue] = []
+            dialogue_has_redacted_voice_cues = False
             dialogue_quest_tags: list[QuestTagSummary] = []
             if info.has_dialogue(dialogue_state.channel):
                 dialogue_changelog = await runtime.cache.run_cached(
@@ -1926,6 +2042,37 @@ class PageController(Controller):
                         quest_tag=dialogue_state.quest_tag,
                     ),
                 )
+                dialogue_has_redacted_voice_cues = await runtime.cache.run_cached(
+                    _cache_key(
+                        runtime,
+                        "dialogue_changelog_has_redacted_voice",
+                        (dialogue_state.channel,),
+                    ),
+                    lambda: dialogue.has_changelog_redacted_voice_cues(
+                        channel=dialogue_state.channel,
+                    ),
+                )
+                if dialogue_has_redacted_voice_cues:
+                    dialogue_redacted_voice_cues = await runtime.cache.run_cached(
+                        _cache_key(
+                            runtime,
+                            "dialogue_changelog_redacted_voice_cues",
+                            (
+                                dialogue_state.channel,
+                                dialogue_state.kind,
+                                dialogue_state.quest_family,
+                                dialogue_state.quest_tag,
+                            ),
+                        ),
+                        lambda: dialogue.changelog_redacted_voice_cues(
+                            channel=dialogue_state.channel,
+                            kind=dialogue_state.kind,
+                            quest_family=dialogue_state.quest_family,
+                            quest_tag=dialogue_state.quest_tag,
+                        ),
+                    )
+                elif dialogue_state.view == "redacted_voice":
+                    dialogue_state = msgspec.structs.replace(dialogue_state, view="collections")
                 dialogue_quest_tags = await runtime.cache.run_cached(
                     _cache_key(
                         runtime,
@@ -1969,6 +2116,8 @@ class PageController(Controller):
                     dialogue_state=dialogue_state,
                     dialogue_changelog=dialogue_changelog,
                     dialogue_added_speakers=dialogue_speakers,
+                    dialogue_redacted_voice_cues=dialogue_redacted_voice_cues,
+                    dialogue_has_redacted_voice_cues=dialogue_has_redacted_voice_cues,
                     dialogue_quest_tags=dialogue_quest_tags,
                 ),
             )
@@ -2066,6 +2215,7 @@ class InternalHelperController(Controller):
         runtime: NamedDependency[WebRuntime],
         q: FromQuery[str] = "",
         limit: FromQuery[int] = 10,
+        include_series: FromQuery[str | None] = None,
         v: FromQuery[str | None] = None,
     ) -> Response[CollectionAutocompleteResponse]:
         info = runtime.bundle_info
@@ -2077,6 +2227,14 @@ class InternalHelperController(Controller):
             errors=errors,
         )
         resolved_locale: Locale = parse_locale(request.query_params.get("locale"), errors)
+        raw_include_series = (include_series or "").strip().lower()
+        if raw_include_series in {"", "1", "true"}:
+            resolved_include_series = True
+        elif raw_include_series in {"0", "false"}:
+            resolved_include_series = False
+        else:
+            errors.append("Invalid include_series parameter.")
+            resolved_include_series = True
         if errors:
             raise ValidationException(errors[0])
         cleaned_q = _validate_autocomplete_params(
@@ -2088,13 +2246,19 @@ class InternalHelperController(Controller):
                 headers=_helper_headers(runtime, v),
             )
         key = _cache_key(
-            runtime, "ac_collections", (resolved_channel, resolved_locale, cleaned_q, limit)
+            runtime,
+            "ac_collections",
+            (resolved_channel, resolved_locale, cleaned_q, limit, resolved_include_series),
         )
         items = await _run_helper_cached(
             runtime,
             key,
             lambda: runtime.searcher.dialogue.autocomplete_collections(
-                cleaned_q, channel=resolved_channel, locale=resolved_locale, limit=limit
+                cleaned_q,
+                channel=resolved_channel,
+                locale=resolved_locale,
+                limit=limit,
+                include_series=resolved_include_series,
             ),
         )
         return Response(
@@ -2343,6 +2507,89 @@ class InternalHelperController(Controller):
         return Response(
             content=ChangelogSpeakerCollectionsResponse(
                 speaker=cleaned_speaker,
+                channel=resolved_channel,
+                locale=resolved_locale,
+                items=items,
+            ),
+            headers=_helper_headers(runtime, v),
+        )
+
+    @get(
+        "/dialogue/changelog-redacted-voice-collections",
+        name="internal_dialogue_changelog_redacted_voice_collections",
+    )
+    async def dialogue_changelog_redacted_voice_collections(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        voice_dir: FromQuery[str] = "",
+        voice_token: FromQuery[str] = "",
+        kind: FromQuery[str | None] = None,
+        family: FromQuery[str | None] = None,
+        tag: FromQuery[str | None] = None,
+        v: FromQuery[str | None] = None,
+    ) -> Response[ChangelogRedactedVoiceCollectionsResponse]:
+        info = runtime.bundle_info
+        errors: list[str] = []
+        resolved_channel = parse_channel(
+            request.query_params.getall("channel", []),
+            has_beta=info.has_beta_dialogue,
+            has_rel=info.has_rel_dialogue,
+            errors=errors,
+        )
+        resolved_locale = parse_locale(request.query_params.get("locale"), errors)
+        resolved_kind = parse_collection_kind(kind, errors)
+        resolved_family = parse_quest_family(family, errors)
+        resolved_tag: str | None = None
+        if tag is not None and tag.strip():
+            cleaned_tag = tag.strip()
+            if len(cleaned_tag) > MAX_SEARCH_QUERY_CHARS:
+                errors.append(f"tag cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+            else:
+                resolved_tag = cleaned_tag
+        if resolved_kind is not None and resolved_kind != "quest":
+            resolved_family = None
+            resolved_tag = None
+        cleaned_dir = voice_dir.strip()
+        cleaned_token = voice_token.strip()
+        if not cleaned_dir and not cleaned_token:
+            errors.append("voice_dir or voice_token must not be empty")
+        elif (
+            len(cleaned_dir) > MAX_SEARCH_QUERY_CHARS or len(cleaned_token) > MAX_SEARCH_QUERY_CHARS
+        ):
+            errors.append(f"voice cue cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+        if errors:
+            raise ValidationException(errors[0])
+        key = _cache_key(
+            runtime,
+            "dialogue_cl_redacted_voice_colls",
+            (
+                cleaned_dir,
+                cleaned_token,
+                resolved_channel,
+                resolved_locale,
+                resolved_kind,
+                resolved_family,
+                resolved_tag,
+            ),
+        )
+        items = await _run_helper_cached(
+            runtime,
+            key,
+            lambda: runtime.searcher.dialogue.changelog_redacted_voice_collections(
+                cleaned_dir,
+                cleaned_token,
+                channel=resolved_channel,
+                locale=resolved_locale,
+                kind=resolved_kind,
+                quest_family=resolved_family,
+                quest_tag=resolved_tag,
+            ),
+        )
+        return Response(
+            content=ChangelogRedactedVoiceCollectionsResponse(
+                voice_dir=cleaned_dir,
+                voice_token=cleaned_token,
                 channel=resolved_channel,
                 locale=resolved_locale,
                 items=items,

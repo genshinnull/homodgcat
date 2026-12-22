@@ -38,6 +38,7 @@ from homodgcat.web.models import (
     DialogueCollectionView,
     DialogueIndexQueryState,
     DialogueModeSub,
+    DialogueQuestsView,
     DialogueTab,
     ExcelChangelogQueryState,
     ExcelDiffQueryState,
@@ -127,9 +128,14 @@ _DIALOGUE_MODE_SUB_LOOKUP: dict[str, DialogueModeSub] = {
     "gcg": "gcg",
     "role_combat": "role_combat",
 }
+_DIALOGUE_QUESTS_VIEW_LOOKUP: dict[str, DialogueQuestsView] = {
+    "quests": "quests",
+    "series": "series",
+}
 _DIALOGUE_CL_VIEW_LOOKUP: dict[str, DialogueChangelogSubView] = {
     "collections": "collections",
     "speakers": "speakers",
+    "redacted_voice": "redacted_voice",
 }
 _DIALOGUE_COLLECTION_VIEW_LOOKUP: dict[str, DialogueCollectionView] = {
     "conversations": "conversations",
@@ -842,6 +848,10 @@ def decode_dialogue_index(
     tab: DialogueTab = _DIALOGUE_TAB_LOOKUP.get(raw_tab, "chapters")
     raw_sub = (_first_param(params, "sub") or "").strip().lower()
     sub: DialogueModeSub | None = _DIALOGUE_MODE_SUB_LOOKUP.get(raw_sub) if tab == "modes" else None
+    raw_quests_view = (_first_param(params, "view") or "quests").strip().lower()
+    quests_view: DialogueQuestsView = (
+        _DIALOGUE_QUESTS_VIEW_LOOKUP.get(raw_quests_view, "quests") if tab == "quests" else "quests"
+    )
     locale = parse_locale(_first_param(params, "locale"))
     quest_family = parse_quest_family(_first_param(params, "family"))
     chapter_style = _parse_bounded_str(_first_param(params, "style"), "style")
@@ -867,6 +877,7 @@ def decode_dialogue_index(
         channel=channel,
         tab=tab,
         sub=sub,
+        quests_view=quests_view,
         locale=locale,
         quest_family=quest_family,
         chapter_style=chapter_style,
@@ -894,6 +905,7 @@ def decode_dialogue_collection(
     view: DialogueCollectionView = _DIALOGUE_COLLECTION_VIEW_LOOKUP.get(raw_view, "conversations")
     changes = _parse_bool(_first_param(params, "changes"), "changes")
     speaker = _parse_bounded_str(_first_param(params, "speaker"), "speaker", errors)
+    cue = _parse_bounded_str(_first_param(params, "cue"), "cue", errors)
     conv = _parse_bounded_str(_first_param(params, "conv"), "conv", errors)
     node = _parse_optional_int(
         _first_param(params, "node"), "node", minimum=0, maximum=_MAX_SQLITE_INT
@@ -926,6 +938,7 @@ def decode_dialogue_collection(
         view=view,
         changes=changes,
         speaker=speaker,
+        cue=cue,
         conv=conv,
         node=node,
         radius=radius,

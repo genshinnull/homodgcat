@@ -551,7 +551,13 @@
   ): Promise<readonly CollectionSearchHit[]> {
     const url = buildHelperUrl(
       "/_internal/autocomplete/collections",
-      { q: query, channel: queryState.channel, locale: queryState.locale, limit: 10 },
+      {
+        q: query,
+        channel: queryState.channel,
+        locale: queryState.locale,
+        limit: 10,
+        include_series: "0",
+      },
       bundle.short_sha,
     );
     const res = await fetch(url, { signal });

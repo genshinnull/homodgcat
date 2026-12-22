@@ -127,6 +127,7 @@
       excel_file: t.notFound.descriptions.excel_fileGeneric,
       excel_diff: t.notFound.descriptions.excel_diffGeneric,
       dialogue_chapter: t.notFound.descriptions.dialogue_chapterGeneric,
+      dialogue_series: t.notFound.descriptions.dialogue_seriesGeneric,
       dialogue_activity: t.notFound.descriptions.dialogue_activityGeneric,
       dialogue_tag: t.notFound.descriptions.dialogue_tagGeneric,
       dialogue_collection: t.notFound.descriptions.dialogue_collectionGeneric,

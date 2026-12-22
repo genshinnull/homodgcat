@@ -493,6 +493,27 @@ class SubquestView(Struct, frozen=True, kw_only=True):
     secondary: SubquestSecondary | None = None
 
 
+class SeriesRef(Struct, frozen=True, kw_only=True):
+    series_id: int
+    title: str = ""
+    quest_count: int = 0
+    seq_idx: int = 0
+    prev_quest_id: int | None = None
+    next_quest_id: int | None = None
+
+
+class ChapterSiblingRef(Struct, frozen=True, kw_only=True):
+    chapter_id: int
+    quest_family: QuestFamily
+    num: str = ""
+    title: str = ""
+    primary_quest_title: str = ""
+    quest_count: int = 0
+    line_count: int = 0
+    redacted_line_count: int = 0
+    redacted_voiced_line_count: int = 0
+
+
 class ChapterRef(Struct, frozen=True, kw_only=True):
     chapter_id: int
     quest_family: QuestFamily
@@ -519,6 +540,9 @@ class ChapterSummary(Struct, frozen=True, kw_only=True):
     conversation_count: int = 0
     line_count: int = 0
     redacted_line_count: int = 0
+    redacted_voiced_line_count: int = 0
+    quest_titles: list[str] = field(default_factory=list)
+    series_ids: list[int] = field(default_factory=list)
     changelog_status: DialogueChangelogStatus | None = None
 
 
@@ -530,12 +554,16 @@ class ChapterQuestSummary(Struct, frozen=True, kw_only=True):
     title: str = ""
     desc: str = ""
     quest_tag: str | None = None
+    series: int | None = None
+    series_quest_count: int = 0
     activity_id: int | None = None
     activity_title: str | None = None
     line_count: int = 0
     conversation_count: int = 0
     subtitle_count: int = 0
     redacted_line_count: int = 0
+    redacted_voiced_line_count: int = 0
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
 
 
 class ActivitySummary(Struct, frozen=True, kw_only=True):
@@ -552,6 +580,57 @@ class ChapterResponse(Struct, frozen=True, kw_only=True):
     quests: list[ChapterQuestSummary] = field(default_factory=list)
     speakers: list[CollectionSpeakerBreakdown] = field(default_factory=list)
     activities: list[ActivitySummary] = field(default_factory=list)
+    redacted_voiced_line_count: int = 0
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
+    sibling_chapters: list[ChapterSiblingRef] = field(default_factory=list)
+    sibling_relation: Literal["group", "series"] | None = None
+    sibling_group_id: int | None = None
+    series_ids: list[int] = field(default_factory=list)
+
+
+class QuestSeriesSummary(Struct, frozen=True, kw_only=True):
+    series_id: int
+    title: str = ""
+    quest_families: list[QuestFamily] = field(default_factory=list)
+    quest_count: int = 0
+    chapter_count: int = 0
+    line_count: int = 0
+    conversation_count: int = 0
+    redacted_line_count: int = 0
+    redacted_voiced_line_count: int = 0
+    quest_titles: list[str] = field(default_factory=list)
+    changelog_status: DialogueChangelogStatus | None = None
+
+
+class QuestSeriesQuest(Struct, frozen=True, kw_only=True):
+    quest_id: int
+    collection_id: str
+    seq_idx: int = 0
+    quest_family: QuestFamily
+    title: str = ""
+    desc: str = ""
+    chapter_id: int | None = None
+    chapter_num: str | None = None
+    chapter_title: str | None = None
+    quest_tag: str | None = None
+    activity_id: int | None = None
+    activity_title: str | None = None
+    line_count: int = 0
+    conversation_count: int = 0
+    subtitle_count: int = 0
+    redacted_line_count: int = 0
+    redacted_voiced_line_count: int = 0
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
+
+
+class QuestSeriesResponse(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
+    locale: Locale
+    series: QuestSeriesSummary
+    quests: list[QuestSeriesQuest] = field(default_factory=list)
+    speakers: list[CollectionSpeakerBreakdown] = field(default_factory=list)
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
+    activities: list[ActivitySummary] = field(default_factory=list)
 
 
 class CollectionSummary(Struct, frozen=True, kw_only=True):
@@ -566,6 +645,8 @@ class CollectionSummary(Struct, frozen=True, kw_only=True):
     chapter_num: str | None = None
     chapter_title: str | None = None
     quest_tag: str | None = None
+    series: int | None = None
+    series_quest_count: int = 0
     line_count: int = 0
     conversation_count: int = 0
     subtitle_count: int = 0
@@ -579,6 +660,7 @@ class CollectionDetail(Struct, frozen=True, kw_only=True):
     collection: CollectionSummary
     is_bounded: bool
     series: int | None = None
+    series_ref: SeriesRef | None = None
     chapter: ChapterRef | None = None
     activities: list[ActivitySummary] = field(default_factory=list)
     subtitle_count: int = 0
@@ -608,6 +690,7 @@ class DialogueBrowseCounts(Struct, frozen=True, kw_only=True, gc=False):
     chapters: int
     quests: int
     non_empty_quests: int
+    quest_series: int = 0
     quest_tags: int = 0
     activities: int
     anecdotes: int
@@ -749,12 +832,13 @@ class QuestTagResponse(Struct, frozen=True, kw_only=True):
 
 
 class CollectionSearchHit(Struct, frozen=True, kw_only=True):
-    match_kind: Literal["collection", "chapter", "activity"]
+    match_kind: Literal["collection", "chapter", "activity", "series"]
     collection_id: str | None = None
     collection_kind: CollectionKind | None = None
     source_id: int | None = None
     chapter_id: int | None = None
     activity_id: int | None = None
+    series_id: int | None = None
     quest_family: QuestFamily | None = None
     num: str = ""
     title: str = ""
@@ -772,8 +856,32 @@ class DialogueChangelogEntry(Struct, frozen=True, kw_only=True):
     new_line_count: int
     modified_line_count: int
     redacted_line_count: int = 0
+    redacted_voiced_line_count: int = 0
+    redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
     added_speakers: list[SpeakerLineCount] = field(default_factory=list)
     modified_speakers: list[SpeakerLineCount] = field(default_factory=list)
+
+
+class ChangelogRedactedVoiceCue(Struct, frozen=True, kw_only=True):
+    voice_dir: str
+    voice_token: str
+    voiced_line_count: int
+    collection_count: int
+    sample_file: str = ""
+
+
+class ChangelogRedactedVoiceCollection(Struct, frozen=True, kw_only=True):
+    collection_id: str
+    kind: CollectionKind
+    is_bounded: bool
+    quest_family: QuestFamily | None = None
+    title: str = ""
+    chapter_id: int | None = None
+    chapter_num: str | None = None
+    chapter_title: str | None = None
+    is_new_collection: bool = False
+    voiced_line_count: int = 0
+    redacted_line_count: int = 0
 
 
 class ChangelogSpeakerCollection(Struct, frozen=True, kw_only=True):
@@ -966,12 +1074,15 @@ __all__ = [
     "BoundedCollectionContent",
     "ChangeKind",
     "ChangelogFilter",
+    "ChangelogRedactedVoiceCollection",
+    "ChangelogRedactedVoiceCue",
     "ChangelogSpeakerBreakdown",
     "ChangelogSpeakerCollection",
     "Channel",
     "ChapterQuestSummary",
     "ChapterRef",
     "ChapterResponse",
+    "ChapterSiblingRef",
     "ChapterSummary",
     "CollectionDetail",
     "CollectionKind",
@@ -1052,6 +1163,9 @@ __all__ = [
     "QuestCollectionContent",
     "QuestFamily",
     "QuestListPage",
+    "QuestSeriesQuest",
+    "QuestSeriesResponse",
+    "QuestSeriesSummary",
     "QuestTagQuest",
     "QuestTagResponse",
     "QuestTagSummary",
@@ -1071,6 +1185,7 @@ __all__ = [
     "SearchResponse",
     "SearchSort",
     "SecondaryText",
+    "SeriesRef",
     "SpeakerLineCount",
     "SpeakerSummary",
     "SubquestSecondary",

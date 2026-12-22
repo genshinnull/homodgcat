@@ -3,6 +3,7 @@ import type {
   ChapterSummary,
   CollectionSearchHit,
   CollectionSummary,
+  QuestSeriesSummary,
   QuestTagQuest,
 } from "@/generated/types";
 import {
@@ -27,6 +28,7 @@ export const KNOWN_POOL_IDS: readonly string[] = [
 
 export type DialogueIdPrefix =
   | "chapter"
+  | "series"
   | "activity"
   | "anecdote"
   | "quest"
@@ -196,7 +198,10 @@ export function matchesPrefixedOrNumericId(
 }
 
 export function matchesChapterQuery(
-  chapter: Pick<ChapterSummary, "chapter_id" | "num" | "title" | "image_title">,
+  chapter: Pick<
+    ChapterSummary,
+    "chapter_id" | "num" | "title" | "image_title" | "quest_titles" | "series_ids"
+  >,
   query: string | PreparedFilterQuery,
 ): boolean {
   const prepared = ensurePrepared(query);
@@ -206,7 +211,29 @@ export function matchesChapterQuery(
   if (matchesPrefixedOrNumericId("chapter", chapter.chapter_id, null, prepared)) {
     return true;
   }
-  return matchesNormalizedFields([chapter.num, chapter.title, chapter.image_title], prepared);
+  for (const seriesId of chapter.series_ids ?? []) {
+    if (matchesPrefixedOrNumericId("series", seriesId, null, prepared)) {
+      return true;
+    }
+  }
+  return matchesNormalizedFields(
+    [chapter.num, chapter.title, chapter.image_title, ...(chapter.quest_titles ?? [])],
+    prepared,
+  );
+}
+
+export function matchesQuestSeriesQuery(
+  series: Pick<QuestSeriesSummary, "series_id" | "title" | "quest_titles">,
+  query: string | PreparedFilterQuery,
+): boolean {
+  const prepared = ensurePrepared(query);
+  if (prepared.base.length === 0) {
+    return true;
+  }
+  if (matchesPrefixedOrNumericId("series", series.series_id, null, prepared)) {
+    return true;
+  }
+  return matchesNormalizedFields([series.title, ...(series.quest_titles ?? [])], prepared);
 }
 
 export function matchesActivityQuery(

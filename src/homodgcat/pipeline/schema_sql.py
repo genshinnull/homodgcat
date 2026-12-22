@@ -278,11 +278,16 @@ INDEXES_DDL: tuple[str, ...] = (
                 "(channel, kind, quest_family, sort_order, collection_id)"
             ),
             "chapters_browse ON chapters (channel, quest_family, chapter_id)",
+            (
+                "chapters_group ON chapters (channel, group_id, chapter_id) "
+                "WHERE group_id IS NOT NULL"
+            ),
             "activity_links_target ON activity_links (channel, target_kind, target_id)",
             (
                 "quests_chapter ON quests (channel, chapter_id, chapter_seq_idx, quest_id) "
                 "WHERE chapter_id IS NOT NULL"
             ),
+            ("quests_series ON quests (channel, series, quest_id) WHERE series IS NOT NULL"),
             "quests_tag ON quests (channel, quest_tag, quest_id) WHERE quest_tag IS NOT NULL",
             "subquests_quest ON subquests (channel, quest_id, sub_order, subquest_id)",
             "quest_subtitles_key ON quest_subtitles (channel, subtitle_key)",

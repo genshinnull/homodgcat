@@ -129,6 +129,42 @@ interface MinimapDivider {
   readonly subquestId: number;
 }
 
+export interface VoiceCueToken {
+  readonly voice_dir: string;
+  readonly voice_token: string;
+  readonly key: string;
+  readonly label: string;
+}
+
+export interface RedactedTalkVoiceCueCount extends VoiceCueToken {
+  readonly count: number;
+}
+
+export interface FlatRedactedLine {
+  readonly globalIndex: number;
+  readonly redactedTalkId: number;
+  readonly lineSeqIdx: number;
+  readonly nodeId: number;
+  readonly domKey: string;
+  readonly cueKeys: readonly string[];
+  readonly primaryCueKey: string | null;
+  readonly primaryCueLabel: string | null;
+  readonly subquestId: number | null;
+  readonly subquestLabel: string | null;
+  readonly isUnattached: boolean;
+}
+
+export interface FlattenedRedactedScript {
+  readonly lines: readonly FlatRedactedLine[];
+  readonly cueLineIndices: ReadonlyMap<string, readonly number[]>;
+  readonly allTalkIds: readonly number[];
+}
+
+export type MinimapLineEntry = FlatScriptLine | FlatRedactedLine;
+
+export const HERO_MERGED_VOICE_DIR = "VO_hero/heroine";
+export const HERO_MERGED_VOICE_TOKEN = "hero/heroine";
+
 export interface MinimapModel {
   readonly totalVisibleLines: number;
   readonly bands: readonly MinimapBand[];
@@ -1077,19 +1113,402 @@ export function parseVoiceCueToken(sourceFile: string): readonly [string, string
   return [parent, extractVoiceStemToken(stem)];
 }
 
+export function voiceCueKey(cue: Pick<RedactedVoiceCueView, "voice_dir" | "voice_token">): string {
+  return `${cue.voice_dir}:${cue.voice_token}`;
+}
+
+export function extractNodeVoiceCues(
+  voices: readonly DialogueVoiceRefView[] | undefined,
+): readonly VoiceCueToken[] {
+  if (!voices || voices.length === 0) {
+    return [];
+  }
+  const seen = new Map<string, VoiceCueToken>();
+  const heroKeys: string[] = [];
+  const heroineKeys: string[] = [];
+  const dirHeroKeys = new Map<string, string[]>();
+  const dirHeroineKeys = new Map<string, string[]>();
+  for (const voice of voices) {
+    const [voiceDir, voiceToken] = parseVoiceCueToken(voice.source_file);
+    const key = `${voiceDir}:${voiceToken}`;
+    if (!seen.has(key)) {
+      seen.set(key, {
+        voice_dir: voiceDir,
+        voice_token: voiceToken,
+        key,
+        label: formatVoiceCueLabel({ voice_dir: voiceDir, voice_token: voiceToken }),
+      });
+    }
+    const dirLower = voiceDir.toLowerCase();
+    const tokLower = voiceToken.toLowerCase();
+    if (dirLower === "vo_hero" && tokLower === "hero") {
+      heroKeys.push(key);
+    } else if (dirLower === "vo_heroine" && tokLower === "heroine") {
+      heroineKeys.push(key);
+    } else if (tokLower === "hero") {
+      const list = dirHeroKeys.get(dirLower);
+      if (list !== undefined) {
+        list.push(key);
+      } else {
+        dirHeroKeys.set(dirLower, [key]);
+      }
+    } else if (tokLower === "heroine") {
+      const list = dirHeroineKeys.get(dirLower);
+      if (list !== undefined) {
+        list.push(key);
+      } else {
+        dirHeroineKeys.set(dirLower, [key]);
+      }
+    }
+  }
+  if (heroKeys.length > 0 && heroineKeys.length > 0) {
+    for (const key of heroKeys) {
+      seen.delete(key);
+    }
+    for (const key of heroineKeys) {
+      seen.delete(key);
+    }
+    const mergedKey = `${HERO_MERGED_VOICE_DIR}:${HERO_MERGED_VOICE_TOKEN}`;
+    if (!seen.has(mergedKey)) {
+      seen.set(mergedKey, {
+        voice_dir: HERO_MERGED_VOICE_DIR,
+        voice_token: HERO_MERGED_VOICE_TOKEN,
+        key: mergedKey,
+        label: HERO_MERGED_VOICE_DIR,
+      });
+    }
+  }
+  for (const [dirLower, hKeys] of dirHeroKeys) {
+    const heKeys = dirHeroineKeys.get(dirLower);
+    if (!heKeys || heKeys.length === 0) {
+      continue;
+    }
+    const combinedKeys = [...new Set([...hKeys, ...heKeys])];
+    const dirs: string[] = [];
+    for (const key of combinedKeys) {
+      const entry = seen.get(key);
+      if (entry !== undefined) {
+        dirs.push(entry.voice_dir);
+      }
+      seen.delete(key);
+    }
+    dirs.sort();
+    const canonicalDir = dirs[0] ?? "";
+    const mergedKey = `${canonicalDir}:${HERO_MERGED_VOICE_TOKEN}`;
+    if (!seen.has(mergedKey)) {
+      seen.set(mergedKey, {
+        voice_dir: canonicalDir,
+        voice_token: HERO_MERGED_VOICE_TOKEN,
+        key: mergedKey,
+        label: formatVoiceCueLabel({
+          voice_dir: canonicalDir,
+          voice_token: HERO_MERGED_VOICE_TOKEN,
+        }),
+      });
+    }
+  }
+  return [...seen.values()];
+}
+
 export function redactedTalkMatchesVoiceCue(
   talk: Pick<RedactedTalkView, "lines">,
   cue: Pick<RedactedVoiceCueView, "voice_dir" | "voice_token">,
 ): boolean {
+  const targetKey = voiceCueKey(cue);
   for (const line of talk.lines ?? []) {
-    for (const voice of line.voices ?? []) {
-      const [dir, token] = parseVoiceCueToken(voice.source_file);
-      if (dir === cue.voice_dir && token === cue.voice_token) {
+    for (const token of extractNodeVoiceCues(line.voices)) {
+      if (token.key === targetKey) {
         return true;
       }
     }
   }
   return false;
+}
+
+export function redactedTalkMatchesAnyVoiceCue(
+  talk: Pick<RedactedTalkView, "lines">,
+  selectedCueKeys: ReadonlySet<string>,
+): boolean {
+  if (selectedCueKeys.size === 0) {
+    return true;
+  }
+  for (const line of talk.lines ?? []) {
+    for (const token of extractNodeVoiceCues(line.voices)) {
+      if (selectedCueKeys.has(token.key)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function getRedactedTalkVoiceCues(
+  talk: Pick<RedactedTalkView, "lines">,
+): readonly RedactedTalkVoiceCueCount[] {
+  const counts = new Map<string, { token: VoiceCueToken; count: number }>();
+  for (const line of talk.lines ?? []) {
+    for (const token of extractNodeVoiceCues(line.voices)) {
+      const existing = counts.get(token.key);
+      if (existing !== undefined) {
+        existing.count += 1;
+      } else {
+        counts.set(token.key, { token, count: 1 });
+      }
+    }
+  }
+  return [...counts.values()]
+    .toSorted(
+      (a, b) =>
+        b.count - a.count ||
+        a.token.voice_dir.localeCompare(b.token.voice_dir) ||
+        a.token.voice_token.localeCompare(b.token.voice_token),
+    )
+    .map(({ token, count }) => ({ ...token, count }));
+}
+
+export function assignVoiceCueColors(
+  cues: readonly Pick<RedactedVoiceCueView, "voice_dir" | "voice_token">[],
+  selectedCueKeys: readonly string[],
+  hoveredCueKey: string | null = null,
+): ReadonlyMap<string, string> {
+  const colorMap = new Map<string, string>();
+  const topCount = Math.min(cues.length, SPEAKER_PALETTE.length);
+  for (let i = 0; i < topCount; i += 1) {
+    colorMap.set(voiceCueKey(cues[i]!), SPEAKER_PALETTE[i]!);
+  }
+  const activeColors = new Set<string>();
+  for (const key of selectedCueKeys) {
+    const existing = colorMap.get(key);
+    if (existing !== undefined) {
+      activeColors.add(existing);
+    }
+  }
+  let overflowIdx = 0;
+  const pickDynamicColor = (): string => {
+    for (let step = 0; step < SPEAKER_PALETTE.length; step += 1) {
+      const candidate = SPEAKER_PALETTE[(overflowIdx + step) % SPEAKER_PALETTE.length]!;
+      if (!activeColors.has(candidate)) {
+        overflowIdx = (overflowIdx + step + 1) % SPEAKER_PALETTE.length;
+        activeColors.add(candidate);
+        return candidate;
+      }
+    }
+    const fallback = SPEAKER_PALETTE[overflowIdx % SPEAKER_PALETTE.length]!;
+    overflowIdx = (overflowIdx + 1) % SPEAKER_PALETTE.length;
+    return fallback;
+  };
+  for (const key of selectedCueKeys) {
+    if (!colorMap.has(key)) {
+      colorMap.set(key, pickDynamicColor());
+    }
+  }
+  if (hoveredCueKey !== null && !colorMap.has(hoveredCueKey)) {
+    colorMap.set(hoveredCueKey, pickDynamicColor());
+  }
+  return colorMap;
+}
+
+export function resolveVoiceCueParam(
+  cues: readonly RedactedVoiceCueView[],
+  rawParam: string | null | undefined,
+): string | null {
+  if (!rawParam) {
+    return null;
+  }
+  const cleaned = rawParam.trim();
+  if (cleaned.length === 0) {
+    return null;
+  }
+  for (const cue of cues) {
+    if (formatVoiceCueLabel(cue) === cleaned || voiceCueKey(cue) === cleaned) {
+      return voiceCueKey(cue);
+    }
+  }
+  const lowered = cleaned.toLowerCase();
+  for (const cue of cues) {
+    if (
+      formatVoiceCueLabel(cue).toLowerCase() === lowered ||
+      voiceCueKey(cue).toLowerCase() === lowered
+    ) {
+      return voiceCueKey(cue);
+    }
+  }
+  return null;
+}
+
+export function flattenRedactedScript(
+  content: BoundedContent | null,
+  steps: readonly CoalescedSubquestStep[],
+): FlattenedRedactedScript {
+  const flatLines: FlatRedactedLine[] = [];
+  const cueLineIndices = new Map<string, number[]>();
+  const allTalkIds: number[] = [];
+
+  if (content === null) {
+    return { lines: [], cueLineIndices, allTalkIds };
+  }
+
+  const pushTalk = (
+    talk: RedactedTalkView,
+    subquestId: number | null,
+    subquestLabel: string | null,
+    isUnattached: boolean,
+  ): void => {
+    allTalkIds.push(talk.redacted_talk_id);
+    for (const line of talk.lines ?? []) {
+      const globalIndex = flatLines.length;
+      const cues = extractNodeVoiceCues(line.voices);
+      const cueKeys = cues.map((c) => c.key);
+      const primary = cues[0] ?? null;
+      flatLines.push({
+        globalIndex,
+        redactedTalkId: talk.redacted_talk_id,
+        lineSeqIdx: line.seq_idx,
+        nodeId: line.dialog_node_id,
+        domKey: `redacted-${talk.redacted_talk_id}-${line.dialog_node_id}-${line.seq_idx}`,
+        cueKeys,
+        primaryCueKey: primary?.key ?? null,
+        primaryCueLabel: primary?.label ?? null,
+        subquestId,
+        subquestLabel,
+        isUnattached,
+      });
+      for (const cue of cues) {
+        const list = cueLineIndices.get(cue.key);
+        if (list !== undefined) {
+          list.push(globalIndex);
+        } else {
+          cueLineIndices.set(cue.key, [globalIndex]);
+        }
+      }
+    }
+  };
+
+  if (content.content_kind === "quest") {
+    for (const step of steps) {
+      for (const talk of step.redactedTalks) {
+        pushTalk(talk, step.subquestId, step.label, false);
+      }
+    }
+    for (const talk of content.unattached_redacted_talks ?? []) {
+      pushTalk(talk, null, null, true);
+    }
+  } else {
+    for (const talk of content.redacted_talks ?? []) {
+      pushTalk(talk, null, null, false);
+    }
+  }
+
+  return { lines: flatLines, cueLineIndices, allTalkIds };
+}
+
+export function buildRedactedMinimapModel(
+  visibleLines: readonly FlatRedactedLine[],
+  cueColors: ReadonlyMap<string, string>,
+  selectedCueKeys: ReadonlySet<string>,
+  hoveredCueKey: string | null,
+): MinimapModel {
+  const total = visibleLines.length;
+  if (total === 0) {
+    return {
+      totalVisibleLines: 0,
+      bands: [],
+      changeTicks: [],
+      dividers: [],
+      unattachedStartFrac: null,
+    };
+  }
+
+  const focusCues = new Set<string>(selectedCueKeys);
+  if (hoveredCueKey !== null) {
+    focusCues.add(hoveredCueKey);
+  }
+  const hasFocus = focusCues.size > 0;
+
+  const slotCount = Math.min(total, 140);
+  const rawBands: MinimapBand[] = [];
+  for (let slot = 0; slot < slotCount; slot += 1) {
+    const startIdx = Math.floor((slot / slotCount) * total);
+    const endIdx = Math.max(startIdx + 1, Math.floor(((slot + 1) / slotCount) * total));
+    const cueCounts = new Map<string, number>();
+    const cueLabels = new Map<string, string>();
+    let focusedCue: string | null = null;
+    let focusedBest = 0;
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const line = visibleLines[i]!;
+      for (const cueKey of line.cueKeys) {
+        const nextCount = (cueCounts.get(cueKey) ?? 0) + 1;
+        cueCounts.set(cueKey, nextCount);
+        if (line.primaryCueKey === cueKey && line.primaryCueLabel !== null) {
+          cueLabels.set(cueKey, line.primaryCueLabel);
+        }
+        if (hasFocus && focusCues.has(cueKey) && nextCount > focusedBest) {
+          focusedBest = nextCount;
+          focusedCue = cueKey;
+        }
+      }
+    }
+
+    let chosenCue: string | null = focusedCue;
+    if (chosenCue === null && !hasFocus) {
+      let bestCount = 0;
+      for (const [key, cnt] of cueCounts) {
+        if (cnt > bestCount) {
+          bestCount = cnt;
+          chosenCue = key;
+        }
+      }
+    }
+
+    const isMuted = hasFocus && chosenCue === null;
+    const assignedColor = chosenCue !== null ? (cueColors.get(chosenCue) ?? null) : null;
+    const color =
+      chosenCue === null
+        ? NEUTRAL_MINIMAP_BAND_COLOR
+        : assignedColor !== null
+          ? assignedColor
+          : hasFocus
+            ? "var(--primary)"
+            : NEUTRAL_MINIMAP_BAND_COLOR;
+    const label = chosenCue !== null ? (cueLabels.get(chosenCue) ?? chosenCue) : null;
+    const startFrac = slot / slotCount;
+    const endFrac = (slot + 1) / slotCount;
+
+    const prev = rawBands.at(-1);
+    if (prev && prev.color === color && prev.isMuted === isMuted && prev.speakerName === label) {
+      rawBands[rawBands.length - 1] = { ...prev, endFrac };
+    } else {
+      rawBands.push({ startFrac, endFrac, color, isMuted, speakerName: label });
+    }
+  }
+
+  const dividers: MinimapDivider[] = [];
+  let prevSubquestId: number | null = null;
+  let firstUnattachedIdx: number | null = null;
+  for (let i = 0; i < total; i += 1) {
+    const item = visibleLines[i]!;
+    if (firstUnattachedIdx === null && item.isUnattached) {
+      firstUnattachedIdx = i;
+    }
+    if (item.subquestId !== null && item.subquestId !== prevSubquestId) {
+      if (i > 0) {
+        dividers.push({
+          posFrac: i / total,
+          label: item.subquestLabel ?? `#${item.subquestId}`,
+          subquestId: item.subquestId,
+        });
+      }
+      prevSubquestId = item.subquestId;
+    }
+  }
+
+  return {
+    totalVisibleLines: total,
+    bands: rawBands,
+    changeTicks: [],
+    dividers,
+    unattachedStartFrac: firstUnattachedIdx !== null ? firstUnattachedIdx / total : null,
+  };
 }
 
 export function formatVoiceCueLabel(
@@ -1244,6 +1663,93 @@ export function getRedactedMetadataCast(
     visible: names.slice(0, limit),
     overflowCount: Math.max(0, names.length - limit),
   };
+}
+
+export interface MergedChangelogSpeakerChip {
+  readonly name: string;
+  readonly addedCount: number;
+  readonly modifiedCount: number;
+  readonly isMetadataFallback: boolean;
+}
+
+export function mergeEntrySpeakerChips(
+  entry: Pick<DialogueChangelogEntry, "added_speakers" | "modified_speakers">,
+): readonly MergedChangelogSpeakerChip[] {
+  const byName = new Map<
+    string,
+    { addedCount: number; modifiedCount: number; isMetadataFallback: boolean }
+  >();
+  for (const sp of entry.added_speakers ?? []) {
+    const existing = byName.get(sp.name);
+    if (existing !== undefined) {
+      existing.addedCount += sp.line_count;
+      existing.isMetadataFallback = existing.isMetadataFallback && Boolean(sp.is_metadata_fallback);
+    } else {
+      byName.set(sp.name, {
+        addedCount: sp.line_count,
+        modifiedCount: 0,
+        isMetadataFallback: Boolean(sp.is_metadata_fallback),
+      });
+    }
+  }
+  for (const sp of entry.modified_speakers ?? []) {
+    const existing = byName.get(sp.name);
+    if (existing !== undefined) {
+      existing.modifiedCount += sp.line_count;
+      if (sp.line_count > 0) {
+        existing.isMetadataFallback = false;
+      }
+    } else {
+      byName.set(sp.name, {
+        addedCount: 0,
+        modifiedCount: sp.line_count,
+        isMetadataFallback: Boolean(sp.is_metadata_fallback),
+      });
+    }
+  }
+  const chips: MergedChangelogSpeakerChip[] = [];
+  for (const [name, counts] of byName) {
+    const hasReadable = counts.addedCount > 0 || counts.modifiedCount > 0;
+    chips.push({
+      name,
+      addedCount: counts.addedCount,
+      modifiedCount: counts.modifiedCount,
+      isMetadataFallback: !hasReadable && counts.isMetadataFallback,
+    });
+  }
+  chips.sort((a, b) => {
+    if (a.isMetadataFallback !== b.isMetadataFallback) {
+      return a.isMetadataFallback ? 1 : -1;
+    }
+    const totalDiff = b.addedCount + b.modifiedCount - (a.addedCount + a.modifiedCount);
+    if (totalDiff !== 0) {
+      return totalDiff;
+    }
+    if (b.addedCount !== a.addedCount) {
+      return b.addedCount - a.addedCount;
+    }
+    if (a.name < b.name) {
+      return -1;
+    }
+    if (a.name > b.name) {
+      return 1;
+    }
+    return 0;
+  });
+  return chips;
+}
+
+export function resolvePoolSpeakerChangelogFilter(
+  addedCount: number,
+  modifiedCount: number,
+): "added" | "modified" | "all" {
+  if (addedCount > 0 && modifiedCount === 0) {
+    return "added";
+  }
+  if (modifiedCount > 0 && addedCount === 0) {
+    return "modified";
+  }
+  return "all";
 }
 
 export function scrollElementIntoViewAsync(

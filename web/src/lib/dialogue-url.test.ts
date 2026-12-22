@@ -9,6 +9,7 @@ import {
   buildDialogueConversationUrl,
   buildDialogueIndexUrl,
   buildDialogueRefUrl,
+  buildDialogueSeriesUrl,
   buildDialogueTagUrl,
   buildDuplicateNodeRefKeys,
   encodePathSegment,
@@ -205,6 +206,23 @@ describe("dialogue-url", () => {
     expect(buildDialogueChapterUrl(10280, "EN", "BETA")).toBe(
       "/dialogue/chapters/10280?channel=BETA&locale=EN",
     );
+    expect(buildDialogueSeriesUrl(77259, "CHS", "REL")).toBe("/dialogue/series/77259");
+    expect(buildDialogueSeriesUrl(40258, "EN", "BETA")).toBe(
+      "/dialogue/series/40258?channel=BETA&locale=EN",
+    );
+    expect(buildDialogueIndexUrl({ tab: "quests", quests_view: "series" })).toBe(
+      "/dialogue?tab=quests&view=series",
+    );
+    expect(
+      buildDialogueIndexUrl({ tab: "quests", quests_view: "series", page: 2, limit: 25 }),
+    ).toBe("/dialogue?tab=quests&view=series");
+    expect(
+      buildDialogueIndexUrl({ tab: "quests", quests_view: "quests", page: 2, limit: 25 }),
+    ).toBe("/dialogue?tab=quests&page=2&limit=25");
+    expect(buildDialogueIndexUrl({ tab: "quests", quests_view: "quests" })).toBe(
+      "/dialogue?tab=quests",
+    );
+    expect(buildDialogueIndexUrl({ tab: "chapters", quests_view: "series" })).toBe("/dialogue");
     expect(buildDialogueActivityUrl(2022, "CHS", "BETA")).toBe(
       "/dialogue/activities/2022?channel=BETA",
     );
@@ -215,6 +233,12 @@ describe("dialogue-url", () => {
     expect(buildDialogueCollectionUrl("quest:77017", { changes: true, speaker: "派蒙" })).toBe(
       "/dialogue/collections/quest:77017?changes=1&speaker=%E6%B4%BE%E8%92%99",
     );
+    expect(
+      buildDialogueCollectionUrl("quest:40260", {
+        channel: "BETA",
+        cue: "VO_hero/heroine",
+      }),
+    ).toBe("/dialogue/collections/quest:40260?channel=BETA&cue=VO_hero%2Fheroine");
     expect(
       buildDialogueCollectionUrl("quest:77017", {
         channel: "BETA",
@@ -276,6 +300,13 @@ describe("dialogue-url", () => {
         quest_tag: "MAINQUEST_TAG_SNEZ_QUEEN",
       }),
     ).toBe("/changelog/dialogue?channel=BETA&kind=quest&tag=MAINQUEST_TAG_SNEZ_QUEEN");
+    expect(
+      buildDialogueChangelogUrl({
+        channel: "BETA",
+        view: "redacted_voice",
+        quest_family: "EQ",
+      }),
+    ).toBe("/changelog/dialogue?channel=BETA&view=redacted_voice&family=EQ");
   });
 
   it("matches inclusive changed and subset new directory change filters", () => {

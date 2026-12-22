@@ -31,6 +31,8 @@ from homodgcat.query.models import (
     ActivityResponse,
     ActivitySummary,
     BoundedCollectionContent,
+    ChangelogRedactedVoiceCollection,
+    ChangelogRedactedVoiceCue,
     ChangelogSpeakerBreakdown,
     ChangelogSpeakerCollection,
     ChapterResponse,
@@ -59,6 +61,8 @@ from homodgcat.query.models import (
     PoolWindowResponse,
     QueryOperator,
     QuestListPage,
+    QuestSeriesResponse,
+    QuestSeriesSummary,
     QuestTagResponse,
     QuestTagSummary,
     RedactedTalksPageResponse,
@@ -84,7 +88,8 @@ type DialogueTab = Literal[
     "pools",
 ]
 type DialogueModeSub = Literal["homeworld", "gcg", "role_combat"]
-type DialogueChangelogSubView = Literal["collections", "speakers"]
+type DialogueQuestsView = Literal["quests", "series"]
+type DialogueChangelogSubView = Literal["collections", "speakers", "redacted_voice"]
 type DialogueCollectionView = Literal["conversations", "redacted"]
 type ExcelViewMode = Literal["records", "json"]
 type NotFoundReason = Literal[
@@ -93,6 +98,7 @@ type NotFoundReason = Literal[
     "excel_file",
     "excel_diff",
     "dialogue_chapter",
+    "dialogue_series",
     "dialogue_activity",
     "dialogue_tag",
     "dialogue_collection",
@@ -428,6 +434,10 @@ class ChangelogPageProps(msgspec.Struct, frozen=True, kw_only=True):
     dialogue_state: DialogueChangelogQueryState | None = None
     dialogue_changelog: DialogueChangelogResponse | None = None
     dialogue_added_speakers: list[ChangelogSpeakerBreakdown] = msgspec.field(default_factory=list)
+    dialogue_redacted_voice_cues: list[ChangelogRedactedVoiceCue] = msgspec.field(
+        default_factory=list
+    )
+    dialogue_has_redacted_voice_cues: bool = False
     dialogue_quest_tags: list[QuestTagSummary] = msgspec.field(default_factory=list)
     excel_state: ExcelChangelogQueryState | None = None
     excel_changelog: ExcelChangelogResponse | None = None
@@ -437,6 +447,7 @@ class DialogueIndexQueryState(msgspec.Struct, frozen=True, kw_only=True, gc=Fals
     channel: Channel
     tab: DialogueTab
     sub: DialogueModeSub | None = None
+    quests_view: DialogueQuestsView = "quests"
     locale: Locale
     quest_family: QuestFamily | None
     chapter_style: str | None
@@ -457,6 +468,7 @@ class DialogueIndexPageProps(msgspec.Struct, frozen=True, kw_only=True):
     quest_tags: list[QuestTagSummary]
     chapters: list[ChapterSummary]
     quests_page: QuestListPage | None
+    quest_series: list[QuestSeriesSummary] = msgspec.field(default_factory=list)
     activities: list[ActivitySummary]
     anecdotes: list[CollectionSummary]
     collections: list[CollectionSummary] = msgspec.field(default_factory=list)
@@ -471,6 +483,15 @@ class DialogueChapterPageProps(msgspec.Struct, frozen=True, kw_only=True):
     channel: Channel
     locale: Locale
     chapter: ChapterResponse
+
+
+class DialogueSeriesPageProps(msgspec.Struct, frozen=True, kw_only=True):
+    bundle: BundleInfo
+    supported_locales: list[Locale]
+    versions: list[VersionOption]
+    channel: Channel
+    locale: Locale
+    series: QuestSeriesResponse
 
 
 class DialogueActivityPageProps(msgspec.Struct, frozen=True, kw_only=True):
@@ -499,6 +520,7 @@ class DialogueCollectionQueryState(msgspec.Struct, frozen=True, kw_only=True, gc
     view: DialogueCollectionView = "conversations"
     changes: bool
     speaker: str | None
+    cue: str | None = None
     conv: str | None
     node: int | None
     radius: int
@@ -541,6 +563,14 @@ class ChangelogSpeakerCollectionsResponse(msgspec.Struct, frozen=True, kw_only=T
     channel: Channel
     locale: Locale
     items: list[ChangelogSpeakerCollection]
+
+
+class ChangelogRedactedVoiceCollectionsResponse(msgspec.Struct, frozen=True, kw_only=True):
+    voice_dir: str
+    voice_token: str
+    channel: Channel
+    locale: Locale
+    items: list[ChangelogRedactedVoiceCollection]
 
 
 class SpeakerAutocompleteResponse(msgspec.Struct, frozen=True, kw_only=True):
@@ -703,6 +733,7 @@ WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     ArchiveStats,
     BundleInfo,
     ChangelogPageProps,
+    ChangelogRedactedVoiceCollectionsResponse,
     ChangelogSpeakerCollectionsResponse,
     CollectionAutocompleteResponse,
     CollectionListPage,
@@ -716,6 +747,7 @@ WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     DialogueConversationPageProps,
     DialogueIndexPageProps,
     DialogueIndexQueryState,
+    DialogueSeriesPageProps,
     DialogueTagPageProps,
     DocKeysResponse,
     ExcelChangelogQueryState,

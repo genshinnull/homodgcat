@@ -635,6 +635,10 @@
         "activity": {
           "en": "Event",
           "zh-Hans": "活动"
+        },
+        "series": {
+          "en": "Quest Series",
+          "zh-Hans": "任务系列"
         }
       },
       "speakerLines": {
@@ -973,6 +977,10 @@
         "en": "New Lines Leaderboard",
         "zh-Hans": "新增台词排行"
       },
+      "viewRedactedVoice": {
+        "en": "Redacted Voice",
+        "zh-Hans": "隐藏语音排行"
+      },
       "allKinds": {
         "en": "All kinds",
         "zh-Hans": "全部类型"
@@ -1053,6 +1061,10 @@
         "en": "{count} redacted",
         "zh-Hans": "{count} 句隐藏"
       },
+      "redactedVoicedShort": {
+        "en": "{count} voiced",
+        "zh-Hans": "{count} 句有配音"
+      },
       "chapterQuestsSummary": {
         "en": "{quests} quests · +{added} new",
         "zh-Hans": "{quests} 个任务 · +{added} 新增"
@@ -1068,6 +1080,10 @@
       "moreSpeakers": {
         "en": "+{count} more",
         "zh-Hans": "+{count} 位"
+      },
+      "moreVoiceCues": {
+        "en": "+{count} more",
+        "zh-Hans": "+{count} 项"
       },
       "lessSpeakers": {
         "en": "Show fewer",
@@ -1120,6 +1136,50 @@
       "openSpeakerInCollection": {
         "en": "Spotlight in reader",
         "zh-Hans": "在剧本中定位"
+      },
+      "openSpeakerChangesInCollection": {
+        "en": "Spotlight changes",
+        "zh-Hans": "在改动中定位"
+      },
+      "openSpeakerInTextChangelog": {
+        "en": "Text changelog",
+        "zh-Hans": "查看文本改动"
+      },
+      "redactedVoiceFilterPlaceholder": {
+        "en": "Filter voice cues by directory or token...",
+        "zh-Hans": "按语音目录或代号筛选线索…"
+      },
+      "redactedVoiceRankSummary": {
+        "en": "{shown} / {total} voice cues",
+        "zh-Hans": "显示 {shown} / {total} 个语音线索"
+      },
+      "emptyRedactedVoice": {
+        "en": "No redacted voice cues match these filters.",
+        "zh-Hans": "当前筛选条件下没有隐藏对话语音线索。"
+      },
+      "redactedVoiceCollectionsCount": {
+        "en": "{count} collections",
+        "zh-Hans": "{count} 个合集"
+      },
+      "expandRedactedVoiceCollections": {
+        "en": "Show matching collections",
+        "zh-Hans": "展开关联合集明细"
+      },
+      "collapseRedactedVoiceCollections": {
+        "en": "Hide matching collections",
+        "zh-Hans": "收起关联合集明细"
+      },
+      "redactedVoiceCollectionsHeading": {
+        "en": "Matching redacted collections",
+        "zh-Hans": "关联隐藏对话合集"
+      },
+      "openCueInCollection": {
+        "en": "Spotlight cue",
+        "zh-Hans": "在剧本中定位"
+      },
+      "redactedVoiceNote": {
+        "en": "Raw audio-file tokens from BETA voice metadata. Gendered Traveler lines (VO_hero + VO_heroine on the same node) are merged as VO_hero/heroine.",
+        "zh-Hans": "来自测试服音频元数据的原始路径线索；同节点的空/荧双性别台词已合并为 VO_hero/heroine。"
       }
     }
   },
@@ -1137,12 +1197,12 @@
       "zh-Hans": "面包屑导航"
     },
     "omniboxLabel": {
-      "en": "Quick jump to chapter, quest, event, mode, NPC, or speaker",
-      "zh-Hans": "快速跳转至章节、任务、活动、常驻玩法、NPC 或角色"
+      "en": "Quick jump to chapter, series, quest, event, mode, NPC, or speaker",
+      "zh-Hans": "快速跳转至章节、系列、任务、活动、常驻玩法、NPC 或角色"
     },
     "omniboxPlaceholder": {
-      "en": "Jump to chapter, quest, event, mode, NPC, or speaker...",
-      "zh-Hans": "快速跳转章节、任务、活动、常驻玩法、NPC 或角色…"
+      "en": "Jump to chapter, series, quest, event, mode, NPC, or speaker...",
+      "zh-Hans": "快速跳转章节、系列、任务、活动、常驻玩法、NPC 或角色…"
     },
     "omniboxShortPlaceholder": {
       "en": "Quick jump to any item or speaker...",
@@ -1464,8 +1524,32 @@
         "zh-Hans": "全部地区与篇章"
       },
       "filterChaptersPlaceholder": {
-        "en": "Filter chapters by title, number, or ID...",
-        "zh-Hans": "按章节名、编号或 ID 筛选…"
+        "en": "Filter chapters by title, quest name, number, or ID...",
+        "zh-Hans": "按章节名、任务名、编号或 ID 筛选…"
+      },
+      "questsViewAriaLabel": {
+        "en": "Quest browsing mode",
+        "zh-Hans": "任务浏览方式"
+      },
+      "questsViewAll": {
+        "en": "All Quests",
+        "zh-Hans": "全部任务"
+      },
+      "questsViewSeries": {
+        "en": "By Series",
+        "zh-Hans": "按系列浏览"
+      },
+      "filterSeriesPlaceholder": {
+        "en": "Filter quest series by title, quest name, or series:ID...",
+        "zh-Hans": "按系列名、任务名或 series:ID 筛选…"
+      },
+      "chaptersCount": {
+        "en": "{count} chapters",
+        "zh-Hans": "{count} 个章节"
+      },
+      "untitledSeries": {
+        "en": "Series {id}",
+        "zh-Hans": "系列 {id}"
       },
       "filterQuestsPlaceholder": {
         "en": "Filter quests by title, chapter, or quest:ID...",
@@ -1616,6 +1700,48 @@
       "searchInChapter": {
         "en": "Search in chapter",
         "zh-Hans": "在本章中搜索文本"
+      },
+      "siblingChaptersGroup": {
+        "en": "Chapter Group",
+        "zh-Hans": "同组章节"
+      },
+      "siblingChaptersSeries": {
+        "en": "Chapters in This Series",
+        "zh-Hans": "同系列章节"
+      },
+      "prevChapter": {
+        "en": "Previous chapter",
+        "zh-Hans": "上一章节"
+      },
+      "nextChapter": {
+        "en": "Next chapter",
+        "zh-Hans": "下一章节"
+      },
+      "voiceCuesSection": {
+        "en": "Voice Cues ({count})",
+        "zh-Hans": "语音线索（{count}）"
+      },
+      "metadataCastSection": {
+        "en": "Talk Metadata Cast ({count})",
+        "zh-Hans": "对话配置角色（仅元数据 · {count}）"
+      }
+    },
+    "seriesPage": {
+      "breadcrumbSeries": {
+        "en": "Quest Series",
+        "zh-Hans": "任务系列"
+      },
+      "questsSection": {
+        "en": "Quests in This Series ({count})",
+        "zh-Hans": "本系列全部任务（{count}）"
+      },
+      "unchapteredBadge": {
+        "en": "Unchaptered",
+        "zh-Hans": "无章节"
+      },
+      "openSeries": {
+        "en": "View series",
+        "zh-Hans": "查看所属系列"
       }
     },
     "activityPage": {
@@ -1671,6 +1797,14 @@
         "en": "Next quest",
         "zh-Hans": "下一任务"
       },
+      "prevSeriesQuest": {
+        "en": "Prev in series",
+        "zh-Hans": "系列上一任务"
+      },
+      "nextSeriesQuest": {
+        "en": "Next in series",
+        "zh-Hans": "系列下一任务"
+      },
       "navPanelAriaLabel": {
         "en": "Cast & Outline",
         "zh-Hans": "角色与目录"
@@ -1678,6 +1812,10 @@
       "navPanelOpen": {
         "en": "Cast & Outline ({count})",
         "zh-Hans": "角色与目录（{count}）"
+      },
+      "navPanelOpenVoiceCues": {
+        "en": "Voice Cues & Outline ({count})",
+        "zh-Hans": "语音与目录（{count}）"
       },
       "navPanelClose": {
         "en": "Collapse panel",
@@ -1687,6 +1825,10 @@
         "en": "All Speakers ({count})",
         "zh-Hans": "全部角色（{count}）"
       },
+      "navTabVoiceCues": {
+        "en": "Voice Cues ({count})",
+        "zh-Hans": "语音线索（{count}）"
+      },
       "navTabOutline": {
         "en": "Steps",
         "zh-Hans": "步骤目录"
@@ -1694,6 +1836,10 @@
       "filterSpeakersPlaceholder": {
         "en": "Filter speakers...",
         "zh-Hans": "筛选角色…"
+      },
+      "filterVoiceCuesPlaceholder": {
+        "en": "Filter voice cues...",
+        "zh-Hans": "筛选语音线索…"
       },
       "clearSpeakerSelection": {
         "en": "Clear selection ({count})",
@@ -1703,9 +1849,21 @@
         "en": "{count} selected · {lines} lines",
         "zh-Hans": "已选 {count} 位 · {lines} 句"
       },
+      "selectedVoiceCuesCount": {
+        "en": "{count} selected · {lines} lines",
+        "zh-Hans": "已选 {count} 项 · {lines} 句"
+      },
       "filterMatchingConvs": {
         "en": "Only matching conversations",
         "zh-Hans": "仅看相关对话段"
+      },
+      "metadataFallbackSection": {
+        "en": "Talk Metadata Cast (Metadata Only)",
+        "zh-Hans": "对话配置角色（仅元数据）"
+      },
+      "unvoicedLineLabel": {
+        "en": "Unvoiced",
+        "zh-Hans": "无配音"
       },
       "prevMatch": {
         "en": "Previous",
@@ -2064,6 +2222,14 @@
       "voicedRatio": {
         "en": "{voiced} / {total} voiced",
         "zh-Hans": "{voiced} / {total} 句有配音"
+      },
+      "voicedSummaryBadge": {
+        "en": "{count} voiced",
+        "zh-Hans": "{count} 句有配音"
+      },
+      "openTalksCount": {
+        "en": "{open} / {total} open",
+        "zh-Hans": "已展开 {open} / {total} 段"
       },
       "linePlaceholder": {
         "en": "[Redacted in BETA]",
@@ -2799,6 +2965,10 @@
         "en": "Chapter not found",
         "zh-Hans": "未找到该章节"
       },
+      "dialogue_series": {
+        "en": "Quest series not found",
+        "zh-Hans": "未找到该任务系列"
+      },
       "dialogue_activity": {
         "en": "Event not found",
         "zh-Hans": "未找到该活动"
@@ -2860,6 +3030,14 @@
       "dialogue_chapterGeneric": {
         "en": "The requested chapter was not found in {channel} dialogue data.",
         "zh-Hans": "在{channel} 对话数据中未找到请求的章节。"
+      },
+      "dialogue_series": {
+        "en": "Quest series #{id} was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到任务系列 #{id}。"
+      },
+      "dialogue_seriesGeneric": {
+        "en": "The requested quest series was not found in {channel} dialogue data.",
+        "zh-Hans": "在{channel} 对话数据中未找到请求的任务系列。"
       },
       "dialogue_activity": {
         "en": "Event #{id} was not found in {channel} dialogue data.",

@@ -841,11 +841,7 @@ def _build_redacted_voice_cues(
         for node_key in sorted(redacted_nodes_by_collection[collection_id]):
             if not (refs := voice_refs_by_key.get(node_key)):
                 continue
-            per_node: dict[tuple[str, str], str] = {}
-            for ref in refs:
-                token_key = dv.parse_voice_cue_token(ref.source_file)
-                if token_key not in per_node or ref.source_file < per_node[token_key]:
-                    per_node[token_key] = ref.source_file
+            per_node = dv.extract_node_voice_cues([ref.source_file for ref in refs])
             for token_key, sample_file in per_node.items():
                 counts[token_key] += 1
                 if token_key not in samples or sample_file < samples[token_key]:

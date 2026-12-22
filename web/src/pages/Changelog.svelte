@@ -40,6 +40,8 @@
     dialogue_state = null,
     dialogue_changelog = null,
     dialogue_added_speakers = [],
+    dialogue_redacted_voice_cues = [],
+    dialogue_has_redacted_voice_cues = false,
     dialogue_quest_tags = [],
     excel_state = null,
     excel_changelog = null,
@@ -165,7 +167,11 @@
       return;
     }
     if (dialogue_state !== null) {
-      router.get(buildDialogueChangelogUrl({ ...dialogue_state, channel: next }));
+      const nextView =
+        next === "REL" && dialogue_state.view === "redacted_voice"
+          ? "collections"
+          : dialogue_state.view;
+      router.get(buildDialogueChangelogUrl({ ...dialogue_state, channel: next, view: nextView }));
       return;
     }
     router.get(
@@ -318,6 +324,8 @@
         state={dialogue_state}
         changelog={dialogue_changelog}
         addedSpeakers={dialogue_added_speakers ?? []}
+        redactedVoiceCues={dialogue_redacted_voice_cues ?? []}
+        hasRedactedVoiceCues={Boolean(dialogue_has_redacted_voice_cues)}
         questTags={dialogue_quest_tags ?? []}
       />
     {:else}

@@ -1212,16 +1212,10 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
         assert anec_detail.redacted_voiced_line_count == 2
         assert anec_detail.redacted_voice_cues == [
             RedactedVoiceCueView(
-                voice_dir="VO_hero",
-                voice_token="hero",
+                voice_dir="VO_hero/heroine",
+                voice_token="hero/heroine",
                 voiced_line_count=1,
                 sample_file=r"VO_EQ\VO_hero\vo_EQ110_1_hero_01.wem",
-            ),
-            RedactedVoiceCueView(
-                voice_dir="VO_heroine",
-                voice_token="heroine",
-                voiced_line_count=1,
-                sample_file=r"VO_EQ\VO_heroine\vo_EQ110_1_heroine_01.wem",
             ),
             RedactedVoiceCueView(
                 voice_dir="VO_kinich",

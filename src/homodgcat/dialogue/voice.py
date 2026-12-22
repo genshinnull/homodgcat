@@ -19,6 +19,8 @@ VOICE_GENDER_ANY: Final[int] = 0
 VOICE_GENDER_FEMALE: Final[int] = 1
 VOICE_GENDER_MALE: Final[int] = 2
 VOICE_LUT_PATH: Final[str] = "BinOutput/Voice/Lut/Lut.json"
+HERO_MERGED_VOICE_DIR: Final[str] = "VO_hero/heroine"
+HERO_MERGED_VOICE_TOKEN: Final[str] = "hero/heroine"
 
 _TRIGGER_TO_NS: Final[dict[str, int]] = {
     "Dialog": VOICE_NS_DIALOG,
@@ -538,3 +540,45 @@ def parse_voice_cue_token(source_file: str) -> tuple[str, str]:
     if parent_lower.startswith("vo_") and len(parent) > 3:
         return (parent, parent[3:])
     return (parent, _extract_stem_token(stem))
+
+
+def extract_node_voice_cues(source_files: Sequence[str]) -> dict[tuple[str, str], str]:
+    per_node: dict[tuple[str, str], str] = {}
+    hero_keys: list[tuple[str, str]] = []
+    heroine_keys: list[tuple[str, str]] = []
+    dir_hero_keys: dict[str, list[tuple[str, str]]] = {}
+    dir_heroine_keys: dict[str, list[tuple[str, str]]] = {}
+    for source_file in source_files:
+        token_key = parse_voice_cue_token(source_file)
+        if token_key not in per_node or source_file < per_node[token_key]:
+            per_node[token_key] = source_file
+        dir_lower = token_key[0].lower()
+        tok_lower = token_key[1].lower()
+        if dir_lower == "vo_hero" and tok_lower == "hero":
+            hero_keys.append(token_key)
+        elif dir_lower == "vo_heroine" and tok_lower == "heroine":
+            heroine_keys.append(token_key)
+        elif tok_lower == "hero":
+            dir_hero_keys.setdefault(dir_lower, []).append(token_key)
+        elif tok_lower == "heroine":
+            dir_heroine_keys.setdefault(dir_lower, []).append(token_key)
+    if hero_keys and heroine_keys:
+        merged_sample = min(per_node[k] for k in (*hero_keys, *heroine_keys))
+        for key in set(hero_keys) | set(heroine_keys):
+            per_node.pop(key, None)
+        merged_key = (HERO_MERGED_VOICE_DIR, HERO_MERGED_VOICE_TOKEN)
+        if merged_key not in per_node or merged_sample < per_node[merged_key]:
+            per_node[merged_key] = merged_sample
+    for dir_lower, h_keys in dir_hero_keys.items():
+        he_keys = dir_heroine_keys.get(dir_lower)
+        if not he_keys:
+            continue
+        combined = set(h_keys) | set(he_keys)
+        merged_sample = min(per_node[k] for k in combined)
+        canonical_dir = min(k[0] for k in combined)
+        for key in combined:
+            per_node.pop(key, None)
+        merged_key = (canonical_dir, HERO_MERGED_VOICE_TOKEN)
+        if merged_key not in per_node or merged_sample < per_node[merged_key]:
+            per_node[merged_key] = merged_sample
+    return per_node

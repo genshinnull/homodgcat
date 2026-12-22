@@ -9,26 +9,36 @@ import type {
 } from "@/generated/types";
 import {
   assignSpeakerColors,
+  assignVoiceCueColors,
   buildMinimapModel,
+  buildRedactedMinimapModel,
   buildSpeakerSparklines,
   coalesceQuestSubquests,
   computeSpeakerVoicedBarPercents,
+  extractNodeVoiceCues,
   findNarratorDividerNodeIds,
   flattenBoundedScript,
+  flattenRedactedScript,
   formatVoiceCueLabel,
   getRedactedMetadataCast,
+  getRedactedTalkVoiceCues,
   groupChangelogEntries,
   groupConversationLines,
   hasConversationMetaStrip,
   matchesSpeakerQuery,
+  mergeEntrySpeakerChips,
   NEUTRAL_MINIMAP_BAND_COLOR,
   orderVoiceRefs,
   parseVoiceCueToken,
   prepareConversationLines,
+  redactedTalkMatchesAnyVoiceCue,
   redactedTalkMatchesVoiceCue,
+  resolvePoolSpeakerChangelogFilter,
+  resolveVoiceCueParam,
   shouldAutoExpandRedactedTalk,
   shouldInitiallyExpandRedactedTalk,
   splitVoicePath,
+  voiceCueKey,
 } from "@/lib/dialogue-script.ts";
 
 function makeLine(overrides: Partial<DialogueLineView>): DialogueLineView {
@@ -1363,5 +1373,216 @@ describe("dialogue-script", () => {
       visible: ["迪奥娜", "班尼特", "菲谢尔", "米卡", "莉奈娅"],
       overflowCount: 2,
     });
+  });
+
+  it("merges same-node Traveler hero/heroine cues while preserving solo cues and building redacted minimap", () => {
+    const merged = extractNodeVoiceCues([
+      { source_file: "VO_AQ\\VO_hero\\vo_AQ001_1_hero_01.wem", gender: 2 },
+      { source_file: "VO_AQ\\VO_heroine\\vo_AQ001_1_heroine_01.wem", gender: 1 },
+    ]);
+    expect(merged).toEqual([
+      {
+        voice_dir: "VO_hero/heroine",
+        voice_token: "hero/heroine",
+        key: "VO_hero/heroine:hero/heroine",
+        label: "VO_hero/heroine",
+      },
+    ]);
+    expect(formatVoiceCueLabel({ voice_dir: "VO_hero/heroine", voice_token: "hero/heroine" })).toBe(
+      "VO_hero/heroine",
+    );
+
+    const soloHero = extractNodeVoiceCues([
+      { source_file: "VO_AQ\\VO_hero\\vo_AQ001_2_hero_01.wem", gender: 2 },
+    ]);
+    expect(soloHero.map((c) => c.label)).toEqual(["VO_hero"]);
+
+    const soloHeroine = extractNodeVoiceCues([
+      { source_file: "VO_AQ\\VO_heroine\\vo_AQ001_2_heroine_01.wem", gender: 1 },
+    ]);
+    expect(soloHeroine.map((c) => c.label)).toEqual(["VO_heroine"]);
+
+    const csPaired = extractNodeVoiceCues([
+      { source_file: "VO_AQ\\VO_CS\\vo_AQ001_heroine_modal_01.wem", gender: 1 },
+      { source_file: "VO_AQ\\VO_CS\\vo_AQ001_hero_modal_01.wem", gender: 2 },
+    ]);
+    expect(csPaired).toEqual([
+      {
+        voice_dir: "VO_CS",
+        voice_token: "hero/heroine",
+        key: "VO_CS:hero/heroine",
+        label: "VO_CS/hero/heroine",
+      },
+    ]);
+
+    const soloCsHero = extractNodeVoiceCues([
+      { source_file: "VO_AQ\\VO_CS\\vo_AQ001_hero_modal_01.wem", gender: 2 },
+    ]);
+    expect(soloCsHero.map((c) => c.label)).toEqual(["VO_CS/hero"]);
+
+    const talk = {
+      redacted_talk_id: 10,
+      collection_id: "quest:40260",
+      source_kind: "talk" as const,
+      line_count: 3,
+      voiced_line_count: 2,
+      lines: [
+        {
+          seq_idx: 0,
+          source_ns: 0,
+          dialog_node_id: 1001,
+          text_key: "1001",
+          voices: [
+            { source_file: "VO_EQ\\VO_hero\\vo_EQ001_hero_01.wem", gender: 2 },
+            { source_file: "VO_EQ\\VO_heroine\\vo_EQ001_heroine_01.wem", gender: 1 },
+          ],
+        },
+        {
+          seq_idx: 1,
+          source_ns: 0,
+          dialog_node_id: 1002,
+          text_key: "1002",
+          voices: [{ source_file: "VO_EQ\\VO_paimon\\vo_EQ001_paimon_01.wem", gender: 0 }],
+        },
+        {
+          seq_idx: 2,
+          source_ns: 0,
+          dialog_node_id: 1003,
+          text_key: "1003",
+          voices: [],
+        },
+      ],
+    };
+
+    expect(
+      redactedTalkMatchesVoiceCue(talk, {
+        voice_dir: "VO_hero/heroine",
+        voice_token: "hero/heroine",
+      }),
+    ).toBe(true);
+    expect(redactedTalkMatchesVoiceCue(talk, { voice_dir: "VO_hero", voice_token: "hero" })).toBe(
+      false,
+    );
+    expect(redactedTalkMatchesAnyVoiceCue(talk, new Set(["VO_paimon:paimon"]))).toBe(true);
+    expect(redactedTalkMatchesAnyVoiceCue(talk, new Set(["VO_pingmo:pingmo"]))).toBe(false);
+
+    const talkCues = getRedactedTalkVoiceCues(talk);
+    expect(talkCues.map((c) => [c.label, c.count])).toEqual([
+      ["VO_hero/heroine", 1],
+      ["VO_paimon", 1],
+    ]);
+
+    const cues = [
+      {
+        voice_dir: "VO_paimon",
+        voice_token: "paimon",
+        voiced_line_count: 10,
+        sample_file: "VO_EQ\\VO_paimon\\vo_EQ001_paimon_01.wem",
+      },
+      {
+        voice_dir: "VO_hero/heroine",
+        voice_token: "hero/heroine",
+        voiced_line_count: 5,
+        sample_file: "VO_EQ\\VO_hero\\vo_EQ001_hero_01.wem",
+      },
+    ];
+    expect(resolveVoiceCueParam(cues, "VO_paimon")).toBe("VO_paimon:paimon");
+    expect(resolveVoiceCueParam(cues, "vo_hero/heroine")).toBe("VO_hero/heroine:hero/heroine");
+    expect(resolveVoiceCueParam(cues, "VO_unknown")).toBeNull();
+
+    const cueColors = assignVoiceCueColors(cues, ["VO_paimon:paimon"], null);
+    expect(cueColors.get("VO_paimon:paimon")).toBeDefined();
+    expect(cueColors.get("VO_hero/heroine:hero/heroine")).toBeDefined();
+    expect(voiceCueKey(cues[0]!)).toBe("VO_paimon:paimon");
+
+    const questContent: QuestCollectionContent = {
+      content_kind: "quest",
+      locale: "CHS",
+      collection_id: "quest:40260",
+      quest_id: 40260,
+      subquests: [
+        {
+          subquest_id: 4026001,
+          quest_id: 40260,
+          sub_order: 1,
+          desc: "Step 1",
+          step_desc: "",
+          conversations: [],
+          subtitles: [],
+          redacted_talks: [talk],
+        },
+      ],
+      unattached_redacted_talks: [
+        {
+          redacted_talk_id: 11,
+          collection_id: "quest:40260",
+          source_kind: "talk",
+          line_count: 1,
+          voiced_line_count: 1,
+          lines: [
+            {
+              seq_idx: 0,
+              source_ns: 0,
+              dialog_node_id: 2001,
+              text_key: "2001",
+              voices: [{ source_file: "VO_EQ\\VO_paimon\\vo_EQ001_paimon_02.wem", gender: 0 }],
+            },
+          ],
+        },
+      ],
+    };
+    const baseFlat = flattenBoundedScript(questContent);
+    const flatRedacted = flattenRedactedScript(questContent, baseFlat.steps);
+    expect(flatRedacted.allTalkIds).toEqual([10, 11]);
+    expect(flatRedacted.lines).toHaveLength(4);
+    expect(flatRedacted.cueLineIndices.get("VO_hero/heroine:hero/heroine")).toEqual([0]);
+    expect(flatRedacted.cueLineIndices.get("VO_paimon:paimon")).toEqual([1, 3]);
+
+    const minimap = buildRedactedMinimapModel(flatRedacted.lines, cueColors, new Set(), null);
+    expect(minimap.totalVisibleLines).toBe(4);
+    expect(minimap.unattachedStartFrac).toBeCloseTo(0.75);
+    expect(minimap.bands.some((b) => b.color === NEUTRAL_MINIMAP_BAND_COLOR)).toBe(true);
+    expect(minimap.bands.some((b) => b.speakerName === "VO_hero/heroine")).toBe(true);
+  });
+
+  it("merges per-speaker changelog chips and resolves pool text changelog filters", () => {
+    const merged = mergeEntrySpeakerChips({
+      added_speakers: [
+        { name: "薇斯纳", line_count: 22, is_metadata_fallback: false },
+        { name: "派蒙", line_count: 11, is_metadata_fallback: false },
+        { name: "旅行者", line_count: 11, is_metadata_fallback: false },
+        { name: "「剑灵」", line_count: 2, is_metadata_fallback: false },
+        { name: "隐藏角色", line_count: 0, is_metadata_fallback: true },
+      ],
+      modified_speakers: [
+        { name: "薇斯纳", line_count: 2, is_metadata_fallback: false },
+        { name: "「体修」", line_count: 1, is_metadata_fallback: false },
+        { name: "「剑灵」", line_count: 10, is_metadata_fallback: false },
+        { name: "隐藏角色", line_count: 0, is_metadata_fallback: true },
+      ],
+    });
+
+    expect(merged).toEqual([
+      { name: "薇斯纳", addedCount: 22, modifiedCount: 2, isMetadataFallback: false },
+      { name: "「剑灵」", addedCount: 2, modifiedCount: 10, isMetadataFallback: false },
+      { name: "旅行者", addedCount: 11, modifiedCount: 0, isMetadataFallback: false },
+      { name: "派蒙", addedCount: 11, modifiedCount: 0, isMetadataFallback: false },
+      { name: "「体修」", addedCount: 0, modifiedCount: 1, isMetadataFallback: false },
+      { name: "隐藏角色", addedCount: 0, modifiedCount: 0, isMetadataFallback: true },
+    ]);
+
+    expect(
+      mergeEntrySpeakerChips({
+        added_speakers: [{ name: "角色甲", line_count: 0, is_metadata_fallback: true }],
+        modified_speakers: [{ name: "角色甲", line_count: 3, is_metadata_fallback: false }],
+      }),
+    ).toEqual([{ name: "角色甲", addedCount: 0, modifiedCount: 3, isMetadataFallback: false }]);
+
+    expect(mergeEntrySpeakerChips({ added_speakers: [], modified_speakers: [] })).toEqual([]);
+
+    expect(resolvePoolSpeakerChangelogFilter(47, 0)).toBe("added");
+    expect(resolvePoolSpeakerChangelogFilter(0, 2)).toBe("modified");
+    expect(resolvePoolSpeakerChangelogFilter(6, 6)).toBe("all");
+    expect(resolvePoolSpeakerChangelogFilter(0, 0)).toBe("all");
   });
 });
