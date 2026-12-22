@@ -219,7 +219,7 @@
       {/if}
     </div>
 
-    <div class="grid gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
+    <div class="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <section class="flex flex-col gap-3">
         <h2 class="text-base font-semibold tracking-tight">
           {t.dialogue.chapterPage.questsSection}
@@ -313,8 +313,10 @@
         </div>
       </section>
 
-      <aside class="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
-        <div class="flex items-center gap-2">
+      <aside
+        class="flex flex-col gap-3 rounded-xl border border-border bg-card p-4 lg:sticky lg:top-[calc(var(--sticky-header-offset)+0.75rem)] lg:max-h-[calc(100dvh-var(--sticky-header-offset)-1.5rem)] lg:overflow-hidden"
+      >
+        <div class="flex shrink-0 items-center gap-2">
           <Users class="size-4 text-primary" aria-hidden="true" />
           <h2 class="text-sm font-semibold">
             {formatMessage(t.dialogue.chapterPage.speakersSection, {
@@ -328,12 +330,12 @@
           placeholder={t.dialogue.reader.filterSpeakersPlaceholder}
           ariaLabel={t.dialogue.reader.filterSpeakersPlaceholder}
           surface="background"
-          class="w-full"
+          class="w-full shrink-0"
         />
 
         {#if filteredSpeakers.length === 0}
           <div
-            class="flex flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-surface-subtle/40 px-4 py-6 text-center text-xs text-muted-foreground"
+            class="flex flex-col items-center gap-2 rounded-lg border border-dashed border-border bg-surface-subtle/40 px-4 py-6 text-center text-xs text-muted-foreground lg:min-h-0 lg:flex-1 lg:overflow-y-auto"
           >
             <p>{t.dialogue.browse.emptyResults}</p>
             {#if speakerQuery.trim().length > 0}
@@ -349,7 +351,7 @@
             {/if}
           </div>
         {:else}
-          <ul class="flex max-h-[32rem] flex-col gap-1 overflow-y-auto">
+          <ul class="flex flex-col gap-1 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
             {#each filteredSpeakers as sp (sp.name)}
               {@const isFallback = Boolean(sp.is_metadata_fallback)}
               {#if isFallback}
