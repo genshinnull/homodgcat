@@ -1,6 +1,5 @@
 import type {
   CollectionSpeakerBreakdown,
-  ConversationJumpTarget,
   ConversationView,
   DialogueChangelogEntry,
   DialogueLineView,
@@ -51,6 +50,7 @@ export interface FlatScriptLine {
   readonly line: DialogueLineView;
   readonly subquestId: number | null;
   readonly subquestLabel: string | null;
+  readonly isUnattached: boolean;
   readonly changeKind: LineChangeKind;
 }
 
@@ -79,6 +79,14 @@ export interface SubquestOutlineItem {
   readonly fraction: number;
 }
 
+export interface UnattachedOutlineSummary {
+  readonly convCount: number;
+  readonly lineCount: number;
+  readonly subtitleCount: number;
+  readonly redactedTalkCount: number;
+  readonly redactedLineCount: number;
+}
+
 interface ChangedSubtitleRef {
   readonly domId: string;
   readonly subquestId: number | null;
@@ -91,6 +99,7 @@ interface FlattenedBoundedScript {
   readonly lines: readonly FlatScriptLine[];
   readonly duplicateNodeIds: ReadonlySet<number>;
   readonly outline: readonly SubquestOutlineItem[];
+  readonly unattachedSummary: UnattachedOutlineSummary | null;
   readonly changedLineIndices: readonly number[];
   readonly changedSubtitles: readonly ChangedSubtitleRef[];
   readonly addedCount: number;
@@ -125,6 +134,7 @@ export interface MinimapModel {
   readonly bands: readonly MinimapBand[];
   readonly changeTicks: readonly MinimapChangeTick[];
   readonly dividers: readonly MinimapDivider[];
+  readonly unattachedStartFrac: number | null;
 }
 
 interface ChangelogChapterGroup {
@@ -526,6 +536,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
   const speakerIndices = new Map<string, number[]>();
   const subquestIdToAnchorId = new Map<number, number>();
   let steps: readonly CoalescedSubquestStep[] = [];
+  let unattachedSummary: UnattachedOutlineSummary | null = null;
   let addedCount = 0;
   let modifiedCount = 0;
 
@@ -555,6 +566,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
     conv: ConversationView,
     subquestId: number | null,
     subquestLabel: string | null,
+    isUnattached: boolean,
   ): void => {
     for (const { line } of prepareConversationLines(conv.lines ?? [])) {
       const idx = flatLines.length;
@@ -583,6 +595,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
         line,
         subquestId,
         subquestLabel,
+        isUnattached,
         changeKind,
       });
     }
@@ -608,7 +621,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
       }
       const startIndex = flatLines.length;
       for (const conv of step.conversations) {
-        pushConversation(conv, step.subquestId, step.label);
+        pushConversation(conv, step.subquestId, step.label, false);
       }
       recordSubtitleChanges(step.subtitles, step.subquestId);
       const lineCount = flatLines.length - startIndex;
@@ -628,8 +641,30 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
         firstLineIndex: lineCount > 0 ? startIndex : null,
       });
     }
-    for (const conv of content.unattached_conversations ?? []) {
-      pushConversation(conv, null, null);
+    const unattachedConvs = content.unattached_conversations ?? [];
+    const unattachedStartIndex = flatLines.length;
+    for (const conv of unattachedConvs) {
+      pushConversation(conv, null, null, true);
+    }
+    const unattachedLineCount = flatLines.length - unattachedStartIndex;
+    const unattachedSubtitleCount = content.unattached_subtitles?.length ?? 0;
+    const unattachedRedactedTalks = content.unattached_redacted_talks ?? [];
+    const unattachedRedactedLineCount = unattachedRedactedTalks.reduce(
+      (acc, talk) => acc + (talk.line_count ?? talk.lines?.length ?? 0),
+      0,
+    );
+    if (
+      unattachedConvs.length > 0 ||
+      unattachedSubtitleCount > 0 ||
+      unattachedRedactedTalks.length > 0
+    ) {
+      unattachedSummary = {
+        convCount: unattachedConvs.length,
+        lineCount: unattachedLineCount,
+        subtitleCount: unattachedSubtitleCount,
+        redactedTalkCount: unattachedRedactedTalks.length,
+        redactedLineCount: unattachedRedactedLineCount,
+      };
     }
     recordSubtitleChanges(content.unattached_subtitles, null);
     const total = Math.max(1, flatLines.length);
@@ -642,7 +677,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
     }
   } else {
     for (const conv of content.conversations ?? []) {
-      pushConversation(conv, null, null);
+      pushConversation(conv, null, null, false);
     }
   }
 
@@ -659,6 +694,7 @@ export function flattenBoundedScript(content: BoundedContent): FlattenedBoundedS
     lines: flatLines,
     duplicateNodeIds,
     outline,
+    unattachedSummary,
     changedLineIndices,
     changedSubtitles,
     addedCount,
@@ -746,7 +782,13 @@ export function buildMinimapModel(
 ): MinimapModel {
   const total = visibleLines.length;
   if (total === 0) {
-    return { totalVisibleLines: 0, bands: [], changeTicks: [], dividers: [] };
+    return {
+      totalVisibleLines: 0,
+      bands: [],
+      changeTicks: [],
+      dividers: [],
+      unattachedStartFrac: null,
+    };
   }
 
   const focusSpeakers = new Set<string>(selectedSpeakers);
@@ -832,8 +874,12 @@ export function buildMinimapModel(
 
   const dividers: MinimapDivider[] = [];
   let prevSubquestId: number | null = null;
+  let firstUnattachedIdx: number | null = null;
   for (let i = 0; i < total; i += 1) {
     const item = visibleLines[i]!;
+    if (firstUnattachedIdx === null && item.isUnattached) {
+      firstUnattachedIdx = i;
+    }
     if (item.subquestId !== null && item.subquestId !== prevSubquestId) {
       if (i > 0) {
         dividers.push({
@@ -851,6 +897,7 @@ export function buildMinimapModel(
     bands: rawBands,
     changeTicks,
     dividers,
+    unattachedStartFrac: firstUnattachedIdx !== null ? firstUnattachedIdx / total : null,
   };
 }
 
@@ -1169,14 +1216,6 @@ export function findNarratorDividerNodeIds(
     }
   }
   return dividerNodeIds;
-}
-
-export function getConversationNextTalks(
-  conversation: Pick<ConversationView, "next_talks">,
-): readonly ConversationJumpTarget[] {
-  return (conversation.next_talks ?? []).filter(
-    (target) => target.conv_key.trim().length > 0 && target.label.trim().length > 0,
-  );
 }
 
 export function hasConversationMetaStrip(

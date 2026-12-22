@@ -66,7 +66,6 @@
     "gcg",
     "role_combat",
     "npc",
-    "interactable",
     "talk_type",
     "global_dialog",
     "reminder",

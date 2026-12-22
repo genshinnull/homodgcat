@@ -184,22 +184,21 @@ describe("dialogue-url", () => {
         page: 2,
       }),
     ).toBe("/dialogue?channel=BETA&locale=EN&tab=quests&change=new&page=2");
-    expect(buildDialogueIndexUrl({ tab: "archives", change: "changed" })).toBe(
-      "/dialogue?tab=archives&change=changed",
+    expect(buildDialogueIndexUrl({ tab: "pools", change: "changed" })).toBe(
+      "/dialogue?tab=pools&change=changed",
     );
     expect(buildDialogueIndexUrl({ tab: "modes" })).toBe("/dialogue?tab=modes");
-    expect(buildDialogueIndexUrl({ tab: "modes", sub: "homeworld" })).toBe("/dialogue?tab=modes");
+    expect(buildDialogueIndexUrl({ tab: "modes", sub: null })).toBe("/dialogue?tab=modes");
+    expect(buildDialogueIndexUrl({ tab: "modes", sub: "homeworld" })).toBe(
+      "/dialogue?tab=modes&sub=homeworld",
+    );
     expect(buildDialogueIndexUrl({ tab: "modes", sub: "gcg" })).toBe("/dialogue?tab=modes&sub=gcg");
     expect(buildDialogueIndexUrl({ tab: "modes", sub: "role_combat", locale: "EN" })).toBe(
       "/dialogue?locale=EN&tab=modes&sub=role_combat",
     );
-    expect(buildDialogueIndexUrl({ tab: "world" })).toBe("/dialogue?tab=world");
-    expect(buildDialogueIndexUrl({ tab: "world", sub: "npc", page: 2 })).toBe(
-      "/dialogue?tab=world&page=2",
-    );
-    expect(buildDialogueIndexUrl({ tab: "world", sub: "interactable" })).toBe(
-      "/dialogue?tab=world&sub=interactable",
-    );
+    expect(buildDialogueIndexUrl({ tab: "npc" })).toBe("/dialogue?tab=npc");
+    expect(buildDialogueIndexUrl({ tab: "npc", page: 2 })).toBe("/dialogue?tab=npc&page=2");
+    expect(buildDialogueIndexUrl({ tab: "npc", sub: "homeworld" })).toBe("/dialogue?tab=npc");
     expect(buildDialogueIndexUrl({ tab: "chapters", sub: "gcg" })).toBe("/dialogue");
 
     expect(buildDialogueChapterUrl(10280, "CHS", "REL")).toBe("/dialogue/chapters/10280");
@@ -403,22 +402,59 @@ describe("dialogue-url", () => {
     expect(zh.dialogue.tabs.anecdotes).toBe("逸闻");
     expect(en.dialogue.tabs.anecdotes).toBe("Travelers' Tales");
     expect(zh.dialogue.tabs.modes).toBe("常驻玩法");
-    expect(zh.dialogue.tabs.world).toBe("大世界");
-    expect(zh.dialogue.tabs.archives).toBe("未归类");
+    expect(zh.dialogue.tabs.npc).toBe("NPC");
+    expect(en.dialogue.tabs.npc).toBe("NPC");
+    expect(zh.dialogue.tabs.pools).toBe("对话池");
+    expect(en.dialogue.tabs.pools).toBe("Dialogue Pools");
+    expect(Object.keys(zh.dialogue.tabs)).toEqual([
+      "chapters",
+      "quests",
+      "tags",
+      "events",
+      "anecdotes",
+      "modes",
+      "npc",
+      "pools",
+    ]);
     expect(getCollectionKindLabel("homeworld", zh)).toBe("尘歌壶");
     expect(getCollectionKindLabel("gcg", zh)).toBe("七圣召唤");
     expect(getCollectionKindLabel("role_combat", zh)).toBe("幻想真境剧诗");
     expect(getCollectionKindLabel("npc", zh)).toBe("大世界 NPC");
-    expect(getCollectionKindLabel("interactable", zh)).toBe("交互物与公告板");
     expect(getQuestTagLabel("MAINQUEST_TAG_FLOWERLAND", zh)).toBe("伴月纪闻");
     expect(getQuestTagLabel("MAINQUEST_TAG_FLOWERLAND", en)).toBe("Selenic Chronicles");
     expect(getQuestTagLabel("MAINQUEST_TAG_FUTURE_UNKNOWN", zh)).toBe(
       "MAINQUEST_TAG_FUTURE_UNKNOWN",
     );
-    expect(getPoolLabel("talk_type:NARRATOR", zh)).toBe("未归类触发语音");
-    expect(getPoolLabel("talk_type:NARRATOR", en)).toBe("Unlinked Voiceovers");
-    expect(getPoolDescription("talk_type:OTHER", zh)).toBeTruthy();
-    expect(getPoolDescription("talk_type:FREE", zh)).toBeNull();
+    expect(getPoolLabel("talk_type:GADGET", zh)).toBe("物件对话");
+    expect(getPoolLabel("talk_type:GADGET", en)).toBe("Gadget Talks");
+    expect(getPoolDescription("talk_type:GADGET", zh)).toBe("BinOutput/Talk/GadgetGroup");
+    expect(getPoolDescription("talk_type:GADGET", en)).toBe("BinOutput/Talk/GadgetGroup");
+    expect(getPoolLabel("talk_type:FREE", zh)).toBe("交互点对话");
+    expect(getPoolLabel("talk_type:FREE", en)).toBe("World Trigger Talks");
+    expect(getPoolDescription("talk_type:FREE", zh)).toBe("BinOutput/Talk/NpcGroup");
+    expect(getPoolDescription("talk_type:FREE", en)).toBe("BinOutput/Talk/NpcGroup");
+    expect(getPoolLabel("reminder", zh)).toBe("屏幕提示语音");
+    expect(getPoolLabel("reminder", en)).toBe("Screen Reminders");
+    expect(getPoolDescription("reminder", zh)).toBe("ExcelBinOutput/ReminderExcelConfigData");
+    expect(getPoolLabel("global_dialog", zh)).toBe("全局独立节点");
+    expect(getPoolLabel("global_dialog", en)).toBe("Global Dialog Nodes");
+    expect(getPoolDescription("global_dialog", zh)).toBe("BinOutput/Talk/Quest/GlobalDialog.json");
+    expect(getPoolLabel("talk_type:NARRATOR", zh)).toBe("未归属旁白");
+    expect(getPoolLabel("talk_type:NARRATOR", en)).toBe("Unlinked Narrator");
+    expect(getPoolDescription("talk_type:NARRATOR", zh)).toBe("BinOutput/Talk/FreeGroup");
+    expect(getPoolLabel("talk_type:OTHER", zh)).toBe("其他对话");
+    expect(getPoolLabel("talk_type:OTHER", en)).toBe("Other Talks");
+    expect(getPoolDescription("talk_type:OTHER", zh)).toBe("BinOutput/Talk");
+    expect(getPoolDescription("talk_type:UNKNOWN", zh)).toBeNull();
+    for (const desc of Object.values(zh.dialogue.pools.descriptions)) {
+      expect(desc.toLowerCase()).not.toContain("invisiable");
+    }
+    expect(zh.dialogue.reader.unattachedConversations).toBe("步骤外对话");
+    expect(en.dialogue.reader.unattachedConversations).toBe("Outside Quest Steps");
+    expect(zh.dialogue.reader.unattachedSubtitles).toBe("步骤外过场字幕");
+    expect(en.dialogue.reader.unattachedSubtitles).toBe("Outside-Step Cutscene Subtitles");
+    expect(zh.dialogue.redacted.unattachedRedactedHeading).toBe("步骤外隐藏对话");
+    expect(en.dialogue.redacted.unattachedRedactedHeading).toBe("Outside-Step Redacted Talks");
     expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_AQ", zh)).toBeNull();
     expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_PERSONALLINE", zh)).toBe("传说任务");
     expect(getKnownChapterStyleBadge("CHAPTER_STYLE_TYPE_TRIBAL", en)).toBe("Tribal Chronicles");
@@ -436,7 +472,7 @@ describe("dialogue-url", () => {
     ).toBe("A New Star Approaches");
     expect(
       getCollectionDisplayTitle({ collection_id: "talk_type:NARRATOR", kind: "talk_type" }, zh),
-    ).toBe("未归类触发语音");
+    ).toBe("未归属旁白");
   });
 
   it("maps every collection kind to its exact parent browse tab and sub-switcher", () => {
@@ -462,37 +498,41 @@ describe("dialogue-url", () => {
       sub: "role_combat",
     });
     expect(getParentTabForCollection("npc:1417", "npc")).toEqual({
-      tab: "world",
-      sub: "npc",
+      tab: "npc",
+      sub: null,
     });
-    expect(getParentTabForCollection("interactable:gadget_mondstadt", "interactable")).toEqual({
-      tab: "world",
-      sub: "interactable",
+    expect(getParentTabForCollection("talk_type:GADGET", "talk_type")).toEqual({
+      tab: "pools",
+      sub: null,
     });
     expect(getParentTabForCollection("talk_type:NARRATOR", "talk_type")).toEqual({
-      tab: "archives",
+      tab: "pools",
       sub: null,
     });
     expect(getParentTabForCollection("global_dialog", "global_dialog")).toEqual({
-      tab: "archives",
+      tab: "pools",
       sub: null,
     });
     expect(getParentTabForCollection("reminder", "reminder")).toEqual({
-      tab: "archives",
+      tab: "pools",
       sub: null,
     });
 
+    const homeworldParent = getParentTabForCollection("homeworld:9047", "homeworld");
+    expect(buildDialogueIndexUrl({ tab: homeworldParent.tab, sub: homeworldParent.sub })).toBe(
+      "/dialogue?tab=modes&sub=homeworld",
+    );
     const gcgParent = getParentTabForCollection("gcg:9501", "gcg");
     expect(buildDialogueIndexUrl({ tab: gcgParent.tab, sub: gcgParent.sub })).toBe(
       "/dialogue?tab=modes&sub=gcg",
     );
-    const interParent = getParentTabForCollection("interactable:readable_boards", "interactable");
-    expect(buildDialogueIndexUrl({ tab: interParent.tab, sub: interParent.sub })).toBe(
-      "/dialogue?tab=world&sub=interactable",
+    const npcParent = getParentTabForCollection("npc:1417", "npc");
+    expect(buildDialogueIndexUrl({ tab: npcParent.tab, sub: npcParent.sub })).toBe(
+      "/dialogue?tab=npc",
     );
     const poolParent = getParentTabForCollection("reminder", "reminder");
     expect(buildDialogueIndexUrl({ tab: poolParent.tab, sub: poolParent.sub })).toBe(
-      "/dialogue?tab=archives",
+      "/dialogue?tab=pools",
     );
   });
 });

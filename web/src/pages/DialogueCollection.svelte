@@ -61,6 +61,7 @@
 
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
+  import ArrowDown from "@lucide/svelte/icons/arrow-down";
   import ArrowLeft from "@lucide/svelte/icons/arrow-left";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import Calendar from "@lucide/svelte/icons/calendar";
@@ -255,12 +256,6 @@
     void locale;
     return null;
   });
-  let highlightedConvKey = $derived.by<string | null>(() => {
-    void channel;
-    void collectionId;
-    void locale;
-    return null;
-  });
   let highlightSource = $derived.by<HighlightSource>(() => {
     void channel;
     void collectionId;
@@ -282,7 +277,6 @@
   let voicePopover = $state<VoiceRefsPopover | null>(null);
 
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let convHighlightTimer: ReturnType<typeof setTimeout> | null = null;
   let scrollOpId = 0;
   let speakerToggleOpId = 0;
   let lastLandedKey: string | null = null;
@@ -293,10 +287,6 @@
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
-    }
-    if (convHighlightTimer !== null) {
-      clearTimeout(convHighlightTimer);
-      convHighlightTimer = null;
     }
   });
 
@@ -504,7 +494,10 @@
       : 0,
   );
 
-  const hasBoundedNav = $derived(speakers.length > 0 || (flattened?.outline.length ?? 0) > 0);
+  const unattachedSummary = $derived(flattened?.unattachedSummary ?? null);
+  const hasBoundedNav = $derived(
+    speakers.length > 0 || (flattened?.outline.length ?? 0) > 0 || unattachedSummary !== null,
+  );
   const hasAnyNavPanel = $derived(
     detail.is_bounded ? hasBoundedNav : (detail.speaker_count ?? 0) > 0,
   );
@@ -690,50 +683,7 @@
     highlightedLineKey = null;
     highlightedLineSpeaker = null;
     highlightedSubtitleId = null;
-    highlightedConvKey = null;
     highlightSource = null;
-    if (convHighlightTimer !== null) {
-      clearTimeout(convHighlightTimer);
-      convHighlightTimer = null;
-    }
-  }
-
-  async function scrollToConversation(convKey: string): Promise<void> {
-    const opId = ++scrollOpId;
-    if (detail.is_bounded && (filterMatchingConvs || filterChangedConvs)) {
-      if (!visibleConvKeys.has(convKey)) {
-        filterMatchingConvs = false;
-        filterChangedConvs = false;
-        await tick();
-      }
-    }
-    if (destroyed || typeof document === "undefined" || opId !== scrollOpId) {
-      return;
-    }
-    const el = document.getElementById(`conv-${convKey}`);
-    if (el === null) {
-      return;
-    }
-    highlightedLineKey = null;
-    highlightedLineSpeaker = null;
-    highlightedSubtitleId = null;
-    highlightedConvKey = convKey;
-    highlightSource = "jump";
-    liveAnnouncement = t.dialogue.reader.jumpedToConversation;
-    if (convHighlightTimer !== null) {
-      clearTimeout(convHighlightTimer);
-    }
-    convHighlightTimer = setTimeout(() => {
-      if (highlightedConvKey === convKey) {
-        highlightedConvKey = null;
-      }
-      convHighlightTimer = null;
-    }, 2400);
-    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "start" });
-    if (opId !== scrollOpId) {
-      return;
-    }
-    el.focus({ preventScroll: true });
   }
 
   async function scrollToLine(
@@ -836,11 +786,41 @@
     return true;
   }
 
+  async function scrollToUnattached(): Promise<boolean> {
+    const opId = ++scrollOpId;
+    await tick();
+    if (typeof document === "undefined" || opId !== scrollOpId) {
+      return false;
+    }
+    let el = document.getElementById("unattached-conversations");
+    if (el === null && (filterMatchingConvs || filterChangedConvs)) {
+      filterMatchingConvs = false;
+      filterChangedConvs = false;
+      await tick();
+      if (opId !== scrollOpId) {
+        return false;
+      }
+      el = document.getElementById("unattached-conversations");
+    }
+    if (el === null) {
+      return false;
+    }
+    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "start" });
+    if (opId !== scrollOpId) {
+      return false;
+    }
+    el.focus({ preventScroll: true });
+    return true;
+  }
+
   async function applyHashTarget(): Promise<boolean> {
     if (destroyed || typeof window === "undefined") {
       return false;
     }
     const rawHash = window.location.hash.replace(/^#/, "");
+    if (rawHash === "unattached-conversations") {
+      return scrollToUnattached();
+    }
     if (rawHash.startsWith("subquest-")) {
       const parsed = Number.parseInt(rawHash.slice(9), 10);
       if (!Number.isNaN(parsed)) {
@@ -1599,7 +1579,7 @@
             href={parentTabHref}
             class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
-            {t.dialogue.tabs.archives}
+            {t.dialogue.tabs.pools}
           </AppLink>
         {:else}
           <ChevronRight class="size-3.5" aria-hidden="true" />
@@ -1679,7 +1659,7 @@
               {detail.secondary_desc}
             </p>
           {:else if poolDescription}
-            <p class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
+            <p lang="en" class="max-w-3xl font-mono text-xs text-muted-foreground">
               {poolDescription}
             </p>
           {/if}
@@ -1726,6 +1706,25 @@
                   })}
                 </span>
               </span>
+            {/if}
+            {#if bounded_content?.content_kind === "quest" && unattachedSummary !== null}
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onclick={() => {
+                  void scrollToUnattached();
+                }}
+                class="inline-flex items-center gap-1 rounded-full border border-primary/35 bg-accent/45 px-2 py-px text-[11px] font-medium text-accent-foreground transition-colors hover:border-primary/60 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+              >
+                <span>
+                  {unattachedSummary.convCount > 0
+                    ? formatMessage(t.dialogue.reader.unattachedJumpLink, {
+                        count: numberFormatter.format(unattachedSummary.convCount),
+                      })
+                    : t.dialogue.reader.unattachedConversations}
+                </span>
+                <ArrowDown class="size-3 shrink-0" aria-hidden="true" />
+              </button>
             {/if}
           </div>
         </div>
@@ -2228,7 +2227,6 @@
                         selectedSpeakers={selectedSpeakerSet}
                         {speakerColors}
                         highlightedLineKey={effectiveHighlightedLineKey}
-                        {highlightedConvKey}
                         {duplicateNodeIds}
                         onOpenHistory={(target) => {
                           historyTarget = target;
@@ -2241,9 +2239,6 @@
                             focus: true,
                             source: "jump",
                           });
-                        }}
-                        onJumpToConversation={(convKey) => {
-                          void scrollToConversation(convKey);
                         }}
                         onCopyPermalink={handleCopyPermalink}
                         onCopyLine={(id, text) => void copyText(id, text)}
@@ -2271,12 +2266,28 @@
               {/each}
 
               {#if unattachedConvs.length > 0}
-                <section class="flex flex-col gap-2.5">
-                  <h2
-                    class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
+                {@const unattachedConvLineCount = unattachedConvs.reduce(
+                  (acc, conv) => acc + (conv.lines?.length ?? conv.line_count ?? 0),
+                  0,
+                )}
+                <section
+                  id="unattached-conversations"
+                  tabindex="-1"
+                  class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
+                >
+                  <div
+                    class="flex flex-wrap items-baseline justify-between gap-2 border-b border-border-subtle pb-1.5"
                   >
-                    {t.dialogue.reader.unattachedConversations}
-                  </h2>
+                    <h2 class="text-sm font-semibold text-foreground">
+                      {t.dialogue.reader.unattachedConversations}
+                    </h2>
+                    <span class="font-mono text-xs text-muted-foreground tabular-nums">
+                      {formatMessage(t.dialogue.reader.unattachedSectionSummary, {
+                        convs: numberFormatter.format(unattachedConvs.length),
+                        lines: numberFormatter.format(unattachedConvLineCount),
+                      })}
+                    </span>
+                  </div>
                   {#each unattachedConvs as conv (conv.conversation_key)}
                     <PlayscriptConversation
                       {channel}
@@ -2289,7 +2300,6 @@
                       selectedSpeakers={selectedSpeakerSet}
                       {speakerColors}
                       highlightedLineKey={effectiveHighlightedLineKey}
-                      {highlightedConvKey}
                       {duplicateNodeIds}
                       onOpenHistory={(target) => {
                         historyTarget = target;
@@ -2303,9 +2313,6 @@
                           source: "jump",
                         });
                       }}
-                      onJumpToConversation={(convKey) => {
-                        void scrollToConversation(convKey);
-                      }}
                       onCopyPermalink={handleCopyPermalink}
                       onCopyLine={(id, text) => void copyText(id, text)}
                       {copiedId}
@@ -2315,7 +2322,11 @@
               {/if}
 
               {#if unattachedSubs.length > 0}
-                <section class="flex flex-col gap-2.5">
+                <section
+                  id={unattachedConvs.length === 0 ? "unattached-conversations" : undefined}
+                  tabindex={unattachedConvs.length === 0 ? -1 : undefined}
+                  class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
+                >
                   <h2
                     class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
                   >
@@ -2328,16 +2339,35 @@
               {/if}
 
               {#if unattachedRedacted.length > 0}
-                <RedactedTalksSection
-                  talks={unattachedRedacted}
-                  {locale}
-                  {secondaryLocale}
-                  {showTechIds}
-                  {copiedId}
-                  heading={t.dialogue.redacted.unattachedRedactedHeading}
-                  framed={true}
-                  onCopyText={(id, value) => void copyText(id, value)}
-                />
+                {#if unattachedConvs.length === 0 && unattachedSubs.length === 0}
+                  <section
+                    id="unattached-conversations"
+                    tabindex="-1"
+                    class="flex scroll-mt-[calc(var(--sticky-header-offset)+5rem)] flex-col gap-2.5 outline-none"
+                  >
+                    <RedactedTalksSection
+                      talks={unattachedRedacted}
+                      {locale}
+                      {secondaryLocale}
+                      {showTechIds}
+                      {copiedId}
+                      heading={t.dialogue.redacted.unattachedRedactedHeading}
+                      framed={true}
+                      onCopyText={(id, value) => void copyText(id, value)}
+                    />
+                  </section>
+                {:else}
+                  <RedactedTalksSection
+                    talks={unattachedRedacted}
+                    {locale}
+                    {secondaryLocale}
+                    {showTechIds}
+                    {copiedId}
+                    heading={t.dialogue.redacted.unattachedRedactedHeading}
+                    framed={true}
+                    onCopyText={(id, value) => void copyText(id, value)}
+                  />
+                {/if}
               {/if}
             {:else}
               {@const flatConvs = (bounded_content.conversations ?? []).filter((c) =>
@@ -2368,7 +2398,6 @@
                     selectedSpeakers={selectedSpeakerSet}
                     {speakerColors}
                     highlightedLineKey={effectiveHighlightedLineKey}
-                    {highlightedConvKey}
                     {duplicateNodeIds}
                     onOpenHistory={(target) => {
                       historyTarget = target;
@@ -2381,9 +2410,6 @@
                         focus: true,
                         source: "jump",
                       });
-                    }}
-                    onJumpToConversation={(convKey) => {
-                      void scrollToConversation(convKey);
                     }}
                     onCopyPermalink={handleCopyPermalink}
                     onCopyLine={(id, text) => void copyText(id, text)}
@@ -2411,6 +2437,7 @@
             {locale}
             {speakers}
             outline={flattened?.outline ?? []}
+            {unattachedSummary}
             {sparklines}
             {speakerColors}
             {selectedSpeakers}
@@ -2436,6 +2463,9 @@
             }}
             onJumpToSubquest={(subquestId) => {
               void scrollToSubquest(subquestId);
+            }}
+            onJumpToUnattached={() => {
+              void scrollToUnattached();
             }}
           />
         {/if}
@@ -2875,7 +2905,6 @@
                     {diffDisplayMode}
                     showConversationHeader={true}
                     highlightedLineKey={effectiveHighlightedLineKey}
-                    {highlightedConvKey}
                     duplicateNodeIds={poolDuplicateNodeIds}
                     onOpenHistory={(target) => {
                       historyTarget = target;
@@ -2888,9 +2917,6 @@
                         focus: true,
                         source: "jump",
                       });
-                    }}
-                    onJumpToConversation={(convKey) => {
-                      void scrollToConversation(convKey);
                     }}
                     onCopyPermalink={handleCopyPermalink}
                     onCopyLine={(id, text) => void copyText(id, text)}

@@ -1,5 +1,4 @@
 <script lang="ts">
-  import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Check from "@lucide/svelte/icons/check";
   import CircleCheck from "@lucide/svelte/icons/circle-check";
@@ -26,7 +25,6 @@
   import { createBilingualGridAttachment } from "@/lib/bilingual-grid.ts";
   import {
     findNarratorDividerNodeIds,
-    getConversationNextTalks,
     groupConversationLines,
     hasConversationMetaStrip,
     orderVoiceRefs,
@@ -52,14 +50,12 @@
     selectedSpeakers?: ReadonlySet<string>;
     speakerColors?: ReadonlyMap<string, string>;
     highlightedLineKey?: string | null;
-    highlightedConvKey?: string | null;
     duplicateNodeIds?: ReadonlySet<number>;
     showConversationHeader?: boolean;
     onOpenHistory: (target: HistoryTarget) => void;
     onOpenSpeakerMenu?: (trigger: HTMLElement, target: SpeakerMenuTarget) => void;
     voiceMenu?: VoiceMenuController;
     onJumpToNode: (convKey: string, nodeId: number) => void;
-    onJumpToConversation?: (convKey: string) => void;
     onCopyPermalink: (convKey: string, nodeId: number) => void;
     onCopyLine: (id: string, text: string) => void;
     copiedId: string | null;
@@ -76,14 +72,12 @@
     selectedSpeakers = new Set<string>(),
     speakerColors = new Map<string, string>(),
     highlightedLineKey = null,
-    highlightedConvKey = null,
     duplicateNodeIds = new Set<number>(),
     showConversationHeader = false,
     onOpenHistory,
     onOpenSpeakerMenu,
     voiceMenu,
     onJumpToNode,
-    onJumpToConversation,
     onCopyPermalink,
     onCopyLine,
     copiedId,
@@ -134,9 +128,7 @@
     groupConversationLines(conversation.lines ?? [], hasSecondary),
   );
   const narratorDividerNodeIds = $derived(findNarratorDividerNodeIds(conversation));
-  const nextTalks = $derived(getConversationNextTalks(conversation));
   const showMetaStrip = $derived(hasConversationMetaStrip(conversation));
-  const isConvHighlighted = $derived(highlightedConvKey === conversation.conversation_key);
   const originBadgeText = $derived.by<string | null>(() => {
     const kind = conversation.origin_kind ?? null;
     const rawLabel = (conversation.origin_label ?? "").trim();
@@ -529,10 +521,7 @@
   id={`conv-${conversation.conversation_key}`}
   tabindex="-1"
   data-conversation-key={conversation.conversation_key}
-  class={cn(
-    "flex scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] flex-col gap-2 rounded-xl border bg-card/70 px-3.5 py-3 transition-colors outline-none sm:px-4",
-    isConvHighlighted ? "border-primary ring-2 ring-primary/60" : "border-border-subtle",
-  )}
+  class="flex scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] flex-col gap-2 rounded-xl border border-border-subtle bg-card/70 px-3.5 py-3 transition-colors outline-none sm:px-4"
 >
   {#if showConversationHeader || showTechIds}
     <header
@@ -926,37 +915,4 @@
       </div>
     {/each}
   </div>
-  {#if nextTalks.length > 0}
-    <footer
-      class="mt-1 flex flex-wrap items-center gap-1.5 border-t border-border-subtle/70 pt-2 text-xs"
-    >
-      <span class="text-[11px] font-medium text-muted-foreground">
-        {t.dialogue.reader.nextTalksLabel}
-      </span>
-      {#each nextTalks as target (`next:${conversation.conversation_key}:${target.conv_key}:${target.talk_id}`)}
-        {#if onJumpToConversation !== undefined}
-          <button
-            type="button"
-            onclick={() => onJumpToConversation(target.conv_key)}
-            class="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
-            <ArrowRight class="size-3 shrink-0" aria-hidden="true" />
-            <span lang={primaryLang} class="truncate">{target.label}</span>
-          </button>
-        {:else}
-          <AppLink
-            href={buildDialogueConversationUrl(target.conv_key, {
-              channel,
-              locale,
-              secondaryLocale,
-            })}
-            class="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
-            <ArrowRight class="size-3 shrink-0" aria-hidden="true" />
-            <span lang={primaryLang} class="truncate">{target.label}</span>
-          </AppLink>
-        {/if}
-      {/each}
-    </footer>
-  {/if}
 </article>

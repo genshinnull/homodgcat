@@ -58,11 +58,16 @@
     }
     const speaker =
       formatDialogueSpeaker(hoverLine.item.line)?.displayName ?? t.dialogue.reader.narratorLabel;
-    if (hoverLine.item.subquestLabel) {
+    const stepLabel = hoverLine.item.subquestLabel
+      ? hoverLine.item.subquestLabel
+      : hoverLine.item.isUnattached
+        ? t.dialogue.reader.unattachedConversations
+        : null;
+    if (stepLabel !== null) {
       return formatMessage(t.dialogue.reader.minimapTooltipWithStep, {
         index: hoverLine.index + 1,
         speaker,
-        step: hoverLine.item.subquestLabel,
+        step: stepLabel,
       });
     }
     return formatMessage(t.dialogue.reader.minimapTooltip, {
@@ -296,6 +301,22 @@
           ></span>
         {/each}
 
+        {#if model.unattachedStartFrac !== null}
+          <span
+            style:--appendix-top={`${model.unattachedStartFrac * 100}%`}
+            class="minimap-appendix-overlay pointer-events-none absolute top-[var(--appendix-top)] right-0 bottom-0 left-0"
+            aria-hidden="true"
+          ></span>
+        {/if}
+
+        {#if model.unattachedStartFrac !== null && model.unattachedStartFrac > 0}
+          <span
+            style:--pos={`${model.unattachedStartFrac * 100}%`}
+            class="pointer-events-none absolute top-[var(--pos)] right-0 left-0 border-t-2 border-dashed border-foreground/75"
+            aria-hidden="true"
+          ></span>
+        {/if}
+
         {#if targetFrac !== null}
           <span
             style:--pos={`${targetFrac * 100}%`}
@@ -382,6 +403,20 @@
             aria-hidden="true"
           ></span>
         {/each}
+        {#if model.unattachedStartFrac !== null}
+          <span
+            style:--appendix-left={`${model.unattachedStartFrac * 100}%`}
+            class="minimap-appendix-overlay pointer-events-none absolute top-0 right-0 bottom-0 left-[var(--appendix-left)]"
+            aria-hidden="true"
+          ></span>
+        {/if}
+        {#if model.unattachedStartFrac !== null && model.unattachedStartFrac > 0}
+          <span
+            style:--pos={`${model.unattachedStartFrac * 100}%`}
+            class="pointer-events-none absolute top-0 bottom-0 left-[var(--pos)] border-l-2 border-dashed border-foreground/75"
+            aria-hidden="true"
+          ></span>
+        {/if}
         {#if targetFrac !== null}
           <span
             style:--pos={`${targetFrac * 100}%`}
@@ -399,3 +434,14 @@
     </div>
   </div>
 {/if}
+
+<style>
+  .minimap-appendix-overlay {
+    background-color: color-mix(in oklch, var(--muted) 32%, transparent);
+    background-image: repeating-linear-gradient(
+      -45deg,
+      color-mix(in oklch, var(--foreground) 16%, transparent) 0 2px,
+      transparent 2px 5px
+    );
+  }
+</style>

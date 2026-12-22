@@ -9,7 +9,11 @@
 
   import { SearchInput } from "@/components/shared";
   import type { CollectionSpeakerBreakdown } from "@/generated/types";
-  import { matchesSpeakerQuery, type SubquestOutlineItem } from "@/lib/dialogue-script.ts";
+  import {
+    matchesSpeakerQuery,
+    type SubquestOutlineItem,
+    type UnattachedOutlineSummary,
+  } from "@/lib/dialogue-script.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
@@ -18,6 +22,7 @@
     locale: Locale;
     speakers: readonly CollectionSpeakerBreakdown[];
     outline: readonly SubquestOutlineItem[];
+    unattachedSummary?: UnattachedOutlineSummary | null;
     sparklines: ReadonlyMap<string, readonly number[]>;
     speakerColors: ReadonlyMap<string, string>;
     selectedSpeakers: readonly string[];
@@ -29,12 +34,14 @@
     onClearSpeakers: () => void;
     onHoverSpeaker: (name: string | null) => void;
     onJumpToSubquest: (subquestId: number) => void;
+    onJumpToUnattached?: () => void;
   }
 
   let {
     locale,
     speakers,
     outline,
+    unattachedSummary = null,
     sparklines,
     speakerColors,
     selectedSpeakers,
@@ -46,6 +53,7 @@
     onClearSpeakers,
     onHoverSpeaker,
     onJumpToSubquest,
+    onJumpToUnattached,
   }: Props = $props();
 
   let activeTab = $state<"cast" | "outline">("cast");
@@ -59,7 +67,7 @@
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
   const selectedSet = $derived(new Set(selectedSpeakers));
-  const hasOutline = $derived(outline.length > 0);
+  const hasOutline = $derived(outline.length > 0 || unattachedSummary !== null);
   const hasSpeakers = $derived(speakers.length > 0);
   const effectiveTab = $derived<"cast" | "outline">(
     !hasSpeakers && hasOutline
@@ -371,55 +379,93 @@
       aria-labelledby={`bounded-tab-outline-${idPrefix}`}
       class="min-h-0 flex-1 overflow-y-auto px-2 py-2"
     >
-      <ol class="flex flex-col gap-1">
-        {#each outline as step, idx (step.subquestId)}
-          <li>
-            <button
-              type="button"
-              onclick={() => {
-                if (isDrawer) {
-                  onCloseMobile();
-                }
-                onJumpToSubquest(step.subquestId);
-              }}
-              class={cn(
-                "flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-                step.hasDialogue ? "text-foreground" : "text-muted-foreground/75",
-              )}
-            >
-              <span class="flex min-w-0 items-start gap-1.5">
-                <span
-                  class={cn(
-                    "shrink-0 font-mono text-[11px]",
-                    step.hasDialogue ? "text-muted-foreground" : "text-muted-foreground/65",
-                  )}
-                >
-                  {idx + 1}.
+      {#if outline.length > 0}
+        <ol class="flex flex-col gap-1">
+          {#each outline as step, idx (step.subquestId)}
+            <li>
+              <button
+                type="button"
+                onclick={() => {
+                  if (isDrawer) {
+                    onCloseMobile();
+                  }
+                  onJumpToSubquest(step.subquestId);
+                }}
+                class={cn(
+                  "flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+                  step.hasDialogue ? "text-foreground" : "text-muted-foreground/75",
+                )}
+              >
+                <span class="flex min-w-0 items-start gap-1.5">
+                  <span
+                    class={cn(
+                      "shrink-0 font-mono text-[11px]",
+                      step.hasDialogue ? "text-muted-foreground" : "text-muted-foreground/65",
+                    )}
+                  >
+                    {idx + 1}.
+                  </span>
+                  <span lang={primaryLang} class="min-w-0 break-words">
+                    {step.label}
+                  </span>
                 </span>
-                <span lang={primaryLang} class="min-w-0 break-words">
-                  {step.label}
-                </span>
+                {#if step.lineCount > 0}
+                  <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
+                    {numberFormatter.format(step.lineCount)}
+                  </span>
+                {:else if step.subtitleCount > 0}
+                  <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
+                    {formatMessage(t.dialogue.browse.subtitlesCount, { count: step.subtitleCount })}
+                  </span>
+                {:else if step.redactedLineCount > 0}
+                  <span
+                    class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-warning-foreground tabular-nums"
+                  >
+                    <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                    <span>{numberFormatter.format(step.redactedLineCount)}</span>
+                  </span>
+                {/if}
+              </button>
+            </li>
+          {/each}
+        </ol>
+      {/if}
+      {#if unattachedSummary !== null && onJumpToUnattached !== undefined}
+        <div class={cn(outline.length > 0 ? "mt-1.5 border-t border-border-subtle pt-1.5" : "")}>
+          <button
+            type="button"
+            onclick={() => {
+              if (isDrawer) {
+                onCloseMobile();
+              }
+              onJumpToUnattached();
+            }}
+            class="flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+          >
+            <span class="min-w-0 font-medium break-words">
+              {t.dialogue.reader.unattachedConversations}
+            </span>
+            {#if unattachedSummary.lineCount > 0}
+              <span class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                {numberFormatter.format(unattachedSummary.lineCount)}
               </span>
-              {#if step.lineCount > 0}
-                <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
-                  {numberFormatter.format(step.lineCount)}
-                </span>
-              {:else if step.subtitleCount > 0}
-                <span class="shrink-0 font-mono text-[11px] text-muted-foreground">
-                  {formatMessage(t.dialogue.browse.subtitlesCount, { count: step.subtitleCount })}
-                </span>
-              {:else if step.redactedLineCount > 0}
-                <span
-                  class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-warning-foreground tabular-nums"
-                >
-                  <EyeOff class="size-3 shrink-0" aria-hidden="true" />
-                  <span>{numberFormatter.format(step.redactedLineCount)}</span>
-                </span>
-              {/if}
-            </button>
-          </li>
-        {/each}
-      </ol>
+            {:else if unattachedSummary.subtitleCount > 0}
+              <span class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                {formatMessage(t.dialogue.browse.subtitlesCount, {
+                  count: unattachedSummary.subtitleCount,
+                })}
+              </span>
+            {:else if unattachedSummary.redactedLineCount > 0}
+              <span
+                class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-warning-foreground tabular-nums"
+              >
+                <EyeOff class="size-3 shrink-0" aria-hidden="true" />
+                <span>{numberFormatter.format(unattachedSummary.redactedLineCount)}</span>
+              </span>
+            {/if}
+          </button>
+        </div>
+      {/if}
     </div>
   {/if}
 {/snippet}

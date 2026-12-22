@@ -5,16 +5,24 @@ import type {
   CollectionSummary,
   QuestTagQuest,
 } from "@/generated/types";
-import { getPoolLabel, getQuestTagLabel } from "@/lib/dialogue-url.ts";
+import {
+  getPoolLabel,
+  getQuestTagLabel,
+  matchesDialogueChangeFilter,
+  type DialogueChangeFilter,
+  type DialogueModeSub,
+} from "@/lib/dialogue-url.ts";
 import type { Messages } from "@/lib/i18n.svelte.ts";
 
 export const MAX_AUTOCOMPLETE_QUERY_CHARS = 128;
 
 export const KNOWN_POOL_IDS: readonly string[] = [
+  "talk_type:GADGET",
+  "talk_type:FREE",
+  "reminder",
+  "global_dialog",
   "talk_type:NARRATOR",
   "talk_type:OTHER",
-  "global_dialog",
-  "reminder",
 ];
 
 export type DialogueIdPrefix =
@@ -25,8 +33,7 @@ export type DialogueIdPrefix =
   | "npc"
   | "homeworld"
   | "gcg"
-  | "role_combat"
-  | "interactable";
+  | "role_combat";
 
 export interface PreparedFilterQuery {
   readonly raw: string;
@@ -246,13 +253,35 @@ export function matchesCollectionQuery(
       item.kind === "homeworld" ||
       item.kind === "gcg" ||
       item.kind === "role_combat" ||
-      item.kind === "npc" ||
-      item.kind === "interactable") &&
+      item.kind === "npc") &&
     matchesPrefixedOrNumericId(item.kind, item.source_id, item.collection_id, prepared)
   ) {
     return true;
   }
   return matchesNormalizedFields([item.title, item.collection_id], prepared);
+}
+
+export function filterModeCollections<
+  T extends Pick<
+    CollectionSummary,
+    "collection_id" | "kind" | "source_id" | "title" | "changelog_status"
+  >,
+>(
+  items: readonly T[],
+  sub: DialogueModeSub | null,
+  query: string | PreparedFilterQuery,
+  change: DialogueChangeFilter = "all",
+): T[] {
+  const prepared = ensurePrepared(query);
+  return items.filter((item) => {
+    if (sub !== null && item.kind !== sub) {
+      return false;
+    }
+    if (!matchesCollectionQuery(item, prepared)) {
+      return false;
+    }
+    return matchesDialogueChangeFilter(item.changelog_status, change);
+  });
 }
 
 export function matchesTagQuestQuery(

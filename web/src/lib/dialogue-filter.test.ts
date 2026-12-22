@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   countDialogueChanges,
+  filterModeCollections,
   isPoolCollectionKind,
   KNOWN_POOL_IDS,
   matchesActivityQuery,
@@ -137,30 +138,34 @@ describe("dialogue-filter", () => {
     expect(countDialogueChanges([])).toEqual({ changed: 0, new: 0 });
   });
 
-  it("matches bounded mode, npc, and interactable collections by prefixed ID, slug, and title", () => {
+  it("matches bounded mode and npc collections and filters mode sub-categories including all", () => {
     const teapot = {
       collection_id: "homeworld:9047",
       kind: "homeworld" as const,
       source_id: 9047,
       title: "Kaedehara Kazuha",
+      changelog_status: "changed" as const,
     };
     const gcg = {
       collection_id: "gcg:9501",
       kind: "gcg" as const,
       source_id: 9501,
       title: "Prince",
+      changelog_status: "new" as const,
     };
     const rc = {
       collection_id: "role_combat:9500",
       kind: "role_combat" as const,
       source_id: 9500,
       title: "Wolfy",
+      changelog_status: null,
     };
-    const interactable = {
-      collection_id: "interactable:gadget_mondstadt",
-      kind: "interactable" as const,
-      source_id: null,
-      title: "Mondstadt Objects & Boards",
+    const npc = {
+      collection_id: "npc:1417",
+      kind: "npc" as const,
+      source_id: 1417,
+      title: "Wagner",
+      changelog_status: null,
     };
 
     expect(matchesCollectionQuery(teapot, "homeworld:9047")).toBe(true);
@@ -169,19 +174,50 @@ describe("dialogue-filter", () => {
     expect(matchesCollectionQuery(teapot, "gcg:9047")).toBe(false);
     expect(matchesCollectionQuery(gcg, "gcg:9501")).toBe(true);
     expect(matchesCollectionQuery(rc, "role_combat:9500")).toBe(true);
-    expect(matchesCollectionQuery(interactable, "gadget_mondstadt")).toBe(true);
-    expect(matchesCollectionQuery(interactable, "mondstadt objects")).toBe(true);
+    expect(matchesCollectionQuery(npc, "npc:1417")).toBe(true);
+    expect(matchesCollectionQuery(npc, "wagner")).toBe(true);
+
+    const allModes = [teapot, gcg, rc];
+    expect(filterModeCollections(allModes, null, "").map((item) => item.collection_id)).toEqual([
+      "homeworld:9047",
+      "gcg:9501",
+      "role_combat:9500",
+    ]);
+    expect(
+      filterModeCollections(allModes, "homeworld", "").map((item) => item.collection_id),
+    ).toEqual(["homeworld:9047"]);
+    expect(filterModeCollections(allModes, "gcg", "").map((item) => item.collection_id)).toEqual([
+      "gcg:9501",
+    ]);
+    expect(
+      filterModeCollections(allModes, "role_combat", "").map((item) => item.collection_id),
+    ).toEqual(["role_combat:9500"]);
+    expect(filterModeCollections(allModes, null, "950").map((item) => item.collection_id)).toEqual([
+      "gcg:9501",
+      "role_combat:9500",
+    ]);
+    expect(
+      filterModeCollections(allModes, null, "", "changed").map((item) => item.collection_id),
+    ).toEqual(["homeworld:9047", "gcg:9501"]);
+    expect(
+      filterModeCollections(allModes, null, "", "new").map((item) => item.collection_id),
+    ).toEqual(["gcg:9501"]);
+    expect(
+      filterModeCollections(allModes, "homeworld", "", "new").map((item) => item.collection_id),
+    ).toEqual([]);
   });
 
-  it("matches quick-jump quest tags and residual archive pool labels with deduplication", () => {
+  it("matches quick-jump quest tags and native dialogue pool labels with deduplication", () => {
     const en = getMessages("en");
     const zh = getMessages("zh-Hans");
 
     expect(KNOWN_POOL_IDS).toEqual([
+      "talk_type:GADGET",
+      "talk_type:FREE",
+      "reminder",
+      "global_dialog",
       "talk_type:NARRATOR",
       "talk_type:OTHER",
-      "global_dialog",
-      "reminder",
     ]);
     expect(isPoolCollectionKind("talk_type")).toBe(true);
     expect(isPoolCollectionKind("global_dialog")).toBe(true);
@@ -191,7 +227,6 @@ describe("dialogue-filter", () => {
     expect(isPoolCollectionKind("gcg")).toBe(false);
     expect(isPoolCollectionKind("role_combat")).toBe(false);
     expect(isPoolCollectionKind("npc")).toBe(false);
-    expect(isPoolCollectionKind("interactable")).toBe(false);
 
     expect(matchQuickJumpTags("", en)).toEqual([]);
     expect(matchQuickJumpTags("tribal chronicles", en).map((m) => m.tag)).toContain(
@@ -208,14 +243,24 @@ describe("dialogue-filter", () => {
     ).toEqual(["MAINQUEST_TAG_CUSTOM_FUTURE"]);
 
     expect(matchQuickJumpPools("", zh)).toEqual([]);
-    expect(matchQuickJumpPools("未归类触发语音", zh)).toEqual([
-      { collectionId: "talk_type:NARRATOR", label: "未归类触发语音" },
+    expect(matchQuickJumpPools("物件对话", zh)).toEqual([
+      { collectionId: "talk_type:GADGET", label: "物件对话" },
+    ]);
+    expect(matchQuickJumpPools("GADGET", en)[0]?.collectionId).toBe("talk_type:GADGET");
+    expect(matchQuickJumpPools("交互点对话", zh)).toEqual([
+      { collectionId: "talk_type:FREE", label: "交互点对话" },
+    ]);
+    expect(matchQuickJumpPools("FREE", en)[0]?.collectionId).toBe("talk_type:FREE");
+    expect(matchQuickJumpPools("未归属旁白", zh)).toEqual([
+      { collectionId: "talk_type:NARRATOR", label: "未归属旁白" },
     ]);
     expect(matchQuickJumpPools("NARRATOR", en)[0]?.collectionId).toBe("talk_type:NARRATOR");
     expect(matchQuickJumpPools("NARRATOR", en, new Set(["talk_type:NARRATOR"]))).toEqual([]);
-    expect(matchQuickJumpPools("FREE", en)).toEqual([]);
     expect(matchQuickJumpPools("reminder", zh)).toEqual([
       { collectionId: "reminder", label: "屏幕提示语音" },
+    ]);
+    expect(matchQuickJumpPools("全局独立节点", zh)).toEqual([
+      { collectionId: "global_dialog", label: "全局独立节点" },
     ]);
   });
 });

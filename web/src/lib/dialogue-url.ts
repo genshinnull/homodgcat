@@ -14,18 +14,13 @@ export type CollectionKind = CollectionSummary["kind"];
 export type QuestFamily = NonNullable<CollectionSummary["quest_family"]>;
 export type DialogueTab = DialogueIndexQueryState["tab"];
 export type DialogueModeSub = "homeworld" | "gcg" | "role_combat";
-export type DialogueWorldSub = "npc" | "interactable";
-export type DialogueSub = DialogueModeSub | DialogueWorldSub;
 export type DialogueChangeFilter = NonNullable<DialogueIndexQueryState["change"]>;
 export type DialogueChangelogSubView = DialogueChangelogQueryState["view"];
 export type DialogueCollectionView = NonNullable<DialogueCollectionQueryState["view"]>;
 
-export const DEFAULT_MODE_SUB: DialogueModeSub = "homeworld";
-export const DEFAULT_WORLD_SUB: DialogueWorldSub = "npc";
-
 export interface CollectionParentTab {
   readonly tab: DialogueTab;
-  readonly sub: DialogueSub | null;
+  readonly sub: DialogueModeSub | null;
 }
 
 const DEFAULT_DIALOGUE_PAGE_SIZE = 50;
@@ -69,9 +64,10 @@ export function buildDialogueIndexUrl(state: Partial<DialogueIndexQueryState>): 
   if (state.tab !== undefined && state.tab !== "chapters") {
     params.set("tab", state.tab);
   }
-  if (state.tab === "modes" && (state.sub === "gcg" || state.sub === "role_combat")) {
-    params.set("sub", state.sub);
-  } else if (state.tab === "world" && state.sub === "interactable") {
+  if (
+    state.tab === "modes" &&
+    (state.sub === "homeworld" || state.sub === "gcg" || state.sub === "role_combat")
+  ) {
     params.set("sub", state.sub);
   }
   if (state.quest_family) {
@@ -388,13 +384,11 @@ export function getParentTabForCollection(
     case "role_combat":
       return { tab: "modes", sub: "role_combat" };
     case "npc":
-      return { tab: "world", sub: "npc" };
-    case "interactable":
-      return { tab: "world", sub: "interactable" };
+      return { tab: "npc", sub: null };
     case "talk_type":
     case "global_dialog":
     case "reminder":
-      return { tab: "archives", sub: null };
+      return { tab: "pools", sub: null };
     case "quest":
       return { tab: "quests", sub: null };
   }

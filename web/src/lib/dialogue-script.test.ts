@@ -16,7 +16,6 @@ import {
   findNarratorDividerNodeIds,
   flattenBoundedScript,
   formatVoiceCueLabel,
-  getConversationNextTalks,
   getRedactedMetadataCast,
   groupChangelogEntries,
   groupConversationLines,
@@ -1206,18 +1205,130 @@ describe("dialogue-script", () => {
     ).toEqual([]);
   });
 
-  it("extracts valid nextTalks jump targets, meta strip presence, and redacted metadata cast", () => {
-    expect(
-      getConversationNextTalks({
-        next_talks: [
-          { conv_key: "npc:1417/talk:1:10:0", talk_id: 1, label: "About the forge..." },
-          { conv_key: "  ", talk_id: 2, label: "Invalid empty key" },
-          { conv_key: "npc:1417/talk:3:30:0", talk_id: 3, label: "   " },
-        ],
-      }),
-    ).toEqual([{ conv_key: "npc:1417/talk:1:10:0", talk_id: 1, label: "About the forge..." }]);
-    expect(getConversationNextTalks({})).toEqual([]);
+  it("marks unattached quest lines and computes minimap unattachedStartFrac and outline summary", () => {
+    const mixedQuest: QuestCollectionContent = {
+      content_kind: "quest",
+      locale: "CHS",
+      collection_id: "quest:700",
+      quest_id: 700,
+      subquests: [
+        {
+          subquest_id: 70001,
+          quest_id: 700,
+          sub_order: 1,
+          desc: "步骤一",
+          conversations: [
+            {
+              conversation_key: "quest:700/talk:1:100:0",
+              collection_id: "quest:700",
+              source_kind: "talk",
+              lines: [
+                makeLine({
+                  conversation_key: "quest:700/talk:1:100:0",
+                  dialog_node_id: 100,
+                  speaker_name: "派蒙",
+                }),
+                makeLine({
+                  conversation_key: "quest:700/talk:1:100:0",
+                  dialog_node_id: 101,
+                  speaker_name: "旅行者",
+                }),
+              ],
+            },
+          ],
+          subtitles: [],
+        },
+      ],
+      unattached_conversations: [
+        {
+          conversation_key: "quest:700/talk:9:900:0",
+          collection_id: "quest:700",
+          source_kind: "talk",
+          lines: [
+            makeLine({
+              conversation_key: "quest:700/talk:9:900:0",
+              dialog_node_id: 900,
+              speaker_name: "菈乌玛",
+            }),
+            makeLine({
+              conversation_key: "quest:700/talk:9:900:0",
+              dialog_node_id: 901,
+              speaker_name: "派蒙",
+            }),
+          ],
+        },
+      ],
+      unattached_subtitles: [],
+      unattached_redacted_talks: [
+        {
+          redacted_talk_id: 1,
+          collection_id: "quest:700",
+          source_kind: "talk",
+          talk_id: 999,
+          line_count: 3,
+          lines: [],
+        },
+      ],
+    };
 
+    const flatMixed = flattenBoundedScript(mixedQuest);
+    expect(flatMixed.lines.map((item) => item.isUnattached)).toEqual([false, false, true, true]);
+    expect(flatMixed.unattachedSummary).toEqual({
+      convCount: 1,
+      lineCount: 2,
+      subtitleCount: 0,
+      redactedTalkCount: 1,
+      redactedLineCount: 3,
+    });
+    const mixedMinimap = buildMinimapModel(flatMixed.lines, new Map(), new Set(), null, false);
+    expect(mixedMinimap.unattachedStartFrac).toBe(0.5);
+
+    const onlyUnattachedVisible = flatMixed.lines.filter((item) => item.isUnattached);
+    const onlyUnattachedMinimap = buildMinimapModel(
+      onlyUnattachedVisible,
+      new Map(),
+      new Set(),
+      null,
+      false,
+    );
+    expect(onlyUnattachedMinimap.unattachedStartFrac).toBe(0);
+
+    const onlyStepVisible = flatMixed.lines.filter((item) => !item.isUnattached);
+    const onlyStepMinimap = buildMinimapModel(onlyStepVisible, new Map(), new Set(), null, false);
+    expect(onlyStepMinimap.unattachedStartFrac).toBeNull();
+
+    const emptyMinimap = buildMinimapModel([], new Map(), new Set(), null, false);
+    expect(emptyMinimap.unattachedStartFrac).toBeNull();
+
+    const flatCollection = flattenBoundedScript({
+      content_kind: "flat",
+      locale: "CHS",
+      collection_id: "npc:1417",
+      kind: "npc",
+      conversations: [
+        {
+          conversation_key: "npc:1417/talk:1:10:0",
+          collection_id: "npc:1417",
+          source_kind: "talk",
+          lines: [
+            makeLine({
+              conversation_key: "npc:1417/talk:1:10:0",
+              dialog_node_id: 10,
+              speaker_name: "瓦格纳",
+            }),
+          ],
+        },
+      ],
+    });
+    expect(flatCollection.lines.every((item) => !item.isUnattached)).toBe(true);
+    expect(flatCollection.unattachedSummary).toBeNull();
+    expect(
+      buildMinimapModel(flatCollection.lines, new Map(), new Set(), null, false)
+        .unattachedStartFrac,
+    ).toBeNull();
+  });
+
+  it("checks meta strip presence and redacted metadata cast", () => {
     expect(hasConversationMetaStrip({})).toBe(false);
     expect(
       hasConversationMetaStrip({ origin_kind: null, origin_label: "  ", conditions: [] }),
