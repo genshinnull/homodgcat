@@ -138,7 +138,7 @@ def _noop_warmup() -> None:
 
 
 def _has_own_readable(snapshot: sources_timeline.Snapshot) -> bool:
-    return not (snapshot.version.channel == "BETA" and snapshot.readable_version.channel != "BETA")
+    return snapshot.readable_version == snapshot.version
 
 
 def _has_own_subtitle(snapshot: sources_timeline.Snapshot) -> bool:

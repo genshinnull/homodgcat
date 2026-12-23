@@ -17,6 +17,7 @@ import tantivy
 from homodgcat import query as query_mod
 from homodgcat.bundle import models as bundle_models
 from homodgcat.bundle.manifest import read_sqlite_stats
+from homodgcat.config.loader import load_substitutions
 from homodgcat.core import diff as diff_mod
 from homodgcat.core import excel_localize as excel_loc
 from homodgcat.core import logging as log_mod
@@ -24,6 +25,7 @@ from homodgcat.core.types import Channel, Locale, TextSource
 from homodgcat.core.version import Version, encode_version, parse_version
 from homodgcat.dialogue import models as dialogue_models
 from homodgcat.pipeline import builder as builder_mod
+from homodgcat.pipeline import checks as checks_mod
 from homodgcat.pipeline import sqlite_writer as sqlite_writer_mod
 from homodgcat.schemas.models import DOCUMENT_TABLE, LOCALIZATION_TABLE, WEAPON_TABLE
 from homodgcat.sources.timeline import load_timeline
@@ -149,7 +151,11 @@ def test_compiled_bundles_timeline_and_effective_latest(
     assert (rb_m.latest_beta, rb_m.previous_beta_base) == ("7.2.51", "7.2.50")
     re, be = rb_m.effective_latest.rel, rb_m.effective_latest.beta
     assert (re.textmap, re.readable, re.subtitle) == ("7.2", "7.2", "7.2")
-    assert be is not None and (be.textmap, be.readable, be.subtitle) == ("7.2.51",) * 3
+    assert be is not None and (be.textmap, be.readable, be.subtitle) == (
+        "7.2.51",
+        "7.2.50",
+        "7.2.51",
+    )
     assert [v.label for v in ro_vers] == ["0.9", "7.1", "7.2"]
     assert (ro_m.latest_rel, ro_m.previous_rel, ro_m.latest_beta) == ("7.2", "7.1", None)
     assert ro_m.previous_beta_base is None and ro_m.effective_latest.beta is None
@@ -159,7 +165,7 @@ def test_compiled_bundles_timeline_and_effective_latest(
         rd = _search(s, query=fq, channel="BETA", text_sources=["Readable"])
         hit = rd.hits[0]
         assert rd.total == 1 and hit.text == "测试服风之书内容"
-        assert (hit.keys[0].text_key, hit.keys[0].version_spans) == ("BetaBook", "7.2.50-7.2.51")
+        assert (hit.keys[0].text_key, hit.keys[0].version_spans) == ("BetaBook", "7.2.50")
     with query_mod.BundleSearcher(ro_dir, manifest_sha256=None) as ro_s:
         assert ro_s.manifest.latest_beta is None
         with pytest.raises(ValueError):
@@ -1120,6 +1126,198 @@ def test_run_text_pipeline_carried_over_rel_subtitle_serial_parallel_parity(
         ]
     assert serial.latest_rel_subtitle_doc_ids == parallel.latest_rel_subtitle_doc_ids
     assert serial.changelog_entries == parallel.changelog_entries
+
+
+def test_run_text_pipeline_lagging_beta_readable_gap_and_primary_precedence(
+    tmp_path: Path,
+) -> None:
+    rel_repo = tmp_path / "rel"
+    beta_repo = tmp_path / "beta"
+    br_repo = tmp_path / "beta_readable"
+    f73 = fx.build_snapshot_files("7.2", include_dialogue=False)
+    base_beta = {path: body for path, body in f73.items() if not path.startswith("Readable/")}
+    f50 = dict(base_beta)
+    f50["TextMap/TextMapCHS.json"] = f50["TextMap/TextMapCHS.json"].replace("测试剑", "测五十")
+    f51 = dict(base_beta)
+    f51["TextMap/TextMapCHS.json"] = f51["TextMap/TextMapCHS.json"].replace("测试剑", "测五一")
+    f52 = dict(base_beta)
+    f52["TextMap/TextMapCHS.json"] = f52["TextMap/TextMapCHS.json"].replace("测试剑", "测五二")
+    f51_with_rd = dict(f51)
+    f51_with_rd["Readable/CHS/BetaStay_CHS.txt"] = "常驻测试书"
+    f51_with_rd["Readable/EN/BetaStay_EN.txt"] = "Stable beta book"
+    f51_with_rd["Readable/CHS/BetaEdit_CHS.txt"] = "主源五一修订 {REALNAME[ID(999)]}"
+    f51_with_rd["Readable/EN/BetaEdit_EN.txt"] = "Primary 51 revised"
+    rel_sha = fx.make_git_repo(rel_repo, [("7.3", f73)])[0]
+    b50, b51, b52, b51_rd = fx.make_git_repo(
+        beta_repo,
+        [("7.3.50", f50), ("7.3.51", f51), ("7.3.52", f52), ("7.3.51-rd", f51_with_rd)],
+    )
+    br50, br52 = fx.make_git_repo(
+        br_repo,
+        [
+            (
+                "7.3.50",
+                {
+                    "CHS/常驻 [BetaStay_CHS].txt": "<!-- LANG:CHS -->\n常驻测试书",
+                    "EN/Stay [BetaStay_EN].txt": "<!-- LANG:EN -->\nStable beta book",
+                    "CHS/修订 [BetaEdit_CHS].txt": "<!-- LANG:CHS -->\n五十初版",
+                    "EN/Edit [BetaEdit_EN].txt": "<!-- LANG:EN -->\nDraft 50",
+                },
+            ),
+            (
+                "7.3.52",
+                {
+                    "CHS/常驻 [BetaStay_CHS].txt": "<!-- LANG:CHS -->\n常驻测试书",
+                    "EN/Stay [BetaStay_EN].txt": "<!-- LANG:EN -->\nStable beta book",
+                    "CHS/修订 [BetaEdit_CHS].txt": "<!-- LANG:CHS -->\n五二修订",
+                    "EN/Edit [BetaEdit_EN].txt": "<!-- LANG:EN -->\nRevised 52",
+                    "CHS/新增 [BetaAdded_CHS].txt": "<!-- LANG:CHS -->\n五二新增",
+                    "EN/Added [BetaAdded_EN].txt": "<!-- LANG:EN -->\nAdded 52",
+                },
+            ),
+        ],
+    )
+    src = fx.write_json(
+        tmp_path / "sources.json",
+        {
+            "rel-current": str(rel_repo),
+            "beta-primary": str(beta_repo),
+            "beta-readable": str(br_repo),
+        },
+    )
+    schemas = {
+        "7.3": fx.canonical_field_mapping("7.3", include_dialogue=False),
+        "7.3.5x": fx.canonical_field_mapping("7.3.5x", include_dialogue=False),
+    }
+    subs = fx.default_substitutions()
+    subs_dict = fx.default_substitutions_dict()
+    subs_path = fx.write_json(tmp_path / "substitutions.json", subs_dict)
+    subs_999_dict = fx.default_substitutions_dict()
+    placeholders = subs_999_dict["placeholders"]
+    assert isinstance(placeholders, dict)
+    realnames = placeholders["realnames"]
+    assert isinstance(realnames, dict)
+    realnames["999"] = {"CHS": "测试名", "EN": "Test Name"}
+    subs_999 = load_substitutions(fx.write_json(tmp_path / "subs_999.json", subs_999_dict))
+    v7350, v7351, v7352 = (
+        encode_version("7.3.50"),
+        encode_version("7.3.51"),
+        encode_version("7.3.52"),
+    )
+
+    reg_lag = fx.write_json(
+        tmp_path / "reg_lag.json",
+        {
+            "rel-current": {"kind": "git", "channel": "REL", "commits": {"7.3": rel_sha}},
+            "beta-primary": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": {"7.3.50": b50, "7.3.51": b51},
+            },
+            "beta-readable": {"kind": "git", "channel": "BETA", "commits": {"7.3.50": br50}},
+        },
+    )
+    with load_timeline(src, registry_path=reg_lag) as tl:
+        lag_s = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=1)
+        lag_p = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=2)
+    for res in (lag_s, lag_p):
+        assert res.effective_latest_beta["Readable"] == v7350
+        ver_by_label = {v.label: v for v in res.versions}
+        assert (ver_by_label["7.3.50"].has_readable, ver_by_label["7.3.51"].has_readable) == (
+            True,
+            False,
+        )
+        stay = next(
+            r
+            for r in res.text_records
+            if r.locale == "CHS" and r.text_source == "Readable" and r.text_key == "BetaStay"
+        )
+        assert stay.in_latest_beta is True and stay.spans_all == "7.3.50"
+        assert not [
+            e for e in res.changelog_entries if e.channel == "BETA" and e.text_source == "Readable"
+        ]
+
+    reg_gap = fx.write_json(
+        tmp_path / "reg_gap.json",
+        {
+            "rel-current": {"kind": "git", "channel": "REL", "commits": {"7.3": rel_sha}},
+            "beta-primary": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": {"7.3.50": b50, "7.3.51": b51, "7.3.52": b52},
+            },
+            "beta-readable": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": {"7.3.50": br50, "7.3.52": br52},
+            },
+        },
+    )
+    with load_timeline(src, registry_path=reg_gap) as tl:
+        gap_s = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=1)
+        gap_p = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=2)
+    for res in (gap_s, gap_p):
+        assert res.effective_latest_beta["Readable"] == v7352
+        ver_by_label = {v.label: v for v in res.versions}
+        assert (
+            ver_by_label["7.3.50"].has_readable,
+            ver_by_label["7.3.51"].has_readable,
+            ver_by_label["7.3.52"].has_readable,
+        ) == (True, False, True)
+        stay = next(
+            r
+            for r in res.text_records
+            if r.locale == "CHS" and r.text_source == "Readable" and r.text_key == "BetaStay"
+        )
+        assert stay.in_latest_beta is True and stay.spans_all == "7.3.50-7.3.52"
+        rd_cl = {
+            (e.locale, e.text_key): e.change_kind
+            for e in res.changelog_entries
+            if e.channel == "BETA" and e.text_source == "Readable"
+        }
+        assert rd_cl == {
+            ("CHS", "BetaEdit"): "modified",
+            ("EN", "BetaEdit"): "modified",
+            ("CHS", "BetaAdded"): "added",
+            ("EN", "BetaAdded"): "added",
+        }
+
+    reg_primary_wins = fx.write_json(
+        tmp_path / "reg_primary_wins.json",
+        {
+            "rel-current": {"kind": "git", "channel": "REL", "commits": {"7.3": rel_sha}},
+            "beta-primary": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": {"7.3.50": b50, "7.3.51": b51_rd},
+            },
+            "beta-readable": {"kind": "git", "channel": "BETA", "commits": {"7.3.50": br50}},
+        },
+    )
+    with load_timeline(src, registry_path=reg_primary_wins) as tl:
+        assert tl.latest_beta is not None
+        assert (
+            tl.latest_beta.readable_is_supplementary,
+            tl.latest_beta.readable_version.label,
+        ) == (False, "7.3.51")
+        sub_report = checks_mod.check_active_substitutions(tl, substitutions_path=subs_path)
+        assert not sub_report.ok
+        assert [item.id for item in sub_report.unmapped_realnames] == ["999"]
+        pw_s = run_text_pipeline(tl, substitutions=subs_999, schemas=schemas, max_workers=1)
+        pw_p = run_text_pipeline(tl, substitutions=subs_999, schemas=schemas, max_workers=2)
+    for res in (pw_s, pw_p):
+        assert res.effective_latest_beta["Readable"] == v7351
+        ver_by_label = {v.label: v for v in res.versions}
+        assert (ver_by_label["7.3.50"].has_readable, ver_by_label["7.3.51"].has_readable) == (
+            True,
+            True,
+        )
+        rd_cl = {
+            (e.locale, e.text_key): e.change_kind
+            for e in res.changelog_entries
+            if e.channel == "BETA" and e.text_source == "Readable"
+        }
+        assert rd_cl == {("CHS", "BetaEdit"): "modified", ("EN", "BetaEdit"): "modified"}
 
 
 def test_multi_beta_excel_uses_latest_rel_while_text_uses_previous_beta_base(

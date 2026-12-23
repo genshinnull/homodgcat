@@ -442,27 +442,63 @@ class TestSourcesAndConfig:
     def test_beta_readable_fallbacks_to_primary_then_latest_rel(self, tmp_path: Path) -> None:
         r_f = {_TM: '{"1":"rel"}', "Readable/CHS/RelBook_CHS.txt": "rel book"}
         rel_r, rel_s = _mk1(tmp_path, "rel", "REL 7.2", r_f)
-        b_f = {_TM: '{"1":"b50"}', "Readable/CHS/BetaPrimary_CHS.txt": "primary beta book"}
-        b_cs = [("BETA 7.2.50", b_f), ("BETA 7.2.51", {_TM: '{"1":"b51"}'})]
-        b_cs.append(("BETA 7.2.52", {_TM: '{"1":"b52"}'}))
+        b_p51 = {_TM: '{"1":"b51"}', "Readable/CHS/BetaPrimary_CHS.txt": "primary 51"}
+        b_p53 = {_TM: '{"1":"b53"}', "Readable/CHS/BetaPrimary_CHS.txt": "primary 53"}
+        b_p54 = {_TM: '{"1":"b54"}', "Readable/CHS/BetaPrimary_CHS.txt": "primary 54"}
+        b_p55 = {_TM: '{"1":"b55"}', "Readable/JP/Other_JP.txt": "ignored jp"}
+        b_cs = [
+            ("BETA 7.2.50", {_TM: '{"1":"b50"}'}),
+            ("BETA 7.2.51", b_p51),
+            ("BETA 7.2.52", {_TM: '{"1":"b52"}'}),
+            ("BETA 7.2.53", b_p53),
+            ("BETA 7.2.54", b_p54),
+            ("BETA 7.2.55", b_p55),
+        ]
         beta_r = tmp_path / "beta"
-        b50, b51, b52 = fx.make_git_repo(beta_r, b_cs)
-        br_f = {"CHS/Supp [Supp_CHS].txt": "supplementary book"}
-        br_r, br52 = _mk1(tmp_path, "beta-readable", "BR 7.2.52", br_f)
-        bp_map = {"7.2.50": b50, "7.2.51": b51, "7.2.52": b52}
+        b50, b51, b52, b53, b54, b55 = fx.make_git_repo(beta_r, b_cs)
+        br_r = tmp_path / "beta-readable"
+        br53, br54_empty = fx.make_git_repo(
+            br_r,
+            [
+                ("BR 7.2.53", {"CHS/Supp [Supp_CHS].txt": "supplementary 53"}),
+                ("BR 7.2.54 empty", {"JP/Ignored [Supp_JP].txt": "no chs or en"}),
+            ],
+        )
+        bp_map = {
+            "7.2.50": b50,
+            "7.2.51": b51,
+            "7.2.52": b52,
+            "7.2.53": b53,
+            "7.2.54": b54,
+            "7.2.55": b55,
+        }
         c1, c2 = (
             _rg(_REL_CURRENT, rel_r, "REL", {"7.2": rel_s}),
             _rg("beta-primary", beta_r, "BETA", bp_map),
         )
-        with build_timeline((c1, c2, _rg(_BETA_READABLE, br_r, "BETA", {"7.2.52": br52}))) as tl:
+        with build_timeline(
+            (c1, c2, _rg(_BETA_READABLE, br_r, "BETA", {"7.2.53": br53, "7.2.54": br54_empty}))
+        ) as tl:
             assert tl.previous_rel is None
             by_label = {s.version.label: s for s in tl.snapshots}
             s50, s51, s52 = by_label["7.2.50"], by_label["7.2.51"], by_label["7.2.52"]
-            assert (s50.readable_is_supplementary, s50.readable_version.label) == (False, "7.2.50")
-            assert s50.readable_reader is s50.primary_reader
-            assert (s51.readable_is_supplementary, s51.readable_version.label) == (False, "7.2")
-            assert s51.readable_reader is tl.latest_rel.primary_reader
-            assert (s52.readable_is_supplementary, s52.readable_version.label) == (True, "7.2.52")
+            s53, s54, s55 = by_label["7.2.53"], by_label["7.2.54"], by_label["7.2.55"]
+            assert (s50.readable_is_supplementary, s50.readable_version.label) == (False, "7.2")
+            assert s50.readable_reader is tl.latest_rel.primary_reader
+            assert (s51.readable_is_supplementary, s51.readable_version.label) == (False, "7.2.51")
+            assert s51.readable_reader is s51.primary_reader
+            assert (s52.readable_is_supplementary, s52.readable_version.label) == (False, "7.2.51")
+            assert s52.readable_reader is s51.primary_reader
+            assert (s53.readable_is_supplementary, s53.readable_version.label) == (True, "7.2.53")
+            assert (s54.readable_is_supplementary, s54.readable_version.label) == (False, "7.2.54")
+            assert s54.readable_reader is s54.primary_reader
+            assert (s55.readable_is_supplementary, s55.readable_version.label) == (False, "7.2.54")
+            assert s55.readable_reader is s54.primary_reader
+        with build_timeline((c1, c2, _rg(_BETA_READABLE, br_r, "BETA", {"7.2.53": br53}))) as tl:
+            by_label = {s.version.label: s for s in tl.snapshots}
+            s54 = by_label["7.2.54"]
+            assert (s54.readable_is_supplementary, s54.readable_version.label) == (False, "7.2.54")
+            assert s54.readable_reader is s54.primary_reader
 
     def test_single_beta_previous_beta_base_is_latest_rel(self, tmp_path: Path) -> None:
         rel_r, rs = _mk1(tmp_path, "rel", "REL 7.2", {_TM: "{}"})

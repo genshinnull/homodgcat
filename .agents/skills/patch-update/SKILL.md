@@ -82,7 +82,7 @@ Proceed only after the user confirms.
    uv run homodgcat build bundle --json
    ```
 
-2. Review `effective_latest`, version anchors, `schema_files`, and headline counts from the build summary. Stop and report if anything looks anomalous. Note: when `beta-readable` lags at an earlier `BETA` version while `beta-primary` advances, the timeline carries that `BETA` snapshot forward, so `effective_latest.beta.readable` legitimately reports `latest_beta` with zero `BETA` `Readable` changelog deltas (only an empty `beta-readable: {}` falls back to `latest_rel`).
+2. Review `effective_latest`, version anchors, `schema_files`, and headline counts from the build summary. Stop and report if anything looks anomalous. Note: when `beta-readable` lags at an earlier `BETA` version while `beta-primary` advances (without its own `Readable/`), `effective_latest.beta.readable` legitimately reports that earlier `BETA` version (or `latest_rel` when `beta-readable` is empty) with zero `BETA` `Readable` changelog deltas.
 3. Pin `config/manifest.sha256`, pack `dist/bundle.tar.zst`, and verify both in one chained command (pass `--no-verify` on `dist/bundle` after a fresh local build; on `.tar.zst`, `--no-verify` checks only `manifest.json`, so omit `--no-verify` only when verifying the full compressed stream):
 
    ```bash

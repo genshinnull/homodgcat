@@ -70,6 +70,23 @@ def open_reader_from_spec(
     return DirectorySnapshotReader(spec.path, tree_paths=paths)
 
 
+def _has_official_readable(reader: base.SnapshotReader) -> bool:
+    return any(
+        file_path.lower().endswith(".txt")
+        for locale in LOCALES
+        for file_path in reader.list_files(f"Readable/{locale}")
+    )
+
+
+def _has_supplementary_readable(reader: base.SnapshotReader) -> bool:
+    return any(
+        file_path.lower().endswith(".txt")
+        for locale in LOCALES
+        for prefix in (locale, f"Readable/{locale}")
+        for file_path in reader.list_files(prefix)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Snapshot:
     version: Version
@@ -106,9 +123,9 @@ class Snapshot:
     @property
     def has_readable(self) -> bool:
         return (
-            any(file_path.endswith(".txt") for file_path in self.readable_reader.list_files())
+            _has_supplementary_readable(self.readable_reader)
             if self.readable_is_supplementary
-            else bool(self.readable_reader.list_files("Readable"))
+            else _has_official_readable(self.readable_reader)
         )
 
     @property
@@ -282,21 +299,18 @@ def build_timeline(configs: Sequence[config_models.ResolvedSourceConfig]) -> Sna
                     raise base.SourceError(
                         f"Orphan {config_models.BETA_READABLE_SOURCE_ID!r} {version.label!r}"
                     )
-        supplementary_readers = [
-            (version, beta_readable[version][1]) for version in sorted(beta_readable)
-        ]
+        latest_beta_readable: tuple[base.SnapshotReader, bool, Version] | None = None
         beta_snapshots: list[Snapshot] = []
         for offset, version in enumerate(sorted(beta_primary)):
             _, reader = beta_primary[version]
-            supplementary = next(
-                (item for item in reversed(supplementary_readers) if item[0].code <= version.code),
-                None,
-            )
+            supp_entry = beta_readable.get(version)
+            if supp_entry is not None and _has_supplementary_readable(supp_entry[1]):
+                latest_beta_readable = (supp_entry[1], True, version)
+            elif _has_official_readable(reader):
+                latest_beta_readable = (reader, False, version)
             readable_reader, readable_is_supplementary, readable_version = (
-                (supplementary[1], True, supplementary[0])
-                if supplementary
-                else (reader, False, version)
-                if reader.list_files("Readable")
+                latest_beta_readable
+                if latest_beta_readable is not None
                 else (latest_rel_reader, False, latest_rel_version)
             )
             beta_snapshots.append(

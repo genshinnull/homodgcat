@@ -168,7 +168,7 @@ class TestBundleRuntime:
         )
         assert [v.label for v in rep.versions] == ["0.9", "7.1", "7.2", "7.2.50", "7.2.51"]
         exp_m = [("REL", i, True, True) for i in range(3)]
-        exp_m += [("BETA", i, True, True) for i in (3, 4)]
+        exp_m += [("BETA", 3, True, True), ("BETA", 4, True, False)]
         got_m = [(v.channel, v.seq_idx, v.has_textmap, v.has_readable) for v in rep.versions]
         assert got_m == exp_m and rep.counts is not None
         assert rep.counts.versions == 5 and rep.counts.distinct_texts > 0

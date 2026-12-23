@@ -58,6 +58,29 @@ describe("sources helpers", () => {
         zh.search.filters.sourceLagItem,
       ),
     ).toBe("字幕为 7.2");
+
+    const betaIntraLag = laggingTextSources(
+      {
+        latest_rel: "7.3",
+        latest_beta: "7.3.51",
+        effective_latest: {
+          rel: { textmap: "7.3", readable: "7.3", subtitle: "7.3" },
+          beta: { textmap: "7.3.51", readable: "7.3.50", subtitle: "7.3" },
+        },
+      },
+      "BETA",
+    );
+    expect(betaIntraLag).toEqual([
+      { source: "Readable", version: "7.3.50" },
+      { source: "Subtitle", version: "7.3" },
+    ]);
+    expect(
+      formatLaggingTextSource(
+        betaIntraLag[0]!,
+        zh.search.filters.textSourceLabels,
+        zh.search.filters.sourceLagItem,
+      ),
+    ).toBe("阅读物为 7.3.50");
   });
 
   it("returns empty when all sources match channel latest or channel is unavailable", () => {

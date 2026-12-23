@@ -658,7 +658,7 @@ class TestCliEndToEnd:
         for lbl in (
             "versions:        5 (3 REL, 2 BETA)",
             "effective_latest.rel:  textmap=7.2 readable=7.2 subtitle=7.2",
-            "effective_latest.beta: textmap=7.2.51 readable=7.2.51 subtitle=7.2.51",
+            "effective_latest.beta: textmap=7.2.51 readable=7.2.50 subtitle=7.2.51",
             "changelog.excel:",
             "quests=",
         ):
