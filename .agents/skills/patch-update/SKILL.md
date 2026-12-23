@@ -16,7 +16,7 @@ Runbook for updating upstream data snapshots, tracked repository metadata, and A
 ## Guardrails
 
 - Follow `AGENTS.md`: never mutate upstream repos configured in `sources.json` except `git pull --ff-only`, pass `--json` to `homodgcat` CLI commands, and preserve all repository verification checks.
-- See `README.md` for source IDs (`rel-current`, `beta-primary`, `beta-readable`, and historical sources) and domain terms (`Active Window`, `Effective Latest`, `Text Source`).
+- See `README.md` for source IDs (`rel-current`, `beta-primary`, `beta-readable`, and historical sources).
 - Keep scope strictly to upstream data sources and tracked repository files.
 - Stop immediately and report to the user on any pull, `check`, `build bundle`, `pin`, `pack`, `inspect`, or test failure—do not patch pipeline or schema failures unprompted.
 - Do not create a git commit without explicit user confirmation (honor an upfront `commit` instruction; otherwise offer to commit at the end of Step 6).
