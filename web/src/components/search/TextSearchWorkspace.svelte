@@ -15,7 +15,7 @@
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import { SearchInput } from "@/components/shared";
+  import { AppLink, PageSizeSelector, SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type {
     BundleInfo,
@@ -105,6 +105,8 @@
   const t = $derived(getMessages(uiLang));
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
 
+  const TEXT_PAGE_SIZE_OPTIONS: readonly number[] = [25, 50, 100];
+
   const availableModes = $derived<readonly SearchMode[]>(
     changelogMode ? ["fuzzy", "exact"] : ["fuzzy", "exact", "key"],
   );
@@ -114,6 +116,32 @@
 
   const shownHits = $derived(response?.hits ?? []);
   const totalResults = $derived(response?.total ?? 0);
+  const maxBrowsablePages = $derived(
+    maxSearchOffset !== null && queryState.limit > 0
+      ? maxSearchOffset === 0
+        ? 1
+        : Math.max(1, Math.ceil(maxSearchOffset / queryState.limit))
+      : null,
+  );
+  const isCapOverflowError = $derived(
+    error !== null &&
+      queryState.mode !== "key" &&
+      maxBrowsablePages !== null &&
+      queryState.page > maxBrowsablePages,
+  );
+  const isTruncatedByCap = $derived(
+    queryState.mode !== "key" && maxSearchOffset !== null && totalResults > maxSearchOffset,
+  );
+  const matchedTotalPages = $derived(
+    queryState.limit > 0 ? Math.max(1, Math.ceil(totalResults / queryState.limit)) : 1,
+  );
+  const isOutOfRangePage = $derived(
+    queryState.mode !== "key" &&
+      response !== null &&
+      shownHits.length === 0 &&
+      totalResults > 0 &&
+      queryState.page > 1,
+  );
   const rangeStart = $derived(
     response !== null && totalResults > 0 && shownHits.length > 0 ? response.offset + 1 : 0,
   );
@@ -228,6 +256,14 @@
       { ...queryState, page: targetPage },
       { changelogMode, hasChannelDialogue },
     );
+  }
+
+  function handleLimitChange(nextLimit: number): void {
+    navigateWith({
+      ...queryState,
+      limit: nextLimit,
+      page: 1,
+    });
   }
 </script>
 
@@ -356,7 +392,53 @@
     </div>
   </section>
 
-  {#if error !== null}
+  {#if isCapOverflowError && maxSearchOffset !== null && maxBrowsablePages !== null}
+    <div
+      role="alert"
+      class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
+    >
+      <CircleX class="size-6 text-diff-del-foreground" aria-hidden="true" />
+      <div class="flex flex-col gap-1">
+        <p class="text-sm font-semibold text-foreground">
+          {formatMessage(t.search.results.capOverflowTitle, {
+            page: numberFormatter.format(queryState.page),
+            cap: numberFormatter.format(maxSearchOffset),
+          })}
+        </p>
+        <p class="max-w-lg text-xs leading-relaxed text-muted-foreground">
+          {formatMessage(t.search.results.capOverflowBody, {
+            limit: numberFormatter.format(queryState.limit),
+            maxPage: numberFormatter.format(maxBrowsablePages),
+          })}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center justify-center gap-2">
+        {#if maxBrowsablePages > 1}
+          <AppLink
+            href={buildPageUrl(maxBrowsablePages)}
+            prefetch
+            class="inline-flex min-h-10 items-center rounded-md bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-8"
+          >
+            {formatMessage(t.search.results.goToLastBrowsablePage, {
+              page: numberFormatter.format(maxBrowsablePages),
+            })}
+          </AppLink>
+        {/if}
+        <AppLink
+          href={buildPageUrl(1)}
+          prefetch
+          class={cn(
+            "inline-flex min-h-10 items-center rounded-md px-3.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-8",
+            maxBrowsablePages > 1
+              ? "border border-border bg-card font-medium text-foreground hover:bg-muted"
+              : "bg-primary font-semibold text-primary-foreground hover:bg-primary/90",
+          )}
+        >
+          {t.search.results.backToFirstPage}
+        </AppLink>
+      </div>
+    </div>
+  {:else if error !== null}
     <div
       role="alert"
       class="flex items-start gap-2.5 rounded-xl border border-diff-del-border bg-diff-del px-4 py-3 text-sm text-diff-del-foreground"
@@ -378,6 +460,17 @@
       <span class="font-mono">
         {#if totalResults === 0}
           {t.search.results.summaryZero}
+        {:else if shownHits.length === 0}
+          {formatMessage(t.search.results.summaryTotal, {
+            total: numberFormatter.format(totalResults),
+          })}
+        {:else if isTruncatedByCap && maxSearchOffset !== null}
+          {formatMessage(t.search.results.summaryRangeCapped, {
+            start: numberFormatter.format(rangeStart),
+            end: numberFormatter.format(rangeEnd),
+            total: numberFormatter.format(totalResults),
+            cap: numberFormatter.format(maxSearchOffset),
+          })}
         {:else}
           {formatMessage(t.search.results.summaryRange, {
             start: numberFormatter.format(rangeStart),
@@ -386,6 +479,16 @@
           })}
         {/if}
       </span>
+
+      {#if queryState.mode !== "key" && totalResults > 0}
+        <PageSizeSelector
+          value={queryState.limit}
+          options={TEXT_PAGE_SIZE_OPTIONS}
+          ariaLabel={t.search.results.pageSizeLabel}
+          formatOption={(count) => formatMessage(t.search.results.pageSizeOption, { count })}
+          onSelect={handleLimitChange}
+        />
+      {/if}
     </div>
 
     {#if shownHits.length === 0}
@@ -393,22 +496,72 @@
         class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
       >
         <SearchX class="size-6 text-muted-foreground" aria-hidden="true" />
-        <div class="flex flex-col gap-1">
-          <p class="text-sm font-semibold text-foreground">{t.search.results.emptyTitle}</p>
-          <p class="max-w-md text-xs text-muted-foreground">{t.search.results.emptyHint}</p>
-        </div>
-        {#if activeFilterCount > 0}
-          <Button variant="outline" size="sm" onclick={handleClearFilters}>
-            {t.search.clearAllFilters}
-          </Button>
+        {#if isOutOfRangePage}
+          <div class="flex flex-col gap-1">
+            <p class="text-sm font-semibold text-foreground">
+              {formatMessage(t.search.results.pageOutOfRangeTitle, {
+                page: numberFormatter.format(queryState.page),
+              })}
+            </p>
+            <p class="max-w-md text-xs text-muted-foreground">
+              {#if matchedTotalPages === 1}
+                {formatMessage(t.search.results.pageOutOfRangeBodySingle, {
+                  total: numberFormatter.format(totalResults),
+                  limit: numberFormatter.format(queryState.limit),
+                })}
+              {:else}
+                {formatMessage(t.search.results.pageOutOfRangeBody, {
+                  total: numberFormatter.format(totalResults),
+                  maxPage: numberFormatter.format(matchedTotalPages),
+                  limit: numberFormatter.format(queryState.limit),
+                })}
+              {/if}
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center justify-center gap-2">
+            {#if matchedTotalPages > 1}
+              <AppLink
+                href={buildPageUrl(matchedTotalPages)}
+                prefetch
+                class="inline-flex min-h-10 items-center rounded-md bg-primary px-3.5 text-xs font-semibold text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-8"
+              >
+                {formatMessage(t.search.results.goToLastBrowsablePage, {
+                  page: numberFormatter.format(matchedTotalPages),
+                })}
+              </AppLink>
+            {/if}
+            <AppLink
+              href={buildPageUrl(1)}
+              prefetch
+              class={cn(
+                "inline-flex min-h-10 items-center rounded-md px-3.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring sm:min-h-8",
+                matchedTotalPages > 1
+                  ? "border border-border bg-card font-medium text-foreground hover:bg-muted"
+                  : "bg-primary font-semibold text-primary-foreground hover:bg-primary/90",
+              )}
+            >
+              {t.search.results.backToFirstPage}
+            </AppLink>
+          </div>
+        {:else}
+          <div class="flex flex-col gap-1">
+            <p class="text-sm font-semibold text-foreground">{t.search.results.emptyTitle}</p>
+            <p class="max-w-md text-xs text-muted-foreground">{t.search.results.emptyHint}</p>
+          </div>
+          {#if activeFilterCount > 0}
+            <Button variant="outline" size="sm" onclick={handleClearFilters}>
+              {t.search.clearAllFilters}
+            </Button>
+          {/if}
         {/if}
       </div>
     {:else}
       <div class="flex flex-col gap-3">
-        {#each shownHits as hit (`${resultKeyPrefix}:${hit.doc_id}:${hit.change?.kind === "modified" ? hit.change.old_doc_id : "0"}`)}
+        {#each shownHits as hit, idx (`${resultKeyPrefix}:${hit.doc_id}:${hit.change?.kind === "modified" ? hit.change.old_doc_id : "0"}`)}
           <HitCard
             {hit}
             state={queryState}
+            deferred={idx >= 8}
             onOpenHistory={(target) => {
               historyTarget = target;
             }}
@@ -423,7 +576,7 @@
         <PaginationBar
           page={queryState.page}
           total={totalResults}
-          limit={response.limit ?? queryState.limit}
+          limit={queryState.limit}
           maxOffset={maxSearchOffset}
           {buildPageUrl}
         />

@@ -205,7 +205,7 @@ class QueryLimits(_Strict, frozen=True, kw_only=True):
     max_search_limit: int | None = 100
     max_search_offset: int | None = 50_000
     max_search_key_limit: int | None = 5
-    max_doc_keys_limit: int | None = 50
+    max_doc_keys_limit: int | None = 100
     max_doc_keys_offset: int | None = 500
     max_collection_limit: int | None = 50
     max_pool_radius: int | None = 25

@@ -16,15 +16,17 @@
   import { buildDuplicateNodeRefKeys } from "@/lib/dialogue-url.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { collectSharedSecondary } from "@/lib/text-render.ts";
+  import { cn } from "@/lib/utils.ts";
 
   interface Props {
     hit: SearchHit;
     state: TextSearchQueryState;
+    deferred?: boolean;
     onOpenHistory: (target: HistoryTarget) => void;
     onOpenKeys: (target: DocKeysTarget) => void;
   }
 
-  let { hit, state: queryState, onOpenHistory, onOpenKeys }: Props = $props();
+  let { hit, state: queryState, deferred = false, onOpenHistory, onOpenKeys }: Props = $props();
 
   let diffViewMode = $state<DiffViewMode>("diff");
   let copiedId = $state<string | null>(null);
@@ -123,7 +125,12 @@
   }
 </script>
 
-<article class="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+<article
+  class={cn(
+    "flex flex-col gap-3 rounded-xl border border-border bg-card p-4",
+    deferred && "deferred-hit-card",
+  )}
+>
   <span class="sr-only" role="status" aria-live="polite">{copiedAnnouncement}</span>
   <header class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -292,6 +299,7 @@
           <Button
             variant="outline"
             size="sm"
+            class="min-h-10 sm:min-h-8"
             onclick={() => onOpenKeys({ hit, state: queryState })}
           >
             <span>

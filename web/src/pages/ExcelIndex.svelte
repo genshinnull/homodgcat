@@ -3,6 +3,7 @@
   import ArrowDown from "@lucide/svelte/icons/arrow-down";
   import ArrowUp from "@lucide/svelte/icons/arrow-up";
   import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
+  import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import FileDiff from "@lucide/svelte/icons/file-diff";
   import Info from "@lucide/svelte/icons/info";
   import Table2 from "@lucide/svelte/icons/table-2";
@@ -206,16 +207,26 @@
     }
   }
 
-  function columnAriaSort(column: DirectorySortColumn): "ascending" | "descending" | undefined {
+  function sortButtonAriaLabel(column: DirectorySortColumn, label: string): string {
     if (sortColumn !== column) {
-      return undefined;
+      return label;
     }
-    return sortDir === "asc" ? "ascending" : "descending";
+    const direction =
+      sortDir === "asc" ? t.excel.directory.sortAscending : t.excel.directory.sortDescending;
+    return formatMessage(t.excel.directory.sortActiveLabel, { column: label, direction });
   }
 
   function resetAllFilters(): void {
     searchInput = "";
     activePill = "all";
+  }
+
+  function handleMobileSortSelect(
+    event: Event & { currentTarget: EventTarget & HTMLSelectElement },
+  ): void {
+    const next = event.currentTarget.value as DirectorySortColumn;
+    sortColumn = next;
+    sortDir = next === "file" ? "asc" : "desc";
   }
 </script>
 
@@ -354,14 +365,30 @@
       </div>
 
       <div
-        class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2 text-xs text-muted-foreground"
+        class="flex items-center justify-between gap-2 border-t border-border-subtle pt-2 text-xs text-muted-foreground md:hidden"
       >
-        <span>
-          {formatMessage(t.excel.directory.showingCount, {
-            shown: formatCount(filteredFiles.length),
-            total: formatCount(files.length),
-          })}
-        </span>
+        <label for="excel-directory-sort" class="font-medium text-muted-foreground">
+          {t.excel.directory.sortLabel}
+        </label>
+        <div class="relative inline-flex items-center">
+          <select
+            id="excel-directory-sort"
+            value={sortColumn}
+            onchange={handleMobileSortSelect}
+            class="archival-select h-9 rounded-lg border border-input bg-card pr-7 pl-2.5 text-xs font-medium text-foreground outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50"
+          >
+            <option value="hashes">{t.excel.directory.columns.hashes}</option>
+            <option value="diff">{t.excel.directory.columns.diff}</option>
+            <option value="records">{t.excel.directory.columns.records}</option>
+            <option value="size">{t.excel.directory.columns.size}</option>
+            <option value="debut">{t.excel.directory.columns.debut}</option>
+            <option value="file">{t.excel.directory.columns.file}</option>
+          </select>
+          <ChevronDown
+            class="pointer-events-none absolute right-2 size-3.5 text-muted-foreground"
+            aria-hidden="true"
+          />
+        </div>
       </div>
     </div>
 
@@ -381,238 +408,276 @@
         aria-labelledby="excel-directory-heading"
         class="overflow-hidden rounded-xl border border-border bg-card"
       >
-        <table class="w-full table-fixed border-collapse text-left text-sm">
-          <caption class="sr-only">
-            {formatMessage(t.excel.directory.tableCaption, {
-              channel: t.channels[queryState.channel],
-              locale: queryState.locale,
-            })}
-          </caption>
-          <colgroup>
-            <col class="w-auto" />
-            <col class="hidden w-24 md:table-column" />
-            <col class="hidden w-20 md:table-column" />
-            <col class="w-24" />
-            <col class="hidden w-20 sm:table-column" />
-            <col class="w-32 sm:w-36" />
-            <col class="w-22 sm:w-46" />
-          </colgroup>
-          <thead>
-            <tr
-              class="border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground"
+        <div
+          class="hidden border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground md:grid md:grid-cols-[minmax(0,1fr)_7.25rem_5.25rem_8.75rem_11rem] md:items-center lg:grid-cols-[minmax(0,1fr)_6.75rem_5.75rem_7.25rem_5.25rem_8.75rem_11rem]"
+        >
+          <div class="px-4 py-2.5">
+            <button
+              type="button"
+              aria-pressed={sortColumn === "file"}
+              aria-label={sortButtonAriaLabel("file", t.excel.directory.columns.file)}
+              onclick={() => toggleColumnSort("file")}
+              class="inline-flex items-center gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
-              <th scope="col" aria-sort={columnAriaSort("file")} class="px-4 py-2.5">
-                <button
-                  type="button"
-                  onclick={() => toggleColumnSort("file")}
-                  class="inline-flex items-center gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                >
-                  <span>{t.excel.directory.columns.file}</span>
-                  {#if sortColumn === "file" && sortDir === "asc"}
-                    <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else if sortColumn === "file" && sortDir === "desc"}
-                    <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else}
-                    <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
-                  {/if}
-                </button>
-              </th>
+              <span>{t.excel.directory.columns.file}</span>
+              {#if sortColumn === "file" && sortDir === "asc"}
+                <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
+              {:else if sortColumn === "file" && sortDir === "desc"}
+                <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
+              {:else}
+                <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
+              {/if}
+            </button>
+          </div>
 
-              <th
-                scope="col"
-                aria-sort={columnAriaSort("debut")}
-                class="hidden px-2.5 py-2.5 whitespace-nowrap md:table-cell"
-              >
-                <button
-                  type="button"
-                  onclick={() => toggleColumnSort("debut")}
-                  title={t.excel.directory.debutTooltip}
-                  class="inline-flex items-center gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                >
-                  <span>{t.excel.directory.columns.debut}</span>
-                  <Info class="size-3 text-muted-foreground/70" aria-hidden="true" />
-                  {#if sortColumn === "debut" && sortDir === "desc"}
-                    <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else if sortColumn === "debut" && sortDir === "asc"}
-                    <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else}
-                    <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
-                  {/if}
-                </button>
-              </th>
+          <div class="hidden px-2.5 py-2.5 whitespace-nowrap lg:block">
+            <button
+              type="button"
+              aria-pressed={sortColumn === "debut"}
+              aria-label={sortButtonAriaLabel("debut", t.excel.directory.columns.debut)}
+              onclick={() => toggleColumnSort("debut")}
+              title={t.excel.directory.debutTooltip}
+              class="inline-flex items-center gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <span>{t.excel.directory.columns.debut}</span>
+              <Info class="size-3 text-muted-foreground/70" aria-hidden="true" />
+              {#if sortColumn === "debut" && sortDir === "desc"}
+                <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
+              {:else if sortColumn === "debut" && sortDir === "asc"}
+                <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
+              {:else}
+                <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
+              {/if}
+            </button>
+          </div>
 
-              <th
-                scope="col"
-                aria-sort={columnAriaSort("records")}
-                class="hidden px-2.5 py-2.5 text-right whitespace-nowrap md:table-cell"
-              >
-                <button
-                  type="button"
-                  onclick={() => toggleColumnSort("records")}
-                  class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                >
-                  <span>{t.excel.directory.columns.records}</span>
-                  {#if sortColumn === "records" && sortDir === "desc"}
-                    <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else if sortColumn === "records" && sortDir === "asc"}
-                    <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else}
-                    <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
-                  {/if}
-                </button>
-              </th>
+          <div class="hidden px-2.5 py-2.5 text-right whitespace-nowrap lg:block">
+            <button
+              type="button"
+              aria-pressed={sortColumn === "records"}
+              aria-label={sortButtonAriaLabel("records", t.excel.directory.columns.records)}
+              onclick={() => toggleColumnSort("records")}
+              class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <span>{t.excel.directory.columns.records}</span>
+              {#if sortColumn === "records" && sortDir === "desc"}
+                <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
+              {:else if sortColumn === "records" && sortDir === "asc"}
+                <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
+              {:else}
+                <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
+              {/if}
+            </button>
+          </div>
 
-              <th
-                scope="col"
-                aria-sort={columnAriaSort("hashes")}
-                class="px-2.5 py-2.5 text-right whitespace-nowrap"
-              >
-                <button
-                  type="button"
-                  onclick={() => toggleColumnSort("hashes")}
-                  class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                >
-                  <span>{t.excel.directory.columns.hashes}</span>
-                  {#if sortColumn === "hashes" && sortDir === "desc"}
-                    <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else if sortColumn === "hashes" && sortDir === "asc"}
-                    <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else}
-                    <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
-                  {/if}
-                </button>
-              </th>
+          <div class="px-2.5 py-2.5 text-right whitespace-nowrap">
+            <button
+              type="button"
+              aria-pressed={sortColumn === "hashes"}
+              aria-label={sortButtonAriaLabel("hashes", t.excel.directory.columns.hashes)}
+              onclick={() => toggleColumnSort("hashes")}
+              class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <span>{t.excel.directory.columns.hashes}</span>
+              {#if sortColumn === "hashes" && sortDir === "desc"}
+                <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
+              {:else if sortColumn === "hashes" && sortDir === "asc"}
+                <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
+              {:else}
+                <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
+              {/if}
+            </button>
+          </div>
 
-              <th
-                scope="col"
-                aria-sort={columnAriaSort("size")}
-                class="hidden px-2.5 py-2.5 text-right whitespace-nowrap sm:table-cell"
-              >
-                <button
-                  type="button"
-                  onclick={() => toggleColumnSort("size")}
-                  class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                >
-                  <span>{t.excel.directory.columns.size}</span>
-                  {#if sortColumn === "size" && sortDir === "desc"}
-                    <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else if sortColumn === "size" && sortDir === "asc"}
-                    <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else}
-                    <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
-                  {/if}
-                </button>
-              </th>
+          <div class="px-2.5 py-2.5 text-right whitespace-nowrap">
+            <button
+              type="button"
+              aria-pressed={sortColumn === "size"}
+              aria-label={sortButtonAriaLabel("size", t.excel.directory.columns.size)}
+              onclick={() => toggleColumnSort("size")}
+              class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <span>{t.excel.directory.columns.size}</span>
+              {#if sortColumn === "size" && sortDir === "desc"}
+                <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
+              {:else if sortColumn === "size" && sortDir === "asc"}
+                <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
+              {:else}
+                <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
+              {/if}
+            </button>
+          </div>
 
-              <th
-                scope="col"
-                aria-sort={columnAriaSort("diff")}
-                class="px-2.5 py-2.5 text-right whitespace-nowrap"
-              >
-                <button
-                  type="button"
-                  onclick={() => toggleColumnSort("diff")}
-                  class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                >
-                  <span>{t.excel.directory.columns.diff}</span>
-                  {#if sortColumn === "diff" && sortDir === "desc"}
-                    <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else if sortColumn === "diff" && sortDir === "asc"}
-                    <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
-                  {:else}
-                    <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
-                  {/if}
-                </button>
-              </th>
+          <div class="px-2.5 py-2.5 text-right whitespace-nowrap">
+            <button
+              type="button"
+              aria-pressed={sortColumn === "diff"}
+              aria-label={sortButtonAriaLabel("diff", t.excel.directory.columns.diff)}
+              onclick={() => toggleColumnSort("diff")}
+              class="inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <span>{t.excel.directory.columns.diff}</span>
+              {#if sortColumn === "diff" && sortDir === "desc"}
+                <ArrowDown class="size-3.5 text-primary" aria-hidden="true" />
+              {:else if sortColumn === "diff" && sortDir === "asc"}
+                <ArrowUp class="size-3.5 text-primary" aria-hidden="true" />
+              {:else}
+                <ArrowUpDown class="size-3 text-muted-foreground/60" aria-hidden="true" />
+              {/if}
+            </button>
+          </div>
 
-              <th scope="col" class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
-                {t.excel.directory.columns.actions}
-              </th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border-subtle">
-            {#each visibleFiles as file, idx (file.filename)}
-              {const [stem, suffix] = $derived(splitExcelFilename(file.filename))}
-              {const fileHref = $derived(
-                buildExcelFileUrl(file.filename, {
-                  channel: queryState.channel,
-                  locale: queryState.locale,
-                }),
+          <div class="py-2.5 pr-4 pl-2 text-right whitespace-nowrap">
+            {t.excel.directory.columns.actions}
+          </div>
+        </div>
+
+        <ul class="divide-y divide-border-subtle">
+          {#each visibleFiles as file, idx (file.filename)}
+            {const [stem, suffix] = $derived(splitExcelFilename(file.filename))}
+            {const fileHref = $derived(
+              buildExcelFileUrl(file.filename, {
+                channel: queryState.channel,
+                locale: queryState.locale,
+              }),
+            )}
+            {const diffHref = $derived(
+              buildExcelDiffUrl(file.filename, {
+                channel: queryState.channel,
+                locale: queryState.locale,
+              }),
+            )}
+            <li
+              class={cn(
+                "flex flex-col gap-2 px-3.5 py-3 transition-colors hover:bg-surface-subtle/70 md:grid md:grid-cols-[minmax(0,1fr)_7.25rem_5.25rem_8.75rem_11rem] md:items-center md:gap-0 md:p-0 lg:grid-cols-[minmax(0,1fr)_6.75rem_5.75rem_7.25rem_5.25rem_8.75rem_11rem]",
+                idx >= 25 && "deferred-excel-row",
               )}
-              {const diffHref = $derived(
-                buildExcelDiffUrl(file.filename, {
-                  channel: queryState.channel,
-                  locale: queryState.locale,
-                }),
-              )}
-              <tr
-                class={cn(
-                  "transition-colors hover:bg-surface-subtle/70",
-                  idx >= 25 && "deferred-excel-row",
-                )}
-              >
-                <td class="px-4 py-2.5">
-                  <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-                    <AppLink
-                      href={fileHref}
-                      prefetch
-                      class="group min-w-0 font-mono text-sm font-medium break-all focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+            >
+              <div class="min-w-0 md:px-4 md:py-2.5">
+                <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <AppLink
+                    href={fileHref}
+                    prefetch
+                    class="group min-w-0 font-mono text-sm font-medium break-words focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  >
+                    <span lang="en" class="text-foreground group-hover:text-primary">
+                      {stem}
+                    </span>{#if suffix}<span lang="en" class="font-normal text-muted-foreground">
+                        {suffix}
+                      </span>{/if}
+                  </AppLink>
+                  {#if isNewFile(file)}
+                    <span
+                      class="inline-flex shrink-0 items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px text-[10px] font-medium text-diff-add-foreground"
                     >
-                      <span lang="en" class="text-foreground group-hover:text-primary">
-                        {stem}
-                      </span>{#if suffix}<span lang="en" class="font-normal text-muted-foreground">
-                          {suffix}
-                        </span>{/if}
-                    </AppLink>
-                    {#if isNewFile(file)}
-                      <span
-                        class="inline-flex shrink-0 items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px text-[10px] font-medium text-diff-add-foreground"
-                      >
-                        {t.excel.directory.newTableBadge}
-                      </span>
-                    {:else if file.diff !== null && file.diff !== undefined}
-                      <span
-                        class="inline-flex shrink-0 items-center rounded-full border border-diff-mod-border bg-diff-mod px-1.5 py-px text-[10px] font-medium text-diff-mod-foreground"
-                      >
-                        {t.excel.directory.modifiedTableBadge}
+                      {t.excel.directory.newTableBadge}
+                    </span>
+                  {:else if file.diff !== null && file.diff !== undefined}
+                    <span
+                      class="inline-flex shrink-0 items-center rounded-full border border-diff-mod-border bg-diff-mod px-1.5 py-px text-[10px] font-medium text-diff-mod-foreground"
+                    >
+                      {t.excel.directory.modifiedTableBadge}
+                    </span>
+                  {/if}
+                </div>
+              </div>
+
+              <div
+                class="hidden px-2.5 py-2.5 font-mono text-xs text-muted-foreground tabular-nums lg:block"
+              >
+                {file.first_seen ?? t.excel.directory.noChangesDash}
+              </div>
+
+              <div
+                class="hidden px-2.5 py-2.5 text-right font-mono text-xs text-foreground tabular-nums lg:block"
+              >
+                {formatCount(file.record_count ?? 0)}
+              </div>
+
+              <div
+                class="hidden px-2.5 py-2.5 text-right font-mono text-xs font-medium text-foreground tabular-nums md:block"
+              >
+                {formatCount(file.hash_count)}
+              </div>
+
+              <div
+                lang="en"
+                class="hidden px-2.5 py-2.5 text-right font-mono text-xs text-muted-foreground tabular-nums md:block"
+              >
+                {formatByteSize(file.byte_size ?? 0)}
+              </div>
+
+              <div
+                class="hidden px-2.5 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums md:block"
+              >
+                {#if file.diff !== null && file.diff !== undefined}
+                  <AppLink
+                    href={diffHref}
+                    prefetch
+                    class="inline-flex flex-wrap items-center justify-end gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  >
+                    {#if file.diff.added_records > 0}
+                      <span class="text-diff-add-foreground">
+                        +{formatCount(file.diff.added_records)}
                       </span>
                     {/if}
-                  </div>
-                </td>
+                    {#if file.diff.modified_records > 0}
+                      <span class="text-diff-mod-foreground">
+                        ~{formatCount(file.diff.modified_records)}
+                      </span>
+                    {/if}
+                    {#if file.diff.removed_records > 0}
+                      <span class="text-diff-del-foreground">
+                        -{formatCount(file.diff.removed_records)}
+                      </span>
+                    {/if}
+                  </AppLink>
+                {:else}
+                  <span class="text-muted-foreground">{t.excel.directory.noChangesDash}</span>
+                {/if}
+              </div>
 
-                <td
-                  class="hidden px-2.5 py-2.5 font-mono text-xs text-muted-foreground tabular-nums md:table-cell"
-                >
-                  {file.first_seen ?? t.excel.directory.noChangesDash}
-                </td>
-
-                <td
-                  class="hidden px-2.5 py-2.5 text-right font-mono text-xs text-foreground tabular-nums md:table-cell"
-                >
-                  {formatCount(file.record_count ?? 0)}
-                </td>
-
-                <td
-                  class="px-2.5 py-2.5 text-right font-mono text-xs font-medium text-foreground tabular-nums"
-                >
-                  {formatCount(file.hash_count)}
-                </td>
-
-                <td
-                  lang="en"
-                  class="hidden px-2.5 py-2.5 text-right font-mono text-xs text-muted-foreground tabular-nums sm:table-cell"
-                >
-                  {formatByteSize(file.byte_size ?? 0)}
-                </td>
-
-                <td
-                  class="px-2.5 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums"
-                >
+              <div class="hidden py-2.5 pr-4 pl-2 text-right whitespace-nowrap md:block">
+                <div class="inline-flex items-center justify-end gap-1.5 text-xs">
                   {#if file.diff !== null && file.diff !== undefined}
                     <AppLink
                       href={diffHref}
                       prefetch
-                      class="inline-flex flex-wrap items-center justify-end gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                      aria-label={`${t.excel.directory.openDiff} — ${file.filename}`}
+                      title={`${t.excel.directory.openDiff} — ${file.filename}`}
+                      class="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-border bg-surface-subtle px-2 font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                    >
+                      <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>{t.excel.directory.openDiff}</span>
+                    </AppLink>
+                  {/if}
+                  <AppLink
+                    href={fileHref}
+                    prefetch
+                    aria-label={`${t.excel.directory.browseFile} — ${file.filename}`}
+                    title={`${t.excel.directory.browseFile} — ${file.filename}`}
+                    class="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-medium whitespace-nowrap text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  >
+                    <Table2 class="size-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t.excel.directory.browseFile}</span>
+                  </AppLink>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-between gap-2 md:hidden">
+                <div
+                  class="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-xs text-muted-foreground tabular-nums"
+                >
+                  <span>
+                    {formatCount(file.hash_count)}
+                    {t.excel.directory.columns.hashes}
+                  </span>
+                  <span lang="en">{formatByteSize(file.byte_size ?? 0)}</span>
+                  {#if file.diff !== null && file.diff !== undefined}
+                    <AppLink
+                      href={diffHref}
+                      prefetch
+                      class="inline-flex items-center gap-1 rounded-md px-1 py-0.5 hover:bg-muted"
                     >
                       {#if file.diff.added_records > 0}
                         <span class="text-diff-add-foreground">
@@ -630,41 +695,35 @@
                         </span>
                       {/if}
                     </AppLink>
-                  {:else}
-                    <span class="text-muted-foreground">{t.excel.directory.noChangesDash}</span>
                   {/if}
-                </td>
+                </div>
 
-                <td class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
-                  <div class="inline-flex items-center justify-end gap-1.5 text-xs">
-                    {#if file.diff !== null && file.diff !== undefined}
-                      <AppLink
-                        href={diffHref}
-                        prefetch
-                        aria-label={`${t.excel.directory.openDiff} — ${file.filename}`}
-                        title={`${t.excel.directory.openDiff} — ${file.filename}`}
-                        class="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border border-border bg-surface-subtle font-medium whitespace-nowrap text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:w-auto sm:px-2"
-                      >
-                        <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
-                        <span class="hidden sm:inline">{t.excel.directory.openDiff}</span>
-                      </AppLink>
-                    {/if}
+                <div class="inline-flex items-center gap-1.5 text-xs">
+                  {#if file.diff !== null && file.diff !== undefined}
                     <AppLink
-                      href={fileHref}
+                      href={diffHref}
                       prefetch
-                      aria-label={`${t.excel.directory.browseFile} — ${file.filename}`}
-                      title={`${t.excel.directory.browseFile} — ${file.filename}`}
-                      class="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border border-border-subtle bg-card font-medium whitespace-nowrap text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring sm:w-auto sm:px-2"
+                      aria-label={`${t.excel.directory.openDiff} — ${file.filename}`}
+                      class="inline-flex min-h-9 items-center gap-1 rounded-md border border-border bg-surface-subtle px-2.5 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
                     >
-                      <Table2 class="size-3.5 shrink-0" aria-hidden="true" />
-                      <span class="hidden sm:inline">{t.excel.directory.browseFile}</span>
+                      <FileDiff class="size-3.5 shrink-0" aria-hidden="true" />
+                      <span>{t.excel.directory.openDiff}</span>
                     </AppLink>
-                  </div>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+                  {/if}
+                  <AppLink
+                    href={fileHref}
+                    prefetch
+                    aria-label={`${t.excel.directory.browseFile} — ${file.filename}`}
+                    class="inline-flex min-h-9 items-center gap-1 rounded-md border border-border-subtle bg-card px-2.5 font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  >
+                    <Table2 class="size-3.5 shrink-0" aria-hidden="true" />
+                    <span>{t.excel.directory.browseFile}</span>
+                  </AppLink>
+                </div>
+              </div>
+            </li>
+          {/each}
+        </ul>
       </div>
 
       {#if hiddenRemaining > 0}
@@ -672,6 +731,7 @@
           <Button
             variant="outline"
             size="sm"
+            class="min-h-11 w-full sm:min-h-9 sm:w-auto"
             onclick={() => {
               showAllRows = true;
             }}

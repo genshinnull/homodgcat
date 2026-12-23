@@ -43,7 +43,7 @@ class QueryCache:
     def __init__(
         self,
         *,
-        max_entries: int = 256,
+        max_entries: int = 512,
         max_concurrency: int | None = None,
     ) -> None:
         if max_entries < 0:

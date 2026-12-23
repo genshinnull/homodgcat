@@ -71,6 +71,10 @@
     "retry": {
       "en": "Retry",
       "zh-Hans": "重试"
+    },
+    "backToTop": {
+      "en": "Back to top",
+      "zh-Hans": "返回顶部"
     }
   },
   "footer": {
@@ -671,6 +675,10 @@
         "en": "0 results",
         "zh-Hans": "0 条结果"
       },
+      "summaryTotal": {
+        "en": "{total} results",
+        "zh-Hans": "共 {total} 条结果"
+      },
       "emptyTitle": {
         "en": "No matching texts found",
         "zh-Hans": "未找到匹配的文本"
@@ -814,6 +822,46 @@
       "copiedRuby": {
         "en": "Copied annotation",
         "zh-Hans": "已复制注音"
+      },
+      "pageSizeLabel": {
+        "en": "Results per page",
+        "zh-Hans": "每页结果数"
+      },
+      "pageSizeOption": {
+        "en": "{count} / page",
+        "zh-Hans": "{count} 条/页"
+      },
+      "summaryRangeCapped": {
+        "en": "Showing {start}–{end} of {total} results · first {cap} browsable",
+        "zh-Hans": "显示第 {start}–{end} 条，共 {total} 条结果 · 最多浏览前 {cap} 条"
+      },
+      "capOverflowTitle": {
+        "en": "Page {page} exceeds the {cap}-result browse limit",
+        "zh-Hans": "第 {page} 页超出 {cap} 条浏览上限"
+      },
+      "capOverflowBody": {
+        "en": "At {limit} per page, up to page {maxPage} can be browsed here. Narrow results with filters, reverse sort order, or query the local data bundle.",
+        "zh-Hans": "每页 {limit} 条时此处最多浏览至第 {maxPage} 页。请通过筛选缩小范围、切换排序方向，或使用本地数据包查询。"
+      },
+      "goToLastBrowsablePage": {
+        "en": "Go to page {page}",
+        "zh-Hans": "前往第 {page} 页"
+      },
+      "pageOutOfRangeTitle": {
+        "en": "Page {page} is out of range",
+        "zh-Hans": "第 {page} 页超出范围"
+      },
+      "pageOutOfRangeBody": {
+        "en": "Only {total} results matched ({maxPage} pages at {limit} / page).",
+        "zh-Hans": "仅匹配 {total} 条结果（每页 {limit} 条，共 {maxPage} 页）。"
+      },
+      "pageOutOfRangeBodySingle": {
+        "en": "{total} matched (1 page at {limit} / page).",
+        "zh-Hans": "共匹配 {total} 条结果（每页 {limit} 条，共 1 页）。"
+      },
+      "backToFirstPage": {
+        "en": "Back to page 1",
+        "zh-Hans": "返回第 1 页"
       }
     },
     "pagination": {
@@ -832,6 +880,18 @@
       "pageOf": {
         "en": "Page {page} of {total}",
         "zh-Hans": "第 {page} / {total} 页"
+      },
+      "jumpLabel": {
+        "en": "Jump to page",
+        "zh-Hans": "跳转到页码"
+      },
+      "jumpButton": {
+        "en": "Go",
+        "zh-Hans": "跳转"
+      },
+      "jumpOf": {
+        "en": "/ {total}",
+        "zh-Hans": "/ {total}"
       }
     },
     "historyDrawer": {
@@ -897,9 +957,9 @@
         "en": "Showing {shown} of {total} keys",
         "zh-Hans": "已显示 {shown} / {total} 个键"
       },
-      "capUpfrontHint": {
-        "en": "Up to {cap} keys can be browsed here. Narrow results with search filters or query the local data bundle for all {total}.",
-        "zh-Hans": "此处最多浏览前 {cap} 个键。可使用搜索筛选缩小范围，或下载本地数据包查询全部 {total} 个键。"
+      "countSummaryCapped": {
+        "en": "Showing {shown} of {total} keys · first {cap} browsable",
+        "zh-Hans": "已显示 {shown} / {total} 个键 · 最多浏览前 {cap} 个"
       },
       "capReachedNotice": {
         "en": "Reached the {cap}-key display limit (of {total}). Narrow results with search filters or query the local data bundle for all keys.",
@@ -2076,8 +2136,8 @@
         "zh-Hans": "加载角色列表失败。"
       },
       "poolSpeakersShowMore": {
-        "en": "Show {count} more speakers",
-        "zh-Hans": "展开更多 {count} 位角色"
+        "en": "Show all {count} remaining speakers",
+        "zh-Hans": "显示其余 {count} 位角色"
       },
       "conversationViewInCollection": {
         "en": "View in parent collection",
@@ -2319,13 +2379,21 @@
         "en": "BETA New",
         "zh-Hans": "测试服新增"
       },
-      "showingCount": {
-        "en": "Showing {shown} of {total} tables",
-        "zh-Hans": "显示 {shown} / {total} 张表"
+      "sortLabel": {
+        "en": "Sort tables",
+        "zh-Hans": "排序方式"
       },
-      "tableCaption": {
-        "en": "Excel tables in {channel} ({locale})",
-        "zh-Hans": "{channel} Excel 数据表列表（{locale}）"
+      "sortAscending": {
+        "en": "ascending",
+        "zh-Hans": "升序"
+      },
+      "sortDescending": {
+        "en": "descending",
+        "zh-Hans": "降序"
+      },
+      "sortActiveLabel": {
+        "en": "{column} ({direction})",
+        "zh-Hans": "{column}（{direction}）"
       },
       "columns": {
         "file": {

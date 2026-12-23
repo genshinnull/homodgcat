@@ -12,7 +12,13 @@
   import BilingualText from "@/components/search/BilingualText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import { AppLink, DiffViewToggle, SearchInput, type DiffViewMode } from "@/components/shared";
+  import {
+    AppLink,
+    DiffViewToggle,
+    PageSizeSelector,
+    SearchInput,
+    type DiffViewMode,
+  } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type {
     AddedExcelField,
@@ -63,6 +69,8 @@
     error,
     onOpenHistory,
   }: Props = $props();
+
+  const DIFF_PAGE_SIZE_OPTIONS: readonly number[] = [25, 50, 100];
 
   let searchInput = $derived(queryState.q);
   let viewMode = $state<DiffViewMode>("diff");
@@ -501,12 +509,24 @@
       {/if}
 
       {#if records.length > 0}
-        <div class="border-t border-border-subtle pt-2 text-xs text-muted-foreground">
-          {formatMessage(t.excel.diff.resultsCount, {
-            start: formatCount(rangeStart),
-            end: formatCount(rangeEnd),
-            total: formatCount(totalRecords),
-          })}
+        <div
+          class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2 text-xs text-muted-foreground"
+        >
+          <span>
+            {formatMessage(t.excel.diff.resultsCount, {
+              start: formatCount(rangeStart),
+              end: formatCount(rangeEnd),
+              total: formatCount(totalRecords),
+            })}
+          </span>
+
+          <PageSizeSelector
+            value={queryState.limit}
+            options={DIFF_PAGE_SIZE_OPTIONS}
+            ariaLabel={t.excel.file.pageSizeLabel}
+            formatOption={(count) => formatMessage(t.excel.file.pageSizeOption, { count })}
+            onSelect={(nextLimit) => navigateDiff({ limit: nextLimit, page: 1 })}
+          />
         </div>
       {/if}
     </div>
@@ -553,10 +573,10 @@
             <div
               class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface-subtle px-4 py-2.5"
             >
-              <div class="flex flex-wrap items-center gap-2">
+              <div class="flex min-w-0 flex-wrap items-center gap-2">
                 <span
                   class={cn(
-                    "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium",
+                    "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-xs font-medium",
                     recordKindBadgeClass(rec.change_kind),
                   )}
                 >
@@ -564,11 +584,15 @@
                 </span>
 
                 {#if rec.record_id !== null && rec.record_id !== undefined}
-                  <span class="inline-flex items-baseline gap-1 font-mono text-sm">
-                    <span lang="en" class="text-xs text-muted-foreground">
+                  <span
+                    class="inline-flex min-w-0 flex-wrap items-baseline gap-1 font-mono text-sm"
+                  >
+                    <span lang="en" class="shrink-0 text-xs text-muted-foreground">
                       {formatMessage(t.excel.file.recordIdPrefix, { field: idFieldLabel })}
                     </span>
-                    <span lang="en" class="font-semibold text-foreground">{rec.record_id}</span>
+                    <span lang="en" class="font-semibold break-all text-foreground">
+                      {rec.record_id}
+                    </span>
                   </span>
                 {:else}
                   <span class="font-mono text-sm font-semibold text-foreground">
@@ -658,14 +682,14 @@
                     <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                       <code
                         lang="en"
-                        class="rounded-md border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-xs font-medium text-code-key"
+                        class="rounded-md border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-xs font-medium break-all text-code-key"
                       >
                         {fld.field}
                       </code>
                       {#if rec.change_kind === "modified"}
                         <span
                           class={cn(
-                            "inline-flex items-center rounded-full border px-1.5 py-px text-[11px] font-medium",
+                            "inline-flex shrink-0 items-center rounded-full border px-1.5 py-px text-[11px] font-medium",
                             recordKindBadgeClass(fld.kind),
                           )}
                         >
@@ -673,11 +697,11 @@
                         </span>
                       {/if}
                       {#if fld.kind === "modified" && fld.old_text_key !== fld.new_text_key}
-                        <span lang="en" class="font-mono text-xs text-muted-foreground">
+                        <span lang="en" class="font-mono text-xs break-all text-muted-foreground">
                           #{fld.old_text_key} → #{fld.new_text_key}
                         </span>
                       {:else}
-                        <span lang="en" class="font-mono text-xs text-muted-foreground">
+                        <span lang="en" class="font-mono text-xs break-all text-muted-foreground">
                           #{historyKey}
                         </span>
                       {/if}

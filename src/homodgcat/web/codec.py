@@ -50,7 +50,7 @@ from homodgcat.web.models import (
     TextSearchQueryState,
 )
 
-DEFAULT_PAGE_SIZE = 20
+DEFAULT_PAGE_SIZE = 50
 DEFAULT_DIALOGUE_PAGE_SIZE = 50
 DEFAULT_EXCEL_RECORDS_PAGE_SIZE = 25
 MAX_EXCEL_RECORDS_PAGE_SIZE = 50
@@ -556,16 +556,24 @@ def decode_text_search(
     parsed_limit = _parse_optional_int(
         _first_param(params, "limit"), "limit", errors, minimum=1, maximum=max_limit
     )
-    limit = DEFAULT_PAGE_SIZE if parsed_limit is None else parsed_limit
+    limit = min(DEFAULT_PAGE_SIZE, max_limit) if parsed_limit is None else parsed_limit
 
+    max_page = (_MAX_SQLITE_INT // limit) + 1 if limit > 0 else 1
     parsed_page = _parse_optional_int(
-        _first_param(params, "page"), "page", errors, minimum=1, maximum=_MAX_SQLITE_INT
+        _first_param(params, "page"), "page", errors, minimum=1, maximum=max_page
     )
     page = 1 if parsed_page is None else parsed_page
     offset = (page - 1) * limit
-    if limits.max_search_offset is not None and offset > limits.max_search_offset:
-        errors.append(f"Page offset exceeds maximum ({limits.max_search_offset})")
-        page = 1
+    effective_limit = limit
+    if limits.max_search_offset is not None:
+        max_items = limits.max_search_offset
+        if max_items == 0:
+            if offset > 0:
+                errors.append("Page exceeds maximum browsable results (0)")
+        elif offset >= max_items:
+            errors.append(f"Page exceeds maximum browsable results ({max_items:,})")
+        else:
+            effective_limit = min(limit, max_items - offset)
 
     text_query: TextQuery | None = None
     q_state = "" if len(q_raw) > MAX_SEARCH_QUERY_CHARS else q_raw
@@ -678,7 +686,7 @@ def decode_text_search(
         activity_id=activity_id,
         secondary_locale=secondary_locale,
         sort=sort,
-        limit=limit,
+        limit=effective_limit,
         offset=offset,
         key_limit=key_limit,
     )
@@ -753,16 +761,30 @@ def decode_doc_keys_request(
     if raw_fs_kind not in {"value", "pair"}:
         errors.append(f"Invalid first-seen kind: {raw_fs_kind!r}")
 
-    max_limit = limits.max_doc_keys_limit if limits.max_doc_keys_limit is not None else 50
+    max_limit = limits.max_doc_keys_limit if limits.max_doc_keys_limit is not None else 100
     limit = _parse_optional_int(
         _first_param(params, "limit"), "limit", errors, minimum=1, maximum=max_limit
     )
+    default_limit = min(20, max_limit)
+    if limits.max_doc_keys_offset is not None and limits.max_doc_keys_offset > 0:
+        default_limit = min(default_limit, limits.max_doc_keys_offset)
+    resolved_limit = default_limit if limit is None else limit
     max_offset = (
-        _MAX_SQLITE_INT if limits.max_doc_keys_offset is None else limits.max_doc_keys_offset
+        _MAX_SQLITE_INT
+        if limits.max_doc_keys_offset is None
+        else max(0, limits.max_doc_keys_offset - 1)
     )
     offset = _parse_optional_int(
         _first_param(params, "offset"), "offset", errors, minimum=0, maximum=max_offset
     )
+    resolved_offset = 0 if offset is None else offset
+    if (
+        limits.max_doc_keys_offset is not None
+        and limits.max_doc_keys_offset > 0
+        and not errors
+        and resolved_offset + resolved_limit > limits.max_doc_keys_offset
+    ):
+        errors.append(f"offset + limit cannot exceed {limits.max_doc_keys_offset}")
 
     chapter_id = _parse_optional_int(
         _first_param(params, "chapter"), "chapter", errors, minimum=0, maximum=_MAX_SQLITE_INT
@@ -808,8 +830,8 @@ def decode_doc_keys_request(
         chapter_id=chapter_id,
         activity_id=activity_id,
         secondary_locale=secondary_locale,
-        limit=20 if limit is None else limit,
-        offset=0 if offset is None else offset,
+        limit=resolved_limit,
+        offset=resolved_offset,
     )
 
 

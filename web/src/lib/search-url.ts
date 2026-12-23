@@ -8,7 +8,7 @@ export type RefKind = TextSearchQueryState["ref_kinds"][number];
 export type SearchSort = NonNullable<TextSearchQueryState["sort"]>;
 export type ChangelogFilter = NonNullable<TextSearchQueryState["changelog"]>;
 
-const DEFAULT_PAGE_SIZE = 20;
+const DEFAULT_PAGE_SIZE = 50;
 
 export function createDefaultSearchState(
   overrides: Partial<TextSearchQueryState> = {},
@@ -294,7 +294,7 @@ export function buildDocKeysHelperUrl(
   state: TextSearchQueryState,
   shortSha: string,
   offset: number,
-  limit = 50,
+  limit = 100,
   hasChannelDialogue = true,
 ): string {
   const effectiveState = hasChannelDialogue ? state : withClearedDialogueFilters(state);

@@ -385,7 +385,7 @@ class TextSearchQueryState(msgspec.Struct, frozen=True, kw_only=True):
             excel_filename=None,
             sort=None,
             page=1,
-            limit=20,
+            limit=50,
         )
 
 

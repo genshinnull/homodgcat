@@ -102,7 +102,7 @@ class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
     vite_port: int = 5173
     vite_set_environment: bool = False
     trusted_proxies: str | None = "127.0.0.1,::1"
-    cache_max_entries: int = 256
+    cache_max_entries: int = 512
     max_concurrency: int = 8
     log_json: bool = True
     log_level: str = "INFO"
@@ -148,7 +148,7 @@ def load_web_settings() -> WebSettings:
     trusted_proxies = (
         "127.0.0.1,::1" if trusted_proxies_raw is None else (trusted_proxies_raw or None)
     )
-    cache_max_entries = _parse_int_env("HOMODGCAT_CACHE_MAX_ENTRIES", default=256, minimum=0)
+    cache_max_entries = _parse_int_env("HOMODGCAT_CACHE_MAX_ENTRIES", default=512, minimum=0)
     max_concurrency = _parse_int_env("HOMODGCAT_MAX_CONCURRENCY", default=8, minimum=1)
     log_level = os.getenv("HOMODGCAT_LOG_LEVEL", "DEBUG" if debug else "INFO").strip().upper()
     return WebSettings(

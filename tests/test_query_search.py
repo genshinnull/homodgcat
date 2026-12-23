@@ -3145,7 +3145,7 @@ def test_query_limits_defaults_and_unbounded_preset(_rel_beta_searcher: BundleSe
         "excel_full_threshold|max_autocomplete_limit"
     )
     assert msgspec.structs.asdict(defaults) == dict(
-        zip(exp_names, (100, 50_000, 5, 50, 500, 50, 25, 500, 5_000, 20), strict=True)
+        zip(exp_names, (100, 50_000, 5, 100, 500, 50, 25, 500, 5_000, 20), strict=True)
     )
     unbounded = QueryLimits.unbounded()
     assert all(getattr(unbounded, f) is None for f in _LIMIT_FIELDS if f != "excel_full_threshold")
@@ -3178,8 +3178,9 @@ def test_query_limits_default_caps_reject_exceeding_and_none(
         _search_req(key_limit=None),
     ):
         fx.assert_raises(ValueError, t.search, req)
-    for lim in (51, None):
+    for lim in (101, None):
         fx.assert_raises(ValueError, t.doc_keys, qm.DocKeysRequest(doc_id=1, limit=lim))
+    assert t.doc_keys(qm.DocKeysRequest(doc_id=1, limit=100)).limit == 100
     dk_at_cap = t.doc_keys(qm.DocKeysRequest(doc_id=1, offset=500))
     assert dk_at_cap.offset == 500 and dk_at_cap.keys == []
     fx.assert_raises(ValueError, t.doc_keys, qm.DocKeysRequest(doc_id=1, offset=501))
@@ -4540,6 +4541,22 @@ def test_excel_records_search_alignment_and_filtered_diff(
     assert raw_capped.matched_capped is True
     assert len(raw_capped.records) == 5
     assert [r.record_index for r in raw_capped.records] == [1, 2, 3, 4, 5]
+
+    cold_p1 = large_searcher.excel.get_records(_LG, page=1, limit=1)
+    warm_p2 = large_searcher.excel.get_records(_LG, page=2, limit=1)
+    warm_p1 = large_searcher.excel.get_records(_LG, page=1, limit=1)
+    assert warm_p1 == cold_p1
+    assert len(cold_p1.records) == 1
+    assert len(warm_p2.records) == 1
+    assert cold_p1.records[0].record_index != warm_p2.records[0].record_index
+    target_rid = warm_p2.records[0].record_id
+    assert target_rid is not None
+    warm_by_id = large_searcher.excel.get_records(_LG, record_id=target_rid, limit=1)
+    assert warm_by_id.page == 2
+    assert warm_by_id.records[0].record_id == target_rid
+    large_searcher.excel.clear_cache()
+    reloaded_p2 = large_searcher.excel.get_records(_LG, page=2, limit=1)
+    assert reloaded_p2 == warm_p2
 
     raw_indent = b'[\n  {\n    "id": 1\n  },\n  {\n    "id": 2\n  }\n]\n'
     indent_matches, indent_capped = xl_loc.search_raw_excel_records(raw_indent, "  {")

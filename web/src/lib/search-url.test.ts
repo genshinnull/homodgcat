@@ -31,7 +31,10 @@ describe("sources", () => {
 
 describe("search-url", () => {
   it("builds minimal canonical URLs for default and filtered text searches", () => {
+    expect(createDefaultSearchState().limit).toBe(50);
     expect(buildTextSearchUrl(createDefaultSearchState())).toBe("/text");
+    expect(buildTextSearchUrl(createDefaultSearchState({ limit: 25 }))).toBe("/text?limit=25");
+    expect(buildTextSearchUrl(createDefaultSearchState({ limit: 100 }))).toBe("/text?limit=100");
     expect(
       buildTextSearchUrl(createDefaultSearchState({ changelog: "all" }), { changelogMode: true }),
     ).toBe("/changelog/text");
@@ -219,7 +222,7 @@ describe("search-url", () => {
     expect(docUrl).toContain("change_kind=modified");
     expect(docUrl).toContain("old_doc_id=77");
     expect(docUrl).not.toContain("secondary=");
-    expect(docUrl).toContain("limit=50");
+    expect(docUrl).toContain("limit=100");
     expect(docUrl).toContain("offset=5");
     expect(docUrl).toContain("v=dbca4e71");
 

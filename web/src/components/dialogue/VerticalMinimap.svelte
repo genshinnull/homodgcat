@@ -231,7 +231,7 @@
   <aside
     {@attach bindLensSync}
     aria-label={t.dialogue.reader.minimapAriaLabel}
-    class="fixed top-[calc(var(--sticky-header-offset)+1rem)] right-2.5 bottom-6 z-20 hidden select-none lg:flex lg:items-stretch"
+    class="fixed top-[calc(var(--sticky-header-offset)+1rem)] right-2.5 bottom-20 z-20 hidden select-none lg:flex lg:items-stretch"
   >
     {#if hoverFrac !== null && hoverTooltipText.length > 0}
       <div

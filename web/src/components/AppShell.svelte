@@ -12,7 +12,7 @@
   import type { Snippet } from "svelte";
 
   import brandIconUrl from "@/assets/brand-icon.png";
-  import { AppLink } from "@/components/shared";
+  import { AppLink, BackToTop } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type { BundleInfo } from "@/generated/types";
   import { formatMessage, getMessages, getUiLang, toggleUiLang } from "@/lib/i18n.svelte.ts";
@@ -133,7 +133,7 @@
   </span>
 {/snippet}
 
-<div class="flex min-h-screen flex-col bg-background text-foreground">
+<div class="relative flex min-h-screen flex-col bg-background text-foreground">
   <a
     href="#main-content"
     class="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-primary focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-primary-foreground focus:outline-2 focus:outline-offset-2 focus:outline-ring"
@@ -325,7 +325,7 @@
   <main
     id="main-content"
     tabindex="-1"
-    class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-5 px-4 py-5 focus:outline-none sm:px-6"
+    class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-5 px-4 pt-5 pb-16 focus:outline-none sm:px-6 sm:pb-10"
   >
     {@render children()}
   </main>
@@ -483,4 +483,6 @@
       </dl>
     </div>
   </footer>
+
+  <BackToTop />
 </div>

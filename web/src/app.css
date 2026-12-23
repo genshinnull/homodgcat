@@ -414,9 +414,19 @@
     contain-intrinsic-size: auto none auto 220px;
   }
 
+  .deferred-hit-card {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 220px;
+  }
+
+  .deferred-speaker-row {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 52px;
+  }
+
   .deferred-excel-row {
     content-visibility: auto;
-    contain-intrinsic-size: auto none auto 48px;
+    contain-intrinsic-size: auto none auto 56px;
   }
 }
 

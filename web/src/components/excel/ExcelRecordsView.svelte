@@ -15,7 +15,7 @@
 
   import BilingualText from "@/components/search/BilingualText.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import { AppLink, SearchInput } from "@/components/shared";
+  import { AppLink, PageSizeSelector, SearchInput } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import { Input } from "@/components/ui/input";
   import type {
@@ -165,9 +165,6 @@
   }
 
   function handleLimitChange(nextLimit: number): void {
-    if (nextLimit === queryState.limit) {
-      return;
-    }
     router.get(
       buildExcelFileUrl(filename, {
         channel: queryState.channel,
@@ -367,27 +364,13 @@
         {/if}
       </div>
 
-      <div
-        role="group"
-        aria-label={t.excel.file.pageSizeLabel}
-        class="inline-flex items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-      >
-        {#each [25, 50] as sizeOpt (sizeOpt)}
-          <button
-            type="button"
-            aria-pressed={queryState.limit === sizeOpt}
-            onclick={() => handleLimitChange(sizeOpt)}
-            class={cn(
-              "inline-flex h-6 items-center rounded-md px-2 font-mono text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-              queryState.limit === sizeOpt
-                ? "bg-primary font-semibold text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            {formatMessage(t.excel.file.pageSizeOption, { count: sizeOpt })}
-          </button>
-        {/each}
-      </div>
+      <PageSizeSelector
+        value={queryState.limit}
+        options={[25, 50]}
+        ariaLabel={t.excel.file.pageSizeLabel}
+        formatOption={(count) => formatMessage(t.excel.file.pageSizeOption, { count })}
+        onSelect={handleLimitChange}
+      />
     </div>
   </div>
 

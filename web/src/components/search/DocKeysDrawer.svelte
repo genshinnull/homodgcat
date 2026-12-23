@@ -418,14 +418,16 @@
     {copiedId !== null ? t.search.results.copiedKey : ""}
   </span>
 
-  <div class="flex flex-wrap items-start justify-between gap-3 border-b border-border px-5 py-4">
-    <div class="flex min-w-0 flex-1 flex-col gap-1.5">
-      <h2 id="doc-keys-drawer-title" class="text-base font-semibold tracking-tight">
+  <div
+    class="flex flex-wrap items-start justify-between gap-2 border-b border-border px-4 py-3 sm:gap-3 sm:px-5 sm:py-4"
+  >
+    <div class="flex min-w-0 flex-1 flex-col gap-1 sm:gap-1.5">
+      <h2 id="doc-keys-drawer-title" class="text-sm font-semibold tracking-tight sm:text-base">
         {t.search.keysDrawer.title}
       </h2>
 
       {#if target !== null}
-        <div class="flex flex-wrap items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1 sm:gap-1.5">
           <Badge variant="secondary" class="font-mono" lang="en">{target.hit.text_source}</Badge>
           <Badge variant="outline" class="font-mono" lang="en">{target.hit.locale}</Badge>
           {#if target.state.channel === "BETA"}
@@ -473,28 +475,28 @@
         {/if}
 
         {#if textPreview}
-          <p lang={primaryLang} class="line-clamp-2 text-xs leading-relaxed text-muted-foreground">
+          <p
+            lang={primaryLang}
+            class="line-clamp-1 text-xs leading-relaxed text-muted-foreground sm:line-clamp-2"
+          >
             {textPreview}
           </p>
         {/if}
 
-        <div class="flex flex-col gap-1 pt-0.5">
-          <span class="font-mono text-xs text-muted-foreground">
+        <span class="pt-0.5 font-mono text-xs text-muted-foreground">
+          {#if windowSummary?.isTruncatedByCap && !windowSummary.isCapReached}
+            {formatMessage(t.search.keysDrawer.countSummaryCapped, {
+              shown: numberFormatter.format(allKeys.length),
+              total: numberFormatter.format(totalKeys),
+              cap: numberFormatter.format(windowSummary.browsableTotal),
+            })}
+          {:else}
             {formatMessage(t.search.keysDrawer.countSummary, {
               shown: numberFormatter.format(allKeys.length),
               total: numberFormatter.format(totalKeys),
             })}
-          </span>
-
-          {#if windowSummary?.isTruncatedByCap && !windowSummary.isCapReached}
-            <p class="text-xs text-muted-foreground">
-              {formatMessage(t.search.keysDrawer.capUpfrontHint, {
-                cap: numberFormatter.format(windowSummary.browsableTotal),
-                total: numberFormatter.format(totalKeys),
-              })}
-            </p>
           {/if}
-        </div>
+        </span>
       {/if}
     </div>
 
@@ -503,6 +505,7 @@
         type="submit"
         variant="ghost"
         size="icon"
+        class="size-11 sm:size-8"
         aria-label={t.search.keysDrawer.close}
         title={t.search.keysDrawer.close}
       >
@@ -559,6 +562,7 @@
             <Button
               variant="outline"
               size="sm"
+              class="min-h-11 w-full sm:min-h-9 sm:w-auto"
               disabled={isLoading}
               onclick={() => void fetchNextBatch()}
             >

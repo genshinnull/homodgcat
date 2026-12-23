@@ -1,5 +1,5 @@
-const DOC_KEYS_INITIAL_TARGET = 50;
-const DOC_KEYS_BATCH_SIZE = 50;
+const DOC_KEYS_INITIAL_TARGET = 100;
+const DOC_KEYS_BATCH_SIZE = 100;
 export const DOC_KEYS_DEFER_AFTER_INDEX = 12;
 
 interface DocKeysWindowSummary {

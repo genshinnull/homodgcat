@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import threading
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 
 import msgspec
@@ -31,6 +33,128 @@ _MAX_RECORDS_PAGE_LIMIT = 100
 _MIN_RAW_SEARCH_CHARS = 2
 _DEFAULT_MAX_RAW_MATCHES = 1_000
 _INDEX_SEGMENT_RE = re.compile(r"\[\d+\]")
+_RECORD_INDEX_CACHE_MAX_ENTRIES = 32
+_RECORD_INDEX_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_ESTIMATED_BYTES_PER_RECORD = 384
+_ESTIMATED_BYTES_PER_LINE_HASH = 128
+
+
+class _ExcelRecordIndex(msgspec.Struct, frozen=True, kw_only=True):
+    raw_bytes: bytes
+    estimated_bytes: int
+    line_hashes: list[tuple[int, str]]
+    total_lines: int
+    total_records: int
+    spans: list[tuple[int, int]]
+    span_starts: list[int]
+    byte_spans: list[tuple[int, int]]
+    id_field: str | None
+    record_ids: list[str | None]
+    record_id_to_idx: dict[str, int]
+    field_counts: list[int]
+    localized_indices: list[int]
+
+
+class _ExcelRecordIndexCache:
+    __slots__ = ("_entries", "_lock", "_max_bytes", "_max_entries", "_total_bytes")
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = _RECORD_INDEX_CACHE_MAX_ENTRIES,
+        max_bytes: int = _RECORD_INDEX_CACHE_MAX_BYTES,
+    ) -> None:
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._entries: OrderedDict[tuple[Channel, str], _ExcelRecordIndex] = OrderedDict()
+        self._total_bytes = 0
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[Channel, str]) -> _ExcelRecordIndex | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            return entry
+
+    def put(self, key: tuple[Channel, str], entry: _ExcelRecordIndex) -> None:
+        entry_bytes = entry.estimated_bytes
+        if entry_bytes > self._max_bytes:
+            return
+        with self._lock:
+            existing = self._entries.pop(key, None)
+            if existing is not None:
+                self._total_bytes -= existing.estimated_bytes
+            self._entries[key] = entry
+            self._total_bytes += entry_bytes
+            while self._entries and (
+                len(self._entries) > self._max_entries or self._total_bytes > self._max_bytes
+            ):
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= evicted.estimated_bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+
+def _build_record_index(
+    raw_bytes: bytes,
+    line_hashes: list[tuple[int, str]],
+) -> _ExcelRecordIndex:
+    decoded_with_ends = raw_bytes.decode("utf-8").splitlines(keepends=True)
+    line_offsets: list[int] = [0]
+    pos = 0
+    for line_with_end in decoded_with_ends:
+        pos += len(line_with_end.encode("utf-8"))
+        line_offsets.append(pos)
+    all_lines = [line_with_end.rstrip("\r\n") for line_with_end in decoded_with_ends]
+    total_lines = len(all_lines)
+    is_dod = exl.is_canonical_dict_of_dicts(all_lines)
+    spans = exl.find_top_level_record_spans(all_lines, is_dict_of_dicts=is_dod)
+    total_records = len(spans)
+    span_starts = [span[0] for span in spans]
+    byte_spans = [(line_offsets[start_ln - 1], line_offsets[end_ln]) for start_ln, end_ln in spans]
+    hash_roots = exl.extract_hash_root_fields(all_lines, line_hashes)
+    id_field, record_ids, field_counts = exl.resolve_record_ids(
+        msgspec.json.decode(raw_bytes), hash_roots=hash_roots
+    )
+    if len(record_ids) < total_records:
+        record_ids.extend([None] * (total_records - len(record_ids)))
+    if len(field_counts) < total_records:
+        field_counts.extend([0] * (total_records - len(field_counts)))
+    record_id_to_idx: dict[str, int] = {}
+    for idx, rid in enumerate(record_ids[:total_records]):
+        if rid is not None and rid not in record_id_to_idx:
+            record_id_to_idx[rid] = idx
+    localized_acc: set[int] = set()
+    if spans and line_hashes:
+        for line_no, _ in line_hashes:
+            rec_idx = bisect_right(span_starts, line_no) - 1
+            if 0 <= rec_idx < total_records and spans[rec_idx][0] <= line_no <= spans[rec_idx][1]:
+                localized_acc.add(rec_idx)
+    localized_indices = sorted(localized_acc)
+    estimated_bytes = (
+        len(raw_bytes)
+        + total_records * _ESTIMATED_BYTES_PER_RECORD
+        + len(line_hashes) * _ESTIMATED_BYTES_PER_LINE_HASH
+    )
+    return _ExcelRecordIndex(
+        raw_bytes=raw_bytes,
+        estimated_bytes=estimated_bytes,
+        line_hashes=line_hashes,
+        total_lines=total_lines,
+        total_records=total_records,
+        spans=spans,
+        span_starts=span_starts,
+        byte_spans=byte_spans,
+        id_field=id_field,
+        record_ids=record_ids,
+        record_id_to_idx=record_id_to_idx,
+        field_counts=field_counts,
+        localized_indices=localized_indices,
+    )
 
 
 def _as_bytes(value: object) -> bytes:
@@ -382,6 +506,10 @@ class ExcelService:
             version_labels if version_labels is not None else {}
         )
         self._text_service = text_service
+        self._record_index_cache = _ExcelRecordIndexCache()
+
+    def clear_cache(self) -> None:
+        self._record_index_cache.clear()
 
     def _version_label_opt(self, raw: object) -> str | None:
         if raw is None:
@@ -655,12 +783,17 @@ class ExcelService:
         norm_name = normalize_excel_name(filename)
         channel_suffix = "beta" if channel == "BETA" else "rel"
         locale_code = LOCALE_TO_CODE[locale]
+        cache_key = (channel, norm_name)
+        cached_index = self._record_index_cache.get(cache_key)
+        select_blobs = (
+            "" if cached_index is not None else "efc.content_zstd, efc.line_hashes_zstd, "
+        )
         sql = (
             f"SELECT ef.first_seen_code, ef.line_count_{channel_suffix} AS line_count, "
             f"ef.hash_count_{channel_suffix} AS hash_count, "
             f"ef.record_count_{channel_suffix} AS record_count, "
             f"ef.byte_size_{channel_suffix} AS byte_size, "
-            "efc.content_zstd, efc.line_hashes_zstd, "
+            f"{select_blobs}"
             "ec.change_kind, ec.added_records, ec.removed_records, ec.modified_records, "
             "ec.diff_zstd FROM excel_files ef "
             "JOIN excel_file_contents efc ON efc.file_id = ef.file_id "
@@ -686,8 +819,12 @@ class ExcelService:
                 max_docs=max_raw_matches,
             )
 
-        raw_bytes = exl.decompress_excel_bytes(_as_bytes(row["content_zstd"]))
-        line_hashes = exl.decode_line_hashes(_as_bytes(row["line_hashes_zstd"]))
+        if cached_index is not None:
+            raw_bytes = cached_index.raw_bytes
+            line_hashes = cached_index.line_hashes
+        else:
+            raw_bytes = exl.decompress_excel_bytes(_as_bytes(row["content_zstd"]))
+            line_hashes = exl.decode_line_hashes(_as_bytes(row["line_hashes_zstd"]))
         first_seen = self._version_label_opt(row["first_seen_code"])
         hash_count = _validation.as_int(row["hash_count"])
         total_lines = _validation.as_int(row["line_count"])
@@ -727,8 +864,12 @@ class ExcelService:
         if cleaned_q is not None and scope == "raw":
             is_dod = _is_raw_dict_of_dicts(raw_bytes)
             if id_field is None and not is_dod:
-                id_field = _sample_id_field_from_bytes(
-                    raw_bytes, line_hashes, is_dict_of_dicts=is_dod
+                id_field = (
+                    cached_index.id_field
+                    if cached_index is not None
+                    else _sample_id_field_from_bytes(
+                        raw_bytes, line_hashes, is_dict_of_dicts=is_dod
+                    )
                 )
             raw_matches, matched_capped = exl.search_raw_excel_records(
                 raw_bytes,
@@ -805,20 +946,19 @@ class ExcelService:
                     )
                 )
         else:
-            all_lines = raw_bytes.decode("utf-8").splitlines()
-            total_lines = len(all_lines)
-            is_dod = exl.is_canonical_dict_of_dicts(all_lines)
-            spans = exl.find_top_level_record_spans(all_lines, is_dict_of_dicts=is_dod)
-            total_records = len(spans)
-            hash_roots = exl.extract_hash_root_fields(all_lines, line_hashes)
-            detected_id_field, record_ids, field_counts = exl.resolve_record_ids(
-                msgspec.json.decode(raw_bytes), hash_roots=hash_roots
-            )
-            id_field = detected_id_field or id_field
-            if len(record_ids) < total_records:
-                record_ids.extend([None] * (total_records - len(record_ids)))
-            if len(field_counts) < total_records:
-                field_counts.extend([0] * (total_records - len(field_counts)))
+            if cached_index is None:
+                rec_index = _build_record_index(raw_bytes, line_hashes)
+                self._record_index_cache.put(cache_key, rec_index)
+            else:
+                rec_index = cached_index
+            total_lines = rec_index.total_lines
+            spans = rec_index.spans
+            span_starts = rec_index.span_starts
+            byte_spans = rec_index.byte_spans
+            total_records = rec_index.total_records
+            id_field = rec_index.id_field or id_field
+            record_ids = rec_index.record_ids
+            field_counts = rec_index.field_counts
 
             if cleaned_q is not None:
                 exact_indices: list[int] = []
@@ -832,7 +972,6 @@ class ExcelService:
                 scored_records: dict[int, float] = {}
                 is_digit_key = is_ascii_int(cleaned_id, allow_negative=True)
                 if spans and line_hashes and (text_search_scores or is_digit_key):
-                    span_starts = [span[0] for span in spans]
                     for line_no, text_key in line_hashes:
                         score = text_search_scores.get(text_key)
                         exact_key_hit = is_digit_key and text_key == cleaned_id
@@ -864,27 +1003,10 @@ class ExcelService:
                 offset = (resolved_page - 1) * limit
                 chosen = matched_indices[offset : offset + limit]
             else:
-                span_starts = [span[0] for span in spans]
-                localized_set: set[int] = set()
-                if spans and line_hashes:
-                    for line_no, _ in line_hashes:
-                        rec_idx = bisect_right(span_starts, line_no) - 1
-                        if (
-                            0 <= rec_idx < total_records
-                            and spans[rec_idx][0] <= line_no <= spans[rec_idx][1]
-                        ):
-                            localized_set.add(rec_idx)
-                localized_indices = sorted(localized_set)
+                localized_indices = rec_index.localized_indices
                 target_idx: int | None = None
                 if cleaned_record_id is not None:
-                    target_idx = next(
-                        (
-                            idx
-                            for idx, rid in enumerate(record_ids[:total_records])
-                            if rid is not None and rid == cleaned_record_id
-                        ),
-                        None,
-                    )
+                    target_idx = rec_index.record_id_to_idx.get(cleaned_record_id)
                     if target_idx is None:
                         raise KeyError(
                             f"Record {cleaned_record_id!r} not found in {norm_name!r} "
@@ -900,8 +1022,8 @@ class ExcelService:
                     highlight_record_index = cand + 1
                     highlight_line = clamped_ln
                 if target_idx is not None:
-                    if target_idx in localized_set:
-                        pos = bisect_left(localized_indices, target_idx)
+                    pos = bisect_left(localized_indices, target_idx)
+                    if pos < len(localized_indices) and localized_indices[pos] == target_idx:
                         matched_total = len(localized_indices)
                         resolved_page = pos // limit + 1
                         offset = (resolved_page - 1) * limit
@@ -917,7 +1039,8 @@ class ExcelService:
 
             for rec_idx in chosen:
                 start_ln, end_ln = spans[rec_idx]
-                rec_lines = all_lines[start_ln - 1 : end_ln]
+                b_start, b_end = byte_spans[rec_idx]
+                rec_lines = raw_bytes[b_start:b_end].decode("utf-8").splitlines()
                 page_specs.append(
                     (
                         rec_idx + 1,

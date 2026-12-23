@@ -19,6 +19,7 @@
     type Channel,
     type Locale,
   } from "@/lib/search-url.ts";
+  import { cn } from "@/lib/utils.ts";
 
   interface Props {
     channel: Channel;
@@ -32,7 +33,7 @@
     onCloseMobile: () => void;
   }
 
-  const PAGE_BATCH = 120;
+  const INITIAL_VISIBLE_LIMIT = 120;
 
   let {
     channel,
@@ -56,12 +57,12 @@
   let loadedKey = $state<string | null>(null);
   let loadedItems = $state.raw<readonly CollectionSpeakerBreakdown[]>([]);
   let fetchErrorKey = $state<string | null>(null);
-  let visibleCount = $derived.by(() => {
+  let showAllSpeakers = $derived.by(() => {
     void filterQuery;
     void channel;
     void collectionId;
     void locale;
-    return PAGE_BATCH;
+    return false;
   });
 
   const uiLang = $derived(getUiLang());
@@ -79,7 +80,11 @@
   const filteredSpeakers = $derived(
     isLoaded ? loadedItems.filter((sp) => matchesSpeakerQuery(sp, filterQuery)) : [],
   );
-  const visibleSpeakers = $derived(filteredSpeakers.slice(0, visibleCount));
+  const visibleSpeakers = $derived(
+    showAllSpeakers || filterQuery.trim().length > 0
+      ? filteredSpeakers
+      : filteredSpeakers.slice(0, INITIAL_VISIBLE_LIMIT),
+  );
   const remainingCount = $derived(Math.max(0, filteredSpeakers.length - visibleSpeakers.length));
 
   let pointerDownOutside = false;
@@ -188,7 +193,10 @@
       onclick={isDrawer ? onCloseMobile : onCloseDesktop}
       aria-label={t.dialogue.reader.navPanelClose}
       title={t.dialogue.reader.navPanelClose}
-      class="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+      class={cn(
+        "inline-flex items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+        isDrawer ? "size-11" : "size-7",
+      )}
     >
       {#if isDrawer}
         <X class="size-4" aria-hidden="true" />
@@ -233,14 +241,14 @@
       </p>
     {:else}
       <ul class="flex flex-col gap-1">
-        {#each visibleSpeakers as sp (sp.name)}
+        {#each visibleSpeakers as sp, idx (sp.name)}
           {const overrides = $derived(sp.override_variants ?? [])}
           {const titles = $derived(sp.title_variants ?? [])}
-          <li>
+          <li class={cn(idx >= 24 && "deferred-speaker-row")}>
             <AppLink
               href={buildSpeakerSearchHref(sp.name)}
               title={t.dialogue.reader.poolSpeakersOpenSearch}
-              class="group flex flex-col gap-0.5 rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors hover:border-border-subtle hover:bg-surface-subtle focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+              class="group flex flex-col gap-0.5 rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors hover:border-border-subtle hover:bg-surface-subtle focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
             >
               <div class="flex items-center justify-between gap-2">
                 <span
@@ -282,9 +290,9 @@
           <Button
             variant="outline"
             size="sm"
-            class="w-full"
+            class="min-h-11 w-full sm:min-h-9"
             onclick={() => {
-              visibleCount += PAGE_BATCH;
+              showAllSpeakers = true;
             }}
           >
             {formatMessage(t.dialogue.reader.poolSpeakersShowMore, {

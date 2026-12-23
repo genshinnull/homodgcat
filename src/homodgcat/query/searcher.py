@@ -100,5 +100,6 @@ class BundleSearcher(CloseableMixin):
 
     @override
     def close(self) -> None:
+        self._excel.clear_cache()
         self._indexes.clear()
         self._conn.close()

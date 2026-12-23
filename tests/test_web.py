@@ -456,11 +456,13 @@ def test_load_web_settings_reads_homodgcat_bundle_env(
     monkeypatch.setenv("VITE_DEV_MODE", "bogus")
     monkeypatch.delenv("HOMODGCAT_REQUIRE_PIN", raising=False)
     monkeypatch.delenv("HOMODGCAT_MANIFEST_SHA256", raising=False)
+    monkeypatch.delenv("HOMODGCAT_CACHE_MAX_ENTRIES", raising=False)
     settings = load_web_settings()
     assert settings.bundle_dir == custom_bundle.resolve()
     assert settings.dev_mode is False
     assert settings.vite_set_environment is False
     assert settings.manifest_sha256 is None
+    assert settings.cache_max_entries == 512
 
     monkeypatch.setenv("HOMODGCAT_REQUIRE_PIN", "1")
     pinned_settings = load_web_settings()
@@ -1198,6 +1200,39 @@ def test_text_search_codec_round_trip_and_validation() -> None:
     )
     assert blank_rel.error is None
     assert blank_rel.state.sort is None
+    assert blank_rel.state.limit == 50
+
+    clamped_default = decode_text_search(
+        {}, has_beta=True, limits=QueryLimits(max_search_limit=25), changelog_mode=False
+    )
+    assert clamped_default.error is None
+    assert clamped_default.state.limit == 25
+    assert clamped_default.search_request is not None
+    assert clamped_default.search_request.limit == 25
+
+    at_search_cap = decode_text_search(
+        {"page": "1000", "limit": "50"}, has_beta=True, limits=limits, changelog_mode=False
+    )
+    assert at_search_cap.error is None
+    assert at_search_cap.search_request is not None
+    assert at_search_cap.search_request.offset == 49_950
+    assert at_search_cap.search_request.limit == 50
+
+    partial_final_page = decode_text_search(
+        {"page": "1667", "limit": "30"}, has_beta=True, limits=limits, changelog_mode=False
+    )
+    assert partial_final_page.error is None
+    assert partial_final_page.state.limit == 30
+    assert partial_final_page.search_request is not None
+    assert partial_final_page.search_request.offset == 49_980
+    assert partial_final_page.search_request.limit == 20
+
+    over_search_cap = decode_text_search(
+        {"page": "1001", "limit": "50"}, has_beta=True, limits=limits, changelog_mode=False
+    )
+    assert over_search_cap.error is not None
+    assert over_search_cap.search_request is None
+    assert over_search_cap.state.page == 1001
 
     doc_req = decode_doc_keys_request(
         {"doc_id": "42", "locale": "CHS", "secondary": "1", "limit": "10", "offset": "5"},
@@ -1209,14 +1244,21 @@ def test_text_search_codec_round_trip_and_validation() -> None:
     assert doc_req.limit == 10
     assert doc_req.offset == 5
     at_offset_cap = decode_doc_keys_request(
-        {"doc_id": "42", "offset": "500"},
+        {"doc_id": "42", "offset": "400", "limit": "100"},
         has_beta=True,
         limits=limits,
     )
-    assert at_offset_cap.offset == 500
+    assert at_offset_cap.offset == 400
+    assert at_offset_cap.limit == 100
     with pytest.raises(ValueError, match="offset"):
         decode_doc_keys_request(
-            {"doc_id": "42", "offset": "501"},
+            {"doc_id": "42", "offset": "500"},
+            has_beta=True,
+            limits=limits,
+        )
+    with pytest.raises(ValueError, match="offset \\+ limit"):
+        decode_doc_keys_request(
+            {"doc_id": "42", "offset": "450", "limit": "100"},
             has_beta=True,
             limits=limits,
         )
@@ -1542,16 +1584,33 @@ async def test_text_search_changelog_and_internal_helpers(
 
         doc_keys_at_offset_cap = await client.get(
             "/_internal/text/doc-keys",
-            params={"doc_id": str(first_hit.doc_id), "offset": "500", "v": short_sha},
+            params={
+                "doc_id": str(first_hit.doc_id),
+                "offset": "400",
+                "limit": "100",
+                "v": short_sha,
+            },
         )
         assert doc_keys_at_offset_cap.status_code == 200
-        assert doc_keys_at_offset_cap.json()["offset"] == 500
+        assert doc_keys_at_offset_cap.json()["offset"] == 400
+        assert doc_keys_at_offset_cap.json()["limit"] == 100
 
         doc_keys_offset_overflow = await client.get(
             "/_internal/text/doc-keys",
-            params={"doc_id": str(first_hit.doc_id), "offset": "501", "v": short_sha},
+            params={"doc_id": str(first_hit.doc_id), "offset": "500", "v": short_sha},
         )
         assert doc_keys_offset_overflow.status_code == 400
+
+        doc_keys_window_overflow = await client.get(
+            "/_internal/text/doc-keys",
+            params={
+                "doc_id": str(first_hit.doc_id),
+                "offset": "450",
+                "limit": "100",
+                "v": short_sha,
+            },
+        )
+        assert doc_keys_window_overflow.status_code == 400
 
         text_props = await client.get("/text", headers={"X-Inertia": "true"})
         assert text_props.status_code == 200
