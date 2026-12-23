@@ -52,6 +52,8 @@
   const addExcludeTermLabel = $derived(
     formatMessage(t.search.exact.addTerm, { op: t.search.exact.notBadge }),
   );
+  const termPlaceholder = $derived(formatMessage(t.search.exact.termPlaceholder, { locale }));
+  const excludePlaceholder = $derived(formatMessage(t.search.exact.excludePlaceholder, { locale }));
   const termCount = $derived(countBuilderTerms(builder));
   const validationCode = $derived(
     validateExactBuilder(builder, locale, caseSensitive, maxTerms, maxChars),
@@ -241,8 +243,8 @@
                 <input
                   type="text"
                   value={term}
-                  placeholder={t.search.exact.termPlaceholder}
-                  aria-label={t.search.exact.termPlaceholder}
+                  placeholder={termPlaceholder}
+                  aria-label={termPlaceholder}
                   oninput={(event) =>
                     updateGroupTerm(group.id, termIndex, event.currentTarget.value)}
                   oncompositionstart={() => {
@@ -256,7 +258,7 @@
                     composing = false;
                   }}
                   onkeydown={handleTermKeydown}
-                  class="h-8 w-44 max-w-full rounded-md border border-input bg-card px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-52"
+                  class="h-8 w-44 max-w-full rounded-md border border-input bg-card px-2.5 text-base text-foreground outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-52 md:text-sm md:placeholder:text-sm"
                 />
                 {#if group.terms.length > 1}
                   <button
@@ -310,8 +312,8 @@
                 <input
                   type="text"
                   value={term}
-                  placeholder={t.search.exact.excludePlaceholder}
-                  aria-label={t.search.exact.excludePlaceholder}
+                  placeholder={excludePlaceholder}
+                  aria-label={excludePlaceholder}
                   oninput={(event) => updateExcludeTerm(termIndex, event.currentTarget.value)}
                   oncompositionstart={() => {
                     composing = true;
@@ -324,7 +326,7 @@
                     composing = false;
                   }}
                   onkeydown={handleTermKeydown}
-                  class="h-8 w-44 max-w-full rounded-md border border-input bg-card px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-52"
+                  class="h-8 w-44 max-w-full rounded-md border border-input bg-card px-2.5 text-base text-foreground outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-52 md:text-sm md:placeholder:text-sm"
                 />
                 <button
                   type="button"

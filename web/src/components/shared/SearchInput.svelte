@@ -80,7 +80,7 @@
     {oninput}
     {onkeydown}
     class={cn(
-      "h-8 w-full min-w-0 rounded-lg border border-input py-1 pl-8 text-base text-foreground transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm",
+      "h-8 w-full min-w-0 rounded-lg border border-input py-1 pl-8 text-base text-foreground transition-colors outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm md:placeholder:text-sm",
       surface === "card" ? "bg-card" : "bg-background",
       showClear ? "pr-8" : "pr-2.5",
     )}

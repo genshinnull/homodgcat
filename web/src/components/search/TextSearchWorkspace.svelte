@@ -1,10 +1,12 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
+  import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
   import CircleX from "@lucide/svelte/icons/circle-x";
   import Hash from "@lucide/svelte/icons/hash";
   import Search from "@lucide/svelte/icons/search";
   import SearchX from "@lucide/svelte/icons/search-x";
+  import X from "@lucide/svelte/icons/x";
   import { untrack } from "svelte";
 
   import DocKeysDrawer, { type DocKeysTarget } from "@/components/search/DocKeysDrawer.svelte";
@@ -35,6 +37,7 @@
     channelHasDialogue,
     countActiveAdvancedFilters,
     hasActiveQuery,
+    type Locale,
     type SearchMode,
   } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
@@ -104,6 +107,33 @@
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
+  const uid = $props.id();
+  const helpPopoverId = `search-help-${uid}`;
+  let helpOpen = $state(false);
+  let helpTriggerEl: HTMLButtonElement | null = null;
+  let helpPopoverEl: HTMLDivElement | null = null;
+  const otherLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
+  const fuzzyPlaceholder = $derived(
+    formatMessage(changelogMode ? t.search.fuzzyChangelogPlaceholder : t.search.fuzzyPlaceholder, {
+      locale: queryState.locale,
+    }),
+  );
+  const keyPlaceholder = $derived(
+    formatMessage(t.search.keyPlaceholder, { locale: queryState.locale }),
+  );
+  const keyEmptyPrompt = $derived(
+    formatMessage(t.search.keyEmptyPrompt, { locale: queryState.locale }),
+  );
+  const helpTitle = $derived(
+    formatMessage(
+      queryState.mode === "fuzzy"
+        ? t.search.syntaxHelp.fuzzyTitle
+        : queryState.mode === "exact"
+          ? t.search.syntaxHelp.exactTitle
+          : t.search.syntaxHelp.keyTitle,
+      { locale: queryState.locale },
+    ),
+  );
 
   const TEXT_PAGE_SIZE_OPTIONS: readonly number[] = [25, 50, 100];
 
@@ -265,6 +295,15 @@
       page: 1,
     });
   }
+
+  function handleHelpFocusOut(event: FocusEvent): void {
+    if (!helpOpen || helpPopoverEl === null || !(event.relatedTarget instanceof Node)) {
+      return;
+    }
+    if (!helpPopoverEl.contains(event.relatedTarget) && event.relatedTarget !== helpTriggerEl) {
+      helpPopoverEl.hidePopover();
+    }
+  }
 </script>
 
 <div class="flex flex-col gap-4">
@@ -290,6 +329,91 @@
             {t.search.modes[modeOption]}
           </button>
         {/each}
+      </div>
+
+      <button
+        bind:this={helpTriggerEl}
+        type="button"
+        popovertarget={helpPopoverId}
+        aria-expanded={helpOpen}
+        aria-controls={helpPopoverId}
+        onfocusout={handleHelpFocusOut}
+        class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+      >
+        <CircleQuestionMark class="size-3.5 shrink-0" aria-hidden="true" />
+        <span>{t.search.syntaxHelp.buttonLabel}</span>
+      </button>
+
+      <div
+        bind:this={helpPopoverEl}
+        id={helpPopoverId}
+        popover="auto"
+        role="dialog"
+        aria-labelledby={`${helpPopoverId}-title`}
+        ontoggle={(event) => {
+          helpOpen = event.newState === "open";
+        }}
+        onfocusout={handleHelpFocusOut}
+        class="search-help-popover w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-lg sm:w-88"
+      >
+        <div class="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
+          <span id={`${helpPopoverId}-title`} class="font-semibold text-foreground">
+            {helpTitle}
+          </span>
+          <button
+            type="button"
+            popovertarget={helpPopoverId}
+            popovertargetaction="hide"
+            aria-label={t.search.syntaxHelp.close}
+            title={t.search.syntaxHelp.close}
+            class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+          >
+            <X class="size-3.5" aria-hidden="true" />
+          </button>
+        </div>
+
+        <ul
+          class="mt-2.5 flex list-disc flex-col gap-1.5 pl-4 leading-relaxed text-muted-foreground"
+        >
+          {#if queryState.mode === "fuzzy"}
+            <li>
+              {formatMessage(t.search.syntaxHelp.fuzzyScope, {
+                locale: queryState.locale,
+                otherLocale,
+              })}
+            </li>
+            <li>{t.search.syntaxHelp.fuzzyWhitespace}</li>
+            <li>{t.search.syntaxHelp.fuzzyQuotes}</li>
+            <li>
+              {changelogMode
+                ? t.search.syntaxHelp.fuzzyBrowseChangelog
+                : t.search.syntaxHelp.fuzzyBrowse}
+            </li>
+          {:else if queryState.mode === "exact"}
+            <li>
+              {formatMessage(t.search.syntaxHelp.exactScope, {
+                locale: queryState.locale,
+                otherLocale,
+              })}
+            </li>
+            <li>{t.search.syntaxHelp.exactLogic}</li>
+            <li>
+              {changelogMode
+                ? t.search.syntaxHelp.exactBrowseChangelog
+                : t.search.syntaxHelp.exactBrowse}
+            </li>
+          {:else}
+            <li>
+              {formatMessage(t.search.syntaxHelp.keyScope, {
+                locale: queryState.locale,
+              })}
+            </li>
+            <li>{t.search.syntaxHelp.keyTextMap}</li>
+            <li>{t.search.syntaxHelp.keyReadable}</li>
+            <li>{t.search.syntaxHelp.keySubtitle}</li>
+            <li>{t.search.syntaxHelp.keyHistoryTip}</li>
+          {/if}
+        </ul>
       </div>
     </div>
 
@@ -320,7 +444,7 @@
               bind:value={qDraft}
               maxlength={maxQueryChars}
               ariaLabel={t.search.fuzzyInputLabel}
-              placeholder={t.search.fuzzyPlaceholder}
+              placeholder={fuzzyPlaceholder}
               class="min-w-0 flex-1"
             />
             <div class="relative inline-flex shrink-0 items-center">
@@ -367,7 +491,7 @@
               bind:value={keyDraft}
               maxlength={maxQueryChars}
               ariaLabel={t.search.keyInputLabel}
-              placeholder={t.search.keyPlaceholder}
+              placeholder={keyPlaceholder}
               class="min-w-0 flex-1"
             />
             <Button type="submit" class="shrink-0">
@@ -453,7 +577,7 @@
       class="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
     >
       <Hash class="size-6 text-muted-foreground" aria-hidden="true" />
-      <p class="max-w-md text-sm text-muted-foreground">{t.search.keyEmptyPrompt}</p>
+      <p class="max-w-md text-sm text-muted-foreground">{keyEmptyPrompt}</p>
     </div>
   {:else if response !== null}
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">

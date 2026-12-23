@@ -3443,7 +3443,7 @@
                 inputmode="numeric"
                 bind:value={poolJumpInput}
                 placeholder={t.dialogue.reader.poolJumpPlaceholder}
-                class="h-8 w-44 rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
+                class="h-8 w-44 rounded-md border border-input bg-background px-2.5 font-mono text-base text-foreground outline-none placeholder:font-sans placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 md:text-xs"
               />
               <Button type="submit" variant="default">
                 {t.dialogue.reader.poolJumpSubmit}

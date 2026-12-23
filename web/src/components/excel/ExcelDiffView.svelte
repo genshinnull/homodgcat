@@ -82,6 +82,9 @@
   const secondaryLocale = $derived<Locale | null>(
     diff?.secondary_locale ?? queryState.secondary_locale,
   );
+  const filterLocaleLabel = $derived(
+    secondaryLocale !== null ? `${queryState.locale}/${secondaryLocale}` : queryState.locale,
+  );
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const counterpartLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
   const fromVersion = $derived(
@@ -437,7 +440,9 @@
             <SearchInput
               bind:value={searchInput}
               ariaLabel={t.excel.diff.filterLabel}
-              placeholder={t.excel.diff.filterPlaceholder}
+              placeholder={formatMessage(t.excel.diff.filterPlaceholder, {
+                locale: filterLocaleLabel,
+              })}
               class="min-w-0 flex-1"
             />
             <Button type="submit">

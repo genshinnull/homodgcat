@@ -249,7 +249,7 @@
             name="q"
             bind:value={queryText}
             ariaLabel={t.portal.searchLabel}
-            placeholder={t.portal.searchPlaceholder}
+            placeholder={formatMessage(t.portal.searchPlaceholder, { locale: selectedLocale })}
             class="min-w-0 flex-1"
           />
 

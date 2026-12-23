@@ -1407,7 +1407,7 @@
             aria-describedby={searchError !== null ? "excel-json-regex-error" : undefined}
             spellcheck="false"
             autocomplete="off"
-            class="h-full min-w-0 flex-1 bg-transparent font-mono text-xs text-foreground placeholder:font-sans placeholder:text-muted-foreground focus:outline-none"
+            class="h-full min-w-0 flex-1 bg-transparent font-mono text-base text-foreground placeholder:font-sans placeholder:text-xs placeholder:text-muted-foreground focus:outline-none md:text-xs"
           />
 
           {#if findInput.length > 0}
@@ -1496,7 +1496,7 @@
             bind:value={jumpInput}
             aria-label={t.excel.file.jumpLabel}
             placeholder={t.excel.file.jumpPlaceholderJson}
-            class="w-32"
+            class="w-40"
           />
           <Button type="submit" variant="outline" disabled={activeContent === null}>
             <Crosshair class="size-3.5" aria-hidden="true" />

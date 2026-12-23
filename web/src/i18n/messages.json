@@ -159,8 +159,8 @@
       "zh-Hans": "搜索归档文本"
     },
     "searchPlaceholder": {
-      "en": "Search CHS or EN text, readables, speaker lines, or keywords...",
-      "zh-Hans": "搜索中英文文本、阅读物、角色台词或关键词…"
+      "en": "Search {locale} TextMap, Readables, Subtitles (space-separated, \"exact\")...",
+      "zh-Hans": "搜索 {locale} TextMap、阅读物、字幕（空格分隔多词、\"引号\"精确）…"
     },
     "searchSubmit": {
       "en": "Search",
@@ -311,8 +311,12 @@
       }
     },
     "fuzzyPlaceholder": {
-      "en": "Search TextMap, Readable books, and Subtitles (leave blank to browse)...",
-      "zh-Hans": "搜索 TextMap、阅读物与过场字幕（留空可浏览全部）…"
+      "en": "Search {locale} TextMap, Readables, Subtitles (space-separated, \"exact\", blank to browse)...",
+      "zh-Hans": "搜索 {locale} TextMap、阅读物、字幕（空格分隔、\"引号\"精确，留空浏览全部）…"
+    },
+    "fuzzyChangelogPlaceholder": {
+      "en": "Search {locale} changed texts (space-separated, \"exact\", blank to browse)...",
+      "zh-Hans": "搜索 {locale} 改动文本（空格分隔、\"引号\"精确，留空浏览全部）…"
     },
     "fuzzyInputLabel": {
       "en": "Fuzzy search query",
@@ -327,16 +331,94 @@
       "zh-Hans": "任意词（OR）"
     },
     "keyPlaceholder": {
-      "en": "Enter exact TextMap hash, Readable ID, or Subtitle key...",
-      "zh-Hans": "输入精确的 TextMap Hash、阅读物 ID 或字幕键名…"
+      "en": "Enter exact {locale} TextMap hash, Readable key, or Subtitle key...",
+      "zh-Hans": "输入精确的 {locale} TextMap Hash、阅读物键名或字幕键名…"
     },
     "keyInputLabel": {
       "en": "Exact text key",
       "zh-Hans": "精确文本键名"
     },
     "keyEmptyPrompt": {
-      "en": "Enter a TextMap hash, Readable key, or Subtitle key above to inspect matching records.",
-      "zh-Hans": "请在上方输入 TextMap Hash、阅读物键名或字幕键名以查看对应记录。"
+      "en": "Enter an exact {locale} TextMap hash, Readable key, or Subtitle key above to inspect matching records.",
+      "zh-Hans": "请在上方输入精确的 {locale} TextMap Hash、阅读物键名或字幕键名以查看对应记录。"
+    },
+    "syntaxHelp": {
+      "buttonLabel": {
+        "en": "Search tips",
+        "zh-Hans": "搜索说明"
+      },
+      "close": {
+        "en": "Close search tips",
+        "zh-Hans": "关闭搜索说明"
+      },
+      "fuzzyTitle": {
+        "en": "Fuzzy Search ({locale})",
+        "zh-Hans": "模糊搜索（{locale}）"
+      },
+      "fuzzyScope": {
+        "en": "Searches {locale} TextMap, Readables, and Subtitles (including ruby text). + {otherLocale} Split only displays counterparts — switch data locale to search {otherLocale}.",
+        "zh-Hans": "搜索 {locale} 的 TextMap、阅读物与字幕（含注音文本）。「+ {otherLocale} 对照」仅用于并排显示，搜索 {otherLocale} 请切换数据语言。"
+      },
+      "fuzzyWhitespace": {
+        "en": "Spaces split multiple terms, combined by the AND / OR selector.",
+        "zh-Hans": "空格分隔多个词条，并按 AND / OR 选项组合匹配。"
+      },
+      "fuzzyQuotes": {
+        "en": "Wrap in \"quotes\" for an exact literal substring (keeps spaces, disables fuzzy matching).",
+        "zh-Hans": "用英文双引号 \"...\" 包裹以精确匹配字面子串（保留空格，不做模糊容错）。"
+      },
+      "fuzzyBrowse": {
+        "en": "Leave blank to browse all matching entries.",
+        "zh-Hans": "留空搜索框可浏览全部匹配条目。"
+      },
+      "fuzzyBrowseChangelog": {
+        "en": "Leave blank to browse all changed entries in this patch.",
+        "zh-Hans": "留空搜索框可浏览本版本全部改动条目。"
+      },
+      "exactTitle": {
+        "en": "Exact Search ({locale})",
+        "zh-Hans": "精确搜索（{locale}）"
+      },
+      "exactScope": {
+        "en": "Matches exact literal substrings in {locale} text and ruby annotations without fuzzy tolerance. + {otherLocale} Split is display-only.",
+        "zh-Hans": "在 {locale} 文本与注音中按精确字面子串匹配，不做模糊容错。「+ {otherLocale} 对照」仅用于并排显示。"
+      },
+      "exactLogic": {
+        "en": "Combine rows with AND / OR, add NOT terms to exclude matches, and toggle Case-sensitive for EN.",
+        "zh-Hans": "可按行组合 AND / OR 条件、添加排除词条，EN 数据语言还支持区分大小写。"
+      },
+      "exactBrowse": {
+        "en": "Leave all rows empty to browse matching entries.",
+        "zh-Hans": "所有条件留空可直接浏览匹配条目。"
+      },
+      "exactBrowseChangelog": {
+        "en": "Leave all rows empty to browse all changed entries in this patch.",
+        "zh-Hans": "所有条件留空可浏览本版本全部改动条目。"
+      },
+      "keyTitle": {
+        "en": "Key Lookup ({locale})",
+        "zh-Hans": "键名直查（{locale}）"
+      },
+      "keyScope": {
+        "en": "Exact, case-sensitive match in {locale} across TextMap, Readables, and Subtitles.",
+        "zh-Hans": "在 {locale} 中按精确、区分大小写的键名直查 TextMap、阅读物与字幕。"
+      },
+      "keyTextMap": {
+        "en": "TextMap: numeric hash (e.g. 3501264984)",
+        "zh-Hans": "TextMap：数字 Hash（如 3501264984）"
+      },
+      "keyReadable": {
+        "en": "Readable: key without _CHS/_EN or .txt (e.g. Book1)",
+        "zh-Hans": "阅读物：不含 _CHS/_EN 后缀与 .txt 的键名（如 Book1）"
+      },
+      "keySubtitle": {
+        "en": "Subtitle: key without _CHS/_EN or .srt (e.g. Cs_...)",
+        "zh-Hans": "字幕：不含 _CHS/_EN 后缀与 .srt 的键名（如 Cs_…）"
+      },
+      "keyHistoryTip": {
+        "en": "Enable Include history to inspect older or removed versions of a key.",
+        "zh-Hans": "勾选「包含历史版本」可查找已移除或历史版本的键名记录。"
+      }
     },
     "submit": {
       "en": "Search",
@@ -452,12 +534,12 @@
         "zh-Hans": "且"
       },
       "termPlaceholder": {
-        "en": "Exact substring...",
-        "zh-Hans": "精确子串…"
+        "en": "Exact {locale} substring...",
+        "zh-Hans": "精确 {locale} 子串…"
       },
       "excludePlaceholder": {
-        "en": "Exclude substring...",
-        "zh-Hans": "排除子串…"
+        "en": "Exclude {locale} substring...",
+        "zh-Hans": "排除 {locale} 子串…"
       },
       "addTerm": {
         "en": "{op}",
@@ -588,24 +670,24 @@
         "zh-Hans": "角色"
       },
       "speakerPlaceholder": {
-        "en": "Type speaker name or role ID...",
-        "zh-Hans": "输入角色名称或角色 ID…"
+        "en": "Filter by speaker name or role ID...",
+        "zh-Hans": "按角色名或角色 ID 筛选…"
       },
       "container": {
         "en": "Quest / Chapter / Event",
         "zh-Hans": "任务 / 章节 / 活动"
       },
       "containerPlaceholder": {
-        "en": "Search quest, chapter, or event...",
-        "zh-Hans": "搜索任务、章节或活动…"
+        "en": "Filter by title, NPC, ID, or quest:ID...",
+        "zh-Hans": "按名称、NPC、ID 或 quest:ID 筛选…"
       },
       "excelFile": {
         "en": "Excel Filename",
         "zh-Hans": "Excel 表名"
       },
       "excelPlaceholder": {
-        "en": "e.g. AvatarSkillExcelConfigData",
-        "zh-Hans": "如 AvatarSkillExcelConfigData"
+        "en": "Filter by table name (e.g. AvatarSkill)...",
+        "zh-Hans": "按表名筛选（如 AvatarSkill）…"
       },
       "disabledInChannel": {
         "en": "Dialogue filters are unavailable on {channel}.",
@@ -1167,7 +1249,7 @@
       },
       "speakerFilterPlaceholder": {
         "en": "Filter speakers by name, display name, or title...",
-        "zh-Hans": "按原角色、显示名或称谓筛选角色…"
+        "zh-Hans": "按角色名、显示名或称谓筛选…"
       },
       "speakerRankSummary": {
         "en": "{shown} / {total} speakers",
@@ -1207,7 +1289,7 @@
       },
       "redactedVoiceFilterPlaceholder": {
         "en": "Filter voice cues by directory or token...",
-        "zh-Hans": "按语音目录或代号筛选线索…"
+        "zh-Hans": "按语音目录或代号筛选…"
       },
       "redactedVoiceRankSummary": {
         "en": "{shown} / {total} voice cues",
@@ -1261,12 +1343,12 @@
       "zh-Hans": "快速跳转至章节、系列、任务、活动、常驻玩法、NPC 或角色"
     },
     "omniboxPlaceholder": {
-      "en": "Jump to chapter, series, quest, event, mode, NPC, or speaker...",
-      "zh-Hans": "快速跳转章节、系列、任务、活动、常驻玩法、NPC 或角色…"
+      "en": "Jump to chapter, series, quest, event, mode, NPC, speaker, or ID / quest:ID...",
+      "zh-Hans": "跳转章节、系列、任务、活动、玩法、NPC、角色或 ID / quest:ID…"
     },
     "omniboxShortPlaceholder": {
-      "en": "Quick jump to any item or speaker...",
-      "zh-Hans": "快速跳转任意条目或角色…"
+      "en": "Jump to title, speaker, or ID / quest:ID...",
+      "zh-Hans": "跳转名称、角色或 ID / quest:ID…"
     },
     "omniboxClear": {
       "en": "Clear quick jump",
@@ -1584,7 +1666,7 @@
         "zh-Hans": "全部地区与篇章"
       },
       "filterChaptersPlaceholder": {
-        "en": "Filter chapters by title, quest name, number, or ID...",
+        "en": "Filter chapters by title, quest, number, or ID...",
         "zh-Hans": "按章节名、任务名、编号或 ID 筛选…"
       },
       "questsViewAriaLabel": {
@@ -1600,8 +1682,8 @@
         "zh-Hans": "按系列浏览"
       },
       "filterSeriesPlaceholder": {
-        "en": "Filter quest series by title, quest name, or series:ID...",
-        "zh-Hans": "按系列名、任务名或 series:ID 筛选…"
+        "en": "Filter quest series by title, quest, or ID...",
+        "zh-Hans": "按系列名、任务名或 ID 筛选…"
       },
       "chaptersCount": {
         "en": "{count} chapters",
@@ -1612,24 +1694,24 @@
         "zh-Hans": "系列 {id}"
       },
       "filterQuestsPlaceholder": {
-        "en": "Filter quests by title, chapter, or quest:ID...",
-        "zh-Hans": "按任务名、章节名或 quest:ID 筛选…"
+        "en": "Filter quests by title, chapter, or ID...",
+        "zh-Hans": "按任务名、章节名或 ID 筛选…"
       },
       "filterTagQuestsPlaceholder": {
-        "en": "Filter quests by title, chapter, or quest:ID...",
-        "zh-Hans": "按任务名、章节名或 quest:ID 筛选…"
+        "en": "Filter quests by title, chapter, or ID...",
+        "zh-Hans": "按任务名、章节名或 ID 筛选…"
       },
       "filterEventsPlaceholder": {
         "en": "Filter events by title or ID...",
-        "zh-Hans": "按活动名称或 ID 筛选…"
+        "zh-Hans": "按活动名或 ID 筛选…"
       },
       "filterAnecdotesPlaceholder": {
         "en": "Filter Travelers' Tales by title or ID...",
         "zh-Hans": "按游逸旅闻标题或 ID 筛选…"
       },
       "filterModesPlaceholder": {
-        "en": "Filter permanent modes by companion, challenger, character, or ID...",
-        "zh-Hans": "按常驻玩法角色、牌手、摆设或 ID 筛选…"
+        "en": "Filter permanent modes by name or ID...",
+        "zh-Hans": "按常驻玩法名称或 ID 筛选…"
       },
       "filterHomeworldPlaceholder": {
         "en": "Filter Serenitea Pot companions or furnishings by name or ID...",
@@ -1644,8 +1726,8 @@
         "zh-Hans": "按幻想真境剧诗角色名或 ID 筛选…"
       },
       "filterNpcPlaceholder": {
-        "en": "Search open-world NPCs by name or npc:ID...",
-        "zh-Hans": "按大世界 NPC 名称或 npc:ID 搜索…"
+        "en": "Filter open-world NPCs by name or ID...",
+        "zh-Hans": "按大世界 NPC 名称或 ID 筛选…"
       },
       "clearNpcSearch": {
         "en": "Clear NPC search",
@@ -1894,12 +1976,12 @@
         "zh-Hans": "步骤目录"
       },
       "filterSpeakersPlaceholder": {
-        "en": "Filter speakers...",
-        "zh-Hans": "筛选角色…"
+        "en": "Filter by name, display, or title...",
+        "zh-Hans": "按角色名、显示名或称谓筛选…"
       },
       "filterVoiceCuesPlaceholder": {
-        "en": "Filter voice cues...",
-        "zh-Hans": "筛选语音线索…"
+        "en": "Filter by voice dir or token...",
+        "zh-Hans": "按语音目录或代号筛选…"
       },
       "clearSpeakerSelection": {
         "en": "Clear selection ({count})",
@@ -2080,8 +2162,8 @@
         "zh-Hans": "按节点 ID 跳转窗口"
       },
       "poolJumpPlaceholder": {
-        "en": "Dialog node ID...",
-        "zh-Hans": "输入节点 ID…"
+        "en": "Jump to node ID...",
+        "zh-Hans": "跳转节点 ID…"
       },
       "poolJumpSubmit": {
         "en": "Jump",
@@ -2352,8 +2434,8 @@
         "zh-Hans": "筛选 Excel 表"
       },
       "searchPlaceholder": {
-        "en": "Filter by filename (e.g. Material, Reliquary, Achievement)...",
-        "zh-Hans": "按文件名筛选（如 Material、Reliquary、Achievement）…"
+        "en": "Filter by filename (space-separated, e.g. Avatar Skill)...",
+        "zh-Hans": "按文件名筛选（空格分隔，如 Avatar Skill）…"
       },
       "filterGroupLabel": {
         "en": "Quick filters",
@@ -2476,8 +2558,8 @@
         "zh-Hans": "切换数据表"
       },
       "switcherPlaceholder": {
-        "en": "Jump to another table...",
-        "zh-Hans": "跳转至其他数据表…"
+        "en": "Jump to table by filename...",
+        "zh-Hans": "按表名跳转至其他数据表…"
       },
       "tabsAriaLabel": {
         "en": "Excel file views",
@@ -2520,8 +2602,8 @@
         "zh-Hans": "筛选本表记录"
       },
       "filterPlaceholderText": {
-        "en": "Search localized text, hash, or exact ID...",
-        "zh-Hans": "搜索本地化文本、Hash 或精确 ID…"
+        "en": "Search {locale} text, exact hash, or exact ID...",
+        "zh-Hans": "搜索 {locale} 文本、精确 Hash 或精确 ID…"
       },
       "filterSubmit": {
         "en": "Filter",
@@ -2536,12 +2618,12 @@
         "zh-Hans": "跳转到行号或记录 ID"
       },
       "jumpPlaceholderRecords": {
-        "en": "Jump #ID or L#...",
-        "zh-Hans": "跳转 #ID 或 L行号…"
+        "en": "Jump ID or L#...",
+        "zh-Hans": "跳转 ID 或 L行号…"
       },
       "jumpPlaceholderJson": {
-        "en": "Jump L# or #ID...",
-        "zh-Hans": "跳转 L行号 或 #ID…"
+        "en": "Jump line or #ID...",
+        "zh-Hans": "跳转行号或 #ID…"
       },
       "jumpSubmit": {
         "en": "Jump",
@@ -2684,8 +2766,8 @@
         "zh-Hans": "在原始 JSON 中查找"
       },
       "jsonFindPlaceholder": {
-        "en": "Find in JSON (Ctrl/Cmd+F)...",
-        "zh-Hans": "查找 JSON（Ctrl/Cmd+F）…"
+        "en": "Find in raw JSON (Ctrl/Cmd+F)...",
+        "zh-Hans": "查找原始 JSON（Ctrl/Cmd+F）…"
       },
       "jsonFindClear": {
         "en": "Clear search",
@@ -2838,8 +2920,8 @@
         "zh-Hans": "全部字段"
       },
       "filterPlaceholder": {
-        "en": "Filter diff by ID, field, hash, or text...",
-        "zh-Hans": "按 ID、字段名、Hash 或文本筛选差异…"
+        "en": "Filter by ID, field, hash, or {locale} text...",
+        "zh-Hans": "按 ID、字段、Hash 或 {locale} 文本筛选…"
       },
       "filterLabel": {
         "en": "Filter changed records",
@@ -2912,8 +2994,8 @@
         "zh-Hans": "移除记录"
       },
       "filterPlaceholder": {
-        "en": "Filter changed tables by filename...",
-        "zh-Hans": "按文件名筛选改动表…"
+        "en": "Filter changed tables by filename (space-separated)...",
+        "zh-Hans": "按文件名筛选改动表（空格分隔）…"
       },
       "filterLabel": {
         "en": "Filter changed Excel tables",

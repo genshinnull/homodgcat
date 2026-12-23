@@ -62,6 +62,9 @@
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
   const primaryLang = $derived(data.locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLocale = $derived(data.secondary_locale ?? null);
+  const searchLocaleLabel = $derived(
+    secondaryLocale !== null ? `${data.locale}/${secondaryLocale}` : data.locale,
+  );
   const records = $derived(data.records ?? []);
   const idFieldLabel = $derived(data.id_field ?? "id");
   const currentPage = $derived(data.page ?? queryState.page);
@@ -277,7 +280,9 @@
           <SearchInput
             bind:value={filterInput}
             ariaLabel={t.excel.file.filterLabel}
-            placeholder={t.excel.file.filterPlaceholderText}
+            placeholder={formatMessage(t.excel.file.filterPlaceholderText, {
+              locale: searchLocaleLabel,
+            })}
             class="min-w-0 flex-1"
           />
 

@@ -614,8 +614,8 @@
       }}
       onkeydown={handleKeydown}
       class={cn(
-        "w-full min-w-0 rounded-lg border border-input bg-card text-foreground transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
-        compact ? "h-8 pl-8 text-base md:text-sm" : "h-10 pl-9 text-sm",
+        "w-full min-w-0 rounded-lg border border-input bg-card text-base text-foreground transition-colors outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm md:placeholder:text-sm",
+        compact ? "h-8 pl-8" : "h-10 pl-9",
         query.length > 0
           ? compact
             ? "pr-8"

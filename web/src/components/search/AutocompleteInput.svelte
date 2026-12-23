@@ -262,7 +262,7 @@
       onblur={handleBlur}
       onkeydown={handleKeydown}
       class={cn(
-        "h-8 w-full min-w-0 rounded-md border border-input bg-card px-2.5 text-sm text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground",
+        "h-8 w-full min-w-0 rounded-md border border-input bg-card px-2.5 text-base text-foreground outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground md:text-sm md:placeholder:text-sm",
         showClearButton ? "pr-8" : "",
       )}
     />

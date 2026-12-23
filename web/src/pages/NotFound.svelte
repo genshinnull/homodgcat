@@ -403,7 +403,7 @@
               id="not-found-search"
               name="q"
               bind:value={searchQuery}
-              placeholder={t.portal.searchPlaceholder}
+              placeholder={formatMessage(t.portal.searchPlaceholder, { locale: effectiveLocale })}
               class="min-w-0 flex-1"
             />
 
