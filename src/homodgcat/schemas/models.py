@@ -2,7 +2,17 @@ from typing import Literal
 
 import msgspec
 
-FieldKind = Literal["str", "int", "int_list", "str_list", "dict", "dict_list", "str_or_int", "bool"]
+FieldKind = Literal[
+    "str",
+    "int",
+    "int_list",
+    "str_list",
+    "dict",
+    "dict_list",
+    "dict_list_list",
+    "str_or_int",
+    "bool",
+]
 ResolutionTier = Literal["tier1", "tier1+identical_twin", "tier3"]
 
 MANUAL_TEXTMAP_TABLE = "ExcelBinOutput/ManualTextMapConfigData.json"
@@ -35,6 +45,7 @@ BINOUTPUT_TALK_COOP_GROUP = "BinOutput/Talk/Coop/*.json"
 BINOUTPUT_QUEST_GROUP = "BinOutput/Quest/*.json"
 BINOUTPUT_CODEX_QUEST_GROUP = "BinOutput/CodexQuest/*.json"
 BINOUTPUT_CUTSCENE_GROUP = "BinOutput/Cutscene/*.json"
+BINOUTPUT_INTERACTION_GROUP = "BinOutput/InterAction/**/*.json"
 BINOUTPUT_ACTIVITY_GROUP = "BinOutput/Talk/ActivityGroup/*.json"
 BINOUTPUT_GADGET_GROUP = "BinOutput/Talk/GadgetGroup/*.json"
 BINOUTPUT_STORYBOARD_GROUP = "BinOutput/Talk/StoryboardGroup/*.json"
@@ -67,6 +78,7 @@ _FIELD_KINDS: tuple[FieldKind, ...] = (
     "str_list",
     "dict",
     "dict_list",
+    "dict_list_list",
     "str_or_int",
     "bool",
 )
@@ -169,6 +181,7 @@ _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
         "normal:dict normal.videoConfig:dict normal.videoConfig.subtitleId:int "
         "normal.videoConfig.videoName:str"
     ),
+    BINOUTPUT_INTERACTION_GROUP: _spec("group:dict_list_list group.type:str group.dialogID:int"),
     BINOUTPUT_VOICE_ITEMS_GROUP: _spec(
         "gameTrigger:str gameTriggerArgs:int sourceNames:dict_list sourceNames.sourceFileName:str"
     ),
@@ -189,7 +202,7 @@ _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
         **_DIALOG_LIST_OPTIONAL,
         **_spec(
             "subQuests.showType:str subQuests.exclusiveNpcList:int_list "
-            "talks.npcId:int_list freeStyleDic:dict"
+            "talks.npcId:int_list talks.performCfg:str freeStyleDic:dict"
         ),
     },
     BINOUTPUT_ACTIVITY_GROUP: _spec(
@@ -202,6 +215,7 @@ _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
         "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
         "talks.performCfg:str"
     ),
+    BINOUTPUT_STORYBOARD_GROUP: _spec("talks.performCfg:str"),
     BINOUTPUT_NPC_GROUP: _spec(
         "talks.npcId:int_list talks.nextTalks:int_list talks.beginCond:dict_list "
         "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
@@ -224,6 +238,7 @@ _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
     BINOUTPUT_CUTSCENE_GROUP: _spec(
         "normal.videoConfig.subtitleIdOther:int normal.videoConfig.videoNameOther:str"
     ),
+    BINOUTPUT_INTERACTION_GROUP: _spec("group.dialogIDOther:int group.dialogIDList:int_list"),
     BINOUTPUT_VOICE_ITEMS_GROUP: _spec("sourceNames.gender:int sourceNames.avatarName:str"),
 }
 

@@ -26,6 +26,7 @@ _KIND_INFO: dict[schema_models.FieldKind, tuple[int, type, bool]] = {
     "dict_list": (32, dict, True),
     "str_or_int": (64, object, False),
     "bool": (128, bool, False),
+    "dict_list_list": (256, list, True),
 }
 
 _BINOUTPUT_GROUP_DIRS: dict[str, tuple[str, int]] = {
@@ -65,6 +66,10 @@ def is_strict_int(val: object) -> TypeGuard[int]:
 
 def is_strict_dict_list(val: object) -> TypeGuard[list[dict[str, object]]]:
     return isinstance(val, list) and _all_of(val, dict)
+
+
+def is_strict_dict_list_list(val: object) -> TypeGuard[list[list[dict[str, object]]]]:
+    return isinstance(val, list) and all(is_strict_dict_list(item) for item in val)
 
 
 def collect_int_ids(
@@ -140,6 +145,12 @@ def list_binoutput_group_files(reader: SnapshotReader, source_group: str) -> tup
             for file_path in reader.list_files("BinOutput/Talk")
             if is_ordinary_talk_path(file_path)
         )
+    if source_group == schema_models.BINOUTPUT_INTERACTION_GROUP:
+        return tuple(
+            file_path
+            for file_path in reader.list_files("BinOutput/InterAction")
+            if file_path.endswith(".json")
+        )
     if (spec := _BINOUTPUT_GROUP_DIRS.get(source_group)) is None:
         raise schema_models.SchemaError(f"Unknown BinOutput source group: {source_group!r}")
     prefix, depth = spec
@@ -167,6 +178,10 @@ def extract_nested_rows(
                 for item in val:
                     if isinstance(item, dict):
                         add_row(item)
+                    elif isinstance(item, list):
+                        for sub_item in item:
+                            if isinstance(sub_item, dict):
+                                add_row(sub_item)
             elif isinstance(val, dict):
                 add_row(val)
         current = result = next_rows
@@ -237,6 +252,20 @@ def is_active_binoutput_doc(
             return False
         normal_val = doc.get(normal_key)
         return isinstance(normal_val, dict) and isinstance(normal_val.get(vc_key), dict)
+    if source_group == schema_models.BINOUTPUT_INTERACTION_GROUP:
+        group_key = field_map.get("group")
+        type_key = field_map.get("group.type")
+        dialog_key = field_map.get("group.dialogID")
+        if not group_key or not type_key or not dialog_key:
+            return False
+        groups = doc.get(group_key)
+        if not is_strict_dict_list_list(groups) or not groups:
+            return False
+        return any(
+            action.get(type_key) == "DIALOG" and is_strict_int(action.get(dialog_key))
+            for grp in groups
+            for action in grp
+        )
     if source_group == schema_models.BINOUTPUT_VOICE_ITEMS_GROUP:
         trig_key = field_map.get("gameTrigger")
         arg_key = field_map.get("gameTriggerArgs")
@@ -406,13 +435,17 @@ def _value_kind_mask(val: object) -> int:
     if not isinstance(val, list):
         return 0
     if not val:
-        return 44
+        return 300
     first = val[0]
     if is_strict_int(first):
         return 4 if _all_of(val, int) else 0
     if isinstance(first, str):
         return 8 if _all_of(val, str) else 0
-    return 32 if isinstance(first, dict) and _all_of(val, dict) else 0
+    if isinstance(first, dict):
+        return 32 if _all_of(val, dict) else 0
+    if isinstance(first, list):
+        return 256 if all(is_strict_dict_list(item) for item in val) else 0
+    return 0
 
 
 class SourceProfile:
@@ -444,6 +477,9 @@ class SourceProfile:
                         masks[key] = 0
                 elif cur == 16:
                     if _type(val) is not _dict and not isinstance(val, _dict):
+                        masks[key] = 0
+                elif cur == 256:
+                    if not is_strict_dict_list_list(val):
                         masks[key] = 0
                 elif cur in (4, 8, 32):
                     if not isinstance(val, _list) or (
@@ -480,6 +516,14 @@ def field_matches_kind(
                 continue
             seen = True
             if type(val) is not bool:
+                return False
+        return seen
+    if kind == "dict_list_list":
+        for row in rows:
+            if (val := row.get(key)) is None:
+                continue
+            seen = True
+            if not is_strict_dict_list_list(val):
                 return False
         return seen
     if kind == "str_or_int":

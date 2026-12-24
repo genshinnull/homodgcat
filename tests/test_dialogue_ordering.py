@@ -587,3 +587,82 @@ def test_attribute_and_order_codex_fallback_tiebreak_and_optional_preservation()
         ("c_codex_a", 1002),
         ("c_codex_b", 1002),
     ]
+
+
+def test_order_dialog_nodes_interaction_preferred_order_and_dialog_list_fallback() -> None:
+    nodes = _graph({101: (102,), 102: (), 201: (202,), 202: (), 301: ()})
+    nonempty = {101, 102, 201, 202, 301}
+
+    by_list = do.order_dialog_nodes(nodes, nonempty_node_ids=nonempty, init_dialog_id=201)
+    assert [line.node.id for line in by_list] == [101, 102, 201, 202, 301]
+
+    by_ia = do.order_dialog_nodes(
+        nodes,
+        nonempty_node_ids=nonempty,
+        init_dialog_id=101,
+        preferred_order=(201, 202, 101, 102),
+    )
+    assert [line.node.id for line in by_ia] == [201, 202, 101, 102, 301]
+
+    bridged_nodes = _graph({10: (11,), 11: (), 90: (20,), 20: ()})
+    by_bridged_ia = do.order_dialog_nodes(
+        bridged_nodes,
+        nonempty_node_ids={10, 11, 20},
+        init_dialog_id=10,
+        preferred_order=(90, 10),
+    )
+    assert [line.node.id for line in by_bridged_ia] == [20, 10, 11]
+
+    cycle_nodes = _graph({10: (11,), 11: (10,), 20: (21,), 21: (20,)})
+    by_cycle_init = do.order_dialog_nodes(
+        cycle_nodes, nonempty_node_ids={10, 11, 20, 21}, init_dialog_id=21
+    )
+    assert [line.node.id for line in by_cycle_init] == [10, 11, 21, 20]
+
+    rooted_cycle = _graph({30: (20,), 20: (30,), 10: (20,)})
+    assert [
+        line.node.id for line in do.order_dialog_nodes(rooted_cycle, nonempty_node_ids={10, 20, 30})
+    ] == [10, 20, 30]
+    assert [
+        line.node.id
+        for line in do.order_dialog_nodes(
+            rooted_cycle,
+            nonempty_node_ids={10, 20, 30},
+            init_dialog_id=10,
+            preferred_order=(30,),
+        )
+    ] == [10, 20, 30]
+
+    empty_fork = _graph({1: (3, 2), 2: (4,), 3: (4,), 4: ()})
+    assert [
+        line.node.id
+        for line in do.order_dialog_nodes(
+            empty_fork,
+            nonempty_node_ids={2, 3, 4},
+            init_dialog_id=1,
+            preferred_order=(1,),
+        )
+    ] == [3, 2, 4]
+
+
+def test_alias_talk_ids_preserve_next_talk_ordering_edges() -> None:
+    subs = [_subquest(1001, 1, 10, desc_hash=1)]
+    q_convs = [
+        do.QuestConversationInput(
+            conv_key="c_first",
+            talk_id=10,
+            quest_links=(dm.RawQuestTalkLink(talk_id=10, next_talks=(20,)),),
+        ),
+        do.QuestConversationInput(conv_key="c_second", talk_id=5, alias_talk_ids=(20,)),
+    ]
+    attributed = do.attribute_and_order_quest_conversations(subs, q_convs)
+    assert [(item.conv_key, item.subquest_id) for item in attributed] == [
+        ("c_first", 1001),
+        ("c_second", 1001),
+    ]
+
+    g_convs = [
+        do.GroupConversationInput(conv_key="g_b", talk_id=10, alias_talk_ids=(30,)),
+        do.GroupConversationInput(conv_key="g_a", talk_id=20, next_talk_ids=(30,)),
+    ]
+    assert do.order_group_conversations(g_convs) == ["g_a", "g_b"]

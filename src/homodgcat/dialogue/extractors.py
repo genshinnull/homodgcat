@@ -17,6 +17,8 @@ from homodgcat.schemas import models as sm
 from homodgcat.schemas.helpers import (
     is_active_binoutput_doc,
     is_strict_dict_list,
+    is_strict_dict_list_list,
+    is_strict_int,
     list_binoutput_group_files,
 )
 from homodgcat.sources.base import SnapshotReader, read_bytes_batch
@@ -772,6 +774,7 @@ def _extract_quest_binoutputs(
         )
     )
     talk_npc_key = fields.get("talks.npcId")
+    talk_perf_key = fields.get("talks.performCfg")
     freestyle_key = fields.get("freeStyleDic")
 
     def parse_blob(path: str, raw: bytes) -> tuple[dm.RawQuestBinOutput | None, bool]:
@@ -856,6 +859,7 @@ def _extract_quest_binoutputs(
                 ),
                 begin_cond_comb=_as_str(raw_talk.get(bc_comb_key)),
                 npc_ids=(_positive_unique_ints(raw_talk.get(talk_npc_key)) if talk_npc_key else ()),
+                perform_cfg=_as_str(raw_talk.get(talk_perf_key)) if talk_perf_key else None,
             )
             for raw_talk in (raw_talks if isinstance(raw_talks, list) else ())
             if isinstance(raw_talk, dict)
@@ -1880,6 +1884,154 @@ def extract_non_ordinary_binoutput(
     )
 
 
+def _talk_needs_interaction_order(nodes: Sequence[dm.RawDialogNode]) -> bool:
+    if len(nodes) <= 1:
+        return False
+    node_ids = {node.id for node in nodes}
+    if len(node_ids) <= 1:
+        return False
+    in_degree: dict[int, int] = dict.fromkeys(node_ids, 0)
+    undirected: dict[int, list[int]] = {node_id: [] for node_id in node_ids}
+    seen_nodes: set[int] = set()
+    for node in nodes:
+        if node.id in seen_nodes:
+            continue
+        seen_nodes.add(node.id)
+        if node.content_hash is None and len(node.next_dialogs) > 1:
+            return True
+        for next_id in node.next_dialogs:
+            if next_id in node_ids and next_id != node.id:
+                in_degree[next_id] += 1
+                undirected[node.id].append(next_id)
+                undirected[next_id].append(node.id)
+    if sum(1 for deg in in_degree.values() if deg == 0) != 1:
+        return True
+    start = next(iter(node_ids))
+    visited: set[int] = {start}
+    stack = [start]
+    while stack:
+        cur = stack.pop()
+        for nb in undirected[cur]:
+            if nb not in visited:
+                visited.add(nb)
+                stack.append(nb)
+    return len(visited) < len(node_ids)
+
+
+def _perform_cfg_to_interaction_path(perform_cfg: str) -> str | None:
+    norm = perform_cfg.strip().replace("\\", "/").lstrip("/")
+    if not norm:
+        return None
+    if not norm.endswith(".json"):
+        norm = f"{norm}.json"
+    return f"BinOutput/InterAction/{norm}"
+
+
+_INTERACTION_DIALOG_TYPES: frozenset[str] = frozenset({"DIALOG", "DIALOG_CLEAR"})
+_INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
+    {"BLACK_SCREEN", "SIMPLE_BLACK_SCREEN", "SPEECH_BUBBLE"}
+)
+
+
+def extract_targeted_interaction_orders(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    raw: dm.RawDialogueSnapshot,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache | None = None,
+) -> dict[str, tuple[int, ...]]:
+    if (source_entry := field_mapping.sources.get(sm.BINOUTPUT_INTERACTION_GROUP)) is None:
+        return {}
+    multi_talk_ids = {
+        talk.talk_id
+        for talk in raw.ordinary_talks
+        if _talk_needs_interaction_order(talk.dialog_list)
+    }
+    if not multi_talk_ids:
+        return {}
+    path_to_cfgs: dict[str, list[str]] = {}
+
+    def register_cfg(talk_id: int, perform_cfg: str | None) -> None:
+        if talk_id not in multi_talk_ids or not perform_cfg:
+            return
+        if (ia_path := _perform_cfg_to_interaction_path(perform_cfg)) is None:
+            return
+        if dialogue_reader.has_file(ia_path):
+            cfgs = path_to_cfgs.setdefault(ia_path, [])
+            if perform_cfg not in cfgs:
+                cfgs.append(perform_cfg)
+
+    for qbin in raw.quest_binoutputs.values():
+        for qtalk in qbin.talks:
+            register_cfg(qtalk.talk_id, qtalk.perform_cfg)
+    for link_batch in (
+        raw.activity_group_links,
+        raw.gadget_group_links,
+        raw.storyboard_group_links,
+        raw.npc_group_links,
+        raw.blossom_group_links,
+        raw.furniture_group_links,
+        raw.scenery_group_links,
+        raw.talk_excel_links,
+    ):
+        for talk_link in link_batch:
+            register_cfg(talk_link.talk_id, talk_link.perform_cfg)
+
+    if not path_to_cfgs:
+        return {}
+
+    fields = source_entry.fields
+    group_key, type_key, dialog_key = _field_keys(fields, "group group.type group.dialogID")
+    dialog_other_key = fields.get("group.dialogIDOther") or dialog_key
+    dialog_list_key = fields.get("group.dialogIDList")
+    cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+
+    def parse_blob(path: str, blob: bytes) -> tuple[tuple[int, ...] | None, bool]:
+        if (parsed := decode_json_bytes(blob, context=path, version_label=version_label)) is None:
+            return None, False
+        if not isinstance(parsed, dict):
+            return None, True
+        groups = parsed.get(group_key)
+        if not is_strict_dict_list_list(groups) or not groups:
+            return None, True
+        ordered: list[int] = []
+        seen: set[int] = set()
+        for grp in groups:
+            for action in grp:
+                act_type = action.get(type_key)
+                if act_type in _INTERACTION_DIALOG_TYPES:
+                    dialog_id = action.get(dialog_key)
+                    if is_strict_int(dialog_id) and dialog_id > 0 and dialog_id not in seen:
+                        seen.add(dialog_id)
+                        ordered.append(dialog_id)
+                elif act_type in _INTERACTION_OTHER_DIALOG_TYPES:
+                    dialog_id = action.get(dialog_other_key)
+                    if is_strict_int(dialog_id) and dialog_id > 0 and dialog_id not in seen:
+                        seen.add(dialog_id)
+                        ordered.append(dialog_id)
+                elif act_type == "DIALOG_SELECT" and dialog_list_key:
+                    raw_ids = action.get(dialog_list_key)
+                    if isinstance(raw_ids, list):
+                        for dialog_id in raw_ids:
+                            if is_strict_int(dialog_id) and dialog_id > 0 and dialog_id not in seen:
+                                seen.add(dialog_id)
+                                ordered.append(dialog_id)
+        return (tuple(ordered) if ordered else None), True
+
+    orders: dict[str, tuple[int, ...]] = {}
+    for path, dialog_ids in cache.iter_blobs(
+        dialogue_reader,
+        sorted(path_to_cfgs),
+        ("interaction", _source_mapping_key(source_entry)),
+        parse_blob,
+    ):
+        if dialog_ids:
+            for perform_cfg in path_to_cfgs[path]:
+                orders[perform_cfg] = dialog_ids
+    return orders
+
+
 def extract_raw_dialogue_snapshot(
     primary_reader: SnapshotReader,
     dialogue_reader: SnapshotReader,
@@ -1887,6 +2039,7 @@ def extract_raw_dialogue_snapshot(
     *,
     version_label: str,
     include_speaker_tables: bool = True,
+    include_interaction_orders: bool = True,
     blob_cache: DialogueBlobCache | None = None,
 ) -> dm.RawDialogueSnapshot:
     cache = blob_cache if blob_cache is not None else DialogueBlobCache()
@@ -1898,7 +2051,7 @@ def extract_raw_dialogue_snapshot(
         blob_cache=cache,
         is_coop=False,
     )
-    return assemble_raw_dialogue_snapshot(
+    snapshot = assemble_raw_dialogue_snapshot(
         version_label,
         extract_excel_tables(
             primary_reader,
@@ -1914,3 +2067,14 @@ def extract_raw_dialogue_snapshot(
         inactive_talk_ids=inactive_ord_ids,
         inactive_talk_paths=inactive_ord_paths,
     )
+    if include_interaction_orders:
+        ia_orders = extract_targeted_interaction_orders(
+            dialogue_reader,
+            field_mapping,
+            snapshot,
+            version_label=version_label,
+            blob_cache=cache,
+        )
+        if ia_orders:
+            snapshot = msgspec.structs.replace(snapshot, interaction_dialog_orders=ia_orders)
+    return snapshot

@@ -240,6 +240,158 @@ def _has_wem_dict_list(val: object) -> bool:
     )
 
 
+def _resolve_perform_cfg_field(talks_scope: SourceScope) -> None:
+    perf_scored = sorted(
+        (
+            (key, float(hits))
+            for key in talks_scope.profile.keys_of_kind("str")
+            if (
+                hits := sum(
+                    1
+                    for row in talks_scope.rows
+                    if isinstance(val := row.get(key), str) and val.startswith("QuestDialogue/")
+                )
+            )
+            > 0
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if perf_scored:
+        talks_scope.resolve(
+            "talks.performCfg",
+            dominant_leader(perf_scored, 2),
+            "QuestDialogue/* performCfg",
+        )
+
+
+def _find_interaction_group_and_type(doc: dict[str, object]) -> tuple[str, str] | None:
+    for key, val in doc.items():
+        if not val or not helpers.is_strict_dict_list_list(val):
+            continue
+        for grp in val:
+            for action in grp:
+                for act_key, act_val in action.items():
+                    if act_val == "DIALOG":
+                        return key, act_key
+    return None
+
+
+_INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
+    {"BLACK_SCREEN", "SIMPLE_BLACK_SCREEN", "SPEECH_BUBBLE"}
+)
+
+
+def _resolve_interaction_schema(env: ResolverEnv, *, dialog_node_ids: set[int]) -> None:
+    raw_docs = [
+        doc
+        for _, doc in env.cache.binoutput_group_docs(
+            schema_models.BINOUTPUT_INTERACTION_GROUP, max_files=env.cfg.talk_sample_size
+        )
+    ]
+    clusters: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for doc in raw_docs:
+        if (pair := _find_interaction_group_and_type(doc)) is not None:
+            clusters.setdefault(pair, []).append(doc)
+    if not clusters:
+        return
+
+    dom_pair = min(clusters, key=lambda pair: (-len(clusters[pair]), pair))
+    ia_scope = env.scope(schema_models.BINOUTPUT_INTERACTION_GROUP, clusters[dom_pair])
+    raw_group = ia_scope.resolve("group", [dom_pair[0]], "InterAction group action lists")
+    action_scope = ia_scope.nested(raw_group)
+    type_cands = [
+        key
+        for key in action_scope.profile.keys_of_kind("str")
+        if any(row.get(key) == "DIALOG" for row in action_scope.rows)
+    ]
+    raw_type = action_scope.resolve("group.type", type_cands, "InterAction DIALOG type")
+    dialog_rows = [row for row in action_scope.rows if row.get(raw_type) == "DIALOG"]
+    dialog_action_scope = action_scope.with_rows(dialog_rows)
+    id_cands = [
+        key
+        for key in dialog_action_scope.pos_int_cands(min_coverage=0.80)
+        if action_scope.profile.matches_kind(key, "int")
+    ]
+    if len(id_cands) > 1 and dialog_node_ids:
+        fk_scored = sorted(
+            (
+                (key, float(hits))
+                for key in id_cands
+                if (
+                    hits := helpers.int_hit_stats(
+                        dialog_rows, key, dialog_node_ids, strict_int=True
+                    )[1]
+                )
+                > 0
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if fk_scored:
+            id_cands = dominant_leader(fk_scored, 2)
+    if len(id_cands) > 1:
+        uniq_scored = sorted(
+            (
+                (key, float(len(helpers.collect_int_ids(dialog_rows, key, positive_only=True))))
+                for key in id_cands
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        id_cands = dominant_leader(uniq_scored, 2)
+    raw_dialog_id = action_scope.resolve("group.dialogID", id_cands, "InterAction DIALOG dialogID")
+    if dialog_node_ids:
+        other_rows = [
+            row for row in action_scope.rows if row.get(raw_type) in _INTERACTION_OTHER_DIALOG_TYPES
+        ]
+        if other_rows:
+            other_scope = action_scope.with_rows(other_rows)
+            other_scored = sorted(
+                (
+                    (key, float(hits))
+                    for key in other_scope.profile.keys_of_kind("int")
+                    if action_scope.profile.matches_kind(key, "int")
+                    and (
+                        hits := helpers.int_hit_stats(
+                            other_rows, key, dialog_node_ids, strict_int=True
+                        )[1]
+                    )
+                    > 0
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if (
+                other_scored
+                and (other_leader := dominant_leader(other_scored, 2))
+                and other_leader != [raw_dialog_id]
+            ):
+                action_scope.resolve(
+                    "group.dialogIDOther",
+                    [key for key in other_leader if key != raw_dialog_id],
+                    "InterAction BLACK_SCREEN dialogID",
+                )
+        select_rows = [row for row in action_scope.rows if row.get(raw_type) == "DIALOG_SELECT"]
+        if select_rows:
+            select_scope = action_scope.with_rows(select_rows)
+            select_scored = sorted(
+                (
+                    (key, float(hits))
+                    for key in select_scope.profile.keys_of_kind("int_list")
+                    if action_scope.profile.matches_kind(key, "int_list")
+                    and (hits := helpers.int_list_fk_stats(select_rows, key, dialog_node_ids)[1])
+                    > 0
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if select_scored:
+                action_scope.resolve(
+                    "group.dialogIDList",
+                    dominant_leader(select_scored, 2),
+                    "InterAction DIALOG_SELECT dialogIDList",
+                )
+    env.sources_out[schema_models.BINOUTPUT_INTERACTION_GROUP] = schema_models.SourceFieldMapping(
+        fields=dict(ia_scope.resolved)
+    )
+
+
 def _resolve_voice_items_schema(env: ResolverEnv, *, voice_target_ids: set[int]) -> None:
     raw_entries = [
         doc for _, doc in env.cache.binoutput_group_docs(schema_models.BINOUTPUT_VOICE_ITEMS_GROUP)
@@ -731,6 +883,8 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         top_fk: tuple[str, set[int]] | None,
         nested_fks: Sequence[tuple[str, set[int], bool]],
         min_cov: float,
+        *,
+        resolve_perform_cfg: bool = False,
     ) -> None:
         scope, talks_key = env.binoutput(source_group)
         raw_talks = scope.resolve("talks", [talks_key], "dominant dict_list container")
@@ -741,7 +895,9 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
             talks_scope.fk(name, ids, is_list=is_list)
         pos_cands = talks_scope.pos_int_cands(min_coverage=min_cov)
         _resolve_talk_id_and_init(talks_scope, pos_cands)
-        _finish(scope)
+        if resolve_perform_cfg:
+            _resolve_perform_cfg_field(talks_scope)
+        _finish(scope, ordered=not resolve_perform_cfg)
 
     storyboard_stems: set[int] = set()
     if env.cache.has_binoutput_group(schema_models.BINOUTPUT_STORYBOARD_GROUP):
@@ -751,6 +907,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
             None,
             (("talks.questId", storyboard_stems | quest_ids, False),),
             0.90,
+            resolve_perform_cfg=True,
         )
 
     if env.cache.has_excel_table(schema_models.ANECDOTE_TABLE):
@@ -1154,6 +1311,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         "str_list",
         comb_field="talks.beginCondComb",
     )
+    _resolve_perform_cfg_field(quest_talks_scope)
 
     freestyle_cands = _freestyle_dic_cands(quest_bin_scope, npc_ids, env.cfg.min_fk_join_rate)
     if freestyle_cands:
@@ -1213,27 +1371,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
                 comb_field=comb_field,
                 prefer_highest_rows=True,
             )
-        perf_scored = sorted(
-            (
-                (key, float(hits))
-                for key in talks_scope.profile.keys_of_kind("str")
-                if (
-                    hits := sum(
-                        1
-                        for row in talks_scope.rows
-                        if isinstance(val := row.get(key), str) and val.startswith("QuestDialogue/")
-                    )
-                )
-                > 0
-            ),
-            key=lambda item: (-item[1], item[0]),
-        )
-        if perf_scored:
-            talks_scope.resolve(
-                "talks.performCfg",
-                dominant_leader(perf_scored, 2),
-                "QuestDialogue/* performCfg",
-            )
+        _resolve_perform_cfg_field(talks_scope)
 
     if env.cache.has_binoutput_group(schema_models.BINOUTPUT_ACTIVITY_GROUP) and activity_ids:
         act_scope, act_talks_key = env.binoutput(schema_models.BINOUTPUT_ACTIVITY_GROUP)
@@ -1663,6 +1801,12 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
                 "normal.videoConfig.subtitleIdOther", other_sub_cands, "Cutscene subtitleIdOther"
             )
         _finish(cutscene_scope, ordered=False)
+
+    if env.cache.has_binoutput_group(schema_models.BINOUTPUT_INTERACTION_GROUP):
+        _resolve_interaction_schema(
+            env,
+            dialog_node_ids=dialog_node_ids | talk_excel_init_dialogs,
+        )
 
     if env.cache.has_binoutput_group(schema_models.BINOUTPUT_VOICE_ITEMS_GROUP):
         _resolve_voice_items_schema(

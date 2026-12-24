@@ -8,6 +8,7 @@ DIALOGUE_TREE_PATHS: tuple[str, ...] = (
     "BinOutput/Quest",
     "BinOutput/CodexQuest",
     "BinOutput/Cutscene",
+    "BinOutput/InterAction",
     "BinOutput/Voice/Items",
     "BinOutput/Voice/Lut",
 )

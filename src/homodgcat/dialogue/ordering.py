@@ -51,6 +51,7 @@ class OrderedReminderLine(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 class QuestConversationInput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     conv_key: str
     talk_id: int | None = None
+    alias_talk_ids: tuple[int, ...] = ()
     init_dialog_id: int | None = None
     coop_sub_id: int | None = None
     explicit_sub_id: int | None = None
@@ -64,6 +65,7 @@ class QuestConversationInput(msgspec.Struct, kw_only=True, frozen=True, gc=False
 class GroupConversationInput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     conv_key: str
     talk_id: int | None = None
+    alias_talk_ids: tuple[int, ...] = ()
     origin_kind: ConversationOriginKind | None = None
     init_dialog_id: int | None = None
     next_talk_ids: tuple[int, ...] = ()
@@ -203,8 +205,12 @@ def _merge_deferred_dfs_order(
         color: dict[int, int] = dict.fromkeys(node_ids, 0)
         back_edges: set[tuple[int, int]] = set()
         dfs_starts = _dedup_roots(
-            (root for root in preferred_roots if root in node_ids),
-            (*(node_id for node_id in sorted_ids if in_degree[node_id] == 0), *sorted_ids),
+            (
+                *(root for root in preferred_roots if root in node_ids and in_degree[root] == 0),
+                *(node_id for node_id in sorted_ids if in_degree[node_id] == 0),
+                *(root for root in preferred_roots if root in node_ids),
+            ),
+            sorted_ids,
         )
         for start_id in dfs_starts:
             if color[start_id] != 0:
@@ -286,11 +292,30 @@ def _materialize_lines(
     ]
 
 
+def _component_preferred_roots(
+    comp: Sequence[int],
+    comp_set: AbstractSet[int],
+    init_preferred: Sequence[int],
+    ia_rank: Mapping[int, int],
+    input_rank: Mapping[int, int],
+) -> list[int]:
+    init_in_comp = [nid for nid in init_preferred if nid in comp_set]
+    rest = sorted(comp, key=lambda nid: (input_rank[nid], nid))
+    if ia_rank and any(nid in ia_rank for nid in comp):
+        ia_ordered = sorted(
+            (nid for nid in comp if nid in ia_rank),
+            key=lambda nid: (ia_rank[nid], input_rank[nid], nid),
+        )
+        return _dedup_roots((*ia_ordered, *init_in_comp), rest)
+    return _dedup_roots(init_in_comp, rest)
+
+
 def order_dialog_nodes(
     nodes: Sequence[dm.RawDialogNode],
     nonempty_node_ids: AbstractSet[int],
     *,
     init_dialog_id: int | None = None,
+    preferred_order: Sequence[int] = (),
 ) -> list[OrderedDialogLine]:
     if not nodes:
         return []
@@ -311,7 +336,52 @@ def order_dialog_nodes(
         if init_dialog_id in empty_choices:
             bridged_choices.update(empty_choices[init_dialog_id])
 
-    ordered_ids = _merge_deferred_dfs_order(present, adjacency, preferred)
+    input_rank: dict[int, int] = {}
+    for idx, node in enumerate(nodes):
+        input_rank.setdefault(node.id, idx)
+
+    ia_rank: dict[int, int] = {}
+    next_ia_rank = 0
+    for dialog_id in preferred_order:
+        if dialog_id in present:
+            if dialog_id not in ia_rank:
+                ia_rank[dialog_id] = next_ia_rank
+                next_ia_rank += 1
+        elif dialog_id in empty_targets:
+            for target_id in empty_targets[dialog_id]:
+                if target_id not in ia_rank:
+                    ia_rank[target_id] = next_ia_rank
+                    next_ia_rank += 1
+
+    components = _weakly_connected_components(present, adjacency)
+    if len(components) == 1:
+        comp = components[0]
+        comp_preferred = _component_preferred_roots(comp, present, preferred, ia_rank, input_rank)
+        ordered_ids = _merge_deferred_dfs_order(present, adjacency, comp_preferred)
+    else:
+
+        def comp_sort_key(comp: list[int]) -> tuple[int, int, int, int]:
+            ia_hits = [ia_rank[nid] for nid in comp if nid in ia_rank]
+            in_min = min(input_rank[nid] for nid in comp)
+            if ia_hits:
+                return (0, min(ia_hits), in_min, comp[0])
+            return (1, 0, in_min, comp[0])
+
+        components.sort(key=comp_sort_key)
+        ordered_ids = []
+        for comp in components:
+            comp_set = set(comp)
+            comp_adj = {
+                node_id: tuple(
+                    dst_id for dst_id in adjacency.get(node_id, ()) if dst_id in comp_set
+                )
+                for node_id in comp
+            }
+            comp_preferred = _component_preferred_roots(
+                comp, comp_set, preferred, ia_rank, input_rank
+            )
+            ordered_ids.extend(_merge_deferred_dfs_order(comp_set, comp_adj, comp_preferred))
+
     multi_targets = {
         target_id
         for node_id in present
@@ -626,8 +696,12 @@ def attribute_and_order_quest_conversations(
     conv_by_key = {conv.conv_key: conv for conv in conversations}
     convs_by_talk_id: dict[int, list[str]] = defaultdict(list)
     for conv in conversations:
-        if conv.talk_id is not None:
-            convs_by_talk_id[conv.talk_id].append(conv.conv_key)
+        talk_ids = (
+            *((conv.talk_id,) if conv.talk_id is not None else ()),
+            *conv.alias_talk_ids,
+        )
+        for tid in dict.fromkeys(talk_ids):
+            convs_by_talk_id[tid].append(conv.conv_key)
 
     completing_by_sub: dict[int, set[str]] = defaultdict(set)
     completed_by_conv: dict[str, set[int]] = defaultdict(set)
@@ -859,8 +933,12 @@ def order_group_conversations(conversations: Sequence[GroupConversationInput]) -
     by_key = {conv.conv_key: conv for conv in conversations}
     convs_by_talk_id: dict[int, list[str]] = defaultdict(list)
     for conv in conversations:
-        if conv.talk_id is not None:
-            convs_by_talk_id[conv.talk_id].append(conv.conv_key)
+        talk_ids = (
+            *((conv.talk_id,) if conv.talk_id is not None else ()),
+            *conv.alias_talk_ids,
+        )
+        for tid in dict.fromkeys(talk_ids):
+            convs_by_talk_id[tid].append(conv.conv_key)
 
     adjacency: dict[str, list[str]] = {conv.conv_key: [] for conv in conversations}
     seen_edges: dict[str, set[str]] = {conv.conv_key: set() for conv in conversations}

@@ -3661,3 +3661,260 @@ def test_extract_strips_mainquest_tag_anecdote_end_to_end(tmp_path: Path) -> Non
             "quest:10801",
             "quest:10802",
         }
+
+
+def test_within_collection_exact_subset_dedup_and_interaction_ordering() -> None:
+    quests = {1000: _raw_quest(1000, "AQ", title_hash=8000)}
+    quest_bins = {
+        1000: {
+            "id": 1000,
+            "subquests": [
+                {
+                    "sub_id": 100002,
+                    "order": 1,
+                    "desc_hash": 8002,
+                    "finish_conds": [
+                        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [100002, 0]},
+                        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [10000201, 0]},
+                    ],
+                },
+                {
+                    "sub_id": 100006,
+                    "order": 2,
+                    "desc_hash": 8006,
+                    "show_type": "QUEST_HIDDEN",
+                    "finish_conds": [
+                        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [10000202, 0]},
+                    ],
+                },
+                {"sub_id": 100007, "order": 3, "desc_hash": 8007},
+                {"sub_id": 100008, "order": 4, "desc_hash": 8008},
+            ],
+            "talks": [
+                {
+                    "talk_id": 100002,
+                    "init_dialog": 10000201,
+                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100002", "2"]}],
+                },
+                {
+                    "talk_id": 10000201,
+                    "init_dialog": 10000221,
+                    "perform_cfg": "QuestDialogue/AQ/Liyue1_1000/Q10000201",
+                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100002", "2"]}],
+                },
+                {
+                    "talk_id": 10000202,
+                    "init_dialog": 10000231,
+                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100006", "2"]}],
+                },
+                {
+                    "talk_id": 10000203,
+                    "init_dialog": 10000231,
+                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100007", "2"]}],
+                },
+                {
+                    "talk_id": 10000801,
+                    "init_dialog": 10000801,
+                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100008", "2"]}],
+                },
+                {
+                    "talk_id": 10000802,
+                    "init_dialog": 10000802,
+                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100008", "2"]}],
+                },
+            ],
+        }
+    }
+    talks = [
+        _raw_talk(
+            100002,
+            "Quest/100002.json",
+            [
+                _dialog_node(10000201, 9001, next_dialogs=(10000202,)),
+                _dialog_node(10000202, 9002),
+            ],
+        ),
+        _raw_talk(
+            10000201,
+            "Quest/10000201.json",
+            [
+                _dialog_node(10000221, 9003, next_dialogs=(10000222,)),
+                _dialog_node(10000222, 9004),
+                _dialog_node(10000201, 9001, next_dialogs=(10000202,)),
+                _dialog_node(10000202, 9002),
+            ],
+        ),
+        _raw_talk(10000202, "Quest/10000202.json", [_dialog_node(10000231, 9005)]),
+        _raw_talk(10000203, "Quest/10000203.json", [_dialog_node(10000231, 9005)]),
+        _raw_talk(
+            10000801,
+            "Quest/10000801.json",
+            [_dialog_node(10000801, 9006, next_dialogs=(10000810,)), _dialog_node(10000810, 9008)],
+        ),
+        _raw_talk(
+            10000802,
+            "Quest/10000802.json",
+            [_dialog_node(10000802, 9007, next_dialogs=(10000810,)), _dialog_node(10000810, 9008)],
+        ),
+        _raw_talk(
+            50001,
+            "Activity/50001.json",
+            [_dialog_node(5000101, 9009)],
+        ),
+        _raw_talk(
+            50002,
+            "Activity/50002.json",
+            [_dialog_node(5000101, 9009)],
+        ),
+    ]
+    raw = _raw_snapshot(
+        quests=quests,
+        activities={2045: {"activity_id": 2045, "name_hash": 8045}},
+        ordinary_talks=talks,
+        quest_binoutputs=quest_bins,
+        activity_group_links=(
+            dm.RawTalkLink(talk_id=50001, target_id=2045, init_dialog=5000101),
+            dm.RawTalkLink(
+                talk_id=50002,
+                target_id=2045,
+                init_dialog=5000101,
+                begin_conds=(dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("1000", "3")),),
+            ),
+        ),
+        interaction_dialog_orders={
+            "QuestDialogue/AQ/Liyue1_1000/Q10000201": (
+                10000201,
+                10000202,
+                10000221,
+                10000222,
+            ),
+        },
+    )
+    all_keys = (9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009)
+    textmap = {str(k): f"t{k}" for k in (8000, 8002, 8006, 8007, 8008, 8045, *all_keys)}
+    built = _assemble_snapshot(raw, all_keys, textmap)
+
+    q_convs = [c for c in built.conversations if c.collection_id == "quest:1000"]
+    assert [(c.talk_id, c.subquest_id, c.line_count) for c in q_convs] == [
+        (10000201, 100002, 4),
+        (10000203, 100007, 1),
+        (10000801, 100008, 2),
+        (10000802, 100008, 2),
+    ]
+    sup_nodes = [
+        line.dialog_node_id
+        for line in built.dialogue_lines
+        if line.conversation_id == q_convs[0].conversation_id
+    ]
+    assert sup_nodes == [10000201, 10000202, 10000221, 10000222]
+
+    act_convs = [c for c in built.conversations if c.collection_id == "activity_talk:2045"]
+    assert [(c.talk_id, c.conds_json) for c in act_convs] == [(50001, "")]
+
+
+def test_targeted_interaction_extraction_only_loads_multicomp_and_merges_beta(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "ExcelBinOutput").mkdir(parents=True)
+    (tmp_path / "BinOutput/Quest").mkdir(parents=True)
+    (tmp_path / "BinOutput/Talk/Quest").mkdir(parents=True)
+    (tmp_path / "BinOutput/InterAction/QuestDialogue/AQ/Test_10").mkdir(parents=True)
+
+    (tmp_path / "ExcelBinOutput/MainQuestExcelConfigData.json").write_text(
+        json.dumps([{"id": 10, "type": "AQ", "titleTextMapHash": 100, "descTextMapHash": 0}]),
+        encoding="utf-8",
+    )
+    (tmp_path / "BinOutput/Quest/10.json").write_text(
+        json.dumps(
+            {
+                "id": 10,
+                "subQuests": [],
+                "talks": [
+                    {
+                        "id": 1001,
+                        "initDialog": 100101,
+                        "performCfg": "QuestDialogue/AQ/Test_10/Q1001",
+                    },
+                    {
+                        "id": 1002,
+                        "initDialog": 100221,
+                        "performCfg": "QuestDialogue/AQ/Test_10/Q1002",
+                    },
+                ],
+                "dialogList": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "BinOutput/Talk/Quest/1001.json").write_text(
+        json.dumps(
+            {
+                "talkId": 1001,
+                "dialogList": [
+                    {"id": 100101, "nextDialogs": [100102], "talkContentTextMapHash": 1},
+                    {"id": 100102, "nextDialogs": [], "talkContentTextMapHash": 2},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "BinOutput/Talk/Quest/1002.json").write_text(
+        json.dumps(
+            {
+                "talkId": 1002,
+                "dialogList": [
+                    {"id": 100201, "nextDialogs": [100202], "talkContentTextMapHash": 3},
+                    {"id": 100202, "nextDialogs": [], "talkContentTextMapHash": 4},
+                    {"id": 100221, "nextDialogs": [], "talkContentTextMapHash": 5},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "BinOutput/InterAction/QuestDialogue/AQ/Test_10/Q1001.json").write_text(
+        json.dumps({"group": [[{"type": "DIALOG", "dialogID": 100101}]]}),
+        encoding="utf-8",
+    )
+    (tmp_path / "BinOutput/InterAction/QuestDialogue/AQ/Test_10/Q1002.json").write_text(
+        json.dumps(
+            {
+                "group": [
+                    [{"type": "LOOK_AT"}],
+                    [{"type": "BLACK_SCREEN", "dialogID": 100201}],
+                    [{"type": "DIALOG_CLEAR", "dialogID": 100202}],
+                    [{"type": "DIALOG_SELECT", "dialogIDList": [100221]}],
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fm = fx.canonical_field_mapping(
+        "7.3",
+        include_dialogue=True,
+        overrides={
+            BINOUTPUT_QUEST_GROUP: {"talks.performCfg": "performCfg"},
+            "BinOutput/InterAction/**/*.json": {"group.dialogIDList": "dialogIDList"},
+        },
+    )
+    primary_reader = DirectorySnapshotReader(tmp_path)
+    dialogue_reader = DirectorySnapshotReader(tmp_path, tree_paths=DIALOGUE_TREE_PATHS)
+    extracted = extract_raw_dialogue_snapshot(
+        primary_reader, dialogue_reader, fm, version_label="7.3", include_speaker_tables=False
+    )
+    assert extracted.interaction_dialog_orders == {
+        "QuestDialogue/AQ/Test_10/Q1002": (100201, 100202, 100221)
+    }
+
+    beta_raw = dm.RawDialogueSnapshot(
+        version="7.3.51",
+        interaction_dialog_orders={
+            "QuestDialogue/AQ/Test_10/Q1002": (100201, 100299),
+            "QuestDialogue/AQ/Test_10/Q1099": (109901, 109902),
+        },
+    )
+    merged = dl.merge_rel_and_beta_raw_dialogue(extracted, beta_raw)
+    assert merged.raw.interaction_dialog_orders == {
+        "QuestDialogue/AQ/Test_10/Q1002": (100201, 100202, 100221, 100299),
+        "QuestDialogue/AQ/Test_10/Q1099": (109901, 109902),
+    }

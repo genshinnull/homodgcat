@@ -963,7 +963,14 @@ def _materialize_redacted_talks(
                 if ordered_rems:
                     expanded.append((cand, None, ordered_rems, ordered_rems[0].reminder.id))
             elif ordered_lines := ordering.order_dialog_nodes(
-                cand.nodes, cand.redacted_node_ids, init_dialog_id=cand.init_dialog_id
+                cand.nodes,
+                cand.redacted_node_ids,
+                init_dialog_id=cand.init_dialog_id,
+                preferred_order=(
+                    raw.interaction_dialog_orders.get(cand.perform_cfg, ())
+                    if cand.perform_cfg
+                    else ()
+                ),
             ):
                 expanded.append((cand, ordered_lines, None, ordered_lines[0].node.id))
 
@@ -989,6 +996,7 @@ def _materialize_redacted_talks(
                     ordering.QuestConversationInput(
                         conv_key=rkey,
                         talk_id=cand.talk_id,
+                        alias_talk_ids=cand.alias_talk_ids,
                         init_dialog_id=first_node_id,
                         coop_sub_id=cand.coop_sub_id,
                         explicit_sub_id=cand.explicit_sub_id,
@@ -1008,8 +1016,15 @@ def _materialize_redacted_talks(
             for attr in attributed:
                 if (item := expanded_by_key.get(attr.conv_key)) is not None:
                     sub_id = attr.subquest_id
-                    if sub_id is None and item[0].talk_id is not None:
-                        sub_id = visible_subs_by_talk.get(item[0].talk_id)
+                    if sub_id is None:
+                        cand = item[0]
+                        for tid in (
+                            *((cand.talk_id,) if cand.talk_id is not None else ()),
+                            *cand.alias_talk_ids,
+                        ):
+                            if (vis_sub := visible_subs_by_talk.get(tid)) is not None:
+                                sub_id = vis_sub
+                                break
                     ordered_items.append((item, sub_id))
         elif collection_id in ("global_dialog", "reminder"):
             ordered_items = [(item, None) for item in expanded]
@@ -1445,7 +1460,12 @@ def _build_snapshot_from_resolved(
                 ]
                 active_convs.append(conv)
         elif ordered_lines := ordering.order_dialog_nodes(
-            conv.nodes, conv.nonempty_node_ids, init_dialog_id=conv.default_init_dialog
+            conv.nodes,
+            conv.nonempty_node_ids,
+            init_dialog_id=conv.default_init_dialog,
+            preferred_order=(
+                raw.interaction_dialog_orders.get(conv.perform_cfg, ()) if conv.perform_cfg else ()
+            ),
         ):
             ordered_lines_by_conv[conv.conv_key] = ordered_lines
             active_convs.append(conv)
@@ -1601,6 +1621,7 @@ def _build_snapshot_from_resolved(
                 ordering.QuestConversationInput(
                     conv_key=conv.conv_key,
                     talk_id=conv.talk_id,
+                    alias_talk_ids=conv.alias_talk_ids,
                     init_dialog_id=init_dialog,
                     coop_sub_id=conv.coop_sub_id,
                     explicit_sub_id=conv.explicit_sub_id,
@@ -1624,11 +1645,13 @@ def _build_snapshot_from_resolved(
         quest_conv_order[quest_id] = [(item.conv_key, item.subquest_id) for item in attributed]
         vis_sub_by_talk: dict[int, int] = {}
         for item in attributed:
-            if (
-                item.subquest_id is not None
-                and (talk_id := conv_by_key[item.conv_key].talk_id) is not None
-            ):
-                vis_sub_by_talk.setdefault(talk_id, item.subquest_id)
+            if item.subquest_id is not None:
+                conv = conv_by_key[item.conv_key]
+                for tid in (
+                    *((conv.talk_id,) if conv.talk_id is not None else ()),
+                    *conv.alias_talk_ids,
+                ):
+                    vis_sub_by_talk.setdefault(tid, item.subquest_id)
         if vis_sub_by_talk:
             quest_visible_sub_by_talk[quest_id] = vis_sub_by_talk
 
@@ -1685,6 +1708,7 @@ def _build_snapshot_from_resolved(
                 ordering.GroupConversationInput(
                     conv_key=conv.conv_key,
                     talk_id=conv.talk_id,
+                    alias_talk_ids=conv.alias_talk_ids,
                     origin_kind=conv.origin_kind,
                     init_dialog_id=conv_init_id(conv),
                     next_talk_ids=conv.owner_next_talks,
@@ -1893,7 +1917,14 @@ def _build_snapshot_from_resolved(
                 if (ordered_lines := override_cache.get((conv_key, link_init))) is None:
                     ordered_lines = override_cache[(conv_key, link_init)] = (
                         ordering.order_dialog_nodes(
-                            conv.nodes, conv.nonempty_node_ids, init_dialog_id=link_init
+                            conv.nodes,
+                            conv.nonempty_node_ids,
+                            init_dialog_id=link_init,
+                            preferred_order=(
+                                raw.interaction_dialog_orders.get(conv.perform_cfg, ())
+                                if conv.perform_cfg
+                                else ()
+                            ),
                         )
                     )
             else:

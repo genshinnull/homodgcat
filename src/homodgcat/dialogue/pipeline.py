@@ -481,6 +481,13 @@ def _extract_raw_pair_parallel(
         inactive_talk_ids=latest_inactive_ids,
         inactive_talk_paths=latest_inactive_paths,
     )
+    if ia_orders := ex.extract_targeted_interaction_orders(
+        latest.dialogue,
+        latest.field_mapping,
+        raw_latest,
+        version_label=latest.version_label,
+    ):
+        raw_latest = msgspec.structs.replace(raw_latest, interaction_dialog_orders=ia_orders)
     latest_voice_index = _voice_entries_to_index(other_payload.latest_voice_entries)
     raw_prev: dm.RawDialogueSnapshot | None = None
     if previous is not None:
@@ -581,22 +588,29 @@ def _extract_raw_pair(
     if can_parallel:
         return _extract_raw_pair_parallel(latest, previous, workers)
 
-    def _extract_side(side: _Side, include_speaker_tables: bool) -> dm.RawDialogueSnapshot:
+    def _extract_side(
+        side: _Side, include_speaker_tables: bool, *, include_interaction_orders: bool
+    ) -> dm.RawDialogueSnapshot:
         return ex.extract_raw_dialogue_snapshot(
             side.primary,
             side.dialogue,
             side.field_mapping,
             version_label=side.version_label,
             include_speaker_tables=include_speaker_tables,
+            include_interaction_orders=include_interaction_orders,
             blob_cache=blob_cache,
         )
 
-    raw_latest = _extract_side(latest, True)
+    raw_latest = _extract_side(latest, True, include_interaction_orders=True)
     latest_voice_index = dv.extract_voice_index(
         latest.dialogue, latest.field_mapping, blob_cache=blob_cache
     )
     raw_chs, raw_en, manual_chs, manual_en = _load_latest_textmaps(latest)
-    raw_prev = _extract_side(previous, True) if previous is not None else None
+    raw_prev = (
+        _extract_side(previous, True, include_interaction_orders=False)
+        if previous is not None
+        else None
+    )
     return raw_latest, raw_prev, raw_chs, raw_en, manual_chs, manual_en, latest_voice_index
 
 

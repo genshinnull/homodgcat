@@ -8,6 +8,7 @@ from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Literal
 
 import msgspec
@@ -19,8 +20,10 @@ from homodgcat.dialogue import speakers as spk
 from homodgcat.dialogue.ordering import (
     QUEST_COND_STATE_EQUAL,
     QUEST_CONTENT_COMPLETE_TALK,
+    QUEST_SHOW_HIDDEN,
     QUEST_STATE_FINISHED,
     QUEST_STATE_UNFINISHED,
+    evaluate_begin_cond_required_subquests,
     partition_dialog_components,
 )
 
@@ -60,6 +63,22 @@ _PRIO_FINISH_COND = 4
 _PRIO_TALK_EXCEL = 5
 _PRIO_CODEX_QUEST = 6
 _MISSING_SORT_INT = 1 << 62
+_SOURCE_KIND_RANK: dict[ct.ConversationSourceKind, int] = {
+    "quest_dialog": 0,
+    "talk": 1,
+    "global_dialog": 2,
+    "reminder": 3,
+}
+_TALK_LANE_RANK: dict[_TalkLane, int] = {"standard": 0, "free_group": 1, "npc_other": 2}
+_ORIGIN_DEDUP_RANK: dict[ct.ConversationOriginKind | None, int] = {
+    None: 0,
+    "quest_optional": 1,
+    "gift_set": 2,
+    "quest_followup": 3,
+    "blossom": 4,
+    "narrator": 5,
+    "npc_other": 6,
+}
 
 
 def scenery_to_activity_id(scenery_id: int, raw: dm.RawDialogueSnapshot) -> int | None:
@@ -646,6 +665,7 @@ class _LinkRef:
     begin_conds: tuple[dm.RawBeginCond, ...] = ()
     begin_cond_comb: str | None = None
     next_talks: tuple[int, ...] = ()
+    perform_cfg: str | None = None
 
 
 @dataclass(slots=True)
@@ -679,6 +699,8 @@ class CanonicalConversation:
     secondary_activity_ids: tuple[int, ...] = ()
     unassociated_collection_id: str = ""
     default_init_dialog: int | None = None
+    perform_cfg: str | None = None
+    alias_talk_ids: tuple[int, ...] = ()
 
 
 def build_codex_chapter_maps(
@@ -1035,6 +1057,7 @@ def _finalize_p12_links(all_convs: Sequence[CanonicalConversation]) -> None:
                 else (loser.begin_cond_comb if loser.begin_conds else winner.begin_cond_comb)
             )
             merged_next = winner.next_talks or loser.next_talks
+            merged_perf = winner.perform_cfg or loser.perform_cfg
             best[target_key] = _LinkRef(
                 winner.priority,
                 winner.link_source,
@@ -1044,6 +1067,7 @@ def _finalize_p12_links(all_convs: Sequence[CanonicalConversation]) -> None:
                 merged_conds,
                 merged_comb,
                 merged_next,
+                merged_perf,
             )
 
         deduped = sorted(
@@ -1068,7 +1092,402 @@ def _finalize_p12_links(all_convs: Sequence[CanonicalConversation]) -> None:
         conv.owner_begin_conds = winner.begin_conds
         conv.owner_begin_cond_comb = winner.begin_cond_comb
         conv.owner_next_talks = winner.next_talks
+        conv.perform_cfg = winner.perform_cfg
         conv.unassociated_collection_id = ""
+
+
+def _apply_talk_link_meta(conv: CanonicalConversation, talk_link: dm.RawTalkLink) -> None:
+    conv.default_init_dialog = talk_link.init_dialog
+    conv.owner_begin_conds = talk_link.begin_conds
+    conv.owner_begin_cond_comb = talk_link.begin_cond_comb
+    conv.owner_next_talks = talk_link.next_talks
+    conv.perform_cfg = talk_link.perform_cfg
+
+
+def _quest_subquest_tiers(
+    raw: dm.RawDialogueSnapshot,
+    quest_id: int,
+    *,
+    is_valid: Callable[[int | None], bool],
+) -> tuple[dict[int, int], dict[int, int]]:
+    qbin = raw.quest_binoutputs.get(quest_id)
+    if qbin is None:
+        return {}, {}
+    sub_tier: dict[int, int] = {}
+    sub_order: dict[int, int] = {}
+    for sub in qbin.subquests:
+        if sub.sub_id in sub_order:
+            continue
+        sub_order[sub.sub_id] = sub.order
+        if sub.show_type == QUEST_SHOW_HIDDEN:
+            sub_tier[sub.sub_id] = 2
+        elif is_valid(sub.desc_hash) or is_valid(sub.step_desc_hash):
+            sub_tier[sub.sub_id] = 0
+        else:
+            sub_tier[sub.sub_id] = 1
+    return sub_tier, sub_order
+
+
+def _quest_links_mentioned_subs(
+    links: Sequence[dm.RawQuestTalkLink],
+    state: str,
+    valid_subs: AbstractSet[int],
+) -> set[int]:
+    matched: set[int] = set()
+    for link in links:
+        if (link.begin_cond_comb or "").strip() == "LOGIC_NOT":
+            continue
+        for cond in link.begin_conds:
+            if cond.type != QUEST_COND_STATE_EQUAL or len(cond.param) < 2:
+                continue
+            if cond.param[1].strip() != state:
+                continue
+            raw_sub = cond.param[0].strip()
+            if ct.is_ascii_int(raw_sub) and (sub_id := int(raw_sub)) in valid_subs:
+                matched.add(sub_id)
+    return matched
+
+
+def _quest_sub_rank_for(
+    sub_tier: Mapping[int, int],
+    sub_order: Mapping[int, int],
+    *,
+    explicit_sub_id: int | None,
+    finish_subs: AbstractSet[int],
+    coop_sub_id: int | None,
+    quest_links: Sequence[dm.RawQuestTalkLink],
+    codex_sub_id: int | None,
+) -> tuple[int, int, int]:
+    valid_subs = sub_order.keys()
+
+    def pick_earliest_sub(sub_ids: AbstractSet[int]) -> int:
+        return min(sub_ids, key=lambda sid: (sub_tier[sid], sub_order[sid], sid))
+
+    def pick_latest_sub(sub_ids: AbstractSet[int]) -> int:
+        return min(sub_ids, key=lambda sid: (-sub_order[sid], sub_tier[sid], sid))
+
+    candidates: AbstractSet[int] = frozenset()
+    if explicit_sub_id is not None and explicit_sub_id in valid_subs:
+        candidates = {explicit_sub_id}
+    elif valid_finish := {sub_id for sub_id in finish_subs if sub_id in valid_subs}:
+        candidates = valid_finish
+    elif coop_sub_id is not None and coop_sub_id in valid_subs:
+        candidates = {coop_sub_id}
+    elif unfinished := _quest_links_mentioned_subs(quest_links, QUEST_STATE_UNFINISHED, valid_subs):
+        candidates = unfinished
+    elif finished_cands := {
+        pick_latest_sub(req)
+        if (
+            req := evaluate_begin_cond_required_subquests(
+                link.begin_conds,
+                link.begin_cond_comb,
+                target_state=QUEST_STATE_FINISHED,
+                valid_sub_ids=valid_subs,
+            )
+        )
+        else pick_earliest_sub(finished)
+        for link in quest_links
+        if (finished := _quest_links_mentioned_subs((link,), QUEST_STATE_FINISHED, valid_subs))
+    }:
+        candidates = {pick_earliest_sub(finished_cands)}
+    elif codex_sub_id is not None and codex_sub_id in valid_subs:
+        candidates = {codex_sub_id}
+    if not candidates:
+        return (3, _MISSING_SORT_INT, _MISSING_SORT_INT)
+    return min((sub_tier[sub_id], sub_order[sub_id], sub_id) for sub_id in candidates)
+
+
+def _merge_alias_talk_ids(
+    winner_talk_id: int | None,
+    winner_aliases: tuple[int, ...],
+    loser_talk_id: int | None,
+    loser_aliases: tuple[int, ...],
+) -> tuple[int, ...]:
+    if loser_talk_id is None and not loser_aliases:
+        return winner_aliases
+    aliases = list(winner_aliases)
+    seen = set(aliases)
+    if winner_talk_id is not None:
+        seen.add(winner_talk_id)
+    for tid in (*((loser_talk_id,) if loser_talk_id is not None else ()), *loser_aliases):
+        if tid not in seen:
+            seen.add(tid)
+            aliases.append(tid)
+    return tuple(aliases)
+
+
+def _conv_quest_sub_rank(
+    conv: CanonicalConversation,
+    quest_id: int,
+    sub_tier: Mapping[int, int],
+    sub_order: Mapping[int, int],
+) -> tuple[int, int, int]:
+    return _quest_sub_rank_for(
+        sub_tier,
+        sub_order,
+        explicit_sub_id=conv.explicit_sub_id,
+        finish_subs=conv.finish_subs_by_quest.get(quest_id, frozenset()),
+        coop_sub_id=conv.coop_sub_id,
+        quest_links=conv.quest_links_by_quest.get(quest_id, ()),
+        codex_sub_id=conv.codex_sub_by_quest.get(quest_id),
+    )
+
+
+def _backfill_quest_attribution(
+    target: CanonicalConversation,
+    donor: CanonicalConversation,
+    quest_id: int,
+) -> None:
+    if target.explicit_sub_id is None and donor.explicit_sub_id is not None:
+        target.explicit_sub_id = donor.explicit_sub_id
+        target.is_post_subquest_hint = donor.is_post_subquest_hint
+    if target.coop_sub_id is None and donor.coop_sub_id is not None:
+        target.coop_sub_id = donor.coop_sub_id
+    if donor_subs := donor.finish_subs_by_quest.get(quest_id):
+        target.finish_subs_by_quest.setdefault(quest_id, set()).update(donor_subs)
+    if donor_links := donor.quest_links_by_quest.get(quest_id):
+        dst_links = target.quest_links_by_quest.setdefault(quest_id, [])
+        existing = set(dst_links)
+        for link in donor_links:
+            if link not in existing:
+                existing.add(link)
+                dst_links.append(link)
+    if (codex_sub := donor.codex_sub_by_quest.get(quest_id)) is not None:
+        target.codex_sub_by_quest.setdefault(quest_id, codex_sub)
+    if (codex_pos := donor.codex_pos_by_quest.get(quest_id)) is not None:
+        prev_pos = target.codex_pos_by_quest.get(quest_id)
+        if prev_pos is None or codex_pos < prev_pos:
+            target.codex_pos_by_quest[quest_id] = codex_pos
+
+
+def _exact_conv_rank_key(
+    conv: CanonicalConversation,
+    *,
+    quest_id: int | None,
+    sub_tier: Mapping[int, int],
+    sub_order: Mapping[int, int],
+    ia_orders: Mapping[str, tuple[int, ...]],
+) -> tuple[int, int, int, tuple[int, int, int], int, int, int, int, str]:
+    q_rank = (
+        _conv_quest_sub_rank(conv, quest_id, sub_tier, sub_order)
+        if quest_id is not None and sub_order
+        else (0, 0, 0)
+    )
+    return (
+        _SOURCE_KIND_RANK[conv.source_kind],
+        _TALK_LANE_RANK[conv.talk_lane],
+        _ORIGIN_DEDUP_RANK.get(conv.origin_kind, 7),
+        q_rank,
+        0 if not conv.owner_begin_conds else 1,
+        0 if (conv.perform_cfg and conv.perform_cfg in ia_orders) else 1,
+        0 if conv.perform_cfg else 1,
+        conv.talk_id if conv.talk_id is not None else _MISSING_SORT_INT,
+        conv.conv_key,
+    )
+
+
+def _exact_redacted_rank_key(
+    item: tuple[int, RedactedTalkCandidate],
+    *,
+    quest_id: int | None,
+    sub_tier: Mapping[int, int],
+    sub_order: Mapping[int, int],
+    ia_orders: Mapping[str, tuple[int, ...]],
+) -> tuple[int, tuple[int, int, int], int, int, int, int]:
+    pos, cand = item
+    q_rank = (
+        _quest_sub_rank_for(
+            sub_tier,
+            sub_order,
+            explicit_sub_id=cand.explicit_sub_id,
+            finish_subs=frozenset(cand.finish_sub_ids),
+            coop_sub_id=cand.coop_sub_id,
+            quest_links=cand.quest_links,
+            codex_sub_id=cand.codex_sub_id,
+        )
+        if quest_id is not None and sub_order
+        else (0, 0, 0)
+    )
+    return (
+        _SOURCE_KIND_RANK[cand.source_kind],
+        q_rank,
+        0 if (cand.perform_cfg and cand.perform_cfg in ia_orders) else 1,
+        0 if cand.perform_cfg else 1,
+        cand.talk_id if cand.talk_id is not None else _MISSING_SORT_INT,
+        pos,
+    )
+
+
+def _merge_exact_conversation(
+    winner: CanonicalConversation,
+    loser: CanonicalConversation,
+    *,
+    owner_quest_id: int | None,
+    winner_has_sub: bool,
+    ia_orders: Mapping[str, tuple[int, ...]],
+    for_baseline: bool,
+) -> None:
+    for path in loser.source_paths:
+        if path not in winner.source_paths:
+            winner.source_paths.append(path)
+    winner.alias_talk_ids = _merge_alias_talk_ids(
+        winner.talk_id, winner.alias_talk_ids, loser.talk_id, loser.alias_talk_ids
+    )
+    if loser.secondary_activity_ids:
+        winner.secondary_activity_ids = tuple(
+            sorted({*winner.secondary_activity_ids, *loser.secondary_activity_ids})
+        )
+    if loser.owner_next_talks:
+        winner.owner_next_talks = tuple(
+            dict.fromkeys((*winner.owner_next_talks, *loser.owner_next_talks))
+        )
+    if winner.default_init_dialog is None and loser.default_init_dialog is not None:
+        winner.default_init_dialog = loser.default_init_dialog
+    winner_has_ia = bool(winner.perform_cfg and winner.perform_cfg in ia_orders)
+    loser_has_ia = bool(loser.perform_cfg and loser.perform_cfg in ia_orders)
+    if (not winner_has_ia and loser_has_ia) or (
+        winner.perform_cfg is None and loser.perform_cfg is not None
+    ):
+        winner.perform_cfg = loser.perform_cfg
+    if for_baseline:
+        return
+    if owner_quest_id is not None and not winner_has_sub:
+        _backfill_quest_attribution(winner, loser, owner_quest_id)
+    for qid, links in loser.quest_links_by_quest.items():
+        if qid == owner_quest_id:
+            continue
+        dst_links = winner.quest_links_by_quest.setdefault(qid, [])
+        existing = set(dst_links)
+        for link in links:
+            if link not in existing:
+                existing.add(link)
+                dst_links.append(link)
+    for qid, subs in loser.finish_subs_by_quest.items():
+        if qid == owner_quest_id:
+            continue
+        winner.finish_subs_by_quest.setdefault(qid, set()).update(subs)
+    for qid, sub_id in loser.codex_sub_by_quest.items():
+        winner.codex_sub_by_quest.setdefault(qid, sub_id)
+    for qid, pos in loser.codex_pos_by_quest.items():
+        prev_pos = winner.codex_pos_by_quest.get(qid)
+        if prev_pos is None or pos < prev_pos:
+            winner.codex_pos_by_quest[qid] = pos
+
+
+def _deduplicate_collection_conversations(
+    all_convs: list[CanonicalConversation],
+    raw: dm.RawDialogueSnapshot,
+    *,
+    is_valid: Callable[[int | None], bool],
+    for_baseline: bool,
+) -> tuple[list[CanonicalConversation], dict[str, CanonicalConversation]]:
+    buckets: dict[tuple[str, bool], list[CanonicalConversation]] = defaultdict(list)
+    for conv in all_convs:
+        buckets[(conv.owner_collection_id, conv.source_kind == "reminder")].append(conv)
+
+    ia_orders = raw.interaction_dialog_orders
+    sub_tier_cache: dict[int, tuple[dict[int, int], dict[int, int]]] = {}
+    surviving: list[CanonicalConversation] = []
+
+    def get_sub_tiers(qid: int) -> tuple[dict[int, int], dict[int, int]]:
+        if qid not in sub_tier_cache:
+            sub_tier_cache[qid] = _quest_subquest_tiers(raw, qid, is_valid=is_valid)
+        return sub_tier_cache[qid]
+
+    for (cid, _), bucket in buckets.items():
+        if len(bucket) <= 1:
+            surviving.extend(bucket)
+            continue
+        quest_id = int(cid.split(":", 1)[1]) if cid.startswith("quest:") else None
+        sub_tier, sub_order = (
+            get_sub_tiers(quest_id) if quest_id is not None and not for_baseline else ({}, {})
+        )
+        by_nodes: dict[frozenset[int], list[CanonicalConversation]] = defaultdict(list)
+        for conv in bucket:
+            by_nodes[conv.nonempty_node_ids].append(conv)
+
+        unique_convs: list[CanonicalConversation] = []
+        for group in by_nodes.values():
+            if len(group) == 1:
+                unique_convs.append(group[0])
+                continue
+            ranked = sorted(
+                group,
+                key=partial(
+                    _exact_conv_rank_key,
+                    quest_id=quest_id,
+                    sub_tier=sub_tier,
+                    sub_order=sub_order,
+                    ia_orders=ia_orders,
+                ),
+            )
+            winner = ranked[0]
+            winner_has_sub = bool(
+                quest_id is not None
+                and sub_order
+                and _conv_quest_sub_rank(winner, quest_id, sub_tier, sub_order)[0] < 3
+            )
+            for loser in ranked[1:]:
+                _merge_exact_conversation(
+                    winner,
+                    loser,
+                    owner_quest_id=quest_id,
+                    winner_has_sub=winner_has_sub,
+                    ia_orders=ia_orders,
+                    for_baseline=for_baseline,
+                )
+                if not winner_has_sub and quest_id is not None and sub_order:
+                    winner_has_sub = (
+                        _conv_quest_sub_rank(winner, quest_id, sub_tier, sub_order)[0] < 3
+                    )
+            unique_convs.append(winner)
+
+        if len(unique_convs) <= 1:
+            surviving.extend(unique_convs)
+            continue
+
+        unique_convs.sort(key=lambda conv: (-len(conv.nonempty_node_ids), conv.conv_key))
+        kept: list[CanonicalConversation] = []
+        kept_by_node: dict[int, list[int]] = defaultdict(list)
+        for conv in unique_convs:
+            node_ids = conv.nonempty_node_ids
+            pivot = min(node_ids, key=lambda nid: len(kept_by_node.get(nid, ())))
+            supersets = [
+                kept[idx]
+                for idx in kept_by_node.get(pivot, ())
+                if node_ids < kept[idx].nonempty_node_ids
+            ]
+            if supersets:
+                sup = min(supersets, key=lambda item: (len(item.nonempty_node_ids), item.conv_key))
+                sup.alias_talk_ids = _merge_alias_talk_ids(
+                    sup.talk_id, sup.alias_talk_ids, conv.talk_id, conv.alias_talk_ids
+                )
+                if conv.secondary_activity_ids:
+                    sup.secondary_activity_ids = tuple(
+                        sorted({*sup.secondary_activity_ids, *conv.secondary_activity_ids})
+                    )
+                if conv.owner_next_talks:
+                    sup.owner_next_talks = tuple(
+                        dict.fromkeys((*sup.owner_next_talks, *conv.owner_next_talks))
+                    )
+                if (
+                    quest_id is not None
+                    and not for_baseline
+                    and sub_order
+                    and _conv_quest_sub_rank(sup, quest_id, sub_tier, sub_order)[0] == 3
+                    and _conv_quest_sub_rank(conv, quest_id, sub_tier, sub_order)[0] < 3
+                ):
+                    _backfill_quest_attribution(sup, conv, quest_id)
+                continue
+            new_idx = len(kept)
+            kept.append(conv)
+            for nid in node_ids:
+                kept_by_node[nid].append(new_idx)
+        surviving.extend(kept)
+
+    surviving_keys = {conv.conv_key for conv in surviving}
+    ordered_convs = [conv for conv in all_convs if conv.conv_key in surviving_keys]
+    return ordered_convs, {conv.conv_key: conv for conv in ordered_convs}
 
 
 def _nonempty_and_raw(
@@ -1267,7 +1686,14 @@ def deduplicate_and_link_conversations(
             if not for_baseline:
                 conv.quest_links_by_quest.setdefault(quest_id, []).append(quest_link)
             conv.links.append(
-                _LinkRef(_PRIO_QUEST_TALK, "quest_talk", "quest", quest_id, quest_link.init_dialog)
+                _LinkRef(
+                    _PRIO_QUEST_TALK,
+                    "quest_talk",
+                    "quest",
+                    quest_id,
+                    quest_link.init_dialog,
+                    perform_cfg=quest_link.perform_cfg,
+                )
             )
 
         for subquest in quest_binoutput.subquests:
@@ -1306,6 +1732,7 @@ def deduplicate_and_link_conversations(
                 talk_link.begin_conds,
                 talk_link.begin_cond_comb,
                 talk_link.next_talks,
+                talk_link.perform_cfg,
             )
             for target_id in targets
         )
@@ -1386,10 +1813,7 @@ def deduplicate_and_link_conversations(
             continue
         conv.owner_collection_id = f"homeworld:furniture:{furn_id}"
         conv.owner_link_source = "furniture_group"
-        conv.default_init_dialog = talk_link.init_dialog
-        conv.owner_begin_conds = talk_link.begin_conds
-        conv.owner_begin_cond_comb = talk_link.begin_cond_comb
-        conv.owner_next_talks = talk_link.next_talks
+        _apply_talk_link_meta(conv, talk_link)
 
     dropped_conv_keys: set[str] = set()
     rc_by_npc, gcg_by_npc = _compute_npc_group_mode_closures(raw.npc_group_links, raw.npcs.keys())
@@ -1413,10 +1837,7 @@ def deduplicate_and_link_conversations(
         if primary_npc_id in raw.homeworld_npcs:
             conv.owner_collection_id = f"homeworld:{primary_npc_id}"
             conv.owner_link_source = "npc_group"
-            conv.default_init_dialog = primary_link.init_dialog
-            conv.owner_begin_conds = primary_link.begin_conds
-            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
-            conv.owner_next_talks = primary_link.next_talks
+            _apply_talk_link_meta(conv, primary_link)
             if (
                 conv.talk_id is not None
                 and (suite_id := homeworld_event_suites.get(conv.talk_id)) is not None
@@ -1427,18 +1848,12 @@ def deduplicate_and_link_conversations(
         if conv.talk_id is not None and conv.talk_id in rc_by_npc.get(primary_npc_id, ()):
             conv.owner_collection_id = f"role_combat:{primary_npc_id}"
             conv.owner_link_source = "npc_group"
-            conv.default_init_dialog = primary_link.init_dialog
-            conv.owner_begin_conds = primary_link.begin_conds
-            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
-            conv.owner_next_talks = primary_link.next_talks
+            _apply_talk_link_meta(conv, primary_link)
             continue
         if conv.talk_id is not None and conv.talk_id in gcg_by_npc.get(primary_npc_id, ()):
             conv.owner_collection_id = f"gcg:{primary_npc_id}"
             conv.owner_link_source = "npc_group"
-            conv.default_init_dialog = primary_link.init_dialog
-            conv.owner_begin_conds = primary_link.begin_conds
-            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
-            conv.owner_next_talks = primary_link.next_talks
+            _apply_talk_link_meta(conv, primary_link)
             continue
         if (
             signal_route := _route_npc_group_signal(
@@ -1450,10 +1865,7 @@ def deduplicate_and_link_conversations(
             conv.origin_kind = signal_route.origin_kind
             conv.explicit_sub_id = signal_route.explicit_sub_id
             conv.is_post_subquest_hint = signal_route.is_post_subquest_hint
-            conv.default_init_dialog = primary_link.init_dialog
-            conv.owner_begin_conds = primary_link.begin_conds
-            conv.owner_begin_cond_comb = primary_link.begin_cond_comb
-            conv.owner_next_talks = primary_link.next_talks
+            _apply_talk_link_meta(conv, primary_link)
             continue
         deferred_npc_convs.append((conv, primary_npc_id, primary_link))
 
@@ -1481,10 +1893,7 @@ def deduplicate_and_link_conversations(
             conv.owner_link_source = "gadget_group"
             conv.origin_kind = signal_route.origin_kind
             conv.explicit_sub_id = signal_route.explicit_sub_id
-            conv.default_init_dialog = talk_link.init_dialog
-            conv.owner_begin_conds = talk_link.begin_conds
-            conv.owner_begin_cond_comb = talk_link.begin_cond_comb
-            conv.owner_next_talks = talk_link.next_talks
+            _apply_talk_link_meta(conv, talk_link)
         else:
             fallback_gadget_links.append(talk_link)
 
@@ -1504,10 +1913,7 @@ def deduplicate_and_link_conversations(
         conv.origin_npc_id = origin_npc_id
         if cid.startswith("talk_type:"):
             conv.unassociated_collection_id = cid
-        conv.default_init_dialog = talk_link.init_dialog
-        conv.owner_begin_conds = talk_link.begin_conds
-        conv.owner_begin_cond_comb = talk_link.begin_cond_comb
-        conv.owner_next_talks = talk_link.next_talks
+        _apply_talk_link_meta(conv, talk_link)
 
     for conv, primary_npc_id, primary_link in deferred_npc_convs:
         if conv.owner_collection_id:
@@ -1518,10 +1924,7 @@ def deduplicate_and_link_conversations(
         if cid.startswith("talk_type:"):
             conv.unassociated_collection_id = cid
         conv.owner_link_source = "npc_group"
-        conv.default_init_dialog = primary_link.init_dialog
-        conv.owner_begin_conds = primary_link.begin_conds
-        conv.owner_begin_cond_comb = primary_link.begin_cond_comb
-        conv.owner_next_talks = primary_link.next_talks
+        _apply_talk_link_meta(conv, primary_link)
 
     for talk_link in fallback_gadget_links:
         conv = _resolve_talk_candidate(standard_convs_by_talk_id, talk_link.talk_id, "gadget")
@@ -1530,10 +1933,7 @@ def deduplicate_and_link_conversations(
         conv.owner_collection_id = "talk_type:GADGET"
         conv.owner_link_source = "gadget_group"
         conv.unassociated_collection_id = "talk_type:GADGET"
-        conv.default_init_dialog = talk_link.init_dialog
-        conv.owner_begin_conds = talk_link.begin_conds
-        conv.owner_begin_cond_comb = talk_link.begin_cond_comb
-        conv.owner_next_talks = talk_link.next_talks
+        _apply_talk_link_meta(conv, talk_link)
 
     codex_sound_to_quests = _build_codex_sound_to_quests(raw)
     quest_node_to_quests: dict[int, set[int]] = defaultdict(set)
@@ -1621,7 +2021,9 @@ def deduplicate_and_link_conversations(
                 conv.owner_link_source = "unassociated"
                 conv.unassociated_collection_id = "talk_type:OTHER"
             conv.default_init_dialog = None
-    return all_convs, conv_by_key
+    return _deduplicate_collection_conversations(
+        all_convs, raw, is_valid=is_valid, for_baseline=for_baseline
+    )
 
 
 def build_dialogue_baseline(
@@ -1962,6 +2364,9 @@ def merge_rel_and_beta_raw_dialogue(
             rel_raw.scenery_group_links, beta_raw.scenery_group_links
         ),
         talk_excel_links=_merge_talk_links(rel_raw.talk_excel_links, beta_raw.talk_excel_links),
+        interaction_dialog_orders=_merge_interaction_orders(
+            rel_raw.interaction_dialog_orders, beta_raw.interaction_dialog_orders
+        ),
     )
     return dm.MergedBetaRawDialogue(
         raw=merged_raw,
@@ -1990,6 +2395,8 @@ class RedactedTalkCandidate(msgspec.Struct, kw_only=True, frozen=True):
     redacted_node_ids: frozenset[int] = frozenset()
     reminders: tuple[dm.RawReminder, ...] = ()
     metadata_speaker_pairs: tuple[tuple[str, str], ...] = ()
+    perform_cfg: str | None = None
+    alias_talk_ids: tuple[int, ...] = ()
 
 
 class RedactedBetaAnalysis(msgspec.Struct, kw_only=True, frozen=True):
@@ -2011,6 +2418,7 @@ class _RedactedLinkRef:
     target_kind: _RedactedTargetKind
     target_id: int
     init_dialog: int | None = None
+    perform_cfg: str | None = None
 
 
 @dataclass(slots=True)
@@ -2074,6 +2482,253 @@ def _resolve_npc_pairs(
             if pair[0] or pair[1]:
                 pairs.add(pair)
     return pairs
+
+
+def _merge_interaction_orders(
+    rel_orders: Mapping[str, tuple[int, ...]],
+    beta_orders: Mapping[str, tuple[int, ...]],
+) -> dict[str, tuple[int, ...]]:
+    merged = dict(rel_orders)
+    for perf_cfg, beta_ids in beta_orders.items():
+        if (rel_ids := merged.get(perf_cfg)) is None:
+            merged[perf_cfg] = beta_ids
+        elif beta_extra := tuple(did for did in beta_ids if did not in rel_ids):
+            merged[perf_cfg] = (*rel_ids, *beta_extra)
+    return merged
+
+
+def _redacted_has_quest_sub(
+    cand: RedactedTalkCandidate,
+    sub_tier: Mapping[int, int],
+    sub_order: Mapping[int, int],
+) -> bool:
+    return (
+        bool(sub_order)
+        and _quest_sub_rank_for(
+            sub_tier,
+            sub_order,
+            explicit_sub_id=cand.explicit_sub_id,
+            finish_subs=frozenset(cand.finish_sub_ids),
+            coop_sub_id=cand.coop_sub_id,
+            quest_links=cand.quest_links,
+            codex_sub_id=cand.codex_sub_id,
+        )[0]
+        < 3
+    )
+
+
+def _deduplicate_redacted_talks(
+    redacted_talks: Mapping[str, Sequence[RedactedTalkCandidate]],
+    raw: dm.RawDialogueSnapshot,
+    *,
+    is_valid: Callable[[int | None], bool],
+) -> dict[str, tuple[RedactedTalkCandidate, ...]]:
+    ia_orders = raw.interaction_dialog_orders
+    result: dict[str, tuple[RedactedTalkCandidate, ...]] = {}
+    for cid, items in redacted_talks.items():
+        if not items:
+            continue
+        if len(items) == 1 or cid in ("global_dialog", "reminder"):
+            result[cid] = tuple(items)
+            continue
+        quest_id = int(cid.split(":", 1)[1]) if cid.startswith("quest:") else None
+        sub_tier, sub_order = (
+            _quest_subquest_tiers(raw, quest_id, is_valid=is_valid)
+            if quest_id is not None
+            else ({}, {})
+        )
+        by_ns: dict[bool, list[tuple[int, RedactedTalkCandidate]]] = defaultdict(list)
+        for pos, cand in enumerate(items):
+            by_ns[cand.source_kind == "reminder"].append((pos, cand))
+
+        kept_entries: list[tuple[int, RedactedTalkCandidate]] = []
+        for bucket in by_ns.values():
+            if len(bucket) <= 1:
+                kept_entries.extend(bucket)
+                continue
+            by_nodes: dict[frozenset[int], list[tuple[int, RedactedTalkCandidate]]] = defaultdict(
+                list
+            )
+            for entry in bucket:
+                by_nodes[entry[1].redacted_node_ids].append(entry)
+
+            unique_entries: list[tuple[int, RedactedTalkCandidate]] = []
+            for group in by_nodes.values():
+                if len(group) == 1:
+                    unique_entries.append(group[0])
+                    continue
+
+                ranked = sorted(
+                    group,
+                    key=partial(
+                        _exact_redacted_rank_key,
+                        quest_id=quest_id,
+                        sub_tier=sub_tier,
+                        sub_order=sub_order,
+                        ia_orders=ia_orders,
+                    ),
+                )
+                win_pos, winner = ranked[0]
+                winner_has_sub = _redacted_has_quest_sub(winner, sub_tier, sub_order)
+                merged_explicit = winner.explicit_sub_id
+                merged_coop = winner.coop_sub_id
+                merged_qlinks = list(winner.quest_links)
+                seen_qlinks = set(merged_qlinks)
+                merged_finish = set(winner.finish_sub_ids)
+                merged_codex_sub = winner.codex_sub_id
+                merged_codex_order = winner.codex_order
+                merged_meta = set(winner.metadata_speaker_pairs)
+                merged_init = winner.init_dialog_id
+                merged_perf = winner.perform_cfg
+                merged_aliases = winner.alias_talk_ids
+                for _, loser in ranked[1:]:
+                    if not winner_has_sub:
+                        if merged_explicit is None and loser.explicit_sub_id is not None:
+                            merged_explicit = loser.explicit_sub_id
+                        if merged_coop is None and loser.coop_sub_id is not None:
+                            merged_coop = loser.coop_sub_id
+                        for qlink in loser.quest_links:
+                            if qlink not in seen_qlinks:
+                                seen_qlinks.add(qlink)
+                                merged_qlinks.append(qlink)
+                        merged_finish.update(loser.finish_sub_ids)
+                    if merged_codex_sub is None and loser.codex_sub_id is not None:
+                        merged_codex_sub = loser.codex_sub_id
+                    if loser.codex_order is not None and (
+                        merged_codex_order is None or loser.codex_order < merged_codex_order
+                    ):
+                        merged_codex_order = loser.codex_order
+                    if not winner_has_sub and sub_order:
+                        winner_has_sub = (
+                            _quest_sub_rank_for(
+                                sub_tier,
+                                sub_order,
+                                explicit_sub_id=merged_explicit,
+                                finish_subs=merged_finish,
+                                coop_sub_id=merged_coop,
+                                quest_links=merged_qlinks,
+                                codex_sub_id=merged_codex_sub,
+                            )[0]
+                            < 3
+                        )
+                    merged_meta.update(loser.metadata_speaker_pairs)
+                    if merged_init is None and loser.init_dialog_id is not None:
+                        merged_init = loser.init_dialog_id
+                    win_has_ia = bool(merged_perf and merged_perf in ia_orders)
+                    los_has_ia = bool(loser.perform_cfg and loser.perform_cfg in ia_orders)
+                    if (not win_has_ia and los_has_ia) or (
+                        merged_perf is None and loser.perform_cfg is not None
+                    ):
+                        merged_perf = loser.perform_cfg
+                    merged_aliases = _merge_alias_talk_ids(
+                        winner.talk_id, merged_aliases, loser.talk_id, loser.alias_talk_ids
+                    )
+                unique_entries.append(
+                    (
+                        win_pos,
+                        msgspec.structs.replace(
+                            winner,
+                            init_dialog_id=merged_init,
+                            coop_sub_id=merged_coop,
+                            explicit_sub_id=merged_explicit,
+                            quest_links=tuple(merged_qlinks),
+                            finish_sub_ids=tuple(sorted(merged_finish)),
+                            codex_sub_id=merged_codex_sub,
+                            codex_order=merged_codex_order,
+                            metadata_speaker_pairs=tuple(sorted(merged_meta)),
+                            perform_cfg=merged_perf,
+                            alias_talk_ids=merged_aliases,
+                        ),
+                    )
+                )
+
+            if len(unique_entries) <= 1:
+                kept_entries.extend(unique_entries)
+                continue
+
+            unique_entries.sort(key=lambda item: (-len(item[1].redacted_node_ids), item[0]))
+            kept: list[tuple[int, RedactedTalkCandidate]] = []
+            kept_by_node: dict[int, list[int]] = defaultdict(list)
+            for entry in unique_entries:
+                cand = entry[1]
+                node_ids = cand.redacted_node_ids
+                pivot = min(node_ids, key=lambda nid: len(kept_by_node.get(nid, ())))
+                sup_indices = [
+                    idx
+                    for idx in kept_by_node.get(pivot, ())
+                    if node_ids < kept[idx][1].redacted_node_ids
+                ]
+                if sup_indices:
+                    sup_idx = min(
+                        sup_indices,
+                        key=lambda idx: (len(kept[idx][1].redacted_node_ids), kept[idx][0]),
+                    )
+                    sup_pos, sup = kept[sup_idx]
+                    new_aliases = _merge_alias_talk_ids(
+                        sup.talk_id, sup.alias_talk_ids, cand.talk_id, cand.alias_talk_ids
+                    )
+                    new_meta = tuple(
+                        sorted({*sup.metadata_speaker_pairs, *cand.metadata_speaker_pairs})
+                    )
+                    if (
+                        quest_id is not None
+                        and sub_order
+                        and not _redacted_has_quest_sub(sup, sub_tier, sub_order)
+                        and _redacted_has_quest_sub(cand, sub_tier, sub_order)
+                    ):
+                        kept[sup_idx] = (
+                            sup_pos,
+                            msgspec.structs.replace(
+                                sup,
+                                coop_sub_id=sup.coop_sub_id
+                                if sup.coop_sub_id is not None
+                                else cand.coop_sub_id,
+                                explicit_sub_id=sup.explicit_sub_id
+                                if sup.explicit_sub_id is not None
+                                else cand.explicit_sub_id,
+                                quest_links=tuple(
+                                    dict.fromkeys((*sup.quest_links, *cand.quest_links))
+                                ),
+                                finish_sub_ids=tuple(
+                                    sorted({*sup.finish_sub_ids, *cand.finish_sub_ids})
+                                ),
+                                codex_sub_id=sup.codex_sub_id
+                                if sup.codex_sub_id is not None
+                                else cand.codex_sub_id,
+                                codex_order=cand.codex_order
+                                if (
+                                    cand.codex_order is not None
+                                    and (
+                                        sup.codex_order is None
+                                        or cand.codex_order < sup.codex_order
+                                    )
+                                )
+                                else sup.codex_order,
+                                metadata_speaker_pairs=new_meta,
+                                alias_talk_ids=new_aliases,
+                            ),
+                        )
+                    elif (
+                        new_aliases != sup.alias_talk_ids or new_meta != sup.metadata_speaker_pairs
+                    ):
+                        kept[sup_idx] = (
+                            sup_pos,
+                            msgspec.structs.replace(
+                                sup,
+                                metadata_speaker_pairs=new_meta,
+                                alias_talk_ids=new_aliases,
+                            ),
+                        )
+                    continue
+                new_idx = len(kept)
+                kept.append(entry)
+                for nid in node_ids:
+                    kept_by_node[nid].append(new_idx)
+            kept_entries.extend(kept)
+
+        kept_entries.sort(key=lambda item: item[0])
+        result[cid] = tuple(cand for _, cand in kept_entries)
+    return result
 
 
 def analyze_redacted_beta_dialogue(
@@ -2206,7 +2861,13 @@ def analyze_redacted_beta_dialogue(
             ):
                 cand.quest_links_by_quest.setdefault(quest_id, []).append(qtalk)
                 cand.links.append(
-                    _RedactedLinkRef(_PRIO_QUEST_TALK, "quest", quest_id, qtalk.init_dialog)
+                    _RedactedLinkRef(
+                        _PRIO_QUEST_TALK,
+                        "quest",
+                        quest_id,
+                        qtalk.init_dialog,
+                        qtalk.perform_cfg,
+                    )
                 )
         for subquest in qbin.subquests:
             for finish_cond in subquest.finish_conds:
@@ -2235,7 +2896,9 @@ def analyze_redacted_beta_dialogue(
             )
         ):
             cand.links.extend(
-                _RedactedLinkRef(_PRIO_GROUP, "anecdote", aid, talk_link.init_dialog)
+                _RedactedLinkRef(
+                    _PRIO_GROUP, "anecdote", aid, talk_link.init_dialog, talk_link.perform_cfg
+                )
                 for aid in anecdote_ids
             )
     for talk_link in raw.activity_group_links:
@@ -2254,7 +2917,11 @@ def analyze_redacted_beta_dialogue(
         ):
             cand.links.append(
                 _RedactedLinkRef(
-                    _PRIO_GROUP, "activity", talk_link.target_id, talk_link.init_dialog
+                    _PRIO_GROUP,
+                    "activity",
+                    talk_link.target_id,
+                    talk_link.init_dialog,
+                    talk_link.perform_cfg,
                 )
             )
     for talk_link in raw.scenery_group_links:
@@ -2273,7 +2940,9 @@ def analyze_redacted_beta_dialogue(
             )
         ):
             cand.links.append(
-                _RedactedLinkRef(_PRIO_GROUP, "activity", act_id, talk_link.init_dialog)
+                _RedactedLinkRef(
+                    _PRIO_GROUP, "activity", act_id, talk_link.init_dialog, talk_link.perform_cfg
+                )
             )
     for talk_link in raw.gadget_group_links:
         if (
@@ -2286,7 +2955,13 @@ def analyze_redacted_beta_dialogue(
             )
         ):
             cand.links.append(
-                _RedactedLinkRef(_PRIO_GROUP, "quest", talk_link.target_id, talk_link.init_dialog)
+                _RedactedLinkRef(
+                    _PRIO_GROUP,
+                    "quest",
+                    talk_link.target_id,
+                    talk_link.init_dialog,
+                    talk_link.perform_cfg,
+                )
             )
     for talk_link in raw.npc_group_links:
         if talk_link.npc_ids:
@@ -2634,15 +3309,22 @@ def analyze_redacted_beta_dialogue(
             or [ref for ref in entry.links if ref.priority == _PRIO_TALK_EXCEL]
             or entry.links
         )
-        best_by_target: dict[tuple[_RedactedTargetKind, int], tuple[int, int | None]] = {}
+        best_by_target: dict[
+            tuple[_RedactedTargetKind, int], tuple[int, int | None, str | None]
+        ] = {}
         for ref in sorted(
             active, key=lambda r: (r.priority, 0 if r.init_dialog is not None else 1)
         ):
             tkey = (ref.target_kind, ref.target_id)
             if tkey not in best_by_target:
-                best_by_target[tkey] = (ref.priority, ref.init_dialog)
-            elif best_by_target[tkey][1] is None and ref.init_dialog is not None:
-                best_by_target[tkey] = (best_by_target[tkey][0], ref.init_dialog)
+                best_by_target[tkey] = (ref.priority, ref.init_dialog, ref.perform_cfg)
+            else:
+                prev_prio, prev_init, prev_perf = best_by_target[tkey]
+                best_by_target[tkey] = (
+                    prev_prio,
+                    prev_init if prev_init is not None else ref.init_dialog,
+                    prev_perf or ref.perform_cfg,
+                )
         target_kind, target_id = min(
             best_by_target,
             key=lambda item: (
@@ -2651,7 +3333,7 @@ def analyze_redacted_beta_dialogue(
                 item[1],
             ),
         )
-        init_dlg = best_by_target[(target_kind, target_id)][1]
+        _, init_dlg, perf_cfg = best_by_target[(target_kind, target_id)]
         if target_kind == "quest":
             record_quest_redacted_nodes(target_id, entry.all_missing_ids)
             effective = (
@@ -2680,6 +3362,7 @@ def analyze_redacted_beta_dialogue(
                     nodes=entry.nodes,
                     redacted_node_ids=effective,
                     metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id, q_links),
+                    perform_cfg=perf_cfg,
                 )
             )
         elif target_kind == "anecdote":
@@ -2699,6 +3382,7 @@ def analyze_redacted_beta_dialogue(
                     nodes=entry.nodes,
                     redacted_node_ids=entry.beta_missing_ids,
                     metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id),
+                    perform_cfg=perf_cfg,
                 )
             )
         elif target_kind == "withheld_anecdote":
@@ -2716,6 +3400,7 @@ def analyze_redacted_beta_dialogue(
                     nodes=entry.nodes,
                     redacted_node_ids=entry.beta_missing_ids,
                     metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id),
+                    perform_cfg=perf_cfg,
                 )
             )
         elif target_kind == "activity":
@@ -2734,6 +3419,7 @@ def analyze_redacted_beta_dialogue(
                     nodes=entry.nodes,
                     redacted_node_ids=entry.beta_missing_ids,
                     metadata_speaker_pairs=resolve_talk_metadata_pairs(entry.talk_id),
+                    perform_cfg=perf_cfg,
                 )
             )
 
@@ -2742,6 +3428,7 @@ def analyze_redacted_beta_dialogue(
         cid: str,
         init_dialog: int | None,
         extra_npc_ids: Sequence[int] = (),
+        perform_cfg: str | None = None,
     ) -> None:
         entry.claimed = True
         if not entry.beta_missing_ids:
@@ -2762,6 +3449,7 @@ def analyze_redacted_beta_dialogue(
                 metadata_speaker_pairs=resolve_talk_metadata_pairs(
                     entry.talk_id, extra_npc_ids=extra_npc_ids
                 ),
+                perform_cfg=perform_cfg,
             )
         )
 
@@ -2770,6 +3458,7 @@ def analyze_redacted_beta_dialogue(
         signal_route: _SignalRoute,
         init_dialog: int | None,
         extra_npc_ids: Sequence[int] = (),
+        perform_cfg: str | None = None,
     ) -> None:
         entry.claimed = True
         if signal_route.activity_id is not None:
@@ -2793,6 +3482,7 @@ def analyze_redacted_beta_dialogue(
                     metadata_speaker_pairs=resolve_talk_metadata_pairs(
                         entry.talk_id, extra_npc_ids=extra_npc_ids
                     ),
+                    perform_cfg=perform_cfg,
                 )
             )
             return
@@ -2823,6 +3513,7 @@ def analyze_redacted_beta_dialogue(
                     metadata_speaker_pairs=resolve_talk_metadata_pairs(
                         entry.talk_id, extra_npc_ids=extra_npc_ids
                     ),
+                    perform_cfg=perform_cfg,
                 )
             )
 
@@ -2855,7 +3546,11 @@ def analyze_redacted_beta_dialogue(
         primary_link = npc_links[primary_npc_id]
         if primary_npc_id in raw.homeworld_npcs:
             emit_entity_or_pool_redacted(
-                entry, f"homeworld:{primary_npc_id}", primary_link.init_dialog, (primary_npc_id,)
+                entry,
+                f"homeworld:{primary_npc_id}",
+                primary_link.init_dialog,
+                (primary_npc_id,),
+                primary_link.perform_cfg,
             )
             continue
         if entry.talk_id in rc_by_npc.get(primary_npc_id, ()):
@@ -2864,11 +3559,16 @@ def analyze_redacted_beta_dialogue(
                 f"role_combat:{primary_npc_id}",
                 primary_link.init_dialog,
                 (primary_npc_id,),
+                primary_link.perform_cfg,
             )
             continue
         if entry.talk_id in gcg_by_npc.get(primary_npc_id, ()):
             emit_entity_or_pool_redacted(
-                entry, f"gcg:{primary_npc_id}", primary_link.init_dialog, (primary_npc_id,)
+                entry,
+                f"gcg:{primary_npc_id}",
+                primary_link.init_dialog,
+                (primary_npc_id,),
+                primary_link.perform_cfg,
             )
             continue
         if (
@@ -2877,7 +3577,11 @@ def analyze_redacted_beta_dialogue(
             )
         ) is not None:
             emit_signal_route_redacted(
-                entry, signal_route, primary_link.init_dialog, (primary_npc_id,)
+                entry,
+                signal_route,
+                primary_link.init_dialog,
+                (primary_npc_id,),
+                primary_link.perform_cfg,
             )
             continue
         deferred_redacted_npcs.append((entry, primary_npc_id, primary_link))
@@ -2902,7 +3606,9 @@ def analyze_redacted_beta_dialogue(
         if (
             signal_route := _route_gadget_group_signal(talk_link, raw, subquest_to_quest)
         ) is not None:
-            emit_signal_route_redacted(entry, signal_route, talk_link.init_dialog)
+            emit_signal_route_redacted(
+                entry, signal_route, talk_link.init_dialog, perform_cfg=talk_link.perform_cfg
+            )
         else:
             fallback_redacted_gadgets.append(talk_link)
 
@@ -2916,19 +3622,25 @@ def analyze_redacted_beta_dialogue(
         if not chosen_pool:
             continue
         cid, _ = _route_npc_entity_collection(chosen_pool[0], raw)
-        emit_entity_or_pool_redacted(entry, cid, talk_link.init_dialog, (chosen_pool[0],))
+        emit_entity_or_pool_redacted(
+            entry, cid, talk_link.init_dialog, (chosen_pool[0],), talk_link.perform_cfg
+        )
 
     for entry, primary_npc_id, primary_link in deferred_redacted_npcs:
         if entry.claimed:
             continue
         cid, _ = _route_npc_entity_collection(primary_npc_id, raw)
-        emit_entity_or_pool_redacted(entry, cid, primary_link.init_dialog, (primary_npc_id,))
+        emit_entity_or_pool_redacted(
+            entry, cid, primary_link.init_dialog, (primary_npc_id,), primary_link.perform_cfg
+        )
 
     for talk_link in fallback_redacted_gadgets:
         entry = _resolve_redacted_talk_candidate(standard_talks_by_id, talk_link.talk_id, "gadget")
         if entry is None or entry.claimed:
             continue
-        emit_entity_or_pool_redacted(entry, "talk_type:GADGET", talk_link.init_dialog)
+        emit_entity_or_pool_redacted(
+            entry, "talk_type:GADGET", talk_link.init_dialog, perform_cfg=talk_link.perform_cfg
+        )
 
     seen_coop: set[tuple[int, frozenset[int]]] = set()
     for talk in sorted(
@@ -3260,9 +3972,9 @@ def analyze_redacted_beta_dialogue(
         redacted_nodes_by_collection={
             cid: frozenset(nids) for cid, nids in redacted_nodes.items() if nids
         },
-        redacted_talks_by_collection={
-            cid: tuple(items) for cid, items in redacted_talks.items() if items
-        },
+        redacted_talks_by_collection=_deduplicate_redacted_talks(
+            redacted_talks, raw, is_valid=is_valid
+        ),
         metadata_speakers_by_collection=metadata_speakers,
         withheld_anecdote_ids=frozenset(withheld_anecdote_ids),
         redacted_anecdote_ids=frozenset(redacted_anecdote_ids),

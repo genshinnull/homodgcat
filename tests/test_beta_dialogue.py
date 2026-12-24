@@ -1748,3 +1748,133 @@ def test_mixed_beta_only_quest_counts_only_beta_only_nodes_and_codex_dedups_link
     assert colls["quest:9500"].redacted_line_count == 2
     assert colls["quest:9600"].redacted_line_count == 1
     assert colls["talk_type:OTHER"].redacted_line_count == 2
+
+
+def test_redacted_talks_dedup_exact_subset_and_interaction_ordering() -> None:
+    raw = dm.RawDialogueSnapshot(
+        version="7.3.51",
+        npcs={1001: dm.RawNpc(id=1001, name_hash=11)},
+        quests={9700: dm.RawQuest(id=9700, quest_type="AQ", title_hash=21)},
+        quest_binoutputs={
+            9700: dm.RawQuestBinOutput(
+                id=9700,
+                subquests=(
+                    dm.RawSubquest(
+                        sub_id=970001,
+                        order=1,
+                        desc_hash=31,
+                        finish_conds=(
+                            dm.RawFinishCond(type="QUEST_CONTENT_COMPLETE_TALK", param=(970010, 0)),
+                        ),
+                    ),
+                    dm.RawSubquest(
+                        sub_id=970002,
+                        order=2,
+                        desc_hash=32,
+                        show_type="QUEST_HIDDEN",
+                        finish_conds=(
+                            dm.RawFinishCond(type="QUEST_CONTENT_COMPLETE_TALK", param=(970002, 0)),
+                        ),
+                    ),
+                    dm.RawSubquest(sub_id=970003, order=3, desc_hash=33),
+                ),
+                talks=(
+                    dm.RawQuestTalkLink(
+                        talk_id=970001,
+                        init_dialog=970101,
+                        begin_conds=(
+                            dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("970001", "2")),
+                        ),
+                    ),
+                    dm.RawQuestTalkLink(
+                        talk_id=97000101,
+                        init_dialog=970121,
+                        perform_cfg="QuestDialogue/AQ/Test_9700/Q97000101",
+                        begin_conds=(
+                            dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("970001", "2")),
+                        ),
+                    ),
+                    dm.RawQuestTalkLink(
+                        talk_id=970002,
+                        init_dialog=970201,
+                        begin_conds=(
+                            dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("970002", "2")),
+                        ),
+                    ),
+                    dm.RawQuestTalkLink(
+                        talk_id=970003,
+                        init_dialog=970201,
+                        begin_conds=(
+                            dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("970003", "2")),
+                        ),
+                    ),
+                    dm.RawQuestTalkLink(talk_id=970010, init_dialog=970301),
+                ),
+            )
+        },
+        talk_excel_links=(dm.RawTalkLink(talk_id=970011, target_id=9700, init_dialog=970301),),
+        ordinary_talks=(
+            _talk(
+                970001,
+                "Quest/970001.json",
+                [_node(970101, 880101, next_dialogs=(970102,)), _node(970102, 880102)],
+            ),
+            _talk(
+                97000101,
+                "Quest/97000101.json",
+                [
+                    _node(970121, 880121),
+                    _node(970101, 880101, next_dialogs=(970102,)),
+                    _node(970102, 880102),
+                ],
+            ),
+            _talk(970002, "Quest/970002.json", [_node(970201, 880201)]),
+            _talk(970003, "Quest/970003.json", [_node(970201, 880201)]),
+            _talk(970010, "Quest/970010.json", [_node(970301, 34)]),
+            _talk(970011, "Quest/970011.json", [_node(970301, 34), _node(970302, 880302)]),
+        ),
+        interaction_dialog_orders={
+            "QuestDialogue/AQ/Test_9700/Q97000101": (970101, 970102, 970121),
+        },
+    )
+    tm_chs = {
+        "11": "安柏",
+        "21": "测试",
+        "31": "步骤一",
+        "32": "隐藏",
+        "33": "步骤三",
+        "34": "可见台词",
+    }
+    tm_en = {
+        "11": "Amber",
+        "21": "Test",
+        "31": "Step 1",
+        "32": "Hidden",
+        "33": "Step 3",
+        "34": "Visible line",
+    }
+    prov = dm.BetaProvenance(
+        beta_only_quest_ids=frozenset({9700}),
+        beta_only_talk_ids=frozenset({970001, 97000101, 970002, 970003}),
+        beta_only_node_ids=frozenset({970101, 970102, 970121, 970201, 970302}),
+    )
+    built = _assemble(
+        raw,
+        tm_chs=tm_chs,
+        tm_en=tm_en,
+        doc_keys_chs=[34],
+        doc_keys_en=[34],
+        beta_provenance=prov,
+    )
+    q_rtalks = [t for t in built.redacted_talks if t.collection_id == "quest:9700"]
+    assert [(t.talk_id, t.subquest_id, t.line_count) for t in q_rtalks] == [
+        (97000101, 970001, 3),
+        (970003, 970003, 1),
+        (970011, 970001, 1),
+    ]
+    sup_lines = [
+        line.dialog_node_id
+        for line in built.redacted_lines
+        if line.redacted_talk_id == q_rtalks[0].redacted_talk_id
+    ]
+    assert sup_lines == [970101, 970102, 970121]

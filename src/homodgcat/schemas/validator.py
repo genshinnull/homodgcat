@@ -10,6 +10,9 @@ from homodgcat.sources.timeline import Snapshot
 _ANECDOTE_COND_TYPE = "QUEST_COND_ANECDOTE_STATE_EQUALS"
 _CODEX_GENDER_ITEM_TYPE = "SingleDialogGender"
 _CODEX_SPEAKER_TEXT_TYPES: frozenset[str] = frozenset({"SpeakerPlayer", "SpeakerKnown"})
+_INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
+    {"BLACK_SCREEN", "SIMPLE_BLACK_SCREEN", "SPEECH_BUBBLE"}
+)
 
 
 def validate_source_fields(
@@ -320,7 +323,8 @@ def _validate_dialogue_sources(
         nonlocal storyboard_stems
         limit = (
             validator.cfg.talk_sample_size
-            if source_path == schema_models.BINOUTPUT_TALK_GROUP
+            if source_path
+            in (schema_models.BINOUTPUT_TALK_GROUP, schema_models.BINOUTPUT_INTERACTION_GROUP)
             else None
         )
         raw_pairs = validator.cache.binoutput_group_docs(source_path, max_files=limit)
@@ -690,6 +694,62 @@ def _validate_dialogue_sources(
         fk_checks.append(
             (schema_models.BINOUTPUT_CODEX_QUEST_GROUP, "mainQuestId", quest_ids, None, 1, False)
         )
+    if schema_models.BINOUTPUT_INTERACTION_GROUP in validator.loaded:
+        ia_fields = validator.mapping.get_fields(schema_models.BINOUTPUT_INTERACTION_GROUP)
+        ia_action_rows = validator.nested(schema_models.BINOUTPUT_INTERACTION_GROUP, "group")
+        ia_type_key = ia_fields["group.type"]
+        ia_dialog_rows = [row for row in ia_action_rows if row.get(ia_type_key) == "DIALOG"]
+        known_dialog_ids = validator.ids(schema_models.TALK_EXCEL_TABLE, "initDialog")
+        for src_grp in (schema_models.BINOUTPUT_TALK_GROUP, schema_models.BINOUTPUT_QUEST_GROUP):
+            if src_grp in validator.loaded:
+                dlg_id_key = validator.mapping.get_fields(src_grp)["dialogList.id"]
+                known_dialog_ids.update(
+                    helpers.collect_int_ids(
+                        validator.nested(src_grp, "dialogList"), dlg_id_key, positive_only=True
+                    )
+                )
+        if not ia_dialog_rows:
+            validator.errors.append(
+                f"{schema_models.BINOUTPUT_INTERACTION_GROUP}.group.type -> {ia_type_key!r}: "
+                "no 'DIALOG' action values found"
+            )
+        else:
+            validator.fk(
+                schema_models.BINOUTPUT_INTERACTION_GROUP,
+                "group.dialogID",
+                known_dialog_ids,
+                rows=ia_dialog_rows,
+                min_rate=0.02,
+                min_matches=1,
+            )
+        if "group.dialogIDOther" in ia_fields:
+            ia_other_rows = [
+                row
+                for row in ia_action_rows
+                if row.get(ia_type_key) in _INTERACTION_OTHER_DIALOG_TYPES
+            ]
+            validator.fk(
+                schema_models.BINOUTPUT_INTERACTION_GROUP,
+                "group.dialogIDOther",
+                known_dialog_ids,
+                rows=ia_other_rows,
+                min_rate=0.02,
+                min_matches=1,
+            )
+        if "group.dialogIDList" in ia_fields:
+            ia_select_rows = [
+                row for row in ia_action_rows if row.get(ia_type_key) == "DIALOG_SELECT"
+            ]
+            validator.fk(
+                schema_models.BINOUTPUT_INTERACTION_GROUP,
+                "group.dialogIDList",
+                known_dialog_ids,
+                rows=ia_select_rows,
+                min_rate=0.02,
+                min_matches=1,
+                is_list=True,
+            )
+
     if schema_models.BINOUTPUT_CUTSCENE_GROUP in validator.loaded:
         cutscene_normal_rows = validator.nested(schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal")
         cutscene_vc_rows = validator.nested(

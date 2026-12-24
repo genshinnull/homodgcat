@@ -464,3 +464,94 @@ def test_phase2_optional_sources_obfuscated_scenery_blossom_and_72_empty_skips()
     assert (
         schema_validator.validate_snapshot_schema(rel72_snap, rel72_map, config=_LOW_CFG).ok is True
     )
+
+
+def test_interaction_and_quest_perform_cfg_schema_resolution_canonical_and_obfuscated() -> None:
+    quest_path = f"BinOutput/Quest/{fx.MQ_AQ_START}.json"
+    sb_path = f"BinOutput/Talk/StoryboardGroup/{fx.STORYBOARD_EXISTING_ID}.json"
+    files = _build_phase2_snapshot_files()
+    quest_doc = json.loads(files[quest_path])
+    quest_doc["talks"][0]["performCfg"] = "QuestDialogue/AQ/Test_1001/Q100101"
+    files[quest_path] = json.dumps(quest_doc)
+    sb_doc = json.loads(files[sb_path])
+    sb_doc["talks"][0]["performCfg"] = "QuestDialogue/Anecdote/Test_1/Q1"
+    files[sb_path] = json.dumps(sb_doc)
+    files["BinOutput/InterAction/QuestDialogue/AQ/Test_1001/Q100101.json"] = json.dumps(
+        {
+            "group": [
+                [{"type": "LOOK_AT", "actionId": 1}],
+                [{"type": "BLACK_SCREEN", "dialogID": 50001, "actionId": 2}],
+                [{"type": "DIALOG", "dialogID": 50001, "actionId": 3}],
+                [{"type": "DIALOG", "dialogID": 50002, "actionId": 4}],
+                [{"type": "DIALOG_SELECT", "dialogIDList": [50003, 50004], "actionId": 5}],
+            ]
+        }
+    )
+    snap = _make_snapshot(files, version="7.3")
+    mapping, _ = schema_resolver.resolve_snapshot_schema(
+        snap, include_dialogue=True, config=_LOW_CFG
+    )
+    assert (
+        mapping.sources[schema_models.BINOUTPUT_QUEST_GROUP].fields["talks.performCfg"]
+        == "performCfg"
+    )
+    assert (
+        mapping.sources[schema_models.BINOUTPUT_STORYBOARD_GROUP].fields["talks.performCfg"]
+        == "performCfg"
+    )
+    assert mapping.sources[schema_models.BINOUTPUT_INTERACTION_GROUP].fields == {
+        "group": "group",
+        "group.type": "type",
+        "group.dialogID": "dialogID",
+        "group.dialogIDList": "dialogIDList",
+    }
+    assert schema_validator.validate_snapshot_schema(snap, mapping, config=_LOW_CFG).ok is True
+
+    bad_sources = dict(mapping.sources)
+    bad_ia_fields = dict(mapping.sources[schema_models.BINOUTPUT_INTERACTION_GROUP].fields)
+    bad_ia_fields["group.dialogID"] = "actionId"
+    bad_sources[schema_models.BINOUTPUT_INTERACTION_GROUP] = schema_models.SourceFieldMapping(
+        fields=bad_ia_fields
+    )
+    bad_mapping = schema_models.FieldMapping(version="7.3", sources=bad_sources)
+    with pytest.raises(schema_models.SchemaError, match=r"group\.dialogID"):
+        schema_validator.validate_snapshot_schema(snap, bad_mapping, config=_LOW_CFG)
+
+    obf_files = _build_phase2_snapshot_files()
+    obf_quest_doc = json.loads(obf_files[quest_path])
+    obf_quest_doc["talks"][0]["OBFPERFCFG"] = "QuestDialogue/AQ/Test_1001/Q100101"
+    obf_files[quest_path] = json.dumps(obf_quest_doc)
+    obf_files["BinOutput/InterAction/QuestDialogue/AQ/Test_1001/Q100101.json"] = json.dumps(
+        {
+            "ADCKLPGDOLL": [
+                [{"_type": "LOOK_AT"}],
+                [{"_type": "BLACK_SCREEN", "_dialogID": 50001, "_actionId": 2}],
+                [{"_type": "DIALOG", "NIGBIEFELOF": 50001, "_actionId": 3}],
+                [{"_type": "DIALOG", "NIGBIEFELOF": 50002, "_actionId": 4}],
+                [
+                    {
+                        "_type": "DIALOG_SELECT",
+                        "CMMMHHMOKMC": [50003, 50004],
+                        "MLMECEBNGEE": [999999991, 999999992],
+                        "_actionId": 5,
+                    }
+                ],
+            ]
+        }
+    )
+    obf_snap = _make_snapshot(obf_files, version="7.3.51")
+    obf_map, _ = schema_resolver.resolve_snapshot_schema(
+        obf_snap, include_dialogue=True, config=_LOW_CFG
+    )
+    assert (
+        obf_map.sources[schema_models.BINOUTPUT_QUEST_GROUP].fields["talks.performCfg"]
+        == "OBFPERFCFG"
+    )
+    assert obf_map.sources[schema_models.BINOUTPUT_INTERACTION_GROUP].fields == {
+        "group": "ADCKLPGDOLL",
+        "group.type": "_type",
+        "group.dialogID": "NIGBIEFELOF",
+        "group.dialogIDOther": "_dialogID",
+        "group.dialogIDList": "CMMMHHMOKMC",
+    }
+    assert schema_validator.validate_snapshot_schema(obf_snap, obf_map, config=_LOW_CFG).ok is True

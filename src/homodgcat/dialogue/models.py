@@ -162,6 +162,7 @@ class RawQuestTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     begin_conds: tuple[RawBeginCond, ...] = ()
     begin_cond_comb: str | None = None
     npc_ids: tuple[int, ...] = ()
+    perform_cfg: str | None = None
 
 
 class RawQuestBinOutput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -259,6 +260,7 @@ class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     furniture_group_links: tuple[RawTalkLink, ...] = ()
     scenery_group_links: tuple[RawTalkLink, ...] = ()
     talk_excel_links: tuple[RawTalkLink, ...] = ()
+    interaction_dialog_orders: dict[str, tuple[int, ...]] = msgspec.field(default_factory=dict)
     inactive_talk_ids: frozenset[int] = frozenset()
     inactive_talk_paths: frozenset[str] = frozenset()
 
