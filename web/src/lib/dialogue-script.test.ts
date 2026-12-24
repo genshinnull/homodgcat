@@ -554,20 +554,17 @@ describe("dialogue-script", () => {
   });
 
   it("parses voice cue tokens and filters redacted talks accurately", () => {
-    expect(parseVoiceCueToken("VO_LQ\\VO_kinich\\vo_KLQ001_1_kinich_01.wem")).toEqual([
+    expect(parseVoiceCueToken("VO_LQ/VO_kinich/vo_KLQ001_1_kinich_01")).toEqual([
       "VO_kinich",
       "kinich",
     ]);
-    expect(parseVoiceCueToken("VO_WQ/VO_NPC/NPC_natlan/vo_WQ001_1_nervousthin_02a.wem")).toEqual([
+    expect(parseVoiceCueToken("VO_WQ/VO_NPC/NPC_natlan/vo_WQ001_1_nervousthin_02a")).toEqual([
       "VO_NPC",
       "nervousthin",
     ]);
-    expect(parseVoiceCueToken("VO_AQ\\VO_CS\\vo_AQ001_paimon_modal_01.wem")).toEqual([
-      "VO_CS",
-      "paimon",
-    ]);
-    expect(parseVoiceCueToken("VO_COOP\\vo_noelle_01.wem")).toEqual(["VO_COOP", "noelle"]);
-    expect(parseVoiceCueToken("standalone_hero_03.wem")).toEqual(["", "hero"]);
+    expect(parseVoiceCueToken("VO_AQ/VO_CS/vo_AQ001_paimon_modal_01")).toEqual(["VO_CS", "paimon"]);
+    expect(parseVoiceCueToken("VO_COOP/vo_noelle_01")).toEqual(["VO_COOP", "noelle"]);
+    expect(parseVoiceCueToken("standalone_hero_03")).toEqual(["", "hero"]);
     expect(parseVoiceCueToken("")).toEqual(["", ""]);
 
     const talk = {
@@ -577,7 +574,7 @@ describe("dialogue-script", () => {
           source_ns: 0,
           dialog_node_id: 1001,
           text_key: "1001",
-          voices: [{ source_file: "VO_LQ\\VO_kinich\\vo_KLQ001_1_kinich_01.wem" }],
+          voices: [{ source_file: "VO_LQ/VO_kinich/vo_KLQ001_1_kinich_01" }],
         },
       ],
     };
@@ -648,35 +645,35 @@ describe("dialogue-script", () => {
   it("orders dual-traveler voice refs Aether-first and splits voice directory and filename", () => {
     expect(orderVoiceRefs(undefined)).toEqual([]);
     expect(orderVoiceRefs([])).toEqual([]);
-    const single = [{ source_file: "VO_AQ\\VO_paimon\\vo_01.wem", gender: 0 }];
+    const single = [{ source_file: "VO_AQ/VO_paimon/vo_01", gender: 0 }];
     expect(orderVoiceRefs(single)).toEqual(single);
 
     const reversedSibling = [
-      { source_file: "VO_AQ\\VO_hero\\vo_ZDAQ7037_27_aether_01.wem", gender: 1 },
-      { source_file: "VO_AQ\\VO_heroine\\vo_ZDAQ7037_27_lumine_01.wem", gender: 2 },
+      { source_file: "VO_AQ/VO_hero/vo_ZDAQ7037_27_aether_01", gender: 1 },
+      { source_file: "VO_AQ/VO_heroine/vo_ZDAQ7037_27_lumine_01", gender: 2 },
     ];
     expect(orderVoiceRefs(reversedSibling)).toEqual([
-      { source_file: "VO_AQ\\VO_heroine\\vo_ZDAQ7037_27_lumine_01.wem", gender: 2 },
-      { source_file: "VO_AQ\\VO_hero\\vo_ZDAQ7037_27_aether_01.wem", gender: 1 },
+      { source_file: "VO_AQ/VO_heroine/vo_ZDAQ7037_27_lumine_01", gender: 2 },
+      { source_file: "VO_AQ/VO_hero/vo_ZDAQ7037_27_aether_01", gender: 1 },
     ]);
 
     const untaggedTakes = [
-      { source_file: "VO_AQ\\VO_npc\\take_b.wem", gender: 0 },
-      { source_file: "VO_AQ\\VO_npc\\take_a.wem", gender: 0 },
+      { source_file: "VO_AQ/VO_npc/take_b", gender: 0 },
+      { source_file: "VO_AQ/VO_npc/take_a", gender: 0 },
     ];
     expect(orderVoiceRefs(untaggedTakes)).toEqual(untaggedTakes);
 
-    expect(splitVoicePath("VO_AQ\\VO_hero\\vo_ZDAQ7037_27_hero_01.wem")).toEqual({
-      dir: "VO_AQ\\VO_hero\\",
-      filename: "vo_ZDAQ7037_27_hero_01.wem",
+    expect(splitVoicePath("VO_AQ/VO_hero/vo_ZDAQ7037_27_hero_01")).toEqual({
+      dir: "VO_AQ/VO_hero/",
+      filename: "vo_ZDAQ7037_27_hero_01",
     });
-    expect(splitVoicePath("VO_WQ/VO_NPC/vo_test_01.wem")).toEqual({
+    expect(splitVoicePath("VO_WQ/VO_NPC/vo_test_01")).toEqual({
       dir: "VO_WQ/VO_NPC/",
-      filename: "vo_test_01.wem",
+      filename: "vo_test_01",
     });
-    expect(splitVoicePath("standalone.wem")).toEqual({
+    expect(splitVoicePath("standalone")).toEqual({
       dir: "",
-      filename: "standalone.wem",
+      filename: "standalone",
     });
   });
 
@@ -1377,8 +1374,8 @@ describe("dialogue-script", () => {
 
   it("merges same-node Traveler hero/heroine cues while preserving solo cues and building redacted minimap", () => {
     const merged = extractNodeVoiceCues([
-      { source_file: "VO_AQ\\VO_hero\\vo_AQ001_1_hero_01.wem", gender: 2 },
-      { source_file: "VO_AQ\\VO_heroine\\vo_AQ001_1_heroine_01.wem", gender: 1 },
+      { source_file: "VO_AQ/VO_hero/vo_AQ001_1_hero_01", gender: 2 },
+      { source_file: "VO_AQ/VO_heroine/vo_AQ001_1_heroine_01", gender: 1 },
     ]);
     expect(merged).toEqual([
       {
@@ -1393,18 +1390,18 @@ describe("dialogue-script", () => {
     );
 
     const soloHero = extractNodeVoiceCues([
-      { source_file: "VO_AQ\\VO_hero\\vo_AQ001_2_hero_01.wem", gender: 2 },
+      { source_file: "VO_AQ/VO_hero/vo_AQ001_2_hero_01", gender: 2 },
     ]);
     expect(soloHero.map((c) => c.label)).toEqual(["VO_hero"]);
 
     const soloHeroine = extractNodeVoiceCues([
-      { source_file: "VO_AQ\\VO_heroine\\vo_AQ001_2_heroine_01.wem", gender: 1 },
+      { source_file: "VO_AQ/VO_heroine/vo_AQ001_2_heroine_01", gender: 1 },
     ]);
     expect(soloHeroine.map((c) => c.label)).toEqual(["VO_heroine"]);
 
     const csPaired = extractNodeVoiceCues([
-      { source_file: "VO_AQ\\VO_CS\\vo_AQ001_heroine_modal_01.wem", gender: 1 },
-      { source_file: "VO_AQ\\VO_CS\\vo_AQ001_hero_modal_01.wem", gender: 2 },
+      { source_file: "VO_AQ/VO_CS/vo_AQ001_heroine_modal_01", gender: 1 },
+      { source_file: "VO_AQ/VO_CS/vo_AQ001_hero_modal_01", gender: 2 },
     ]);
     expect(csPaired).toEqual([
       {
@@ -1416,7 +1413,7 @@ describe("dialogue-script", () => {
     ]);
 
     const soloCsHero = extractNodeVoiceCues([
-      { source_file: "VO_AQ\\VO_CS\\vo_AQ001_hero_modal_01.wem", gender: 2 },
+      { source_file: "VO_AQ/VO_CS/vo_AQ001_hero_modal_01", gender: 2 },
     ]);
     expect(soloCsHero.map((c) => c.label)).toEqual(["VO_CS/hero"]);
 
@@ -1433,8 +1430,8 @@ describe("dialogue-script", () => {
           dialog_node_id: 1001,
           text_key: "1001",
           voices: [
-            { source_file: "VO_EQ\\VO_hero\\vo_EQ001_hero_01.wem", gender: 2 },
-            { source_file: "VO_EQ\\VO_heroine\\vo_EQ001_heroine_01.wem", gender: 1 },
+            { source_file: "VO_EQ/VO_hero/vo_EQ001_hero_01", gender: 2 },
+            { source_file: "VO_EQ/VO_heroine/vo_EQ001_heroine_01", gender: 1 },
           ],
         },
         {
@@ -1442,7 +1439,7 @@ describe("dialogue-script", () => {
           source_ns: 0,
           dialog_node_id: 1002,
           text_key: "1002",
-          voices: [{ source_file: "VO_EQ\\VO_paimon\\vo_EQ001_paimon_01.wem", gender: 0 }],
+          voices: [{ source_file: "VO_EQ/VO_paimon/vo_EQ001_paimon_01", gender: 0 }],
         },
         {
           seq_idx: 2,
@@ -1477,13 +1474,13 @@ describe("dialogue-script", () => {
         voice_dir: "VO_paimon",
         voice_token: "paimon",
         voiced_line_count: 10,
-        sample_file: "VO_EQ\\VO_paimon\\vo_EQ001_paimon_01.wem",
+        sample_file: "VO_EQ/VO_paimon/vo_EQ001_paimon_01",
       },
       {
         voice_dir: "VO_hero/heroine",
         voice_token: "hero/heroine",
         voiced_line_count: 5,
-        sample_file: "VO_EQ\\VO_hero\\vo_EQ001_hero_01.wem",
+        sample_file: "VO_EQ/VO_hero/vo_EQ001_hero_01",
       },
     ];
     expect(resolveVoiceCueParam(cues, "VO_paimon")).toBe("VO_paimon:paimon");
@@ -1525,7 +1522,7 @@ describe("dialogue-script", () => {
               source_ns: 0,
               dialog_node_id: 2001,
               text_key: "2001",
-              voices: [{ source_file: "VO_EQ\\VO_paimon\\vo_EQ001_paimon_02.wem", gender: 0 }],
+              voices: [{ source_file: "VO_EQ/VO_paimon/vo_EQ001_paimon_02", gender: 0 }],
             },
           ],
         },

@@ -16,12 +16,18 @@
 
   import type { SpeakerMenuTarget } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import SpeakerHeader from "@/components/dialogue/SpeakerHeader.svelte";
+  import VoiceRefsList from "@/components/dialogue/VoiceRefsList.svelte";
   import type { VoiceMenuController } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import type { HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
   import { AppLink } from "@/components/shared";
-  import type { ConditionBadgeView, ConversationView, DialogueLineView } from "@/generated/types";
+  import type {
+    ConditionBadgeView,
+    ConversationView,
+    DialogueLineView,
+    VoiceConfigView,
+  } from "@/generated/types";
   import { createBilingualGridAttachment } from "@/lib/bilingual-grid.ts";
   import {
     findNarratorDividerNodeIds,
@@ -29,7 +35,6 @@
     hasConversationMetaStrip,
     orderVoiceRefs,
     resolveLineChangeKind,
-    splitVoicePath,
     type ExitSinkHint,
     type PlayscriptGroup,
   } from "@/lib/dialogue-script.ts";
@@ -38,6 +43,8 @@
   import type { Channel, Locale } from "@/lib/search-url.ts";
   import { formatDialogueSpeaker } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
+  import type { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
+  import type { VoiceAudioMap } from "@/lib/voice-audio.ts";
 
   interface Props {
     channel: Channel;
@@ -55,6 +62,9 @@
     onOpenHistory: (target: HistoryTarget) => void;
     onOpenSpeakerMenu?: (trigger: HTMLElement, target: SpeakerMenuTarget) => void;
     voiceMenu?: VoiceMenuController;
+    voiceConfig?: VoiceConfigView | null;
+    voiceAudio?: VoiceAudioMap;
+    voicePlayer?: VoiceAudioController;
     onJumpToNode: (convKey: string, nodeId: number) => void;
     onCopyPermalink: (convKey: string, nodeId: number) => void;
     onCopyLine: (id: string, text: string) => void;
@@ -77,6 +87,9 @@
     onOpenHistory,
     onOpenSpeakerMenu,
     voiceMenu,
+    voiceConfig = null,
+    voiceAudio = {},
+    voicePlayer,
     onJumpToNode,
     onCopyPermalink,
     onCopyLine,
@@ -85,7 +98,6 @@
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
-  const travelerBadgeMinWidth = $derived(uiLang === "zh-Hans" ? "min-w-9" : "min-w-13");
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const hasSecondary = $derived(secondaryLocale !== null);
@@ -187,15 +199,6 @@
     return primary;
   }
 
-  function travelerLabel(gender: number | undefined): string | null {
-    if (gender === 2) {
-      return t.dialogue.voice.travelerAether;
-    }
-    if (gender === 1) {
-      return t.dialogue.voice.travelerLumine;
-    }
-    return null;
-  }
   function groupHasSecondarySpeaker(group: PlayscriptGroup): boolean {
     return (
       formatDialogueSpeaker({
@@ -228,10 +231,15 @@
 {#snippet renderVoiceButton(line: DialogueLineView, key: string)}
   {const voices = $derived(orderVoiceRefs(line.voices))}
   {#if !showTechIds && voices.length > 0 && voiceMenu !== undefined}
+    {const isLinePlaying = $derived(voicePlayer?.isLinePlayingOrLoading(key) ?? false)}
+    {const isLinePaused = $derived(voicePlayer?.isLinePaused(key) ?? false)}
+    {const isLineActive = $derived(isLinePlaying || isLinePaused)}
     <button
       type="button"
       aria-haspopup="dialog"
       aria-expanded="false"
+      data-voice-playing={isLinePlaying ? "true" : undefined}
+      data-voice-active={isLineActive ? "true" : undefined}
       onpointerenter={(event) => {
         if (event.pointerType === "mouse") {
           voiceMenu.preview(event.currentTarget, {
@@ -265,10 +273,29 @@
           },
           event.detail === 0,
         )}
-      aria-label={t.dialogue.voice.openVoicePopover}
-      class="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground/65 transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+      aria-label={isLinePlaying
+        ? t.dialogue.voice.playingVoicePopover
+        : isLinePaused
+          ? t.dialogue.voice.pausedVoicePopover
+          : t.dialogue.voice.openVoicePopover}
+      title={isLinePlaying
+        ? t.dialogue.voice.playingVoicePopover
+        : isLinePaused
+          ? t.dialogue.voice.pausedVoicePopover
+          : undefined}
+      class={cn(
+        "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+        isLinePlaying
+          ? "border border-primary/50 bg-accent text-primary shadow-xs"
+          : isLinePaused
+            ? "border border-border bg-accent/60 text-accent-foreground"
+            : "text-muted-foreground/65 hover:bg-muted hover:text-foreground",
+      )}
     >
-      <Volume2 class="size-3.5" aria-hidden="true" />
+      <Volume2
+        class={cn("size-3.5", isLinePlaying ? "motion-safe:animate-pulse" : "")}
+        aria-hidden="true"
+      />
     </button>
   {/if}
 {/snippet}
@@ -322,9 +349,7 @@
 
 {#snippet renderTechFooterStrip(line: DialogueLineView)}
   {const voices = $derived(orderVoiceRefs(line.voices))}
-  {const hasTravelerLabels = $derived(
-    voices.some((voice) => voice.gender === 1 || voice.gender === 2),
-  )}
+  {const key = $derived(lineKey(line.dialog_node_id))}
   {const copyLineId = $derived(`line:${conversation.conversation_key}:${line.dialog_node_id}`)}
   {const copyLinkId = $derived(`link:${conversation.conversation_key}:${line.dialog_node_id}`)}
   <div class="mt-1.5 flex flex-col gap-1.5 border-t border-border-subtle/70 pt-1.5">
@@ -349,53 +374,17 @@
     </div>
 
     {#if voices.length > 0}
-      <ul class="flex flex-col gap-1">
-        {#each voices as voice, idx (`tech-voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}:${voice.source_file}`)}
-          {const voiceCopyId = $derived(
-            `voice:${conversation.conversation_key}:${line.dialog_node_id}:${idx}`,
-          )}
-          {const genderLabel = $derived(travelerLabel(voice.gender))}
-          {const pathParts = $derived(splitVoicePath(voice.source_file))}
-          <li class="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
-            <Volume2 class="size-3 shrink-0 text-muted-foreground/75" aria-hidden="true" />
-            {#if hasTravelerLabels}
-              {#if genderLabel !== null}
-                <span
-                  class={cn(
-                    "inline-flex shrink-0 items-center justify-center rounded border border-border-subtle bg-surface-subtle px-1.5 py-px font-sans text-[10px] font-medium text-foreground",
-                    travelerBadgeMinWidth,
-                  )}
-                >
-                  {genderLabel}
-                </span>
-              {:else}
-                <span class={cn("inline-block shrink-0", travelerBadgeMinWidth)} aria-hidden="true"
-                ></span>
-              {/if}
-            {/if}
-            <code lang="en" class="min-w-0 break-all select-all">
-              {#if pathParts.dir}<span class="text-muted-foreground">
-                  {pathParts.dir}
-                </span>{/if}<span class="font-medium text-foreground">{pathParts.filename}</span>
-            </code>
-            <button
-              type="button"
-              onclick={() => onCopyLine(voiceCopyId, voice.source_file)}
-              aria-label={t.dialogue.voice.copyVoicePath}
-              title={copiedId === voiceCopyId
-                ? t.dialogue.voice.copiedVoicePath
-                : t.dialogue.voice.copyVoicePath}
-              class="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-            >
-              {#if copiedId === voiceCopyId}
-                <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-              {:else}
-                <Copy class="size-3" aria-hidden="true" />
-              {/if}
-            </button>
-          </li>
-        {/each}
-      </ul>
+      <VoiceRefsList
+        lineKey={key}
+        {voices}
+        {voiceConfig}
+        {voiceAudio}
+        {voicePlayer}
+        {copiedId}
+        copyIdPrefix={`voice:${conversation.conversation_key}:${line.dialog_node_id}`}
+        onCopyPath={onCopyLine}
+        variant="inline"
+      />
     {/if}
   </div>
 {/snippet}

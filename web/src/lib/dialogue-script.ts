@@ -1074,15 +1074,11 @@ function extractVoiceStemToken(stem: string): string {
 }
 
 export function parseVoiceCueToken(sourceFile: string): readonly [string, string] {
-  const parts = sourceFile
-    .replaceAll("/", "\\")
-    .split("\\")
-    .filter((part) => part.length > 0);
+  const parts = sourceFile.split("/").filter((part) => part.length > 0);
   if (parts.length === 0) {
     return ["", ""];
   }
-  const filename = parts[parts.length - 1]!;
-  const stem = filename.toLowerCase().endsWith(".wem") ? filename.slice(0, -4) : filename;
+  const stem = parts[parts.length - 1]!;
   if (parts.length === 1) {
     return ["", extractVoiceStemToken(stem)];
   }
@@ -1567,9 +1563,7 @@ export function splitVoicePath(sourceFile: string): {
   readonly dir: string;
   readonly filename: string;
 } {
-  const lastBackslash = sourceFile.lastIndexOf("\\");
-  const lastSlash = sourceFile.lastIndexOf("/");
-  const sepIdx = Math.max(lastBackslash, lastSlash);
+  const sepIdx = sourceFile.lastIndexOf("/");
   if (sepIdx < 0) {
     return { dir: "", filename: sourceFile };
   }

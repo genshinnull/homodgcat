@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -90,6 +91,21 @@ def ensure_built_frontend_assets(bundle_output_dir: Path) -> Path:
     return manifest_path
 
 
+def normalize_voice_url(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        msg = f"Invalid voice URL {raw!r}: expected an http(s) URL without whitespace"
+        raise ValueError(msg)
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        msg = f"Invalid voice URL {raw!r}: expected an http:// or https:// URL"
+        raise ValueError(msg)
+    if parsed.query or parsed.fragment:
+        msg = f"Invalid voice URL {raw!r}: query strings and fragments are not allowed"
+        raise ValueError(msg)
+    return cleaned.rstrip("/")
+
+
 class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
     bundle_dir: Path
     manifest_sha256: str | None = None
@@ -106,6 +122,22 @@ class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
     max_concurrency: int = 8
     log_json: bool = True
     log_level: str = "INFO"
+    voice_url: str | None = None
+    voice_dir: Path | None = None
+    voice_refresh_seconds: int = 900
+
+    def __post_init__(self) -> None:
+        if self.voice_url is not None and self.voice_dir is not None:
+            msg = "Cannot combine HOMODGCAT_VOICE_URL and HOMODGCAT_VOICE_DIR"
+            raise ValueError(msg)
+        if self.voice_url is not None:
+            normalize_voice_url(self.voice_url)
+        if self.voice_dir is not None and not self.voice_dir.is_dir():
+            msg = f"Voice directory does not exist or is not a directory: {self.voice_dir}"
+            raise ValueError(msg)
+        if self.voice_refresh_seconds < 0:
+            msg = f"HOMODGCAT_VOICE_REFRESH_SECONDS must be >= 0, got {self.voice_refresh_seconds}"
+            raise ValueError(msg)
 
 
 def load_web_settings() -> WebSettings:
@@ -151,6 +183,32 @@ def load_web_settings() -> WebSettings:
     cache_max_entries = _parse_int_env("HOMODGCAT_CACHE_MAX_ENTRIES", default=512, minimum=0)
     max_concurrency = _parse_int_env("HOMODGCAT_MAX_CONCURRENCY", default=8, minimum=1)
     log_level = os.getenv("HOMODGCAT_LOG_LEVEL", "DEBUG" if debug else "INFO").strip().upper()
+    raw_voice_url = os.getenv("HOMODGCAT_VOICE_URL")
+    voice_url: str | None = None
+    if raw_voice_url is not None and raw_voice_url.strip():
+        try:
+            voice_url = normalize_voice_url(raw_voice_url)
+        except ValueError as exc:
+            msg = f"Invalid HOMODGCAT_VOICE_URL={raw_voice_url!r}: {exc}"
+            raise ValueError(msg) from exc
+    raw_voice_dir = os.getenv("HOMODGCAT_VOICE_DIR")
+    voice_dir: Path | None = None
+    if raw_voice_dir is not None and raw_voice_dir.strip():
+        voice_dir = Path(raw_voice_dir.strip()).expanduser().resolve()
+        if not voice_dir.is_dir():
+            msg = (
+                f"Invalid HOMODGCAT_VOICE_DIR={raw_voice_dir!r}: "
+                f"directory does not exist: {voice_dir}"
+            )
+            raise ValueError(msg)
+    if voice_url is not None and voice_dir is not None:
+        msg = "Cannot combine HOMODGCAT_VOICE_URL and HOMODGCAT_VOICE_DIR"
+        raise ValueError(msg)
+    voice_refresh_seconds = _parse_int_env(
+        "HOMODGCAT_VOICE_REFRESH_SECONDS",
+        default=900,
+        minimum=0,
+    )
     return WebSettings(
         bundle_dir=bundle_dir,
         manifest_sha256=manifest_sha256,
@@ -167,4 +225,7 @@ def load_web_settings() -> WebSettings:
         max_concurrency=max_concurrency,
         log_json=log_json,
         log_level=log_level,
+        voice_url=voice_url,
+        voice_dir=voice_dir,
+        voice_refresh_seconds=voice_refresh_seconds,
     )

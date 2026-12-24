@@ -49,7 +49,11 @@ from homodgcat.web.runner import (
     run_web_build,
     run_web_server,
 )
-from homodgcat.web.settings import default_project_root, resolve_manifest_pin
+from homodgcat.web.settings import (
+    default_project_root,
+    normalize_voice_url,
+    resolve_manifest_pin,
+)
 
 _JSON_ENCODER = msgspec.json.Encoder(order="deterministic")
 _FILE_PATH_TYPE = click.Path(dir_okay=False, path_type=Path)
@@ -431,6 +435,53 @@ def _parse_check_sections(ctx: click.Context, raw_values: tuple[str, ...]) -> se
     return selected
 
 
+def _resolve_voice_options(
+    ctx: click.Context,
+    *,
+    voice_url: str | None,
+    voice_dir: Path | None,
+) -> tuple[str | None, Path | None]:
+    url_source = ctx.get_parameter_source("voice_url")
+    dir_source = ctx.get_parameter_source("voice_dir")
+    cleaned_url: str | None = None
+    if voice_url is not None:
+        stripped_url = voice_url.strip()
+        if stripped_url:
+            try:
+                cleaned_url = normalize_voice_url(stripped_url)
+            except ValueError as exc:
+                raise click.BadParameter(str(exc), ctx=ctx, param_hint="'--voice-url'") from exc
+        elif url_source == ParameterSource.COMMANDLINE:
+            raise click.BadParameter(
+                "Option --voice-url must not be empty.",
+                ctx=ctx,
+                param_hint="'--voice-url'",
+            )
+    cleaned_dir: Path | None = None
+    if voice_dir is not None:
+        raw_dir_str = str(voice_dir).strip()
+        if not raw_dir_str:
+            if dir_source == ParameterSource.COMMANDLINE:
+                raise click.BadParameter(
+                    "Option --voice-dir must not be empty.",
+                    ctx=ctx,
+                    param_hint="'--voice-dir'",
+                )
+        else:
+            cleaned_dir = voice_dir.expanduser().resolve()
+    if cleaned_url is not None and cleaned_dir is not None:
+        raise click.UsageError(
+            "Options --voice-url and --voice-dir are mutually exclusive.",
+            ctx=ctx,
+        )
+    if cleaned_dir is not None:
+        if not cleaned_dir.exists():
+            raise FileNotFoundError(f"Voice directory not found: {cleaned_dir}")
+        if not cleaned_dir.is_dir():
+            raise NotADirectoryError(f"Voice path is not a directory: {cleaned_dir}")
+    return cleaned_url, cleaned_dir
+
+
 _SOURCES_OPTION = click.option(
     "--sources",
     "sources_path",
@@ -483,6 +534,23 @@ _MANIFEST_SHA256_OPTION = click.option(
     envvar="HOMODGCAT_MANIFEST_SHA256",
     show_envvar=True,
     help=f"Expected SHA-256 hex digest of {models.MANIFEST_FILENAME}.",
+)
+_VOICE_URL_OPTION = click.option(
+    "--voice-url",
+    "voice_url",
+    default=None,
+    envvar="HOMODGCAT_VOICE_URL",
+    show_envvar=True,
+    help="Base URL for optional dialogue voice audio (mutually exclusive with --voice-dir).",
+)
+_VOICE_DIR_OPTION = click.option(
+    "--voice-dir",
+    "voice_dir",
+    type=_DIR_PATH_TYPE,
+    default=None,
+    envvar="HOMODGCAT_VOICE_DIR",
+    show_envvar=True,
+    help="Local directory for optional dialogue voice audio (mutually exclusive with --voice-url).",
 )
 
 
@@ -1283,6 +1351,8 @@ def pin_cmd(
     help="Verify bundle file SHA-256 checksums on startup.",
 )
 @_MANIFEST_SHA256_OPTION
+@_VOICE_URL_OPTION
+@_VOICE_DIR_OPTION
 @_common_options(json_help="Output structured JSON for startup errors and server logs.")
 @click.pass_context
 def serve_cmd(
@@ -1294,12 +1364,19 @@ def serve_cmd(
     require_pin: bool,
     verify_checksums: bool,
     expected_manifest_sha256: str | None,
+    voice_url: str | None,
+    voice_dir: Path | None,
 ) -> None:
     options = _init_options(ctx)
     resolved_bundle = bundle_dir.resolve()
     log_level = "DEBUG" if options.verbose else "ERROR" if options.quiet else None
     log_json = True if options.as_json else None
     with _guarded(options):
+        resolved_voice_url, resolved_voice_dir = _resolve_voice_options(
+            ctx,
+            voice_url=voice_url,
+            voice_dir=voice_dir,
+        )
         effective_pin = _resolve_opt_in_pin(
             ctx,
             require_pin=require_pin,
@@ -1321,6 +1398,8 @@ def serve_cmd(
                 verify_checksums=verify_checksums,
                 log_level=log_level,
                 log_json=log_json,
+                voice_url=resolved_voice_url,
+                voice_dir=resolved_voice_dir,
             )
         )
 
@@ -1383,6 +1462,8 @@ def serve_cmd(
     help="Verify bundle file SHA-256 checksums on startup.",
 )
 @_MANIFEST_SHA256_OPTION
+@_VOICE_URL_OPTION
+@_VOICE_DIR_OPTION
 @_common_options(json_help="Output structured JSON for startup errors and server logs.")
 @click.pass_context
 def dev_cmd(
@@ -1394,12 +1475,19 @@ def dev_cmd(
     reload: bool,
     verify_checksums: bool,
     expected_manifest_sha256: str | None,
+    voice_url: str | None,
+    voice_dir: Path | None,
 ) -> None:
     options = _init_options(ctx)
     resolved_bundle = bundle_dir.resolve()
     log_level = "DEBUG" if options.verbose else "ERROR" if options.quiet else None
     log_json = True if options.as_json else None
     with _guarded(options):
+        resolved_voice_url, resolved_voice_dir = _resolve_voice_options(
+            ctx,
+            voice_url=voice_url,
+            voice_dir=voice_dir,
+        )
         manifest.read_manifest_with_sha256(
             resolved_bundle,
             expected_manifest_sha256=expected_manifest_sha256,
@@ -1415,5 +1503,7 @@ def dev_cmd(
                 verify_checksums=verify_checksums,
                 log_level=log_level,
                 log_json=log_json,
+                voice_url=resolved_voice_url,
+                voice_dir=resolved_voice_dir,
             )
         )

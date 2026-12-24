@@ -1,15 +1,22 @@
 from __future__ import annotations
 
 import gzip
-from collections.abc import Callable, Sequence
+import os
+import stat
+from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import quote, urlencode
 
+import anyio
 import msgspec
-from litestar import Controller, MediaType, Request, Response, get
+from litestar import Controller, MediaType, Request, Response, get, route
 from litestar.datastructures import State
 from litestar.di import NamedDependency
+from litestar.enums import HttpMethod
 from litestar.exceptions import NotFoundException, ValidationException
 from litestar.params import FromPath, FromQuery
+from litestar.response import Stream
 from litestar_vite.inertia import once, share
 
 from homodgcat.core.tokenize import MAX_EXACT_TERMS, MAX_SEARCH_QUERY_CHARS
@@ -30,19 +37,23 @@ from homodgcat.query.models import (
     ChapterSummary,
     CollectionListPage,
     CollectionSummary,
+    ConversationView,
     DialogueChangeFilterCounts,
     DialogueChangelogResponse,
     DocKeysResponse,
     ExcelDiffCounts,
     ExcelDiffResponse,
     ExcelRecordsResponse,
+    FlatCollectionContent,
     KeyHistoryResponse,
     PoolPageResponse,
     PoolWindowResponse,
+    QuestCollectionContent,
     QuestListPage,
     QuestSeriesSummary,
     QuestTagSummary,
     RedactedTalksPageResponse,
+    RedactedTalkView,
     SearchResponse,
 )
 from homodgcat.web.codec import (
@@ -94,9 +105,16 @@ from homodgcat.web.models import (
     SpeakerAutocompleteResponse,
     TextSearchPageProps,
     TextSearchQueryState,
+    VoiceConfigView,
     set_page_meta,
 )
 from homodgcat.web.state import WebRuntime
+from homodgcat.web.voice import (
+    LOCAL_VOICE_BASE_URL,
+    VoiceIndex,
+    etag_matches,
+    parse_byte_range,
+)
 
 _TEXT_SOURCE_BY_LOWER: dict[str, TextSource] = {
     "textmap": "TextMap",
@@ -111,6 +129,11 @@ _IMMUTABLE_CACHE_CONTROL = "public, max-age=604800, immutable"
 _ROBOTS_CACHE_CONTROL = "public, max-age=86400"
 _FAVICON_CACHE_CONTROL = "public, max-age=86400"
 _NO_STORE_CACHE_CONTROL = "no-store"
+_VOICE_CACHE_IMMUTABLE = "public, max-age=31536000, immutable"
+_VOICE_CACHE_REVALIDATE = "no-cache"
+_VOICE_CORS_EXPOSE_HEADERS = "Content-Length, Content-Range, ETag"
+_VOICE_READ_DIRECT_LIMIT = 512 * 1024
+_VOICE_STREAM_CHUNK_BYTES = 65_536
 _ONCE_PROP_KEYS: frozenset[str] = frozenset({"bundle", "supported_locales", "versions"})
 _UNBOUNDED_POOL_KINDS: tuple[CollectionKind, ...] = ("talk_type", "global_dialog", "reminder")
 _PERMANENT_MODE_KINDS: tuple[CollectionKind, ...] = ("homeworld", "gcg", "role_combat")
@@ -702,6 +725,144 @@ def _search_page_title(state: TextSearchQueryState, *, changelog_mode: bool) -> 
     return f"{section} — {DEFAULT_SITE_TITLE}"
 
 
+def _iter_conversation_stems(conversations: Sequence[ConversationView]) -> Iterable[str]:
+    for conv in conversations:
+        for line in conv.lines:
+            for voice in line.voices:
+                yield voice.source_file
+
+
+def _iter_redacted_talk_stems(talks: Sequence[RedactedTalkView]) -> Iterable[str]:
+    for talk in talks:
+        for line in talk.lines:
+            for voice in line.voices:
+                yield voice.source_file
+
+
+def _resolve_collection_voice_audio(
+    voice_index: VoiceIndex,
+    *,
+    bounded_content: BoundedCollectionContent | None,
+    pool_page: PoolPageResponse | None,
+    pool_window: PoolWindowResponse | None,
+    redacted_page: RedactedTalksPageResponse | None,
+) -> dict[str, dict[str, str]]:
+    def _stems() -> Iterable[str]:
+        if isinstance(bounded_content, QuestCollectionContent):
+            for subquest in bounded_content.subquests:
+                yield from _iter_conversation_stems(subquest.conversations)
+                yield from _iter_redacted_talk_stems(subquest.redacted_talks)
+            yield from _iter_conversation_stems(bounded_content.unattached_conversations)
+            yield from _iter_redacted_talk_stems(bounded_content.unattached_redacted_talks)
+        elif isinstance(bounded_content, FlatCollectionContent):
+            yield from _iter_conversation_stems(bounded_content.conversations)
+            yield from _iter_redacted_talk_stems(bounded_content.redacted_talks)
+        if pool_page is not None:
+            yield from _iter_conversation_stems(pool_page.conversations)
+            yield from _iter_redacted_talk_stems(pool_page.redacted_talks)
+        if pool_window is not None:
+            yield from _iter_conversation_stems(pool_window.conversations)
+        if redacted_page is not None:
+            yield from _iter_redacted_talk_stems(redacted_page.talks)
+
+    return voice_index.resolve_stems(_stems())
+
+
+def _resolve_conversation_voice_audio(
+    voice_index: VoiceIndex,
+    conversation: ConversationView,
+) -> dict[str, dict[str, str]]:
+    return voice_index.resolve_stems(_iter_conversation_stems((conversation,)))
+
+
+class _VoiceFilePlan(msgspec.Struct, frozen=True, kw_only=True):
+    status_code: int
+    file_size: int
+    etag: str
+    start: int = 0
+    length: int = 0
+    body: bytes | None = None
+
+
+def _prepare_voice_file(
+    resolved_file: Path,
+    *,
+    range_header: str | None,
+    if_none_match: str | None,
+    if_range: str | None,
+    head_only: bool,
+) -> _VoiceFilePlan | None:
+    try:
+        with resolved_file.open("rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            file_size = st.st_size
+            etag = f'"{file_size:x}-{st.st_mtime_ns:x}"'
+            if etag_matches(if_none_match, etag):
+                return _VoiceFilePlan(status_code=304, file_size=file_size, etag=etag)
+            effective_range = range_header
+            if effective_range and if_range and not etag_matches(if_range, etag):
+                effective_range = None
+            start = 0
+            length = file_size
+            status_code = 200
+            if effective_range:
+                parsed = parse_byte_range(effective_range, file_size)
+                if parsed == "unsatisfiable":
+                    return _VoiceFilePlan(status_code=416, file_size=file_size, etag=etag)
+                if parsed != "ignore":
+                    start = parsed.start
+                    length = parsed.end - parsed.start + 1
+                    status_code = 206
+            body: bytes | None = None
+            if head_only or length == 0:
+                body = b""
+            elif length <= _VOICE_READ_DIRECT_LIMIT:
+                if start > 0:
+                    fh.seek(start)
+                body = fh.read(length)
+            return _VoiceFilePlan(
+                status_code=status_code,
+                file_size=file_size,
+                etag=etag,
+                start=start,
+                length=length,
+                body=body,
+            )
+    except OSError:
+        return None
+
+
+def _open_binary_file(path: Path) -> BinaryIO:
+    return path.open("rb")
+
+
+async def _stream_voice_file(
+    resolved_file: Path,
+    *,
+    start: int,
+    length: int,
+) -> AsyncGenerator[bytes]:
+    fh = await anyio.to_thread.run_sync(_open_binary_file, resolved_file)
+    try:
+        if start > 0:
+            await anyio.to_thread.run_sync(fh.seek, start)
+        remaining = length
+        while remaining > 0:
+            chunk = await anyio.to_thread.run_sync(
+                fh.read,
+                min(_VOICE_STREAM_CHUNK_BYTES, remaining),
+            )
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(fh.close)
+
+
 class HealthController(Controller):
     path = "/health"
 
@@ -709,6 +870,7 @@ class HealthController(Controller):
     async def health(self, runtime: NamedDependency[WebRuntime]) -> Response[HealthResponse]:
         stats = runtime.cache.stats()
         info = runtime.bundle_info
+        voice_snapshot = runtime.voice_snapshot()
         return Response(
             content=HealthResponse(
                 status="ok",
@@ -719,8 +881,103 @@ class HealthController(Controller):
                 cache_misses=stats.misses,
                 cache_coalesced=stats.coalesced,
                 cache_size=stats.size,
+                voice_enabled=voice_snapshot is not None,
+                voice_revision=voice_snapshot.revision if voice_snapshot is not None else None,
             ),
             headers={"Cache-Control": _NO_STORE_CACHE_CONTROL},
+        )
+
+
+class VoiceController(Controller):
+    path = LOCAL_VOICE_BASE_URL
+    include_in_schema = False
+
+    @route(
+        "/{lang:str}/{audio_path:path}",
+        http_method=[HttpMethod.GET, HttpMethod.HEAD],
+        name="local_voice_audio",
+    )
+    async def serve_audio(
+        self,
+        request: Request[object, object, State],
+        runtime: NamedDependency[WebRuntime],
+        lang: FromPath[str],
+        audio_path: FromPath[str],
+        v: FromQuery[str | None] = None,
+    ) -> Response[bytes] | Stream:
+        voice = runtime.voice
+        if voice is None or voice.local_dir is None:
+            raise NotFoundException("Voice audio not available")
+        normalized_path = audio_path.removeprefix("/")
+        resolved = await anyio.to_thread.run_sync(voice.resolve_local_file, lang, normalized_path)
+        if resolved is None:
+            raise NotFoundException("Voice audio file not found")
+        resolved_file, mime_type = resolved
+        head_only = request.method == "HEAD"
+        plan = await anyio.to_thread.run_sync(
+            lambda: _prepare_voice_file(
+                resolved_file,
+                range_header=request.headers.get("range"),
+                if_none_match=request.headers.get("if-none-match"),
+                if_range=request.headers.get("if-range"),
+                head_only=head_only,
+            )
+        )
+        if plan is None:
+            raise NotFoundException("Voice audio file not found")
+        cache_control = (
+            _VOICE_CACHE_IMMUTABLE if v is not None and v.strip() else _VOICE_CACHE_REVALIDATE
+        )
+        cors_headers = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": _VOICE_CORS_EXPOSE_HEADERS,
+        }
+        if plan.status_code == 304:
+            return Response(
+                content=b"",
+                status_code=304,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "ETag": plan.etag,
+                    "Cache-Control": cache_control,
+                    **cors_headers,
+                },
+            )
+        if plan.status_code == 416:
+            return Response(
+                content=b"",
+                status_code=416,
+                media_type=MediaType.TEXT,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Range": f"bytes */{plan.file_size}",
+                    "Cache-Control": _NO_STORE_CACHE_CONTROL,
+                    **cors_headers,
+                },
+            )
+        headers: dict[str, str] = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(plan.length),
+            "ETag": plan.etag,
+            "Cache-Control": cache_control,
+            **cors_headers,
+        }
+        if plan.status_code == 206:
+            headers["Content-Range"] = (
+                f"bytes {plan.start}-{plan.start + plan.length - 1}/{plan.file_size}"
+            )
+        if plan.body is not None:
+            return Response(
+                content=plan.body,
+                status_code=plan.status_code,
+                media_type=mime_type,
+                headers=headers,
+            )
+        return Stream(
+            _stream_voice_file(resolved_file, start=plan.start, length=plan.length),
+            status_code=plan.status_code,
+            media_type=mime_type,
+            headers=headers,
         )
 
 
@@ -1437,6 +1694,38 @@ class PageController(Controller):
                     ),
                 )
 
+        voice_snapshot = runtime.voice_snapshot()
+        voice_config: VoiceConfigView | None = None
+        voice_audio: dict[str, dict[str, str]] = {}
+        if voice_snapshot is not None:
+            voice_config = voice_snapshot.config
+            voice_audio = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_collection_voice",
+                    (
+                        collection_id,
+                        state.channel,
+                        state.locale,
+                        state.secondary_locale,
+                        state.view,
+                        state.changes,
+                        state.node,
+                        state.radius,
+                        state.page,
+                        state.limit,
+                        voice_snapshot.revision,
+                    ),
+                ),
+                lambda: _resolve_collection_voice_audio(
+                    voice_snapshot.index,
+                    bounded_content=bounded_content,
+                    pool_page=pool_page,
+                    pool_window=pool_window,
+                    redacted_page=redacted_page,
+                ),
+            )
+
         heading = detail.collection.title or collection_id
         set_page_meta(
             request,
@@ -1457,6 +1746,8 @@ class PageController(Controller):
                 pool_window=pool_window,
                 redacted_page=redacted_page,
                 error=error,
+                voice_config=voice_config,
+                voice_audio=voice_audio,
             ),
         )
 
@@ -1519,6 +1810,29 @@ class PageController(Controller):
                 channel=resolved_channel,
                 other_channel_match=other_match,
             ) from exc
+        voice_snapshot = runtime.voice_snapshot()
+        voice_config: VoiceConfigView | None = None
+        voice_audio: dict[str, dict[str, str]] = {}
+        if voice_snapshot is not None:
+            voice_config = voice_snapshot.config
+            voice_audio = await runtime.cache.run_cached(
+                _cache_key(
+                    runtime,
+                    "dialogue_conversation_voice",
+                    (
+                        normalized_key,
+                        resolved_channel,
+                        resolved_locale,
+                        resolved_secondary,
+                        voice_snapshot.revision,
+                    ),
+                ),
+                lambda: _resolve_conversation_voice_audio(
+                    voice_snapshot.index,
+                    conv_data.conversation,
+                ),
+            )
+
         heading = conv_data.collection_title or normalized_key
         set_page_meta(
             request,
@@ -1536,6 +1850,8 @@ class PageController(Controller):
                 locale=resolved_locale,
                 secondary_locale=resolved_secondary,
                 data=conv_data,
+                voice_config=voice_config,
+                voice_audio=voice_audio,
             ),
         )
 

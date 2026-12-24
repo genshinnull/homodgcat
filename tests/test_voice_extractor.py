@@ -239,7 +239,7 @@ class TestVoiceExtractor:
                         "personalConfig": 2,
                         "sourceNames": [
                             {
-                                "sourceFileName": r"VO_AQ\VO_paimon\vo_rem_70280434_01.wem",
+                                "sourceFileName": r"VO_AQ\VO_paimon\vo_rem_70280434_01.WEM",
                                 "rate": 1.0,
                             }
                         ],
@@ -267,6 +267,11 @@ class TestVoiceExtractor:
                         "gameTrigger": "Dialog",
                         "gameTriggerArgs": 888805,
                         "sourceNames": [{"sourceFileName": "not_a_voice_file.txt"}],
+                    },
+                    "empty-wem-stub": {
+                        "gameTrigger": "Dialog",
+                        "gameTriggerArgs": 888806,
+                        "sourceNames": [{"sourceFileName": ".wem"}],
                     },
                 }
             ),
@@ -367,25 +372,25 @@ class TestVoiceExtractor:
 
         expected: VoiceIndex = {
             (VOICE_NS_DIALOG, 70280434): (
-                VoiceRef(r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem", VOICE_GENDER_MALE),
-                VoiceRef(r"VO_AQ\VO_heroine\vo_ZDAQ7028_3_heroine_02.wem", VOICE_GENDER_FEMALE),
+                VoiceRef("VO_AQ/VO_hero/vo_ZDAQ7028_3_hero_02", VOICE_GENDER_MALE),
+                VoiceRef("VO_AQ/VO_heroine/vo_ZDAQ7028_3_heroine_02", VOICE_GENDER_FEMALE),
             ),
             (VOICE_NS_REMINDER, 70280434): (
-                VoiceRef(r"VO_AQ\VO_paimon\vo_rem_70280434_01.wem", VOICE_GENDER_ANY),
+                VoiceRef("VO_AQ/VO_paimon/vo_rem_70280434_01", VOICE_GENDER_ANY),
             ),
             (VOICE_NS_DIALOG, 722791803): (
-                VoiceRef(r"VO_WQ\VO_NPC\vo_RCJWQ002_17_takeuchi_03.wem", VOICE_GENDER_ANY),
+                VoiceRef("VO_WQ/VO_NPC/vo_RCJWQ002_17_takeuchi_03", VOICE_GENDER_ANY),
             ),
             (VOICE_NS_DIALOG, 722791804): (
-                VoiceRef(r"VO_EQ\VO_hero\vo_EQHDJ503_11_hero_01.wem", VOICE_GENDER_MALE),
-                VoiceRef(r"VO_EQ\VO_heroine\vo_EQHDJ503_11_heroine_01.wem", VOICE_GENDER_FEMALE),
+                VoiceRef("VO_EQ/VO_hero/vo_EQHDJ503_11_hero_01", VOICE_GENDER_MALE),
+                VoiceRef("VO_EQ/VO_heroine/vo_EQHDJ503_11_heroine_01", VOICE_GENDER_FEMALE),
             ),
             (VOICE_NS_DIALOG, 690571101): (
-                VoiceRef(r"VO_friendship\VO_itto\vo_itto_spice_pref_01.wem", VOICE_GENDER_ANY),
+                VoiceRef("VO_friendship/VO_itto/vo_itto_spice_pref_01", VOICE_GENDER_ANY),
             ),
             (VOICE_NS_DIALOG, 698540230): (
                 VoiceRef(
-                    r"VO_Anecdote\VO_NPC\vo_anecdote_110501_nervousthin_01.wem",
+                    "VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01",
                     VOICE_GENDER_ANY,
                 ),
             ),
@@ -428,10 +433,10 @@ class TestVoiceExtractor:
 
         no_lut_voices = extract_voice_index(fx.MemoryReader(base_items))
         assert no_lut_voices[(VOICE_NS_DIALOG, 500001)] == (
-            VoiceRef(r"VO_AQ\VO_paimon\vo_from_100001.wem", VOICE_GENDER_ANY),
+            VoiceRef("VO_AQ/VO_paimon/vo_from_100001", VOICE_GENDER_ANY),
         )
         assert no_lut_voices[(VOICE_NS_DIALOG, 500002)] == (
-            VoiceRef(r"VO_AQ\VO_paimon\vo_500002_first.wem", VOICE_GENDER_ANY),
+            VoiceRef("VO_AQ/VO_paimon/vo_500002_first", VOICE_GENDER_ANY),
         )
 
         camel_lut_files = {
@@ -452,10 +457,10 @@ class TestVoiceExtractor:
         }
         camel_lut_voices = extract_voice_index(camel_reader)
         assert camel_lut_voices[(VOICE_NS_DIALOG, 500001)] == (
-            VoiceRef(r"VO_AQ\VO_paimon\vo_from_200002.wem", VOICE_GENDER_ANY),
+            VoiceRef("VO_AQ/VO_paimon/vo_from_200002", VOICE_GENDER_ANY),
         )
         assert camel_lut_voices[(VOICE_NS_DIALOG, 500002)] == (
-            VoiceRef(r"VO_AQ\VO_paimon\vo_500002_first.wem", VOICE_GENDER_ANY),
+            VoiceRef("VO_AQ/VO_paimon/vo_500002_first", VOICE_GENDER_ANY),
         )
 
         obf_files = {
@@ -493,7 +498,7 @@ class TestVoiceExtractor:
         }
         obf_voices = extract_voice_index(fx.MemoryReader(obf_files))
         assert obf_voices[(VOICE_NS_REMINDER, 900001)] == (
-            VoiceRef(r"VO_AQ\VO_paimon\vo_lut_win.wem", VOICE_GENDER_ANY),
+            VoiceRef("VO_AQ/VO_paimon/vo_lut_win", VOICE_GENDER_ANY),
         )
 
     def test_git_reader_with_dialogue_tree_paths_and_blob_cache(self, tmp_path: Path) -> None:
@@ -518,29 +523,27 @@ class TestVoiceExtractor:
             first = extract_voice_index(reader, blob_cache=cache)
             second = extract_voice_index(reader, blob_cache=cache)
         expected = {
-            (VOICE_NS_DIALOG, 123456): (
-                VoiceRef(r"VO_EQ\VO_pingmo\vo_eq_01.wem", VOICE_GENDER_ANY),
-            )
+            (VOICE_NS_DIALOG, 123456): (VoiceRef("VO_EQ/VO_pingmo/vo_eq_01", VOICE_GENDER_ANY),)
         }
         assert first == expected
         assert second == expected
 
     def test_overlay_beta_voices_preserves_retired_rel_and_tracks_updates(self) -> None:
         rel_voices: VoiceIndex = {
-            (VOICE_NS_DIALOG, 100): (VoiceRef(r"VO_EQ\VO_paimon\vo_retired_01.wem", 0),),
-            (VOICE_NS_DIALOG, 200): (VoiceRef(r"VO_AQ\VO_paimon\vo_shared_01.wem", 0),),
-            (VOICE_NS_DIALOG, 300): (VoiceRef(r"VO_WQ\VO_flins\vo_20.wem", 0),),
-            (VOICE_NS_REMINDER, 400): (VoiceRef(r"VO_AQ\VO_paimon\vo_old_rem.wem", 0),),
+            (VOICE_NS_DIALOG, 100): (VoiceRef("VO_EQ/VO_paimon/vo_retired_01", 0),),
+            (VOICE_NS_DIALOG, 200): (VoiceRef("VO_AQ/VO_paimon/vo_shared_01", 0),),
+            (VOICE_NS_DIALOG, 300): (VoiceRef("VO_WQ/VO_flins/vo_20", 0),),
+            (VOICE_NS_REMINDER, 400): (VoiceRef("VO_AQ/VO_paimon/vo_old_rem", 0),),
         }
         beta_voices: VoiceIndex = {
-            (VOICE_NS_DIALOG, 200): (VoiceRef(r"VO_AQ\VO_paimon\vo_shared_01.wem", 0),),
+            (VOICE_NS_DIALOG, 200): (VoiceRef("VO_AQ/VO_paimon/vo_shared_01", 0),),
             (VOICE_NS_DIALOG, 300): (
-                VoiceRef(r"VO_WQ\VO_flins\vo_20.wem", 0),
-                VoiceRef(r"VO_WQ\VO_flins\vo_42.wem", 0),
+                VoiceRef("VO_WQ/VO_flins/vo_20", 0),
+                VoiceRef("VO_WQ/VO_flins/vo_42", 0),
             ),
-            (VOICE_NS_REMINDER, 400): (VoiceRef(r"VO_AQ\VO_paimon\vo_new_rem.wem", 0),),
+            (VOICE_NS_REMINDER, 400): (VoiceRef("VO_AQ/VO_paimon/vo_new_rem", 0),),
             (VOICE_NS_DIALOG, 500): (
-                VoiceRef(r"VO_Anecdote\VO_NPC\vo_anecdote_110501_nervousthin_01.wem", 0),
+                VoiceRef("VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01", 0),
             ),
         }
 
@@ -560,9 +563,7 @@ class TestVoiceExtractor:
             (VOICE_NS_DIALOG, 500),
             (VOICE_NS_REMINDER, 400),
         }
-        assert merged_idx[(VOICE_NS_REMINDER, 400)] == (
-            VoiceRef(r"VO_AQ\VO_paimon\vo_new_rem.wem", 0),
-        )
+        assert merged_idx[(VOICE_NS_REMINDER, 400)] == (VoiceRef("VO_AQ/VO_paimon/vo_new_rem", 0),)
 
         rows = overlay_beta_voices(rel_voices, beta_voices)
         assert rows == [
@@ -570,7 +571,7 @@ class TestVoiceExtractor:
                 source_ns=VOICE_NS_DIALOG,
                 dialog_node_id=100,
                 take_idx=0,
-                source_file=r"VO_EQ\VO_paimon\vo_retired_01.wem",
+                source_file="VO_EQ/VO_paimon/vo_retired_01",
                 gender=0,
                 in_rel=True,
                 in_beta=True,
@@ -579,7 +580,7 @@ class TestVoiceExtractor:
                 source_ns=VOICE_NS_DIALOG,
                 dialog_node_id=200,
                 take_idx=0,
-                source_file=r"VO_AQ\VO_paimon\vo_shared_01.wem",
+                source_file="VO_AQ/VO_paimon/vo_shared_01",
                 gender=0,
                 in_rel=True,
                 in_beta=True,
@@ -588,7 +589,7 @@ class TestVoiceExtractor:
                 source_ns=VOICE_NS_DIALOG,
                 dialog_node_id=300,
                 take_idx=0,
-                source_file=r"VO_WQ\VO_flins\vo_20.wem",
+                source_file="VO_WQ/VO_flins/vo_20",
                 gender=0,
                 in_rel=True,
                 in_beta=True,
@@ -597,7 +598,7 @@ class TestVoiceExtractor:
                 source_ns=VOICE_NS_DIALOG,
                 dialog_node_id=300,
                 take_idx=1,
-                source_file=r"VO_WQ\VO_flins\vo_42.wem",
+                source_file="VO_WQ/VO_flins/vo_42",
                 gender=0,
                 in_rel=False,
                 in_beta=True,
@@ -606,7 +607,7 @@ class TestVoiceExtractor:
                 source_ns=VOICE_NS_DIALOG,
                 dialog_node_id=500,
                 take_idx=0,
-                source_file=r"VO_Anecdote\VO_NPC\vo_anecdote_110501_nervousthin_01.wem",
+                source_file="VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01",
                 gender=0,
                 in_rel=False,
                 in_beta=True,
@@ -615,7 +616,7 @@ class TestVoiceExtractor:
                 source_ns=VOICE_NS_REMINDER,
                 dialog_node_id=400,
                 take_idx=0,
-                source_file=r"VO_AQ\VO_paimon\vo_new_rem.wem",
+                source_file="VO_AQ/VO_paimon/vo_new_rem",
                 gender=0,
                 in_rel=False,
                 in_beta=True,
@@ -624,7 +625,7 @@ class TestVoiceExtractor:
                 source_ns=VOICE_NS_REMINDER,
                 dialog_node_id=400,
                 take_idx=1,
-                source_file=r"VO_AQ\VO_paimon\vo_old_rem.wem",
+                source_file="VO_AQ/VO_paimon/vo_old_rem",
                 gender=0,
                 in_rel=True,
                 in_beta=False,
@@ -635,59 +636,59 @@ class TestVoiceExtractor:
         ("source_file", "expected"),
         [
             (
-                r"VO_Anecdote\VO_NPC\vo_anecdote_110501_nervousthin_01.wem",
+                "VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01",
                 ("VO_NPC", "nervousthin"),
             ),
             (
-                r"VO_EQ\VO_NPC\vo_SCHJEQ002_2_kichiboushi_04c_1.wem",
+                "VO_EQ/VO_NPC/vo_SCHJEQ002_2_kichiboushi_04c_1",
                 ("VO_NPC", "kichiboushi"),
             ),
             (
-                r"VO_inGame\VO_NPC\NPC_XM\vo_npc_xm_f_fargana_01.wem",
+                "VO_inGame/VO_NPC/NPC_XM/vo_npc_xm_f_fargana_01",
                 ("VO_NPC", "fargana"),
             ),
             (
-                r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem",
+                "VO_AQ/VO_hero/vo_ZDAQ7028_3_hero_02",
                 ("VO_hero", "hero"),
             ),
             (
-                r"VO_AQ\VO_heroine\vo_ZDAQ7028_3_heroine_02.wem",
+                "VO_AQ/VO_heroine/vo_ZDAQ7028_3_heroine_02",
                 ("VO_heroine", "heroine"),
             ),
             (
-                r"VO_EQ\VO_pingmo\vo_EQ_01_pingmo_01.wem",
+                "VO_EQ/VO_pingmo/vo_EQ_01_pingmo_01",
                 ("VO_pingmo", "pingmo"),
             ),
             (
-                r"VO_HS\VO_pingmo\vo_pingmo_mimitomo_friendship1_01.wem",
+                "VO_HS/VO_pingmo/vo_pingmo_mimitomo_friendship1_01",
                 ("VO_pingmo", "pingmo"),
             ),
             (
-                r"VO_tips\vo_tips_hexenzirkel\VO_nicole\vo_tips_hexenzirkel_NK_001_1_nicole_20.wem",
+                "VO_tips/vo_tips_hexenzirkel/VO_nicole/vo_tips_hexenzirkel_NK_001_1_nicole_20",
                 ("VO_nicole", "nicole"),
             ),
             (
-                r"VO_Tower\vo_mualani_saferoom_others_03.wem",
+                "VO_Tower/vo_mualani_saferoom_others_03",
                 ("VO_Tower", "mualani"),
             ),
             (
-                r"VO_spice\vo_noelle_spice_event_pref_01.wem",
+                "VO_spice/vo_noelle_spice_event_pref_01",
                 ("VO_spice", "noelle"),
             ),
             (
-                r"VO_AQ\GNR01_REMIXED_M.wem",
+                "VO_AQ/GNR01_REMIXED_M",
                 ("VO_AQ", "GNR01_REMIXED_M"),
             ),
             (
-                r"VO_LQ\VO_CS\vo_RZLQ004_CS_hero_modal_04.wem",
+                "VO_LQ/VO_CS/vo_RZLQ004_CS_hero_modal_04",
                 ("VO_CS", "hero"),
             ),
             (
-                "VO_AQ/VO_paimon/vo_test_01.wem",
+                "VO_AQ/VO_paimon/vo_test_01",
                 ("VO_paimon", "paimon"),
             ),
             (
-                "vo_lone_speaker_02a.wem",
+                "vo_lone_speaker_02a",
                 ("", "speaker"),
             ),
             (

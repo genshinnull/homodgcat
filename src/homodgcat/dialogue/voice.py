@@ -110,6 +110,9 @@ def _extract_refs(
         )
         if not isinstance(raw_file, str) or not raw_file.lower().endswith(".wem"):
             continue
+        source_file = raw_file[:-4].replace("\\", "/")
+        if not source_file:
+            continue
         gender = VOICE_GENDER_ANY
         if gender_key is not None:
             raw_gender = item.get(gender_key)
@@ -121,7 +124,7 @@ def _extract_refs(
                 gender = VOICE_GENDER_MALE
             elif avatar_val == "Switch_heroine":
                 gender = VOICE_GENDER_FEMALE
-        refs.append(VoiceRef(raw_file, gender))
+        refs.append(VoiceRef(source_file, gender))
     if not refs:
         return ()
     return tuple(dict.fromkeys(refs))
@@ -515,11 +518,10 @@ def _extract_stem_token(stem: str) -> str:
 
 
 def parse_voice_cue_token(source_file: str) -> tuple[str, str]:
-    parts = [part for part in source_file.replace("/", "\\").split("\\") if part]
+    parts = [part for part in source_file.split("/") if part]
     if not parts:
         return ("", "")
-    filename = parts[-1]
-    stem = filename[:-4] if filename.lower().endswith(".wem") else filename
+    stem = parts[-1]
     if len(parts) == 1:
         return ("", _extract_stem_token(stem))
     if len(parts) == 2:

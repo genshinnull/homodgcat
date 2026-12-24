@@ -1,15 +1,14 @@
 <script lang="ts">
-  import Check from "@lucide/svelte/icons/check";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
-  import Copy from "@lucide/svelte/icons/copy";
   import CornerDownRight from "@lucide/svelte/icons/corner-down-right";
   import EyeOff from "@lucide/svelte/icons/eye-off";
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import Volume2 from "@lucide/svelte/icons/volume-2";
   import { untrack } from "svelte";
 
+  import VoiceRefsList from "@/components/dialogue/VoiceRefsList.svelte";
   import { Button } from "@/components/ui/button";
-  import type { RedactedLineView, RedactedTalkView } from "@/generated/types";
+  import type { RedactedLineView, RedactedTalkView, VoiceConfigView } from "@/generated/types";
   import {
     DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
     extractNodeVoiceCues,
@@ -19,11 +18,12 @@
     scrollElementIntoViewAsync,
     shouldAutoExpandRedactedTalk,
     shouldInitiallyExpandRedactedTalk,
-    splitVoicePath,
   } from "@/lib/dialogue-script.ts";
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
+  import type { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
+  import type { VoiceAudioMap } from "@/lib/voice-audio.ts";
 
   const MAX_SUMMARY_VOICE_CUES = 4;
 
@@ -44,6 +44,9 @@
     voiceCueColors?: ReadonlyMap<string, string>;
     highlightedRedactedKey?: string | null;
     onToggleVoiceCue?: (cueKey: string, domKey?: string) => void;
+    voiceConfig?: VoiceConfigView | null;
+    voiceAudio?: VoiceAudioMap;
+    voicePlayer?: VoiceAudioController;
   }
 
   let {
@@ -63,6 +66,9 @@
     voiceCueColors = new Map<string, string>(),
     highlightedRedactedKey = null,
     onToggleVoiceCue,
+    voiceConfig = null,
+    voiceAudio = {},
+    voicePlayer,
   }: Props = $props();
 
   let containerEl = $state<HTMLElement | null>(null);
@@ -70,7 +76,6 @@
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
-  const travelerBadgeMinWidth = $derived(uiLang === "zh-Hans" ? "min-w-9" : "min-w-13");
   const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
   const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
@@ -130,16 +135,6 @@
       return `${talk.source_kind} #${lines[0]!.dialog_node_id}–#${lines.at(-1)!.dialog_node_id}`;
     }
     return `${talk.source_kind} #${talk.redacted_talk_id}`;
-  }
-
-  function travelerLabel(gender: number | undefined): string | null {
-    if (gender === 2) {
-      return t.dialogue.voice.travelerAether;
-    }
-    if (gender === 1) {
-      return t.dialogue.voice.travelerLumine;
-    }
-    return null;
   }
 
   function resolveBranchTargets(
@@ -303,9 +298,6 @@
               {const clampedDepth = $derived(Math.min(line.branch_depth ?? 0, 4))}
               {const voices = $derived(orderVoiceRefs(line.voices))}
               {const lineCues = $derived(extractNodeVoiceCues(line.voices))}
-              {const hasTravelerLabels = $derived(
-                voices.some((voice) => voice.gender === 1 || voice.gender === 2),
-              )}
               {const branchTargets = $derived(resolveBranchTargets(talkLines, idx))}
               {const backEdges = $derived(line.back_edge_ids ?? [])}
               {const hasPrimarySpeaker = $derived(Boolean(line.speaker_name))}
@@ -433,59 +425,18 @@
                 </div>
 
                 {#if voices.length > 0}
-                  <div class="flex flex-col gap-1 pl-1">
-                    {#each voices as voice, vIdx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${vIdx}:${voice.source_file}`)}
-                      {const copyId = $derived(
-                        `redacted-voice:${talk.redacted_talk_id}:${line.dialog_node_id}:${vIdx}`,
-                      )}
-                      {const label = $derived(travelerLabel(voice.gender))}
-                      {const pathParts = $derived(splitVoicePath(voice.source_file))}
-                      <div class="flex min-w-0 items-center gap-1.5">
-                        <Volume2
-                          class="size-3 shrink-0 text-muted-foreground/80"
-                          aria-hidden="true"
-                        />
-                        {#if hasTravelerLabels}
-                          {#if label !== null}
-                            <span
-                              class={cn(
-                                "inline-flex shrink-0 items-center justify-center rounded border border-border bg-surface-subtle px-1.5 py-px text-[10px] font-medium text-foreground",
-                                travelerBadgeMinWidth,
-                              )}
-                            >
-                              {label}
-                            </span>
-                          {:else}
-                            <span
-                              class={cn("inline-block shrink-0", travelerBadgeMinWidth)}
-                              aria-hidden="true"
-                            ></span>
-                          {/if}
-                        {/if}
-                        <code lang="en" class="min-w-0 font-mono text-[11px] break-all select-all">
-                          {#if pathParts.dir}<span class="text-muted-foreground">
-                              {pathParts.dir}
-                            </span>{/if}<span class="font-medium text-foreground">
-                            {pathParts.filename}
-                          </span>
-                        </code>
-                        <button
-                          type="button"
-                          onclick={() => onCopyText(copyId, voice.source_file)}
-                          aria-label={t.dialogue.voice.copyVoicePath}
-                          title={copiedId === copyId
-                            ? t.dialogue.voice.copiedVoicePath
-                            : t.dialogue.voice.copyVoicePath}
-                          class="inline-flex size-5 shrink-0 items-center justify-center rounded border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                        >
-                          {#if copiedId === copyId}
-                            <Check class="size-2.5 text-diff-add-foreground" aria-hidden="true" />
-                          {:else}
-                            <Copy class="size-2.5" aria-hidden="true" />
-                          {/if}
-                        </button>
-                      </div>
-                    {/each}
+                  <div class="pl-1">
+                    <VoiceRefsList
+                      lineKey={domKey}
+                      {voices}
+                      {voiceConfig}
+                      {voiceAudio}
+                      {voicePlayer}
+                      {copiedId}
+                      copyIdPrefix={`redacted-voice:${domKey}`}
+                      onCopyPath={onCopyText}
+                      variant="inline"
+                    />
                   </div>
                 {/if}
 

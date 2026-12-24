@@ -306,6 +306,13 @@ class PatchSummary(msgspec.Struct, frozen=True, kw_only=True, gc=False):
         )
 
 
+class VoiceConfigView(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+    base_url: str
+    ext: str
+    mime_type: str
+    languages: list[str]
+
+
 class HealthResponse(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     status: Literal["ok"]
     bundle_short_sha: str
@@ -315,6 +322,8 @@ class HealthResponse(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     cache_misses: int
     cache_coalesced: int
     cache_size: int
+    voice_enabled: bool = False
+    voice_revision: str | None = None
 
 
 class HomePageProps(msgspec.Struct, frozen=True, kw_only=True):
@@ -539,6 +548,8 @@ class DialogueCollectionPageProps(msgspec.Struct, frozen=True, kw_only=True):
     pool_window: PoolWindowResponse | None
     redacted_page: RedactedTalksPageResponse | None = None
     error: str | None
+    voice_config: VoiceConfigView | None = None
+    voice_audio: dict[str, dict[str, str]] = msgspec.field(default_factory=dict)
 
 
 class DialogueConversationPageProps(msgspec.Struct, frozen=True, kw_only=True):
@@ -549,6 +560,8 @@ class DialogueConversationPageProps(msgspec.Struct, frozen=True, kw_only=True):
     locale: Locale
     secondary_locale: Locale | None
     data: ConversationResponse
+    voice_config: VoiceConfigView | None = None
+    voice_audio: dict[str, dict[str, str]] = msgspec.field(default_factory=dict)
 
 
 class CollectionSpeakersResponse(msgspec.Struct, frozen=True, kw_only=True):
@@ -769,6 +782,7 @@ WEB_EXPORTED_TYPES: tuple[type[msgspec.Struct], ...] = (
     TextSearchPageProps,
     TextSearchQueryState,
     VersionOption,
+    VoiceConfigView,
 )
 
 

@@ -30,6 +30,8 @@ class ServeOptions(msgspec.Struct, frozen=True, kw_only=True):
     verify_checksums: bool = False
     log_level: str | None = None
     log_json: bool | None = None
+    voice_url: str | None = None
+    voice_dir: Path | None = None
 
 
 class DevOptions(msgspec.Struct, frozen=True, kw_only=True):
@@ -42,6 +44,8 @@ class DevOptions(msgspec.Struct, frozen=True, kw_only=True):
     verify_checksums: bool = False
     log_level: str | None = None
     log_json: bool | None = None
+    voice_url: str | None = None
+    voice_dir: Path | None = None
 
 
 class WebBuildOptions(msgspec.Struct, frozen=True, kw_only=True):
@@ -128,6 +132,10 @@ def build_serve_env(options: ServeOptions) -> dict[str, str | None]:
         "HOMODGCAT_ALLOW_UNPINNED": "0",
         "HOMODGCAT_VERIFY_CHECKSUMS": "1" if options.verify_checksums else "0",
         "HOMODGCAT_MANIFEST_SHA256": options.manifest_sha256,
+        "HOMODGCAT_VOICE_URL": options.voice_url,
+        "HOMODGCAT_VOICE_DIR": (
+            str(options.voice_dir.resolve()) if options.voice_dir is not None else None
+        ),
         "VITE_ENABLED": None,
         "VITE_PROXY_MODE": None,
     }
@@ -165,6 +173,10 @@ def build_dev_env(options: DevOptions) -> dict[str, str | None]:
         "HOMODGCAT_ALLOW_UNPINNED": "0",
         "HOMODGCAT_VERIFY_CHECKSUMS": "1" if options.verify_checksums else "0",
         "HOMODGCAT_MANIFEST_SHA256": options.manifest_sha256,
+        "HOMODGCAT_VOICE_URL": options.voice_url,
+        "HOMODGCAT_VOICE_DIR": (
+            str(options.voice_dir.resolve()) if options.voice_dir is not None else None
+        ),
         "HOMODGCAT_SKIP_TYPEGEN": "1",
         "VITE_ENABLED": None,
         "VITE_PROXY_MODE": None,
@@ -220,6 +232,8 @@ def build_web_build_env(
         "HOMODGCAT_REQUIRE_PIN": "0",
         "HOMODGCAT_ALLOW_UNPINNED": "0",
         "HOMODGCAT_MANIFEST_SHA256": None,
+        "HOMODGCAT_VOICE_URL": None,
+        "HOMODGCAT_VOICE_DIR": None,
         "HOMODGCAT_SKIP_TYPEGEN": "1",
         "VITE_ENABLED": None,
         "VITE_PROXY_MODE": None,

@@ -1021,7 +1021,7 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
             dialog_node_id=100011,
             refs=(
                 dm.DialogueVoiceRefRecord(
-                    source_file=r"VO_AQ\VO_amber\vo_AQ100_1_amber_01.wem",
+                    source_file="VO_AQ/VO_amber/vo_AQ100_1_amber_01",
                     gender=dv.VOICE_GENDER_ANY,
                 ),
             ),
@@ -1034,11 +1034,11 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
             dialog_node_id=100021,
             refs=(
                 dm.DialogueVoiceRefRecord(
-                    source_file=r"VO_AQ\VO_hero\vo_AQ100_2_hero_01.wem",
+                    source_file="VO_AQ/VO_hero/vo_AQ100_2_hero_01",
                     gender=dv.VOICE_GENDER_MALE,
                 ),
                 dm.DialogueVoiceRefRecord(
-                    source_file=r"VO_AQ\VO_heroine\vo_AQ100_2_heroine_01.wem",
+                    source_file="VO_AQ/VO_heroine/vo_AQ100_2_heroine_01",
                     gender=dv.VOICE_GENDER_FEMALE,
                 ),
             ),
@@ -1048,7 +1048,7 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
             dialog_node_id=69854021,
             refs=(
                 dm.DialogueVoiceRefRecord(
-                    source_file=r"VO_EQ\VO_kinich\vo_EQ110_1_kinich_01.wem",
+                    source_file="VO_EQ/VO_kinich/vo_EQ110_1_kinich_01",
                     gender=dv.VOICE_GENDER_ANY,
                 ),
             ),
@@ -1058,11 +1058,11 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
             dialog_node_id=69854022,
             refs=(
                 dm.DialogueVoiceRefRecord(
-                    source_file=r"VO_EQ\VO_hero\vo_EQ110_1_hero_01.wem",
+                    source_file="VO_EQ/VO_hero/vo_EQ110_1_hero_01",
                     gender=dv.VOICE_GENDER_MALE,
                 ),
                 dm.DialogueVoiceRefRecord(
-                    source_file=r"VO_EQ\VO_heroine\vo_EQ110_1_heroine_01.wem",
+                    source_file="VO_EQ/VO_heroine/vo_EQ110_1_heroine_01",
                     gender=dv.VOICE_GENDER_FEMALE,
                 ),
             ),
@@ -1072,7 +1072,7 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
             dialog_node_id=88001,
             refs=(
                 dm.DialogueVoiceRefRecord(
-                    source_file=r"VO_AQ\VO_paimon\vo_REM88001_paimon_01.wem",
+                    source_file="VO_AQ/VO_paimon/vo_REM88001_paimon_01",
                     gender=dv.VOICE_GENDER_ANY,
                 ),
             ),
@@ -1145,18 +1145,18 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
         talk1_lines = q100_content.unattached_conversations[0].lines
         assert talk1_lines[0].voices == [
             DialogueVoiceRefView(
-                source_file=r"VO_AQ\VO_amber\vo_AQ100_1_amber_01.wem",
+                source_file="VO_AQ/VO_amber/vo_AQ100_1_amber_01",
                 gender=dv.VOICE_GENDER_ANY,
             )
         ]
         talk2_lines = q100_content.unattached_conversations[1].lines
         assert talk2_lines[0].voices == [
             DialogueVoiceRefView(
-                source_file=r"VO_AQ\VO_hero\vo_AQ100_2_hero_01.wem",
+                source_file="VO_AQ/VO_hero/vo_AQ100_2_hero_01",
                 gender=dv.VOICE_GENDER_MALE,
             ),
             DialogueVoiceRefView(
-                source_file=r"VO_AQ\VO_heroine\vo_AQ100_2_heroine_01.wem",
+                source_file="VO_AQ/VO_heroine/vo_AQ100_2_heroine_01",
                 gender=dv.VOICE_GENDER_FEMALE,
             ),
         ]
@@ -1215,13 +1215,13 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
                 voice_dir="VO_hero/heroine",
                 voice_token="hero/heroine",
                 voiced_line_count=1,
-                sample_file=r"VO_EQ\VO_hero\vo_EQ110_1_hero_01.wem",
+                sample_file="VO_EQ/VO_hero/vo_EQ110_1_hero_01",
             ),
             RedactedVoiceCueView(
                 voice_dir="VO_kinich",
                 voice_token="kinich",
                 voiced_line_count=1,
-                sample_file=r"VO_EQ\VO_kinich\vo_EQ110_1_kinich_01.wem",
+                sample_file="VO_EQ/VO_kinich/vo_EQ110_1_kinich_01",
             ),
         ]
         anec_content = dlg.get_collection_content("anecdote:110501", channel="BETA", locale="EN")
@@ -1245,7 +1245,7 @@ def test_phase3_and_phase4_voices_redacted_reminders_and_speaker_rules(tmp_path:
                 voice_dir="VO_paimon",
                 voice_token="paimon",
                 voiced_line_count=1,
-                sample_file=r"VO_AQ\VO_paimon\vo_REM88001_paimon_01.wem",
+                sample_file="VO_AQ/VO_paimon/vo_REM88001_paimon_01",
             )
         ]
         rem_pool = dlg.get_pool_page("reminder", channel="BETA", locale="EN")

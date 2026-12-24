@@ -40,6 +40,7 @@ from homodgcat.web.controllers import (
     InternalHelperController,
     PageController,
     RobotsController,
+    VoiceController,
     normalize_robots_asset_prefix,
 )
 from homodgcat.web.logging import build_logging_config
@@ -396,6 +397,16 @@ def _build_not_found_handler(
                     "X-Robots-Tag": "noindex, nofollow",
                 },
             )
+        if path == "/_voice" or path.startswith("/_voice/"):
+            return Response(
+                content=b"" if is_head else "404 Not Found",
+                status_code=404,
+                media_type=MediaType.TEXT,
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Robots-Tag": "noindex, nofollow",
+                },
+            )
         if _is_static_not_found_path(path, asset_prefix):
             return Response(
                 content=b"" if is_head else "404 Not Found",
@@ -557,14 +568,17 @@ def create_app(
         if asset_prefix is not None
         else r"^/static/.*\.(?:png|ico)$"
     )
+    route_handlers: list[type[object]] = [
+        HealthController,
+        RobotsController,
+        FaviconController,
+        PageController,
+        InternalHelperController,
+    ]
+    if resolved.voice_dir is not None:
+        route_handlers.append(VoiceController)
     return Litestar(
-        route_handlers=[
-            HealthController,
-            RobotsController,
-            FaviconController,
-            PageController,
-            InternalHelperController,
-        ],
+        route_handlers=route_handlers,
         dependencies={"runtime": Provide(provide_runtime)},
         exception_handlers={
             NotFoundException: _build_not_found_handler(resolved.asset_url),
@@ -587,6 +601,7 @@ def create_app(
             exclude=[
                 r"^/favicon\.ico$",
                 r"^/_internal/excel/",
+                r"^/_voice/",
                 static_binary_exclude,
             ],
         ),

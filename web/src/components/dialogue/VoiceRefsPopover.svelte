@@ -14,14 +14,13 @@
 </script>
 
 <script lang="ts">
-  import Check from "@lucide/svelte/icons/check";
-  import Copy from "@lucide/svelte/icons/copy";
-  import Volume2 from "@lucide/svelte/icons/volume-2";
   import { onDestroy, tick } from "svelte";
 
-  import { orderVoiceRefs, splitVoicePath } from "@/lib/dialogue-script.ts";
+  import VoiceRefsList from "@/components/dialogue/VoiceRefsList.svelte";
+  import type { VoiceConfigView } from "@/generated/types";
   import { getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import { cn } from "@/lib/utils.ts";
+  import type { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
+  import type { VoiceAudioMap } from "@/lib/voice-audio.ts";
 
   interface AnchorablePopoverElement extends HTMLElement {
     showPopover(options?: { source?: HTMLElement }): void;
@@ -31,16 +30,20 @@
   interface Props {
     copiedId: string | null;
     onCopyPath: (id: string, path: string) => void;
+    voiceConfig?: VoiceConfigView | null;
+    voiceAudio?: VoiceAudioMap;
+    voicePlayer?: VoiceAudioController;
   }
 
   const PREVIEW_OPEN_DELAY_MS = 110;
   const PREVIEW_CLOSE_DELAY_MS = 180;
 
-  let { copiedId, onCopyPath }: Props = $props();
+  let { copiedId, onCopyPath, voiceConfig = null, voiceAudio = {}, voicePlayer }: Props = $props();
 
   let popoverEl = $state<HTMLElement | null>(null);
   let target = $state<VoiceMenuTarget | null>(null);
   let activeTrigger = $state<HTMLElement | null>(null);
+  let isPinned = $state(false);
   let isAnchored = $state(false);
   let popTop = $state(0);
   let popLeft = $state(0);
@@ -50,15 +53,21 @@
   let pendingTrigger: HTMLElement | null = null;
   let switching = false;
   let dismissedTrigger: HTMLElement | null = null;
+  let dismissedWasPinned = false;
   let suppressPreviewTrigger: HTMLElement | null = null;
 
   const uiLang = $derived(getUiLang());
   const t = $derived(getMessages(uiLang));
-  const orderedVoices = $derived(orderVoiceRefs(target?.voices));
-  const hasTravelerLabels = $derived(
-    orderedVoices.some((voice) => voice.gender === 1 || voice.gender === 2),
-  );
-  const travelerBadgeMinWidth = $derived(uiLang === "zh-Hans" ? "min-w-9" : "min-w-13");
+
+  function shouldPreventHoverClose(): boolean {
+    if (isPinned) {
+      return true;
+    }
+    if (target === null || voicePlayer === undefined) {
+      return false;
+    }
+    return voicePlayer.isLinePlayingOrLoading(target.lineKey);
+  }
 
   function clearOpenTimer(): void {
     if (openTimer !== null) {
@@ -81,6 +90,7 @@
       dismissedTimer = null;
     }
     dismissedTrigger = null;
+    dismissedWasPinned = false;
   }
 
   function setTriggerExpanded(trigger: HTMLElement | null, expanded: boolean): void {
@@ -95,16 +105,6 @@
     clearDismissedTrigger();
     setTriggerExpanded(activeTrigger, false);
   });
-
-  function travelerLabel(gender: number | undefined): string | null {
-    if (gender === 2) {
-      return t.dialogue.voice.travelerAether;
-    }
-    if (gender === 1) {
-      return t.dialogue.voice.travelerLumine;
-    }
-    return null;
-  }
 
   function supportsCssAnchorSource(): boolean {
     return (
@@ -151,6 +151,7 @@
     const prevTrigger = activeTrigger;
     const el = popoverEl as AnchorablePopoverElement | null;
     activeTrigger = null;
+    isPinned = false;
     setTriggerExpanded(prevTrigger, false);
     if (el !== null && el.matches(":popover-open")) {
       el.hidePopover();
@@ -166,6 +167,7 @@
     triggerEl: HTMLElement,
     nextTarget: VoiceMenuTarget,
     shouldFocus: boolean,
+    pinned: boolean,
   ): void {
     const el = popoverEl as AnchorablePopoverElement | null;
     if (el === null || !triggerEl.isConnected) {
@@ -181,6 +183,7 @@
     }
     target = nextTarget;
     activeTrigger = triggerEl;
+    isPinned = pinned;
     const useAnchor = supportsCssAnchorSource();
     isAnchored = useAnchor;
     void tick().then(() => {
@@ -190,6 +193,7 @@
       if (popoverEl === null || !triggerEl.isConnected) {
         setTriggerExpanded(triggerEl, false);
         activeTrigger = null;
+        isPinned = false;
         return;
       }
       const current = popoverEl as AnchorablePopoverElement;
@@ -221,13 +225,16 @@
       return;
     }
     const isOpenOrOpening = el.matches(":popover-open") || activeTrigger !== null;
+    if (isOpenOrOpening && activeTrigger !== triggerEl && shouldPreventHoverClose()) {
+      return;
+    }
     clearCloseTimer();
     if (isOpenOrOpening && activeTrigger === triggerEl) {
       return;
     }
     clearOpenTimer();
     if (isOpenOrOpening) {
-      showForTrigger(triggerEl, nextTarget, false);
+      showForTrigger(triggerEl, nextTarget, false, false);
       return;
     }
     pendingTrigger = triggerEl;
@@ -237,7 +244,7 @@
         return;
       }
       pendingTrigger = null;
-      showForTrigger(triggerEl, nextTarget, false);
+      showForTrigger(triggerEl, nextTarget, false, false);
     }, PREVIEW_OPEN_DELAY_MS);
   }
 
@@ -251,13 +258,13 @@
     if (relatedTarget instanceof Node && popoverEl !== null && popoverEl.contains(relatedTarget)) {
       return;
     }
-    if (activeTrigger !== triggerEl) {
+    if (activeTrigger !== triggerEl || shouldPreventHoverClose()) {
       return;
     }
     clearCloseTimer();
     closeTimer = setTimeout(() => {
       closeTimer = null;
-      if (activeTrigger === triggerEl) {
+      if (activeTrigger === triggerEl && !shouldPreventHoverClose()) {
         close(false);
       }
     }, PREVIEW_CLOSE_DELAY_MS);
@@ -276,6 +283,13 @@
     clearCloseTimer();
     const wasOpen = el.matches(":popover-open");
     if (wasOpen && activeTrigger === triggerEl) {
+      if (!isPinned) {
+        isPinned = true;
+        if (isKeyboard) {
+          focusFirstAction(el);
+        }
+        return;
+      }
       if (isKeyboard && !el.contains(document.activeElement)) {
         focusFirstAction(el);
         return;
@@ -284,11 +298,16 @@
       return;
     }
     if (!wasOpen && dismissedTrigger === triggerEl) {
+      const wasPinnedBeforeDismiss = dismissedWasPinned;
       clearDismissedTrigger();
+      if (wasPinnedBeforeDismiss) {
+        return;
+      }
+      showForTrigger(triggerEl, nextTarget, isKeyboard, true);
       return;
     }
     clearDismissedTrigger();
-    showForTrigger(triggerEl, nextTarget, true);
+    showForTrigger(triggerEl, nextTarget, true, true);
   }
 
   function handlePopoverPointerEnter(event: PointerEvent): void {
@@ -302,13 +321,13 @@
       return;
     }
     const currentTrigger = activeTrigger;
-    if (currentTrigger === null) {
+    if (currentTrigger === null || shouldPreventHoverClose()) {
       return;
     }
     clearCloseTimer();
     closeTimer = setTimeout(() => {
       closeTimer = null;
-      if (activeTrigger === currentTrigger) {
+      if (activeTrigger === currentTrigger && !shouldPreventHoverClose()) {
         close(false);
       }
     }, PREVIEW_CLOSE_DELAY_MS);
@@ -317,39 +336,33 @@
   function handleBeforeToggle(event: ToggleEvent): void {
     if (event.newState === "closed" && !switching) {
       clearCloseTimer();
+      const wasPinned = isPinned;
+      isPinned = false;
       if (activeTrigger !== null) {
         const closedTrigger = activeTrigger;
         setTriggerExpanded(closedTrigger, false);
         activeTrigger = null;
         clearDismissedTrigger();
         dismissedTrigger = closedTrigger;
+        dismissedWasPinned = wasPinned;
         dismissedTimer = setTimeout(() => {
           dismissedTimer = null;
           dismissedTrigger = null;
+          dismissedWasPinned = false;
         }, 0);
       }
     }
   }
 
   function handlePopoverFocusOut(event: FocusEvent): void {
-    if (popoverEl === null || !popoverEl.matches(":popover-open")) {
+    if (popoverEl === null || !popoverEl.matches(":popover-open") || shouldPreventHoverClose()) {
       return;
     }
     const related = event.relatedTarget;
-    if (related instanceof Node && (popoverEl.contains(related) || related === activeTrigger)) {
+    if (related === null) {
       return;
     }
-    if (related === null) {
-      queueMicrotask(() => {
-        if (
-          popoverEl !== null &&
-          popoverEl.matches(":popover-open") &&
-          !popoverEl.contains(document.activeElement) &&
-          document.activeElement !== activeTrigger
-        ) {
-          close(false);
-        }
-      });
+    if (related instanceof Node && (popoverEl.contains(related) || related === activeTrigger)) {
       return;
     }
     close(false);
@@ -405,60 +418,19 @@
   onpointerleave={handlePopoverPointerLeave}
   style:--pop-top={`${popTop}px`}
   style:--pop-left={`${popLeft}px`}
-  class="voice-refs-popover w-max max-w-[min(34rem,calc(100vw-1rem))] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-lg"
+  class="voice-refs-popover w-max max-w-[min(36rem,calc(100vw-1rem))] rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-lg"
 >
   {#if target !== null}
-    <ul class="flex flex-col gap-1">
-      {#each orderedVoices as voice, idx (`${target.lineKey}:${idx}:${voice.source_file}`)}
-        {const copyId = $derived(`voice-pop:${target.lineKey}:${idx}`)}
-        {const label = $derived(travelerLabel(voice.gender))}
-        {const pathParts = $derived(splitVoicePath(voice.source_file))}
-        <li
-          class="flex items-center justify-between gap-2 rounded-lg border border-border-subtle bg-surface-subtle/75 px-2 py-1"
-        >
-          <div class="flex min-w-0 flex-1 items-center gap-1.5">
-            {#if !hasTravelerLabels}
-              <Volume2 class="size-3 shrink-0 text-muted-foreground/80" aria-hidden="true" />
-            {/if}
-            {#if hasTravelerLabels}
-              {#if label !== null}
-                <span
-                  class={cn(
-                    "inline-flex shrink-0 items-center justify-center rounded border border-border bg-card px-1.5 py-px text-[10px] font-medium text-foreground",
-                    travelerBadgeMinWidth,
-                  )}
-                >
-                  {label}
-                </span>
-              {:else}
-                <span class={cn("inline-block shrink-0", travelerBadgeMinWidth)} aria-hidden="true"
-                ></span>
-              {/if}
-            {/if}
-            <code lang="en" class="min-w-0 flex-1 font-mono text-[11px] break-all select-all">
-              {#if pathParts.dir}<span class="text-muted-foreground">
-                  {pathParts.dir}
-                </span>{/if}<span class="font-medium text-foreground">{pathParts.filename}</span>
-            </code>
-          </div>
-          <button
-            type="button"
-            data-popover-action=""
-            onclick={() => onCopyPath(copyId, voice.source_file)}
-            aria-label={t.dialogue.voice.copyVoicePath}
-            title={copiedId === copyId
-              ? t.dialogue.voice.copiedVoicePath
-              : t.dialogue.voice.copyVoicePath}
-            class="inline-flex size-6 shrink-0 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
-            {#if copiedId === copyId}
-              <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-            {:else}
-              <Copy class="size-3" aria-hidden="true" />
-            {/if}
-          </button>
-        </li>
-      {/each}
-    </ul>
+    <VoiceRefsList
+      lineKey={target.lineKey}
+      voices={target.voices}
+      {voiceConfig}
+      {voiceAudio}
+      {voicePlayer}
+      {copiedId}
+      copyIdPrefix={`voice-pop:${target.lineKey}`}
+      {onCopyPath}
+      variant="popover"
+    />
   {/if}
 </div>

@@ -202,6 +202,7 @@
     type Locale,
   } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
+  import { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
 
   let {
     bundle,
@@ -214,6 +215,8 @@
     pool_window,
     redacted_page = null,
     error,
+    voice_config = null,
+    voice_audio = {},
   }: DialogueCollectionPageProps = $props();
 
   const collection = $derived(detail.collection);
@@ -357,10 +360,26 @@
   let scrollOpId = 0;
   let speakerToggleOpId = 0;
   let lastLandedKey: string | null = null;
+  let lastVoiceScopeKey: string | null = null;
   let destroyed = false;
+
+  const voicePlayer = new VoiceAudioController({
+    getVoiceConfig: () => voice_config,
+    getVoiceAudio: () => voice_audio,
+    getLocale: () => locale,
+  });
+
+  $effect(() => {
+    const scopeKey = `${channel}:${collectionId}:${activeView}:${queryState.page}:${queryState.node ?? ""}`;
+    if (lastVoiceScopeKey !== null && lastVoiceScopeKey !== scopeKey) {
+      voicePlayer.stop();
+    }
+    lastVoiceScopeKey = scopeKey;
+  });
 
   onDestroy(() => {
     destroyed = true;
+    voicePlayer.dispose();
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
@@ -2856,6 +2875,9 @@
                         }}
                         onOpenSpeakerMenu={openSpeakerMenu}
                         {voiceMenu}
+                        voiceConfig={voice_config}
+                        voiceAudio={voice_audio}
+                        {voicePlayer}
                         onJumpToNode={(convKey, nodeId) => {
                           void scrollToLine(convKey, nodeId, {
                             highlight: true,
@@ -2892,6 +2914,9 @@
                               void toggleVoiceCueSelection(cueKey, "inline-popover", domKey);
                             }
                           : undefined}
+                        voiceConfig={voice_config}
+                        voiceAudio={voice_audio}
+                        {voicePlayer}
                         onCopyText={(id, value) => void copyText(id, value)}
                       />
                     {/if}
@@ -2944,6 +2969,9 @@
                           }}
                           onOpenSpeakerMenu={openSpeakerMenu}
                           {voiceMenu}
+                          voiceConfig={voice_config}
+                          voiceAudio={voice_audio}
+                          {voicePlayer}
                           onJumpToNode={(convKey, nodeId) => {
                             void scrollToLine(convKey, nodeId, {
                               highlight: true,
@@ -2992,6 +3020,9 @@
                             void toggleVoiceCueSelection(cueKey, "inline-popover", domKey);
                           }
                         : undefined}
+                      voiceConfig={voice_config}
+                      voiceAudio={voice_audio}
+                      {voicePlayer}
                       onCopyText={(id, value) => void copyText(id, value)}
                     />
                   {/if}
@@ -3039,6 +3070,9 @@
                     }}
                     onOpenSpeakerMenu={openSpeakerMenu}
                     {voiceMenu}
+                    voiceConfig={voice_config}
+                    voiceAudio={voice_audio}
+                    {voicePlayer}
                     onJumpToNode={(convKey, nodeId) => {
                       void scrollToLine(convKey, nodeId, {
                         highlight: true,
@@ -3070,6 +3104,9 @@
                           void toggleVoiceCueSelection(cueKey, "inline-popover", domKey);
                         }
                       : undefined}
+                    voiceConfig={voice_config}
+                    voiceAudio={voice_audio}
+                    {voicePlayer}
                     onCopyText={(id, value) => void copyText(id, value)}
                   />
                 {/if}
@@ -3282,6 +3319,9 @@
                           : (redacted_page?.total_talks ?? visiblePoolRedactedTalks.length),
                       ),
                     })}
+                    voiceConfig={voice_config}
+                    voiceAudio={voice_audio}
+                    {voicePlayer}
                     onCopyText={(id, value) => void copyText(id, value)}
                   />
                 </section>
@@ -3575,6 +3615,9 @@
                     }}
                     onOpenSpeakerMenu={openSpeakerMenu}
                     {voiceMenu}
+                    voiceConfig={voice_config}
+                    voiceAudio={voice_audio}
+                    {voicePlayer}
                     onJumpToNode={(convKey, nodeId) => {
                       void scrollToLine(convKey, nodeId, {
                         highlight: true,
@@ -3656,5 +3699,8 @@
     bind:this={voicePopover}
     {copiedId}
     onCopyPath={(id, value) => void copyText(id, value)}
+    voiceConfig={voice_config}
+    voiceAudio={voice_audio}
+    {voicePlayer}
   />
 </AppShell>

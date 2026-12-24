@@ -34,6 +34,7 @@
   import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
+  import { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
 
   let {
     bundle,
@@ -43,6 +44,8 @@
     locale,
     secondary_locale,
     data,
+    voice_config = null,
+    voice_audio = {},
   }: DialogueConversationPageProps = $props();
 
   let showTechIds = $state(false);
@@ -52,10 +55,18 @@
   let speakerPopover = $state<SpeakerActionPopover | null>(null);
   let voicePopover = $state<VoiceRefsPopover | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastVoiceScopeKey: string | null = null;
   let destroyed = false;
+
+  const voicePlayer = new VoiceAudioController({
+    getVoiceConfig: () => voice_config,
+    getVoiceAudio: () => voice_audio,
+    getLocale: () => locale,
+  });
 
   onDestroy(() => {
     destroyed = true;
+    voicePlayer.dispose();
     if (copyTimer !== null) {
       clearTimeout(copyTimer);
       copyTimer = null;
@@ -68,6 +79,13 @@
   const secondaryLang = $derived(secondary_locale === "CHS" ? "zh-Hans" : "en");
   const counterpartLocale = $derived<Locale>(locale === "CHS" ? "EN" : "CHS");
   const conv = $derived(data.conversation);
+  $effect(() => {
+    const scopeKey = `${channel}:${conv.conversation_key}`;
+    if (lastVoiceScopeKey !== null && lastVoiceScopeKey !== scopeKey) {
+      voicePlayer.stop();
+    }
+    lastVoiceScopeKey = scopeKey;
+  });
   const firstNodeId = $derived(conv.lines?.[0]?.dialog_node_id ?? null);
   const isPool = $derived(
     data.collection_kind === "talk_type" ||
@@ -387,6 +405,9 @@
       }}
       onOpenSpeakerMenu={openSpeakerMenu}
       {voiceMenu}
+      voiceConfig={voice_config}
+      voiceAudio={voice_audio}
+      {voicePlayer}
       onJumpToNode={(_convKey, nodeId) => {
         void jumpToNode(nodeId);
       }}
@@ -411,5 +432,8 @@
     bind:this={voicePopover}
     {copiedId}
     onCopyPath={(id, value) => void copyText(id, value)}
+    voiceConfig={voice_config}
+    voiceAudio={voice_audio}
+    {voicePlayer}
   />
 </AppShell>

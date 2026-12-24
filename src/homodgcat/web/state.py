@@ -18,6 +18,7 @@ from homodgcat.web.cache import QueryCache
 from homodgcat.web.models import ArchiveStats, BundleInfo, PatchSummary, VersionOption
 from homodgcat.web.settings import WebSettings
 from homodgcat.web.typegen import sync_typescript_types
+from homodgcat.web.voice import VoiceManager, VoiceSnapshot
 
 RUNTIME_STATE_KEY = "web_runtime"
 
@@ -32,6 +33,7 @@ class WebRuntime:
         "patch_summaries",
         "searcher",
         "versions",
+        "voice",
     )
 
     def __init__(
@@ -45,6 +47,7 @@ class WebRuntime:
         dev_mode: bool = False,
         asset_url: str = "/static/",
         favicon_ico: bytes | None = None,
+        voice: VoiceManager | None = None,
     ) -> None:
         self.searcher = searcher
         self.cache = cache
@@ -60,6 +63,19 @@ class WebRuntime:
         self.patch_summaries = patch_summaries
         self.asset_url = asset_url
         self.favicon_ico = favicon_ico
+        self.voice = voice
+
+    def voice_snapshot(self) -> VoiceSnapshot | None:
+        return self.voice.snapshot() if self.voice is not None else None
+
+    @property
+    def voice_enabled(self) -> bool:
+        return self.voice_snapshot() is not None
+
+    @property
+    def voice_revision(self) -> str | None:
+        snap = self.voice_snapshot()
+        return snap.revision if snap is not None else None
 
     def patch_summary(self, channel: Channel) -> PatchSummary:
         if channel in self.patch_summaries:
@@ -133,6 +149,15 @@ def _open_runtime(settings: WebSettings) -> WebRuntime:
             )
             for ch in active_channels
         }
+        voice: VoiceManager | None = None
+        if settings.voice_dir is not None:
+            voice = VoiceManager.from_local_dir(settings.voice_dir)
+        elif settings.voice_url is not None:
+            voice = VoiceManager.for_remote_url(
+                settings.voice_url,
+                refresh_seconds=settings.voice_refresh_seconds,
+            )
+            voice.refresh_once()
     except Exception:
         searcher.close()
         raise
@@ -149,6 +174,7 @@ def _open_runtime(settings: WebSettings) -> WebRuntime:
         dev_mode=settings.dev_mode,
         asset_url=settings.asset_url,
         favicon_ico=_load_favicon_ico(settings),
+        voice=voice,
     )
 
 
@@ -177,7 +203,13 @@ def build_runtime_lifespan(
             if not base_version.endswith(suffix):
                 loader.__dict__["version_id"] = f"{base_version}{suffix}"
         try:
-            yield
+            async with anyio.create_task_group() as task_group:
+                if runtime.voice is not None and runtime.voice.should_poll:
+                    task_group.start_soon(runtime.voice.run_refresh_loop)
+                try:
+                    yield
+                finally:
+                    task_group.cancel_scope.cancel()
         finally:
             app.state.pop(RUNTIME_STATE_KEY, None)
             with anyio.CancelScope(shield=True):

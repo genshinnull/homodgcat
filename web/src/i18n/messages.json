@@ -2298,6 +2298,94 @@
       "travelerLumine": {
         "en": "Lumine",
         "zh-Hans": "选荧"
+      },
+      "playingVoicePopover": {
+        "en": "Playing voice audio (click to view controls)",
+        "zh-Hans": "正在播放语音（点击查看控制）"
+      },
+      "pausedVoicePopover": {
+        "en": "Voice audio paused (click to view controls)",
+        "zh-Hans": "语音已暂停（点击查看控制）"
+      },
+      "languageGroupLabel": {
+        "en": "Voice audio language",
+        "zh-Hans": "语音语言"
+      },
+      "languageUnavailable": {
+        "en": "{language} audio unavailable for this line",
+        "zh-Hans": "该台词暂无{language}"
+      },
+      "playAudio": {
+        "en": "Play voice audio",
+        "zh-Hans": "播放语音"
+      },
+      "pauseAudio": {
+        "en": "Pause voice audio",
+        "zh-Hans": "暂停语音"
+      },
+      "loadingAudio": {
+        "en": "Loading voice audio",
+        "zh-Hans": "正在加载语音"
+      },
+      "audioUnavailable": {
+        "en": "Audio unavailable in selected language",
+        "zh-Hans": "当前语言暂无该语音"
+      },
+      "playError": {
+        "en": "Failed to load audio. Click Play to retry.",
+        "zh-Hans": "音频加载失败，请点击播放重试。"
+      },
+      "seekLabel": {
+        "en": "Seek voice audio",
+        "zh-Hans": "拖动语音进度"
+      },
+      "downloadAudio": {
+        "en": "Download voice audio",
+        "zh-Hans": "下载语音"
+      },
+      "downloadingAudio": {
+        "en": "Downloading voice audio",
+        "zh-Hans": "正在下载语音"
+      },
+      "downloadError": {
+        "en": "Download failed. Click to retry.",
+        "zh-Hans": "下载失败，请点击重试。"
+      },
+      "languages": {
+        "zh-cn": {
+          "en": "中文",
+          "zh-Hans": "中文"
+        },
+        "en-us": {
+          "en": "EN",
+          "zh-Hans": "EN"
+        },
+        "ja-jp": {
+          "en": "日本語",
+          "zh-Hans": "日本語"
+        },
+        "ko-kr": {
+          "en": "한국어",
+          "zh-Hans": "한국어"
+        }
+      },
+      "languageNames": {
+        "zh-cn": {
+          "en": "Chinese voice",
+          "zh-Hans": "中文配音"
+        },
+        "en-us": {
+          "en": "English voice",
+          "zh-Hans": "英语配音"
+        },
+        "ja-jp": {
+          "en": "Japanese voice",
+          "zh-Hans": "日语配音"
+        },
+        "ko-kr": {
+          "en": "Korean voice",
+          "zh-Hans": "韩语配音"
+        }
       }
     },
     "redacted": {

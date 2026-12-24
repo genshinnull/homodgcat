@@ -606,10 +606,10 @@ def _build_fixture_bundle(tmp_path: Path) -> Path:
     conn.executemany(
         "INSERT INTO dialogue_voice_refs VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
-            (0, 50001, 0, r"VO_EQ\VO_pingmo\vo_EQ258_1_pingmo_01.wem", 0, 0, 1),
-            (0, 50002, 0, r"VO_EQ\VO_hero\vo_EQ258_2_hero_01.wem", 2, 0, 1),
-            (0, 50002, 1, r"VO_EQ\VO_heroine\vo_EQ258_2_heroine_01.wem", 1, 0, 1),
-            (0, 50004, 0, r"VO_EQ\VO_pingmo\vo_EQ259_1_pingmo_01.wem", 0, 0, 1),
+            (0, 50001, 0, "VO_EQ/VO_pingmo/vo_EQ258_1_pingmo_01", 0, 0, 1),
+            (0, 50002, 0, "VO_EQ/VO_hero/vo_EQ258_2_hero_01", 2, 0, 1),
+            (0, 50002, 1, "VO_EQ/VO_heroine/vo_EQ258_2_heroine_01", 1, 0, 1),
+            (0, 50004, 0, "VO_EQ/VO_pingmo/vo_EQ259_1_pingmo_01", 0, 0, 1),
         ],
     )
     conn.executemany(
@@ -622,7 +622,7 @@ def _build_fixture_bundle(tmp_path: Path) -> Path:
                 HERO_MERGED_VOICE_DIR,
                 HERO_MERGED_VOICE_TOKEN,
                 1,
-                r"VO_EQ\VO_hero\vo_EQ258_2_hero_01.wem",
+                "VO_EQ/VO_hero/vo_EQ258_2_hero_01",
             ),
             (
                 "BETA",
@@ -631,7 +631,7 @@ def _build_fixture_bundle(tmp_path: Path) -> Path:
                 "VO_pingmo",
                 "pingmo",
                 1,
-                r"VO_EQ\VO_pingmo\vo_EQ258_1_pingmo_01.wem",
+                "VO_EQ/VO_pingmo/vo_EQ258_1_pingmo_01",
             ),
             (
                 "BETA",
@@ -640,7 +640,7 @@ def _build_fixture_bundle(tmp_path: Path) -> Path:
                 "VO_pingmo",
                 "pingmo",
                 1,
-                r"VO_EQ\VO_pingmo\vo_EQ259_1_pingmo_01.wem",
+                "VO_EQ/VO_pingmo/vo_EQ259_1_pingmo_01",
             ),
         ],
     )
@@ -699,44 +699,44 @@ def _build_test_app(bundle_dir: Path, tmp_path: Path) -> Litestar:
 def test_extract_node_voice_cues_merges_hero_heroine_pairs_only() -> None:
     paired = extract_node_voice_cues(
         [
-            r"VO_EQ\VO_heroine\vo_EQ1_heroine_01.wem",
-            r"VO_EQ\VO_hero\vo_EQ1_hero_01.wem",
-            r"VO_EQ\VO_paimon\vo_EQ1_paimon_01.wem",
+            "VO_EQ/VO_heroine/vo_EQ1_heroine_01",
+            "VO_EQ/VO_hero/vo_EQ1_hero_01",
+            "VO_EQ/VO_paimon/vo_EQ1_paimon_01",
         ]
     )
     assert paired == {
-        (HERO_MERGED_VOICE_DIR, HERO_MERGED_VOICE_TOKEN): r"VO_EQ\VO_hero\vo_EQ1_hero_01.wem",
-        ("VO_paimon", "paimon"): r"VO_EQ\VO_paimon\vo_EQ1_paimon_01.wem",
+        (HERO_MERGED_VOICE_DIR, HERO_MERGED_VOICE_TOKEN): "VO_EQ/VO_hero/vo_EQ1_hero_01",
+        ("VO_paimon", "paimon"): "VO_EQ/VO_paimon/vo_EQ1_paimon_01",
     }
 
-    solo_hero = extract_node_voice_cues([r"VO_EQ\VO_hero\vo_EQ1_hero_01.wem"])
-    assert solo_hero == {("VO_hero", "hero"): r"VO_EQ\VO_hero\vo_EQ1_hero_01.wem"}
+    solo_hero = extract_node_voice_cues(["VO_EQ/VO_hero/vo_EQ1_hero_01"])
+    assert solo_hero == {("VO_hero", "hero"): "VO_EQ/VO_hero/vo_EQ1_hero_01"}
 
-    solo_heroine = extract_node_voice_cues([r"VO_EQ\VO_heroine\vo_EQ1_heroine_01.wem"])
-    assert solo_heroine == {("VO_heroine", "heroine"): r"VO_EQ\VO_heroine\vo_EQ1_heroine_01.wem"}
+    solo_heroine = extract_node_voice_cues(["VO_EQ/VO_heroine/vo_EQ1_heroine_01"])
+    assert solo_heroine == {("VO_heroine", "heroine"): "VO_EQ/VO_heroine/vo_EQ1_heroine_01"}
 
     cs_paired = extract_node_voice_cues(
         [
-            r"VO_AQ\VO_CS\vo_AQ1_heroine_modal_01.wem",
-            r"VO_AQ\VO_CS\vo_AQ1_hero_modal_01.wem",
+            "VO_AQ/VO_CS/vo_AQ1_heroine_modal_01",
+            "VO_AQ/VO_CS/vo_AQ1_hero_modal_01",
         ]
     )
     assert cs_paired == {
-        ("VO_CS", HERO_MERGED_VOICE_TOKEN): r"VO_AQ\VO_CS\vo_AQ1_hero_modal_01.wem",
+        ("VO_CS", HERO_MERGED_VOICE_TOKEN): "VO_AQ/VO_CS/vo_AQ1_hero_modal_01",
     }
 
     npc_paired = extract_node_voice_cues(
         [
-            r"VO_WQ\VO_NPC\vo_WQ1_hero_01.wem",
-            r"VO_WQ\VO_NPC\vo_WQ1_heroine_01.wem",
+            "VO_WQ/VO_NPC/vo_WQ1_hero_01",
+            "VO_WQ/VO_NPC/vo_WQ1_heroine_01",
         ]
     )
     assert npc_paired == {
-        ("VO_NPC", HERO_MERGED_VOICE_TOKEN): r"VO_WQ\VO_NPC\vo_WQ1_hero_01.wem",
+        ("VO_NPC", HERO_MERGED_VOICE_TOKEN): "VO_WQ/VO_NPC/vo_WQ1_hero_01",
     }
 
-    solo_cs_hero = extract_node_voice_cues([r"VO_AQ\VO_CS\vo_AQ1_hero_modal_01.wem"])
-    assert solo_cs_hero == {("VO_CS", "hero"): r"VO_AQ\VO_CS\vo_AQ1_hero_modal_01.wem"}
+    solo_cs_hero = extract_node_voice_cues(["VO_AQ/VO_CS/vo_AQ1_hero_modal_01"])
+    assert solo_cs_hero == {("VO_CS", "hero"): "VO_AQ/VO_CS/vo_AQ1_hero_modal_01"}
 
 
 def test_query_series_siblings_and_redacted_voice_leaderboard(tmp_path: Path) -> None:
@@ -833,14 +833,14 @@ def test_query_series_siblings_and_redacted_voice_leaderboard(tmp_path: Path) ->
                 voice_token="pingmo",
                 voiced_line_count=2,
                 collection_count=2,
-                sample_file=r"VO_EQ\VO_pingmo\vo_EQ258_1_pingmo_01.wem",
+                sample_file="VO_EQ/VO_pingmo/vo_EQ258_1_pingmo_01",
             ),
             ChangelogRedactedVoiceCue(
                 voice_dir=HERO_MERGED_VOICE_DIR,
                 voice_token=HERO_MERGED_VOICE_TOKEN,
                 voiced_line_count=1,
                 collection_count=1,
-                sample_file=r"VO_EQ\VO_hero\vo_EQ258_2_hero_01.wem",
+                sample_file="VO_EQ/VO_hero/vo_EQ258_2_hero_01",
             ),
         ]
         assert (
@@ -879,13 +879,13 @@ def test_query_series_siblings_and_redacted_voice_leaderboard(tmp_path: Path) ->
                 voice_dir=HERO_MERGED_VOICE_DIR,
                 voice_token=HERO_MERGED_VOICE_TOKEN,
                 voiced_line_count=1,
-                sample_file=r"VO_EQ\VO_hero\vo_EQ258_2_hero_01.wem",
+                sample_file="VO_EQ/VO_hero/vo_EQ258_2_hero_01",
             ),
             RedactedVoiceCueView(
                 voice_dir="VO_pingmo",
                 voice_token="pingmo",
                 voiced_line_count=1,
-                sample_file=r"VO_EQ\VO_pingmo\vo_EQ258_1_pingmo_01.wem",
+                sample_file="VO_EQ/VO_pingmo/vo_EQ258_1_pingmo_01",
             ),
         ]
 
