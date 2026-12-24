@@ -13,9 +13,11 @@
   import Undo2 from "@lucide/svelte/icons/undo-2";
   import User from "@lucide/svelte/icons/user";
   import Volume2 from "@lucide/svelte/icons/volume-2";
+  import VolumeOff from "@lucide/svelte/icons/volume-off";
 
   import type { SpeakerMenuTarget } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import SpeakerHeader from "@/components/dialogue/SpeakerHeader.svelte";
+  import VoiceLangSwitcher from "@/components/dialogue/VoiceLangSwitcher.svelte";
   import VoiceRefsList from "@/components/dialogue/VoiceRefsList.svelte";
   import type { VoiceMenuController } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
@@ -44,7 +46,7 @@
   import { formatDialogueSpeaker } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
   import type { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
-  import type { VoiceAudioMap } from "@/lib/voice-audio.ts";
+  import { getAvailableLanguagesForRefs, type VoiceAudioMap } from "@/lib/voice-audio.ts";
 
   interface Props {
     channel: Channel;
@@ -231,15 +233,29 @@
 {#snippet renderVoiceButton(line: DialogueLineView, key: string)}
   {const voices = $derived(orderVoiceRefs(line.voices))}
   {#if !showTechIds && voices.length > 0 && voiceMenu !== undefined}
+    {const audioEnabled = $derived(voiceConfig !== null && voiceConfig !== undefined)}
+    {const lineHasAudio = $derived(
+      audioEnabled && getAvailableLanguagesForRefs(voiceConfig, voiceAudio, voices).length > 0,
+    )}
     {const isLinePlaying = $derived(voicePlayer?.isLinePlayingOrLoading(key) ?? false)}
     {const isLinePaused = $derived(voicePlayer?.isLinePaused(key) ?? false)}
     {const isLineActive = $derived(isLinePlaying || isLinePaused)}
+    {const buttonLabel = $derived(
+      isLinePlaying
+        ? t.dialogue.voice.playingVoicePopover
+        : isLinePaused
+          ? t.dialogue.voice.pausedVoicePopover
+          : audioEnabled && !lineHasAudio
+            ? t.dialogue.voice.audioUnavailablePopover
+            : t.dialogue.voice.openVoicePopover,
+    )}
     <button
       type="button"
       aria-haspopup="dialog"
       aria-expanded="false"
       data-voice-playing={isLinePlaying ? "true" : undefined}
       data-voice-active={isLineActive ? "true" : undefined}
+      data-voice-playable={audioEnabled ? (lineHasAudio ? "true" : "false") : undefined}
       onpointerenter={(event) => {
         if (event.pointerType === "mouse") {
           voiceMenu.preview(event.currentTarget, {
@@ -273,29 +289,31 @@
           },
           event.detail === 0,
         )}
-      aria-label={isLinePlaying
-        ? t.dialogue.voice.playingVoicePopover
-        : isLinePaused
-          ? t.dialogue.voice.pausedVoicePopover
-          : t.dialogue.voice.openVoicePopover}
-      title={isLinePlaying
-        ? t.dialogue.voice.playingVoicePopover
-        : isLinePaused
-          ? t.dialogue.voice.pausedVoicePopover
-          : undefined}
+      aria-label={buttonLabel}
+      title={isLinePlaying || isLinePaused || (audioEnabled && !lineHasAudio)
+        ? buttonLabel
+        : undefined}
       class={cn(
         "inline-flex size-6 shrink-0 items-center justify-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
         isLinePlaying
           ? "border border-primary/50 bg-accent text-primary shadow-xs"
           : isLinePaused
             ? "border border-border bg-accent/60 text-accent-foreground"
-            : "text-muted-foreground/65 hover:bg-muted hover:text-foreground",
+            : audioEnabled
+              ? lineHasAudio
+                ? "border border-border-subtle bg-card text-foreground/80 hover:border-primary/50 hover:bg-accent hover:text-primary"
+                : "text-muted-foreground/35 hover:bg-muted hover:text-muted-foreground"
+              : "text-muted-foreground/65 hover:bg-muted hover:text-foreground",
       )}
     >
-      <Volume2
-        class={cn("size-3.5", isLinePlaying ? "motion-safe:animate-pulse" : "")}
-        aria-hidden="true"
-      />
+      {#if audioEnabled && !lineHasAudio}
+        <VolumeOff class="size-3.5" aria-hidden="true" />
+      {:else}
+        <Volume2
+          class={cn("size-3.5", isLinePlaying ? "motion-safe:animate-pulse" : "")}
+          aria-hidden="true"
+        />
+      {/if}
     </button>
   {/if}
 {/snippet}
@@ -350,6 +368,12 @@
 {#snippet renderTechFooterStrip(line: DialogueLineView)}
   {const voices = $derived(orderVoiceRefs(line.voices))}
   {const key = $derived(lineKey(line.dialog_node_id))}
+  {const hasLineAudio = $derived(
+    voiceConfig !== null &&
+      voiceConfig !== undefined &&
+      voicePlayer !== undefined &&
+      getAvailableLanguagesForRefs(voiceConfig, voiceAudio, voices).length > 0,
+  )}
   {const copyLineId = $derived(`line:${conversation.conversation_key}:${line.dialog_node_id}`)}
   {const copyLinkId = $derived(`link:${conversation.conversation_key}:${line.dialog_node_id}`)}
   <div class="mt-1.5 flex flex-col gap-1.5 border-t border-border-subtle/70 pt-1.5">
@@ -368,8 +392,13 @@
           {line.text_key}
         </code>
       </div>
-      <div class="flex shrink-0 items-center gap-1">
-        {@render renderActionButtons(line, copyLineId, copyLinkId)}
+      <div class="flex shrink-0 items-center gap-1.5">
+        {#if hasLineAudio && voiceConfig !== null && voicePlayer !== undefined}
+          <VoiceLangSwitcher lineKey={key} {voices} {voiceConfig} {voiceAudio} {voicePlayer} />
+        {/if}
+        <div class="flex shrink-0 items-center gap-1">
+          {@render renderActionButtons(line, copyLineId, copyLinkId)}
+        </div>
       </div>
     </div>
 
@@ -383,6 +412,7 @@
         {copiedId}
         copyIdPrefix={`voice:${conversation.conversation_key}:${line.dialog_node_id}`}
         onCopyPath={onCopyLine}
+        hideLanguageSwitcher={true}
         variant="inline"
       />
     {/if}
@@ -751,6 +781,7 @@
             {const isHovered = $derived(
               hasSecondary && !isPinned && hoveredRowIdx === line.seq_idx,
             )}
+            {const isVoicePlaying = $derived(voicePlayer?.isLinePlayingOrLoading(key) ?? false)}
             {const hasVoiceButton = $derived(
               !group.isChoice &&
                 !showTechIds &&
@@ -767,6 +798,7 @@
               data-node-id={String(line.dialog_node_id)}
               data-bilingual-row={hasSecondary ? line.seq_idx : undefined}
               data-pinned={isPinned ? "true" : undefined}
+              data-voice-playing={isVoicePlaying ? "true" : undefined}
               class={cn(
                 "group/line relative scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] rounded-lg border-l-2 px-2.5 py-1.5 transition-colors outline-none",
                 changesMode && changeKind === "modified"
@@ -777,19 +809,21 @@
                       ? "border-l-primary bg-accent/55"
                       : isPinned
                         ? "border-l-primary bg-accent/50"
-                        : isSpotlight
-                          ? "border-l-[var(--spot-color)] bg-surface-subtle"
-                          : group.isPairedExit
-                            ? isHovered
-                              ? "border-l-border bg-accent/25"
-                              : "border-l-border bg-surface-subtle/80"
-                            : group.isChoice
+                        : isVoicePlaying
+                          ? "border-l-primary/70 bg-accent/30"
+                          : isSpotlight
+                            ? "border-l-[var(--spot-color)] bg-surface-subtle"
+                            : group.isPairedExit
                               ? isHovered
-                                ? "border-l-primary/50 bg-accent/35"
-                                : "border-l-primary/40 bg-accent/25"
-                              : isHovered
-                                ? "border-l-transparent bg-accent/25"
-                                : "border-l-transparent hover:bg-surface-subtle/60",
+                                ? "border-l-border bg-accent/25"
+                                : "border-l-border bg-surface-subtle/80"
+                              : group.isChoice
+                                ? isHovered
+                                  ? "border-l-primary/50 bg-accent/35"
+                                  : "border-l-primary/40 bg-accent/25"
+                                : isHovered
+                                  ? "border-l-transparent bg-accent/25"
+                                  : "border-l-transparent hover:bg-surface-subtle/60",
                 isTarget ? "border-l-primary ring-2 ring-primary/60" : "",
               )}
               style:--spot-color={!changesMode && isSpotlight && spotColor && !isTarget

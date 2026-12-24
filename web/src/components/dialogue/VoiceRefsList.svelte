@@ -7,10 +7,12 @@
   import Pause from "@lucide/svelte/icons/pause";
   import Play from "@lucide/svelte/icons/play";
   import Volume2 from "@lucide/svelte/icons/volume-2";
+  import VolumeOff from "@lucide/svelte/icons/volume-off";
 
+  import VoiceLangSwitcher from "@/components/dialogue/VoiceLangSwitcher.svelte";
   import type { DialogueVoiceRefView, VoiceConfigView } from "@/generated/types";
   import { orderVoiceRefs, splitVoicePath } from "@/lib/dialogue-script.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
   import type { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
   import {
@@ -18,8 +20,6 @@
     formatVoiceTime,
     getAvailableLanguagesForRefs,
     getVoiceAudioRev,
-    getVoiceLanguageLabel,
-    getVoiceLanguageName,
     voiceTakeKey,
     type VoiceAudioMap,
   } from "@/lib/voice-audio.ts";
@@ -33,6 +33,8 @@
     copiedId: string | null;
     copyIdPrefix: string;
     onCopyPath: (id: string, path: string) => void;
+    onInteract?: () => void;
+    hideLanguageSwitcher?: boolean;
     variant?: "popover" | "inline";
   }
 
@@ -45,6 +47,8 @@
     copiedId,
     copyIdPrefix,
     onCopyPath,
+    onInteract,
+    hideLanguageSwitcher = false,
     variant = "popover",
   }: Props = $props();
 
@@ -55,16 +59,12 @@
     orderedVoices.some((voice) => voice.gender === 1 || voice.gender === 2),
   );
   const travelerBadgeMinWidth = $derived(uiLang === "zh-Hans" ? "min-w-9" : "min-w-13");
-  const configLanguages = $derived(voiceConfig?.languages ?? []);
+  const audioEnabled = $derived(voiceConfig !== null && voiceConfig !== undefined);
   const availableLineLangs = $derived(
     getAvailableLanguagesForRefs(voiceConfig, voiceAudio, orderedVoices),
   );
-  const availableLineLangSet = $derived(new Set(availableLineLangs));
   const hasAudio = $derived(
-    voiceConfig !== null &&
-      voiceConfig !== undefined &&
-      voicePlayer !== undefined &&
-      availableLineLangs.length > 0,
+    audioEnabled && voicePlayer !== undefined && availableLineLangs.length > 0,
   );
   const effectiveLang = $derived(
     hasAudio && voicePlayer !== undefined
@@ -84,6 +84,7 @@
   }
 
   function handleSeekInput(event: Event): void {
+    onInteract?.();
     const input = event.currentTarget as HTMLInputElement;
     const nextTime = Number.parseFloat(input.value);
     if (Number.isFinite(nextTime)) {
@@ -93,38 +94,21 @@
 </script>
 
 <div class="flex flex-col gap-1.5">
-  {#if hasAudio && configLanguages.length > 0}
+  {#if hasAudio && !hideLanguageSwitcher && voiceConfig !== null && voicePlayer !== undefined}
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <div
-        role="group"
-        aria-label={t.dialogue.voice.languageGroupLabel}
-        class="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-surface-subtle p-0.5"
-      >
-        {#each configLanguages as lang (lang)}
-          {const isAvailable = $derived(availableLineLangSet.has(lang))}
-          {const isSelected = $derived(effectiveLang === lang)}
-          {const shortLabel = $derived(getVoiceLanguageLabel(lang, t.dialogue.voice))}
-          {const fullName = $derived(getVoiceLanguageName(lang, t.dialogue.voice))}
-          <button
-            type="button"
-            disabled={!isAvailable}
-            aria-pressed={isSelected}
-            title={isAvailable
-              ? fullName
-              : formatMessage(t.dialogue.voice.languageUnavailable, { language: fullName })}
-            onclick={() => voicePlayer?.selectLanguage(lang, lineKey)}
-            class={cn(
-              "inline-flex h-5 items-center rounded px-1.5 text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-40",
-              isSelected
-                ? "bg-primary font-semibold text-primary-foreground"
-                : "text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
-          >
-            {shortLabel}
-          </button>
-        {/each}
-      </div>
+      <VoiceLangSwitcher
+        {lineKey}
+        voices={orderedVoices}
+        {voiceConfig}
+        {voiceAudio}
+        {voicePlayer}
+        {onInteract}
+      />
     </div>
+  {:else if isPopover && audioEnabled && !hasAudio}
+    <p class="px-0.5 text-[11px] text-muted-foreground">
+      {t.dialogue.voice.lineAudioUnavailable}
+    </p>
   {/if}
 
   <ul class="flex flex-col gap-1">
@@ -199,6 +183,7 @@
                 data-popover-action={isPopover && takeHasAudio ? "" : undefined}
                 disabled={!takeHasAudio}
                 onclick={() => {
+                  onInteract?.();
                   if (takeHasAudio && effectiveLang !== null) {
                     voicePlayer?.togglePlay(
                       { lineKey, takeKey, sourceFile: voice.source_file },
@@ -211,11 +196,13 @@
                 class={cn(
                   "inline-flex shrink-0 items-center justify-center rounded-md border transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-40",
                   isPopover ? "size-6" : "size-5",
-                  isTakePlaying || isTakeLoading
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : isTakeError
-                      ? "border-destructive/50 bg-card text-destructive hover:bg-muted"
-                      : "border-border-subtle bg-card text-foreground hover:border-primary/50 hover:bg-accent hover:text-primary",
+                  !takeHasAudio
+                    ? "border-border-subtle bg-card text-muted-foreground"
+                    : isTakePlaying || isTakeLoading
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : isTakeError
+                        ? "border-destructive/50 bg-card text-destructive hover:bg-muted"
+                        : "border-primary/35 bg-primary/10 text-primary hover:border-primary hover:bg-primary hover:text-primary-foreground",
                 )}
               >
                 {#if isTakeLoading}
@@ -228,8 +215,12 @@
                   <Play class="size-3" aria-hidden="true" />
                 {/if}
               </button>
-            {:else if !isPopover || !hasTravelerLabels}
-              <Volume2 class="size-3 shrink-0 text-muted-foreground/80" aria-hidden="true" />
+            {:else if !isPopover}
+              {#if audioEnabled}
+                <VolumeOff class="size-3 shrink-0 text-muted-foreground/45" aria-hidden="true" />
+              {:else}
+                <Volume2 class="size-3 shrink-0 text-muted-foreground/80" aria-hidden="true" />
+              {/if}
             {/if}
 
             {#if hasTravelerLabels}
@@ -262,6 +253,7 @@
                 type="button"
                 disabled={downloadStatus === "loading"}
                 onclick={() => {
+                  onInteract?.();
                   if (effectiveLang !== null) {
                     void voicePlayer?.download(takeKey, voice.source_file, effectiveLang);
                   }
@@ -289,7 +281,10 @@
             <button
               type="button"
               data-popover-action={isPopover && !hasAudio ? "" : undefined}
-              onclick={() => onCopyPath(copyId, voice.source_file)}
+              onclick={() => {
+                onInteract?.();
+                onCopyPath(copyId, voice.source_file);
+              }}
               aria-label={t.dialogue.voice.copyVoicePath}
               title={copiedId === copyId
                 ? t.dialogue.voice.copiedVoicePath

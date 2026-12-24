@@ -2307,6 +2307,14 @@
         "en": "Voice audio paused (click to view controls)",
         "zh-Hans": "语音已暂停（点击查看控制）"
       },
+      "audioUnavailablePopover": {
+        "en": "View voice file references (audio unavailable)",
+        "zh-Hans": "查看配音文件引用（暂无音频）"
+      },
+      "lineAudioUnavailable": {
+        "en": "Audio unavailable",
+        "zh-Hans": "暂无音频"
+      },
       "languageGroupLabel": {
         "en": "Voice audio language",
         "zh-Hans": "语音语言"

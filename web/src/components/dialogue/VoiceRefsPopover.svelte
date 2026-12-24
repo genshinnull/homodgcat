@@ -310,6 +310,13 @@
     showForTrigger(triggerEl, nextTarget, true, true);
   }
 
+  function pinPopover(): void {
+    if (activeTrigger !== null) {
+      clearCloseTimer();
+      isPinned = true;
+    }
+  }
+
   function handlePopoverPointerEnter(event: PointerEvent): void {
     if (event.pointerType === "mouse") {
       clearCloseTimer();
@@ -414,6 +421,7 @@
   onbeforetoggle={handleBeforeToggle}
   onfocusout={handlePopoverFocusOut}
   onkeydown={handlePopoverKeydown}
+  onpointerdown={pinPopover}
   onpointerenter={handlePopoverPointerEnter}
   onpointerleave={handlePopoverPointerLeave}
   style:--pop-top={`${popTop}px`}
@@ -430,6 +438,7 @@
       {copiedId}
       copyIdPrefix={`voice-pop:${target.lineKey}`}
       {onCopyPath}
+      onInteract={pinPopover}
       variant="popover"
     />
   {/if}
