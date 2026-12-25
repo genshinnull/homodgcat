@@ -13,6 +13,7 @@ _CODEX_SPEAKER_TEXT_TYPES: frozenset[str] = frozenset({"SpeakerPlayer", "Speaker
 _INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
     {"BLACK_SCREEN", "SIMPLE_BLACK_SCREEN", "SPEECH_BUBBLE"}
 )
+_STORY_NARRATOR_PREFIX = "STORY_NARRATOR_TYPE_"
 
 
 def validate_source_fields(
@@ -540,6 +541,20 @@ def _validate_dialogue_sources(
         fk_checks.append(
             (schema_models.QUEST_CODEX_TABLE, "parentQuestId", quest_ids, None, 1, False)
         )
+    if schema_models.MAIN_QUEST_FMT_RELATE_TABLE in validator.loaded:
+        fk_checks.append(
+            (schema_models.MAIN_QUEST_FMT_RELATE_TABLE, "mainQuestID", quest_ids, None, 1, False)
+        )
+        fk_checks.append(
+            (
+                schema_models.MAIN_QUEST_FMT_RELATE_TABLE,
+                "preMainQuestIds",
+                quest_ids,
+                None,
+                1,
+                True,
+            )
+        )
     if schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE in validator.loaded:
         if activity_ids:
             fk_checks.append(
@@ -736,6 +751,30 @@ def _validate_dialogue_sources(
                 min_rate=0.02,
                 min_matches=1,
             )
+        if "group.audioDialogID" in ia_fields:
+            ia_bs_rows = [row for row in ia_action_rows if row.get(ia_type_key) == "BLACK_SCREEN"]
+            audio_key = ia_fields["group.audioDialogID"]
+            if any(audio_key in row for row in ia_action_rows if row.get(ia_type_key) == "DIALOG"):
+                validator.errors.append(
+                    f"{schema_models.BINOUTPUT_INTERACTION_GROUP}.group.audioDialogID "
+                    f"({audio_key!r}): unexpectedly present on DIALOG actions"
+                )
+            _, audio_hits, audio_rate = helpers.int_hit_stats(
+                ia_bs_rows, audio_key, known_dialog_ids, strict_int=True
+            )
+            if audio_hits < 1 or audio_rate < 0.02:
+                talk_ids_ge100 = {
+                    tid for tid in validator.ids(schema_models.TALK_EXCEL_TABLE) if tid >= 100
+                }
+                validator.fk(
+                    schema_models.BINOUTPUT_INTERACTION_GROUP,
+                    "group.audioDialogID",
+                    talk_ids_ge100,
+                    rows=ia_bs_rows,
+                    divisor=100,
+                    min_rate=0.50,
+                    min_matches=1,
+                )
         if "group.dialogIDList" in ia_fields:
             ia_select_rows = [
                 row for row in ia_action_rows if row.get(ia_type_key) == "DIALOG_SELECT"
@@ -749,6 +788,105 @@ def _validate_dialogue_sources(
                 min_matches=1,
                 is_list=True,
             )
+            if (
+                "group.grpIDList" in ia_fields
+                and "groupId" in ia_fields
+                and "groupId.grpId" in ia_fields
+            ):
+                grp_id_rows = validator.nested(schema_models.BINOUTPUT_INTERACTION_GROUP, "groupId")
+                ia_grp_ids = helpers.collect_int_ids(
+                    grp_id_rows, ia_fields["groupId.grpId"], positive_only=True
+                )
+                if ia_grp_ids:
+                    validator.fk(
+                        schema_models.BINOUTPUT_INTERACTION_GROUP,
+                        "group.grpIDList",
+                        ia_grp_ids,
+                        rows=ia_select_rows,
+                        min_rate=0.50,
+                        min_matches=1,
+                        is_list=True,
+                    )
+        if "group.cutsceneIndex" in ia_fields and validator.cache.has_binoutput_group(
+            schema_models.BINOUTPUT_CUTSCENE_GROUP
+        ):
+            cutscene_stems = {
+                int(stem)
+                for path in validator.cache.binoutput_group_files(
+                    schema_models.BINOUTPUT_CUTSCENE_GROUP
+                )
+                if is_ascii_int(stem := path.rsplit("/", 1)[-1].removesuffix(".json"))
+            }
+            if cutscene_stems:
+                ia_cs_rows = [row for row in ia_action_rows if row.get(ia_type_key) == "CUTSCENE"]
+                validator.fk(
+                    schema_models.BINOUTPUT_INTERACTION_GROUP,
+                    "group.cutsceneIndex",
+                    cutscene_stems,
+                    rows=ia_cs_rows,
+                    min_rate=0.50,
+                    min_matches=1,
+                )
+
+    if schema_models.BINOUTPUT_STORY_GROUP in validator.loaded:
+        story_fields = validator.mapping.get_fields(schema_models.BINOUTPUT_STORY_GROUP)
+        story_mq_rows = validator.nested(schema_models.BINOUTPUT_STORY_GROUP, "mainQuestContainer")
+        validator.fk(
+            schema_models.BINOUTPUT_STORY_GROUP,
+            "mainQuestContainer.mainQuestId",
+            quest_ids,
+            rows=story_mq_rows,
+            min_rate=0.90,
+        )
+        if "graphContainer.graphs.items.payload" in story_fields:
+            story_gc_rows = validator.nested(schema_models.BINOUTPUT_STORY_GROUP, "graphContainer")
+            story_graph_rows = validator.nested(
+                schema_models.BINOUTPUT_STORY_GROUP, "graphContainer.graphs", story_gc_rows
+            )
+            story_item_rows = validator.nested(
+                schema_models.BINOUTPUT_STORY_GROUP,
+                "graphContainer.graphs.items",
+                story_graph_rows,
+            )
+            raw_items_key = story_fields["graphContainer.graphs.items"]
+            raw_payload_key = story_fields["graphContainer.graphs.items.payload"]
+            all_story_items = list(story_item_rows)
+            item_stack = list(story_item_rows)
+            while item_stack:
+                cur_item = item_stack.pop()
+                if helpers.is_strict_dict_list(nested_items := cur_item.get(raw_items_key)):
+                    all_story_items.extend(nested_items)
+                    item_stack.extend(nested_items)
+            narr_payload_rows = [
+                val
+                for item in all_story_items
+                if isinstance(val := item.get(raw_payload_key), dict)
+                and (
+                    "priority" in val
+                    or any(
+                        isinstance(vv, str) and vv.startswith(_STORY_NARRATOR_PREFIX)
+                        for vv in val.values()
+                    )
+                )
+            ]
+            if "graphContainer.graphs.items.payload.narratorTalkId" in story_fields:
+                fg_ids = validator.cache.free_group_talk_ids()
+                if fg_ids and narr_payload_rows:
+                    validator.fk(
+                        schema_models.BINOUTPUT_STORY_GROUP,
+                        "graphContainer.graphs.items.payload.narratorTalkId",
+                        fg_ids,
+                        rows=narr_payload_rows,
+                        min_rate=0.50,
+                        min_matches=1,
+                    )
+            if "graphContainer.graphs.items.payload.narratorType" in story_fields:
+                validator.prefix(
+                    schema_models.BINOUTPUT_STORY_GROUP,
+                    "graphContainer.graphs.items.payload.narratorType",
+                    _STORY_NARRATOR_PREFIX,
+                    rows=narr_payload_rows,
+                )
 
     if schema_models.BINOUTPUT_CUTSCENE_GROUP in validator.loaded:
         cutscene_normal_rows = validator.nested(schema_models.BINOUTPUT_CUTSCENE_GROUP, "normal")
@@ -779,6 +917,23 @@ def _validate_dialogue_sources(
 
     if "npcId" in talk_excel_fields:
         validator.fk(schema_models.TALK_EXCEL_TABLE, "npcId", npc_ids, is_list=True)
+    if "nextTalks" in talk_excel_fields:
+        talk_excel_ids = validator.ids(schema_models.TALK_EXCEL_TABLE)
+        validator.fk(
+            schema_models.TALK_EXCEL_TABLE,
+            "nextTalks",
+            talk_excel_ids,
+            min_rate=0.50,
+            is_list=True,
+        )
+    if (perf_cfg_key := talk_excel_fields.get("performCfg")) is not None and not any(
+        isinstance(val := row.get(perf_cfg_key), str) and "Dialogue/" in val
+        for row in validator.loaded[schema_models.TALK_EXCEL_TABLE]
+    ):
+        validator.errors.append(
+            f"{schema_models.TALK_EXCEL_TABLE}.performCfg -> {perf_cfg_key!r}: "
+            "no 'Dialogue/' values found"
+        )
     if "beginCond.type" in talk_excel_fields and "beginCond" in talk_excel_fields:
         talk_bc_rows = validator.nested(schema_models.TALK_EXCEL_TABLE, "beginCond")
         bc_type_key = talk_excel_fields["beginCond.type"]
@@ -874,6 +1029,12 @@ def _validate_dialogue_sources(
         )
     for source_path, field_name, prefix, rows in prefix_checks:
         validator.prefix(source_path, field_name, prefix, rows=rows)
+    validator.prefix(
+        schema_models.MAIN_QUEST_TABLE,
+        "showType",
+        "QUEST_HIDDEN",
+        optional=True,
+    )
     validator.prefix(
         schema_models.BINOUTPUT_QUEST_GROUP,
         "subQuests.showType",

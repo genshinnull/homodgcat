@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 
 import type {
   CollectionSpeakerBreakdown,
+  ConversationView,
   DialogueChangelogEntry,
   DialogueLineView,
   QuestCollectionContent,
   SubquestView,
+  SubtitleView,
 } from "@/generated/types";
 import {
   assignSpeakerColors,
@@ -25,6 +27,7 @@ import {
   groupChangelogEntries,
   groupConversationLines,
   hasConversationMetaStrip,
+  interleaveSubquestContent,
   matchesSpeakerQuery,
   mergeEntrySpeakerChips,
   NEUTRAL_MINIMAP_BAND_COLOR,
@@ -1581,5 +1584,192 @@ describe("dialogue-script", () => {
     expect(resolvePoolSpeakerChangelogFilter(0, 2)).toBe("modified");
     expect(resolvePoolSpeakerChangelogFilter(6, 6)).toBe("all");
     expect(resolvePoolSpeakerChangelogFilter(0, 0)).toBe("all");
+  });
+
+  it("interleaves subquest cutscene subtitles chronologically for opening, mid-step, filtered, and end-of-step slots", () => {
+    const makeConv = (collectionId: string, talkId: number, seqIdx?: number): ConversationView => ({
+      conversation_key: `${collectionId}/talk:${talkId}:${talkId}01:0`,
+      collection_id: collectionId,
+      source_kind: "talk",
+      ...(seqIdx !== undefined ? { seq_idx: seqIdx } : {}),
+      lines: [
+        makeLine({
+          conversation_key: `${collectionId}/talk:${talkId}:${talkId}01:0`,
+          collection_id: collectionId,
+          dialog_node_id: talkId * 100 + 1,
+          speaker_name: "派蒙",
+        }),
+      ],
+    });
+    const makeSub = (
+      cutsceneId: number,
+      textKey: string,
+      afterConvSeqIdx?: number | null,
+      overrides: Partial<SubtitleView> = {},
+    ): SubtitleView => ({
+      cutscene_id: cutsceneId,
+      text_key: textKey,
+      text: textKey,
+      ...(afterConvSeqIdx !== undefined ? { after_conv_seq_idx: afterConvSeqIdx } : {}),
+      ...overrides,
+    });
+    const timelineKeys = (
+      convs: readonly ConversationView[],
+      subs: readonly SubtitleView[],
+    ): string[] => interleaveSubquestContent(convs, subs).map((item) => item.key);
+
+    expect(interleaveSubquestContent([], [])).toEqual([]);
+
+    const openingConvs = [makeConv("quest:7017", 701714, 14), makeConv("quest:7017", 701715, 15)];
+    const openingSubs = [
+      makeSub(70171401, "CS_70171401_01", -1),
+      makeSub(70171401, "CS_70171401_02", -1),
+    ];
+    expect(timelineKeys(openingConvs, openingSubs)).toEqual([
+      "sub:70171401:CS_70171401_01",
+      "sub:70171401:CS_70171401_02",
+      "conv:quest:7017/talk:701714:70171401:0",
+      "conv:quest:7017/talk:701715:70171501:0",
+    ]);
+
+    const endConvs = [makeConv("quest:6020", 602008, 8), makeConv("quest:6020", 602009, 9)];
+    const endSubs = [
+      makeSub(602009, "CS_602009_01", null),
+      makeSub(602009, "CS_602009_02", undefined),
+    ];
+    expect(timelineKeys(endConvs, endSubs)).toEqual([
+      "conv:quest:6020/talk:602008:60200801:0",
+      "conv:quest:6020/talk:602009:60200901:0",
+      "sub:602009:CS_602009_01",
+      "sub:602009:CS_602009_02",
+    ]);
+
+    const omittedZeroConvs = [makeConv("quest:1", 101), makeConv("quest:1", 102, 1)];
+    expect(timelineKeys(omittedZeroConvs, [makeSub(1001, "CS_AFTER_0", 0)])).toEqual([
+      "conv:quest:1/talk:101:10101:0",
+      "sub:1001:CS_AFTER_0",
+      "conv:quest:1/talk:102:10201:0",
+    ]);
+
+    const multiSlotConvs = [
+      makeConv("quest:7017", 1, 2),
+      makeConv("quest:7017", 2, 3),
+      makeConv("quest:7017", 3, 4),
+    ];
+    const multiSlotSubs = [
+      makeSub(10, "OPEN_A", -1),
+      makeSub(11, "OPEN_B", -1),
+      makeSub(20, "AFTER_2_LINE_1", 2),
+      makeSub(20, "AFTER_2_LINE_2", 2),
+      makeSub(21, "AFTER_2_SECOND_CS", 2),
+      makeSub(30, "AFTER_3", 3),
+      makeSub(40, "END_NULL", null),
+      makeSub(41, "END_UNDEF"),
+    ];
+    expect(timelineKeys(multiSlotConvs, multiSlotSubs)).toEqual([
+      "sub:10:OPEN_A",
+      "sub:11:OPEN_B",
+      "conv:quest:7017/talk:1:101:0",
+      "sub:20:AFTER_2_LINE_1",
+      "sub:20:AFTER_2_LINE_2",
+      "sub:21:AFTER_2_SECOND_CS",
+      "conv:quest:7017/talk:2:201:0",
+      "sub:30:AFTER_3",
+      "conv:quest:7017/talk:3:301:0",
+      "sub:40:END_NULL",
+      "sub:41:END_UNDEF",
+    ]);
+
+    const filteredMidConvs = [makeConv("quest:7017", 1, 2), makeConv("quest:7017", 4, 6)];
+    const filteredMidSubs = [
+      makeSub(31, "AFTER_5_FILTERED", 5),
+      makeSub(30, "AFTER_3_FILTERED_A", 3),
+      makeSub(30, "AFTER_3_FILTERED_B", 3),
+      makeSub(40, "END_AFTER_ALL", null),
+    ];
+    expect(timelineKeys(filteredMidConvs, filteredMidSubs)).toEqual([
+      "conv:quest:7017/talk:1:101:0",
+      "sub:30:AFTER_3_FILTERED_A",
+      "sub:30:AFTER_3_FILTERED_B",
+      "sub:31:AFTER_5_FILTERED",
+      "conv:quest:7017/talk:4:401:0",
+      "sub:40:END_AFTER_ALL",
+    ]);
+
+    const filteredEarlyConvs = [makeConv("quest:7017", 3, 5), makeConv("quest:7017", 4, 6)];
+    const filteredEarlySubs = [
+      makeSub(22, "AFTER_2_NO_EARLIER", 2),
+      makeSub(10, "OPENING", -1),
+      makeSub(40, "END", null),
+    ];
+    expect(timelineKeys(filteredEarlyConvs, filteredEarlySubs)).toEqual([
+      "sub:10:OPENING",
+      "sub:22:AFTER_2_NO_EARLIER",
+      "conv:quest:7017/talk:3:301:0",
+      "conv:quest:7017/talk:4:401:0",
+      "sub:40:END",
+    ]);
+
+    expect(
+      timelineKeys(
+        [],
+        [makeSub(40, "END", null), makeSub(30, "MID_3", 3), makeSub(10, "OPEN", -1)],
+      ),
+    ).toEqual(["sub:10:OPEN", "sub:30:MID_3", "sub:40:END"]);
+
+    expect(timelineKeys(openingConvs, [])).toEqual([
+      "conv:quest:7017/talk:701714:70171401:0",
+      "conv:quest:7017/talk:701715:70171501:0",
+    ]);
+
+    const questWithMidCutscene: QuestCollectionContent = {
+      content_kind: "quest",
+      locale: "CHS",
+      collection_id: "quest:7017",
+      quest_id: 7017,
+      subquests: [
+        {
+          subquest_id: 701713,
+          quest_id: 7017,
+          sub_order: 13,
+          desc: "见证仪式",
+          step_desc: "",
+          conversations: [],
+          subtitles: [],
+        },
+        {
+          subquest_id: 701714,
+          quest_id: 7017,
+          sub_order: 14,
+          desc: "见证仪式",
+          step_desc: "",
+          conversations: openingConvs,
+          subtitles: [
+            makeSub(70171401, "CS_OPEN", -1, { change: { kind: "added" } }),
+            makeSub(70171402, "CS_MID", 14),
+            makeSub(70171403, "CS_END", null),
+          ],
+        },
+      ],
+    };
+    const flat = flattenBoundedScript(questWithMidCutscene);
+    expect(flat.steps).toHaveLength(1);
+    expect(flat.steps[0]!.subquestIds).toEqual([701713, 701714]);
+    expect(flat.lines.map((line) => line.globalIndex)).toEqual([0, 1]);
+    expect(flat.outline[0]?.subtitleCount).toBe(3);
+    expect(flat.changedSubtitles).toEqual([
+      { domId: "subtitle-70171401-CS_OPEN", subquestId: 701714, changeKind: "added" },
+    ]);
+    const stepTimeline = interleaveSubquestContent(
+      flat.steps[0]!.conversations,
+      flat.steps[0]!.subtitles,
+    );
+    expect(stepTimeline.map((item) => item.key)).toEqual([
+      "sub:70171401:CS_OPEN",
+      "conv:quest:7017/talk:701714:70171401:0",
+      "sub:70171402:CS_MID",
+      "conv:quest:7017/talk:701715:70171501:0",
+      "sub:70171403:CS_END",
+    ]);
   });
 });

@@ -1065,6 +1065,7 @@ def write_dialogue_tables(
                     qs.seq_idx,
                     qs.doc_id_chs,
                     qs.doc_id_en,
+                    qs.after_conv_seq_idx,
                 )
                 for channel in ordered_channels
                 for qs in sorted(

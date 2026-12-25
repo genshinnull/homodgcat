@@ -34,6 +34,7 @@ _BINOUTPUT_GROUP_DIRS: dict[str, tuple[str, int]] = {
     schema_models.BINOUTPUT_QUEST_GROUP: ("BinOutput/Quest", 2),
     schema_models.BINOUTPUT_CODEX_QUEST_GROUP: ("BinOutput/CodexQuest", 2),
     schema_models.BINOUTPUT_CUTSCENE_GROUP: ("BinOutput/Cutscene", 2),
+    schema_models.BINOUTPUT_STORY_GROUP: ("BinOutput/Story", 2),
     schema_models.BINOUTPUT_ACTIVITY_GROUP: ("BinOutput/Talk/ActivityGroup", 3),
     schema_models.BINOUTPUT_GADGET_GROUP: ("BinOutput/Talk/GadgetGroup", 3),
     schema_models.BINOUTPUT_STORYBOARD_GROUP: ("BinOutput/Talk/StoryboardGroup", 3),
@@ -265,6 +266,26 @@ def is_active_binoutput_doc(
             action.get(type_key) == "DIALOG" and is_strict_int(action.get(dialog_key))
             for grp in groups
             for action in grp
+        )
+    if source_group == schema_models.BINOUTPUT_STORY_GROUP:
+        mq_cont_key = field_map.get("mainQuestContainer")
+        mq_id_key = field_map.get("mainQuestContainer.mainQuestId")
+        gc_key = field_map.get("graphContainer")
+        graphs_key = field_map.get("graphContainer.graphs")
+        items_key = field_map.get("graphContainer.graphs.items")
+        if not mq_cont_key or not mq_id_key or not gc_key or not graphs_key or not items_key:
+            return False
+        mq_cont = doc.get(mq_cont_key)
+        gc_val = doc.get(gc_key)
+        if not isinstance(mq_cont, dict) or not isinstance(gc_val, dict):
+            return False
+        if not is_strict_int(mq_id := mq_cont.get(mq_id_key)) or mq_id <= 0:
+            return False
+        graphs = gc_val.get(graphs_key)
+        if not is_strict_dict_list(graphs) or not graphs:
+            return False
+        return any(
+            is_strict_dict_list(items := graph.get(items_key)) and bool(items) for graph in graphs
         )
     if source_group == schema_models.BINOUTPUT_VOICE_ITEMS_GROUP:
         trig_key = field_map.get("gameTrigger")
@@ -559,6 +580,7 @@ class SnapshotDataCache:
         self._binoutput_files: dict[str, tuple[str, ...]] = {}
         self._binoutput_docs: dict[tuple[str, int | None], list[tuple[str, dict[str, object]]]] = {}
         self._storyboard_stems: set[int] | None = None
+        self._free_group_talk_ids: set[int] | None = None
         self._source_profiles: dict[int, tuple[Sequence[Mapping[str, object]], SourceProfile]] = {}
 
     def textmap_keys_and_lengths(
@@ -730,6 +752,17 @@ class SnapshotDataCache:
                 if is_ascii_int(stem := Path(path).stem)
             }
         return self._storyboard_stems
+
+    def free_group_talk_ids(self) -> set[int]:
+        if self._free_group_talk_ids is None:
+            self._free_group_talk_ids = {
+                tid
+                for path in self.binoutput_group_files(schema_models.BINOUTPUT_TALK_GROUP)
+                if path.startswith("BinOutput/Talk/FreeGroup/")
+                and is_ascii_int(stem := Path(path).stem)
+                and (tid := int(stem)) >= 1000
+            }
+        return self._free_group_talk_ids
 
     def npc_other_talk_ids(self, talk_id_key: str) -> set[int]:
         other_paths = [

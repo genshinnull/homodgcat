@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from homodgcat.core.types import QUEST_FAMILIES, is_ascii_int
@@ -279,9 +279,16 @@ def _find_interaction_group_and_type(doc: dict[str, object]) -> tuple[str, str] 
 _INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
     {"BLACK_SCREEN", "SIMPLE_BLACK_SCREEN", "SPEECH_BUBBLE"}
 )
+_STORY_NARRATOR_PREFIX = "STORY_NARRATOR_TYPE_"
 
 
-def _resolve_interaction_schema(env: ResolverEnv, *, dialog_node_ids: set[int]) -> None:
+def _resolve_interaction_schema(
+    env: ResolverEnv,
+    *,
+    dialog_node_ids: set[int],
+    talk_excel_ids: set[int],
+    cutscene_stems: set[int],
+) -> None:
     raw_docs = [
         doc
         for _, doc in env.cache.binoutput_group_docs(
@@ -298,6 +305,52 @@ def _resolve_interaction_schema(env: ResolverEnv, *, dialog_node_ids: set[int]) 
     dom_pair = min(clusters, key=lambda pair: (-len(clusters[pair]), pair))
     ia_scope = env.scope(schema_models.BINOUTPUT_INTERACTION_GROUP, clusters[dom_pair])
     raw_group = ia_scope.resolve("group", [dom_pair[0]], "InterAction group action lists")
+    grp_ids: set[int] = set()
+    gid_scored: list[tuple[str, float, list[str], list[dict[str, object]]]] = []
+    for key in ia_scope.profile.keys_of_kind("dict_list"):
+        per_doc_lists = [
+            val for doc in ia_scope.rows if helpers.is_strict_dict_list(val := doc.get(key)) and val
+        ]
+        if not per_doc_lists:
+            continue
+        flat_rows = [row for lst in per_doc_lists for row in lst]
+        gid_prof = env.cache.source_profile(flat_rows)
+        int_keys = gid_prof.keys_of_kind("int")
+        if len(int_keys) < 2:
+            continue
+        fk_targets: list[str] = []
+        for k1 in int_keys:
+            vals1 = helpers.collect_int_ids(flat_rows, k1, positive_only=True)
+            if not vals1:
+                continue
+            if not any(
+                k2 != k1
+                and helpers.int_hit_stats(flat_rows, k2, vals1, strict_int=True)[1] > 0
+                and helpers.int_hit_stats(flat_rows, k2, vals1, strict_int=True)[2] >= 0.80
+                for k2 in int_keys
+            ):
+                continue
+            pos_cov = sum(
+                1 for row in flat_rows if helpers.is_strict_int(v := row.get(k1)) and v > 0
+            ) / len(flat_rows)
+            uniq_rate = sum(
+                1
+                for lst in per_doc_lists
+                if len({v for row in lst if helpers.is_strict_int(v := row.get(k1))}) == len(lst)
+            ) / len(per_doc_lists)
+            if pos_cov >= 0.98 and uniq_rate >= 0.98:
+                fk_targets.append(k1)
+        if fk_targets:
+            gid_scored.append((key, float(len(per_doc_lists)), fk_targets, flat_rows))
+    if gid_scored:
+        gid_scored.sort(key=lambda item: (-item[1], item[0]))
+        gid_cands = dominant_leader([(k, cnt) for k, cnt, _, _ in gid_scored], 2)
+        raw_gid_cont = ia_scope.resolve("groupId", gid_cands, "InterAction groupId list")
+        matched_gid = next(item for item in gid_scored if item[0] == raw_gid_cont)
+        gid_scope = ia_scope.nested(raw_gid_cont, precomputed={raw_gid_cont: matched_gid[3]})
+        raw_grp_id = gid_scope.resolve("groupId.grpId", matched_gid[2], "InterAction groupId.grpId")
+        grp_ids = helpers.collect_int_ids(gid_scope.rows, raw_grp_id, positive_only=True)
+
     action_scope = ia_scope.nested(raw_group)
     type_cands = [
         key
@@ -338,6 +391,8 @@ def _resolve_interaction_schema(env: ResolverEnv, *, dialog_node_ids: set[int]) 
         )
         id_cands = dominant_leader(uniq_scored, 2)
     raw_dialog_id = action_scope.resolve("group.dialogID", id_cands, "InterAction DIALOG dialogID")
+    raw_dialog_other: str | None = None
+    raw_dialog_list: str | None = None
     if dialog_node_ids:
         other_rows = [
             row for row in action_scope.rows if row.get(raw_type) in _INTERACTION_OTHER_DIALOG_TYPES
@@ -363,10 +418,57 @@ def _resolve_interaction_schema(env: ResolverEnv, *, dialog_node_ids: set[int]) 
                 and (other_leader := dominant_leader(other_scored, 2))
                 and other_leader != [raw_dialog_id]
             ):
-                action_scope.resolve(
+                raw_dialog_other = action_scope.resolve(
                     "group.dialogIDOther",
                     [key for key in other_leader if key != raw_dialog_id],
                     "InterAction BLACK_SCREEN dialogID",
+                )
+        bs_rows = [row for row in action_scope.rows if row.get(raw_type) == "BLACK_SCREEN"]
+        if bs_rows:
+            dlg_keys = {key for row in dialog_rows for key in row}
+            bs_exclude = {raw_dialog_id, *dlg_keys}
+            if raw_dialog_other is not None:
+                bs_exclude.add(raw_dialog_other)
+            bs_scope = action_scope.with_rows(bs_rows)
+            audio_scored = sorted(
+                (
+                    (key, float(stats[1]))
+                    for key in bs_scope.profile.keys_of_kind("int")
+                    if key not in bs_exclude
+                    and action_scope.profile.matches_kind(key, "int")
+                    and (
+                        stats := helpers.int_hit_stats(
+                            bs_rows, key, dialog_node_ids, strict_int=True
+                        )
+                    )[1]
+                    > 0
+                    and stats[2] >= 0.02
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
+            talk_ids_ge100 = {tid for tid in talk_excel_ids if tid >= 100}
+            if not audio_scored and talk_ids_ge100:
+                audio_scored = sorted(
+                    (
+                        (key, float(stats[1]))
+                        for key in bs_scope.profile.keys_of_kind("int")
+                        if key not in bs_exclude
+                        and action_scope.profile.matches_kind(key, "int")
+                        and (
+                            stats := helpers.int_hit_stats(
+                                bs_rows, key, talk_ids_ge100, divisor=100, strict_int=True
+                            )
+                        )[1]
+                        > 0
+                        and stats[2] >= 0.50
+                    ),
+                    key=lambda item: (-item[1], item[0]),
+                )
+            if audio_scored:
+                action_scope.resolve(
+                    "group.audioDialogID",
+                    dominant_leader(audio_scored, 2),
+                    "InterAction BLACK_SCREEN audioDialogID",
                 )
         select_rows = [row for row in action_scope.rows if row.get(raw_type) == "DIALOG_SELECT"]
         if select_rows:
@@ -382,14 +484,237 @@ def _resolve_interaction_schema(env: ResolverEnv, *, dialog_node_ids: set[int]) 
                 key=lambda item: (-item[1], item[0]),
             )
             if select_scored:
-                action_scope.resolve(
+                raw_dialog_list = action_scope.resolve(
                     "group.dialogIDList",
                     dominant_leader(select_scored, 2),
                     "InterAction DIALOG_SELECT dialogIDList",
                 )
+            if grp_ids:
+                grp_list_scored = sorted(
+                    (
+                        (key, float(stats[1]))
+                        for key in select_scope.profile.keys_of_kind("int_list")
+                        if key != raw_dialog_list
+                        and action_scope.profile.matches_kind(key, "int_list")
+                        and (
+                            stats := helpers.int_list_fk_stats(
+                                select_rows, key, grp_ids, strict_int_list=True
+                            )
+                        )[1]
+                        > 0
+                        and stats[2] >= 0.80
+                    ),
+                    key=lambda item: (-item[1], item[0]),
+                )
+                if grp_list_scored:
+                    action_scope.resolve(
+                        "group.grpIDList",
+                        dominant_leader(grp_list_scored, 2),
+                        "InterAction DIALOG_SELECT grpIDList",
+                    )
+    if cutscene_stems:
+        cs_rows = [row for row in action_scope.rows if row.get(raw_type) == "CUTSCENE"]
+        if cs_rows:
+            cs_scope = action_scope.with_rows(cs_rows)
+            cs_scored = sorted(
+                (
+                    (key, float(stats[1]))
+                    for key in cs_scope.profile.keys_of_kind("int")
+                    if action_scope.profile.matches_kind(key, "int")
+                    and (
+                        stats := helpers.int_hit_stats(
+                            cs_rows, key, cutscene_stems, strict_int=True
+                        )
+                    )[1]
+                    > 0
+                    and stats[2] >= 0.50
+                ),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if cs_scored:
+                action_scope.resolve(
+                    "group.cutsceneIndex",
+                    dominant_leader(cs_scored, 2),
+                    "InterAction CUTSCENE cutsceneIndex",
+                )
     env.sources_out[schema_models.BINOUTPUT_INTERACTION_GROUP] = schema_models.SourceFieldMapping(
         fields=dict(ia_scope.resolved)
     )
+
+
+def _resolve_story_schema(
+    env: ResolverEnv,
+    *,
+    quest_ids: set[int],
+    free_group_talk_ids: set[int],
+) -> None:
+    try:
+        raw_docs = [
+            doc for _, doc in env.cache.binoutput_group_docs(schema_models.BINOUTPUT_STORY_GROUP)
+        ]
+    except schema_models.SchemaError:
+        return
+    if not raw_docs or not quest_ids:
+        return
+
+    mq_totals: dict[tuple[str, str], int] = {}
+    mq_hits: dict[tuple[str, str], int] = {}
+    for doc in raw_docs:
+        for key, val in doc.items():
+            if not isinstance(val, dict):
+                continue
+            for sub_key, sub_val in val.items():
+                if helpers.is_strict_int(sub_val) and sub_val > 0:
+                    pair = (key, sub_key)
+                    mq_totals[pair] = mq_totals.get(pair, 0) + 1
+                    if sub_val in quest_ids:
+                        mq_hits[pair] = mq_hits.get(pair, 0) + 1
+    mq_cands = [
+        (pair, float(hits))
+        for pair, hits in mq_hits.items()
+        if hits > 0 and (hits / mq_totals[pair]) >= 0.90
+    ]
+    if not mq_cands:
+        return
+    mq_cands.sort(key=lambda item: (-item[1], item[0]))
+    mq_cont_key, mq_id_key = mq_cands[0][0]
+
+    mq_docs = [
+        doc
+        for doc in raw_docs
+        if isinstance(cont := doc.get(mq_cont_key), dict)
+        and helpers.is_strict_int(qid := cont.get(mq_id_key))
+        and qid > 0
+    ]
+    gc_hits: dict[tuple[str, str, str], int] = {}
+    for doc in mq_docs:
+        for gc_k, gc_v in doc.items():
+            if not isinstance(gc_v, dict):
+                continue
+            for g_k, g_v in gc_v.items():
+                if not helpers.is_strict_dict_list(g_v) or not g_v:
+                    continue
+                for graph in g_v:
+                    for i_k, i_v in graph.items():
+                        if (
+                            helpers.is_strict_dict_list(i_v)
+                            and i_v
+                            and any(helpers.is_strict_int(item.get("id")) for item in i_v)
+                        ):
+                            triple = (gc_k, g_k, i_k)
+                            gc_hits[triple] = gc_hits.get(triple, 0) + 1
+    if not gc_hits:
+        return
+    gc_key, graphs_key, items_key = min(gc_hits, key=lambda triple: (-gc_hits[triple], triple))
+
+    active_docs = [
+        doc
+        for doc in mq_docs
+        if isinstance(gc_v := doc.get(gc_key), dict)
+        and helpers.is_strict_dict_list(g_v := gc_v.get(graphs_key))
+        and any(helpers.is_strict_dict_list(it := g.get(items_key)) and bool(it) for g in g_v)
+    ]
+    if not active_docs:
+        return
+
+    story_scope = env.scope(schema_models.BINOUTPUT_STORY_GROUP, active_docs)
+    raw_mq_cont = story_scope.resolve("mainQuestContainer", [mq_cont_key], "Story mainQuest dict")
+    mq_scope = story_scope.nested(raw_mq_cont)
+    mq_scope.fk("mainQuestContainer.mainQuestId", quest_ids, min_rate=0.90)
+
+    raw_gc = story_scope.resolve("graphContainer", [gc_key], "Story graphContainer dict")
+    gc_scope = story_scope.nested(raw_gc)
+    raw_graphs = gc_scope.resolve("graphContainer.graphs", [graphs_key], "Story graphs dict_list")
+    graphs_scope = gc_scope.nested(raw_graphs)
+    raw_items = graphs_scope.resolve(
+        "graphContainer.graphs.items", [items_key], "Story graph items dict_list"
+    )
+    items_scope = graphs_scope.nested(raw_items)
+
+    all_items: list[Mapping[str, object]] = list(items_scope.rows)
+    stack = list(items_scope.rows)
+    while stack:
+        cur = stack.pop()
+        if helpers.is_strict_dict_list(nested := cur.get(raw_items)):
+            all_items.extend(nested)
+            stack.extend(nested)
+
+    payload_counts: dict[str, int] = {}
+    for item in all_items:
+        for key, val in item.items():
+            if not isinstance(val, dict):
+                continue
+            if "priority" in val or any(
+                isinstance(vv, str) and vv.startswith(_STORY_NARRATOR_PREFIX) for vv in val.values()
+            ):
+                payload_counts[key] = payload_counts.get(key, 0) + 1
+    if payload_counts:
+        payload_scored = sorted(
+            ((key, float(cnt)) for key, cnt in payload_counts.items()),
+            key=lambda item: (-item[1], item[0]),
+        )
+        payload_cands = [
+            key
+            for key in dominant_leader(payload_scored, 2)
+            if items_scope.profile.matches_kind(key, "dict")
+        ]
+        if payload_cands:
+            raw_payload = items_scope.resolve(
+                "graphContainer.graphs.items.payload",
+                payload_cands,
+                "Story node payload dict",
+            )
+            payload_scope = items_scope.nested(raw_payload)
+            all_payloads = [
+                val for item in all_items if isinstance(val := item.get(raw_payload), dict)
+            ]
+            narr_payloads = [
+                row
+                for row in all_payloads
+                if "priority" in row
+                or any(
+                    isinstance(vv, str) and vv.startswith(_STORY_NARRATOR_PREFIX)
+                    for vv in row.values()
+                )
+            ]
+            if narr_payloads:
+                narr_scope = payload_scope.with_rows(narr_payloads)
+                if free_group_talk_ids:
+                    tid_scored = sorted(
+                        (
+                            (key, float(stats[1]))
+                            for key in narr_scope.profile.keys_of_kind("int")
+                            if key != "priority"
+                            and payload_scope.profile.matches_kind(key, "int")
+                            and (
+                                stats := helpers.int_hit_stats(
+                                    narr_payloads, key, free_group_talk_ids, strict_int=True
+                                )
+                            )[1]
+                            > 0
+                            and stats[2] >= 0.50
+                        ),
+                        key=lambda item: (-item[1], item[0]),
+                    )
+                    if tid_scored:
+                        payload_scope.resolve(
+                            "graphContainer.graphs.items.payload.narratorTalkId",
+                            dominant_leader(tid_scored, 2),
+                            "Story narrator FreeGroup talkId",
+                        )
+                nt_cands = [
+                    key
+                    for key in narr_scope.str_prefix_cands(_STORY_NARRATOR_PREFIX)
+                    if payload_scope.profile.matches_kind(key, "str")
+                ]
+                if nt_cands:
+                    payload_scope.resolve(
+                        "graphContainer.graphs.items.payload.narratorType",
+                        nt_cands,
+                        "Story narratorType enum",
+                    )
+
+    env.finish(story_scope)
 
 
 def _resolve_voice_items_schema(env: ResolverEnv, *, voice_target_ids: set[int]) -> None:
@@ -729,7 +1054,17 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         quest_title_cands = quest_desc_cands = quest_high or quest_textmap
     quest_excel.resolve("titleTextMapHash", quest_title_cands, "shorter MainQuest TextMap hash")
     quest_excel.resolve("descTextMapHash", quest_desc_cands, "longer MainQuest TextMap hash")
-    _finish(quest_excel)
+    mq_show_scored = sorted(
+        (
+            (key, float(hits))
+            for key in quest_excel.profile.keys_of_kind("str")
+            if (hits := sum(1 for row in quest_excel.rows if row.get(key) == "QUEST_HIDDEN")) > 0
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if mq_show_cands := dominant_leader(mq_show_scored, 2):
+        quest_excel.resolve("showType", mq_show_cands, "MainQuest QUEST_HIDDEN showType")
+    _finish(quest_excel, ordered=False)
 
     if chapter_scope is not None:
         chapter_sub_cands = chapter_scope.fk_cands(
@@ -789,7 +1124,37 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
             codex_exclude.add(raw_codex_id_cands[0])
         codex_sort_cands = quest_codex_scope.pos_int_cands(exclude=codex_exclude)
         quest_codex_scope.resolve("sortOrder", codex_sort_cands, "QuestCodex sortOrder")
-        _finish(quest_codex_scope)
+        if disuse_cands := quest_codex_scope.profile.keys_of_kind("bool"):
+            quest_codex_scope.resolve("isDisuse", disuse_cands, "QuestCodex isDisuse bool")
+        _finish(quest_codex_scope, ordered=False)
+
+    if env.cache.has_excel_table(schema_models.MAIN_QUEST_FMT_RELATE_TABLE) and quest_ids:
+        fmt_scope = env.excel(schema_models.MAIN_QUEST_FMT_RELATE_TABLE)
+        fmt_fk_cands = fmt_scope.fk_cands(quest_ids, min_rate=0.90)
+        fmt_id_cands = [
+            key for key in fmt_scope.unique_id_cands() if key in set(fmt_fk_cands)
+        ] or fmt_fk_cands
+        fmt_scope.resolve("mainQuestID", fmt_id_cands, "MainQuestFmtQuestRelate mainQuestID")
+        pre_scored = sorted(
+            (
+                (
+                    key,
+                    float(
+                        helpers.int_list_fk_stats(
+                            fmt_scope.rows, key, quest_ids, strict_int_list=True
+                        )[1]
+                    ),
+                )
+                for key in fmt_scope.fk_cands(quest_ids, is_list=True)
+            ),
+            key=lambda item: (-item[1], item[0]),
+        )
+        fmt_scope.resolve(
+            "preMainQuestIds",
+            dominant_leader(pre_scored, 2),
+            "MainQuestFmtQuestRelate preMainQuestIds",
+        )
+        _finish(fmt_scope)
 
     if env.cache.has_excel_table(schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE) and activity_ids:
         activity_quest_scope = env.excel(schema_models.NEW_ACTIVITY_MAIN_QUEST_TABLE)
@@ -813,8 +1178,51 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         talk_excel_scope.rows, raw_talk_init_dialog, positive_only=True
     )
     talk_npc_cands = _dominant_npc_list_cands(talk_excel_scope, npc_ids)
-    if talk_npc_cands:
+    raw_talk_npc = (
         talk_excel_scope.resolve("npcId", talk_npc_cands, "TalkExcel npcId")
+        if talk_npc_cands
+        else None
+    )
+    talk_nt_exclude = {raw_talk_npc} if raw_talk_npc is not None else None
+    talk_nt_scored = sorted(
+        (
+            (
+                key,
+                float(
+                    helpers.int_list_fk_stats(
+                        talk_excel_scope.rows, key, talk_excel_ids, strict_int_list=True
+                    )[1]
+                ),
+            )
+            for key in talk_excel_scope.fk_cands(
+                talk_excel_ids, is_list=True, exclude=talk_nt_exclude, min_rate=0.50
+            )
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if talk_nt_scored:
+        talk_excel_scope.resolve(
+            "nextTalks", dominant_leader(talk_nt_scored, 2), "TalkExcel nextTalks"
+        )
+    talk_perf_scored = sorted(
+        (
+            (key, float(hits))
+            for key in talk_excel_scope.profile.keys_of_kind("str")
+            if (
+                hits := sum(
+                    1
+                    for row in talk_excel_scope.rows
+                    if isinstance(val := row.get(key), str) and "Dialogue/" in val
+                )
+            )
+            > 0
+        ),
+        key=lambda item: (-item[1], item[0]),
+    )
+    if talk_perf_scored:
+        talk_excel_scope.resolve(
+            "performCfg", dominant_leader(talk_perf_scored, 2), "TalkExcel performCfg"
+        )
     talk_bc_by_key: dict[str, list[dict[str, object]]] = {}
     for key in talk_excel_scope.profile.keys_of_kind("dict_list"):
         if not (cond_rows := helpers.extract_nested_rows(talk_excel_scope.rows, [key])):
@@ -1551,6 +1959,11 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         if env.cache.has_binoutput_group(schema_models.BINOUTPUT_CUTSCENE_GROUP)
         else []
     )
+    cutscene_stems = {
+        int(stem)
+        for path, _ in cutscene_raw_docs
+        if is_ascii_int(stem := path.rsplit("/", 1)[-1].removesuffix(".json"))
+    }
 
     if env.cache.has_binoutput_group(schema_models.BINOUTPUT_CODEX_QUEST_GROUP):
         codex_scope, codex_subquests_key = env.binoutput(schema_models.BINOUTPUT_CODEX_QUEST_GROUP)
@@ -1602,12 +2015,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
             codex_item_scope.resolve(
                 "subQuests.items.nextItemIdList", codex_next_list_cands, "Codex nextItemIdList"
             )
-        if cutscene_raw_docs:
-            cutscene_stems = {
-                int(stem)
-                for path, _ in cutscene_raw_docs
-                if is_ascii_int(stem := path.rsplit("/", 1)[-1].removesuffix(".json"))
-            }
+        if cutscene_stems:
             codex_cutscene_cands = codex_item_scope.fk_cands(
                 cutscene_stems,
                 exclude={raw_codex_item_id, raw_codex_next_item},
@@ -1806,6 +2214,15 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         _resolve_interaction_schema(
             env,
             dialog_node_ids=dialog_node_ids | talk_excel_init_dialogs,
+            talk_excel_ids=talk_excel_ids,
+            cutscene_stems=cutscene_stems,
+        )
+
+    if env.cache.has_binoutput_group(schema_models.BINOUTPUT_STORY_GROUP):
+        _resolve_story_schema(
+            env,
+            quest_ids=quest_ids,
+            free_group_talk_ids=env.cache.free_group_talk_ids(),
         )
 
     if env.cache.has_binoutput_group(schema_models.BINOUTPUT_VOICE_ITEMS_GROUP):

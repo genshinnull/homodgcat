@@ -163,6 +163,7 @@
     flattenBoundedScript,
     flattenRedactedScript,
     formatVoiceCueLabel,
+    interleaveSubquestContent,
     redactedTalkMatchesAnyVoiceCue,
     redactedTalkMatchesVoiceCue,
     resolveLineChangeKind,
@@ -2831,6 +2832,7 @@
                     </div>
                   {/if}
                 {:else if sqConvs.length > 0 || sqSubs.length > 0 || sqRedacted.length > 0}
+                  {const sqTimeline = $derived(interleaveSubquestContent(sqConvs, sqSubs))}
                   <section
                     id={`subquest-${step.subquestId}`}
                     tabindex="-1"
@@ -2857,42 +2859,42 @@
                       {/if}
                     </div>
 
-                    {#each sqConvs as conv (conv.conversation_key)}
-                      <PlayscriptConversation
-                        {channel}
-                        conversation={conv}
-                        {locale}
-                        {secondaryLocale}
-                        {showTechIds}
-                        changesMode={queryState.changes}
-                        {diffDisplayMode}
-                        selectedSpeakers={selectedSpeakerSet}
-                        {speakerColors}
-                        highlightedLineKey={effectiveHighlightedLineKey}
-                        {duplicateNodeIds}
-                        onOpenHistory={(target) => {
-                          historyTarget = target;
-                        }}
-                        onOpenSpeakerMenu={openSpeakerMenu}
-                        {voiceMenu}
-                        voiceConfig={voice_config}
-                        voiceAudio={voice_audio}
-                        {voicePlayer}
-                        onJumpToNode={(convKey, nodeId) => {
-                          void scrollToLine(convKey, nodeId, {
-                            highlight: true,
-                            focus: true,
-                            source: "jump",
-                          });
-                        }}
-                        onCopyPermalink={handleCopyPermalink}
-                        onCopyLine={(id, text) => void copyText(id, text)}
-                        {copiedId}
-                      />
-                    {/each}
-
-                    {#each sqSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}
-                      {@render renderSubtitleBlock(sub)}
+                    {#each sqTimeline as item (item.key)}
+                      {#if item.kind === "conversation"}
+                        <PlayscriptConversation
+                          {channel}
+                          conversation={item.conversation}
+                          {locale}
+                          {secondaryLocale}
+                          {showTechIds}
+                          changesMode={queryState.changes}
+                          {diffDisplayMode}
+                          selectedSpeakers={selectedSpeakerSet}
+                          {speakerColors}
+                          highlightedLineKey={effectiveHighlightedLineKey}
+                          {duplicateNodeIds}
+                          onOpenHistory={(target) => {
+                            historyTarget = target;
+                          }}
+                          onOpenSpeakerMenu={openSpeakerMenu}
+                          {voiceMenu}
+                          voiceConfig={voice_config}
+                          voiceAudio={voice_audio}
+                          {voicePlayer}
+                          onJumpToNode={(convKey, nodeId) => {
+                            void scrollToLine(convKey, nodeId, {
+                              highlight: true,
+                              focus: true,
+                              source: "jump",
+                            });
+                          }}
+                          onCopyPermalink={handleCopyPermalink}
+                          onCopyLine={(id, text) => void copyText(id, text)}
+                          {copiedId}
+                        />
+                      {:else}
+                        {@render renderSubtitleBlock(item.subtitle)}
+                      {/if}
                     {/each}
 
                     {#if sqRedacted.length > 0}

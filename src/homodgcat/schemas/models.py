@@ -38,6 +38,7 @@ NEW_ACTIVITY_MAIN_QUEST_TABLE = "ExcelBinOutput/NewActivityMainQuestDataExcelCon
 ANECDOTE_TABLE = "ExcelBinOutput/AnecdoteExcelConfigData.json"
 REMINDER_TABLE = "ExcelBinOutput/ReminderExcelConfigData.json"
 QUEST_CODEX_TABLE = "ExcelBinOutput/QuestCodexExcelConfigData.json"
+MAIN_QUEST_FMT_RELATE_TABLE = "ExcelBinOutput/MainQuestFmtQuestRelateExcelConfigData.json"
 TALK_EXCEL_TABLE = "ExcelBinOutput/TalkExcelConfigData*.json"
 
 BINOUTPUT_TALK_GROUP = "BinOutput/Talk/**/*.json"
@@ -46,6 +47,7 @@ BINOUTPUT_QUEST_GROUP = "BinOutput/Quest/*.json"
 BINOUTPUT_CODEX_QUEST_GROUP = "BinOutput/CodexQuest/*.json"
 BINOUTPUT_CUTSCENE_GROUP = "BinOutput/Cutscene/*.json"
 BINOUTPUT_INTERACTION_GROUP = "BinOutput/InterAction/**/*.json"
+BINOUTPUT_STORY_GROUP = "BinOutput/Story/*.json"
 BINOUTPUT_ACTIVITY_GROUP = "BinOutput/Talk/ActivityGroup/*.json"
 BINOUTPUT_GADGET_GROUP = "BinOutput/Talk/GadgetGroup/*.json"
 BINOUTPUT_STORYBOARD_GROUP = "BinOutput/Talk/StoryboardGroup/*.json"
@@ -136,6 +138,7 @@ _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
         "id:int nextReminderId:int speakerTextMapHash:int contentTextMapHash:int"
     ),
     QUEST_CODEX_TABLE: _spec("chapterId:int parentQuestId:int sortOrder:int"),
+    MAIN_QUEST_FMT_RELATE_TABLE: _spec("mainQuestID:int preMainQuestIds:int_list"),
     TALK_EXCEL_TABLE: _spec("id:int questId:int initDialog:int loadType:str"),
     BINOUTPUT_TALK_GROUP: {
         **_spec("talkId:int type:str"),
@@ -182,6 +185,11 @@ _DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
         "normal.videoConfig.videoName:str"
     ),
     BINOUTPUT_INTERACTION_GROUP: _spec("group:dict_list_list group.type:str group.dialogID:int"),
+    BINOUTPUT_STORY_GROUP: _spec(
+        "mainQuestContainer:dict mainQuestContainer.mainQuestId:int "
+        "graphContainer:dict graphContainer.graphs:dict_list "
+        "graphContainer.graphs.items:dict_list"
+    ),
     BINOUTPUT_VOICE_ITEMS_GROUP: _spec(
         "gameTrigger:str gameTriggerArgs:int sourceNames:dict_list sourceNames.sourceFileName:str"
     ),
@@ -193,9 +201,12 @@ _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
     HOMEWORLD_EVENT_TABLE: _spec("talkID:int"),
     FURNITURE_SUITE_TABLE: _spec("suiteDescTextMapHash:int"),
     HOMEWORLD_FURNITURE_TABLE: _spec("descTextMapHash:int"),
+    MAIN_QUEST_TABLE: _spec("showType:str"),
     CHAPTER_TABLE: _spec("groupId:int chapterImageTitleTextMapHash:int"),
+    QUEST_CODEX_TABLE: _spec("isDisuse:bool"),
     TALK_EXCEL_TABLE: _spec(
-        "npcId:int_list beginCond:dict_list beginCond.type:str beginCond.param:str_list"
+        "npcId:int_list beginCond:dict_list beginCond.type:str beginCond.param:str_list "
+        "nextTalks:int_list performCfg:str"
     ),
     BINOUTPUT_TALK_COOP_GROUP: _spec("dialogList.optionIcon:str"),
     BINOUTPUT_QUEST_GROUP: {
@@ -238,7 +249,16 @@ _DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
     BINOUTPUT_CUTSCENE_GROUP: _spec(
         "normal.videoConfig.subtitleIdOther:int normal.videoConfig.videoNameOther:str"
     ),
-    BINOUTPUT_INTERACTION_GROUP: _spec("group.dialogIDOther:int group.dialogIDList:int_list"),
+    BINOUTPUT_INTERACTION_GROUP: _spec(
+        "groupId:dict_list groupId.grpId:int group.dialogIDOther:int "
+        "group.dialogIDList:int_list group.grpIDList:int_list "
+        "group.audioDialogID:int group.cutsceneIndex:int"
+    ),
+    BINOUTPUT_STORY_GROUP: _spec(
+        "graphContainer.graphs.items.payload:dict "
+        "graphContainer.graphs.items.payload.narratorTalkId:int "
+        "graphContainer.graphs.items.payload.narratorType:str"
+    ),
     BINOUTPUT_VOICE_ITEMS_GROUP: _spec("sourceNames.gender:int sourceNames.avatarName:str"),
 }
 

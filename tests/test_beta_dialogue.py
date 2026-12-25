@@ -1833,8 +1833,10 @@ def test_redacted_talks_dedup_exact_subset_and_interaction_ordering() -> None:
             _talk(970010, "Quest/970010.json", [_node(970301, 34)]),
             _talk(970011, "Quest/970011.json", [_node(970301, 34), _node(970302, 880302)]),
         ),
-        interaction_dialog_orders={
-            "QuestDialogue/AQ/Test_9700/Q97000101": (970101, 970102, 970121),
+        interaction_infos={
+            "QuestDialogue/AQ/Test_9700/Q97000101": dm.RawInterActionInfo(
+                groups=(((970101, False), (970102, False), (970121, False)),),
+            ),
         },
     )
     tm_chs = {

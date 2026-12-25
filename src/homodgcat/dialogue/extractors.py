@@ -112,6 +112,20 @@ _GET_DECODED_NODE = operator.attrgetter(
 )
 _GET_DECODED_ROLE = operator.attrgetter("role_type", "role_id")
 _GET_DECODED_TALK = operator.attrgetter("talk_id", "fallback_talk_id", "talk_type", "dialog_list")
+_GET_DECODED_IA_ACTION = operator.attrgetter(
+    "act_type",
+    "dialog_id",
+    "dialog_id_other",
+    "dialog_id_list",
+    "grp_id_list",
+    "audio_dialog_id",
+    "cutscene_index",
+)
+_STORY_NARRATOR_NPC = "STORY_NARRATOR_TYPE_NPC"
+_STORY_BOUNDARY_EFFECTOR_TYPES: frozenset[str] = frozenset(
+    {"ACT_BOUNDARY_EFFECTOR_CANCEL", "ACT_BOUNDARY_EFFECTOR_END"}
+)
+_IA_BRANCH_ACTION_TYPES: frozenset[str] = frozenset({"CONDITION_JUMP_GROUP", "RANDOM_JUMP_GROUP"})
 _DIALOG_NODE_SPECS: tuple[tuple[str, object, str], ...] = (
     ("node_id", _OPT_INT_TYPE, "id"),
     ("next_dialogs", _OPT_INT_TUPLE_TYPE, "nextDialogs"),
@@ -205,6 +219,45 @@ def _talk_doc_decoder(
             ("talk_type", _OPT_STR_TYPE, talk_type_key),
             ("dialog_list", dialog_list_type, dialog_list_key),
         ),
+    )
+    return (
+        cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
+        if doc_struct
+        else None
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _interaction_doc_decoder(
+    group_key: str,
+    type_key: str,
+    dialog_key: str,
+    dialog_other_key: str | None,
+    dialog_list_key: str | None,
+    grp_list_key: str | None,
+    audio_dialog_key: str | None,
+    cutscene_key: str | None,
+) -> _TypedDecoder[msgspec.Struct] | None:
+    effective_other = dialog_other_key if dialog_other_key != dialog_key else None
+    action_struct = _define_dynamic_struct(
+        "_DecodedIAAction",
+        (
+            ("act_type", _OPT_STR_TYPE, type_key),
+            ("dialog_id", _OPT_INT_TYPE, dialog_key),
+            ("dialog_id_other", _OPT_INT_TYPE, effective_other),
+            ("dialog_id_list", _OPT_INT_TUPLE_TYPE, dialog_list_key),
+            ("grp_id_list", _OPT_INT_TUPLE_TYPE, grp_list_key),
+            ("audio_dialog_id", _OPT_INT_TYPE, audio_dialog_key),
+            ("cutscene_index", _OPT_INT_TYPE, cutscene_key),
+        ),
+    )
+    if action_struct is None:
+        return None
+    inner_list = types.GenericAlias(list, (action_struct,))
+    group_type = operator.or_(types.GenericAlias(list, (inner_list,)), None)
+    doc_struct = _define_dynamic_struct(
+        "_DecodedIADoc",
+        (("group", group_type, group_key),),
     )
     return (
         cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
@@ -534,6 +587,18 @@ def _extract_talk_excel_links(
         bc_idx = len(key_list)
         key_list.append(bc_key)
         type_list.append(object)
+    next_talks_key = fields.get("nextTalks")
+    next_idx: int | None = None
+    if next_talks_key is not None:
+        next_idx = len(key_list)
+        key_list.append(next_talks_key)
+        type_list.append(_OPT_INT_TUPLE_TYPE)
+    perf_cfg_key = fields.get("performCfg")
+    perf_idx: int | None = None
+    if perf_cfg_key is not None:
+        perf_idx = len(key_list)
+        key_list.append(perf_cfg_key)
+        type_list.append(_OPT_STR_TYPE)
     keys = tuple(key_list)
     row_types = tuple(type_list)
 
@@ -552,7 +617,16 @@ def _extract_talk_excel_links(
                 else ()
             )
             anecdote_cond_ids = _extract_anecdote_cond_ids(begin_conds)
-            if quest_id is None and not npc_ids and not anecdote_cond_ids and not begin_conds:
+            next_talks = _as_ints(row[next_idx]) if next_idx is not None else ()
+            perform_cfg = _as_str(row[perf_idx]) if perf_idx is not None else None
+            if (
+                quest_id is None
+                and not npc_ids
+                and not anecdote_cond_ids
+                and not begin_conds
+                and not next_talks
+                and perform_cfg is None
+            ):
                 continue
             links.append(
                 dm.RawTalkLink(
@@ -562,7 +636,9 @@ def _extract_talk_excel_links(
                     load_type=_as_str(row[3]),
                     npc_ids=npc_ids,
                     anecdote_cond_ids=anecdote_cond_ids,
+                    next_talks=next_talks,
                     begin_conds=begin_conds,
+                    perform_cfg=perform_cfg,
                 )
             )
         return tuple(links), True
@@ -1238,6 +1314,249 @@ def _extract_cutscenes(
     return cutscenes
 
 
+def _extract_story_state2_subquests(cond: object) -> list[int]:
+    if not isinstance(cond, dict):
+        return []
+    out: list[int] = []
+    if (
+        type(qid := cond.get("questId")) is int
+        and cond.get("state") == 2
+        and not any(vv == "ACT_NOT_EQUAL" for vv in cond.values())
+    ):
+        out.append(qid)
+    if isinstance(cond_list := cond.get("condList"), list):
+        for sub_cond in cond_list:
+            if isinstance(sub_cond, dict):
+                out.extend(_extract_story_state2_subquests(sub_cond))
+    return out
+
+
+type _ParsedStoryBlob = tuple[int, tuple[tuple[int, int, int], ...], tuple[tuple[int, int], ...]]
+
+
+def _extract_story_quest_data(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache,
+) -> dict[int, dm.RawStoryQuestData]:
+    if (source_entry := field_mapping.sources.get(sm.BINOUTPUT_STORY_GROUP)) is None:
+        return {}
+    fields = source_entry.fields
+    mq_cont_key, mq_id_key, gc_key, graphs_key, items_key = _field_keys(
+        fields,
+        "mainQuestContainer mainQuestContainer.mainQuestId "
+        "graphContainer graphContainer.graphs graphContainer.graphs.items",
+    )
+    payload_key = fields.get("graphContainer.graphs.items.payload")
+    narr_tid_key = fields.get("graphContainer.graphs.items.payload.narratorTalkId")
+    narr_type_key = fields.get("graphContainer.graphs.items.payload.narratorType")
+    if payload_key is None or narr_tid_key is None:
+        return {}
+
+    def extract_node_fg(item: Mapping[str, object], main_qid: int) -> int | None:
+        if not isinstance(payload := item.get(payload_key), dict):
+            return None
+        if narr_type_key is not None and payload.get(narr_type_key) == _STORY_NARRATOR_NPC:
+            return None
+        val = payload.get(narr_tid_key)
+        if (
+            type(val) is int
+            and val >= 1000
+            and (val // 100 == main_qid or val // 1000 == main_qid or val // 10000 == main_qid)
+        ):
+            return val
+        return None
+
+    def collect_nested_fgs(item: Mapping[str, object], main_qid: int) -> list[int]:
+        if not isinstance(nested := item.get(items_key), list):
+            return []
+        found: list[int] = []
+        for sub_item in nested:
+            if not isinstance(sub_item, dict):
+                continue
+            if (fg_id := extract_node_fg(sub_item, main_qid)) is not None:
+                found.append(fg_id)
+            if items_key in sub_item:
+                found.extend(collect_nested_fgs(sub_item, main_qid))
+        return found
+
+    def process_items(
+        items: Sequence[object],
+        main_qid: int,
+        sub_hits: list[tuple[int, int, int]],
+        pair_hits: list[tuple[int, int]],
+    ) -> None:
+        nodes: dict[int, dict[str, object]] = {}
+        edges: list[dict[str, object]] = []
+        out_edges: dict[int, list[dict[str, object]]] = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if type(src := item.get("source")) is int and type(item.get("target")) is int:
+                edges.append(item)
+                out_edges.setdefault(src, []).append(item)
+            elif type(nid := item.get("id")) is int:
+                nodes[nid] = item
+
+        node_fg: dict[int, int] = {}
+        node_nested_fgs: dict[int, list[int]] = {}
+        for nid, node in nodes.items():
+            if (fg_id := extract_node_fg(node, main_qid)) is not None:
+                node_fg[nid] = fg_id
+            if isinstance(nested := node.get(items_key), list):
+                process_items(nested, main_qid, sub_hits, pair_hits)
+                if nested_fgs := collect_nested_fgs(node, main_qid):
+                    node_nested_fgs[nid] = nested_fgs
+
+        edge_mapped_fgs: set[int] = set()
+        if node_fg or node_nested_fgs:
+            for edge in edges:
+                cond = edge.get("condition")
+                if not isinstance(cond, dict):
+                    continue
+                s2_subs = _extract_story_state2_subquests(cond)
+                if not s2_subs:
+                    continue
+                target_id = edge.get("target")
+                if type(target_id) is not int:
+                    continue
+                for sub_id in s2_subs:
+                    seen: set[int] = set()
+                    queue: list[int] = [target_id]
+                    head = 0
+                    order_idx = 0
+                    while head < len(queue):
+                        cur = queue[head]
+                        head += 1
+                        if cur in seen:
+                            continue
+                        seen.add(cur)
+                        if (fg_tid := node_fg.get(cur)) is not None:
+                            sub_hits.append((fg_tid, sub_id, order_idx))
+                            edge_mapped_fgs.add(fg_tid)
+                            order_idx += 1
+                        if nested_list := node_nested_fgs.get(cur):
+                            for fg_tid in nested_list:
+                                sub_hits.append((fg_tid, sub_id, order_idx))
+                                edge_mapped_fgs.add(fg_tid)
+                                order_idx += 1
+                        for nxt_edge in out_edges.get(cur, ()):
+                            nxt_cond = nxt_edge.get("condition")
+                            if isinstance(nxt_cond, dict):
+                                other_subs = _extract_story_state2_subquests(nxt_cond)
+                                if other_subs and sub_id not in other_subs:
+                                    continue
+                            if type(nxt_target := nxt_edge.get("target")) is int:
+                                queue.append(nxt_target)
+
+        if node_nested_fgs:
+            for node in nodes.values():
+                if not any(
+                    isinstance(val, str) and val in _STORY_BOUNDARY_EFFECTOR_TYPES
+                    for val in node.values()
+                ):
+                    continue
+                ref_nids: list[int] = []
+                ref_subs: list[int] = []
+                for key, val in node.items():
+                    if key != "id" and type(val) is int and val in node_nested_fgs:
+                        ref_nids.append(val)
+                    elif isinstance(val, dict):
+                        for sub_val in val.values():
+                            if type(sub_val) is int and (
+                                sub_val // 100 == main_qid or sub_val // 1000 == main_qid
+                            ):
+                                ref_subs.append(sub_val)
+                if not ref_nids or not ref_subs:
+                    continue
+                for ref_nid in ref_nids:
+                    for oidx, fg_tid in enumerate(node_nested_fgs[ref_nid]):
+                        if fg_tid not in edge_mapped_fgs:
+                            for sub_id in ref_subs:
+                                sub_hits.append((fg_tid, sub_id, oidx))
+
+        for src_nid, fg_a in node_fg.items():
+            seen_p: set[int] = {src_nid}
+            queue_p: list[int] = [
+                nxt_target
+                for nxt_edge in out_edges.get(src_nid, ())
+                if not isinstance(nxt_edge.get("condition"), dict)
+                and type(nxt_target := nxt_edge.get("target")) is int
+            ]
+            head_p = 0
+            while head_p < len(queue_p):
+                cur = queue_p[head_p]
+                head_p += 1
+                if cur in seen_p:
+                    continue
+                seen_p.add(cur)
+                if (fg_b := node_fg.get(cur)) is not None and fg_b != fg_a:
+                    pair_hits.append((fg_a, fg_b))
+                    continue
+                for nxt_edge in out_edges.get(cur, ()):
+                    if (
+                        not isinstance(nxt_edge.get("condition"), dict)
+                        and type(nxt_target := nxt_edge.get("target")) is int
+                    ):
+                        queue_p.append(nxt_target)
+
+    def parse_blob(path: str, raw: bytes) -> tuple[_ParsedStoryBlob | None, bool]:
+        if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
+            return None, False
+        if not isinstance(parsed, dict) or not is_active_binoutput_doc(
+            parsed, sm.BINOUTPUT_STORY_GROUP, fields
+        ):
+            return None, True
+        mq_cont = parsed.get(mq_cont_key)
+        gc_val = parsed.get(gc_key)
+        if not isinstance(mq_cont, dict) or not isinstance(gc_val, dict):
+            return None, True
+        main_qid = _as_int(mq_cont.get(mq_id_key))
+        if main_qid is None or main_qid <= 0:
+            return None, True
+        graphs = gc_val.get(graphs_key)
+        if not isinstance(graphs, list):
+            return None, True
+        sub_hits: list[tuple[int, int, int]] = []
+        pair_hits: list[tuple[int, int]] = []
+        for graph in graphs:
+            if isinstance(graph, dict) and isinstance(items := graph.get(items_key), list):
+                process_items(items, main_qid, sub_hits, pair_hits)
+        if not sub_hits and not pair_hits:
+            return None, True
+        return (main_qid, tuple(sub_hits), tuple(pair_hits)), True
+
+    sub_by_q: dict[int, dict[int, list[tuple[int, int]]]] = {}
+    pairs_by_q: dict[int, list[tuple[int, int]]] = {}
+    files = list_binoutput_group_files(dialogue_reader, sm.BINOUTPUT_STORY_GROUP)
+    for _, parsed_story in blob_cache.iter_blobs(
+        dialogue_reader, files, ("story", _source_mapping_key(source_entry)), parse_blob
+    ):
+        if parsed_story is None:
+            continue
+        main_qid, sub_hits, pair_hits = parsed_story
+        for fg_tid, sub_id, oidx in sub_hits:
+            sub_by_q.setdefault(main_qid, {}).setdefault(fg_tid, []).append((sub_id, oidx))
+        for fg_a, fg_b in pair_hits:
+            pairs_by_q.setdefault(main_qid, []).append((fg_a, fg_b))
+
+    story_data: dict[int, dm.RawStoryQuestData] = {}
+    for main_qid in sorted(sub_by_q.keys() | pairs_by_q.keys()):
+        fg_orders = {
+            fg_tid: tuple(dict.fromkeys(hits))
+            for fg_tid, hits in sorted(sub_by_q.get(main_qid, {}).items())
+        }
+        fg_pairs = tuple(dict.fromkeys(pairs_by_q.get(main_qid, ())))
+        if fg_orders or fg_pairs:
+            story_data[main_qid] = dm.RawStoryQuestData(
+                fg_sub_orders=fg_orders,
+                fg_pair_edges=fg_pairs,
+            )
+    return story_data
+
+
 class RawExcelTables(msgspec.Struct, kw_only=True, frozen=True):
     npcs: dict[int, dm.RawNpc]
     avatars: dict[int, dm.RawAvatar] = msgspec.field(default_factory=dict)
@@ -1256,6 +1575,7 @@ class RawExcelTables(msgspec.Struct, kw_only=True, frozen=True):
     anecdotes: dict[int, dm.RawAnecdote]
     reminders: tuple[dm.RawReminder, ...]
     quest_codex: tuple[dm.RawQuestCodexEntry, ...] = ()
+    quest_pre_quests: dict[int, tuple[int, ...]] = msgspec.field(default_factory=dict)
     localization_subtitles: dict[int, str] = msgspec.field(default_factory=dict)
     talk_excel_links: tuple[dm.RawTalkLink, ...]
 
@@ -1264,6 +1584,7 @@ class RawNonOrdinaryBinOutput(msgspec.Struct, kw_only=True, frozen=True):
     coop_talks: tuple[dm.RawTalk, ...]
     quest_binoutputs: dict[int, dm.RawQuestBinOutput]
     codex_quests: dict[int, dm.RawCodexQuest] = msgspec.field(default_factory=dict)
+    story_quest_data: dict[int, dm.RawStoryQuestData] = msgspec.field(default_factory=dict)
     cutscenes: dict[int, dm.RawCutsceneConfig] = msgspec.field(default_factory=dict)
     global_dialog_nodes: tuple[dm.RawDialogNode, ...]
     activity_group_links: tuple[dm.RawTalkLink, ...]
@@ -1318,10 +1639,12 @@ def assemble_raw_dialogue_snapshot(
         anecdotes=excel.anecdotes,
         reminders=excel.reminders,
         quest_codex=excel.quest_codex,
+        quest_pre_quests=excel.quest_pre_quests,
         ordinary_talks=ordinary_talks,
         coop_talks=other.coop_talks,
         quest_binoutputs=other.quest_binoutputs,
         codex_quests=other.codex_quests,
+        story_quest_data=other.story_quest_data,
         cutscene_subtitles=cutscene_subtitles,
         global_dialog_nodes=other.global_dialog_nodes,
         activity_group_links=other.activity_group_links,
@@ -1639,6 +1962,43 @@ def extract_excel_tables(
         *((_OPT_INT_TYPE,) if furn_has_desc else ()),
     )
 
+    mq_fields = (
+        field_mapping.get_fields(sm.MAIN_QUEST_TABLE)
+        if sm.MAIN_QUEST_TABLE in field_mapping.sources
+        else {}
+    )
+    mq_has_show = "showType" in mq_fields
+    mq_names = (
+        "id chapterId series type mainQuestTag activityId titleTextMapHash descTextMapHash "
+        "suggestTrackMainQuestList" + (" showType" if mq_has_show else "")
+    )
+    mq_types: tuple[object, ...] = (
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_STR_TYPE,
+        _OPT_STR_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TUPLE_TYPE,
+        *((_OPT_STR_TYPE,) if mq_has_show else ()),
+    )
+
+    qc_fields = (
+        field_mapping.get_fields(sm.QUEST_CODEX_TABLE)
+        if sm.QUEST_CODEX_TABLE in field_mapping.sources
+        else {}
+    )
+    qc_has_disuse = "isDisuse" in qc_fields
+    qc_names = "chapterId parentQuestId sortOrder" + (" isDisuse" if qc_has_disuse else "")
+    qc_types: tuple[object, ...] = (
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        _OPT_INT_TYPE,
+        *((_OPT_BOOL_TYPE,) if qc_has_disuse else ()),
+    )
+
     return RawExcelTables(
         npcs=load_by_id(
             sm.NPC_TABLE,
@@ -1714,25 +2074,15 @@ def extract_excel_tables(
         else {},
         quests=load_by_id(
             sm.MAIN_QUEST_TABLE,
-            "id chapterId series type mainQuestTag activityId titleTextMapHash descTextMapHash "
-            "suggestTrackMainQuestList",
-            (
-                _OPT_INT_TYPE,
-                _OPT_INT_TYPE,
-                _OPT_INT_TYPE,
-                _OPT_STR_TYPE,
-                _OPT_STR_TYPE,
-                _OPT_INT_TYPE,
-                _OPT_INT_TYPE,
-                _OPT_INT_TYPE,
-                _OPT_INT_TUPLE_TYPE,
-            ),
+            mq_names,
+            mq_types,
             lambda quest_id, row: dm.RawQuest(
                 id=quest_id,
                 chapter_id=_nonzero_int(row[1]),
                 series=_nonzero_int(row[2]),
                 quest_type=_as_str(row[3]),
                 quest_tag=_quest_tag(row[4]),
+                show_type=_as_str(row[9]) if mq_has_show else None,
                 activity_id=_nonzero_int(row[5]),
                 suggest_track_quests=_as_ints(row[8]),
                 title_hash=_nonzero_int(row[6]),
@@ -1793,8 +2143,8 @@ def extract_excel_tables(
         ),
         quest_codex=load_table(
             sm.QUEST_CODEX_TABLE,
-            "chapterId parentQuestId sortOrder",
-            (_OPT_INT_TYPE, _OPT_INT_TYPE, _OPT_INT_TYPE),
+            qc_names,
+            qc_types,
             lambda rows: tuple(
                 dm.RawQuestCodexEntry(
                     chapter_id=cid,
@@ -1802,11 +2152,24 @@ def extract_excel_tables(
                     sort_order=sort_ord,
                 )
                 for row in rows
-                if (cid := _nonzero_int(row[0])) is not None
+                if not (qc_has_disuse and _as_bool(row[3]))
+                and (cid := _nonzero_int(row[0])) is not None
                 and (qid := _nonzero_int(row[1])) is not None
                 and (sort_ord := _as_int(row[2])) is not None
             ),
             (),
+        ),
+        quest_pre_quests=load_table(
+            sm.MAIN_QUEST_FMT_RELATE_TABLE,
+            "mainQuestID preMainQuestIds",
+            (_OPT_INT_TYPE, _OPT_INT_TUPLE_TYPE),
+            lambda rows: {
+                qid: pre_ids
+                for row in rows
+                if (qid := _nonzero_int(row[0])) is not None
+                and (pre_ids := _positive_unique_ints(row[1]))
+            },
+            {},
         ),
         localization_subtitles=(
             extract_localization_subtitle_map(primary_reader, field_mapping)
@@ -1862,6 +2225,9 @@ def extract_non_ordinary_binoutput(
         codex_quests=_extract_codex_quests(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
+        story_quest_data=_extract_story_quest_data(
+            dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
+        ),
         cutscenes=_extract_cutscenes(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
@@ -1884,40 +2250,6 @@ def extract_non_ordinary_binoutput(
     )
 
 
-def _talk_needs_interaction_order(nodes: Sequence[dm.RawDialogNode]) -> bool:
-    if len(nodes) <= 1:
-        return False
-    node_ids = {node.id for node in nodes}
-    if len(node_ids) <= 1:
-        return False
-    in_degree: dict[int, int] = dict.fromkeys(node_ids, 0)
-    undirected: dict[int, list[int]] = {node_id: [] for node_id in node_ids}
-    seen_nodes: set[int] = set()
-    for node in nodes:
-        if node.id in seen_nodes:
-            continue
-        seen_nodes.add(node.id)
-        if node.content_hash is None and len(node.next_dialogs) > 1:
-            return True
-        for next_id in node.next_dialogs:
-            if next_id in node_ids and next_id != node.id:
-                in_degree[next_id] += 1
-                undirected[node.id].append(next_id)
-                undirected[next_id].append(node.id)
-    if sum(1 for deg in in_degree.values() if deg == 0) != 1:
-        return True
-    start = next(iter(node_ids))
-    visited: set[int] = {start}
-    stack = [start]
-    while stack:
-        cur = stack.pop()
-        for nb in undirected[cur]:
-            if nb not in visited:
-                visited.add(nb)
-                stack.append(nb)
-    return len(visited) < len(node_ids)
-
-
 def _perform_cfg_to_interaction_path(perform_cfg: str) -> str | None:
     norm = perform_cfg.strip().replace("\\", "/").lstrip("/")
     if not norm:
@@ -1933,27 +2265,23 @@ _INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
 )
 
 
-def extract_targeted_interaction_orders(
+def extract_interaction_infos(
     dialogue_reader: SnapshotReader,
     field_mapping: sm.FieldMapping,
     raw: dm.RawDialogueSnapshot,
     *,
     version_label: str,
     blob_cache: DialogueBlobCache | None = None,
-) -> dict[str, tuple[int, ...]]:
+) -> dict[str, dm.RawInterActionInfo]:
     if (source_entry := field_mapping.sources.get(sm.BINOUTPUT_INTERACTION_GROUP)) is None:
         return {}
-    multi_talk_ids = {
-        talk.talk_id
-        for talk in raw.ordinary_talks
-        if _talk_needs_interaction_order(talk.dialog_list)
+    referenced_talk_ids = {talk.talk_id for talk in raw.ordinary_talks} | {
+        qtalk.talk_id for qbin in raw.quest_binoutputs.values() for qtalk in qbin.talks
     }
-    if not multi_talk_ids:
-        return {}
     path_to_cfgs: dict[str, list[str]] = {}
 
-    def register_cfg(talk_id: int, perform_cfg: str | None) -> None:
-        if talk_id not in multi_talk_ids or not perform_cfg:
+    def register_cfg(perform_cfg: str | None) -> None:
+        if not perform_cfg:
             return
         if (ia_path := _perform_cfg_to_interaction_path(perform_cfg)) is None:
             return
@@ -1964,7 +2292,7 @@ def extract_targeted_interaction_orders(
 
     for qbin in raw.quest_binoutputs.values():
         for qtalk in qbin.talks:
-            register_cfg(qtalk.talk_id, qtalk.perform_cfg)
+            register_cfg(qtalk.perform_cfg)
     for link_batch in (
         raw.activity_group_links,
         raw.gadget_group_links,
@@ -1973,10 +2301,12 @@ def extract_targeted_interaction_orders(
         raw.blossom_group_links,
         raw.furniture_group_links,
         raw.scenery_group_links,
-        raw.talk_excel_links,
     ):
         for talk_link in link_batch:
-            register_cfg(talk_link.talk_id, talk_link.perform_cfg)
+            register_cfg(talk_link.perform_cfg)
+    for talk_link in raw.talk_excel_links:
+        if talk_link.perform_cfg and talk_link.talk_id in referenced_talk_ids:
+            register_cfg(talk_link.perform_cfg)
 
     if not path_to_cfgs:
         return {}
@@ -1984,52 +2314,175 @@ def extract_targeted_interaction_orders(
     fields = source_entry.fields
     group_key, type_key, dialog_key = _field_keys(fields, "group group.type group.dialogID")
     dialog_other_key = fields.get("group.dialogIDOther") or dialog_key
+    has_distinct_other = dialog_other_key != dialog_key
     dialog_list_key = fields.get("group.dialogIDList")
+    grp_list_key = fields.get("group.grpIDList")
+    audio_dialog_key = fields.get("group.audioDialogID")
+    cutscene_key = fields.get("group.cutsceneIndex")
+    decoder = _interaction_doc_decoder(
+        group_key,
+        type_key,
+        dialog_key,
+        dialog_other_key,
+        dialog_list_key,
+        grp_list_key,
+        audio_dialog_key,
+        cutscene_key,
+    )
     cache = blob_cache if blob_cache is not None else DialogueBlobCache()
+    get_act = _GET_DECODED_IA_ACTION
 
-    def parse_blob(path: str, blob: bytes) -> tuple[tuple[int, ...] | None, bool]:
+    def build_info_from_typed(
+        raw_groups: Sequence[Sequence[object]],
+    ) -> dm.RawInterActionInfo | None:
+        groups: list[tuple[tuple[int, bool], ...]] = []
+        has_branch = False
+        qbin_ids: set[int] = set()
+        cutscene_ids: list[int] = []
+        seen_cs: set[int] = set()
+        for grp in raw_groups:
+            entries: list[tuple[int, bool]] = []
+            for action in grp:
+                at, did, did_other, did_list, gid_list, aid, cs_id = get_act(action)
+                if at in _IA_BRANCH_ACTION_TYPES:
+                    has_branch = True
+                elif at in _INTERACTION_DIALOG_TYPES:
+                    if type(did) is int and did > 0:
+                        entries.append((did, False))
+                        qbin_ids.add(did)
+                elif at in _INTERACTION_OTHER_DIALOG_TYPES:
+                    eff_did = (
+                        did_other
+                        if (has_distinct_other and type(did_other) is int and did_other > 0)
+                        else did
+                    )
+                    if type(eff_did) is int and eff_did > 0:
+                        entries.append((eff_did, False))
+                        qbin_ids.add(eff_did)
+                    if type(aid) is int and aid > 0 and aid != eff_did:
+                        entries.append((aid, False))
+                        qbin_ids.add(aid)
+                elif at == "DIALOG_SELECT":
+                    dids = [
+                        x
+                        for x in (did_list if type(did_list) is tuple else ())
+                        if type(x) is int and x > 0
+                    ]
+                    if len(dids) > 1 or (type(gid_list) is tuple and len(set(gid_list)) > 1):
+                        has_branch = True
+                    for item_did in dids:
+                        entries.append((item_did, True))
+                        qbin_ids.add(item_did)
+                elif at == "CUTSCENE" and type(cs_id) is int and cs_id > 0 and cs_id not in seen_cs:
+                    seen_cs.add(cs_id)
+                    cutscene_ids.append(cs_id)
+            if entries:
+                groups.append(tuple(entries))
+        if not groups and not cutscene_ids:
+            return None
+        return dm.RawInterActionInfo(
+            groups=tuple(groups),
+            has_branch=has_branch,
+            qbin_dialog_ids=frozenset(qbin_ids),
+            cutscene_ids=tuple(cutscene_ids),
+        )
+
+    def build_info_from_dict(parsed: Mapping[str, object]) -> dm.RawInterActionInfo | None:
+        raw_groups = parsed.get(group_key)
+        if not is_strict_dict_list_list(raw_groups) or not raw_groups:
+            return None
+        groups: list[tuple[tuple[int, bool], ...]] = []
+        has_branch = False
+        qbin_ids: set[int] = set()
+        cutscene_ids: list[int] = []
+        seen_cs: set[int] = set()
+        for grp in raw_groups:
+            entries: list[tuple[int, bool]] = []
+            for action in grp:
+                at = action.get(type_key)
+                if at in _IA_BRANCH_ACTION_TYPES:
+                    has_branch = True
+                elif at in _INTERACTION_DIALOG_TYPES:
+                    did = action.get(dialog_key)
+                    if is_strict_int(did) and did > 0:
+                        entries.append((did, False))
+                        qbin_ids.add(did)
+                elif at in _INTERACTION_OTHER_DIALOG_TYPES:
+                    did = action.get(dialog_other_key)
+                    if not (is_strict_int(did) and did > 0) and has_distinct_other:
+                        did = action.get(dialog_key)
+                    if is_strict_int(did) and did > 0:
+                        entries.append((did, False))
+                        qbin_ids.add(did)
+                    if audio_dialog_key:
+                        aid = action.get(audio_dialog_key)
+                        if is_strict_int(aid) and aid > 0 and aid != did:
+                            entries.append((aid, False))
+                            qbin_ids.add(aid)
+                elif at == "DIALOG_SELECT" and dialog_list_key:
+                    raw_ids = action.get(dialog_list_key)
+                    dids = (
+                        [x for x in raw_ids if is_strict_int(x) and x > 0]
+                        if isinstance(raw_ids, list)
+                        else []
+                    )
+                    raw_gids = action.get(grp_list_key) if grp_list_key else None
+                    gids = (
+                        [x for x in raw_gids if is_strict_int(x)]
+                        if isinstance(raw_gids, list)
+                        else []
+                    )
+                    if len(dids) > 1 or len(set(gids)) > 1:
+                        has_branch = True
+                    for item_did in dids:
+                        entries.append((item_did, True))
+                        qbin_ids.add(item_did)
+                elif at == "CUTSCENE" and cutscene_key:
+                    cs_id = action.get(cutscene_key)
+                    if is_strict_int(cs_id) and cs_id > 0 and cs_id not in seen_cs:
+                        seen_cs.add(cs_id)
+                        cutscene_ids.append(cs_id)
+            if entries:
+                groups.append(tuple(entries))
+        if not groups and not cutscene_ids:
+            return None
+        return dm.RawInterActionInfo(
+            groups=tuple(groups),
+            has_branch=has_branch,
+            qbin_dialog_ids=frozenset(qbin_ids),
+            cutscene_ids=tuple(cutscene_ids),
+        )
+
+    def parse_blob(path: str, blob: bytes) -> tuple[dm.RawInterActionInfo | None, bool]:
+        if decoder is not None:
+            try:
+                decoded = decoder.decode(blob.removeprefix(UTF8_BOM_BYTES))
+                raw_groups = getattr(decoded, "group", None)
+                if isinstance(raw_groups, list) and raw_groups:
+                    return build_info_from_typed(raw_groups), True
+                return None, True
+            except msgspec.ValidationError:
+                pass
+            except msgspec.DecodeError:
+                decode_json_bytes(blob, context=path, version_label=version_label)
+                return None, False
         if (parsed := decode_json_bytes(blob, context=path, version_label=version_label)) is None:
             return None, False
         if not isinstance(parsed, dict):
             return None, True
-        groups = parsed.get(group_key)
-        if not is_strict_dict_list_list(groups) or not groups:
-            return None, True
-        ordered: list[int] = []
-        seen: set[int] = set()
-        for grp in groups:
-            for action in grp:
-                act_type = action.get(type_key)
-                if act_type in _INTERACTION_DIALOG_TYPES:
-                    dialog_id = action.get(dialog_key)
-                    if is_strict_int(dialog_id) and dialog_id > 0 and dialog_id not in seen:
-                        seen.add(dialog_id)
-                        ordered.append(dialog_id)
-                elif act_type in _INTERACTION_OTHER_DIALOG_TYPES:
-                    dialog_id = action.get(dialog_other_key)
-                    if is_strict_int(dialog_id) and dialog_id > 0 and dialog_id not in seen:
-                        seen.add(dialog_id)
-                        ordered.append(dialog_id)
-                elif act_type == "DIALOG_SELECT" and dialog_list_key:
-                    raw_ids = action.get(dialog_list_key)
-                    if isinstance(raw_ids, list):
-                        for dialog_id in raw_ids:
-                            if is_strict_int(dialog_id) and dialog_id > 0 and dialog_id not in seen:
-                                seen.add(dialog_id)
-                                ordered.append(dialog_id)
-        return (tuple(ordered) if ordered else None), True
+        return build_info_from_dict(parsed), True
 
-    orders: dict[str, tuple[int, ...]] = {}
-    for path, dialog_ids in cache.iter_blobs(
+    infos: dict[str, dm.RawInterActionInfo] = {}
+    for path, ia_info in cache.iter_blobs(
         dialogue_reader,
         sorted(path_to_cfgs),
-        ("interaction", _source_mapping_key(source_entry)),
+        ("interaction_v2", _source_mapping_key(source_entry)),
         parse_blob,
     ):
-        if dialog_ids:
+        if ia_info is not None:
             for perform_cfg in path_to_cfgs[path]:
-                orders[perform_cfg] = dialog_ids
-    return orders
+                infos[perform_cfg] = ia_info
+    return infos
 
 
 def extract_raw_dialogue_snapshot(
@@ -2068,13 +2521,13 @@ def extract_raw_dialogue_snapshot(
         inactive_talk_paths=inactive_ord_paths,
     )
     if include_interaction_orders:
-        ia_orders = extract_targeted_interaction_orders(
+        ia_infos = extract_interaction_infos(
             dialogue_reader,
             field_mapping,
             snapshot,
             version_label=version_label,
             blob_cache=cache,
         )
-        if ia_orders:
-            snapshot = msgspec.structs.replace(snapshot, interaction_dialog_orders=ia_orders)
+        if ia_infos:
+            snapshot = msgspec.structs.replace(snapshot, interaction_infos=ia_infos)
     return snapshot

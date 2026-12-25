@@ -140,6 +140,7 @@ DIALOGUE_TABLES_DDL: tuple[str, ...] = (
         subquest_id INTEGER,
         cutscene_id {_INT_NOT_NULL}, subtitle_key TEXT NOT NULL, seq_idx {_INT_NOT_NULL},
         doc_id_chs INTEGER {_FK_DISTINCT_TEXT}, doc_id_en INTEGER {_FK_DISTINCT_TEXT},
+        after_conv_seq_idx INTEGER,
         PRIMARY KEY (channel, quest_id, cutscene_id, subtitle_key),
         FOREIGN KEY (channel, quest_id) REFERENCES quests(channel, quest_id),
         FOREIGN KEY (channel, subquest_id) REFERENCES subquests(channel, subquest_id))

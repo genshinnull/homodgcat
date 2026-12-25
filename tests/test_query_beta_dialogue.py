@@ -435,7 +435,8 @@ def _insert_dialogue_data(
             ("REL", 10001, 100, 1, "步骤描述", "Step desc", "目标", "Objective"),
         )
         conn.execute(
-            "INSERT INTO quest_subtitles VALUES ('REL', 100, 10001, 9001, 'sub_shared', 0, 9, 10)",
+            "INSERT INTO quest_subtitles VALUES "
+            "('REL', 100, 10001, 9001, 'sub_shared', 0, 9, 10, NULL)",
         )
         conn.execute(
             "INSERT INTO conversations "
@@ -652,7 +653,8 @@ def _insert_dialogue_data(
             ("BETA", 20001, 200, 1, "测试步骤", "Beta step", "测试目标", "Beta obj"),
         )
         conn.execute(
-            "INSERT INTO quest_subtitles VALUES ('BETA', 200, 20001, 9002, 'sub_shared', 0, 9, 10)",
+            "INSERT INTO quest_subtitles VALUES "
+            "('BETA', 200, 20001, 9002, 'sub_shared', 0, 9, 10, NULL)",
         )
         conn.executemany(
             "INSERT INTO conversations "

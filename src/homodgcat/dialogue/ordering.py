@@ -2,21 +2,31 @@ from __future__ import annotations
 
 import heapq
 import itertools
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from typing import Protocol, Self
 
 import msgspec
 
-from homodgcat.core.types import TALK_ROLE_PLAYER, ConversationOriginKind
+from homodgcat.core.types import TALK_ROLE_PLAYER, ConversationOriginKind, ConversationSourceKind
 from homodgcat.dialogue import models as dm
 
 QUEST_COND_STATE_EQUAL = "QUEST_COND_STATE_EQUAL"
 QUEST_CONTENT_COMPLETE_TALK = "QUEST_CONTENT_COMPLETE_TALK"
+QUEST_CONTENT_QUEST_STATE_EQUAL = "QUEST_CONTENT_QUEST_STATE_EQUAL"
 QUEST_SHOW_HIDDEN = "QUEST_HIDDEN"
 TALK_SHOW_FORCE_SELECT = "TALK_SHOW_FORCE_SELECT"
 QUEST_STATE_UNFINISHED = "2"
 QUEST_STATE_FINISHED = "3"
+
+_VO_SCENE_RE = re.compile(
+    r"(?:^|/)vo_([A-Za-z0-9]+)_(\d+)_([A-Za-z0-9]+)_(\d+)[A-Za-z]*(?:_[A-Za-z0-9]+)*$",
+    re.IGNORECASE,
+)
+_COP_CODE_RE = re.compile(r"COP\d+$", re.IGNORECASE)
+_AND_COMBS: frozenset[str] = frozenset({"", "LOGIC_NONE", "LOGIC_AND"})
 
 _EMPTY_INT_SET: frozenset[int] = frozenset()
 _MISSING_SORT_ID = 1 << 62
@@ -29,6 +39,195 @@ _ORIGIN_SORT_PRIORITY: dict[ConversationOriginKind | None, int] = {
     "blossom": 2,
     "npc_other": 3,
 }
+
+
+class _Comparable(Protocol):
+    def __lt__(self, other: Self, /) -> bool: ...
+
+
+class VoiceSignature(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    code: str
+    dom_scene: int
+    speaker_min_lines: dict[str, int]
+
+
+def parse_vo_source_file(source_file: str) -> tuple[str, int, str, int] | None:
+    stem = source_file.rsplit(".", 1)[0] if "." in source_file else source_file
+    match = _VO_SCENE_RE.search(stem)
+    if match is None:
+        return None
+    code = str(match.group(1))
+    scene_s = str(match.group(2))
+    speaker = str(match.group(3))
+    line_s = str(match.group(4))
+    if code.lower() == "dialog":
+        return None
+    return (code, int(scene_s), speaker.lower(), int(line_s))
+
+
+def build_voice_signature(source_files: Iterable[str]) -> VoiceSignature | None:
+    parsed = [info for sf in source_files if sf and (info := parse_vo_source_file(sf)) is not None]
+    if not parsed:
+        return None
+    code_counts = Counter(item[0] for item in parsed)
+    dom_code = min(code_counts, key=lambda code: (-code_counts[code], code))
+    filtered = [item for item in parsed if item[0] == dom_code]
+    scene_counts = Counter(item[1] for item in filtered)
+    dom_scene = min(scene_counts, key=lambda sc: (-scene_counts[sc], sc))
+    speaker_min: dict[str, int] = {}
+    for _, sc, speaker, line_num in filtered:
+        if sc == dom_scene and (speaker not in speaker_min or line_num < speaker_min[speaker]):
+            speaker_min[speaker] = line_num
+    return VoiceSignature(code=dom_code, dom_scene=dom_scene, speaker_min_lines=speaker_min)
+
+
+def is_coop_vo(code: str, scene: int) -> bool:
+    return bool(_COP_CODE_RE.search(code)) or scene >= 1_000_000
+
+
+def detect_sentinel_vo_scenes(
+    vo_sigs: Iterable[VoiceSignature | None],
+) -> frozenset[tuple[str, int]]:
+    code_scenes: dict[str, set[int]] = defaultdict(set)
+    for sig in vo_sigs:
+        if sig is not None:
+            code_scenes[sig.code].add(sig.dom_scene)
+    sentinels: set[tuple[str, int]] = set()
+    for code, scenes in code_scenes.items():
+        if _COP_CODE_RE.search(code):
+            continue
+        normal_scenes = sorted(sc for sc in scenes if sc < 1_000_000)
+        in_sentinel = False
+        prev_sc: int | None = None
+        for sc in normal_scenes:
+            if sc >= 90 and (prev_sc is None or sc - prev_sc > 15):
+                in_sentinel = True
+            if in_sentinel:
+                sentinels.add((code, sc))
+            else:
+                prev_sc = sc
+    return frozenset(sentinels)
+
+
+def _compare_vo_sigs(
+    sig_a: VoiceSignature | None,
+    sig_b: VoiceSignature | None,
+    sentinel_vo: AbstractSet[tuple[str, int]],
+) -> int:
+    if sig_a is None or sig_b is None or sig_a.code != sig_b.code:
+        return 0
+    code = sig_a.code
+    if (code, sig_a.dom_scene) in sentinel_vo or (code, sig_b.dom_scene) in sentinel_vo:
+        return 0
+    if is_coop_vo(code, sig_a.dom_scene) or is_coop_vo(code, sig_b.dom_scene):
+        if sig_a.dom_scene != sig_b.dom_scene:
+            return 0
+    elif sig_a.dom_scene != sig_b.dom_scene:
+        return -1 if sig_a.dom_scene < sig_b.dom_scene else 1
+    shared = sig_a.speaker_min_lines.keys() & sig_b.speaker_min_lines.keys()
+    if shared:
+        lt = sum(1 for spk in shared if sig_a.speaker_min_lines[spk] < sig_b.speaker_min_lines[spk])
+        gt = sum(1 for spk in shared if sig_a.speaker_min_lines[spk] > sig_b.speaker_min_lines[spk])
+        if lt > gt:
+            return -1
+        if gt > lt:
+            return 1
+    return 0
+
+
+def _tarjan_scc[T: (int, str)](
+    nodes: Sequence[T],
+    adj: Mapping[T, AbstractSet[T]],
+) -> list[list[T]]:
+    node_set = set(nodes)
+    index_counter = 0
+    stack: list[T] = []
+    on_stack: set[T] = set()
+    index: dict[T, int] = {}
+    lowlink: dict[T, int] = {}
+    sccs: list[list[T]] = []
+
+    for root in nodes:
+        if root in index:
+            continue
+        call_stack: list[tuple[T, list[T], int]] = [
+            (root, sorted(nb for nb in adj.get(root, ()) if nb in node_set), 0)
+        ]
+        index[root] = lowlink[root] = index_counter
+        index_counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        while call_stack:
+            v, nbrs, idx = call_stack[-1]
+            if idx < len(nbrs):
+                call_stack[-1] = (v, nbrs, idx + 1)
+                w = nbrs[idx]
+                if w not in index:
+                    index[w] = lowlink[w] = index_counter
+                    index_counter += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    call_stack.append((w, sorted(nb for nb in adj.get(w, ()) if nb in node_set), 0))
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], index[w])
+            else:
+                call_stack.pop()
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[v])
+                if lowlink[v] == index[v]:
+                    comp: list[T] = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        comp.append(w)
+                        if w == v:
+                            break
+                    sccs.append(comp)
+    return sccs
+
+
+def scc_kahn_order[T: (int, str), K: _Comparable](
+    nodes: Sequence[T],
+    adj: Mapping[T, AbstractSet[T]],
+    sort_keys: Mapping[T, K],
+) -> list[T]:
+    if len(nodes) <= 1:
+        return list(nodes)
+    sccs = _tarjan_scc(nodes, adj)
+    node_to_scc: dict[T, int] = {}
+    scc_members: dict[int, list[T]] = {}
+    scc_min_key: dict[int, K] = {}
+    for cid, comp in enumerate(sccs):
+        comp_sorted = sorted(comp, key=lambda item: sort_keys[item])
+        scc_members[cid] = comp_sorted
+        scc_min_key[cid] = sort_keys[comp_sorted[0]]
+        for item in comp:
+            node_to_scc[item] = cid
+
+    scc_adj: dict[int, set[int]] = {cid: set() for cid in scc_members}
+    scc_indeg: dict[int, int] = dict.fromkeys(scc_members, 0)
+    for src in nodes:
+        cu = node_to_scc[src]
+        for dst in adj.get(src, ()):
+            if (cv := node_to_scc.get(dst)) is not None and cu != cv and cv not in scc_adj[cu]:
+                scc_adj[cu].add(cv)
+                scc_indeg[cv] += 1
+
+    heap: list[tuple[K, int]] = [
+        (scc_min_key[cid], cid) for cid, deg in scc_indeg.items() if deg == 0
+    ]
+    heapq.heapify(heap)
+    out: list[T] = []
+    while heap:
+        _, cid = heapq.heappop(heap)
+        out.extend(scc_members[cid])
+        for nxt in scc_adj[cid]:
+            scc_indeg[nxt] -= 1
+            if scc_indeg[nxt] == 0:
+                heapq.heappush(heap, (scc_min_key[nxt], nxt))
+    assert len(out) == len(nodes)
+    return out
 
 
 def encode_dialog_id_list(ids: Sequence[int]) -> str:
@@ -50,16 +249,22 @@ class OrderedReminderLine(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 
 class QuestConversationInput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     conv_key: str
+    source_kind: ConversationSourceKind = "talk"
+    is_narrator: bool = False
     talk_id: int | None = None
     alias_talk_ids: tuple[int, ...] = ()
     init_dialog_id: int | None = None
     coop_sub_id: int | None = None
     explicit_sub_id: int | None = None
+    weak_sub_id: int | None = None
     is_post_subquest_hint: bool = False
     quest_links: tuple[dm.RawQuestTalkLink, ...] = ()
     codex_sub_id: int | None = None
     codex_order: tuple[int, int] | None = None
     next_talk_ids: tuple[int, ...] = ()
+    node_ids: tuple[int, ...] = ()
+    voice_sig: VoiceSignature | None = None
+    ia_qbin_dialog_ids: frozenset[int] = frozenset()
 
 
 class GroupConversationInput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
@@ -310,12 +515,49 @@ def _component_preferred_roots(
     return _dedup_roots(init_in_comp, rest)
 
 
+def _flatten_interaction_order(
+    interaction_info: dm.RawInterActionInfo,
+    adjacency: Mapping[int, tuple[int, ...]],
+    node_map: Mapping[int, dm.RawDialogNode],
+) -> list[int]:
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for grp in interaction_info.groups:
+        if not grp:
+            continue
+        grp_ids: list[int] = []
+        is_sel: dict[int, bool] = {}
+        for did, sel in grp:
+            if did not in is_sel:
+                grp_ids.append(did)
+                is_sel[did] = sel
+        if len(grp_ids) > 1:
+            gset = set(grp_ids)
+            g_adj: dict[int, set[int]] = {did: set() for did in grp_ids}
+            for did in grp_ids:
+                for nxt in adjacency.get(did, ()):
+                    if nxt in gset and nxt != did:
+                        g_adj[did].add(nxt)
+                if (raw_node := node_map.get(did)) is not None:
+                    for nxt in raw_node.next_dialogs:
+                        if nxt in gset and nxt != did:
+                            g_adj[did].add(nxt)
+            g_keys = {did: (1 if is_sel[did] else 0, idx) for idx, did in enumerate(grp_ids)}
+            grp_ids = scc_kahn_order(grp_ids, g_adj, g_keys)
+        for did in grp_ids:
+            if did not in seen:
+                seen.add(did)
+                ordered.append(did)
+    return ordered
+
+
 def order_dialog_nodes(
     nodes: Sequence[dm.RawDialogNode],
     nonempty_node_ids: AbstractSet[int],
     *,
     init_dialog_id: int | None = None,
     preferred_order: Sequence[int] = (),
+    interaction_info: dm.RawInterActionInfo | None = None,
 ) -> list[OrderedDialogLine]:
     if not nodes:
         return []
@@ -336,13 +578,32 @@ def order_dialog_nodes(
         if init_dialog_id in empty_choices:
             bridged_choices.update(empty_choices[init_dialog_id])
 
+    effective_preferred: Sequence[int] = preferred_order
+    if interaction_info is not None and interaction_info.groups:
+        ia_order = _flatten_interaction_order(interaction_info, adjacency, node_map)
+        ia_in_present = [did for did in ia_order if did in present]
+        has_next_branch = any(len(adjacency.get(nid, ())) > 1 for nid in present)
+        has_choice = any(
+            _is_explicit_choice(node_map[nid]) or nid in bridged_choices for nid in present
+        )
+        if (
+            not interaction_info.has_branch
+            and not has_next_branch
+            and not has_choice
+            and len(ia_in_present) == len(present)
+        ):
+            return _materialize_lines(
+                ia_in_present, node_map, adjacency, bridged_choices, _EMPTY_INT_SET
+            )
+        effective_preferred = ia_order
+
     input_rank: dict[int, int] = {}
     for idx, node in enumerate(nodes):
         input_rank.setdefault(node.id, idx)
 
     ia_rank: dict[int, int] = {}
     next_ia_rank = 0
-    for dialog_id in preferred_order:
+    for dialog_id in effective_preferred:
         if dialog_id in present:
             if dialog_id not in ia_rank:
                 ia_rank[dialog_id] = next_ia_rank
@@ -353,19 +614,50 @@ def order_dialog_nodes(
                     ia_rank[target_id] = next_ia_rank
                     next_ia_rank += 1
 
-    components = _weakly_connected_components(present, adjacency)
+    order_adjacency = adjacency
+    if preferred and ia_rank:
+        init_targets = {pid for pid in preferred if pid in ia_rank}
+        if init_targets:
+            pruned: dict[int, tuple[int, ...]] = {}
+            changed = False
+            for src_id, dsts in adjacency.items():
+                if src_id in ia_rank and any(
+                    dst_id in init_targets and ia_rank[dst_id] < ia_rank[src_id] for dst_id in dsts
+                ):
+                    pruned[src_id] = tuple(
+                        dst_id
+                        for dst_id in dsts
+                        if not (dst_id in init_targets and ia_rank[dst_id] < ia_rank[src_id])
+                    )
+                    changed = True
+                else:
+                    pruned[src_id] = dsts
+            if changed:
+                order_adjacency = pruned
+
+    components = _weakly_connected_components(present, order_adjacency)
     if len(components) == 1:
         comp = components[0]
         comp_preferred = _component_preferred_roots(comp, present, preferred, ia_rank, input_rank)
-        ordered_ids = _merge_deferred_dfs_order(present, adjacency, comp_preferred)
+        ordered_ids = _merge_deferred_dfs_order(present, order_adjacency, comp_preferred)
     else:
 
-        def comp_sort_key(comp: list[int]) -> tuple[int, int, int, int]:
+        def comp_sort_key(comp: list[int]) -> tuple[int, int, int, int, int]:
+            comp_set = set(comp)
             ia_hits = [ia_rank[nid] for nid in comp if nid in ia_rank]
             in_min = min(input_rank[nid] for nid in comp)
+            init_outside_ia = (
+                0
+                if (
+                    ia_rank
+                    and preferred
+                    and any(pid in comp_set and pid not in ia_rank for pid in preferred)
+                )
+                else 1
+            )
             if ia_hits:
-                return (0, min(ia_hits), in_min, comp[0])
-            return (1, 0, in_min, comp[0])
+                return (init_outside_ia, 0, min(ia_hits), in_min, comp[0])
+            return (init_outside_ia, 1, 0, in_min, comp[0])
 
         components.sort(key=comp_sort_key)
         ordered_ids = []
@@ -373,7 +665,7 @@ def order_dialog_nodes(
             comp_set = set(comp)
             comp_adj = {
                 node_id: tuple(
-                    dst_id for dst_id in adjacency.get(node_id, ()) if dst_id in comp_set
+                    dst_id for dst_id in order_adjacency.get(node_id, ()) if dst_id in comp_set
                 )
                 for node_id in comp
             }
@@ -588,6 +880,8 @@ def order_chapter_quests(
     *,
     codex_order: Mapping[int, int] | None = None,
     suggest_track: Mapping[int, Sequence[int]] | None = None,
+    pre_quests: Mapping[int, Sequence[int]] | None = None,
+    hidden_quests: AbstractSet[int] | None = None,
 ) -> list[int]:
     members = sorted(set(member_quest_ids))
     if len(members) <= 1:
@@ -616,6 +910,17 @@ def order_chapter_quests(
         for prev_q, next_q in itertools.pairwise(codex_chain):
             add_edge(prev_q, next_q)
 
+    pre_edge_set: set[tuple[int, int]] = set()
+    if pre_quests:
+        for dst in members:
+            for src in pre_quests.get(dst, ()):
+                if src not in member_set or src == dst:
+                    continue
+                if src in codex_in_chapter and dst in codex_in_chapter:
+                    continue
+                add_edge(src, dst)
+                pre_edge_set.add((src, dst))
+
     if suggest_track:
         raw_edges = {
             (src, dst)
@@ -624,7 +929,7 @@ def order_chapter_quests(
             if dst in member_set and dst != src
         }
         for src, dst in sorted(raw_edges):
-            if (dst, src) in raw_edges:
+            if (dst, src) in raw_edges or (dst, src) in pre_edge_set:
                 continue
             if src in codex_in_chapter and dst in codex_in_chapter:
                 continue
@@ -638,32 +943,145 @@ def order_chapter_quests(
             0 if (pin_begin and qid == begin_id) else 1,
             0 if qid in codex_in_chapter else 1,
             codex_in_chapter.get(qid, 0),
+            1 if (hidden_quests is not None and qid in hidden_quests) else 0,
             qid,
         )
         for qid in members
     }
-    heap = [(sort_keys[qid], qid) for qid, deg in in_degree.items() if deg == 0]
-    heapq.heapify(heap)
-    ordered: list[int] = []
-    emitted: set[int] = set()
-    while len(emitted) < len(members):
-        if not heap:
-            next_q = min(
-                (qid for qid in members if qid not in emitted),
-                key=lambda qid: (in_degree[qid], sort_keys[qid]),
-            )
-            heapq.heappush(heap, (sort_keys[next_q], next_q))
-        _, cur_q = heapq.heappop(heap)
-        if cur_q in emitted:
+    return scc_kahn_order(members, adjacency, sort_keys)
+
+
+def compute_effective_subquest_orders(
+    subquests: Sequence[dm.RawSubquest],
+    *,
+    codex_sub_seq: Sequence[int] = (),
+    quest_talks: Sequence[dm.RawQuestTalkLink] = (),
+) -> dict[int, int]:
+    sub_order_map: dict[int, int] = {}
+    sub_hidden: dict[int, bool] = {}
+    finish_talk_to_subs: dict[int, set[int]] = defaultdict(set)
+    finish_sub_deps: list[tuple[int, int]] = []
+    for subquest in subquests:
+        sid = subquest.sub_id
+        if sid in sub_order_map:
             continue
-        emitted.add(cur_q)
-        ordered.append(cur_q)
-        for neighbor in adjacency[cur_q]:
-            if neighbor not in emitted:
-                in_degree[neighbor] -= 1
-                if in_degree[neighbor] <= 0:
-                    heapq.heappush(heap, (sort_keys[neighbor], neighbor))
-    return ordered
+        sub_order_map[sid] = subquest.order
+        sub_hidden[sid] = subquest.show_type == QUEST_SHOW_HIDDEN
+        for fc in subquest.finish_conds:
+            if fc.type == QUEST_CONTENT_COMPLETE_TALK and fc.param:
+                finish_talk_to_subs[fc.param[0]].add(sid)
+            elif (
+                fc.type == QUEST_CONTENT_QUEST_STATE_EQUAL
+                and len(fc.param) >= 2
+                and fc.param[1] == 3
+                and fc.param[0] != sid
+            ):
+                finish_sub_deps.append((fc.param[0], sid))
+    if len(sub_order_map) <= 1:
+        return sub_order_map
+
+    valid_subs = set(sub_order_map)
+    talk_active_bc: dict[int, set[int]] = defaultdict(set)
+    talk_fin_bc: dict[int, set[int]] = defaultdict(set)
+    talk_bc_comb: dict[int, str | None] = {}
+    for qt in quest_talks:
+        tid = qt.talk_id
+        talk_bc_comb.setdefault(tid, qt.begin_cond_comb)
+        if (qt.begin_cond_comb or "").strip() == "LOGIC_NOT":
+            continue
+        for bc in qt.begin_conds:
+            talk_active_bc[tid].update(
+                _cond_subquest_set(
+                    bc, target_state=QUEST_STATE_UNFINISHED, valid_sub_ids=valid_subs
+                )
+            )
+            talk_fin_bc[tid].update(
+                _cond_subquest_set(bc, target_state=QUEST_STATE_FINISHED, valid_sub_ids=valid_subs)
+            )
+
+    codex_sub_rank: dict[int, int] = {}
+    seen_bsubs: list[int] = []
+    for bs in codex_sub_seq:
+        if bs in valid_subs and bs not in codex_sub_rank:
+            codex_sub_rank[bs] = len(seen_bsubs)
+            seen_bsubs.append(bs)
+
+    sub_dag_edges: list[tuple[int, int]] = []
+    if any(
+        sub_order_map[seen_bsubs[i]] > sub_order_map[seen_bsubs[j]]
+        for i in range(len(seen_bsubs))
+        for j in range(i + 1, len(seen_bsubs))
+    ):
+        sub_dag_edges.extend(itertools.pairwise(seen_bsubs))
+
+    hidden_exec_edges: set[tuple[int, int]] = set()
+    for child_s, parent_s in finish_sub_deps:
+        if (
+            child_s in valid_subs
+            and parent_s in valid_subs
+            and sub_hidden[child_s]
+            and sub_order_map[child_s] > sub_order_map[parent_s]
+        ):
+            if (
+                child_s in codex_sub_rank
+                and parent_s in codex_sub_rank
+                and codex_sub_rank[child_s] > codex_sub_rank[parent_s]
+            ):
+                continue
+            hidden_exec_edges.add((child_s, parent_s))
+
+    for tid, comp_subs in finish_talk_to_subs.items():
+        if len(comp_subs) != 1:
+            continue
+        parent_s = next(iter(comp_subs))
+        if parent_s not in valid_subs:
+            continue
+        if (talk_bc_comb.get(tid) or "").strip() in _AND_COMBS and parent_s in talk_active_bc.get(
+            tid, ()
+        ):
+            for child_s in talk_fin_bc.get(tid, ()):
+                if (
+                    child_s != parent_s
+                    and sub_hidden[child_s]
+                    and sub_order_map[child_s] > sub_order_map[parent_s]
+                ):
+                    if (
+                        child_s in codex_sub_rank
+                        and parent_s in codex_sub_rank
+                        and codex_sub_rank[child_s] > codex_sub_rank[parent_s]
+                    ):
+                        continue
+                    hidden_exec_edges.add((child_s, parent_s))
+
+    if hidden_exec_edges:
+        sub_dag_edges.extend(itertools.pairwise(seen_bsubs))
+        sub_dag_edges.extend(sorted(hidden_exec_edges))
+
+    if not sub_dag_edges:
+        return sub_order_map
+
+    s_adj: dict[int, set[int]] = {sid: set() for sid in valid_subs}
+    min_parent_ord: dict[int, int] = {}
+    for src_s, dst_s in sub_dag_edges:
+        s_adj[src_s].add(dst_s)
+        if (src_s, dst_s) in hidden_exec_edges:
+            pord = sub_order_map[dst_s]
+            if src_s not in min_parent_ord or pord < min_parent_ord[src_s]:
+                min_parent_ord[src_s] = pord
+
+    s_keys: dict[int, tuple[float, int, int, int]] = {}
+    for sid in valid_subs:
+        if sid in min_parent_ord:
+            s_keys[sid] = (min_parent_ord[sid] - 0.5, 0, sub_order_map[sid], sid)
+        else:
+            s_keys[sid] = (
+                float(sub_order_map[sid]),
+                1 if sub_hidden[sid] else 0,
+                sub_order_map[sid],
+                sid,
+            )
+    ordered_subs = scc_kahn_order(sorted(valid_subs), s_adj, s_keys)
+    return {sid: idx for idx, sid in enumerate(ordered_subs)}
 
 
 def attribute_and_order_quest_conversations(
@@ -672,18 +1090,25 @@ def attribute_and_order_quest_conversations(
     *,
     finish_cond_conv_map: Mapping[int, Sequence[str]] | None = None,
     subquest_has_desc: Mapping[int, bool] | None = None,
+    effective_sub_orders: Mapping[int, int] | None = None,
+    codex_sub_seq: Sequence[int] = (),
+    quest_talks: Sequence[dm.RawQuestTalkLink] = (),
+    story_data: dm.RawStoryQuestData | None = None,
 ) -> list[AttributedQuestConversation]:
     if not conversations:
         return []
     unique_subquests: list[dm.RawSubquest] = []
-    sub_order_map: dict[int, int] = {}
+    raw_sub_order_map: dict[int, int] = {}
+    sub_hidden: dict[int, bool] = {}
     sub_tier_map: dict[int, int] = {}
     for subquest in subquests:
-        if subquest.sub_id in sub_order_map:
+        if subquest.sub_id in raw_sub_order_map:
             continue
         unique_subquests.append(subquest)
-        sub_order_map[subquest.sub_id] = subquest.order
-        if subquest.show_type == QUEST_SHOW_HIDDEN:
+        raw_sub_order_map[subquest.sub_id] = subquest.order
+        is_hid = subquest.show_type == QUEST_SHOW_HIDDEN
+        sub_hidden[subquest.sub_id] = is_hid
+        if is_hid:
             sub_tier_map[subquest.sub_id] = 2
         else:
             has_desc = (
@@ -692,16 +1117,44 @@ def attribute_and_order_quest_conversations(
                 else bool(subquest.desc_hash or subquest.step_desc_hash)
             )
             sub_tier_map[subquest.sub_id] = 0 if has_desc else 1
-    valid_subs = set(sub_order_map)
+    valid_subs = set(raw_sub_order_map)
+
+    if effective_sub_orders is not None:
+        sub_order_map = {
+            sid: effective_sub_orders.get(sid, raw_sub_order_map[sid]) for sid in valid_subs
+        }
+    else:
+        inferred_codex_seq: Sequence[int] = codex_sub_seq
+        if not inferred_codex_seq:
+            codex_ordered = sorted(
+                (
+                    (conv.codex_order, conv.codex_sub_id)
+                    for conv in conversations
+                    if conv.codex_sub_id is not None and conv.codex_order is not None
+                ),
+                key=lambda item: item[0],
+            )
+            inferred_codex_seq = [sid for _, sid in codex_ordered]
+        all_qtalks = quest_talks or tuple(
+            link for conv in conversations for link in conv.quest_links
+        )
+        sub_order_map = compute_effective_subquest_orders(
+            unique_subquests,
+            codex_sub_seq=inferred_codex_seq,
+            quest_talks=all_qtalks,
+        )
+
     conv_by_key = {conv.conv_key: conv for conv in conversations}
     convs_by_talk_id: dict[int, list[str]] = defaultdict(list)
+    fg_by_talk_id: dict[int, list[str]] = defaultdict(list)
     for conv in conversations:
         talk_ids = (
             *((conv.talk_id,) if conv.talk_id is not None else ()),
             *conv.alias_talk_ids,
         )
+        target_index = fg_by_talk_id if conv.is_narrator else convs_by_talk_id
         for tid in dict.fromkeys(talk_ids):
-            convs_by_talk_id[tid].append(conv.conv_key)
+            target_index[tid].append(conv.conv_key)
 
     completing_by_sub: dict[int, set[str]] = defaultdict(set)
     completed_by_conv: dict[str, set[int]] = defaultdict(set)
@@ -709,7 +1162,7 @@ def attribute_and_order_quest_conversations(
         for sub_id, conv_keys in finish_cond_conv_map.items():
             if sub_id in valid_subs:
                 for conv_key in conv_keys:
-                    if conv_key in conv_by_key:
+                    if conv_key in conv_by_key and not conv_by_key[conv_key].is_narrator:
                         completing_by_sub[sub_id].add(conv_key)
                         completed_by_conv[conv_key].add(sub_id)
     else:
@@ -730,6 +1183,11 @@ def attribute_and_order_quest_conversations(
             for sub_id in _cond_subquest_set(cond, target_state=state, valid_sub_ids=valid_subs)
         }
 
+    def is_and_comb(links: Sequence[dm.RawQuestTalkLink]) -> bool:
+        return not links or all(
+            (link.begin_cond_comb or "").strip() in _AND_COMBS for link in links
+        )
+
     def pick_earliest_sub(sub_ids: AbstractSet[int]) -> int:
         return min(
             sub_ids,
@@ -742,29 +1200,94 @@ def attribute_and_order_quest_conversations(
             key=lambda sub_id: (-sub_order_map[sub_id], sub_tier_map[sub_id], sub_id),
         )
 
+    vo_sigs: dict[str, VoiceSignature | None] = {
+        conv.conv_key: conv.voice_sig for conv in conversations
+    }
+    sentinel_vo = detect_sentinel_vo_scenes(vo_sigs.values())
+
     subquest_of: dict[str, int] = {}
     post_flags: set[str] = set()
-    for conv in conversations:
-        if conv.explicit_sub_id is not None and conv.explicit_sub_id in valid_subs:
-            subquest_of[conv.conv_key] = conv.explicit_sub_id
-            if conv.is_post_subquest_hint:
-                post_flags.add(conv.conv_key)
-        elif completed := completed_by_conv.get(conv.conv_key):
-            subquest_of[conv.conv_key] = pick_earliest_sub(completed)
-        elif conv.coop_sub_id is not None and conv.coop_sub_id in valid_subs:
-            subquest_of[conv.conv_key] = conv.coop_sub_id
+    story_order_of: dict[str, tuple[int, int]] = {}
 
     for conv in conversations:
+        if conv.codex_sub_id is not None and conv.codex_sub_id in valid_subs:
+            subquest_of[conv.conv_key] = conv.codex_sub_id
+
+    q_story_sub_orders = story_data.fg_sub_orders if story_data is not None else {}
+    for conv in conversations:
+        ck = conv.conv_key
+        if ck in subquest_of or not conv.is_narrator or conv.talk_id is None:
+            continue
+        if hits := q_story_sub_orders.get(conv.talk_id):
+            valid_hits = [(sid, oidx) for sid, oidx in hits if sid in valid_subs]
+            if valid_hits:
+                s_best, o_best = min(
+                    valid_hits,
+                    key=lambda pair: (
+                        1 if sub_hidden[pair[0]] else 0,
+                        sub_order_map[pair[0]],
+                        pair[0],
+                        pair[1],
+                    ),
+                )
+                subquest_of[ck] = s_best
+                story_order_of[ck] = (s_best, o_best)
+
+    for conv in conversations:
+        ck = conv.conv_key
+        if ck in subquest_of or conv.is_narrator or conv.source_kind == "quest_dialog":
+            continue
+        if conv.explicit_sub_id is not None and conv.explicit_sub_id in valid_subs:
+            subquest_of[ck] = conv.explicit_sub_id
+            if conv.is_post_subquest_hint:
+                post_flags.add(ck)
+        elif completed := completed_by_conv.get(ck):
+            comp_subs = set(completed)
+            act_bc = mentioned_subs(conv.quest_links, QUEST_STATE_UNFINISHED)
+            fin_bc = mentioned_subs(conv.quest_links, QUEST_STATE_FINISHED)
+            and_comb = is_and_comb(conv.quest_links)
+            if len(comp_subs) > 1 and (inter := comp_subs & act_bc):
+                comp_subs = inter
+            vis_act = {sid for sid in act_bc if not sub_hidden[sid]}
+            if not (comp_subs & act_bc) and vis_act:
+                if all(sub_hidden[sid] for sid in comp_subs) and (and_comb or len(vis_act) == 1):
+                    subquest_of[ck] = pick_earliest_sub(vis_act)
+                    continue
+                if (
+                    len(vis_act) == 1
+                    and and_comb
+                    and sub_order_map[next(iter(vis_act))]
+                    < min(sub_order_map[sid] for sid in comp_subs)
+                ):
+                    subquest_of[ck] = next(iter(vis_act))
+                    continue
+            if len(comp_subs) == 1:
+                subquest_of[ck] = next(iter(comp_subs))
+            elif fin_bc:
+                max_req_ord = max(sub_order_map[sid] for sid in fin_bc)
+                after_subs = {sid for sid in comp_subs if sub_order_map[sid] >= max_req_ord}
+                subquest_of[ck] = pick_earliest_sub(after_subs or comp_subs)
+            else:
+                subquest_of[ck] = pick_earliest_sub(comp_subs)
+        elif conv.coop_sub_id is not None and conv.coop_sub_id in valid_subs:
+            subquest_of[ck] = conv.coop_sub_id
+
+    for conv in conversations:
+        ck = conv.conv_key
         if (
-            conv.conv_key not in subquest_of
+            ck not in subquest_of
+            and not conv.is_narrator
+            and conv.source_kind != "quest_dialog"
             and conv.quest_links
             and (unfinished_subs := mentioned_subs(conv.quest_links, QUEST_STATE_UNFINISHED))
         ):
-            subquest_of[conv.conv_key] = pick_earliest_sub(unfinished_subs)
+            subquest_of[ck] = pick_earliest_sub(unfinished_subs)
 
     parents_of: dict[str, set[str]] = defaultdict(set)
     next_talk_edges: list[tuple[str, str]] = []
     for conv in conversations:
+        if conv.is_narrator:
+            continue
         for link in conv.quest_links:
             for next_talk_id in link.next_talks:
                 matches = convs_by_talk_id.get(next_talk_id, ())
@@ -783,7 +1306,7 @@ def attribute_and_order_quest_conversations(
         changed = False
         for conv in conversations:
             conv_key = conv.conv_key
-            if conv_key not in subquest_of:
+            if conv_key not in subquest_of and not conv.is_narrator:
                 parent_subs = {
                     subquest_of[parent_key]
                     for parent_key in parents_of.get(conv_key, ())
@@ -794,7 +1317,12 @@ def attribute_and_order_quest_conversations(
                     changed = True
 
     for conv in conversations:
-        if conv.conv_key not in subquest_of and conv.quest_links:
+        if (
+            conv.conv_key not in subquest_of
+            and not conv.is_narrator
+            and conv.source_kind != "quest_dialog"
+            and conv.quest_links
+        ):
             link_candidates = {
                 pick_latest_sub(req)
                 if (
@@ -813,13 +1341,180 @@ def attribute_and_order_quest_conversations(
                 subquest_of[conv.conv_key] = pick_earliest_sub(link_candidates)
                 post_flags.add(conv.conv_key)
 
+    talk_to_sub: dict[int, int] = {}
+    ia_node_to_convs: dict[int, list[str]] = defaultdict(list)
+    init_dialog_to_talk: dict[int, int] = {}
+    for qt in quest_talks:
+        if qt.init_dialog is not None:
+            init_dialog_to_talk.setdefault(qt.init_dialog, qt.talk_id)
     for conv in conversations:
+        if conv.source_kind == "talk" and not conv.is_narrator:
+            for link in conv.quest_links:
+                if link.init_dialog is not None:
+                    init_dialog_to_talk.setdefault(link.init_dialog, link.talk_id)
+            if (sid := subquest_of.get(conv.conv_key)) is not None:
+                for tid in (
+                    *((conv.talk_id,) if conv.talk_id is not None else ()),
+                    *conv.alias_talk_ids,
+                ):
+                    talk_to_sub.setdefault(tid, sid)
+            for ia_nid in conv.ia_qbin_dialog_ids:
+                ia_node_to_convs[ia_nid].append(conv.conv_key)
+
+    qdialog_before_edges: list[tuple[str, str]] = []
+    for conv in conversations:
+        ck = conv.conv_key
+        if ck in subquest_of or conv.source_kind != "quest_dialog":
+            continue
+        matched_s: int | None = None
+        for nid in conv.node_ids:
+            if ia_targets := ia_node_to_convs.get(nid):
+                attr_targets = [(subquest_of[tk], tk) for tk in ia_targets if tk in subquest_of]
+                if attr_targets:
+                    matched_s, target_k = min(
+                        attr_targets,
+                        key=lambda pair: (
+                            sub_tier_map[pair[0]],
+                            sub_order_map[pair[0]],
+                            pair[0],
+                            pair[1],
+                        ),
+                    )
+                    qdialog_before_edges.append((ck, target_k))
+                    break
+        if matched_s is None:
+            for nid in conv.node_ids:
+                if (tid := init_dialog_to_talk.get(nid)) is not None and tid in talk_to_sub:
+                    matched_s = talk_to_sub[tid]
+                    break
+        if matched_s is None:
+            for nid in conv.node_ids:
+                prefix_id = nid // 100
+                if prefix_id in talk_to_sub:
+                    matched_s = talk_to_sub[prefix_id]
+                    break
+                if prefix_id in valid_subs and not sub_hidden[prefix_id]:
+                    matched_s = prefix_id
+                    break
+        if matched_s is not None:
+            subquest_of[ck] = matched_s
+
+    anchored_by_code: dict[str, list[tuple[int, dict[str, int], int, int]]] = defaultdict(list)
+    for conv in conversations:
+        ck = conv.conv_key
         if (
-            conv.conv_key not in subquest_of
-            and conv.codex_sub_id is not None
-            and conv.codex_sub_id in valid_subs
+            (sid := subquest_of.get(ck)) is not None
+            and (sig := vo_sigs[ck]) is not None
+            and (sig.code, sig.dom_scene) not in sentinel_vo
         ):
-            subquest_of[conv.conv_key] = conv.codex_sub_id
+            anchored_by_code[sig.code].append(
+                (sig.dom_scene, sig.speaker_min_lines, sub_order_map[sid], sid)
+            )
+
+    def anchor_precedes_on_shared_speaker(
+        anchor_spk_min: Mapping[str, int],
+        target_spk_min: Mapping[str, int],
+    ) -> bool:
+        shared = anchor_spk_min.keys() & target_spk_min.keys()
+        if not shared:
+            return False
+        le_cnt = sum(1 for spk in shared if anchor_spk_min[spk] <= target_spk_min[spk])
+        return le_cnt > len(shared) - le_cnt
+
+    def pick_same_scene_sub(
+        same_sc: Sequence[tuple[int, dict[str, int], int, int]],
+        target_spk_min: Mapping[str, int],
+    ) -> int:
+        if len({a[3] for a in same_sc}) > 1 and target_spk_min:
+            le_same = [
+                a for a in same_sc if anchor_precedes_on_shared_speaker(a[1], target_spk_min)
+            ]
+            if le_same:
+                return max(le_same, key=lambda a: (a[2], -a[3]))[3]
+        return min(same_sc, key=lambda a: (a[2], a[3]))[3]
+
+    coop_cross_quest: set[str] = set()
+    for conv in conversations:
+        ck = conv.conv_key
+        if ck in subquest_of:
+            continue
+        sig = vo_sigs[ck]
+        if sig is None or (sig.code, sig.dom_scene) in sentinel_vo:
+            continue
+        code, sc = sig.code, sig.dom_scene
+        if is_coop_vo(code, sc):
+            if sc in valid_subs:
+                subquest_of[ck] = sc
+            elif same_sc := [a for a in anchored_by_code.get(code, ()) if a[0] == sc]:
+                subquest_of[ck] = pick_same_scene_sub(same_sc, sig.speaker_min_lines)
+            else:
+                coop_cross_quest.add(ck)
+        elif anchors := anchored_by_code.get(code):
+            if same_sc := [a for a in anchors if a[0] == sc]:
+                subquest_of[ck] = pick_same_scene_sub(same_sc, sig.speaker_min_lines)
+            else:
+                le = [a for a in anchors if a[0] < sc]
+                subquest_of[ck] = (
+                    max(le, key=lambda a: (a[0], a[2], -a[3]))[3]
+                    if le
+                    else min(anchors, key=lambda a: (a[0], a[2], a[3]))[3]
+                )
+
+    tier15_anch_fgs = [
+        (min(c.node_ids), sub_order_map[subquest_of[c.conv_key]], subquest_of[c.conv_key])
+        for c in conversations
+        if c.is_narrator and c.node_ids and c.conv_key in subquest_of
+    ]
+    anch_fg_min = min((a[0] for a in tier15_anch_fgs), default=0)
+    anch_fg_max = max((a[0] for a in tier15_anch_fgs), default=0)
+
+    for conv in conversations:
+        ck = conv.conv_key
+        if ck in subquest_of or ck in coop_cross_quest:
+            continue
+        if not conv.is_narrator:
+            if (
+                conv.source_kind == "talk"
+                and conv.talk_id is not None
+                and conv.talk_id in valid_subs
+                and conv.node_ids
+                and not completed_by_conv.get(ck)
+                and not any(link.begin_conds for link in conv.quest_links)
+                and all(nid // 100 == conv.talk_id for nid in conv.node_ids)
+            ):
+                subquest_of[ck] = conv.talk_id
+            continue
+        if conv.weak_sub_id is not None and conv.weak_sub_id in valid_subs:
+            subquest_of[ck] = conv.weak_sub_id
+            continue
+        if (
+            conv.talk_id is not None
+            and conv.talk_id in valid_subs
+            and conv.node_ids
+            and all(nid // 100 == conv.talk_id for nid in conv.node_ids)
+        ):
+            subquest_of[ck] = conv.talk_id
+            continue
+        sig = vo_sigs[ck]
+        is_sentinel = sig is not None and (sig.code, sig.dom_scene) in sentinel_vo
+        if conv.node_ids and (sig is None or is_sentinel):
+            my_nid = min(conv.node_ids)
+            tid_is_valid_sub = conv.talk_id is not None and conv.talk_id in valid_subs
+            if tier15_anch_fgs and (
+                not tid_is_valid_sub
+                or len(tier15_anch_fgs) >= 2
+                or (anch_fg_min <= my_nid <= anch_fg_max)
+            ):
+                le = [a for a in tier15_anch_fgs if a[0] < my_nid]
+                subquest_of[ck] = (
+                    max(le, key=lambda a: (a[0], a[1], -a[2]))[2]
+                    if le
+                    else min(tier15_anch_fgs, key=lambda a: (a[0], a[1], a[2]))[2]
+                )
+                continue
+            if tid_is_valid_sub:
+                assert conv.talk_id is not None
+                subquest_of[ck] = conv.talk_id
 
     edge_completers_by_sub = {
         sub_id: (
@@ -829,93 +1524,177 @@ def attribute_and_order_quest_conversations(
         )
         for sub_id, conv_keys in completing_by_sub.items()
     }
+    codex_pos_of = {
+        conv.conv_key: conv.codex_order for conv in conversations if conv.codex_order is not None
+    }
     adjacency: dict[str, set[str]] = {conv.conv_key: set() for conv in conversations}
-    in_degree: dict[str, int] = {conv.conv_key: 0 for conv in conversations}
+
+    def can_add_edge(src_key: str, dst_key: str) -> bool:
+        if src_key == dst_key:
+            return False
+        if (
+            src_key in codex_pos_of
+            and dst_key in codex_pos_of
+            and codex_pos_of[src_key] > codex_pos_of[dst_key]
+        ):
+            return False
+        su, sv = subquest_of.get(src_key), subquest_of.get(dst_key)
+        if su is None or sv is None:
+            return su is None and sv is None
+        return (sub_order_map[su], su) <= (sub_order_map[sv], sv)
 
     def add_edge(src_key: str, dst_key: str) -> None:
-        if src_key != dst_key and dst_key not in adjacency[src_key]:
+        if can_add_edge(src_key, dst_key):
             adjacency[src_key].add(dst_key)
-            in_degree[dst_key] += 1
 
     for src_key, dst_key in next_talk_edges:
         add_edge(src_key, dst_key)
+    for src_key, dst_key in qdialog_before_edges:
+        add_edge(src_key, dst_key)
+
+    if story_data is not None:
+        for fg_a, fg_b in story_data.fg_pair_edges:
+            a_keys = fg_by_talk_id.get(fg_a, ())
+            b_keys = fg_by_talk_id.get(fg_b, ())
+            if len(a_keys) == 1 and len(b_keys) == 1:
+                add_edge(a_keys[0], b_keys[0])
+
     for conv in conversations:
         conv_key = conv.conv_key
+        if conv.is_narrator:
+            continue
         if conv.quest_links:
-            for state, completer_first in (
-                (QUEST_STATE_UNFINISHED, False),
-                (QUEST_STATE_FINISHED, True),
-            ):
-                required_subs = _or_sets(
-                    [
-                        evaluate_begin_cond_required_subquests(
-                            link.begin_conds,
-                            link.begin_cond_comb,
-                            target_state=state,
-                            valid_sub_ids=valid_subs,
-                        )
-                        for link in conv.quest_links
-                    ]
-                )
-                for sub_id in required_subs:
-                    completers = edge_completers_by_sub.get(sub_id)
-                    if not completers or conv_key in completers:
-                        continue
-                    for completer_key in completers:
-                        if completer_first:
-                            add_edge(completer_key, conv_key)
-                        else:
-                            add_edge(conv_key, completer_key)
+            for sub_id in mentioned_subs(conv.quest_links, QUEST_STATE_UNFINISHED):
+                completers = edge_completers_by_sub.get(sub_id)
+                if not completers or conv_key in completers:
+                    continue
+                for completer_key in completers:
+                    if (
+                        subquest_of.get(conv_key) == subquest_of.get(completer_key)
+                        and _compare_vo_sigs(vo_sigs[conv_key], vo_sigs[completer_key], sentinel_vo)
+                        <= 0
+                    ):
+                        add_edge(conv_key, completer_key)
+            required_finished = _or_sets(
+                [
+                    evaluate_begin_cond_required_subquests(
+                        link.begin_conds,
+                        link.begin_cond_comb,
+                        target_state=QUEST_STATE_FINISHED,
+                        valid_sub_ids=valid_subs,
+                    )
+                    for link in conv.quest_links
+                ]
+            )
+            for sub_id in required_finished:
+                completers = edge_completers_by_sub.get(sub_id)
+                if not completers or conv_key in completers:
+                    continue
+                for completer_key in completers:
+                    if (
+                        _compare_vo_sigs(vo_sigs[completer_key], vo_sigs[conv_key], sentinel_vo)
+                        <= 0
+                    ):
+                        add_edge(completer_key, conv_key)
         if conv_key in post_flags:
             completers = edge_completers_by_sub.get(subquest_of[conv_key])
             if completers and conv_key not in completers:
                 for completer_key in completers:
-                    add_edge(completer_key, conv_key)
+                    if (
+                        _compare_vo_sigs(vo_sigs[completer_key], vo_sigs[conv_key], sentinel_vo)
+                        <= 0
+                    ):
+                        add_edge(completer_key, conv_key)
 
-    missing_sort_id = 1 << 62
+    by_sub: dict[int | None, list[QuestConversationInput]] = defaultdict(list)
+    for conv in conversations:
+        by_sub[subquest_of.get(conv.conv_key)].append(conv)
 
-    def sort_key(conv_key: str) -> tuple[int, int, int, int, int, tuple[int, int], int, int, str]:
+    for members in by_sub.values():
+        if len(members) <= 1:
+            continue
+        for i in range(len(members)):
+            a = members[i]
+            ka = a.conv_key
+            for j in range(i + 1, len(members)):
+                b = members[j]
+                kb = b.conv_key
+                if (
+                    ka in codex_pos_of
+                    and kb in codex_pos_of
+                    and codex_pos_of[ka] != codex_pos_of[kb]
+                ):
+                    if codex_pos_of[ka] < codex_pos_of[kb]:
+                        add_edge(ka, kb)
+                    else:
+                        add_edge(kb, ka)
+                    continue
+                if (
+                    ka in story_order_of
+                    and kb in story_order_of
+                    and story_order_of[ka][0] == story_order_of[kb][0]
+                ):
+                    if story_order_of[ka][1] < story_order_of[kb][1]:
+                        add_edge(ka, kb)
+                    elif story_order_of[kb][1] < story_order_of[ka][1]:
+                        add_edge(kb, ka)
+                    continue
+                if (
+                    a.source_kind == "quest_dialog"
+                    and b.source_kind == "talk"
+                    and any(init_dialog_to_talk.get(nid) == b.talk_id for nid in a.node_ids)
+                ):
+                    add_edge(ka, kb)
+                    continue
+                if (
+                    b.source_kind == "quest_dialog"
+                    and a.source_kind == "talk"
+                    and any(init_dialog_to_talk.get(nid) == a.talk_id for nid in b.node_ids)
+                ):
+                    add_edge(kb, ka)
+                    continue
+                vc = _compare_vo_sigs(vo_sigs[ka], vo_sigs[kb], sentinel_vo)
+                if vc < 0:
+                    add_edge(ka, kb)
+                elif vc > 0:
+                    add_edge(kb, ka)
+
+    missing_sort_id = _MISSING_SORT_ID
+
+    def sort_key(
+        conv_key: str,
+    ) -> tuple[int, int, int, int, tuple[int, int], int, int, int, int, str]:
         conv = conv_by_key[conv_key]
         talk_id = conv.talk_id if conv.talk_id is not None else missing_sort_id
         init_dialog = conv.init_dialog_id if conv.init_dialog_id is not None else missing_sort_id
         has_codex = 0 if conv.codex_order is not None else 1
         codex_pos = conv.codex_order if conv.codex_order is not None else (0, 0)
+        sig = vo_sigs[conv_key]
+        vo_sc = (
+            sig.dom_scene
+            if sig is not None
+            and (sig.code, sig.dom_scene) not in sentinel_vo
+            and not is_coop_vo(sig.code, sig.dom_scene)
+            else missing_sort_id
+        )
+        post_flag = int(conv_key in post_flags)
         if (sub_id := subquest_of.get(conv_key)) is None:
-            return (1, 0, 0, 0, has_codex, codex_pos, talk_id, init_dialog, conv_key)
+            return (1, 0, 0, has_codex, codex_pos, vo_sc, post_flag, talk_id, init_dialog, conv_key)
         return (
             0,
             sub_order_map[sub_id],
             sub_id,
-            int(conv_key in post_flags),
             has_codex,
             codex_pos,
+            vo_sc,
+            post_flag,
             talk_id,
             init_dialog,
             conv_key,
         )
 
     sort_keys = {conv.conv_key: sort_key(conv.conv_key) for conv in conversations}
-    heap = [(sort_keys[conv_key], conv_key) for conv_key, deg in in_degree.items() if deg == 0]
-    heapq.heapify(heap)
-    ordered: list[str] = []
-    emitted: set[str] = set()
-    while len(emitted) < len(conversations):
-        if not heap:
-            next_key = min(
-                (conv_key for conv_key in conv_by_key if conv_key not in emitted),
-                key=lambda conv_key: (in_degree[conv_key], sort_keys[conv_key]),
-            )
-            heapq.heappush(heap, (sort_keys[next_key], next_key))
-        _, current_key = heapq.heappop(heap)
-        if current_key in emitted:
-            continue
-        emitted.add(current_key)
-        ordered.append(current_key)
-        for neighbor_key in adjacency[current_key]:
-            if neighbor_key not in emitted:
-                in_degree[neighbor_key] -= 1
-                if in_degree[neighbor_key] <= 0:
-                    heapq.heappush(heap, (sort_keys[neighbor_key], neighbor_key))
+    ordered = scc_kahn_order([conv.conv_key for conv in conversations], adjacency, sort_keys)
 
     return [
         AttributedQuestConversation(
@@ -927,7 +1706,11 @@ def attribute_and_order_quest_conversations(
     ]
 
 
-def order_group_conversations(conversations: Sequence[GroupConversationInput]) -> list[str]:
+def order_group_conversations(
+    conversations: Sequence[GroupConversationInput],
+    *,
+    vo_sigs: Mapping[str, VoiceSignature | None] | None = None,
+) -> list[str]:
     if not conversations:
         return []
     by_key = {conv.conv_key: conv for conv in conversations}
@@ -962,6 +1745,36 @@ def order_group_conversations(conversations: Sequence[GroupConversationInput]) -
         )
         for conv in conversations
     }
+    if vo_sigs is not None:
+        voiced_keys = [
+            conv.conv_key for conv in conversations if vo_sigs.get(conv.conv_key) is not None
+        ]
+        if len(voiced_keys) >= 2:
+            sentinel_vo = detect_sentinel_vo_scenes(vo_sigs.get(ck) for ck in voiced_keys)
+            adj_sets: dict[str, set[str]] = {
+                conv.conv_key: set(seen_edges[conv.conv_key]) for conv in conversations
+            }
+            by_code: dict[str, list[str]] = defaultdict(list)
+            for ck in voiced_keys:
+                sig = vo_sigs.get(ck)
+                if sig is not None and (sig.code, sig.dom_scene) not in sentinel_vo:
+                    by_code[sig.code].append(ck)
+            for members in by_code.values():
+                if len(members) <= 1:
+                    continue
+                for i in range(len(members)):
+                    ka = members[i]
+                    sa = vo_sigs.get(ka)
+                    for j in range(i + 1, len(members)):
+                        kb = members[j]
+                        sb = vo_sigs.get(kb)
+                        vc = _compare_vo_sigs(sa, sb, sentinel_vo)
+                        if vc < 0 and ka not in seen_edges[kb]:
+                            adj_sets[ka].add(kb)
+                        elif vc > 0 and kb not in seen_edges[ka]:
+                            adj_sets[kb].add(ka)
+            return scc_kahn_order([conv.conv_key for conv in conversations], adj_sets, sort_keys)
+
     heap = [(sort_keys[conv_key], conv_key) for conv_key, deg in in_degree.items() if deg == 0]
     heapq.heapify(heap)
     dfs_stack: list[str] = []

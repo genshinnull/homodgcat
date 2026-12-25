@@ -1284,7 +1284,8 @@ def _hydrate_quest_subtitles(
     )
     sql = (
         f"SELECT qs.cutscene_id, qs.subquest_id, qs.subtitle_key AS text_key, "
-        f"qs.doc_id_{loc_suffix} AS doc_id, COALESCE(d.text, '') AS text{sec_cols} "
+        f"qs.doc_id_{loc_suffix} AS doc_id, COALESCE(d.text, '') AS text, "
+        f"qs.after_conv_seq_idx{sec_cols} "
         "FROM quest_subtitles qs "
         f"LEFT JOIN distinct_texts d ON d.doc_id = qs.doc_id_{loc_suffix} "
         f"{sec_join}"

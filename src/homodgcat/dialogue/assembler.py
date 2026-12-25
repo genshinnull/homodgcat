@@ -76,6 +76,21 @@ def _source_ns_of(source_kind: ct.ConversationSourceKind) -> int:
     return VOICE_NS_REMINDER if source_kind == "reminder" else VOICE_NS_DIALOG
 
 
+def _build_conv_voice_sig(
+    source_kind: ct.ConversationSourceKind,
+    node_ids: Iterable[int],
+    voice_refs_by_key: Mapping[tuple[int, int], tuple[dm.DialogueVoiceRefRecord, ...]],
+) -> ordering.VoiceSignature | None:
+    if not voice_refs_by_key:
+        return None
+    source_ns = _source_ns_of(source_kind)
+    source_files: list[str] = []
+    for nid in node_ids:
+        if refs := voice_refs_by_key.get((source_ns, nid)):
+            source_files.append(refs[0].source_file)
+    return ordering.build_voice_signature(source_files) if source_files else None
+
+
 def _compute_voiced_line_ids(
     conversations: Sequence[dm.ConversationRecord],
     dialogue_lines: Sequence[dm.DialogueLineRecord],
@@ -545,35 +560,31 @@ def _build_quest_subtitles(
     sub_order_by_quest: Mapping[int, Mapping[int, int]],
     sub_to_quest: Mapping[int, int],
     subtitle_resolved: Mapping[str, tuple[int | None, int | None]],
+    *,
+    codex_block_subs_by_quest: Mapping[int, Sequence[int | None]] | None = None,
+    quest_conv_order: Mapping[int, Sequence[tuple[str, int | None]]] | None = None,
+    conv_by_key: Mapping[str, dl.CanonicalConversation] | None = None,
 ) -> list[dm.QuestSubtitleRecord]:
     if not raw.cutscene_subtitles or not subtitle_resolved:
         return []
+    block_subs_map = codex_block_subs_by_quest or {}
+    conv_order_map = quest_conv_order or {}
+    convs_map = conv_by_key or {}
     links_by_quest: dict[int, dict[int, int | None]] = defaultdict(dict)
+    codex_cs_pos: dict[tuple[int, int], tuple[int, int]] = {}
     assigned_cutscenes: set[int] = set()
 
     for quest_id in sorted(raw.codex_quests):
         if quest_id not in raw.quests:
             continue
-        desc_to_subs: dict[int, list[int]] = defaultdict(list)
         valid_subs = set(sub_order_by_quest.get(quest_id, ()))
-        if (qbin := raw.quest_binoutputs.get(quest_id)) is not None:
-            for sub in qbin.subquests:
-                if sub.desc_hash is not None:
-                    desc_to_subs[sub.desc_hash].append(sub.sub_id)
-        unique_sub_by_desc = {
-            desc_hash: sub_ids[0]
-            for desc_hash, sub_ids in desc_to_subs.items()
-            if len(sub_ids) == 1
-        }
-        for codex_sub in raw.codex_quests[quest_id].subquests:
-            matched_sub = (
-                unique_sub_by_desc.get(codex_sub.title_hash)
-                if codex_sub.title_hash is not None
-                else None
-            )
-            for item in codex_sub.items:
+        block_subs = block_subs_map.get(quest_id, ())
+        for sub_idx, codex_sub in enumerate(raw.codex_quests[quest_id].subquests):
+            matched_sub = block_subs[sub_idx] if sub_idx < len(block_subs) else None
+            for item_order, item in enumerate(codex_sub.items):
                 if (cs_id := item.cutscene_index) is None or cs_id not in raw.cutscene_subtitles:
                     continue
+                codex_cs_pos.setdefault((quest_id, cs_id), (sub_idx, item_order))
                 sub_id = matched_sub
                 if sub_id is None:
                     if cs_id in valid_subs:
@@ -616,20 +627,65 @@ def _build_quest_subtitles(
     records: list[dm.QuestSubtitleRecord] = []
     for quest_id in sorted(links_by_quest):
         sub_orders = sub_order_by_quest.get(quest_id, {})
-        entries: list[tuple[tuple[int, int, int, int, int], int | None, int, str]] = []
+        sub_convs_map: dict[int, list[tuple[int, dl.CanonicalConversation]]] = defaultdict(list)
+        for conv_seq_idx, (conv_key, conv_sub_id) in enumerate(conv_order_map.get(quest_id, ())):
+            if conv_sub_id is not None and (conv := convs_map.get(conv_key)) is not None:
+                sub_convs_map[conv_sub_id].append((conv_seq_idx, conv))
+
+        entries: list[
+            tuple[tuple[int, int, int, int, int, int, int], int | None, int, str, int | None]
+        ] = []
         for cs_id, sub_id in links_by_quest[quest_id].items():
+            eff_sub_id = sub_id if sub_id in sub_orders else None
+            after_conv_seq_idx: int | None = None
+            if eff_sub_id is not None and (sub_convs := sub_convs_map.get(eff_sub_id)):
+                if (cs_pos := codex_cs_pos.get((quest_id, cs_id))) is not None:
+                    following = [
+                        c_seq
+                        for c_seq, conv in sub_convs
+                        if (c_pos := conv.codex_pos_by_quest.get(quest_id)) is not None
+                        and c_pos > cs_pos
+                    ]
+                    if following:
+                        preceding = [
+                            c_seq
+                            for c_seq, conv in sub_convs
+                            if (c_pos := conv.codex_pos_by_quest.get(quest_id)) is not None
+                            and c_pos < cs_pos
+                        ]
+                        after_conv_seq_idx = max(preceding) if preceding else -1
+                else:
+                    ia_seqs = [
+                        c_seq
+                        for c_seq, conv in sub_convs
+                        if conv.perform_cfg
+                        and (ia := raw.interaction_infos.get(conv.perform_cfg)) is not None
+                        and cs_id in ia.cutscene_ids
+                    ]
+                    if ia_seqs:
+                        anchor_seq = max(ia_seqs)
+                        if any(c_seq > anchor_seq for c_seq, _ in sub_convs):
+                            after_conv_seq_idx = anchor_seq
+
             sub_sort = (
-                (0, sub_orders[sub_id], sub_id)
-                if sub_id is not None and sub_id in sub_orders
-                else (1, 0, 0)
+                (0, sub_orders[eff_sub_id], eff_sub_id) if eff_sub_id is not None else (1, 0, 0)
             )
+            pos_sort = (0, after_conv_seq_idx) if after_conv_seq_idx is not None else (1, 0)
             for key_idx, sub_key in enumerate(raw.cutscene_subtitles[cs_id].subtitle_keys):
                 if sub_key in subtitle_resolved:
-                    entries.append(((*sub_sort, cs_id, key_idx), sub_id, cs_id, sub_key))
+                    entries.append(
+                        (
+                            (*sub_sort, *pos_sort, cs_id, key_idx),
+                            eff_sub_id,
+                            cs_id,
+                            sub_key,
+                            after_conv_seq_idx,
+                        )
+                    )
         entries.sort(key=lambda item: item[0])
         seen_keys: set[tuple[int, str]] = set()
         seq_idx = 0
-        for _, sub_id, cs_id, sub_key in entries:
+        for _, eff_sub_id, cs_id, sub_key, after_conv_seq_idx in entries:
             if (cs_id, sub_key) in seen_keys:
                 continue
             seen_keys.add((cs_id, sub_key))
@@ -637,12 +693,13 @@ def _build_quest_subtitles(
             records.append(
                 dm.QuestSubtitleRecord(
                     quest_id=quest_id,
-                    subquest_id=sub_id if sub_id in sub_orders else None,
+                    subquest_id=eff_sub_id,
                     cutscene_id=cs_id,
                     subtitle_key=sub_key,
                     seq_idx=seq_idx,
                     doc_id_chs=doc_chs,
                     doc_id_en=doc_en,
+                    after_conv_seq_idx=after_conv_seq_idx,
                 )
             )
             seq_idx += 1
@@ -926,6 +983,8 @@ def _materialize_redacted_talks(
     voice_refs_by_key: Mapping[tuple[int, int], tuple[dm.DialogueVoiceRefRecord, ...]],
     quest_subquests_by_id: Mapping[int, Sequence[dm.RawSubquest]],
     quest_subquest_has_desc: Mapping[int, Mapping[int, bool]],
+    quest_eff_sub_orders: Mapping[int, Mapping[int, int]],
+    quest_codex_sub_seq: Mapping[int, Sequence[int]],
     quest_visible_conv_inputs: Mapping[int, Sequence[ordering.QuestConversationInput]],
     quest_visible_finish_map: Mapping[int, Mapping[int, Sequence[str]]],
     quest_visible_sub_by_talk: Mapping[int, Mapping[int, int]],
@@ -966,10 +1025,8 @@ def _materialize_redacted_talks(
                 cand.nodes,
                 cand.redacted_node_ids,
                 init_dialog_id=cand.init_dialog_id,
-                preferred_order=(
-                    raw.interaction_dialog_orders.get(cand.perform_cfg, ())
-                    if cand.perform_cfg
-                    else ()
+                interaction_info=(
+                    raw.interaction_infos.get(cand.perform_cfg) if cand.perform_cfg else None
                 ),
             ):
                 expanded.append((cand, ordered_lines, None, ordered_lines[0].node.id))
@@ -989,29 +1046,50 @@ def _materialize_redacted_talks(
                 combined_finish[sub_id].extend(keys)
             expanded_by_key: dict[str, _ExpandedRedacted] = {}
             for idx, item in enumerate(expanded):
-                cand, _, _, first_node_id = item
+                cand, ordered_lines, ordered_rems, first_node_id = item
                 rkey = f"__redacted__:{idx}"
                 expanded_by_key[rkey] = item
+                node_ids = (
+                    tuple(rem_item.reminder.id for rem_item in ordered_rems)
+                    if ordered_rems is not None
+                    else tuple(dlg_item.node.id for dlg_item in (ordered_lines or ()))
+                )
+                ia_info = raw.interaction_infos.get(cand.perform_cfg) if cand.perform_cfg else None
                 combined_inputs.append(
                     ordering.QuestConversationInput(
                         conv_key=rkey,
+                        source_kind=cand.source_kind,
+                        is_narrator=cand.is_narrator,
                         talk_id=cand.talk_id,
                         alias_talk_ids=cand.alias_talk_ids,
                         init_dialog_id=first_node_id,
                         coop_sub_id=cand.coop_sub_id,
                         explicit_sub_id=cand.explicit_sub_id,
+                        weak_sub_id=cand.weak_sub_id,
                         quest_links=cand.quest_links,
                         codex_sub_id=cand.codex_sub_id,
                         codex_order=cand.codex_order,
+                        node_ids=node_ids,
+                        voice_sig=_build_conv_voice_sig(
+                            cand.source_kind, node_ids, voice_refs_by_key
+                        ),
+                        ia_qbin_dialog_ids=(
+                            ia_info.qbin_dialog_ids if ia_info is not None else frozenset()
+                        ),
                     )
                 )
                 for sub_id in cand.finish_sub_ids:
                     combined_finish[sub_id].append(rkey)
+            qbin = raw.quest_binoutputs.get(quest_id)
             attributed = ordering.attribute_and_order_quest_conversations(
                 sorted_subs,
                 combined_inputs,
                 finish_cond_conv_map=combined_finish,
                 subquest_has_desc=quest_subquest_has_desc.get(quest_id),
+                effective_sub_orders=quest_eff_sub_orders.get(quest_id),
+                codex_sub_seq=quest_codex_sub_seq.get(quest_id, ()),
+                quest_talks=qbin.talks if qbin is not None else (),
+                story_data=raw.story_quest_data.get(quest_id),
             )
             for attr in attributed:
                 if (item := expanded_by_key.get(attr.conv_key)) is not None:
@@ -1145,6 +1223,8 @@ def _attach_redacted_metadata(
     voice_refs_by_key: Mapping[tuple[int, int], tuple[dm.DialogueVoiceRefRecord, ...]],
     quest_subquests_by_id: Mapping[int, Sequence[dm.RawSubquest]],
     quest_subquest_has_desc: Mapping[int, Mapping[int, bool]],
+    quest_eff_sub_orders: Mapping[int, Mapping[int, int]],
+    quest_codex_sub_seq: Mapping[int, Sequence[int]],
     quest_visible_conv_inputs: Mapping[int, Sequence[ordering.QuestConversationInput]],
     quest_visible_finish_map: Mapping[int, Mapping[int, Sequence[str]]],
     quest_visible_sub_by_talk: Mapping[int, Mapping[int, int]],
@@ -1402,6 +1482,8 @@ def _attach_redacted_metadata(
         voice_refs_by_key=voice_refs_by_key,
         quest_subquests_by_id=quest_subquests_by_id,
         quest_subquest_has_desc=quest_subquest_has_desc,
+        quest_eff_sub_orders=quest_eff_sub_orders,
+        quest_codex_sub_seq=quest_codex_sub_seq,
         quest_visible_conv_inputs=quest_visible_conv_inputs,
         quest_visible_finish_map=quest_visible_finish_map,
         quest_visible_sub_by_talk=quest_visible_sub_by_talk,
@@ -1437,6 +1519,9 @@ def _build_snapshot_from_resolved(
     skip_changelog: bool = False,
 ) -> dm.DialogueBuildResult:
     assert raw_textmap_chs is not None and raw_textmap_en is not None
+    voice_refs_by_key = {
+        (entry.source_ns, entry.dialog_node_id): entry.refs for entry in voice_entries
+    }
     all_convs, conv_by_key = dl.deduplicate_and_link_conversations(
         raw, valid_text_hashes=resolved_by_hash.keys()
     )
@@ -1463,8 +1548,8 @@ def _build_snapshot_from_resolved(
             conv.nodes,
             conv.nonempty_node_ids,
             init_dialog_id=conv.default_init_dialog,
-            preferred_order=(
-                raw.interaction_dialog_orders.get(conv.perform_cfg, ()) if conv.perform_cfg else ()
+            interaction_info=(
+                raw.interaction_infos.get(conv.perform_cfg) if conv.perform_cfg else None
             ),
         ):
             ordered_lines_by_conv[conv.conv_key] = ordered_lines
@@ -1534,12 +1619,17 @@ def _build_snapshot_from_resolved(
             chapter_quests[eff_ch].append(quest_id)
             quest_chapter_by_id[quest_id] = eff_ch
 
+    hidden_quests = {
+        qid for qid, quest in raw.quests.items() if quest.show_type == ordering.QUEST_SHOW_HIDDEN
+    }
     ordered_chapter_quests = {
         chapter_id: ordering.order_chapter_quests(
             raw.chapters[chapter_id],
             member_ids,
             codex_order=codex_sort_by_chapter.get(chapter_id),
             suggest_track=suggest_track_map,
+            pre_quests=raw.quest_pre_quests,
+            hidden_quests=hidden_quests,
         )
         for chapter_id, member_ids in chapter_quests.items()
     }
@@ -1549,9 +1639,12 @@ def _build_snapshot_from_resolved(
         for seq_idx, quest_id in enumerate(member_ids)
     }
 
+    codex_block_subs_by_quest = dl.resolve_codex_block_subquests_map(raw)
     quest_conv_order: dict[int, list[tuple[str, int | None]]] = {}
     quest_subquests_by_id: dict[int, list[dm.RawSubquest]] = {}
     quest_subquest_has_desc: dict[int, dict[int, bool]] = {}
+    quest_eff_sub_orders: dict[int, dict[int, int]] = {}
+    quest_codex_sub_seq: dict[int, list[int]] = {}
     quest_visible_conv_inputs: dict[int, list[ordering.QuestConversationInput]] = {}
     quest_visible_finish_map: dict[int, dict[int, list[str]]] = {}
     quest_visible_sub_by_talk: dict[int, dict[int, int]] = {}
@@ -1577,21 +1670,33 @@ def _build_snapshot_from_resolved(
             seen_sub_ids.add(subquest.sub_id)
             unique_subs.append(subquest)
 
-        sorted_subs = sorted(unique_subs, key=lambda sub: (sub.order, sub.sub_id))
+        codex_sub_seq = [
+            sid for sid in codex_block_subs_by_quest.get(quest_id, ()) if sid is not None
+        ]
+        quest_talks = quest_binoutput.talks if quest_binoutput is not None else ()
+        eff_sub_orders = ordering.compute_effective_subquest_orders(
+            unique_subs,
+            codex_sub_seq=codex_sub_seq,
+            quest_talks=quest_talks,
+        )
+        sorted_subs = sorted(unique_subs, key=lambda sub: (eff_sub_orders[sub.sub_id], sub.sub_id))
         quest_subquests_by_id[quest_id] = sorted_subs
+        quest_eff_sub_orders[quest_id] = eff_sub_orders
+        quest_codex_sub_seq[quest_id] = codex_sub_seq
         subquest_has_desc: dict[int, bool] = {}
         quest_sub_orders: dict[int, int] = {}
         for subquest in sorted_subs:
             desc_chs, desc_en = normalizer.resolve_hash(subquest.desc_hash)
             step_chs, step_en = normalizer.resolve_hash(subquest.step_desc_hash)
             subquest_has_desc[subquest.sub_id] = bool(desc_chs or desc_en or step_chs or step_en)
-            quest_sub_orders[subquest.sub_id] = subquest.order
+            eff_ord = eff_sub_orders[subquest.sub_id]
+            quest_sub_orders[subquest.sub_id] = eff_ord
             sub_to_quest[subquest.sub_id] = quest_id
             subquest_records.append(
                 dm.SubquestRecord(
                     subquest_id=subquest.sub_id,
                     quest_id=quest_id,
-                    sub_order=subquest.order,
+                    sub_order=eff_ord,
                     desc_chs=desc_chs,
                     desc_en=desc_en,
                     step_desc_chs=step_chs,
@@ -1612,24 +1717,35 @@ def _build_snapshot_from_resolved(
             if conv.conv_key in seen_conv_keys:
                 continue
             seen_conv_keys.add(conv.conv_key)
-            init_dialog = (
-                conv.reminders[0].id
-                if conv.source_kind == "reminder"
-                else _effective_init_dialog_id(conv, ordered_lines_by_conv[conv.conv_key])
-            )
+            if conv.source_kind == "reminder":
+                init_dialog = conv.reminders[0].id
+                node_ids = tuple(rem.id for rem in conv.reminders)
+            else:
+                ordered_lines = ordered_lines_by_conv[conv.conv_key]
+                init_dialog = _effective_init_dialog_id(conv, ordered_lines)
+                node_ids = tuple(line.node.id for line in ordered_lines)
+            ia_info = raw.interaction_infos.get(conv.perform_cfg) if conv.perform_cfg else None
             conv_inputs.append(
                 ordering.QuestConversationInput(
                     conv_key=conv.conv_key,
+                    source_kind=conv.source_kind,
+                    is_narrator=conv.origin_kind == "narrator",
                     talk_id=conv.talk_id,
                     alias_talk_ids=conv.alias_talk_ids,
                     init_dialog_id=init_dialog,
                     coop_sub_id=conv.coop_sub_id,
                     explicit_sub_id=conv.explicit_sub_id,
+                    weak_sub_id=conv.weak_sub_id,
                     is_post_subquest_hint=conv.is_post_subquest_hint,
                     quest_links=tuple(conv.quest_links_by_quest.get(quest_id, ())),
                     codex_sub_id=conv.codex_sub_by_quest.get(quest_id),
                     codex_order=conv.codex_pos_by_quest.get(quest_id),
                     next_talk_ids=conv.owner_next_talks,
+                    node_ids=node_ids,
+                    voice_sig=_build_conv_voice_sig(conv.source_kind, node_ids, voice_refs_by_key),
+                    ia_qbin_dialog_ids=(
+                        ia_info.qbin_dialog_ids if ia_info is not None else frozenset()
+                    ),
                 )
             )
             for done_sub in conv.finish_subs_by_quest.get(quest_id, ()):
@@ -1641,6 +1757,10 @@ def _build_snapshot_from_resolved(
             conv_inputs,
             finish_cond_conv_map=finish_map,
             subquest_has_desc=subquest_has_desc,
+            effective_sub_orders=eff_sub_orders,
+            codex_sub_seq=codex_sub_seq,
+            quest_talks=quest_talks,
+            story_data=raw.story_quest_data.get(quest_id),
         )
         quest_conv_order[quest_id] = [(item.conv_key, item.subquest_id) for item in attributed]
         vis_sub_by_talk: dict[int, int] = {}
@@ -1678,7 +1798,13 @@ def _build_snapshot_from_resolved(
         for quest_id in all_quest_ids
     ]
     quest_subtitle_records = _build_quest_subtitles(
-        raw, sub_order_by_quest, sub_to_quest, subtitle_resolved
+        raw,
+        sub_order_by_quest,
+        sub_to_quest,
+        subtitle_resolved,
+        codex_block_subs_by_quest=codex_block_subs_by_quest,
+        quest_conv_order=quest_conv_order,
+        conv_by_key=conv_by_key,
     )
 
     def conv_init_id(conv: dl.CanonicalConversation) -> int:
@@ -1696,13 +1822,29 @@ def _build_snapshot_from_resolved(
             conv_key,
         )
 
-    def order_group_convs(convs: Sequence[dl.CanonicalConversation]) -> list[str]:
+    def order_group_convs(
+        convs: Sequence[dl.CanonicalConversation],
+        *,
+        use_vo: bool = False,
+    ) -> list[str]:
         unique_convs: list[dl.CanonicalConversation] = []
         seen_keys: set[str] = set()
         for conv in convs:
             if conv.conv_key not in seen_keys:
                 seen_keys.add(conv.conv_key)
                 unique_convs.append(conv)
+        vo_sigs: dict[str, ordering.VoiceSignature | None] | None = None
+        if use_vo and voice_refs_by_key:
+            vo_sigs = {
+                conv.conv_key: _build_conv_voice_sig(
+                    conv.source_kind,
+                    (rem.id for rem in conv.reminders)
+                    if conv.source_kind == "reminder"
+                    else (line.node.id for line in ordered_lines_by_conv[conv.conv_key]),
+                    voice_refs_by_key,
+                )
+                for conv in unique_convs
+            }
         return ordering.order_group_conversations(
             [
                 ordering.GroupConversationInput(
@@ -1714,7 +1856,8 @@ def _build_snapshot_from_resolved(
                     next_talk_ids=conv.owner_next_talks,
                 )
                 for conv in unique_convs
-            ]
+            ],
+            vo_sigs=vo_sigs,
         )
 
     entries_by_collection: dict[str, list[_CollectionEntry]] = {}
@@ -1729,7 +1872,7 @@ def _build_snapshot_from_resolved(
             for conv_key, sub_id in quest_conv_order[quest_id]
         ]
     for target_id in sorted(activity_convs_map):
-        ordered_keys = order_group_convs(activity_convs_map[target_id])
+        ordered_keys = order_group_convs(activity_convs_map[target_id], use_vo=True)
         entries_by_collection[f"activity_talk:{target_id}"] = [
             (
                 conv_key,
@@ -1740,9 +1883,7 @@ def _build_snapshot_from_resolved(
             for conv_key in ordered_keys
         ]
     for target_id in sorted(anecdote_convs_map):
-        conv_keys = sorted(
-            {conv.conv_key for conv in anecdote_convs_map[target_id]}, key=fallback_key
-        )
+        ordered_keys = order_group_convs(anecdote_convs_map[target_id])
         entries_by_collection[f"anecdote:{target_id}"] = [
             (
                 conv_key,
@@ -1750,7 +1891,7 @@ def _build_snapshot_from_resolved(
                 (conv := conv_by_key[conv_key]).owner_link_source or "unassociated",
                 conv.default_init_dialog,
             )
-            for conv_key in conv_keys
+            for conv_key in ordered_keys
         ]
     for collection_id in sorted(entity_convs_map, key=_collection_meta_sort):
         ordered_keys = order_group_convs(entity_convs_map[collection_id])
@@ -1920,10 +2061,10 @@ def _build_snapshot_from_resolved(
                             conv.nodes,
                             conv.nonempty_node_ids,
                             init_dialog_id=link_init,
-                            preferred_order=(
-                                raw.interaction_dialog_orders.get(conv.perform_cfg, ())
+                            interaction_info=(
+                                raw.interaction_infos.get(conv.perform_cfg)
                                 if conv.perform_cfg
-                                else ()
+                                else None
                             ),
                         )
                     )
@@ -2038,9 +2179,6 @@ def _build_snapshot_from_resolved(
         ) in enumerate(zip(staged_lines, unified_speakers, strict=True), start=1)
     ]
 
-    voice_refs_by_key = {
-        (entry.source_ns, entry.dialog_node_id): entry.refs for entry in voice_entries
-    }
     voiced_line_ids = _compute_voiced_line_ids(
         conversation_records, dialogue_line_records, voice_refs_by_key
     )
@@ -2189,6 +2327,8 @@ def _build_snapshot_from_resolved(
             voice_refs_by_key=voice_refs_by_key,
             quest_subquests_by_id=quest_subquests_by_id,
             quest_subquest_has_desc=quest_subquest_has_desc,
+            quest_eff_sub_orders=quest_eff_sub_orders,
+            quest_codex_sub_seq=quest_codex_sub_seq,
             quest_visible_conv_inputs=quest_visible_conv_inputs,
             quest_visible_finish_map=quest_visible_finish_map,
             quest_visible_sub_by_talk=quest_visible_sub_by_talk,

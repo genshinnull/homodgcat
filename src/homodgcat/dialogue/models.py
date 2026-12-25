@@ -84,6 +84,7 @@ class RawQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     series: int | None = None
     quest_type: str | None = None
     quest_tag: str | None = None
+    show_type: str | None = None
     activity_id: int | None = None
     suggest_track_quests: tuple[int, ...] = ()
     title_hash: int | None = None
@@ -229,6 +230,18 @@ class RawCutsceneSubtitle(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     subtitle_keys: tuple[str, ...] = ()
 
 
+class RawInterActionInfo(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    groups: tuple[tuple[tuple[int, bool], ...], ...] = ()
+    has_branch: bool = False
+    qbin_dialog_ids: frozenset[int] = frozenset()
+    cutscene_ids: tuple[int, ...] = ()
+
+
+class RawStoryQuestData(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+    fg_sub_orders: dict[int, tuple[tuple[int, int], ...]] = msgspec.field(default_factory=dict)
+    fg_pair_edges: tuple[tuple[int, int], ...] = ()
+
+
 class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     version: str
     npcs: dict[int, RawNpc] = msgspec.field(default_factory=dict)
@@ -246,10 +259,12 @@ class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     anecdotes: dict[int, RawAnecdote] = msgspec.field(default_factory=dict)
     reminders: tuple[RawReminder, ...] = ()
     quest_codex: tuple[RawQuestCodexEntry, ...] = ()
+    quest_pre_quests: dict[int, tuple[int, ...]] = msgspec.field(default_factory=dict)
     ordinary_talks: tuple[RawTalk, ...] = ()
     coop_talks: tuple[RawTalk, ...] = ()
     quest_binoutputs: dict[int, RawQuestBinOutput] = msgspec.field(default_factory=dict)
     codex_quests: dict[int, RawCodexQuest] = msgspec.field(default_factory=dict)
+    story_quest_data: dict[int, RawStoryQuestData] = msgspec.field(default_factory=dict)
     cutscene_subtitles: dict[int, RawCutsceneSubtitle] = msgspec.field(default_factory=dict)
     global_dialog_nodes: tuple[RawDialogNode, ...] = ()
     activity_group_links: tuple[RawTalkLink, ...] = ()
@@ -260,7 +275,7 @@ class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
     furniture_group_links: tuple[RawTalkLink, ...] = ()
     scenery_group_links: tuple[RawTalkLink, ...] = ()
     talk_excel_links: tuple[RawTalkLink, ...] = ()
-    interaction_dialog_orders: dict[str, tuple[int, ...]] = msgspec.field(default_factory=dict)
+    interaction_infos: dict[str, RawInterActionInfo] = msgspec.field(default_factory=dict)
     inactive_talk_ids: frozenset[int] = frozenset()
     inactive_talk_paths: frozenset[str] = frozenset()
 
@@ -364,6 +379,7 @@ class QuestSubtitleRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     seq_idx: int = 0
     doc_id_chs: int | None = None
     doc_id_en: int | None = None
+    after_conv_seq_idx: int | None = None
 
 
 class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):

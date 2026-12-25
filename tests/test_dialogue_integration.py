@@ -3781,12 +3781,16 @@ def test_within_collection_exact_subset_dedup_and_interaction_ordering() -> None
                 begin_conds=(dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("1000", "3")),),
             ),
         ),
-        interaction_dialog_orders={
-            "QuestDialogue/AQ/Liyue1_1000/Q10000201": (
-                10000201,
-                10000202,
-                10000221,
-                10000222,
+        interaction_infos={
+            "QuestDialogue/AQ/Liyue1_1000/Q10000201": dm.RawInterActionInfo(
+                groups=(
+                    (
+                        (10000201, False),
+                        (10000202, False),
+                        (10000221, False),
+                        (10000222, False),
+                    ),
+                ),
             ),
         },
     )
@@ -3902,19 +3906,51 @@ def test_targeted_interaction_extraction_only_loads_multicomp_and_merges_beta(
     extracted = extract_raw_dialogue_snapshot(
         primary_reader, dialogue_reader, fm, version_label="7.3", include_speaker_tables=False
     )
-    assert extracted.interaction_dialog_orders == {
-        "QuestDialogue/AQ/Test_10/Q1002": (100201, 100202, 100221)
+    assert extracted.interaction_infos == {
+        "QuestDialogue/AQ/Test_10/Q1001": dm.RawInterActionInfo(
+            groups=(((100101, False),),),
+            qbin_dialog_ids=frozenset({100101}),
+        ),
+        "QuestDialogue/AQ/Test_10/Q1002": dm.RawInterActionInfo(
+            groups=(
+                ((100201, False),),
+                ((100202, False),),
+                ((100221, True),),
+            ),
+            qbin_dialog_ids=frozenset({100201, 100202, 100221}),
+        ),
     }
 
     beta_raw = dm.RawDialogueSnapshot(
         version="7.3.51",
-        interaction_dialog_orders={
-            "QuestDialogue/AQ/Test_10/Q1002": (100201, 100299),
-            "QuestDialogue/AQ/Test_10/Q1099": (109901, 109902),
+        interaction_infos={
+            "QuestDialogue/AQ/Test_10/Q1002": dm.RawInterActionInfo(
+                groups=(((100201, False), (100299, False)),),
+                qbin_dialog_ids=frozenset({100201, 100299}),
+            ),
+            "QuestDialogue/AQ/Test_10/Q1099": dm.RawInterActionInfo(
+                groups=(((109901, False), (109902, False)),),
+                qbin_dialog_ids=frozenset({109901, 109902}),
+            ),
         },
     )
     merged = dl.merge_rel_and_beta_raw_dialogue(extracted, beta_raw)
-    assert merged.raw.interaction_dialog_orders == {
-        "QuestDialogue/AQ/Test_10/Q1002": (100201, 100202, 100221, 100299),
-        "QuestDialogue/AQ/Test_10/Q1099": (109901, 109902),
+    assert merged.raw.interaction_infos == {
+        "QuestDialogue/AQ/Test_10/Q1001": dm.RawInterActionInfo(
+            groups=(((100101, False),),),
+            qbin_dialog_ids=frozenset({100101}),
+        ),
+        "QuestDialogue/AQ/Test_10/Q1002": dm.RawInterActionInfo(
+            groups=(
+                ((100201, False),),
+                ((100202, False),),
+                ((100221, True),),
+                ((100299, False),),
+            ),
+            qbin_dialog_ids=frozenset({100201, 100202, 100221, 100299}),
+        ),
+        "QuestDialogue/AQ/Test_10/Q1099": dm.RawInterActionInfo(
+            groups=(((109901, False), (109902, False)),),
+            qbin_dialog_ids=frozenset({109901, 109902}),
+        ),
     }

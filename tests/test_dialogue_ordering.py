@@ -583,7 +583,7 @@ def test_attribute_and_order_codex_fallback_tiebreak_and_optional_preservation()
     attributed = do.attribute_and_order_quest_conversations(subs, convs)
     assert [(item.conv_key, item.subquest_id) for item in attributed] == [
         ("c_opt", 1001),
-        ("c_fin", 1001),
+        ("c_fin", 1002),
         ("c_codex_a", 1002),
         ("c_codex_b", 1002),
     ]

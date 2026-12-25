@@ -60,6 +60,7 @@ class _OtherPayload(msgspec.Struct, frozen=True):
     prev_excel: ex.RawExcelTables | None = None
     prev_quest_reuse: tuple[int, ...] = ()
     prev_codex_reuse: tuple[int, ...] = ()
+    prev_story_reuse: tuple[int, ...] = ()
     prev_cutscene_reuse: tuple[int, ...] = ()
 
 
@@ -344,6 +345,7 @@ def _worker_other(
         prev_excel: ex.RawExcelTables | None = None
         prev_quest_reuse: list[int] = []
         prev_codex_reuse: list[int] = []
+        prev_story_reuse: list[int] = []
         prev_cutscene_reuse: list[int] = []
         if previous is not None:
             prev_primary, prev_dialogue = _open_pair(previous.spec, sessions)
@@ -373,6 +375,16 @@ def _worker_other(
                 for quest_id, codex_q in raw_prev_other.codex_quests.items()
                 if latest_other.codex_quests.get(quest_id) is not codex_q
             }
+            prev_story_reuse = [
+                quest_id
+                for quest_id, story_q in raw_prev_other.story_quest_data.items()
+                if latest_other.story_quest_data.get(quest_id) is story_q
+            ]
+            prev_unique_story = {
+                quest_id: story_q
+                for quest_id, story_q in raw_prev_other.story_quest_data.items()
+                if latest_other.story_quest_data.get(quest_id) is not story_q
+            }
             prev_cutscene_reuse = [
                 cs_id
                 for cs_id, cfg in raw_prev_other.cutscenes.items()
@@ -387,6 +399,7 @@ def _worker_other(
                 raw_prev_other,
                 quest_binoutputs=prev_unique_quests,
                 codex_quests=prev_unique_codex,
+                story_quest_data=prev_unique_story,
                 cutscenes=prev_unique_cutscenes,
             )
             prev_excel = ex.extract_excel_tables(
@@ -405,6 +418,7 @@ def _worker_other(
             prev_excel,
             tuple(prev_quest_reuse),
             tuple(prev_codex_reuse),
+            tuple(prev_story_reuse),
             tuple(prev_cutscene_reuse),
         )
     )
@@ -481,13 +495,13 @@ def _extract_raw_pair_parallel(
         inactive_talk_ids=latest_inactive_ids,
         inactive_talk_paths=latest_inactive_paths,
     )
-    if ia_orders := ex.extract_targeted_interaction_orders(
+    if ia_infos := ex.extract_interaction_infos(
         latest.dialogue,
         latest.field_mapping,
         raw_latest,
         version_label=latest.version_label,
     ):
-        raw_latest = msgspec.structs.replace(raw_latest, interaction_dialog_orders=ia_orders)
+        raw_latest = msgspec.structs.replace(raw_latest, interaction_infos=ia_infos)
     latest_voice_index = _voice_entries_to_index(other_payload.latest_voice_entries)
     raw_prev: dm.RawDialogueSnapshot | None = None
     if previous is not None:
@@ -506,6 +520,13 @@ def _extract_raw_pair_parallel(
                 for quest_id in other_payload.prev_codex_reuse
             },
         }
+        prev_story_data = {
+            **other_payload.prev_other.story_quest_data,
+            **{
+                quest_id: other_payload.latest_other.story_quest_data[quest_id]
+                for quest_id in other_payload.prev_story_reuse
+            },
+        }
         prev_cutscenes = {
             **other_payload.prev_other.cutscenes,
             **{
@@ -521,6 +542,7 @@ def _extract_raw_pair_parallel(
                 other_payload.prev_other,
                 quest_binoutputs=prev_quest_binoutputs,
                 codex_quests=prev_codex_quests,
+                story_quest_data=prev_story_data,
                 cutscenes=prev_cutscenes,
             ),
         )

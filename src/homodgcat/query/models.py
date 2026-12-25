@@ -444,6 +444,7 @@ class SubtitleView(Struct, frozen=True, kw_only=True):
     text_key: str
     doc_id: int | None = None
     text: str = ""
+    after_conv_seq_idx: int | None = None
     secondary: SubtitleSecondary | None = None
     change: HitChange | None = None
 

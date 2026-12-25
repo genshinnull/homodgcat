@@ -66,6 +66,18 @@ export interface CoalescedSubquestStep {
   readonly redactedTalks: readonly RedactedTalkView[];
 }
 
+export type SubquestTimelineItem =
+  | {
+      readonly kind: "conversation";
+      readonly key: string;
+      readonly conversation: ConversationView;
+    }
+  | {
+      readonly kind: "subtitle";
+      readonly key: string;
+      readonly subtitle: SubtitleView;
+    };
+
 export interface SubquestOutlineItem {
   readonly subquestId: number;
   readonly subOrder: number;
@@ -543,6 +555,96 @@ export function coalesceQuestSubquests(
   }
 
   return steps;
+}
+
+function sortSubtitlesWithinSlot(subtitles: readonly SubtitleView[]): readonly SubtitleView[] {
+  if (subtitles.length <= 1) {
+    return subtitles;
+  }
+  return subtitles.toSorted(
+    (a, b) =>
+      (a.after_conv_seq_idx ?? Number.MAX_SAFE_INTEGER) -
+      (b.after_conv_seq_idx ?? Number.MAX_SAFE_INTEGER),
+  );
+}
+
+export function interleaveSubquestContent(
+  conversations: readonly ConversationView[],
+  subtitles: readonly SubtitleView[],
+): readonly SubquestTimelineItem[] {
+  if (subtitles.length === 0) {
+    return conversations.map((conversation) => ({
+      kind: "conversation",
+      key: `conv:${conversation.conversation_key}`,
+      conversation,
+    }));
+  }
+
+  const before: SubtitleView[] = [];
+  const afterByConvIndex = new Map<number, SubtitleView[]>();
+  const end: SubtitleView[] = [];
+
+  for (const sub of subtitles) {
+    const target = sub.after_conv_seq_idx;
+    if (target === null || target === undefined) {
+      end.push(sub);
+      continue;
+    }
+    if (target < 0) {
+      before.push(sub);
+      continue;
+    }
+    let bestIdx = -1;
+    let bestSeq = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < conversations.length; i += 1) {
+      const seq = conversations[i]!.seq_idx ?? 0;
+      if (seq <= target && seq >= bestSeq) {
+        bestSeq = seq;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) {
+      before.push(sub);
+    } else {
+      const bucket = afterByConvIndex.get(bestIdx);
+      if (bucket !== undefined) {
+        bucket.push(sub);
+      } else {
+        afterByConvIndex.set(bestIdx, [sub]);
+      }
+    }
+  }
+
+  const timeline: SubquestTimelineItem[] = [];
+  const pushSubtitle = (subtitle: SubtitleView): void => {
+    timeline.push({
+      kind: "subtitle",
+      key: `sub:${subtitle.cutscene_id}:${subtitle.text_key}`,
+      subtitle,
+    });
+  };
+
+  for (const sub of sortSubtitlesWithinSlot(before)) {
+    pushSubtitle(sub);
+  }
+  for (let i = 0; i < conversations.length; i += 1) {
+    const conversation = conversations[i]!;
+    timeline.push({
+      kind: "conversation",
+      key: `conv:${conversation.conversation_key}`,
+      conversation,
+    });
+    const afterBucket = afterByConvIndex.get(i);
+    if (afterBucket !== undefined) {
+      for (const sub of sortSubtitlesWithinSlot(afterBucket)) {
+        pushSubtitle(sub);
+      }
+    }
+  }
+  for (const sub of end) {
+    pushSubtitle(sub);
+  }
+  return timeline;
 }
 
 export function findDuplicateConversationNodeIds(
