@@ -1,132 +1,49 @@
-import { describe, expect, it } from "vitest";
+import { it } from "vitest";
 
-import {
-  builderStateToExactExpr,
-  countBuilderTerms,
-  createEmptyExactBuilderState,
-  exactExprToBuilderState,
-  validateExactBuilder,
-  type ExactExpr,
-} from "@/lib/exact-query";
+import * as eq from "@/lib/exact-query";
+import { is, same } from "@/test-helpers.ts";
 
-describe("exact-query", () => {
-  it("round-trips single term, single OR group, CNF, and DNF with exclusions", () => {
-    const single: ExactExpr = { op: "term", text: "霜月" };
-    expect(builderStateToExactExpr(exactExprToBuilderState(single))).toEqual(single);
+const t = (text: string): eq.ExactExpr => ({ op: "term", text });
+const or = (...clauses: eq.ExactExpr[]): eq.ExactExpr => ({ op: "or", clauses });
+const and = (clauses: eq.ExactExpr[], exclude?: eq.ExactExpr[]): eq.ExactExpr =>
+  exclude ? { op: "and", clauses, exclude } : { op: "and", clauses };
 
-    const singleOr: ExactExpr = {
-      op: "or",
-      clauses: [
-        { op: "term", text: "霜月" },
-        { op: "term", text: "旧月" },
-      ],
-    };
-    const parsedSingleOr = exactExprToBuilderState(singleOr);
-    expect(parsedSingleOr.outerOp).toBe("and");
-    expect(parsedSingleOr.groups).toHaveLength(1);
-    expect(parsedSingleOr.groups[0]?.terms).toEqual(["霜月", "旧月"]);
-    expect(builderStateToExactExpr(parsedSingleOr)).toEqual(singleOr);
+const dnf = and([or(and([t("Hyperion"), t("Helios")]), t("Dainichi"))], [t("Test")]);
+it.each([
+  ["single", t("霜月"), "and", 1, []],
+  ["singleOr", or(t("霜月"), t("旧月")), "and", 1, []],
+  ["cnf", and([or(t("A"), t("B")), t("C")], [t("D")]), "and", 2, ["D"]],
+  ["dnf", dnf, "or", 2, ["Test"]],
+] as const)("round-trips %s", (_l, expr, outerOp, n, exclude) => {
+  const p = eq.exactExprToBuilderState(expr);
+  same([p.outerOp, p.groups.length, p.exclude], [outerOp, n, exclude]);
+  same(eq.builderStateToExactExpr(p), expr);
+});
 
-    const cnf: ExactExpr = {
-      op: "and",
-      clauses: [
-        {
-          op: "or",
-          clauses: [
-            { op: "term", text: "A" },
-            { op: "term", text: "B" },
-          ],
-        },
-        { op: "term", text: "C" },
-      ],
-      exclude: [{ op: "term", text: "D" }],
-    };
-    const parsedCnf = exactExprToBuilderState(cnf);
-    expect(parsedCnf.outerOp).toBe("and");
-    expect(parsedCnf.groups).toHaveLength(2);
-    expect(parsedCnf.exclude).toEqual(["D"]);
-    expect(builderStateToExactExpr(parsedCnf)).toEqual(cnf);
-
-    const dnfWithExclude: ExactExpr = {
-      op: "and",
-      clauses: [
-        {
-          op: "or",
-          clauses: [
-            {
-              op: "and",
-              clauses: [
-                { op: "term", text: "Hyperion" },
-                { op: "term", text: "Helios" },
-              ],
-            },
-            { op: "term", text: "Dainichi" },
-          ],
-        },
-      ],
-      exclude: [{ op: "term", text: "Test" }],
-    };
-    const parsedDnf = exactExprToBuilderState(dnfWithExclude);
-    expect(parsedDnf.outerOp).toBe("or");
-    expect(parsedDnf.groups).toHaveLength(2);
-    expect(parsedDnf.exclude).toEqual(["Test"]);
-    expect(builderStateToExactExpr(parsedDnf)).toEqual(dnfWithExclude);
-
-    const singleGroupDnfWithExclude = builderStateToExactExpr({
-      outerOp: "or",
-      groups: [{ id: "g1", terms: ["Alpha", "Beta"] }],
-      exclude: ["Skip"],
-      unsupportedCustomExpr: null,
-    });
-    const reparsed = exactExprToBuilderState(singleGroupDnfWithExclude);
-    expect(reparsed.unsupportedCustomExpr).toBeNull();
-    expect(builderStateToExactExpr(reparsed)).toEqual(singleGroupDnfWithExclude);
-  });
-
-  it("preserves deeper custom ASTs as unsupportedCustomExpr without losing them", () => {
-    const deep: ExactExpr = {
-      op: "and",
-      clauses: [
-        {
-          op: "or",
-          clauses: [
-            {
-              op: "and",
-              clauses: [
-                { op: "term", text: "X" },
-                {
-                  op: "or",
-                  clauses: [
-                    { op: "term", text: "Y" },
-                    { op: "term", text: "Z" },
-                  ],
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    };
-    const parsed = exactExprToBuilderState(deep);
-    expect(parsed.unsupportedCustomExpr).toEqual(deep);
-    expect(builderStateToExactExpr(parsed)).toEqual(deep);
-  });
-
-  it("validates exclusions without match, term limits, length limits, and CHS case sensitivity", () => {
-    const empty = createEmptyExactBuilderState();
-    expect(countBuilderTerms(empty)).toBe(0);
-    expect(validateExactBuilder(empty, "CHS", false, 32, 256)).toBeNull();
-
-    const onlyExclude = { ...empty, exclude: ["bad"] };
-    expect(validateExactBuilder(onlyExclude, "EN", false, 32, 256)).toBe("exclude_without_match");
-
-    const withTerm = {
-      ...empty,
-      groups: [{ id: "g1", terms: ["Alpha"] }],
-    };
-    expect(validateExactBuilder(withTerm, "CHS", true, 32, 256)).toBe("case_sensitive_chs");
-    expect(validateExactBuilder(withTerm, "EN", true, 32, 256)).toBeNull();
-    expect(validateExactBuilder(withTerm, "EN", false, 0, 256)).toBe("too_many_terms");
-    expect(validateExactBuilder(withTerm, "EN", false, 32, 3)).toBe("term_too_long");
-  });
+it("preserves OR terms, single-group DNF, deep custom ASTs, and validates constraints", () => {
+  same(eq.exactExprToBuilderState(or(t("霜月"), t("旧月"))).groups[0]?.terms, ["霜月", "旧月"]);
+  const sg0 = { outerOp: "or" as const, groups: [{ id: "g1", terms: ["Alpha", "Beta"] }] };
+  const sg = eq.builderStateToExactExpr({ ...sg0, exclude: ["Skip"], unsupportedCustomExpr: null });
+  const reparsed = eq.exactExprToBuilderState(sg);
+  is(reparsed.unsupportedCustomExpr, null);
+  same(eq.builderStateToExactExpr(reparsed), sg);
+  const deep = and([or(and([t("X"), or(t("Y"), t("Z"))]))]);
+  const pDeep = eq.exactExprToBuilderState(deep);
+  same([pDeep.unsupportedCustomExpr, eq.builderStateToExactExpr(pDeep)], [deep, deep]);
+  const empty = eq.createEmptyExactBuilderState();
+  is(eq.countBuilderTerms(empty), 0);
+  const withT = { ...empty, groups: [{ id: "g1", terms: ["Alpha"] }] };
+  const v = eq.validateExactBuilder;
+  same(
+    [v(empty, "CHS", false, 32, 256), v({ ...empty, exclude: ["bad"] }, "EN", false, 32, 256)],
+    [null, "exclude_without_match"],
+  );
+  same(
+    [v(withT, "CHS", true, 32, 256), v(withT, "EN", true, 32, 256)],
+    ["case_sensitive_chs", null],
+  );
+  same(
+    [v(withT, "EN", false, 0, 256), v(withT, "EN", false, 32, 3)],
+    ["too_many_terms", "term_too_long"],
+  );
 });

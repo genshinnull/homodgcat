@@ -1,43 +1,26 @@
-import { describe, expect, it } from "vitest";
+import { it } from "vitest";
 
-import {
-  formatByteSize,
-  matchesExcelFilenameQuery,
-  splitExcelFilename,
-  versionSortKey,
-} from "@/lib/excel-format.ts";
+import * as ef from "@/lib/excel-format.ts";
+import { is, ok, rows, same } from "@/test-helpers.ts";
 
-describe("excel-format", () => {
-  it("splits standard Excel suffixes cleanly", () => {
-    expect(splitExcelFilename("MaterialExcelConfigData")).toEqual(["Material", "ExcelConfigData"]);
-    expect(splitExcelFilename("ManualTextMapConfigData")).toEqual(["ManualTextMap", "ConfigData"]);
-    expect(splitExcelFilename("HyperLinkNameExcelConifgData")).toEqual([
-      "HyperLinkName",
-      "ExcelConifgData",
-    ]);
-    expect(splitExcelFilename("CustomData")).toEqual(["Custom", "Data"]);
-    expect(splitExcelFilename("Data")).toEqual(["Data", ""]);
-  });
+const SPLITS =
+  "MaterialExcelConfigData|Material|ExcelConfigData;ManualTextMapConfigData|ManualTextMap|ConfigData;HyperLinkNameExcelConifgData|HyperLinkName|ExcelConifgData;CustomData|Custom|Data;Data|Data|";
+it.each(rows(SPLITS))("splits %s", (row) => {
+  const [name = "", a = "", b = ""] = row.split("|");
+  same(ef.splitExcelFilename(name), [a, b]);
+});
 
-  it("matches directory queries against filename tokens", () => {
-    expect(matchesExcelFilenameQuery("ReliquaryExcelConfigData", "")).toBe(true);
-    expect(matchesExcelFilenameQuery("ReliquaryExcelConfigData", "reliquary")).toBe(true);
-    expect(matchesExcelFilenameQuery("MaterialSourceDataExcelConfigData", "material source")).toBe(
-      true,
-    );
-    expect(matchesExcelFilenameQuery("MaterialExcelConfigData", "reliquary")).toBe(false);
-    expect(matchesExcelFilenameQuery("ReliquaryExcelConfigData", "圣遗物")).toBe(false);
-  });
+const MATCHES =
+  "ReliquaryExcelConfigData||1;ReliquaryExcelConfigData|reliquary|1;MaterialSourceDataExcelConfigData|material source|1;MaterialExcelConfigData|reliquary|0;ReliquaryExcelConfigData|圣遗物|0";
+it.each(rows(MATCHES))("matches %s", (row) => {
+  const [n = "", q = "", f] = row.split("|");
+  is(ef.matchesExcelFilenameQuery(n, q), f === "1");
+});
 
-  it("formats byte sizes and version sort keys readably", () => {
-    expect(formatByteSize(0)).toBe("0 B");
-    expect(formatByteSize(512)).toBe("512 B");
-    expect(formatByteSize(4_300)).toBe("4.2 KB");
-    expect(formatByteSize(254_000)).toBe("248 KB");
-    expect(formatByteSize(14_890_000)).toBe("14.2 MB");
-    expect(versionSortKey("1.0")).toBeLessThan(versionSortKey("5.8"));
-    expect(versionSortKey("5.8")).toBeLessThan(versionSortKey("7.2"));
-    expect(versionSortKey("7.2")).toBeLessThan(versionSortKey("7.2.54"));
-    expect(versionSortKey(null)).toBe(-1);
-  });
+it("formats byte sizes and orders version sort keys", () => {
+  const sizes = [0, 512, 4_300, 254_000, 14_890_000].map(ef.formatByteSize);
+  same(sizes, ["0 B", "512 B", "4.2 KB", "248 KB", "14.2 MB"]);
+  const k = ["1.0", "5.8", "7.2", "7.2.54"].map(ef.versionSortKey);
+  ok(k[0]! < k[1]! && k[1]! < k[2]! && k[2]! < k[3]!);
+  is(ef.versionSortKey(null), -1);
 });

@@ -1,108 +1,54 @@
-import { describe, expect, it } from "vitest";
+import { it } from "vitest";
 
-import {
-  buildExcelChangelogUrl,
-  buildExcelDiffUrl,
-  buildExcelFileUrl,
-  buildExcelIndexUrl,
-  buildExcelRefUrl,
-  parseJumpInput,
-  resolveExcelDiffFromVersion,
-} from "@/lib/excel-url";
+import * as eu from "@/lib/excel-url";
+import { is, rows, same } from "@/test-helpers.ts";
 
-describe("excel-url", () => {
-  it("builds minimal canonical URLs for directory, file, diff, and changelog", () => {
-    expect(buildExcelIndexUrl()).toBe("/excel");
-    expect(buildExcelIndexUrl({ channel: "BETA", locale: "EN", q: "Material" })).toBe(
-      "/excel?channel=BETA&locale=EN&q=Material",
-    );
+const MAT = "MaterialExcelConfigData";
+const E = `/excel/${MAT}`;
 
-    expect(buildExcelFileUrl("MaterialExcelConfigData")).toBe("/excel/MaterialExcelConfigData");
-    expect(
-      buildExcelFileUrl("MaterialExcelConfigData", {
-        channel: "BETA",
-        locale: "EN",
-        secondaryLocale: "CHS",
-        q: "Seed",
-        page: 2,
-        limit: 50,
-      }),
-    ).toBe(
-      "/excel/MaterialExcelConfigData?channel=BETA&locale=EN&secondary=1&q=Seed&page=2&limit=50",
-    );
+it("builds minimal canonical URLs for directory, file, diff, changelog, and ExcelRef", () => {
+  const f = eu.buildExcelFileUrl;
+  const EN = { locale: "EN" as const, secondaryLocale: "CHS" as const };
+  const B = { channel: "BETA" as const };
+  is(eu.buildExcelIndexUrl(), "/excel");
+  const iB = eu.buildExcelIndexUrl({ ...B, locale: "EN", q: "Material" });
+  is(iB, "/excel?channel=BETA&locale=EN&q=Material");
+  is(f(MAT), E);
+  const f1 = f(MAT, { ...B, ...EN, q: "Seed", page: 2, limit: 50 });
+  is(f1, `${E}?channel=BETA&locale=EN&secondary=1&q=Seed&page=2&limit=50`);
+  const f2 = f(MAT, { view: "json", q: "ITEM_USE", cs: true, regex: true, line: 1200 });
+  is(f2, `${E}?view=json&q=ITEM_USE&cs=1&regex=1&line=1200`);
+  is(f(MAT, { view: "json", record: "#220033" }), `${E}?view=json&record=220033`);
+  const dO = { ...EN, kind: "modified" as const, field: "nameTextMapHash", q: "220033", page: 2 };
+  const dU = eu.buildExcelDiffUrl(MAT, dO);
+  is(dU, `${E}/diff?locale=EN&secondary=1&kind=modified&field=nameTextMapHash&q=220033&page=2`);
+  is(eu.buildExcelChangelogUrl({ ...B, locale: "EN" }), "/changelog/excel?channel=BETA&locale=EN");
+  const r1 = eu.buildExcelRefUrl({ filename: MAT, first_line: 280529 }, { ...B, ...EN });
+  is(r1, `${E}?channel=BETA&locale=EN&secondary=1&line=280529`);
+});
 
-    expect(
-      buildExcelFileUrl("MaterialExcelConfigData", {
-        view: "json",
-        q: "ITEM_USE",
-        cs: true,
-        regex: true,
-        line: 1200,
-      }),
-    ).toBe("/excel/MaterialExcelConfigData?view=json&q=ITEM_USE&cs=1&regex=1&line=1200");
+const J_ROWS =
+  "L280498||l:280498;l42||l:42;:15||l:15;#220033||r:220033;220033||r:220033;280498|1|l:280498;#220033|1|r:220033;L0||;   ||";
+it.each(rows(J_ROWS))("parses jump %s", (r) => {
+  const [input = "", def, exp = ""] = r.split("|");
+  const got = eu.parseJumpInput(input, def ? { defaultBare: "line" } : undefined);
+  const [k, v = ""] = exp.split(":");
+  same(
+    got,
+    k === "l" ? { kind: "line", line: +v } : k === "r" ? { kind: "record", recordId: v } : null,
+  );
+});
 
-    expect(
-      buildExcelFileUrl("MaterialExcelConfigData", {
-        view: "json",
-        record: "#220033",
-      }),
-    ).toBe("/excel/MaterialExcelConfigData?view=json&record=220033");
-
-    expect(
-      buildExcelDiffUrl("MaterialExcelConfigData", {
-        locale: "EN",
-        secondaryLocale: "CHS",
-        kind: "modified",
-        field: "nameTextMapHash",
-        q: "220033",
-        page: 2,
-      }),
-    ).toBe(
-      "/excel/MaterialExcelConfigData/diff?locale=EN&secondary=1&kind=modified&field=nameTextMapHash&q=220033&page=2",
-    );
-
-    expect(buildExcelChangelogUrl({ channel: "BETA", locale: "EN" })).toBe(
-      "/changelog/excel?channel=BETA&locale=EN",
-    );
-  });
-
-  it("builds ExcelRef deep-link URLs preserving channel, locale, and bilingual mode", () => {
-    expect(
-      buildExcelRefUrl(
-        { filename: "MaterialExcelConfigData", first_line: 280529 },
-        { channel: "BETA", locale: "EN", secondaryLocale: "CHS" },
-      ),
-    ).toBe("/excel/MaterialExcelConfigData?channel=BETA&locale=EN&secondary=1&line=280529");
-  });
-
-  it("parses L#, :#, #ID, and bare jump targets", () => {
-    expect(parseJumpInput("L280498")).toEqual({ kind: "line", line: 280498 });
-    expect(parseJumpInput("l42")).toEqual({ kind: "line", line: 42 });
-    expect(parseJumpInput(":15")).toEqual({ kind: "line", line: 15 });
-    expect(parseJumpInput("#220033")).toEqual({ kind: "record", recordId: "220033" });
-    expect(parseJumpInput("220033")).toEqual({ kind: "record", recordId: "220033" });
-    expect(parseJumpInput("280498", { defaultBare: "line" })).toEqual({
-      kind: "line",
-      line: 280498,
-    });
-    expect(parseJumpInput("#220033", { defaultBare: "line" })).toEqual({
-      kind: "record",
-      recordId: "220033",
-    });
-    expect(parseJumpInput("L0")).toBeNull();
-    expect(parseJumpInput("   ")).toBeNull();
-  });
-
-  it("resolves BETA Excel diff fallback baseline from latest_rel rather than previous_beta_base", () => {
-    const multiBetaBundle = {
-      previous_rel: "7.2",
-      latest_rel: "7.3",
-      previous_beta_base: "7.3.50",
-    };
-    expect(resolveExcelDiffFromVersion("BETA", null, multiBetaBundle)).toBe("7.3");
-    expect(resolveExcelDiffFromVersion("BETA", undefined, multiBetaBundle)).toBe("7.3");
-    expect(resolveExcelDiffFromVersion("REL", null, multiBetaBundle)).toBe("7.2");
-    expect(resolveExcelDiffFromVersion("BETA", "7.3", multiBetaBundle)).toBe("7.3");
-    expect(resolveExcelDiffFromVersion("REL", "7.1", multiBetaBundle)).toBe("7.1");
-  });
+const B_ROWS = "BETA|null|7.3;BETA||7.3;REL|null|7.2;BETA|7.3|7.3;REL|7.1|7.1";
+it.each(rows(B_ROWS))("diff baseline %s", (r) => {
+  const [ch, from, exp] = r.split("|");
+  const b = { previous_rel: "7.2", latest_rel: "7.3", previous_beta_base: "7.3.50" };
+  is(
+    eu.resolveExcelDiffFromVersion(
+      ch as "REL" | "BETA",
+      from === "null" ? null : from || undefined,
+      b,
+    ),
+    exp,
+  );
 });

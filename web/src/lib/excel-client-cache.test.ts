@@ -1,144 +1,76 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 
-import {
-  clearExcelClientCache,
-  fetchExcelAnnotations,
-  fetchExcelContent,
-  getCachedExcelAnnotations,
-  getCachedExcelContent,
-  lookupAnnotationAtLine,
-} from "@/lib/excel-client-cache.ts";
+import * as ec from "@/lib/excel-client-cache.ts";
+import { is, same } from "@/test-helpers.ts";
 
-describe("excel-client-cache", () => {
-  afterEach(() => {
-    clearExcelClientCache();
-    vi.restoreAllMocks();
+const req = (filename: string) => ({ shortSha: "abc12345", channel: "REL" as const, filename });
+const okJson = (body: string) => new Response(body, { status: 200 });
+afterEach(() => (ec.clearExcelClientCache(), vi.restoreAllMocks()));
+
+it("caches/deduplicates fetches, enforces LRU eviction, and caches per-locale annotations", async () => {
+  const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    const url = typeof input === "string" ? input : input.toString();
+    if (!url.includes("annotations")) return okJson(`[\n  {"url": "${url}"}\n]`);
+    const en = url.includes("locale=EN");
+    const texts = en ? { "100": "Furina" } : { "100": "芙宁娜", "200": "水" };
+    const b = { filename: "AvatarExcelConfigData", channel: "REL", locale: en ? "EN" : "CHS" };
+    const body = JSON.stringify({ ...b, lines: [4, 9], keys: ["100", "200"], texts });
+    return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
   });
+  const pA = [ec.fetchExcelContent(req("TableA")), ec.fetchExcelContent(req("TableA"))] as const;
+  const [a1, a2] = await Promise.all(pA);
+  same([fetchMock.mock.calls.length, a1 === a2, a1.index.lineCount], [1, true, 3]);
+  for (const n of ["TableB", "TableC", "TableD"]) await ec.fetchExcelContent(req(n));
+  is(ec.getCachedExcelContent("abc12345", "REL", "TableA"), null);
+  expect(ec.getCachedExcelContent("abc12345", "REL", "TableD")).not.toBeNull();
+  expect(fetchMock).toHaveBeenCalledTimes(4);
+  const av = "AvatarExcelConfigData";
+  const chs = await ec.fetchExcelAnnotations({ ...req(av), locale: "CHS" });
+  const en = await ec.fetchExcelAnnotations({ ...req(av), locale: "EN" });
+  const lk = ec.lookupAnnotationAtLine;
+  same(
+    [lk(chs, 4), lk(chs, 9), lk(chs, 5)],
+    [{ key: "100", text: "芙宁娜" }, { key: "200", text: "水" }, null],
+  );
+  same(
+    [lk(en, 4), lk(en, 9)],
+    [
+      { key: "100", text: "Furina" },
+      { key: "200", text: null },
+    ],
+  );
+  is(ec.getCachedExcelAnnotations("abc12345", "REL", av, "CHS"), chs);
+  is(ec.getCachedExcelAnnotations("abc12345", "REL", av, "EN"), en);
+});
 
-  it("caches and deduplicates concurrent content fetches and enforces LRU eviction", async () => {
-    let calls = 0;
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      calls += 1;
-      const url = typeof input === "string" ? input : input.toString();
-      return new Response(`[\n  {"url": "${url}"}\n]`, { status: 200 });
+it("handles pre-aborted signals, sync re-fetch after abort, and mixed waiters", async () => {
+  const ab = new AbortController();
+  ab.abort();
+  const spy = vi.spyOn(globalThis, "fetch");
+  const aborted = { name: "AbortError" };
+  await expect(ec.fetchExcelContent(req("NeverFetched"), ab.signal)).rejects.toMatchObject(aborted);
+  expect(spy).not.toHaveBeenCalled();
+  const resolvers: Array<(res: Response) => void> = [];
+  const mkP = (_: unknown, init?: RequestInit) =>
+    new Promise<Response>((res, rej) => {
+      init?.signal?.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")));
+      resolvers.push(res);
     });
-
-    const [a1, a2] = await Promise.all([
-      fetchExcelContent({ shortSha: "abc12345", channel: "REL", filename: "TableA" }),
-      fetchExcelContent({ shortSha: "abc12345", channel: "REL", filename: "TableA" }),
-    ]);
-    expect(calls).toBe(1);
-    expect(a1).toBe(a2);
-    expect(a1.index.lineCount).toBe(3);
-
-    await fetchExcelContent({ shortSha: "abc12345", channel: "REL", filename: "TableB" });
-    await fetchExcelContent({ shortSha: "abc12345", channel: "REL", filename: "TableC" });
-    await fetchExcelContent({ shortSha: "abc12345", channel: "REL", filename: "TableD" });
-
-    expect(getCachedExcelContent("abc12345", "REL", "TableA")).toBeNull();
-    expect(getCachedExcelContent("abc12345", "REL", "TableD")).not.toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-  });
-
-  it("fetches and caches per-locale annotations independently and resolves lines in O(1)", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-      const url = typeof input === "string" ? input : input.toString();
-      const isEn = url.includes("locale=EN");
-      return new Response(
-        JSON.stringify({
-          filename: "AvatarExcelConfigData",
-          channel: "REL",
-          locale: isEn ? "EN" : "CHS",
-          lines: [4, 9],
-          keys: ["100", "200"],
-          texts: isEn ? { "100": "Furina" } : { "100": "芙宁娜", "200": "水" },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      );
-    });
-
-    const chs = await fetchExcelAnnotations({
-      shortSha: "abc12345",
-      channel: "REL",
-      filename: "AvatarExcelConfigData",
-      locale: "CHS",
-    });
-    const en = await fetchExcelAnnotations({
-      shortSha: "abc12345",
-      channel: "REL",
-      filename: "AvatarExcelConfigData",
-      locale: "EN",
-    });
-
-    expect(lookupAnnotationAtLine(chs, 4)).toEqual({ key: "100", text: "芙宁娜" });
-    expect(lookupAnnotationAtLine(chs, 9)).toEqual({ key: "200", text: "水" });
-    expect(lookupAnnotationAtLine(chs, 5)).toBeNull();
-
-    expect(lookupAnnotationAtLine(en, 4)).toEqual({ key: "100", text: "Furina" });
-    expect(lookupAnnotationAtLine(en, 9)).toEqual({ key: "200", text: null });
-
-    expect(getCachedExcelAnnotations("abc12345", "REL", "AvatarExcelConfigData", "CHS")).toBe(chs);
-    expect(getCachedExcelAnnotations("abc12345", "REL", "AvatarExcelConfigData", "EN")).toBe(en);
-  });
-
-  it("handles pre-aborted signals, synchronous re-fetch after abort, and mixed signaled/unsignaled waiters", async () => {
-    const aborted = new AbortController();
-    aborted.abort();
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    await expect(
-      fetchExcelContent(
-        { shortSha: "abc12345", channel: "REL", filename: "NeverFetched" },
-        aborted.signal,
-      ),
-    ).rejects.toMatchObject({ name: "AbortError" });
-    expect(fetchSpy).not.toHaveBeenCalled();
-
-    let callIndex = 0;
-    const resolvers: Array<(res: Response) => void> = [];
-    fetchSpy.mockImplementation((_input, init) => {
-      callIndex += 1;
-      const idx = callIndex;
-      return new Promise<Response>((resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => {
-          reject(new DOMException("Aborted", "AbortError"));
-        });
-        resolvers[idx - 1] = resolve;
-      });
-    });
-
-    const firstCtrl = new AbortController();
-    const firstReq = fetchExcelContent(
-      { shortSha: "abc12345", channel: "REL", filename: "RaceTable" },
-      firstCtrl.signal,
-    );
-    firstCtrl.abort();
-    const secondCtrl = new AbortController();
-    const secondReq = fetchExcelContent(
-      { shortSha: "abc12345", channel: "REL", filename: "RaceTable" },
-      secondCtrl.signal,
-    );
-
-    await expect(firstReq).rejects.toMatchObject({ name: "AbortError" });
-    expect(callIndex).toBe(2);
-    resolvers[1]?.(new Response('[\n  {"id": 2}\n]', { status: 200 }));
-    const resolved = await secondReq;
-    expect(resolved.index.lineCount).toBe(3);
-
-    const unsignaled = fetchExcelContent({
-      shortSha: "abc12345",
-      channel: "REL",
-      filename: "SharedTable",
-    });
-    const signaledCtrl = new AbortController();
-    const signaled = fetchExcelContent(
-      { shortSha: "abc12345", channel: "REL", filename: "SharedTable" },
-      signaledCtrl.signal,
-    );
-    signaledCtrl.abort();
-    await expect(signaled).rejects.toMatchObject({ name: "AbortError" });
-    expect(callIndex).toBe(3);
-    resolvers[2]?.(new Response('[\n  {"id": 99}\n]', { status: 200 }));
-    const shared = await unsignaled;
-    expect(shared.index.lineCount).toBe(3);
-  });
+  spy.mockImplementation(mkP);
+  const c1 = new AbortController();
+  const r1 = ec.fetchExcelContent(req("RaceTable"), c1.signal);
+  c1.abort();
+  const r2 = ec.fetchExcelContent(req("RaceTable"), new AbortController().signal);
+  await expect(r1).rejects.toMatchObject(aborted);
+  is(resolvers.length, 2);
+  resolvers[1]?.(okJson('[\n  {"id": 2}\n]'));
+  is((await r2).index.lineCount, 3);
+  const unsig = ec.fetchExcelContent(req("SharedTable"));
+  const c3 = new AbortController();
+  const sig = ec.fetchExcelContent(req("SharedTable"), c3.signal);
+  c3.abort();
+  await expect(sig).rejects.toMatchObject(aborted);
+  is(resolvers.length, 3);
+  resolvers[2]?.(okJson('[\n  {"id": 99}\n]'));
+  is((await unsig).index.lineCount, 3);
 });

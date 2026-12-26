@@ -1,242 +1,64 @@
-import { describe, expect, it } from "vitest";
+import { it } from "vitest";
 
-import {
-  buildChannelRetryUrl,
-  buildNotFoundSectionLink,
-  canRetryChannelOnPath,
-  formatNotFoundChannelMessage,
-  isDialogueNotFoundPath,
-  resolveNotFoundChannelSwitch,
-} from "./not-found.ts";
+import { is, no, ok, rows, same } from "@/test-helpers.ts";
 
-const FULL_BUNDLE = {
-  has_beta: true,
-  has_rel_dialogue: true,
-  has_beta_dialogue: true,
-};
+import * as nf from "./not-found.ts";
 
-const DEGRADED_BETA_DIALOGUE_BUNDLE = {
-  has_beta: true,
-  has_rel_dialogue: true,
-  has_beta_dialogue: false,
-};
+const B = (b: number, rd: number, bd: number) =>
+  Object.assign({ has_beta: !!b, has_rel_dialogue: !!rd, has_beta_dialogue: !!bd });
+const BS = { F: B(1, 1, 1), D: B(1, 1, 0), B: B(1, 0, 1), N: B(1, 0, 0), R: B(0, 1, 0) } as const;
+type BK = keyof typeof BS;
+type Ch = "REL" | "BETA";
 
-const BETA_ONLY_DIALOGUE_BUNDLE = {
-  has_beta: true,
-  has_rel_dialogue: false,
-  has_beta_dialogue: true,
-};
+const DLG_P =
+  "/dialogue /dialogue/?channel=bogus /dialogue#section /dialogue/chapters/10?channel=bogus#top /changelog/dialogue?channel=bogus /changelog/dialogue/?channel=bogus#top";
+const NON_P = "/changelog/text /excel/AvatarExcelConfigData /dialogue-extra";
+it.each(DLG_P.split(" "))("dialogue path %s", (p) => ok(nf.isDialogueNotFoundPath(p)));
+it.each(NON_P.split(" "))("non-dialogue path %s", (p) => no(nf.isDialogueNotFoundPath(p)));
 
-const NO_DIALOGUE_BUNDLE = {
-  has_beta: true,
-  has_rel_dialogue: false,
-  has_beta_dialogue: false,
-};
+const RETRY =
+  "/text?channel=bogus&q=paimon&locale=EN|REL|/text?q=paimon&locale=EN;/text?channel=bogus&q=paimon|BETA|/text?channel=BETA&q=paimon;/text?channel=bogus&q=paimon#s1|REL|/text?q=paimon#s1;/text?channel=bogus&q=paimon#s1|BETA|/text?channel=BETA&q=paimon#s1;/text?channel=a&channel=b&q=1|REL|/text?q=1;/text?channel=a&channel=b&q=1|BETA|/text?channel=BETA&q=1;/?channel=bogus|REL|/;/?channel=bogus|BETA|/?channel=BETA;//evil.com/foo?channel=bogus|REL|/;https://evil.com/foo?channel=bogus|BETA|/?channel=BETA;/\\evil.com?channel=bogus|REL|/; |REL|/";
+it.each(rows(RETRY))("retry URL %s", (r) => {
+  const [u = "", ch, exp] = r.split("|");
+  is(nf.buildChannelRetryUrl(u.trim(), ch as Ch), exp);
+});
+const CAN =
+  "/text?channel=bogus|BETA|F|1;/text?channel=bogus|BETA|R|0;/dialogue/chapters/10?channel=bogus|BETA|F|1;/dialogue/chapters/10?channel=bogus|BETA|D|0;/changelog/dialogue/?channel=bogus#top|BETA|D|0;/changelog/dialogue?channel=bogus|REL|D|1;/dialogue?channel=bogus|REL|B|0;/dialogue?channel=bogus|BETA|B|1;/dialogue?channel=bogus|REL|N|0;/dialogue?channel=bogus|BETA|N|0";
+it.each(rows(CAN))("canRetry %s", (r) => {
+  const [p = "", ch, bk, f] = r.split("|");
+  is(nf.canRetryChannelOnPath(p, ch as Ch, BS[bk as BK]), f === "1");
+});
 
-const REL_ONLY_BUNDLE = {
-  has_beta: false,
-  has_rel_dialogue: true,
-  has_beta_dialogue: false,
-};
+const relUrl = "/excel/RelOnly?locale=EN";
+const relM = { channel: "REL" as const, version: "7.3", url: relUrl, is_diff: false };
+const nav = (url: string) => ({ kind: "navigate" as const, url });
+const loc = (channel: Ch) => ({ kind: "local" as const, channel });
+it.each([
+  ["excel_file", relM, "/excel/RelOnly?channel=BETA&locale=EN", BS.F, "REL", nav(relUrl)],
+  ["excel_file", null, "/excel/NoSuchTable", BS.F, "BETA", loc("BETA")],
+  ["channel", null, "/text?channel=bogus&q=star", BS.F, "BETA", nav("/text?channel=BETA&q=star")],
+  ["channel", null, "/dialogue?channel=bogus", BS.D, "BETA", loc("BETA")],
+] as const)("switch #%#", (reason, otherChannelMatch, currentUrl, bundle, target, exp) => {
+  const ctx = { reason, otherChannelMatch, currentUrl, bundle };
+  same(nf.resolveNotFoundChannelSwitch(ctx, target), exp);
+});
 
-describe("not-found helpers", () => {
-  it("detects dialogue paths accurately", () => {
-    expect(isDialogueNotFoundPath("/dialogue")).toBe(true);
-    expect(isDialogueNotFoundPath("/dialogue/?channel=bogus")).toBe(true);
-    expect(isDialogueNotFoundPath("/dialogue#section")).toBe(true);
-    expect(isDialogueNotFoundPath("/dialogue/chapters/10?channel=bogus#top")).toBe(true);
-    expect(isDialogueNotFoundPath("/changelog/dialogue?channel=bogus")).toBe(true);
-    expect(isDialogueNotFoundPath("/changelog/dialogue/?channel=bogus#top")).toBe(true);
-    expect(isDialogueNotFoundPath("/changelog/text")).toBe(false);
-    expect(isDialogueNotFoundPath("/excel/AvatarExcelConfigData")).toBe(false);
-    expect(isDialogueNotFoundPath("/dialogue-extra")).toBe(false);
-  });
+type Sec = Parameters<typeof nf.buildNotFoundSectionLink>[0];
+const SEC =
+  "|REL|CHS|F|;excel|BETA|EN|F|/excel?channel=BETA&locale=EN;changelog|REL|CHS|F|/changelog;dialogue|BETA|EN|D|/dialogue?locale=EN;dialogue|REL|EN|B|/dialogue?channel=BETA&locale=EN";
+it.each(rows(SEC))("section link %s", (r) => {
+  const [s, ch, l, bk, href] = r.split("|");
+  const sec = (s || null) as Sec;
+  const got = nf.buildNotFoundSectionLink(sec, ch as Ch, l as "CHS" | "EN", BS[bk as BK]);
+  same(got, href ? { section: sec, href } : null);
+});
 
-  it("rewrites channel query parameter while preserving other params, hashes, and safe paths", () => {
-    expect(buildChannelRetryUrl("/text?channel=bogus&q=paimon&locale=EN", "REL")).toBe(
-      "/text?q=paimon&locale=EN",
-    );
-    expect(buildChannelRetryUrl("/text?channel=bogus&q=paimon", "BETA")).toBe(
-      "/text?channel=BETA&q=paimon",
-    );
-    expect(buildChannelRetryUrl("/text?channel=bogus&q=paimon#s1", "REL")).toBe(
-      "/text?q=paimon#s1",
-    );
-    expect(buildChannelRetryUrl("/text?channel=bogus&q=paimon#s1", "BETA")).toBe(
-      "/text?channel=BETA&q=paimon#s1",
-    );
-    expect(buildChannelRetryUrl("/text?channel=a&channel=b&q=1", "REL")).toBe("/text?q=1");
-    expect(buildChannelRetryUrl("/text?channel=a&channel=b&q=1", "BETA")).toBe(
-      "/text?channel=BETA&q=1",
-    );
-    expect(buildChannelRetryUrl("/?channel=bogus", "REL")).toBe("/");
-    expect(buildChannelRetryUrl("/?channel=bogus", "BETA")).toBe("/?channel=BETA");
-    expect(buildChannelRetryUrl("//evil.com/foo?channel=bogus", "REL")).toBe("/");
-    expect(buildChannelRetryUrl("https://evil.com/foo?channel=bogus", "BETA")).toBe(
-      "/?channel=BETA",
-    );
-    expect(buildChannelRetryUrl("/\\evil.com?channel=bogus", "REL")).toBe("/");
-    expect(buildChannelRetryUrl("", "REL")).toBe("/");
-  });
-
-  it("checks whether a channel can retry a given path", () => {
-    expect(canRetryChannelOnPath("/text?channel=bogus", "BETA", FULL_BUNDLE)).toBe(true);
-    expect(canRetryChannelOnPath("/text?channel=bogus", "BETA", REL_ONLY_BUNDLE)).toBe(false);
-    expect(canRetryChannelOnPath("/dialogue/chapters/10?channel=bogus", "BETA", FULL_BUNDLE)).toBe(
-      true,
-    );
-    expect(
-      canRetryChannelOnPath(
-        "/dialogue/chapters/10?channel=bogus",
-        "BETA",
-        DEGRADED_BETA_DIALOGUE_BUNDLE,
-      ),
-    ).toBe(false);
-    expect(
-      canRetryChannelOnPath(
-        "/changelog/dialogue/?channel=bogus#top",
-        "BETA",
-        DEGRADED_BETA_DIALOGUE_BUNDLE,
-      ),
-    ).toBe(false);
-    expect(
-      canRetryChannelOnPath(
-        "/changelog/dialogue?channel=bogus",
-        "REL",
-        DEGRADED_BETA_DIALOGUE_BUNDLE,
-      ),
-    ).toBe(true);
-    expect(canRetryChannelOnPath("/dialogue?channel=bogus", "REL", BETA_ONLY_DIALOGUE_BUNDLE)).toBe(
-      false,
-    );
-    expect(
-      canRetryChannelOnPath("/dialogue?channel=bogus", "BETA", BETA_ONLY_DIALOGUE_BUNDLE),
-    ).toBe(true);
-    expect(canRetryChannelOnPath("/dialogue?channel=bogus", "REL", NO_DIALOGUE_BUNDLE)).toBe(false);
-    expect(canRetryChannelOnPath("/dialogue?channel=bogus", "BETA", NO_DIALOGUE_BUNDLE)).toBe(
-      false,
-    );
-  });
-
-  it("uses smart retry for cross-channel matches and channel errors, otherwise switches locally", () => {
-    expect(
-      resolveNotFoundChannelSwitch(
-        {
-          reason: "excel_file",
-          otherChannelMatch: {
-            channel: "REL",
-            version: "7.3",
-            url: "/excel/RelOnly?locale=EN",
-            is_diff: false,
-          },
-          currentUrl: "/excel/RelOnly?channel=BETA&locale=EN",
-          bundle: FULL_BUNDLE,
-        },
-        "REL",
-      ),
-    ).toEqual({ kind: "navigate", url: "/excel/RelOnly?locale=EN" });
-
-    expect(
-      resolveNotFoundChannelSwitch(
-        {
-          reason: "excel_file",
-          otherChannelMatch: null,
-          currentUrl: "/excel/NoSuchTable",
-          bundle: FULL_BUNDLE,
-        },
-        "BETA",
-      ),
-    ).toEqual({ kind: "local", channel: "BETA" });
-
-    expect(
-      resolveNotFoundChannelSwitch(
-        {
-          reason: "channel",
-          otherChannelMatch: null,
-          currentUrl: "/text?channel=bogus&q=star",
-          bundle: FULL_BUNDLE,
-        },
-        "BETA",
-      ),
-    ).toEqual({ kind: "navigate", url: "/text?channel=BETA&q=star" });
-
-    expect(
-      resolveNotFoundChannelSwitch(
-        {
-          reason: "channel",
-          otherChannelMatch: null,
-          currentUrl: "/dialogue?channel=bogus",
-          bundle: DEGRADED_BETA_DIALOGUE_BUNDLE,
-        },
-        "BETA",
-      ),
-    ).toEqual({ kind: "local", channel: "BETA" });
-  });
-
-  it("builds contextual parent section links respecting dialogue availability", () => {
-    expect(buildNotFoundSectionLink(null, "REL", "CHS", FULL_BUNDLE)).toBeNull();
-    expect(buildNotFoundSectionLink("excel", "BETA", "EN", FULL_BUNDLE)).toEqual({
-      section: "excel",
-      href: "/excel?channel=BETA&locale=EN",
-    });
-    expect(buildNotFoundSectionLink("changelog", "REL", "CHS", FULL_BUNDLE)).toEqual({
-      section: "changelog",
-      href: "/changelog",
-    });
-    expect(
-      buildNotFoundSectionLink("dialogue", "BETA", "EN", DEGRADED_BETA_DIALOGUE_BUNDLE),
-    ).toEqual({
-      section: "dialogue",
-      href: "/dialogue?locale=EN",
-    });
-    expect(buildNotFoundSectionLink("dialogue", "REL", "EN", BETA_ONLY_DIALOGUE_BUNDLE)).toEqual({
-      section: "dialogue",
-      href: "/dialogue?channel=BETA&locale=EN",
-    });
-  });
-
-  it("formats channel labels with consistent CJK and English spacing", () => {
-    expect(
-      formatNotFoundChannelMessage(
-        "在{channel} 中未找到 Excel 数据表“{id}”。",
-        "zh-Hans",
-        "正式服",
-        "7.3",
-        { id: "Foo" },
-      ),
-    ).toBe("在正式服 7.3 中未找到 Excel 数据表“Foo”。");
-    expect(
-      formatNotFoundChannelMessage(
-        "在{channel} 中未找到 Excel 数据表“{id}”。",
-        "zh-Hans",
-        "正式服",
-        null,
-        { id: "Foo" },
-      ),
-    ).toBe("在正式服中未找到 Excel 数据表“Foo”。");
-    expect(
-      formatNotFoundChannelMessage("可在{channel} 中查看", "zh-Hans", "测试服", "7.3.50"),
-    ).toBe("可在测试服 7.3.50 中查看");
-    expect(formatNotFoundChannelMessage("可在{channel} 中查看", "zh-Hans", "测试服", null)).toBe(
-      "可在测试服中查看",
-    );
-    expect(
-      formatNotFoundChannelMessage(
-        "Chapter #{id} was not found in {channel} dialogue data.",
-        "en",
-        "REL",
-        "7.3",
-        { id: "10" },
-      ),
-    ).toBe("Chapter #10 was not found in REL 7.3 dialogue data.");
-    expect(
-      formatNotFoundChannelMessage(
-        "Chapter #{id} was not found in {channel} dialogue data.",
-        "en",
-        "REL",
-        null,
-        { id: "10" },
-      ),
-    ).toBe("Chapter #10 was not found in REL dialogue data.");
-  });
+const ZH_XL = "在{channel} 中未找到 Excel 数据表“{id}”。";
+const ZH_V = "可在{channel} 中查看";
+const EN_CH = "Chapter #{id} was not found in {channel} dialogue data.";
+const MSGS = `${ZH_XL}|zh-Hans|正式服|7.3|Foo|在正式服 7.3 中未找到 Excel 数据表“Foo”。;${ZH_XL}|zh-Hans|正式服||Foo|在正式服中未找到 Excel 数据表“Foo”。;${ZH_V}|zh-Hans|测试服|7.3.50||可在测试服 7.3.50 中查看;${ZH_V}|zh-Hans|测试服|||可在测试服中查看;${EN_CH}|en|REL|7.3|10|Chapter #10 was not found in REL 7.3 dialogue data.;${EN_CH}|en|REL||10|Chapter #10 was not found in REL dialogue data.`;
+it.each(rows(MSGS))("format msg #%#", (r) => {
+  const [tpl = "", lang, lbl = "", ver, id, exp] = r.split("|");
+  const p = id ? { id } : undefined;
+  is(nf.formatNotFoundChannelMessage(tpl, lang as "en" | "zh-Hans", lbl, ver || null, p), exp);
 });

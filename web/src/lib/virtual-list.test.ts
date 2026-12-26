@@ -1,86 +1,55 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 
-import { DEFAULT_MAX_PHYSICAL_HEIGHT, VirtualHeightModel } from "@/lib/virtual-list.ts";
+import { DEFAULT_MAX_PHYSICAL_HEIGHT as MAX_H, VirtualHeightModel } from "@/lib/virtual-list.ts";
+import { is, ok, same } from "@/test-helpers.ts";
 
-describe("virtual-list", () => {
-  it("tracks exact offsets and variable measured heights without scaling", () => {
-    const model = new VirtualHeightModel(1_000, 20);
-    expect(model.totalLogicalHeight).toBe(20_000);
-    expect(model.physicalHeight).toBe(20_000);
-    expect(model.isScaled).toBe(false);
-    expect(model.getRowOffset(10)).toBe(200);
-    expect(model.findIndexAtOffset(205)).toBe(10);
+it("tracks exact offsets and variable measured heights without scaling", () => {
+  const m = new VirtualHeightModel(1_000, 20);
+  same([m.totalLogicalHeight, m.physicalHeight, m.isScaled], [20_000, 20_000, false]);
+  same([m.getRowOffset(10), m.findIndexAtOffset(205)], [200, 10]);
+  m.setEstimatedHeight(5, 80);
+  same([m.totalLogicalHeight, m.getRowOffset(6)], [20_060, 180]);
+  const d = m.setMeasuredHeight(5, 110);
+  same([d, m.totalLogicalHeight, m.getRowOffset(6)], [30, 20_090, 210]);
+  same([m.findIndexAtOffset(209), m.findIndexAtOffset(210)], [5, 6]);
+  const r = m.computeViewportRange(210, 400, 5);
+  same([r.visibleStart, r.startIndex, r.firstRowPhysicalTop], [6, 1, 20]);
+});
 
-    model.setEstimatedHeight(5, 80);
-    expect(model.totalLogicalHeight).toBe(20_060);
-    expect(model.getRowOffset(6)).toBe(180);
+it("caps physical height and maps logical/physical scroll accurately for 650k rows", () => {
+  const m = new VirtualHeightModel(650_000, 20);
+  same([m.totalLogicalHeight, m.isScaled, m.physicalHeight], [13_000_000, true, MAX_H]);
+  const vh = 600;
+  const top = m.computeViewportRange(0, vh, 10);
+  same([top.visibleStart, top.firstRowPhysicalTop], [0, 0]);
+  const row = 618_141;
+  const scroll = m.computeScrollTopForRow(row, vh, "center");
+  const t = m.computeViewportRange(scroll, vh, 10);
+  ok(t.visibleStart <= row && t.visibleEnd >= row);
+  const y = t.firstRowPhysicalTop + (m.getRowOffset(row) - m.getRowOffset(t.startIndex)) - scroll;
+  ok(y >= 250 && y <= 350);
+  const b = m.computeViewportRange(m.physicalHeight - vh, vh, 10);
+  is(b.visibleEnd, 649_999);
+  const lastB = b.firstRowPhysicalTop + (m.totalLogicalHeight - m.getRowOffset(b.startIndex));
+  expect(Math.abs(lastB - m.physicalHeight)).toBeLessThanOrEqual(2);
+});
 
-    const delta = model.setMeasuredHeight(5, 110);
-    expect(delta).toBe(30);
-    expect(model.totalLogicalHeight).toBe(20_090);
-    expect(model.getRowOffset(6)).toBe(210);
-    expect(model.findIndexAtOffset(209)).toBe(5);
-    expect(model.findIndexAtOffset(210)).toBe(6);
-
-    const range = model.computeViewportRange(210, 400, 5);
-    expect(range.visibleStart).toBe(6);
-    expect(range.startIndex).toBe(1);
-    expect(range.firstRowPhysicalTop).toBe(20);
-  });
-
-  it("caps physical height and maps logical/physical scroll accurately for 650k rows", () => {
-    const model = new VirtualHeightModel(650_000, 20);
-    expect(model.totalLogicalHeight).toBe(13_000_000);
-    expect(model.isScaled).toBe(true);
-    expect(model.physicalHeight).toBe(DEFAULT_MAX_PHYSICAL_HEIGHT);
-
-    const viewportHeight = 600;
-    const topRange = model.computeViewportRange(0, viewportHeight, 10);
-    expect(topRange.visibleStart).toBe(0);
-    expect(topRange.firstRowPhysicalTop).toBe(0);
-
-    const targetRow = 618_141;
-    const scrollForTarget = model.computeScrollTopForRow(targetRow, viewportHeight, "center");
-    const targetRange = model.computeViewportRange(scrollForTarget, viewportHeight, 10);
-    expect(targetRange.visibleStart).toBeLessThanOrEqual(targetRow);
-    expect(targetRange.visibleEnd).toBeGreaterThanOrEqual(targetRow);
-
-    const rowScreenY =
-      targetRange.firstRowPhysicalTop +
-      (model.getRowOffset(targetRow) - model.getRowOffset(targetRange.startIndex)) -
-      scrollForTarget;
-    expect(rowScreenY).toBeGreaterThanOrEqual(250);
-    expect(rowScreenY).toBeLessThanOrEqual(350);
-
-    const maxPhysScroll = model.physicalHeight - viewportHeight;
-    const bottomRange = model.computeViewportRange(maxPhysScroll, viewportHeight, 10);
-    expect(bottomRange.visibleEnd).toBe(649_999);
-    const lastRowBottomPhys =
-      bottomRange.firstRowPhysicalTop +
-      (model.totalLogicalHeight - model.getRowOffset(bottomRange.startIndex));
-    expect(Math.abs(lastRowBottomPhys - model.physicalHeight)).toBeLessThanOrEqual(2);
-  });
-
-  it("avoids block-sum drift when snapping estimates back to default and on fractional heights", () => {
-    const model = new VirtualHeightModel(600, 20);
-    for (let i = 0; i < 256; i += 1) {
-      model.setEstimatedHeight(i, 35);
-      model.setEstimatedHeight(i, 20.1);
-    }
-    let exactSum = 0;
-    for (let i = 0; i < model.count; i += 1) {
-      exactSum += model.getRowHeight(i);
-    }
-    expect(model.totalLogicalHeight).toBe(exactSum);
-
-    const fractional = new VirtualHeightModel(1_000, 20);
-    for (let i = 0; i < 256; i += 1) {
-      fractional.setMeasuredHeight(i, 20.3);
-      fractional.setMeasuredHeight(i, 20.7);
-      fractional.setMeasuredHeight(i, 20.1);
-    }
-    const blockEndOffset = fractional.getRowOffset(256);
-    expect(fractional.findIndexAtOffset(blockEndOffset)).toBe(256);
-    expect(fractional.findIndexAtOffset(blockEndOffset - 1e-9)).toBeLessThanOrEqual(256);
-  });
+it("avoids block-sum drift on estimate snaps and fractional heights", () => {
+  const m = new VirtualHeightModel(600, 20);
+  for (let i = 0; i < 256; i += 1) {
+    m.setEstimatedHeight(i, 35);
+    m.setEstimatedHeight(i, 20.1);
+  }
+  let exactSum = 0;
+  for (let i = 0; i < m.count; i += 1) exactSum += m.getRowHeight(i);
+  is(m.totalLogicalHeight, exactSum);
+  const f = new VirtualHeightModel(1_000, 20);
+  for (let i = 0; i < 256; i += 1) {
+    f.setMeasuredHeight(i, 20.3);
+    f.setMeasuredHeight(i, 20.7);
+    f.setMeasuredHeight(i, 20.1);
+  }
+  const end = f.getRowOffset(256);
+  is(f.findIndexAtOffset(end), 256);
+  expect(f.findIndexAtOffset(end - 1e-9)).toBeLessThanOrEqual(256);
 });

@@ -1,912 +1,237 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 
 import type { HydratedKey } from "@/generated/types";
-import {
-  annotateDiffBlocks,
-  buildAnnotatedRuns,
-  buildBilingualAlignment,
-  buildBilingualDiffAlignment,
-  buildExcerptWindow,
-  buildMatchedLineExcerpt,
-  buildRubyChanges,
-  collapseBilingualDiffRows,
-  collapseDiffBlocks,
-  collectSharedSecondary,
-  formatDialogueSpeaker,
-  shouldShowKeyVersionSpan,
-  type DiffBlock,
-} from "@/lib/text-render";
+import * as tr from "@/lib/text-render";
+import { del, eq, hl, ins, is, ok, rb, rep, rows, same, seq } from "@/test-helpers.ts";
 
-describe("text-render", () => {
-  it("positions Genshin CHS and EN point-offset rubies on S single chars and D boundaries", () => {
-    const chsSingle = buildAnnotatedRuns(
-      "还有鲁科乌暴动的事…",
-      [{ offset: 4, text: "地之阴", kind: "S" }],
-      [{ start: 2, end: 5 }],
-      [{ ruby_index: 0, spans: [{ start: 0, end: 3 }] }],
+const j = (s: ReadonlyArray<{ readonly text: string }>) => s.map((x) => x.text).join("");
+const ann = (text: string, o: Record<string, unknown> = {}) =>
+  Object.assign({ text, rubies: [], highlights: [], rubyHighlights: [] }, o);
+const runs = tr.buildAnnotatedRuns;
+const biDiff = tr.buildBilingualDiffAlignment;
+const annDiff = tr.annotateDiffBlocks;
+const rhl = (a: number, b: number) => [{ ruby_index: 0, spans: [hl(a, b)] }];
+const opOf = (c: string): "insert" | "delete" | "equal" =>
+  c === "+" ? "insert" : c === "-" ? "delete" : "equal";
+const mkRep = (s: string) => rep(...s.split("|").map((p) => [opOf(p[0]!), p.slice(1)] as const));
+const rubies = (...a: Parameters<typeof runs>) => runs(...a).filter((r) => r.kind === "ruby");
+
+it("positions CHS/EN S and D point-offset rubies and handles astral Unicode", () => {
+  const r1 = rubies("还有鲁科乌暴动的事…", [rb(4, "地之阴")], [hl(2, 5)], rhl(0, 3))[0]!;
+  same([r1.anchorMode, r1.rubySlices[0]], ["single", { text: "地之阴", highlighted: true }]);
+  same(r1.prefixSlices, [{ text: "鲁", highlighted: true, clipRight: true }]);
+  same(r1.baseSlices, [{ text: "科", highlighted: true, clipLeft: true, clipRight: true }]);
+  same(r1.suffixSlices, [{ text: "乌", highlighted: true, clipLeft: true }]);
+  const r2 = rubies("果然，圣王陛下说得对", [rb(4, "蒂沙库恩", "D"), rb(6, "卡洛穆特", "D")]);
+  const f2 = r2.map((r) => `${r.anchorMode}:${j(r.prefixSlices)}|${j(r.suffixSlices)}`);
+  same(f2, ["boundary:圣|王", "boundary:陛|下"]);
+  const s3 = "Rukou's gone, and the sky looks so scary...";
+  const r3 = rubies(s3, [rb(4, "The Shadow of the Earth")])[0]!;
+  const f3 = `${r3.anchorMode}:${j(r3.prefixSlices)}|${j(r3.baseSlices)}|${j(r3.suffixSlices)}`;
+  is(f3, "single:Ruk|o|u's");
+  const r4 = rubies("and Rukou going on a rampage...", [rb(8, "The Shadow of Earth", "D")])[0]!;
+  is(`${r4.anchorMode}:${j(r4.prefixSlices)}|${j(r4.suffixSlices)}`, "boundary:Ruko|u");
+  const r5 = rubies("花羽会的战士", [rb(1, "   特拉洛坎", "D")], [], rhl(3, 5))[0]!;
+  is(r5.rubyText, "特拉洛坎");
+  expect(r5.rubySlices.map((s) => `${s.text}:${+s.highlighted}`)).toEqual(["特拉:1", "洛坎:0"]);
+  const ast = runs("😀AB", [], [hl(1, 3)]);
+  expect(
+    ast[0]?.kind === "text" && ast[0].slices.map((s) => `${s.text}:${+s.highlighted}`),
+  ).toEqual(["😀:0", "AB:1"]);
+});
+
+it("builds excerpts, collapses diffs, and aligns bilingual plain and diff text", () => {
+  const full = seq(20, (i) => `Paragraph line ${i + 1} with archival lore content.`).join("\n");
+  const pos = full.indexOf("Paragraph line 14");
+  const ex = tr.buildExcerptWindow(full, [], [hl(pos, pos + 17)]);
+  same([ex.mode, ex.isCollapsible, ex.clippedBefore > 0], ["lines", true, true]);
+  ok(ex.clippedAfter > 0 && ex.excerptText.includes("Paragraph line 14"));
+  const h0 = ex.excerptHighlights[0]!;
+  is(ex.excerptHighlights.length, 1);
+  is(Array.from(ex.excerptText).slice(h0.start, h0.end).join(""), "Paragraph line 14");
+  const zh20 = seq(20, (i) => `中文第 ${i + 1} 行`).join("\n");
+  const m = tr.buildMatchedLineExcerpt(zh20, [], ex.startLine, ex.endLine);
+  same([m.mode, m.startLine, m.endLine], ["lines", ex.startLine, ex.endLine]);
+  is(m.excerptText.split("\n").length, ex.excerptText.split("\n").length);
+  const two = `${"A".repeat(400)}\n${"B".repeat(400)}`;
+  const cl = tr.buildExcerptWindow(two, [], []);
+  same([cl.mode, cl.isCollapsible, cl.excerptText.length < two.length], ["chars", true, true]);
+  const [ls8, ts8] = [seq(8, (i) => eq(`line ${i}`)), seq(8, (i) => eq(`tail ${i}`))];
+  const cc0 = tr.collapseDiffBlocks([...ls8, ins("new line"), ...ts8], 2);
+  expect(cc0.filter((e) => e.kind === "collapsed").map((e) => e.count)).toEqual([6, 6]);
+  const biRows = [
+    ["第一行\n第二行", "Line one\nLine two", true, "\n", 2],
+    ["段一\n段一续\n\n段二", "Para one\n\nPara two", true, "\n\n", 2],
+    ["一\n二\n三", "One", false, null, 0],
+  ] as const;
+  for (const [p, s, a, sep, n] of biRows) {
+    const res = tr.buildBilingualAlignment(p, [], [], [], s, []);
+    is(res.aligned, a);
+    if (a) same([res.separator, res.rows.length], [sep, n]);
+  }
+  const pB = [eq("差异记录："), mkRep("=旧内容|+新增"), eq("尾行")];
+  const sB = [del("???"), ins("Divergence Log:"), ins("Updated line"), ins("Tail line")];
+  const both = biDiff(pB, "Divergence Log:\nUpdated line\nTail line", [], sB);
+  same([both.aligned, both.rows.length, both.rows[0]?.changed], [true, 3, true]);
+  ok(both.rows[2]?.changed);
+  const r0s = both.rows[0]?.secondary;
+  expect(r0s?.kind === "diff" && r0s.blocks.map((b) => b.kind)).toEqual(["delete", "insert"]);
+  const p2 = [eq("第一行"), mkRep("+第二行"), del("被删旧尾行")];
+  const secU = biDiff(p2, "First line\nSecond「word」", [rb(18, "gloss")], []);
+  same([secU.aligned, secU.rows.length], [true, 2]);
+  const [r1p, r1s] = [secU.rows[1]?.primary, secU.rows[1]?.secondary];
+  expect(r1p?.kind === "diff" && r1p.blocks.map((b) => b.kind)).toEqual(["replace", "delete"]);
+  same(r1s?.kind === "plain" && r1s.rubies, [rb(7, "gloss")]);
+  const b0 = biDiff([del("old"), ins("new")], "plain", [], []).aligned;
+  const b1 = biDiff([del("a"), del("b")], "x\ny", [], []).aligned;
+  same([b0, b1, biDiff(pB, "Only one line", [], []).aligned], [false, false, false]);
+  const p20 = seq(20, (i) => (i === 3 ? mkRep("-旧|+新") : eq(`行 ${i}`)));
+  const s20 = seq(20, (i) => (i === 5 ? mkRep("-old|+new") : eq(`Line ${i}`)));
+  const jt = biDiff(p20, seq(20, (i) => `Line ${i}`).join("\n"), [], s20);
+  const col = tr.collapseBilingualDiffRows(jt.rows, 2);
+  ok(jt.aligned);
+  const cc = col.filter((e) => e.kind === "collapsed").map((e) => `${e.startIndex}:${e.count}`);
+  const cr = col.filter((e) => e.kind === "row").map((e) => e.row.index);
+  same([cc, cr], [["8:12"], [0, 1, 2, 3, 4, 5, 6, 7]]);
+});
+
+it("deduplicates secondary translations and separates differing changelog states", () => {
+  const b = { pair_first_seen: "1.0", version_spans: "1.0-7.2" };
+  type Ch = NonNullable<HydratedKey["secondary"]>["change"];
+  const mkK = (k: string, doc_id: number, text: string, change?: Ch): HydratedKey =>
+    Object.assign(
+      { text_key: k, ...b, in_latest_rel: true, in_latest_beta: true },
+      { secondary: { doc_id, text, rubies: [], ...b, change } },
     );
-    const singleRuby = chsSingle.find((run) => run.kind === "ruby");
-    expect(singleRuby).toBeDefined();
-    expect(singleRuby?.kind === "ruby" && singleRuby.anchorMode).toBe("single");
-    expect(singleRuby?.kind === "ruby" && singleRuby.prefixSlices).toEqual([
-      { text: "鲁", highlighted: true, clipRight: true },
-    ]);
-    expect(singleRuby?.kind === "ruby" && singleRuby.baseSlices).toEqual([
-      { text: "科", highlighted: true, clipLeft: true, clipRight: true },
-    ]);
-    expect(singleRuby?.kind === "ruby" && singleRuby.suffixSlices).toEqual([
-      { text: "乌", highlighted: true, clipLeft: true },
-    ]);
-    expect(singleRuby?.kind === "ruby" && singleRuby.rubySlices[0]).toEqual({
-      text: "地之阴",
-      highlighted: true,
-    });
+  const m1 = { kind: "modified" as const, old_doc_id: 1 };
+  const m2 = { kind: "modified" as const, old_doc_id: 2 };
+  const ks = [mkK("k1", 10, "Confirm", m1), mkK("k2", 10, "Confirm", m1), mkK("k3", 20, "OK")];
+  const ks2 = [...ks, mkK("k4", 10, "Confirm", m2), mkK("k5", 10, "Confirm", null)];
+  const sum = tr.collectSharedSecondary(ks2);
+  same([sum.shared?.text, sum.differingByKey.size], ["Confirm", 3]);
+  same([sum.differingByKey.get("k3")?.text, sum.differingByKey.get("k4")?.change], ["OK", m2]);
+  is(sum.differingByKey.get("k5")?.change, null);
+});
 
-    const chsDouble = buildAnnotatedRuns("果然，圣王陛下说得对", [
-      { offset: 4, text: "蒂沙库恩", kind: "D" },
-      { offset: 6, text: "卡洛穆特", kind: "D" },
-    ]);
-    const doubleRubies = chsDouble.filter((run) => run.kind === "ruby");
-    expect(doubleRubies).toHaveLength(2);
-    expect(
-      doubleRubies[0]?.kind === "ruby" && [
-        doubleRubies[0].anchorMode,
-        doubleRubies[0].prefixSlices.map((s) => s.text).join(""),
-        doubleRubies[0].suffixSlices.map((s) => s.text).join(""),
-      ],
-    ).toEqual(["boundary", "圣", "王"]);
-    expect(
-      doubleRubies[1]?.kind === "ruby" && [
-        doubleRubies[1].anchorMode,
-        doubleRubies[1].prefixSlices.map((s) => s.text).join(""),
-        doubleRubies[1].suffixSlices.map((s) => s.text).join(""),
-      ],
-    ).toEqual(["boundary", "陛", "下"]);
-
-    const enSingle = buildAnnotatedRuns("Rukou's gone, and the sky looks so scary...", [
-      { offset: 4, text: "The Shadow of the Earth", kind: "S" },
-    ]);
-    const enSingleRuby = enSingle.find((run) => run.kind === "ruby");
-    expect(
-      enSingleRuby?.kind === "ruby" && [
-        enSingleRuby.anchorMode,
-        enSingleRuby.prefixSlices.map((s) => s.text).join(""),
-        enSingleRuby.baseSlices.map((s) => s.text).join(""),
-        enSingleRuby.suffixSlices.map((s) => s.text).join(""),
-      ],
-    ).toEqual(["single", "Ruk", "o", "u's"]);
-
-    const enDouble = buildAnnotatedRuns("and Rukou going on a rampage...", [
-      { offset: 8, text: "The Shadow of Earth", kind: "D" },
-    ]);
-    const enDoubleRuby = enDouble.find((run) => run.kind === "ruby");
-    expect(
-      enDoubleRuby?.kind === "ruby" && [
-        enDoubleRuby.anchorMode,
-        enDoubleRuby.prefixSlices.map((s) => s.text).join(""),
-        enDoubleRuby.suffixSlices.map((s) => s.text).join(""),
-      ],
-    ).toEqual(["boundary", "Ruko", "u"]);
-
-    const trimmed = buildAnnotatedRuns(
-      "花羽会的战士",
-      [{ offset: 1, text: "   特拉洛坎", kind: "D" }],
-      [],
-      [{ ruby_index: 0, spans: [{ start: 3, end: 5 }] }],
-    );
-    const trimmedRuby = trimmed.find((run) => run.kind === "ruby");
-    expect(trimmedRuby?.kind === "ruby" && trimmedRuby.rubyText).toBe("特拉洛坎");
-    expect(trimmedRuby?.kind === "ruby" && trimmedRuby.rubySlices).toEqual([
-      { text: "特拉", highlighted: true },
-      { text: "洛坎", highlighted: false },
-    ]);
+const SPK_ROWS =
+  "克洛琳德|主持人|克洛琳德饰|克洛琳德|主持人|克洛琳德饰|克洛琳德|主持人;雷电将军|影||雷电将军|影|null|雷电将军|影;妮露||森林仙子|null|妮露|森林仙子|妮露|null;  Traveler  |Traveler|Traveler|null|Traveler|null|Traveler|null;|  主持人  ||null|主持人|null|null|主持人;||  森林仙子  |null|森林仙子|null|null|null;|||";
+it.each(rows(SPK_ROWS))("formats speaker #%#", (row) => {
+  const [s, o, t, ...rest] = row.split("|");
+  const u = (v?: string) => v || undefined;
+  const g = tr.formatDialogueSpeaker({
+    speaker_name: u(s),
+    override_speaker_name: u(o),
+    title_speaker_name: u(t),
   });
+  const got = g
+    ? [g.rolePrefix, g.displayName, g.title, g.primary, g.override].map(String).join("|")
+    : null;
+  is(got, rest.join("|") || null);
+});
 
-  it("handles astral Unicode codepoints identically to Python offsets", () => {
-    const text = "😀AB";
-    const runs = buildAnnotatedRuns(text, [], [{ start: 1, end: 3 }]);
-    expect(runs).toEqual([
-      {
-        kind: "text",
-        slices: [
-          { text: "😀", highlighted: false },
-          { text: "AB", highlighted: true },
-        ],
-      },
-    ]);
-  });
+const VER_ROWS =
+  "7.2|1|1|7.2|REL|0;7.2.54|0|1|7.2.54|BETA|0;7.2|1|0|7.2|BETA|1;6.5-7.2|1|1|0.9|REL|1;1.4, 7.2|1|1|1.4|REL|1;7.2|1|1|0.9|REL|1;1.4|0|0|1.4|REL|1;|0|0|1.4|REL|0";
+it.each(rows(VER_ROWS))("versionSpan %s", (row) => {
+  const [version_spans = "", r, b, f = "", ch, exp] = row.split("|");
+  const k = { version_spans, in_latest_rel: r === "1", in_latest_beta: b === "1" };
+  is(tr.shouldShowKeyVersionSpan(k, f, ch as "REL" | "BETA"), exp === "1");
+});
 
-  it("builds match-centered excerpts for long multi-line texts", () => {
-    const lines = Array.from(
-      { length: 20 },
-      (_, i) => `Paragraph line ${i + 1} with archival lore content.`,
-    );
-    const full = lines.join("\n");
-    const targetStart = full.indexOf("Paragraph line 14");
-    const excerpt = buildExcerptWindow(full, [], [{ start: targetStart, end: targetStart + 17 }]);
-    expect(excerpt.mode).toBe("lines");
-    expect(excerpt.isCollapsible).toBe(true);
-    expect(excerpt.clippedBefore).toBeGreaterThan(0);
-    expect(excerpt.clippedAfter).toBeGreaterThan(0);
-    expect(excerpt.excerptText).toContain("Paragraph line 14");
-    expect(excerpt.excerptHighlights).toHaveLength(1);
-    const hl = excerpt.excerptHighlights[0]!;
-    expect(Array.from(excerpt.excerptText).slice(hl.start, hl.end).join("")).toBe(
-      "Paragraph line 14",
-    );
+it("annotates diff blocks with rubies, highlights, replace boundaries, and old highlights", () => {
+  const txt1 = "😀开头\n在「梅兹特利」的尼拉\n新增「星光」行";
+  const l2 = Array.from("😀开头\n").length;
+  const l3 = Array.from("😀开头\n在「梅兹特利」的尼拉\n").length;
+  const r1 = mkRep("=在「梅兹特利」的|-妮|+尼|=拉");
+  const b1 = [del("被删除旧行"), eq("😀开头"), r1, ins("新增「星光」行")];
+  const rb1 = [rb(l2 + 3, "流泉之众", "D"), rb(l3 + 3, "星辰", "D")];
+  const hl1 = [hl(1, 3), hl(l2 + 2, l2 + 6), hl(l3 + 3, l3 + 5)];
+  const a1 = annDiff(b1, txt1, rb1, hl1, rhl(0, 2));
+  same(a1[0], { kind: "delete", text: "被删除旧行", highlights: [] });
+  same(a1[1], ann("😀开头", { kind: "equal", highlights: [hl(1, 3)] }));
+  const s0a = { op: "equal", rubies: [rb(3, "流泉之众", "D")], highlights: [hl(2, 6)] };
+  const s0 = ann("在「梅兹特利」的", { ...s0a, rubyHighlights: rhl(0, 2) });
+  const dNi = { op: "delete", text: "妮", highlights: [] };
+  const segs = [s0, dNi, ann("尼", { op: "insert" }), ann("拉", { op: "equal" })];
+  same(a1[2], { kind: "replace", segments: segs });
+  const i3o = { kind: "insert", rubies: [rb(3, "星辰", "D")], highlights: [hl(3, 5)] };
+  same(a1[3], ann("新增「星光」行", i3o));
+  const enR = [mkRep("=The Holy Sovereign |+Kalomte |=spoke.")];
+  const enA = annDiff(enR, "The Holy Sovereign Kalomte spoke.", [rb(4, "Ti'sakhuun")]);
+  const enS = enA[0]?.kind === "replace" ? enA[0].segments[0] : null;
+  same(enS?.op === "equal" && enS.rubies, [rb(4, "Ti'sakhuun")]);
+  const bdR = [mkRep("=在「梅兹|-德|+特|=利」中")];
+  const bdA = annDiff(bdR, "在「梅兹特利」中", [rb(4, "流泉之众", "D")]);
+  const bdS = bdA[0]?.kind === "replace" ? bdA[0].segments[2] : null;
+  same(bdS?.op === "insert" && bdS.rubies, [rb(0, "流泉之众", "D")]);
+  const mis = annDiff([eq("actual")], "different", [rb(0, "gloss")], [hl(0, 4)]);
+  same(mis, [ann("actual", { kind: "equal" })]);
+  const [p2, o2] = [Array.from("第一行\n").length, Array.from("旧删除行\n第一行\n").length];
+  const b2 = [del("旧删除行"), eq("第一行"), mkRep("=在|-旧词|+「新词」|=的|-妮|+尼|=拉")];
+  const hl2 = [hl(p2 + 2, p2 + 4), hl(p2 + 6, p2 + 8)];
+  const oldH = [hl(1, 3), hl(o2 + 1, o2 + 3)];
+  const rb2 = [rb(p2 + 2, "新注音", "D")];
+  const a2 = annDiff(b2, "第一行\n在「新词」的尼拉", rb2, hl2, rhl(0, 1), oldH);
+  same(a2[0], { kind: "delete", text: "旧删除行", highlights: [hl(1, 3)] });
+  if (a2[2]?.kind === "replace") {
+    same(a2[2].segments[1], { op: "delete", text: "旧词", highlights: [hl(0, 2)] });
+    const s2a = { op: "insert", rubies: [rb(1, "新注音", "D")], highlights: [hl(1, 3)] };
+    same(a2[2].segments[2], ann("「新词」", { ...s2a, rubyHighlights: rhl(0, 1) }));
+    same(a2[2].segments[5], ann("尼", { op: "insert", highlights: [hl(0, 1)] }));
+    same(a2[2].segments[6], ann("拉", { op: "equal", highlights: [hl(0, 1)] }));
+  }
+});
 
-    const matched = buildMatchedLineExcerpt(
-      Array.from({ length: 20 }, (_, i) => `中文第 ${i + 1} 行`).join("\n"),
-      [],
-      excerpt.startLine,
-      excerpt.endLine,
-    );
-    expect(matched.mode).toBe("lines");
-    expect(matched.startLine).toBe(excerpt.startLine);
-    expect(matched.endLine).toBe(excerpt.endLine);
-    expect(matched.excerptText.split("\n")).toHaveLength(excerpt.excerptText.split("\n").length);
+const pRb1 = (x: string) => {
+  const [o, t, k] = x.split(":");
+  return rb(+o!, t!, (k || "S") as "D" | "S");
+};
+const pRb = (s: string) => (s ? rows(s).map(pRb1) : []);
+const fmtRc = (c: ReturnType<typeof tr.buildRubyChanges>[number]) =>
+  c.kind === "modified"
+    ? `mod:${c.oldTexts.join(",")}>${c.newTexts.join(",")}`
+    : c.kind === "repositioned"
+      ? `repo:${c.text}:${c.oldAnchor}:${c.newAnchor}:${c.oldOffset}:${c.newOffset}`
+      : `${c.kind}:${c.text}`;
+const RC_ROWS = [
+  "|2:坚强:D||added:坚强",
+  "4:Ti'sakhuun;19:Kalomte|4:Ti'sakhuun||deleted:Kalomte",
+  "2:Are you stupid;20:Well, that make things easier|2:They sound delusional;20:But that makes things easier||mod:Are you stupid>They sound delusional;mod:Well, that make things easier>But that makes things easier",
+  "1:蒂沙库恩:D;5:卡洛穆特:D|1:蒂沙库恩·卡洛穆特:D||mod:蒂沙库恩,卡洛穆特>蒂沙库恩·卡洛穆特",
+  "21:Call for backup|14:Call for backup|Things should become better soon.|repo:Call for backup:better:become:21:14",
+  "10:流泉之众:D|12:流泉之众:D|旧前缀在「梅兹特利」~新增前缀在「梅兹特利」~1|",
+  "4:Byakuya:S|4:Byakuya:D|The Hyperion shines.|",
+  "5:蒂沙库恩:S|5:蒂沙库恩:D|果然，圣王陛下说得对|",
+];
+it.each(RC_ROWS)("ruby changes #%#", (row) => {
+  const [o = "", n = "", opt = "", exp = ""] = row.split("|");
+  const [ot, nt, ch] = opt.split("~");
+  const opts = opt ? { oldText: ot!, newText: nt ?? ot!, baseTextChanged: ch === "1" } : undefined;
+  is(tr.buildRubyChanges(pRb(o), pRb(n), opts).map(fmtRc).join(";"), exp);
+});
 
-    const twoLongLines = `${"A".repeat(400)}\n${"B".repeat(400)}`;
-    const clippedTwo = buildExcerptWindow(twoLongLines, [], []);
-    expect(clippedTwo.mode).toBe("chars");
-    expect(clippedTwo.isCollapsible).toBe(true);
-    expect(clippedTwo.excerptText.length).toBeLessThan(twoLongLines.length);
-  });
-
-  it("collapses long unchanged diff stretches into expandable chunks", () => {
-    const blocks: DiffBlock[] = [
-      ...Array.from({ length: 8 }, (_, i) => ({ kind: "equal" as const, text: `line ${i}` })),
-      { kind: "insert", text: "new line" },
-      ...Array.from({ length: 8 }, (_, i) => ({ kind: "equal" as const, text: `tail ${i}` })),
-    ];
-    const entries = collapseDiffBlocks(blocks, 2);
-    const collapsed = entries.filter((e) => e.kind === "collapsed");
-    expect(collapsed).toHaveLength(2);
-    expect(collapsed[0]?.kind === "collapsed" && collapsed[0].count).toBe(6);
-    expect(collapsed[1]?.kind === "collapsed" && collapsed[1].count).toBe(6);
-  });
-
-  it("aligns matching lines or paragraphs and falls back on mismatched counts", () => {
-    const aligned = buildBilingualAlignment("第一行\n第二行", [], [], [], "Line one\nLine two", []);
-    expect(aligned.aligned).toBe(true);
-    expect(aligned.separator).toBe("\n");
-    expect(aligned.rows).toHaveLength(2);
-
-    const paraAligned = buildBilingualAlignment(
-      "段一\n段一续\n\n段二",
-      [],
-      [],
-      [],
-      "Para one\n\nPara two",
-      [],
-    );
-    expect(paraAligned.aligned).toBe(true);
-    expect(paraAligned.separator).toBe("\n\n");
-    expect(paraAligned.rows).toHaveLength(2);
-
-    const mismatched = buildBilingualAlignment("一\n二\n三", [], [], [], "One", []);
-    expect(mismatched.aligned).toBe(false);
-  });
-
-  it("aligns bilingual diffs by new-text line index across mixed diff blocks and plain text", () => {
-    const primaryBlocks: DiffBlock[] = [
-      { kind: "equal", text: "差异记录：" },
-      {
-        kind: "replace",
-        segments: [
-          { op: "equal", text: "旧内容" },
-          { op: "insert", text: "新增" },
-        ],
-      },
-      { kind: "equal", text: "尾行" },
-    ];
-    const secondaryBlocks: DiffBlock[] = [
-      { kind: "delete", text: "???" },
-      { kind: "insert", text: "Divergence Log:" },
-      { kind: "insert", text: "Updated line" },
-      { kind: "insert", text: "Tail line" },
-    ];
-    const bothModified = buildBilingualDiffAlignment(
-      primaryBlocks,
-      "Divergence Log:\nUpdated line\nTail line",
-      [],
-      secondaryBlocks,
-    );
-    expect(bothModified.aligned).toBe(true);
-    expect(bothModified.rows).toHaveLength(3);
-    expect(bothModified.rows[0]?.secondary.kind).toBe("diff");
-    expect(
-      bothModified.rows[0]?.secondary.kind === "diff" &&
-        bothModified.rows[0].secondary.blocks.map((b) => b.kind),
-    ).toEqual(["delete", "insert"]);
-    expect(bothModified.rows[0]?.changed).toBe(true);
-    expect(bothModified.rows[2]?.changed).toBe(true);
-
-    const trailingDeleteBlocks: DiffBlock[] = [
-      { kind: "equal", text: "第一行" },
-      { kind: "replace", segments: [{ op: "insert", text: "第二行" }] },
-      { kind: "delete", text: "被删旧尾行" },
-    ];
-    const secUnchanged = buildBilingualDiffAlignment(
-      trailingDeleteBlocks,
-      "First line\nSecond「word」",
-      [{ offset: 18, text: "gloss", kind: "S" }],
-      [],
-    );
-    expect(secUnchanged.aligned).toBe(true);
-    expect(secUnchanged.rows).toHaveLength(2);
-    expect(
-      secUnchanged.rows[1]?.primary.kind === "diff" &&
-        secUnchanged.rows[1].primary.blocks.map((b) => b.kind),
-    ).toEqual(["replace", "delete"]);
-    expect(secUnchanged.rows[1]?.secondary.kind).toBe("plain");
-    expect(
-      secUnchanged.rows[1]?.secondary.kind === "plain" && secUnchanged.rows[1].secondary.rubies,
-    ).toEqual([{ offset: 7, text: "gloss", kind: "S" }]);
-
-    const singleLine = buildBilingualDiffAlignment(
-      [
-        { kind: "delete", text: "old" },
-        { kind: "insert", text: "new" },
-      ],
-      "plain",
-      [],
-      [],
-    );
-    expect(singleLine.aligned).toBe(false);
-
-    const allDeletes = buildBilingualDiffAlignment(
-      [
-        { kind: "delete", text: "a" },
-        { kind: "delete", text: "b" },
-      ],
-      "x\ny",
-      [],
-      [],
-    );
-    expect(allDeletes.aligned).toBe(false);
-
-    const mismatched = buildBilingualDiffAlignment(primaryBlocks, "Only one line", [], []);
-    expect(mismatched.aligned).toBe(false);
-  });
-
-  it("collapses unchanged stretches jointly when either locale has changes", () => {
-    const primaryBlocks: DiffBlock[] = Array.from({ length: 20 }, (_, i) =>
-      i === 3
-        ? {
-            kind: "replace" as const,
-            segments: [
-              { op: "delete" as const, text: "旧" },
-              { op: "insert" as const, text: "新" },
-            ],
-          }
-        : { kind: "equal" as const, text: `行 ${i}` },
-    );
-    const secondaryBlocks: DiffBlock[] = Array.from({ length: 20 }, (_, i) =>
-      i === 5
-        ? {
-            kind: "replace" as const,
-            segments: [
-              { op: "delete" as const, text: "old" },
-              { op: "insert" as const, text: "new" },
-            ],
-          }
-        : { kind: "equal" as const, text: `Line ${i}` },
-    );
-    const aligned = buildBilingualDiffAlignment(
-      primaryBlocks,
-      secondaryBlocks.map((_, i) => `Line ${i}`).join("\n"),
-      [],
-      secondaryBlocks,
-    );
-    expect(aligned.aligned).toBe(true);
-    const entries = collapseBilingualDiffRows(aligned.rows, 2);
-    const collapsed = entries.filter((e) => e.kind === "collapsed");
-    expect(collapsed).toHaveLength(1);
-    expect(collapsed[0]?.kind === "collapsed" && collapsed[0].startIndex).toBe(8);
-    expect(collapsed[0]?.kind === "collapsed" && collapsed[0].count).toBe(12);
-    const visibleIndexes = entries
-      .filter((e) => e.kind === "row")
-      .map((e) => (e.kind === "row" ? e.row.index : -1));
-    expect(visibleIndexes).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
-  });
-
-  it("deduplicates identical secondary translations and separates differing changelog states", () => {
-    const makeKey = (
-      text_key: string,
-      doc_id: number,
-      text: string,
-      change?: NonNullable<HydratedKey["secondary"]>["change"],
-    ): HydratedKey => ({
-      text_key,
-      pair_first_seen: "1.0",
-      version_spans: "1.0-7.2",
-      in_latest_rel: true,
-      in_latest_beta: true,
-      secondary: {
-        doc_id,
-        text,
-        rubies: [],
-        version_spans: "1.0-7.2",
-        pair_first_seen: "1.0",
-        change,
-      },
-    });
-    const summary = collectSharedSecondary([
-      makeKey("k1", 10, "Confirm", { kind: "modified", old_doc_id: 1 }),
-      makeKey("k2", 10, "Confirm", { kind: "modified", old_doc_id: 1 }),
-      makeKey("k3", 20, "OK"),
-      makeKey("k4", 10, "Confirm", { kind: "modified", old_doc_id: 2 }),
-      makeKey("k5", 10, "Confirm", null),
-    ]);
-    expect(summary.shared?.text).toBe("Confirm");
-    expect(summary.differingByKey.size).toBe(3);
-    expect(summary.differingByKey.get("k3")?.text).toBe("OK");
-    expect(summary.differingByKey.get("k4")?.change).toEqual({ kind: "modified", old_doc_id: 2 });
-    expect(summary.differingByKey.get("k5")?.change).toBeNull();
-  });
-
-  it("formats all 3 speaker signals and deduplicates identical overrides", () => {
-    expect(
-      formatDialogueSpeaker({
-        speaker_name: "克洛琳德",
-        override_speaker_name: "主持人",
-        title_speaker_name: "克洛琳德饰",
-      }),
-    ).toEqual({
-      rolePrefix: "克洛琳德",
-      displayName: "主持人",
-      title: "克洛琳德饰",
-      primary: "克洛琳德",
-      override: "主持人",
-    });
-
-    expect(
-      formatDialogueSpeaker({
-        speaker_name: "雷电将军",
-        override_speaker_name: "影",
-      }),
-    ).toEqual({
-      rolePrefix: "雷电将军",
-      displayName: "影",
-      title: null,
-      primary: "雷电将军",
-      override: "影",
-    });
-
-    expect(
-      formatDialogueSpeaker({
-        speaker_name: "妮露",
-        title_speaker_name: "森林仙子",
-      }),
-    ).toEqual({
-      rolePrefix: null,
-      displayName: "妮露",
-      title: "森林仙子",
-      primary: "妮露",
-      override: null,
-    });
-
-    expect(
-      formatDialogueSpeaker({
-        speaker_name: "  Traveler  ",
-        override_speaker_name: "Traveler",
-        title_speaker_name: "Traveler",
-      }),
-    ).toEqual({
-      rolePrefix: null,
-      displayName: "Traveler",
-      title: null,
-      primary: "Traveler",
-      override: null,
-    });
-
-    expect(
-      formatDialogueSpeaker({
-        override_speaker_name: "  主持人  ",
-      }),
-    ).toEqual({
-      rolePrefix: null,
-      displayName: "主持人",
-      title: null,
-      primary: null,
-      override: "主持人",
-    });
-
-    expect(
-      formatDialogueSpeaker({
-        title_speaker_name: "  森林仙子  ",
-      }),
-    ).toEqual({
-      rolePrefix: null,
-      displayName: "森林仙子",
-      title: null,
-      primary: null,
-      override: null,
-    });
-
-    expect(formatDialogueSpeaker({})).toBeNull();
-  });
-
-  it("suppresses key version span only when identical single version is active in latest", () => {
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "7.2", in_latest_rel: true, in_latest_beta: true },
-        "7.2",
-        "REL",
-      ),
-    ).toBe(false);
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "7.2.54", in_latest_rel: false, in_latest_beta: true },
-        "7.2.54",
-        "BETA",
-      ),
-    ).toBe(false);
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "7.2", in_latest_rel: true, in_latest_beta: false },
-        "7.2",
-        "BETA",
-      ),
-    ).toBe(true);
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "6.5-7.2", in_latest_rel: true, in_latest_beta: true },
-        "0.9",
-        "REL",
-      ),
-    ).toBe(true);
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "1.4, 7.2", in_latest_rel: true, in_latest_beta: true },
-        "1.4",
-        "REL",
-      ),
-    ).toBe(true);
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "7.2", in_latest_rel: true, in_latest_beta: true },
-        "0.9",
-        "REL",
-      ),
-    ).toBe(true);
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "1.4", in_latest_rel: false, in_latest_beta: false },
-        "1.4",
-        "REL",
-      ),
-    ).toBe(true);
-    expect(
-      shouldShowKeyVersionSpan(
-        { version_spans: "", in_latest_rel: false, in_latest_beta: false },
-        "1.4",
-        "REL",
-      ),
-    ).toBe(false);
-  });
-
-  it("annotates equal, insert, and replace blocks with rubies and search highlights", () => {
-    const newText = "😀开头\n在「梅兹特利」的尼拉\n新增「星光」行";
-    const blocks: DiffBlock[] = [
-      { kind: "delete", text: "被删除旧行" },
-      { kind: "equal", text: "😀开头" },
-      {
-        kind: "replace",
-        segments: [
-          { op: "equal", text: "在「梅兹特利」的" },
-          { op: "delete", text: "妮" },
-          { op: "insert", text: "尼" },
-          { op: "equal", text: "拉" },
-        ],
-      },
-      { kind: "insert", text: "新增「星光」行" },
-    ];
-    const line2Start = Array.from("😀开头\n").length;
-    const line3Start = Array.from("😀开头\n在「梅兹特利」的尼拉\n").length;
-    const annotated = annotateDiffBlocks(
-      blocks,
-      newText,
-      [
-        { offset: line2Start + 3, text: "流泉之众", kind: "D" },
-        { offset: line3Start + 3, text: "星辰", kind: "D" },
-      ],
-      [
-        { start: 1, end: 3 },
-        { start: line2Start + 2, end: line2Start + 6 },
-        { start: line3Start + 3, end: line3Start + 5 },
-      ],
-      [{ ruby_index: 0, spans: [{ start: 0, end: 2 }] }],
-    );
-
-    expect(annotated[0]).toEqual({ kind: "delete", text: "被删除旧行", highlights: [] });
-    expect(annotated[1]).toEqual({
-      kind: "equal",
-      text: "😀开头",
-      rubies: [],
-      highlights: [{ start: 1, end: 3 }],
-      rubyHighlights: [],
-    });
-
-    const replaceBlock = annotated[2];
-    expect(replaceBlock?.kind).toBe("replace");
-    if (replaceBlock?.kind === "replace") {
-      expect(replaceBlock.segments[0]).toEqual({
-        op: "equal",
-        text: "在「梅兹特利」的",
-        rubies: [{ offset: 3, text: "流泉之众", kind: "D" }],
-        highlights: [{ start: 2, end: 6 }],
-        rubyHighlights: [{ ruby_index: 0, spans: [{ start: 0, end: 2 }] }],
-      });
-      expect(replaceBlock.segments[1]).toEqual({ op: "delete", text: "妮", highlights: [] });
-      expect(replaceBlock.segments[2]).toEqual({
-        op: "insert",
-        text: "尼",
-        rubies: [],
-        highlights: [],
-        rubyHighlights: [],
-      });
-      expect(replaceBlock.segments[3]).toEqual({
-        op: "equal",
-        text: "拉",
-        rubies: [],
-        highlights: [],
-        rubyHighlights: [],
-      });
-    }
-
-    expect(annotated[3]).toEqual({
-      kind: "insert",
-      text: "新增「星光」行",
-      rubies: [{ offset: 3, text: "星辰", kind: "D" }],
-      highlights: [{ start: 3, end: 5 }],
-      rubyHighlights: [],
-    });
-  });
-
-  it("preserves point-offset rubies across replace boundaries and falls back cleanly on text mismatch", () => {
-    const enText = "The Holy Sovereign Kalomte spoke.";
-    const enBlocks: DiffBlock[] = [
-      {
-        kind: "replace",
-        segments: [
-          { op: "equal", text: "The Holy Sovereign " },
-          { op: "insert", text: "Kalomte " },
-          { op: "equal", text: "spoke." },
-        ],
-      },
-    ];
-    const enAnnotated = annotateDiffBlocks(enBlocks, enText, [
-      { offset: 4, text: "Ti'sakhuun", kind: "S" },
-    ]);
-    const enReplace = enAnnotated[0];
-    expect(enReplace?.kind).toBe("replace");
-    if (enReplace?.kind === "replace") {
-      const firstSeg = enReplace.segments[0];
-      expect(firstSeg?.op).toBe("equal");
-      if (firstSeg?.op === "equal") {
-        expect(firstSeg.rubies).toEqual([{ offset: 4, text: "Ti'sakhuun", kind: "S" }]);
-      }
-    }
-
-    const boundaryText = "在「梅兹特利」中";
-    const boundaryBlocks: DiffBlock[] = [
-      {
-        kind: "replace",
-        segments: [
-          { op: "equal", text: "在「梅兹" },
-          { op: "delete", text: "德" },
-          { op: "insert", text: "特" },
-          { op: "equal", text: "利」中" },
-        ],
-      },
-    ];
-    const boundaryAnnotated = annotateDiffBlocks(boundaryBlocks, boundaryText, [
-      { offset: 4, text: "流泉之众", kind: "D" },
-    ]);
-    const boundaryReplace = boundaryAnnotated[0];
-    expect(boundaryReplace?.kind).toBe("replace");
-    if (boundaryReplace?.kind === "replace") {
-      const insSeg = boundaryReplace.segments[2];
-      expect(insSeg?.op).toBe("insert");
-      if (insSeg?.op === "insert") {
-        expect(insSeg.rubies).toEqual([{ offset: 0, text: "流泉之众", kind: "D" }]);
-      }
-    }
-
-    const mismatched = annotateDiffBlocks(
-      [{ kind: "equal", text: "actual" }],
-      "different",
-      [{ offset: 0, text: "gloss", kind: "S" }],
-      [{ start: 0, end: 4 }],
-    );
-    expect(mismatched).toEqual([
-      {
-        kind: "equal",
-        text: "actual",
-        rubies: [],
-        highlights: [],
-        rubyHighlights: [],
-      },
-    ]);
-  });
-
-  it("computes ruby changes across added, deleted, modified, merged, repositioned, and offset-shift cases", () => {
-    expect(buildRubyChanges([], [{ offset: 2, text: "坚强", kind: "D" }])).toEqual([
-      { kind: "added", text: "坚强" },
-    ]);
-
-    expect(
-      buildRubyChanges(
-        [
-          { offset: 4, text: "Ti'sakhuun", kind: "S" },
-          { offset: 19, text: "Kalomte", kind: "S" },
-        ],
-        [{ offset: 4, text: "Ti'sakhuun", kind: "S" }],
-      ),
-    ).toEqual([{ kind: "deleted", text: "Kalomte" }]);
-
-    expect(
-      buildRubyChanges(
-        [
-          { offset: 2, text: "Are you stupid", kind: "S" },
-          { offset: 20, text: "Well, that make things easier", kind: "S" },
-        ],
-        [
-          { offset: 2, text: "They sound delusional", kind: "S" },
-          { offset: 20, text: "But that makes things easier", kind: "S" },
-        ],
-      ),
-    ).toEqual([
-      {
-        kind: "modified",
-        oldTexts: ["Are you stupid"],
-        newTexts: ["They sound delusional"],
-      },
-      {
-        kind: "modified",
-        oldTexts: ["Well, that make things easier"],
-        newTexts: ["But that makes things easier"],
-      },
-    ]);
-
-    expect(
-      buildRubyChanges(
-        [
-          { offset: 1, text: "蒂沙库恩", kind: "D" },
-          { offset: 5, text: "卡洛穆特", kind: "D" },
-        ],
-        [{ offset: 1, text: "蒂沙库恩·卡洛穆特", kind: "D" }],
-      ),
-    ).toEqual([
-      {
-        kind: "modified",
-        oldTexts: ["蒂沙库恩", "卡洛穆特"],
-        newTexts: ["蒂沙库恩·卡洛穆特"],
-      },
-    ]);
-
-    const repoText = "Things should become better soon.";
-    expect(
-      buildRubyChanges(
-        [{ offset: 21, text: "Call for backup", kind: "S" }],
-        [{ offset: 14, text: "Call for backup", kind: "S" }],
-        { oldText: repoText, newText: repoText, baseTextChanged: false },
-      ),
-    ).toEqual([
-      {
-        kind: "repositioned",
-        text: "Call for backup",
-        oldAnchor: "better",
-        newAnchor: "become",
-        oldOffset: 21,
-        newOffset: 14,
-      },
-    ]);
-
-    expect(
-      buildRubyChanges(
-        [{ offset: 10, text: "流泉之众", kind: "D" }],
-        [{ offset: 12, text: "流泉之众", kind: "D" }],
-        {
-          oldText: "旧前缀在「梅兹特利」",
-          newText: "新增前缀在「梅兹特利」",
-          baseTextChanged: true,
-        },
-      ),
-    ).toEqual([]);
-
-    expect(
-      buildRubyChanges(
-        [{ offset: 4, text: "Byakuya", kind: "S" }],
-        [{ offset: 4, text: "Byakuya", kind: "D" }],
-        {
-          oldText: "The Hyperion shines.",
-          newText: "The Hyperion shines.",
-          baseTextChanged: false,
-        },
-      ),
-    ).toEqual([]);
-
-    expect(
-      buildRubyChanges(
-        [{ offset: 5, text: "蒂沙库恩", kind: "S" }],
-        [{ offset: 5, text: "蒂沙库恩", kind: "D" }],
-        {
-          oldText: "果然，圣王陛下说得对",
-          newText: "果然，圣王陛下说得对",
-          baseTextChanged: false,
-        },
-      ),
-    ).toEqual([]);
-  });
-
-  it("projects highlights and rubies onto inline insert segments and old_text_highlights onto deletions", () => {
-    const newText = "第一行\n在「新词」的尼拉";
-    const blocks: DiffBlock[] = [
-      { kind: "delete", text: "旧删除行" },
-      { kind: "equal", text: "第一行" },
-      {
-        kind: "replace",
-        segments: [
-          { op: "equal", text: "在" },
-          { op: "delete", text: "旧词" },
-          { op: "insert", text: "「新词」" },
-          { op: "equal", text: "的" },
-          { op: "delete", text: "妮" },
-          { op: "insert", text: "尼" },
-          { op: "equal", text: "拉" },
-        ],
-      },
-    ];
-    const line2Start = Array.from("第一行\n").length;
-    const oldLine2Start = Array.from("旧删除行\n第一行\n").length;
-    const annotated = annotateDiffBlocks(
-      blocks,
-      newText,
-      [{ offset: line2Start + 2, text: "新注音", kind: "D" }],
-      [
-        { start: line2Start + 2, end: line2Start + 4 },
-        { start: line2Start + 6, end: line2Start + 8 },
-      ],
-      [{ ruby_index: 0, spans: [{ start: 0, end: 1 }] }],
-      [
-        { start: 1, end: 3 },
-        { start: oldLine2Start + 1, end: oldLine2Start + 3 },
-      ],
-    );
-
-    expect(annotated[0]).toEqual({
-      kind: "delete",
-      text: "旧删除行",
-      highlights: [{ start: 1, end: 3 }],
-    });
-    const rep = annotated[2];
-    expect(rep?.kind).toBe("replace");
-    if (rep?.kind === "replace") {
-      expect(rep.segments[1]).toEqual({
-        op: "delete",
-        text: "旧词",
-        highlights: [{ start: 0, end: 2 }],
-      });
-      expect(rep.segments[2]).toEqual({
-        op: "insert",
-        text: "「新词」",
-        rubies: [{ offset: 1, text: "新注音", kind: "D" }],
-        highlights: [{ start: 1, end: 3 }],
-        rubyHighlights: [{ ruby_index: 0, spans: [{ start: 0, end: 1 }] }],
-      });
-      expect(rep.segments[5]).toEqual({
-        op: "insert",
-        text: "尼",
-        rubies: [],
-        highlights: [{ start: 0, end: 1 }],
-        rubyHighlights: [],
-      });
-      expect(rep.segments[6]).toEqual({
-        op: "equal",
-        text: "拉",
-        rubies: [],
-        highlights: [{ start: 0, end: 1 }],
-        rubyHighlights: [],
-      });
-    }
-  });
-
-  it("never collapses unchanged diff lines or bilingual rows that contain search highlights", () => {
-    const lines = Array.from({ length: 16 }, (_, i) => `Line ${i}`);
-    const fullText = lines.join("\n");
-    const blocks: DiffBlock[] = lines.map((line, i) =>
-      i === 14
-        ? {
-            kind: "replace" as const,
-            segments: [
-              { op: "delete" as const, text: "Old" },
-              { op: "insert" as const, text: line },
-            ],
-          }
-        : { kind: "equal" as const, text: line },
-    );
-    const line4Start = fullText.indexOf("Line 4");
-    const annotated = annotateDiffBlocks(
-      blocks,
-      fullText,
-      [],
-      [{ start: line4Start, end: line4Start + 6 }],
-    );
-    const singleEntries = collapseDiffBlocks(annotated, 2);
-    const visibleSingleIndexes = singleEntries
-      .filter((e) => e.kind === "block")
-      .map((e) => (e.kind === "block" ? e.index : -1));
-    expect(visibleSingleIndexes).toContain(4);
-    expect(visibleSingleIndexes).toContain(14);
-
-    const aligned = buildBilingualDiffAlignment(
-      blocks,
-      lines.map((_, i) => `EN ${i}`).join("\n"),
-      [],
-      [],
-      {
-        text: fullText,
-        highlights: [{ start: line4Start, end: line4Start + 6 }],
-      },
-    );
-    expect(aligned.aligned).toBe(true);
-    const bilingualEntries = collapseBilingualDiffRows(aligned.rows, 2);
-    const visibleBilingualIndexes = bilingualEntries
-      .filter((e) => e.kind === "row")
-      .map((e) => (e.kind === "row" ? e.row.index : -1));
-    expect(visibleBilingualIndexes).toContain(4);
-    expect(visibleBilingualIndexes).toContain(14);
-  });
-
-  it("keeps all-equal diff blocks uncollapsed and supports symmetric one-sided bilingual diff alignment", () => {
-    const allEqual: DiffBlock[] = Array.from({ length: 10 }, (_, i) => ({
-      kind: "equal" as const,
-      text: `Line ${i}`,
-    }));
-    const entries = collapseDiffBlocks(allEqual, 2);
-    expect(entries).toHaveLength(10);
-    expect(entries.every((e) => e.kind === "block")).toBe(true);
-
-    const symmetric = buildBilingualDiffAlignment(
-      [],
-      "Line 1\nUpdated line 2",
-      [{ offset: 7, text: "gloss", kind: "S" }],
-      [
-        { kind: "equal", text: "Line 1" },
-        {
-          kind: "replace",
-          segments: [
-            { op: "delete", text: "Old" },
-            { op: "insert", text: "Updated" },
-            { op: "equal", text: " line 2" },
-          ],
-        },
-      ],
-      {
-        text: "第一行\n第二「词」",
-        rubies: [{ offset: 7, text: "注音", kind: "D" }],
-        highlights: [{ start: 0, end: 3 }],
-      },
-    );
-    expect(symmetric.aligned).toBe(true);
-    expect(symmetric.rows).toHaveLength(2);
-    expect(symmetric.rows[0]?.primary).toEqual({
-      kind: "plain",
-      text: "第一行",
-      rubies: [],
-      highlights: [{ start: 0, end: 3 }],
-      rubyHighlights: [],
-      changed: false,
-      isBlank: false,
-    });
-    expect(symmetric.rows[1]?.primary.kind).toBe("plain");
-    expect(symmetric.rows[1]?.primary.kind === "plain" && symmetric.rows[1].primary.rubies).toEqual(
-      [{ offset: 3, text: "注音", kind: "D" }],
-    );
-    expect(symmetric.rows[1]?.secondary.kind).toBe("diff");
-    expect(symmetric.rows[1]?.changed).toBe(true);
-  });
+it("never collapses highlighted rows, keeps all-equal uncollapsed, and supports symmetric diffs", () => {
+  const lines = seq(16, (i) => `Line ${i}`);
+  const full = lines.join("\n");
+  const blocks = lines.map((l, i) => (i === 14 ? mkRep(`-Old|+${l}`) : eq(l)));
+  const l4 = full.indexOf("Line 4");
+  const sCol = tr.collapseDiffBlocks(annDiff(blocks, full, [], [hl(l4, l4 + 6)]), 2);
+  const sVis = sCol.filter((e) => e.kind === "block").map((e) => e.index);
+  ok(sVis.includes(4) && sVis.includes(14));
+  const en16 = seq(16, (i) => `EN ${i}`).join("\n");
+  const al = biDiff(blocks, en16, [], [], { text: full, highlights: [hl(l4, l4 + 6)] });
+  const bCol = tr.collapseBilingualDiffRows(al.rows, 2).filter((e) => e.kind === "row");
+  const bVis = bCol.map((e) => e.row.index);
+  ok(al.aligned && bVis.includes(4) && bVis.includes(14));
+  const eq10 = seq(10, (i) => eq(`Line ${i}`));
+  const eqE = tr.collapseDiffBlocks(eq10, 2);
+  is(eqE.length, 10);
+  ok(eqE.every((e) => e.kind === "block"));
+  const pCtx = { text: "第一行\n第二「词」", rubies: [rb(7, "注音", "D")], highlights: [hl(0, 3)] };
+  const sBlks = [eq("Line 1"), mkRep("-Old|+Updated|= line 2")];
+  const sym = biDiff([], "Line 1\nUpdated line 2", [rb(7, "gloss")], sBlks, pCtx);
+  same([sym.aligned, sym.rows.length], [true, 2]);
+  const p0o = { kind: "plain", highlights: [hl(0, 3)], changed: false, isBlank: false };
+  same(sym.rows[0]?.primary, ann("第一行", p0o));
+  same(sym.rows[1]?.primary.kind === "plain" && sym.rows[1].primary.rubies, [rb(3, "注音", "D")]);
+  same([sym.rows[1]?.secondary.kind, sym.rows[1]?.changed], ["diff", true]);
 });

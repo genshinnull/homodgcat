@@ -1,103 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { it } from "vitest";
 
 import { computeDocKeysWindow } from "@/lib/doc-keys";
+import { rows, same } from "@/test-helpers.ts";
 
-describe("doc-keys window calculations", () => {
-  it("loads all remaining keys in one initial step when total fits under 100", () => {
-    const initial = computeDocKeysWindow(5, 5, 73, 500);
-    expect(initial).toEqual({
-      browsableTotal: 73,
-      browsableRemaining: 68,
-      nextBatchSize: 68,
-      isTruncatedByCap: false,
-      isCapReached: false,
-    });
-
-    const afterLoad = computeDocKeysWindow(73, 5, 73, 500);
-    expect(afterLoad).toEqual({
-      browsableTotal: 73,
-      browsableRemaining: 0,
-      nextBatchSize: 0,
-      isTruncatedByCap: false,
-      isCapReached: false,
-    });
-  });
-
-  it("aligns the initial batch to 100 and loads exact remainder on medium hits", () => {
-    const initial = computeDocKeysWindow(5, 5, 145, 500);
-    expect(initial).toEqual({
-      browsableTotal: 145,
-      browsableRemaining: 140,
-      nextBatchSize: 95,
-      isTruncatedByCap: false,
-      isCapReached: false,
-    });
-
-    const afterInitial = computeDocKeysWindow(100, 5, 145, 500);
-    expect(afterInitial).toEqual({
-      browsableTotal: 145,
-      browsableRemaining: 45,
-      nextBatchSize: 45,
-      isTruncatedByCap: false,
-      isCapReached: false,
-    });
-  });
-
-  it("caps huge hits at maxDocKeysOffset and flags upfront and cap-reached states", () => {
-    const initial = computeDocKeysWindow(5, 5, 7277, 500);
-    expect(initial).toEqual({
-      browsableTotal: 500,
-      browsableRemaining: 495,
-      nextBatchSize: 95,
-      isTruncatedByCap: true,
-      isCapReached: false,
-    });
-
-    const mid = computeDocKeysWindow(400, 5, 7277, 500);
-    expect(mid).toEqual({
-      browsableTotal: 500,
-      browsableRemaining: 100,
-      nextBatchSize: 100,
-      isTruncatedByCap: true,
-      isCapReached: false,
-    });
-
-    const atCap = computeDocKeysWindow(500, 5, 7277, 500);
-    expect(atCap).toEqual({
-      browsableTotal: 500,
-      browsableRemaining: 0,
-      nextBatchSize: 0,
-      isTruncatedByCap: true,
-      isCapReached: true,
-    });
-  });
-
-  it("clamps the final batch for non-multiple caps and handles tiny or null caps", () => {
-    const customFinal = computeDocKeysWindow(200, 5, 1000, 225);
-    expect(customFinal).toEqual({
-      browsableTotal: 225,
-      browsableRemaining: 25,
-      nextBatchSize: 25,
-      isTruncatedByCap: true,
-      isCapReached: false,
-    });
-
-    const tinyCap = computeDocKeysWindow(5, 5, 20, 3);
-    expect(tinyCap).toEqual({
-      browsableTotal: 5,
-      browsableRemaining: 0,
-      nextBatchSize: 0,
-      isTruncatedByCap: true,
-      isCapReached: true,
-    });
-
-    const unbounded = computeDocKeysWindow(500, 5, 7277, null);
-    expect(unbounded).toEqual({
-      browsableTotal: 7277,
-      browsableRemaining: 6777,
-      nextBatchSize: 100,
-      isTruncatedByCap: false,
-      isCapReached: false,
-    });
-  });
+const CASES = [
+  "5,5,73,500,73,68,68,0,0;73,5,73,500,73,0,0,0,0;5,5,145,500,145,140,95,0,0;100,5,145,500,145,45,45,0,0;5,5,7277,500,500,495,95,1,0",
+  "400,5,7277,500,500,100,100,1,0;500,5,7277,500,500,0,0,1,1;200,5,1000,225,225,25,25,1,0;5,5,20,3,5,0,0,1,1;500,5,7277,null,7277,6777,100,0,0",
+].flatMap(rows);
+it.each(CASES)("window(%s)", (row) => {
+  const [l, i, tot, cap, bTot, bRem, next, trunc, reached] = row.split(",");
+  const g = computeDocKeysWindow(+l!, +i!, +tot!, cap === "null" ? null : +cap!);
+  same([g.browsableTotal, g.browsableRemaining, g.nextBatchSize], [+bTot!, +bRem!, +next!]);
+  same([g.isTruncatedByCap, g.isCapReached], [trunc === "1", reached === "1"]);
 });

@@ -1,121 +1,36 @@
-import { describe, expect, it } from "vitest";
+import { it } from "vitest";
 
-import {
-  parseCanonicalJsonLine,
-  reconstructTextFromDiffBlocks,
-  shouldInlineAnnotation,
-  splitTokenWithHighlights,
-} from "@/lib/excel-json.ts";
+import * as ej from "@/lib/excel-json.ts";
+import { del, eq, ins, is, rep, rows, same } from "@/test-helpers.ts";
 
-describe("excel-json", () => {
-  it("parses key-value lines with numbers, strings, booleans, and punctuation", () => {
-    expect(parseCanonicalJsonLine('    "nameTextMapHash": 2361005188,')).toEqual({
-      indent: "    ",
-      keyToken: '"nameTextMapHash"',
-      colon: ": ",
-      valueToken: "2361005188",
-      valueKind: "number",
-      trailingComma: ",",
-    });
+const LN =
+  '    "nameTextMapHash": 2361005188,|    |"nameTextMapHash"|: |2361005188|number|,;    "icon": "UI_ItemIcon_220033",|    |"icon"|: |"UI_ItemIcon_220033"|string|,;    "closeBagAfterUsed": true,|    |"closeBagAfterUsed"|: |true|keyword|,;    "itemUse": [|    |"itemUse"|: |[|punct|;  },|  |||}|punct|,;      1604684216,|      |||1604684216|number|,';
+it.each(rows(LN))("parses line #%#", (row) => {
+  const [line = "", indent = "", k, colon = "", val = "", kind = "", comma = ""] = row.split("|");
+  const g = ej.parseCanonicalJsonLine(line);
+  const got = [g.indent, g.keyToken, g.colon, g.valueToken, g.valueKind, g.trailingComma];
+  same(got, [indent, k || null, colon, val, kind, comma]);
+});
 
-    expect(parseCanonicalJsonLine('    "icon": "UI_ItemIcon_220033",')).toEqual({
-      indent: "    ",
-      keyToken: '"icon"',
-      colon: ": ",
-      valueToken: '"UI_ItemIcon_220033"',
-      valueKind: "string",
-      trailingComma: ",",
-    });
+const INL = `化种匣|Seed Dispensary|1|1;化种匣||0|1;化种匣||1|1;|Seed Dispensary|1|1;||1|1;||0|1;Line 1\nLine 2||0|0;Line 1\nLine 2||1|0;|Line 1\nLine 2|1|0;${"A".repeat(70)}||0|0;${"A".repeat(55)}||1|0;Short|${"B".repeat(75)}|1|0`;
+it.each(rows(INL))("shouldInlineAnnotation #%#", (row) => {
+  const [p, s, bi, exp] = row.split("|");
+  is(ej.shouldInlineAnnotation(p || null, s || null, bi === "1"), exp === "1");
+});
 
-    expect(parseCanonicalJsonLine('    "closeBagAfterUsed": true,')).toEqual({
-      indent: "    ",
-      keyToken: '"closeBagAfterUsed"',
-      colon: ": ",
-      valueToken: "true",
-      valueKind: "keyword",
-      trailingComma: ",",
-    });
-
-    expect(parseCanonicalJsonLine('    "itemUse": [')).toEqual({
-      indent: "    ",
-      keyToken: '"itemUse"',
-      colon: ": ",
-      valueToken: "[",
-      valueKind: "punct",
-      trailingComma: "",
-    });
-  });
-
-  it("parses standalone array items and braces", () => {
-    expect(parseCanonicalJsonLine("  },")).toEqual({
-      indent: "  ",
-      keyToken: null,
-      colon: "",
-      valueToken: "}",
-      valueKind: "punct",
-      trailingComma: ",",
-    });
-
-    expect(parseCanonicalJsonLine("      1604684216,")).toEqual({
-      indent: "      ",
-      keyToken: null,
-      colon: "",
-      valueToken: "1604684216",
-      valueKind: "number",
-      trailingComma: ",",
-    });
-  });
-
-  it("inlines short single-line and unresolved annotations while expanding long or multiline ones", () => {
-    expect(shouldInlineAnnotation("化种匣", "Seed Dispensary", true)).toBe(true);
-    expect(shouldInlineAnnotation("化种匣", null, false)).toBe(true);
-    expect(shouldInlineAnnotation("化种匣", null, true)).toBe(true);
-    expect(shouldInlineAnnotation(null, "Seed Dispensary", true)).toBe(true);
-    expect(shouldInlineAnnotation(null, null, true)).toBe(true);
-    expect(shouldInlineAnnotation(null, null, false)).toBe(true);
-    expect(shouldInlineAnnotation("Line 1\nLine 2", null, false)).toBe(false);
-    expect(shouldInlineAnnotation("Line 1\nLine 2", null, true)).toBe(false);
-    expect(shouldInlineAnnotation(null, "Line 1\nLine 2", true)).toBe(false);
-    expect(shouldInlineAnnotation("A".repeat(70), null, false)).toBe(false);
-    expect(shouldInlineAnnotation("A".repeat(55), null, true)).toBe(false);
-    expect(shouldInlineAnnotation("Short", "B".repeat(75), true)).toBe(false);
-  });
-
-  it("reconstructs new and old text from diff blocks", () => {
-    const blocks = [
-      { kind: "equal" as const, text: "Line 1" },
-      {
-        kind: "replace" as const,
-        segments: [
-          { op: "equal" as const, text: "ATK +" },
-          { op: "delete" as const, text: "10%" },
-          { op: "insert" as const, text: "15%" },
-        ],
-      },
-      { kind: "delete" as const, text: "Removed line" },
-      { kind: "insert" as const, text: "Added line" },
-    ];
-    expect(reconstructTextFromDiffBlocks(blocks, "new")).toBe("Line 1\nATK +15%\nAdded line");
-    expect(reconstructTextFromDiffBlocks(blocks, "old")).toBe("Line 1\nATK +10%\nRemoved line");
-  });
-
-  it("splits syntax tokens against line-level match spans preserving active state", () => {
-    const spans = [
-      { start: 6, end: 10, active: false },
-      { start: 18, end: 24, active: true },
-    ];
-    expect(splitTokenWithHighlights('"nameTextMapHash"', 4, spans)).toEqual([
-      { text: '"n', hit: false, active: false },
-      { text: "ameT", hit: true, active: false },
-      { text: "extMapHa", hit: false, active: false },
-      { text: 'sh"', hit: true, active: true },
-    ]);
-    expect(splitTokenWithHighlights("2361005188", 23, spans)).toEqual([
-      { text: "2", hit: true, active: true },
-      { text: "361005188", hit: false, active: false },
-    ]);
-    expect(splitTokenWithHighlights(",", 33, spans)).toEqual([
-      { text: ",", hit: false, active: false },
-    ]);
-  });
+it("reconstructs diff text and splits syntax tokens against match spans", () => {
+  const r = rep(["equal", "ATK +"], ["delete", "10%"], ["insert", "15%"]);
+  const blks = [eq("Line 1"), r, del("Removed line"), ins("Added line")];
+  is(ej.reconstructTextFromDiffBlocks(blks, "new"), "Line 1\nATK +15%\nAdded line");
+  is(ej.reconstructTextFromDiffBlocks(blks, "old"), "Line 1\nATK +10%\nRemoved line");
+  const spans = [
+    { start: 6, end: 10, active: false },
+    { start: 18, end: 24, active: true },
+  ];
+  const tk = (text: string, h: number, a: number) => ({ text, hit: !!h, active: !!a });
+  const sp = ej.splitTokenWithHighlights;
+  const t1 = [tk('"n', 0, 0), tk("ameT", 1, 0), tk("extMapHa", 0, 0), tk('sh"', 1, 1)];
+  same(sp('"nameTextMapHash"', 4, spans), t1);
+  same(sp("2361005188", 23, spans), [tk("2", 1, 1), tk("361005188", 0, 0)]);
+  same(sp(",", 33, spans), [tk(",", 0, 0)]);
 });

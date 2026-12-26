@@ -4,645 +4,276 @@ import type { VoiceConfigView } from "@/generated/types";
 import { getMessages } from "@/lib/i18n.svelte.ts";
 import type { Locale } from "@/lib/search-url.ts";
 import { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
-import {
-  buildVoiceAudioUrl,
-  buildVoiceDownloadFilename,
-  defaultVoiceLangForLocale,
-  formatVoiceDuration,
-  formatVoiceTime,
-  getAvailableLanguagesForRef,
-  getAvailableLanguagesForRefs,
-  getVoiceAudioRev,
-  getVoiceLanguageLabel,
-  getVoiceLanguageName,
-  normalizeVoiceStem,
-  readStoredVoiceLang,
-  resolveEffectiveVoiceLang,
-  resolvePreferredVoiceLang,
-  VOICE_LANG_STORAGE_KEY,
-  voiceTakeKey,
-  writeStoredVoiceLang,
-  type VoiceAudioMap,
-} from "@/lib/voice-audio.ts";
+import * as va from "@/lib/voice-audio.ts";
+import { is, rows, same } from "@/test-helpers.ts";
 
-class FakeAudioElement {
-  crossOrigin: string | null = null;
-  preload = "";
-  currentTime = 0;
-  duration = Number.NaN;
-  readyState = 0;
-  paused = true;
-  ended = false;
-  #src: string | null = null;
-  #listeners = new Map<string, Set<() => void>>();
-  loadCalls = 0;
-  playHandler: () => Promise<void> = () => {
-    this.paused = false;
-    this.ended = false;
-    return Promise.resolve();
+const fail = (m: string): never => {
+  throw new Error(m);
+};
+const mkAudio = () => {
+  let src: string | null = null;
+  const ev = new Map<string, Set<() => void>>();
+  const emit = (t: string) => [...(ev.get(t) ?? [])].forEach((f) => f());
+  const a = {
+    crossOrigin: null as string | null,
+    preload: "",
+    currentTime: 0,
+    duration: Number.NaN,
+    readyState: 0,
+    paused: true,
+    ended: false,
+    loadCalls: 0,
+    playHandler: () => ((a.paused = false), (a.ended = false), Promise.resolve()),
+    get src() {
+      return src ?? "";
+    },
+    set src(v: string) {
+      src = v;
+    },
+    getAttribute: (n: string) => (n === "src" ? src : null),
+    removeAttribute: (n: string) => void (n === "src" && (src = null)),
+    load: () => void (a.loadCalls += 1),
+    play: () => a.playHandler(),
+    pause: () => ((a.paused = true), emit("pause")),
+    addEventListener: (t: string, f: () => void) =>
+      void (ev.get(t) ?? ev.set(t, new Set()).get(t)!).add(f),
+    removeEventListener: (t: string, f: () => void) => void ev.get(t)?.delete(f),
+    emit,
   };
-
-  get src(): string {
-    return this.#src ?? "";
-  }
-
-  set src(value: string) {
-    this.#src = value;
-  }
-
-  getAttribute(name: string): string | null {
-    return name === "src" ? this.#src : null;
-  }
-
-  removeAttribute(name: string): void {
-    if (name === "src") {
-      this.#src = null;
-    }
-  }
-
-  load(): void {
-    this.loadCalls += 1;
-  }
-
-  play(): Promise<void> {
-    return this.playHandler();
-  }
-
-  pause(): void {
-    this.paused = true;
-    this.emit("pause");
-  }
-
-  addEventListener(type: string, listener: () => void): void {
-    const existing = this.#listeners.get(type);
-    if (existing !== undefined) {
-      existing.add(listener);
-    } else {
-      this.#listeners.set(type, new Set([listener]));
-    }
-  }
-
-  removeEventListener(type: string, listener: () => void): void {
-    this.#listeners.get(type)?.delete(listener);
-  }
-
-  emit(type: string): void {
-    for (const listener of [...(this.#listeners.get(type) ?? [])]) {
-      listener();
-    }
-  }
-}
-
-class MemoryStorage {
-  #map = new Map<string, string>();
-  throwOnRead = false;
-  throwOnWrite = false;
-
-  getItem(key: string): string | null {
-    if (this.throwOnRead) {
-      throw new Error("storage blocked");
-    }
-    return this.#map.get(key) ?? null;
-  }
-
-  setItem(key: string, value: string): void {
-    if (this.throwOnWrite) {
-      throw new Error("storage quota exceeded");
-    }
-    this.#map.set(key, value);
-  }
-
-  removeItem(key: string): void {
-    this.#map.delete(key);
-  }
-}
-
-const SAMPLE_CONFIG: VoiceConfigView = {
-  base_url: "https://storage.homodgcat.wiki/voice/",
-  ext: ".m4a",
-  mime_type: "audio/mp4",
-  languages: ["zh-cn", "en-us"],
+  return a;
+};
+const mkStorage = () => {
+  const m = new Map<string, string>();
+  const s = {
+    throwOnRead: false,
+    throwOnWrite: false,
+    getItem: (k: string) => (s.throwOnRead ? fail("blocked") : (m.get(k) ?? null)),
+    setItem: (k: string, v: string) => (s.throwOnWrite ? fail("quota") : void m.set(k, v)),
+    removeItem: (k: string) => void m.delete(k),
+  };
+  return s;
 };
 
-const SAMPLE_AUDIO: VoiceAudioMap = {
-  "vo_aq/vo_npc/vo_lyaq001_6_changshun_02a": { "zh-cn": "7.3", "en-us": "7.3" },
-  "vo_aq/vo_npc/vo_lyaq001_6_changshun_02b": { "zh-cn": "7.3", "en-us": "7.3" },
-  "vo_freetalk/vo_lisa/vo_dialog_mdaq025_lisa_01": { "zh-cn": "7.3" },
+const BASE = "https://storage.homodgcat.wiki/voice";
+const CFG0 = { base_url: `${BASE}/`, ext: ".m4a", mime_type: "audio/mp4" };
+const CFG: VoiceConfigView = { ...CFG0, languages: ["zh-cn", "en-us"] };
+const CHANG = "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a";
+const LISA = "VO_Freetalk/VO_Lisa/vo_dialog_MDAQ025_lisa_01";
+const [CL, LL] = [CHANG.toLowerCase(), LISA.toLowerCase()];
+const B73 = { "zh-cn": "7.3", "en-us": "7.3" };
+const AUDIO: va.VoiceAudioMap = {
+  [CL]: B73,
+  "vo_aq/vo_npc/vo_lyaq001_6_changshun_02b": B73,
+  [LL]: { "zh-cn": "7.3" },
   "vo_wq/vo_npc/vo_popcorn _01": { "zh-cn": "7.3-2", "en-us": "7.3" },
   "vo_wq/vo_npc/vo_mu'izz_02": { "en-us": "7.3" },
 };
+const mkT = (lineKey: string, sourceFile: string) =>
+  Object.assign({ lineKey, takeKey: va.voiceTakeKey(lineKey, sourceFile), sourceFile });
+const flush = async () => (await Promise.resolve(), await Promise.resolve());
 
-describe("voice-audio utilities", () => {
-  it("builds segment-encoded lowercase audio URLs preserving spaces, apostrophes, and revs", () => {
-    expect(
-      buildVoiceAudioUrl(SAMPLE_CONFIG, "zh-cn", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a", "7.3"),
-    ).toBe(
-      "https://storage.homodgcat.wiki/voice/zh-cn/vo_aq/vo_npc/vo_lyaq001_6_changshun_02a.m4a?v=7.3",
-    );
+const URL_ROWS = `${BASE}/|.m4a|zh-cn|${CHANG}|7.3|${BASE}/zh-cn/${CL}.m4a?v=7.3;/_voice|.m4a|zh-cn|VO_WQ/VO_NPC/vo_Popcorn _01|7.3-2|/_voice/zh-cn/vo_wq/vo_npc/vo_popcorn%20_01.m4a?v=7.3-2;/_voice/|m4a|en-us|VO_WQ/VO_NPC/vo_Mu'izz_02|7.3|/_voice/en-us/vo_wq/vo_npc/vo_mu'izz_02.m4a?v=7.3;/_voice|.m4a|zh-cn|VO_AQ/vo_hash#1|v 1|/_voice/zh-cn/vo_aq/vo_hash%231.m4a?v=v%201`;
+it.each(rows(URL_ROWS))("builds audio URL %#", (row) => {
+  const [base_url = "", ext = "", lang = "", stem = "", rev = "", exp = ""] = row.split("|");
+  is(va.buildVoiceAudioUrl({ ...CFG, base_url, ext }, lang, stem, rev), exp);
+});
+const FN_ROWS = `${CHANG}|zh-cn|.m4a|vo_LYAQ001_6_changshun_02a.zh-cn.m4a;VO_WQ/VO_NPC/vo_Popcorn _01|en-us|m4a|vo_Popcorn _01.en-us.m4a;standaloneStem|ja-jp|.m4a|standaloneStem.ja-jp.m4a;|zh-cn|.m4a|voice.zh-cn.m4a`;
+it.each(rows(FN_ROWS))("filename #%#", (row) => {
+  const [s = "", l = "", e = "", exp = ""] = row.split("|");
+  is(va.buildVoiceDownloadFilename(s, l, e), exp);
+});
 
-    expect(
-      buildVoiceAudioUrl(
-        { ...SAMPLE_CONFIG, base_url: "/_voice" },
-        "zh-cn",
-        "VO_WQ/VO_NPC/vo_Popcorn _01",
-        "7.3-2",
-      ),
-    ).toBe("/_voice/zh-cn/vo_wq/vo_npc/vo_popcorn%20_01.m4a?v=7.3-2");
-
-    expect(
-      buildVoiceAudioUrl(
-        { ...SAMPLE_CONFIG, base_url: "/_voice/", ext: "m4a" },
-        "en-us",
-        "VO_WQ/VO_NPC/vo_Mu'izz_02",
-        "7.3",
-      ),
-    ).toBe("/_voice/en-us/vo_wq/vo_npc/vo_mu'izz_02.m4a?v=7.3");
-
-    expect(
-      buildVoiceAudioUrl(
-        { ...SAMPLE_CONFIG, base_url: "/_voice" },
-        "zh-cn",
-        "VO_AQ/vo_hash#1",
-        "v 1",
-      ),
-    ).toBe("/_voice/zh-cn/vo_aq/vo_hash%231.m4a?v=v%201");
-  });
-
-  it("builds readable case-preserving download filenames", () => {
-    expect(
-      buildVoiceDownloadFilename("VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a", "zh-cn", ".m4a"),
-    ).toBe("vo_LYAQ001_6_changshun_02a.zh-cn.m4a");
-    expect(buildVoiceDownloadFilename("VO_WQ/VO_NPC/vo_Popcorn _01", "en-us", "m4a")).toBe(
-      "vo_Popcorn _01.en-us.m4a",
-    );
-    expect(buildVoiceDownloadFilename("standaloneStem", "ja-jp", ".m4a")).toBe(
-      "standaloneStem.ja-jp.m4a",
-    );
-    expect(buildVoiceDownloadFilename("", "zh-cn", ".m4a")).toBe("voice.zh-cn.m4a");
-  });
-
-  it("resolves available languages, preferred defaults, and fallbacks cleanly", () => {
-    expect(normalizeVoiceStem("  VO_AQ/VO_NPC/vo_Test_01 ")).toBe("vo_aq/vo_npc/vo_test_01");
-    expect(voiceTakeKey("quest:1000#10002102", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a")).toBe(
-      "quest:1000#10002102::vo_aq/vo_npc/vo_lyaq001_6_changshun_02a",
-    );
-
-    expect(getVoiceAudioRev(SAMPLE_AUDIO, "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a", "zh-cn")).toBe(
-      "7.3",
-    );
-    expect(
-      getVoiceAudioRev(SAMPLE_AUDIO, "VO_Freetalk/VO_Lisa/vo_dialog_MDAQ025_lisa_01", "en-us"),
-    ).toBeNull();
-    expect(
-      getAvailableLanguagesForRef(
-        SAMPLE_CONFIG,
-        SAMPLE_AUDIO,
-        "VO_Freetalk/VO_Lisa/vo_dialog_MDAQ025_lisa_01",
-      ),
-    ).toEqual(["zh-cn"]);
-    expect(
-      getAvailableLanguagesForRefs(SAMPLE_CONFIG, SAMPLE_AUDIO, [
-        { source_file: "VO_BETA/vo_missing_01" },
-      ]),
-    ).toEqual([]);
-    expect(
-      getAvailableLanguagesForRefs(null, SAMPLE_AUDIO, [
-        { source_file: "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a" },
-      ]),
-    ).toEqual([]);
-
-    expect(defaultVoiceLangForLocale("CHS")).toBe("zh-cn");
-    expect(defaultVoiceLangForLocale("EN")).toBe("en-us");
-
-    expect(resolvePreferredVoiceLang(SAMPLE_CONFIG, "CHS", null)).toBe("zh-cn");
-    expect(resolvePreferredVoiceLang(SAMPLE_CONFIG, "EN", null)).toBe("en-us");
-    expect(resolvePreferredVoiceLang(SAMPLE_CONFIG, "CHS", "en-us")).toBe("en-us");
-    expect(resolvePreferredVoiceLang(SAMPLE_CONFIG, "CHS", "ja-jp")).toBe("zh-cn");
-    expect(
-      resolvePreferredVoiceLang({ ...SAMPLE_CONFIG, languages: ["ja-jp", "ko-kr"] }, "CHS", null),
-    ).toBe("ja-jp");
-    expect(resolvePreferredVoiceLang(null, "CHS", null)).toBeNull();
-
-    expect(resolveEffectiveVoiceLang("en-us", ["zh-cn"])).toBe("zh-cn");
-    expect(resolveEffectiveVoiceLang("en-us", ["zh-cn", "en-us"])).toBe("en-us");
-    expect(resolveEffectiveVoiceLang("en-us", [])).toBeNull();
-  });
-
-  it("formats playback times and language display labels", () => {
-    expect(formatVoiceTime(0)).toBe("0:00");
-    expect(formatVoiceTime(-5)).toBe("0:00");
-    expect(formatVoiceTime(Number.NaN)).toBe("0:00");
-    expect(formatVoiceTime(2.9)).toBe("0:02");
-    expect(formatVoiceTime(65.2)).toBe("1:05");
-    expect(formatVoiceDuration(0)).toBe("--:--");
-    expect(formatVoiceDuration(Number.NaN)).toBe("--:--");
-    expect(formatVoiceDuration(5.4)).toBe("0:05");
-
-    const enVoice = getMessages("en").dialogue.voice;
-    const zhVoice = getMessages("zh-Hans").dialogue.voice;
-    expect(getVoiceLanguageLabel("zh-cn", enVoice)).toBe("中文");
-    expect(getVoiceLanguageLabel("en-us", enVoice)).toBe("EN");
-    expect(getVoiceLanguageLabel("ja-jp", enVoice)).toBe("日本語");
-    expect(getVoiceLanguageLabel("ko-kr", enVoice)).toBe("한국어");
-    expect(getVoiceLanguageLabel("fr-fr", enVoice)).toBe("fr-fr");
-    expect(getVoiceLanguageName("zh-cn", enVoice)).toBe("Chinese voice");
-    expect(getVoiceLanguageName("zh-cn", zhVoice)).toBe("中文配音");
-    expect(getVoiceLanguageName("fr-fr", zhVoice)).toBe("fr-fr");
-  });
+it("resolves languages, defaults, fallbacks, times, and labels", () => {
+  is(va.normalizeVoiceStem("  VO_AQ/VO_NPC/vo_Test_01 "), "vo_aq/vo_npc/vo_test_01");
+  is(va.voiceTakeKey("quest:1000#10002102", CHANG), `quest:1000#10002102::${CL}`);
+  const rev = va.getVoiceAudioRev;
+  same([rev(AUDIO, CHANG, "zh-cn"), rev(AUDIO, LISA, "en-us")], ["7.3", null]);
+  same(va.getAvailableLanguagesForRef(CFG, AUDIO, LISA), ["zh-cn"]);
+  const avail = va.getAvailableLanguagesForRefs;
+  same(avail(CFG, AUDIO, [{ source_file: "VO_BETA/vo_missing_01" }]), []);
+  same(avail(null, AUDIO, [{ source_file: CHANG }]), []);
+  const defs = [va.defaultVoiceLangForLocale("CHS"), va.defaultVoiceLangForLocale("EN")];
+  same(defs, ["zh-cn", "en-us"]);
+  const jp: VoiceConfigView = { ...CFG, languages: ["ja-jp", "ko-kr"] };
+  const p = va.resolvePreferredVoiceLang;
+  const p1 = [p(CFG, "CHS", null), p(CFG, "EN", null), p(CFG, "CHS", "en-us")];
+  same(p1, ["zh-cn", "en-us", "en-us"]);
+  const p2 = [p(CFG, "CHS", "ja-jp"), p(jp, "CHS", null), p(null, "CHS", null)];
+  same(p2, ["zh-cn", "ja-jp", null]);
+  const e = va.resolveEffectiveVoiceLang;
+  const e1 = [e("en-us", ["zh-cn"]), e("en-us", ["zh-cn", "en-us"]), e("en-us", [])];
+  same(e1, ["zh-cn", "en-us", null]);
+  const ts = [0, -5, Number.NaN, 2.9, 65.2].map(va.formatVoiceTime);
+  is(ts.join(","), "0:00,0:00,0:00,0:02,1:05");
+  same([0, Number.NaN, 5.4].map(va.formatVoiceDuration), ["--:--", "--:--", "0:05"]);
+  const [enV, zhV] = [getMessages("en").dialogue.voice, getMessages("zh-Hans").dialogue.voice];
+  const lOut = "zh-cn en-us ja-jp ko-kr fr-fr"
+    .split(" ")
+    .map((l) => va.getVoiceLanguageLabel(l, enV));
+  is(lOut.join("|"), "中文|EN|日本語|한국어|fr-fr");
+  const nm = va.getVoiceLanguageName;
+  const nms = [nm("zh-cn", enV), nm("zh-cn", zhV), nm("fr-fr", zhV)];
+  same(nms, ["Chinese voice", "中文配音", "fr-fr"]);
 });
 
 describe("VoiceAudioController", () => {
-  let storage: MemoryStorage;
-  let fakeAudio: FakeAudioElement;
-  let storageListeners: Set<(event: StorageEvent) => void>;
+  let storage: ReturnType<typeof mkStorage>;
+  let audio: ReturnType<typeof mkAudio>;
+  let listeners: Set<(e: StorageEvent) => void>;
+
+  type CfgO = Partial<ConstructorParameters<typeof VoiceAudioController>[0]>;
+  const mkCtrl = (o: CfgO = {}) => {
+    const b = { getVoiceConfig: () => CFG, getVoiceAudio: () => AUDIO };
+    const createAudio = () => audio as unknown as HTMLAudioElement;
+    return new VoiceAudioController({ ...b, getLocale: () => "CHS", createAudio, ...o });
+  };
+  const stubAnchor = () => {
+    const a = { href: "", download: "", rel: "", hidden: false, click: vi.fn(), remove: vi.fn() };
+    const append = vi.fn();
+    vi.stubGlobal("document", { createElement: vi.fn(() => a), body: { append } });
+    return { a, append };
+  };
+  const okBlob = (b = "audio") => {
+    const blob = () => Promise.resolve(new Blob([b], { type: "audio/mp4" }));
+    return { ok: true, status: 200, blob } as Response;
+  };
 
   beforeEach(() => {
-    storage = new MemoryStorage();
-    fakeAudio = new FakeAudioElement();
-    storageListeners = new Set();
-
-    vi.stubGlobal("window", {
-      localStorage: storage,
-      addEventListener: (type: string, listener: (event: StorageEvent) => void) => {
-        if (type === "storage") {
-          storageListeners.add(listener);
-        }
-      },
-      removeEventListener: (type: string, listener: (event: StorageEvent) => void) => {
-        if (type === "storage") {
-          storageListeners.delete(listener);
-        }
-      },
-    });
-    vi.stubGlobal("document", {
-      createElement: vi.fn(),
-      body: { append: vi.fn() },
-    });
+    [storage, audio, listeners] = [mkStorage(), mkAudio(), new Set()];
+    type Fn = (e: StorageEvent) => void;
+    const addEventListener = (t: string, f: Fn) => void (t === "storage" && listeners.add(f));
+    const removeEventListener = (t: string, f: Fn) => void (t === "storage" && listeners.delete(f));
+    vi.stubGlobal("window", { localStorage: storage, addEventListener, removeEventListener });
+    vi.stubGlobal("document", { createElement: vi.fn(), body: { append: vi.fn() } });
   });
+  afterEach(() => (vi.unstubAllGlobals(), vi.restoreAllMocks()));
 
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    vi.restoreAllMocks();
-  });
-
-  it("handles localStorage safely when storage throws or is absent", () => {
-    storage.throwOnRead = true;
-    storage.throwOnWrite = true;
-    expect(readStoredVoiceLang()).toBeNull();
-    expect(writeStoredVoiceLang("en-us")).toBe(false);
-
-    storage.throwOnRead = false;
-    storage.throwOnWrite = false;
-    expect(writeStoredVoiceLang("en-us")).toBe(true);
-    expect(readStoredVoiceLang()).toBe("en-us");
-  });
-
-  it("manages single-element playback, seeking, switching lines, and language switches", async () => {
+  it("handles localStorage safely and manages playback, seeking, switching, and language changes", async () => {
+    storage.throwOnRead = storage.throwOnWrite = true;
+    same([va.readStoredVoiceLang(), va.writeStoredVoiceLang("en-us")], [null, false]);
+    storage.throwOnRead = storage.throwOnWrite = false;
+    same([va.writeStoredVoiceLang("en-us"), va.readStoredVoiceLang()], [true, "en-us"]);
+    storage.removeItem(va.VOICE_LANG_STORAGE_KEY);
     let locale: Locale = "CHS";
-    const controller = new VoiceAudioController({
-      getVoiceConfig: () => SAMPLE_CONFIG,
-      getVoiceAudio: () => SAMPLE_AUDIO,
-      getLocale: () => locale,
-      createAudio: () => fakeAudio as unknown as HTMLAudioElement,
-    });
-
-    const targetA = {
-      lineKey: "quest:1000#10002102",
-      takeKey: voiceTakeKey("quest:1000#10002102", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a"),
-      sourceFile: "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a",
-    };
-    const targetB = {
-      lineKey: "quest:308#30801",
-      takeKey: voiceTakeKey("quest:308#30801", "VO_Freetalk/VO_Lisa/vo_dialog_MDAQ025_lisa_01"),
-      sourceFile: "VO_Freetalk/VO_Lisa/vo_dialog_MDAQ025_lisa_01",
-    };
-
-    expect(controller.preferredLang).toBe("zh-cn");
-    controller.togglePlay(targetA);
-    expect(fakeAudio.crossOrigin).toBe("anonymous");
-    expect(fakeAudio.src).toBe(
-      "https://storage.homodgcat.wiki/voice/zh-cn/vo_aq/vo_npc/vo_lyaq001_6_changshun_02a.m4a?v=7.3",
+    const ctrl = mkCtrl({ getLocale: () => locale });
+    const [tA, tB] = [mkT("quest:1000#10002102", CHANG), mkT("quest:308#30801", LISA)];
+    is(ctrl.preferredLang, "zh-cn");
+    ctrl.togglePlay(tA);
+    same(
+      [audio.crossOrigin, ctrl.status, ctrl.isLinePlayingOrLoading(tA.lineKey)],
+      ["anonymous", "loading", true],
     );
-    expect(controller.status).toBe("loading");
-    expect(controller.isLinePlayingOrLoading(targetA.lineKey)).toBe(true);
-
+    is(audio.src, `${BASE}/zh-cn/${CL}.m4a?v=7.3`);
     await Promise.resolve();
-    expect(controller.status).toBe("playing");
-
-    fakeAudio.duration = 5.6;
-    fakeAudio.emit("loadedmetadata");
-    expect(controller.duration).toBe(5.6);
-
-    fakeAudio.currentTime = 2.1;
-    fakeAudio.emit("timeupdate");
-    expect(controller.currentTime).toBe(2.1);
-
-    controller.seek(4.0);
-    expect(fakeAudio.currentTime).toBe(4.0);
-    expect(controller.currentTime).toBe(4.0);
-
-    controller.selectLanguage("en-us", targetA.lineKey);
-    expect(storage.getItem(VOICE_LANG_STORAGE_KEY)).toBe("en-us");
-    expect(fakeAudio.src).toBe(
-      "https://storage.homodgcat.wiki/voice/en-us/vo_aq/vo_npc/vo_lyaq001_6_changshun_02a.m4a?v=7.3",
-    );
+    is(ctrl.status, "playing");
+    audio.duration = 5.6;
+    audio.emit("loadedmetadata");
+    audio.currentTime = 2.1;
+    audio.emit("timeupdate");
+    same([ctrl.duration, ctrl.currentTime], [5.6, 2.1]);
+    ctrl.seek(4.0);
+    same([audio.currentTime, ctrl.currentTime], [4.0, 4.0]);
+    ctrl.selectLanguage("en-us", tA.lineKey);
+    is(storage.getItem(va.VOICE_LANG_STORAGE_KEY), "en-us");
+    is(audio.src, `${BASE}/en-us/${CL}.m4a?v=7.3`);
     await Promise.resolve();
-    expect(controller.status).toBe("playing");
-    expect(controller.activeLang).toBe("en-us");
-
-    controller.togglePlay(targetA, "en-us");
-    expect(controller.status).toBe("paused");
-    expect(controller.isLinePaused(targetA.lineKey)).toBe(true);
-    expect(controller.isLinePlayingOrLoading(targetA.lineKey)).toBe(false);
-
-    controller.togglePlay(targetB);
-    expect(controller.activeLineKey).toBe(targetB.lineKey);
-    expect(controller.activeLang).toBe("zh-cn");
-    expect(fakeAudio.src).toBe(
-      "https://storage.homodgcat.wiki/voice/zh-cn/vo_freetalk/vo_lisa/vo_dialog_mdaq025_lisa_01.m4a?v=7.3",
-    );
+    same([ctrl.status, ctrl.activeLang], ["playing", "en-us"]);
+    ctrl.togglePlay(tA, "en-us");
+    same([ctrl.status, ctrl.isLinePaused(tA.lineKey)], ["paused", true]);
+    is(ctrl.isLinePlayingOrLoading(tA.lineKey), false);
+    ctrl.togglePlay(tB);
+    same([ctrl.activeLineKey, ctrl.activeLang], [tB.lineKey, "zh-cn"]);
+    is(audio.src, `${BASE}/zh-cn/${LL}.m4a?v=7.3`);
     await Promise.resolve();
-    expect(controller.status).toBe("playing");
-
-    fakeAudio.ended = true;
-    fakeAudio.emit("ended");
-    expect(controller.status).toBe("idle");
-    expect(controller.activeLineKey).toBeNull();
-
+    is(ctrl.status, "playing");
+    audio.ended = true;
+    audio.emit("ended");
+    same([ctrl.status, ctrl.activeLineKey], ["idle", null]);
     locale = "EN";
-    expect(
-      controller.resolveLineLang(targetB.lineKey, [
-        { source_file: "VO_Freetalk/VO_Lisa/vo_dialog_MDAQ025_lisa_01" },
-      ]),
-    ).toBe("zh-cn");
-
-    controller.dispose();
-    expect(storageListeners.size).toBe(0);
+    is(ctrl.resolveLineLang(tB.lineKey, [{ source_file: LISA }]), "zh-cn");
+    ctrl.dispose();
+    is(listeners.size, 0);
   });
 
-  it("sets error state on playback failure and recovers on retry", async () => {
-    fakeAudio.playHandler = () => Promise.reject(new Error("network failed"));
-    const controller = new VoiceAudioController({
-      getVoiceConfig: () => SAMPLE_CONFIG,
-      getVoiceAudio: () => SAMPLE_AUDIO,
-      getLocale: () => "CHS",
-      createAudio: () => fakeAudio as unknown as HTMLAudioElement,
-    });
-
-    const target = {
-      lineKey: "quest:1000#10002102",
-      takeKey: voiceTakeKey("quest:1000#10002102", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a"),
-      sourceFile: "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a",
-    };
-
-    controller.togglePlay(target);
+  it("handles errors, AbortError, no-config no-op, resume without reload, and storage sync", async () => {
+    const tA = mkT("quest:1000#10002102", CHANG);
+    const dis = mkCtrl({ getVoiceConfig: () => null, getVoiceAudio: () => ({}) });
+    dis.togglePlay(tA);
+    same([dis.status, await dis.download(tA.takeKey, tA.sourceFile)], ["idle", false]);
+    dis.dispose();
+    audio.playHandler = () => Promise.reject(new Error("network failed"));
+    const ctrl = mkCtrl();
+    ctrl.togglePlay(tA);
+    await flush();
+    same([ctrl.status, ctrl.getTakeStatus(tA.takeKey)], ["error", "error"]);
+    audio.playHandler = () => ((audio.paused = false), Promise.resolve());
+    ctrl.togglePlay(tA);
     await Promise.resolve();
+    is(ctrl.status, "playing");
+    const loads = audio.loadCalls;
+    audio.readyState = 4;
+    audio.duration = 6.0;
+    audio.emit("loadedmetadata");
+    ctrl.seek(2.5);
+    ctrl.selectLanguage("en-us", "quest:1000#999999");
+    same([ctrl.activeLang, ctrl.status, ctrl.preferredLang], ["zh-cn", "playing", "en-us"]);
+    ctrl.togglePlay(tA, "zh-cn");
+    same([ctrl.status, ctrl.currentTime], ["paused", 2.5]);
+    ctrl.togglePlay(tA, "zh-cn");
+    same([audio.loadCalls, ctrl.status], [loads, "playing"]);
     await Promise.resolve();
-    expect(controller.status).toBe("error");
-    expect(controller.getTakeStatus(target.takeKey)).toBe("error");
-
-    fakeAudio.playHandler = () => {
-      fakeAudio.paused = false;
-      return Promise.resolve();
-    };
-    controller.togglePlay(target);
-    await Promise.resolve();
-    expect(controller.status).toBe("playing");
-
-    controller.dispose();
+    ctrl.togglePlay(tA, "zh-cn");
+    is(ctrl.status, "paused");
+    ctrl.selectLanguage("en-us", tA.lineKey);
+    same([ctrl.status, ctrl.activeTakeKey], ["idle", null]);
+    const ev = { key: va.VOICE_LANG_STORAGE_KEY, newValue: "zh-cn" } as StorageEvent;
+    for (const f of listeners) f(ev);
+    is(ctrl.preferredLang, "zh-cn");
+    ctrl.dispose();
+    audio.playHandler = () => Promise.reject(new DOMException("aborted", "AbortError"));
+    const c2 = mkCtrl();
+    c2.togglePlay(tA);
+    await flush();
+    expect(c2.status).not.toBe("error");
+    c2.dispose();
   });
 
-  it("downloads via CORS fetch Blob with case-preserving filename and revokes object URL", async () => {
+  it("downloads via CORS Blob, revokes object URL, and preserves fetch this-binding", async () => {
     vi.useFakeTimers();
-    const clickSpy = vi.fn();
-    const removeSpy = vi.fn();
-    const appendSpy = vi.fn();
-    const fakeAnchor = {
-      href: "",
-      download: "",
-      rel: "",
-      hidden: false,
-      click: clickSpy,
-      remove: removeSpy,
-    };
-    vi.stubGlobal("document", {
-      createElement: vi.fn(() => fakeAnchor),
-      body: { append: appendSpy },
-    });
-    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-audio");
-    const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue({
-      ok: true,
-      status: 200,
-      blob: () => Promise.resolve(new Blob(["audio-bytes"], { type: "audio/mp4" })),
-    } as Response);
-
-    const controller = new VoiceAudioController({
-      getVoiceConfig: () => SAMPLE_CONFIG,
-      getVoiceAudio: () => SAMPLE_AUDIO,
-      getLocale: () => "CHS",
-      fetchImpl: fetchMock,
-      revokeDelayMs: 500,
-    });
-
-    const takeKey = voiceTakeKey("quest:1000#10002102", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a");
-    const ok = await controller.download(
-      takeKey,
-      "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a",
-      "zh-cn",
-    );
-
-    expect(ok).toBe(true);
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://storage.homodgcat.wiki/voice/zh-cn/vo_aq/vo_npc/vo_lyaq001_6_changshun_02a.m4a?v=7.3",
-      expect.objectContaining({ mode: "cors", credentials: "same-origin" }),
-    );
-    expect(createObjectURL).toHaveBeenCalledTimes(1);
-    expect(fakeAnchor.href).toBe("blob:mock-audio");
-    expect(fakeAnchor.download).toBe("vo_LYAQ001_6_changshun_02a.zh-cn.m4a");
-    expect(appendSpy).toHaveBeenCalledWith(fakeAnchor);
-    expect(clickSpy).toHaveBeenCalledTimes(1);
-    expect(removeSpy).toHaveBeenCalledTimes(1);
-    expect(controller.getDownloadStatus(takeKey, "zh-cn")).toBe("idle");
-
+    const { a, append } = stubAnchor();
+    const mkU = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-audio");
+    const rvU = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(okBlob("audio-bytes"));
+    const ctrl = mkCtrl({ createAudio: undefined, fetchImpl: fetchMock, revokeDelayMs: 500 });
+    const tk = va.voiceTakeKey("quest:1000#10002102", CHANG);
+    is(await ctrl.download(tk, CHANG, "zh-cn"), true);
+    const opts = expect.objectContaining({ mode: "cors", credentials: "same-origin" });
+    expect(fetchMock).toHaveBeenCalledWith(`${BASE}/zh-cn/${CL}.m4a?v=7.3`, opts);
+    same([mkU.mock.calls.length, a.href], [1, "blob:mock-audio"]);
+    is(a.download, "vo_LYAQ001_6_changshun_02a.zh-cn.m4a");
+    expect(append).toHaveBeenCalledWith(a);
+    same([a.click.mock.calls.length, a.remove.mock.calls.length], [1, 1]);
+    is(ctrl.getDownloadStatus(tk, "zh-cn"), "idle");
     vi.advanceTimersByTime(500);
-    expect(revokeObjectURL).toHaveBeenCalledWith("blob:mock-audio");
-
-    fetchMock.mockResolvedValueOnce({
-      ok: false,
-      status: 404,
-    } as Response);
-    const failed = await controller.download(
-      takeKey,
-      "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a",
-      "en-us",
-    );
-    expect(failed).toBe(false);
-    expect(controller.getDownloadStatus(takeKey, "en-us")).toBe("error");
-
-    controller.dispose();
+    expect(rvU).toHaveBeenCalledWith("blob:mock-audio");
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 404 } as Response);
+    is(await ctrl.download(tk, CHANG, "en-us"), false);
+    is(ctrl.getDownloadStatus(tk, "en-us"), "error");
+    ctrl.dispose();
     vi.useRealTimers();
-  });
-
-  it("invokes default and injected fetch without binding controller as this", async () => {
-    const fakeAnchor = {
-      href: "",
-      download: "",
-      rel: "",
-      hidden: false,
-      click: vi.fn(),
-      remove: vi.fn(),
-    };
-    vi.stubGlobal("document", {
-      createElement: vi.fn(() => fakeAnchor),
-      body: { append: vi.fn() },
-    });
-    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-bound-check");
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-
-    const seenDefaultThis: unknown[] = [];
-    const strictGlobalFetch = function (
-      this: unknown,
-      _input: RequestInfo | URL,
-      _init?: RequestInit,
-    ): Promise<Response> {
-      seenDefaultThis.push(this);
-      if (this !== undefined && this !== globalThis) {
-        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
-      }
-      return Promise.resolve({
-        ok: true,
-        status: 200,
-        blob: () => Promise.resolve(new Blob(["audio"], { type: "audio/mp4" })),
-      } as Response);
-    };
-    vi.stubGlobal("fetch", strictGlobalFetch);
-
-    const defaultController = new VoiceAudioController({
-      getVoiceConfig: () => SAMPLE_CONFIG,
-      getVoiceAudio: () => SAMPLE_AUDIO,
-      getLocale: () => "CHS",
-    });
-    const takeKey = voiceTakeKey("quest:1000#10002102", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a");
-    expect(
-      await defaultController.download(takeKey, "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a", "zh-cn"),
-    ).toBe(true);
-    expect(seenDefaultThis).toEqual([globalThis]);
-    defaultController.dispose();
-
-    const seenInjectedThis: unknown[] = [];
-    const strictInjectedFetch = function (
-      this: unknown,
-      _input: RequestInfo | URL,
-      _init?: RequestInit,
-    ): Promise<Response> {
-      seenInjectedThis.push(this);
-      if (this !== undefined && this !== globalThis) {
-        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
-      }
-      return Promise.resolve({
-        ok: true,
-        status: 200,
-        blob: () => Promise.resolve(new Blob(["audio"], { type: "audio/mp4" })),
-      } as Response);
-    };
-
-    const injectedController = new VoiceAudioController({
-      getVoiceConfig: () => SAMPLE_CONFIG,
-      getVoiceAudio: () => SAMPLE_AUDIO,
-      getLocale: () => "CHS",
-      fetchImpl: strictInjectedFetch as typeof fetch,
-    });
-    expect(
-      await injectedController.download(
-        takeKey,
-        "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a",
-        "en-us",
-      ),
-    ).toBe(true);
-    expect(seenInjectedThis).toEqual([undefined]);
-    injectedController.dispose();
-  });
-
-  it("resumes paused takes without reloading, isolates other-line language switches, and cleans up on dispose", async () => {
-    const controller = new VoiceAudioController({
-      getVoiceConfig: () => SAMPLE_CONFIG,
-      getVoiceAudio: () => SAMPLE_AUDIO,
-      getLocale: () => "CHS",
-      createAudio: () => fakeAudio as unknown as HTMLAudioElement,
-    });
-
-    const targetA = {
-      lineKey: "quest:1000#10002102",
-      takeKey: voiceTakeKey("quest:1000#10002102", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a"),
-      sourceFile: "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a",
-    };
-
-    controller.togglePlay(targetA);
-    await Promise.resolve();
-    const loadsAfterStart = fakeAudio.loadCalls;
-    fakeAudio.readyState = 4;
-    fakeAudio.duration = 6.0;
-    fakeAudio.emit("loadedmetadata");
-    controller.seek(2.5);
-
-    controller.selectLanguage("en-us", "quest:1000#999999");
-    expect(controller.activeLang).toBe("zh-cn");
-    expect(controller.status).toBe("playing");
-    expect(controller.preferredLang).toBe("en-us");
-
-    controller.togglePlay(targetA, "zh-cn");
-    expect(controller.status).toBe("paused");
-    expect(controller.currentTime).toBe(2.5);
-
-    controller.togglePlay(targetA, "zh-cn");
-    expect(fakeAudio.loadCalls).toBe(loadsAfterStart);
-    expect(controller.status).toBe("playing");
-    await Promise.resolve();
-
-    controller.togglePlay(targetA, "zh-cn");
-    expect(controller.status).toBe("paused");
-    controller.selectLanguage("en-us", targetA.lineKey);
-    expect(controller.status).toBe("idle");
-    expect(controller.activeTakeKey).toBeNull();
-
-    for (const listener of storageListeners) {
-      listener({ key: VOICE_LANG_STORAGE_KEY, newValue: "zh-cn" } as StorageEvent);
-    }
-    expect(controller.preferredLang).toBe("zh-cn");
-
-    controller.dispose();
-  });
-
-  it("ignores rapid-switch AbortError and safely no-ops when voiceConfig is absent", async () => {
-    const disabledController = new VoiceAudioController({
-      getVoiceConfig: () => null,
-      getVoiceAudio: () => ({}),
-      getLocale: () => "CHS",
-      createAudio: () => fakeAudio as unknown as HTMLAudioElement,
-    });
-    const target = {
-      lineKey: "quest:1000#10002102",
-      takeKey: voiceTakeKey("quest:1000#10002102", "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a"),
-      sourceFile: "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a",
-    };
-    disabledController.togglePlay(target);
-    expect(disabledController.status).toBe("idle");
-    expect(await disabledController.download(target.takeKey, target.sourceFile)).toBe(false);
-    disabledController.dispose();
-
-    fakeAudio.playHandler = () => Promise.reject(new DOMException("aborted", "AbortError"));
-    const controller = new VoiceAudioController({
-      getVoiceConfig: () => SAMPLE_CONFIG,
-      getVoiceAudio: () => SAMPLE_AUDIO,
-      getLocale: () => "CHS",
-      createAudio: () => fakeAudio as unknown as HTMLAudioElement,
-    });
-    controller.togglePlay(target);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(controller.status).not.toBe("error");
-    controller.dispose();
+    const mkStrict = (seen: unknown[]) =>
+      function (this: unknown, _i: RequestInfo | URL, _o?: RequestInit): Promise<Response> {
+        seen.push(this);
+        if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+        return Promise.resolve(okBlob());
+      };
+    const [seenDef, seenInj]: [unknown[], unknown[]] = [[], []];
+    vi.stubGlobal("fetch", mkStrict(seenDef));
+    const cDef = mkCtrl({ createAudio: undefined });
+    same([await cDef.download(tk, CHANG, "zh-cn"), seenDef], [true, [globalThis]]);
+    cDef.dispose();
+    const cInj = mkCtrl({ createAudio: undefined, fetchImpl: mkStrict(seenInj) as typeof fetch });
+    same([await cInj.download(tk, CHANG, "en-us"), seenInj], [true, [undefined]]);
+    cInj.dispose();
   });
 });

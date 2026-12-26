@@ -1,261 +1,104 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 
-import type { SearchHit, VersionOption } from "@/generated/types";
-import {
-  buildChannelNavUrl,
-  buildDocKeysHelperUrl,
-  buildHelperUrl,
-  buildTextSearchUrl,
-  channelHasDialogue,
-  countActiveAdvancedFilters,
-  createDefaultSearchState,
-  switchTextSearchChannel,
-  withClearedDialogueFilters,
-} from "@/lib/search-url";
+import type { SearchHit } from "@/generated/types";
+import * as su from "@/lib/search-url";
 import { visibleDataSources } from "@/lib/sources";
+import { has, is, lacks, mkVersions, rows, same } from "@/test-helpers.ts";
 
-describe("sources", () => {
-  it("filters beta-only credits when hasBeta is false", () => {
-    expect(visibleDataSources(true).map((s) => s.id)).toEqual([
-      "animeGameData",
-      "genshinBetasData",
-      "yuanShenResources",
-      "animeBook",
-    ]);
-    expect(visibleDataSources(false).map((s) => s.id)).toEqual([
-      "animeGameData",
-      "genshinBetasData",
-    ]);
-  });
+const st = su.createDefaultSearchState;
+
+it("filters beta credits and builds canonical, filtered, degraded, and changelog search URLs", () => {
+  const vAll = visibleDataSources(true)
+    .map((s) => s.id)
+    .join(" ");
+  is(vAll, "animeGameData genshinBetasData yuanShenResources animeBook");
+  expect(visibleDataSources(false).map((s) => s.id)).toEqual(["animeGameData", "genshinBetasData"]);
+  is(st().limit, 50);
+  const [u, cl] = [su.buildTextSearchUrl, { changelogMode: true }];
+  is(u(st()), "/text");
+  is(u(st({ limit: 25 })), "/text?limit=25");
+  is(u(st({ limit: 100 })), "/text?limit=100");
+  is(u(st({ sort: "relevance" })), "/text");
+  is(u(st({ changelog: "all" }), cl), "/changelog/text");
+  const modCl = u(st({ mode: "key", key: "123", changelog: "modified" }), cl);
+  is(modCl, "/changelog/text?change=modified");
+  const f1 = { channel: "BETA" as const, locale: "EN" as const, secondary_locale: "CHS" as const };
+  const f2 = { q: "Frostmoon", operator: "or" as const, include_history: true };
+  const f3 = { sort: "oldest" as const, text_sources: ["TextMap", "Readable"] as su.TextSource[] };
+  const f4 = { ref_kinds: ["dialogue", "excel"] as su.RefKind[], speaker_name: "Paimon" };
+  const full = u(
+    st({ ...f1, ...f2, ...f3, ...f4, excel_filename: "AvatarExcelConfigData", page: 2 }),
+  );
+  const req =
+    "channel=BETA locale=EN secondary=1 q=Frostmoon op=or history=1 refs=dialogue%2Cexcel speaker=Paimon excel=AvatarExcelConfigData page=2";
+  has(full, req);
+  const d0 = { channel: "BETA" as const, ref_kinds: ["dialogue", "excel"] as su.RefKind[] };
+  const d1 = st({ ...d0, speaker_name: "Paimon", collection_id: "quest:306" });
+  const deg = u(d1, { hasChannelDialogue: false });
+  has(deg, "channel=BETA refs=excel");
+  lacks(deg, "speaker= collection= dialogue");
 });
 
-describe("search-url", () => {
-  it("builds minimal canonical URLs for default and filtered text searches", () => {
-    expect(createDefaultSearchState().limit).toBe(50);
-    expect(buildTextSearchUrl(createDefaultSearchState())).toBe("/text");
-    expect(buildTextSearchUrl(createDefaultSearchState({ limit: 25 }))).toBe("/text?limit=25");
-    expect(buildTextSearchUrl(createDefaultSearchState({ limit: 100 }))).toBe("/text?limit=100");
-    expect(
-      buildTextSearchUrl(createDefaultSearchState({ changelog: "all" }), { changelogMode: true }),
-    ).toBe("/changelog/text");
+it("checks per-channel dialogue availability and switches text search channel safely", () => {
+  const dual = { has_rel_dialogue: true, has_beta_dialogue: true };
+  const relOnly = { has_rel_dialogue: true, has_beta_dialogue: false };
+  const betaOnly = { has_rel_dialogue: false, has_beta_dialogue: true };
+  const versions = mkVersions("7.2 7.3 7.3.50");
+  const h = su.channelHasDialogue;
+  same([h(dual, "REL"), h(dual, "BETA"), h(relOnly, "BETA")], [true, true, false]);
+  is(h(betaOnly, "REL"), false);
+  type S = ReturnType<typeof st>;
+  const sw = (s: S, ch: "REL" | "BETA", bundle: typeof dual) =>
+    su.switchTextSearchChannel(s, ch, { versions, bundle });
+  const r0 = { channel: "REL" as const, speaker_name: "Paimon", collection_id: "quest:306" };
+  const relSt = st({ ...r0, ref_kinds: ["dialogue"], page: 3 });
+  const rD = sw(relSt, "BETA", dual);
+  same([rD.channel, rD.page, rD.speaker_name], ["BETA", 1, "Paimon"]);
+  same([rD.collection_id, rD.ref_kinds], ["quest:306", ["dialogue"]]);
+  const rR = sw(relSt, "BETA", relOnly);
+  same([rR.channel, rR.speaker_name, rR.collection_id, rR.ref_kinds], ["BETA", null, null, []]);
+  const b0 = { channel: "BETA" as const, first_seen_min: "7.3.50", first_seen_max: "7.3" };
+  const betaSt = st({ ...b0, speaker_name: "Columbina", ref_kinds: ["dialogue"], page: 4 });
+  const bD = sw(betaSt, "REL", dual);
+  same([bD.channel, bD.page, bD.first_seen_min, bD.first_seen_max], ["REL", 1, null, "7.3"]);
+  same([bD.speaker_name, bD.ref_kinds], ["Columbina", ["dialogue"]]);
+  const bB = sw(betaSt, "REL", betaOnly);
+  same([bB.first_seen_min, bB.speaker_name, bB.ref_kinds], [null, null, []]);
+});
 
-    const betaWithDialogueUrl = buildTextSearchUrl(
-      createDefaultSearchState({
-        channel: "BETA",
-        locale: "EN",
-        secondary_locale: "CHS",
-        q: "Frostmoon",
-        operator: "or",
-        include_history: true,
-        text_sources: ["TextMap", "Readable"],
-        ref_kinds: ["dialogue", "excel"],
-        speaker_name: "Paimon",
-        excel_filename: "AvatarExcelConfigData",
-        sort: "oldest",
-        page: 2,
-      }),
-    );
-    expect(betaWithDialogueUrl).toContain("channel=BETA");
-    expect(betaWithDialogueUrl).toContain("locale=EN");
-    expect(betaWithDialogueUrl).toContain("secondary=1");
-    expect(betaWithDialogueUrl).toContain("q=Frostmoon");
-    expect(betaWithDialogueUrl).toContain("op=or");
-    expect(betaWithDialogueUrl).toContain("history=1");
-    expect(betaWithDialogueUrl).toContain("refs=dialogue%2Cexcel");
-    expect(betaWithDialogueUrl).toContain("speaker=Paimon");
-    expect(betaWithDialogueUrl).toContain("excel=AvatarExcelConfigData");
-    expect(betaWithDialogueUrl).toContain("page=2");
+const NAV_SPEC =
+  "/text|BETA|||/text?channel=BETA;/changelog/text|BETA|||/changelog/text?channel=BETA;/dialogue|BETA|||/dialogue?channel=BETA;/changelog/dialogue|BETA|||/changelog/dialogue?channel=BETA;/dialogue|BETA||0|/dialogue;/changelog/dialogue|BETA||0|/changelog/dialogue;/text|REL|||/text;/text|REL|EN||/text?locale=EN;/excel|BETA|EN||/excel?channel=BETA&locale=EN;/changelog/excel|BETA|EN||/changelog/excel?channel=BETA&locale=EN;/changelog|BETA|EN||/changelog?channel=BETA&locale=EN;/text|REL|CHS||/text;/|REL|EN||/";
+it.each(rows(NAV_SPEC))("nav URL %s", (row) => {
+  const [p = "", ch, l, allow, exp] = row.split("|");
+  const loc = (l || undefined) as su.Locale | undefined;
+  const o = allow ? { allowBetaDialogue: false } : undefined;
+  is(su.buildChannelNavUrl(p, ch as "REL" | "BETA", loc, o), exp);
+});
 
-    const degradedBetaUrl = buildTextSearchUrl(
-      createDefaultSearchState({
-        channel: "BETA",
-        ref_kinds: ["dialogue", "excel"],
-        speaker_name: "Paimon",
-        collection_id: "quest:306",
-      }),
-      { hasChannelDialogue: false },
-    );
-    expect(degradedBetaUrl).toContain("channel=BETA");
-    expect(degradedBetaUrl).toContain("refs=excel");
-    expect(degradedBetaUrl).not.toContain("speaker=");
-    expect(degradedBetaUrl).not.toContain("collection=");
-    expect(degradedBetaUrl).not.toContain("dialogue");
-  });
-
-  it("checks per-channel dialogue availability and switches text search channel safely", () => {
-    const dualBundle = { has_rel_dialogue: true, has_beta_dialogue: true };
-    const relOnlyBundle = { has_rel_dialogue: true, has_beta_dialogue: false };
-    const betaOnlyBundle = { has_rel_dialogue: false, has_beta_dialogue: true };
-    const versions: readonly VersionOption[] = [
-      { label: "7.2", channel: "REL" },
-      { label: "7.3", channel: "REL" },
-      { label: "7.3.50", channel: "BETA" },
-    ];
-
-    expect(channelHasDialogue(dualBundle, "REL")).toBe(true);
-    expect(channelHasDialogue(dualBundle, "BETA")).toBe(true);
-    expect(channelHasDialogue(relOnlyBundle, "BETA")).toBe(false);
-    expect(channelHasDialogue(betaOnlyBundle, "REL")).toBe(false);
-
-    const relState = createDefaultSearchState({
-      channel: "REL",
-      speaker_name: "Paimon",
-      collection_id: "quest:306",
-      ref_kinds: ["dialogue"],
-      page: 3,
-    });
-    const toDualBeta = switchTextSearchChannel(relState, "BETA", { versions, bundle: dualBundle });
-    expect(toDualBeta.channel).toBe("BETA");
-    expect(toDualBeta.page).toBe(1);
-    expect(toDualBeta.speaker_name).toBe("Paimon");
-    expect(toDualBeta.collection_id).toBe("quest:306");
-    expect(toDualBeta.ref_kinds).toEqual(["dialogue"]);
-
-    const toDegradedBeta = switchTextSearchChannel(relState, "BETA", {
-      versions,
-      bundle: relOnlyBundle,
-    });
-    expect(toDegradedBeta.channel).toBe("BETA");
-    expect(toDegradedBeta.speaker_name).toBeNull();
-    expect(toDegradedBeta.collection_id).toBeNull();
-    expect(toDegradedBeta.ref_kinds).toEqual([]);
-
-    const betaState = createDefaultSearchState({
-      channel: "BETA",
-      first_seen_min: "7.3.50",
-      first_seen_max: "7.3",
-      speaker_name: "Columbina",
-      ref_kinds: ["dialogue"],
-      page: 4,
-    });
-    const toDualRel = switchTextSearchChannel(betaState, "REL", { versions, bundle: dualBundle });
-    expect(toDualRel.channel).toBe("REL");
-    expect(toDualRel.page).toBe(1);
-    expect(toDualRel.first_seen_min).toBeNull();
-    expect(toDualRel.first_seen_max).toBe("7.3");
-    expect(toDualRel.speaker_name).toBe("Columbina");
-    expect(toDualRel.ref_kinds).toEqual(["dialogue"]);
-
-    const toDegradedRel = switchTextSearchChannel(betaState, "REL", {
-      versions,
-      bundle: betaOnlyBundle,
-    });
-    expect(toDegradedRel.first_seen_min).toBeNull();
-    expect(toDegradedRel.speaker_name).toBeNull();
-    expect(toDegradedRel.ref_kinds).toEqual([]);
-  });
-
-  it("omits relevance sort when query is empty and enforces changelog mode rules", () => {
-    expect(buildTextSearchUrl(createDefaultSearchState({ sort: "relevance" }))).toBe("/text");
-
-    const clUrl = buildTextSearchUrl(
-      createDefaultSearchState({ mode: "key", key: "123", changelog: "modified" }),
-      { changelogMode: true },
-    );
-    expect(clUrl).toBe("/changelog/text?change=modified");
-  });
-
-  it("propagates channel and optional EN locale on supported routes", () => {
-    expect(buildChannelNavUrl("/text", "BETA")).toBe("/text?channel=BETA");
-    expect(buildChannelNavUrl("/changelog/text", "BETA")).toBe("/changelog/text?channel=BETA");
-    expect(buildChannelNavUrl("/dialogue", "BETA")).toBe("/dialogue?channel=BETA");
-    expect(buildChannelNavUrl("/changelog/dialogue", "BETA")).toBe(
-      "/changelog/dialogue?channel=BETA",
-    );
-    expect(buildChannelNavUrl("/dialogue", "BETA", undefined, { allowBetaDialogue: false })).toBe(
-      "/dialogue",
-    );
-    expect(
-      buildChannelNavUrl("/changelog/dialogue", "BETA", undefined, { allowBetaDialogue: false }),
-    ).toBe("/changelog/dialogue");
-    expect(buildChannelNavUrl("/text", "REL")).toBe("/text");
-    expect(buildChannelNavUrl("/text", "REL", "EN")).toBe("/text?locale=EN");
-    expect(buildChannelNavUrl("/excel", "BETA", "EN")).toBe("/excel?channel=BETA&locale=EN");
-    expect(buildChannelNavUrl("/changelog/excel", "BETA", "EN")).toBe(
-      "/changelog/excel?channel=BETA&locale=EN",
-    );
-    expect(buildChannelNavUrl("/changelog", "BETA", "EN")).toBe(
-      "/changelog?channel=BETA&locale=EN",
-    );
-    expect(buildChannelNavUrl("/text", "REL", "CHS")).toBe("/text");
-    expect(buildChannelNavUrl("/", "REL", "EN")).toBe("/");
-  });
-
-  it("counts active advanced filters and builds versioned helper URLs", () => {
-    const state = createDefaultSearchState({
-      text_sources: ["Readable"],
-      first_seen_min: "5.0",
-      speaker_name: "Columbina",
-    });
-    expect(countActiveAdvancedFilters(state)).toBe(3);
-    expect(countActiveAdvancedFilters(withClearedDialogueFilters(state))).toBe(2);
-
-    const helper = buildHelperUrl(
-      "/_internal/autocomplete/speakers",
-      { q: "Paimon", limit: 10 },
-      "dbca4e71",
-    );
-    expect(helper).toBe("/_internal/autocomplete/speakers?q=Paimon&limit=10&v=dbca4e71");
-
-    const hit: SearchHit = {
-      doc_id: 99,
-      locale: "CHS",
-      text_source: "TextMap",
-      text: "hello",
-      rubies: [],
-      score: 1,
-      value_first_seen: "7.2",
-      in_latest_rel: true,
-      in_latest_beta: true,
-      total_key_count: 12,
-      keys: [],
-      change: { kind: "modified", old_doc_id: 77 },
-    };
-    const docUrl = buildDocKeysHelperUrl(
-      hit,
-      createDefaultSearchState({ changelog: "all", secondary_locale: "EN" }),
-      "dbca4e71",
-      5,
-    );
-    expect(docUrl).toContain("doc_id=99");
-    expect(docUrl).toContain("change=all");
-    expect(docUrl).toContain("change_kind=modified");
-    expect(docUrl).toContain("old_doc_id=77");
-    expect(docUrl).not.toContain("secondary=");
-    expect(docUrl).toContain("limit=100");
-    expect(docUrl).toContain("offset=5");
-    expect(docUrl).toContain("v=dbca4e71");
-
-    const betaDocUrlWithDialogue = buildDocKeysHelperUrl(
-      hit,
-      createDefaultSearchState({
-        channel: "BETA",
-        speaker_name: "Paimon",
-        ref_kinds: ["dialogue"],
-      }),
-      "dbca4e71",
-      0,
-      50,
-      true,
-    );
-    expect(betaDocUrlWithDialogue).toContain("channel=BETA");
-    expect(betaDocUrlWithDialogue).toContain("speaker=Paimon");
-    expect(betaDocUrlWithDialogue).toContain("refs=dialogue");
-
-    const betaDocUrlWithoutDialogue = buildDocKeysHelperUrl(
-      hit,
-      createDefaultSearchState({
-        channel: "BETA",
-        speaker_name: "Paimon",
-        ref_kinds: ["dialogue"],
-      }),
-      "dbca4e71",
-      0,
-      50,
-      false,
-    );
-    expect(betaDocUrlWithoutDialogue).toContain("channel=BETA");
-    expect(betaDocUrlWithoutDialogue).not.toContain("speaker=");
-    expect(betaDocUrlWithoutDialogue).not.toContain("refs=");
-  });
+it("counts active advanced filters and builds versioned helper URLs", () => {
+  const s = st({ text_sources: ["Readable"], first_seen_min: "5.0", speaker_name: "Columbina" });
+  is(su.countActiveAdvancedFilters(s), 3);
+  is(su.countActiveAdvancedFilters(su.withClearedDialogueFilters(s)), 2);
+  const hU = su.buildHelperUrl(
+    "/_internal/autocomplete/speakers",
+    { q: "Paimon", limit: 10 },
+    "dbca4e71",
+  );
+  is(hU, "/_internal/autocomplete/speakers?q=Paimon&limit=10&v=dbca4e71");
+  const h0 = { doc_id: 99, locale: "CHS" as const, text_source: "TextMap" as const };
+  const h1 = { text: "hello", rubies: [], score: 1, value_first_seen: "7.2", keys: [] };
+  const h2 = { in_latest_rel: true, in_latest_beta: true, total_key_count: 12 };
+  const hit: SearchHit = { ...h0, ...h1, ...h2, change: { kind: "modified", old_doc_id: 77 } };
+  const cSt = st({ changelog: "all", secondary_locale: "EN" });
+  const docUrl = su.buildDocKeysHelperUrl(hit, cSt, "dbca4e71", 5);
+  const reqP =
+    "doc_id=99 change=all change_kind=modified old_doc_id=77 limit=100 offset=5 v=dbca4e71";
+  has(docUrl, reqP);
+  expect(docUrl).not.toContain("secondary=");
+  const bSt = st({ channel: "BETA", speaker_name: "Paimon", ref_kinds: ["dialogue"] });
+  const withD = su.buildDocKeysHelperUrl(hit, bSt, "dbca4e71", 0, 50, true);
+  has(withD, "channel=BETA speaker=Paimon refs=dialogue");
+  const noD = su.buildDocKeysHelperUrl(hit, bSt, "dbca4e71", 0, 50, false);
+  has(noD, "channel=BETA");
+  lacks(noD, "speaker= refs=");
 });
