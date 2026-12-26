@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from homodgcat.bundle.models import ChangelogEntryRow
 from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
@@ -19,6 +19,7 @@ def build_changelogs(
     previous_beta_base_code: int | None,
     distinct_text_by_doc_id: Mapping[int, str] | Sequence[str] | None = None,
     locales: tuple[Locale, ...] = LOCALES,
+    textmap_changed_keys: Mapping[tuple[int, Locale], Iterable[str]] | None = None,
 ) -> list[ChangelogEntryRow]:
     get_text: Callable[[int], str | None] | None = (
         (lambda i: distinct_text_by_doc_id[i] if 1 <= i < len(distinct_text_by_doc_id) else None)
@@ -27,20 +28,19 @@ def build_changelogs(
         if isinstance(distinct_text_by_doc_id, Mapping)
         else None
     )
-    entries, row_cls = list[ChangelogEntryRow](), ChangelogEntryRow
+    entries, row_cls, ckm = list[ChangelogEntryRow](), ChangelogEntryRow, textmap_changed_keys
     channel: Channel
     for channel, base_code, target_code in (
         ("REL", previous_rel_code, latest_rel_code),
         ("BETA", previous_beta_base_code, latest_beta_code),
     ):
-        if not (
-            base_code is not None
-            and target_code is not None
-            and base_code in captured_snapshots
-            and (target_snap := captured_snapshots.get(target_code)) is not None
+        if (
+            base_code is None
+            or target_code is None
+            or (base_snap := captured_snapshots.get(base_code)) is None
+            or (target_snap := captured_snapshots.get(target_code)) is None
         ):
             continue
-        base_snap = captured_snapshots[base_code]
         earlier = sorted(
             (
                 c
@@ -54,13 +54,25 @@ def build_changelogs(
             for src in TEXT_SOURCES:
                 if not (target_keys := target_snap.get(pair := (loc, src))):
                     continue
-                bkeys = base_snap.get(pair) or next(
-                    (v for c in earlier if (v := captured_snapshots[c].get(pair))), {}
+                bkeys = base_snap.get(pair)
+                ck = (
+                    ckm.get((target_code, loc))
+                    if src == "TextMap" and bkeys and ckm and (base_code, loc) in ckm
+                    else None
                 )
+                if not bkeys:
+                    bkeys = next((v for c in earlier if (v := captured_snapshots[c].get(pair))), {})
                 bget = bkeys.get
-                for text_key, new_id, old_id in sorted(
-                    (k, d, p) for k, d in target_keys.items() if (p := bget(k)) != d
-                ):
+                rows = (
+                    (
+                        (k, d, p)
+                        for k in ck
+                        if (d := target_keys.get(k)) is not None and (p := bget(k)) != d
+                    )
+                    if ck is not None
+                    else ((k, d, p) for k, d in target_keys.items() if (p := bget(k)) != d)
+                )
+                for text_key, new_id, old_id in sorted(rows):
                     diff_json = ""
                     if old_id is not None and get_text is not None:
                         if (pk := (old_id, new_id)) not in diff_cache:

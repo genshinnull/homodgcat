@@ -6,6 +6,7 @@ import itertools
 import math
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Literal, TypeGuard, cast
 
@@ -31,24 +32,21 @@ type _KeyMap = dict[tuple[str, ...], int]
 
 
 def eligible_excel_name(path: str) -> str | None:
-    if not path.startswith("ExcelBinOutput/") or not path.endswith(".json") or path.count("/") != 1:
-        return None
-    name = path[15:]
-    return (
-        None
-        if name in _EXCLUDED_EXCEL_FILES or name.startswith("TalkExcelConfigData")
-        else name[:-5]
-    )
+    if path.startswith("ExcelBinOutput/") and path.endswith(".json") and path.count("/") == 1:
+        name = path[15:]
+        if name not in _EXCLUDED_EXCEL_FILES and not name.startswith("TalkExcelConfigData"):
+            return name[:-5]
+    return None
 
 
 def build_valid_hash_ints(textmap_keys: Iterable[str]) -> set[int]:
     return {
-        val
+        v
         for k in textmap_keys
         if k
         and k.isascii()
-        and (k.isdigit() or (k[0] == "-" and len(k) > 1 and k[1:].isdigit()))
-        and (val := int(k))
+        and (k.isdigit() or (k[0] == "-" and k[1:].isdigit()))
+        and (v := int(k))
     }
 
 
@@ -119,8 +117,34 @@ class _ColumnNode(msgspec.Struct, gc=False):
     has_invalid: bool = False
     has_ge_100m: bool = False
     distinct: set[int] = msgspec.field(default_factory=set)
-    all_vals: set[int] = msgspec.field(default_factory=set)
     children: dict[str, _ColumnNode] = msgspec.field(default_factory=dict)
+
+
+def _collect_vals(payload: object, paths: set[tuple[str, ...]]) -> dict[tuple[str, ...], set[int]]:
+    ch_by: dict[tuple[str, ...], set[str]] = {}
+    for p in paths:
+        for i in range(len(p)):
+            ch_by.setdefault(p[:i], set()).add(p[i])
+    out: dict[tuple[str, ...], set[int]] = {p: set() for p in paths}
+
+    def _walk(obj: object, cur: tuple[str, ...]) -> None:
+        if isinstance(obj, list):
+            tgt, subs = out.get(cur), cur in ch_by
+            for x in obj if tgt is not None or subs else ():
+                if type(x) is int and x != 0 and tgt is not None:
+                    tgt.add(x)
+                elif (isinstance(x, dict) and subs) or (isinstance(x, list) and x):
+                    _walk(x, cur)
+        elif isinstance(obj, dict):
+            for k in ch_by.get(cur, ()):
+                if type(v := obj.get(k)) is int and v != 0 and (nxt := (*cur, k)) in out:
+                    out[nxt].add(v)
+                elif isinstance(v, (list, dict)) and v:
+                    _walk(v, (*cur, k))
+
+    for rec in payload.values() if _is_dict_of_dicts(payload) else (payload,):
+        _walk(rec, ())
+    return out
 
 
 def scan_excel_object_refs_detailed(
@@ -132,8 +156,15 @@ def scan_excel_object_refs_detailed(
 ) -> tuple[set[str], set[tuple[str, ...]]]:
     if not valid_text_hashes:
         return set(), set()
-    explicit_hits, root = set[int](), _ColumnNode(path=(), is_explicit=False)
-    exp_add, exp_chk, node_cls = explicit_hits.add, el.is_explicit_hash_field, _ColumnNode
+    explicit_hits, exp_cache = set[int](), dict[str, bool]()
+    root, exp_add, exp_chk = _ColumnNode((), False), explicit_hits.add, el.is_explicit_hash_field
+    u32_max, hfloor = _U32_MAX, _HASH_FLOOR_100M
+
+    def _child(parent: _ColumnNode, key: str) -> _ColumnNode:
+        if (is_exp := exp_cache.get(key)) is None:
+            is_exp = exp_cache[key] = exp_chk(key)
+        ch = parent.children[key] = _ColumnNode((*parent.path, key), is_exp)
+        return ch
 
     def _rec(node: _ColumnNode, val: int) -> None:
         if node.is_explicit:
@@ -142,32 +173,31 @@ def scan_excel_object_refs_detailed(
                 node.hits = 1
             return
         node.total += 1
-        if val < 0 or val > _U32_MAX:
+        if val < 0 or val > u32_max:
             node.has_invalid = True
-            node.all_vals.clear()
-        elif not node.has_invalid:
-            if val >= _HASH_FLOOR_100M:
-                node.has_ge_100m = True
-            node.all_vals.add(val)
+        elif val >= hfloor:
+            node.has_ge_100m = True
         if val in valid_text_hashes:
             node.hits += 1
             node.distinct.add(val)
 
     def _walk(obj: object, node: _ColumnNode) -> None:
         if isinstance(obj, dict):
-            ch_map = node.children
+            cget = node.children.get
             for k, v in obj.items():
-                is_int = type(v) is int
-                if (is_int and v != 0) or (isinstance(v, (list, dict)) and v):
-                    if (ch := ch_map.get(k)) is None:
-                        ch = ch_map[k] = node_cls(path=(*node.path, k), is_explicit=exp_chk(k))
-                    _rec(ch, v) if is_int else _walk(v, ch)
+                if type(v) is int:
+                    if v != 0:
+                        _rec(cget(k) or _child(node, k), v)
+                elif isinstance(v, (list, dict)) and v:
+                    _walk(v, cget(k) or _child(node, k))
         elif isinstance(obj, list):
             for x in obj:
-                if isinstance(x, dict) or (isinstance(x, list) and x):
+                if isinstance(x, dict):
                     _walk(x, node)
                 elif type(x) is int and x != 0:
                     _rec(node, x)
+                elif isinstance(x, list) and x:
+                    _walk(x, node)
 
     is_dod = _is_dict_of_dicts(payload)
     is_single = isinstance(payload, (list, dict)) and (
@@ -176,30 +206,30 @@ def scan_excel_object_refs_detailed(
     for rec in payload.values() if is_dod else (payload,):
         _walk(rec, root)
 
-    bg_prob = max(len(valid_text_hashes), 1_000_000) / _U32_SPACE
     matched, accepted, stack = set(explicit_hits), set[tuple[str, ...]](), [root]
+    unresolved: dict[tuple[str, ...], _ColumnNode] = {}
     while stack:
         cur = stack.pop()
         stack.extend(cur.children.values())
-        if cur.is_explicit:
-            if cur.hits:
-                accepted.add(cur.path)
-        elif cur.distinct and (
-            (
+        if cur.is_explicit and cur.hits:
+            accepted.add(cur.path)
+        elif not cur.is_explicit and cur.distinct:
+            if (
                 len(cur.distinct) >= min_distinct_matches
                 and cur.total
                 and cur.hits / cur.total >= min_hit_rate
-            )
-            or (
-                not cur.has_invalid
-                and cur.has_ge_100m
-                and _is_u32_hash_column(
-                    cur.all_vals, len(cur.distinct), cur.total, is_single, bg_prob
-                )
-            )
-        ):
-            matched.update(cur.distinct)
-            accepted.add(cur.path)
+            ):
+                matched.update(cur.distinct)
+                accepted.add(cur.path)
+            elif not cur.has_invalid and cur.has_ge_100m:
+                unresolved[cur.path] = cur
+    if unresolved:
+        bg_prob = max(len(valid_text_hashes), 1_000_000) / _U32_SPACE
+        for cp, vals in _collect_vals(payload, set(unresolved)).items():
+            node = unresolved[cp]
+            if _is_u32_hash_column(vals, len(node.distinct), node.total, is_single, bg_prob):
+                matched.update(node.distinct)
+                accepted.add(cp)
     return {str(v) for v in matched}, accepted
 
 
@@ -218,9 +248,14 @@ class ExcelSnapshotFileData(msgspec.Struct, frozen=True, kw_only=True):
 
 
 def collect_excel_first_seen_codes(snapshots: Sequence[tuple[int, FileReader]]) -> dict[str, int]:
+    if len(snapshots) > 1 and any(isinstance(r, GitSnapshotReader) for _, r in snapshots):
+        with ThreadPoolExecutor(max_workers=min(8, len(snapshots))) as tpool:
+            all_paths = list(tpool.map(lambda p: p[1].list_files("ExcelBinOutput"), snapshots))
+    else:
+        all_paths = [r.list_files("ExcelBinOutput") for _, r in snapshots]
     first_seen: dict[str, int] = {}
-    for code, reader in snapshots:
-        for path in reader.list_files("ExcelBinOutput"):
+    for (code, _), paths in zip(snapshots, all_paths, strict=True):
+        for path in paths:
             if (name := eligible_excel_name(path)) is not None:
                 first_seen.setdefault(name, code)
     return first_seen
@@ -241,10 +276,15 @@ def _read_excel_batch(
 
 def list_eligible_excel_files(reader: FileReader) -> list[tuple[str, str]]:
     return [
-        (p, n)
-        for p in sorted(reader.list_files("ExcelBinOutput"))
-        if (n := eligible_excel_name(p)) is not None
+        (p, n) for p in sorted(reader.list_files("ExcelBinOutput")) if (n := eligible_excel_name(p))
     ]
+
+
+def list_eligible_excel_files_with_sizes(reader: FileReader) -> list[tuple[str, str, int]]:
+    if not (eligs := list_eligible_excel_files(reader)):
+        return []
+    sz = reader.blob_sizes("ExcelBinOutput") if isinstance(reader, GitSnapshotReader) else {}
+    return [(p, n, sz.get(p, 1)) for p, n in eligs]
 
 
 def extract_excel_snapshot_data(
@@ -344,8 +384,7 @@ def merge_excel_snapshot_data(
     default_rel_code: int = 0,
     default_beta_code: int = 0,
 ) -> tuple[list[bm.ExcelFileRow], list[bm.ExcelRefRow], list[bm.ExcelFileContentRow]]:
-    bmap = beta_data if beta_data is not None else dict[str, ExcelSnapshotFileData]()
-    fs_map = first_seen_codes or {}
+    bmap, fs_map = beta_data or {}, first_seen_codes or {}
     files: list[bm.ExcelFileRow] = []
     refs: list[bm.ExcelRefRow] = []
     contents: list[bm.ExcelFileContentRow] = []
@@ -362,9 +401,7 @@ def merge_excel_snapshot_data(
                 line_count_beta=be_.line_count if be_ else 0,
                 hash_count_rel=len(rp_map),
                 hash_count_beta=len(bp_map),
-                first_seen_code=fs_map.get(
-                    fn, default_rel_code if re_ is not None else default_beta_code
-                ),
+                first_seen_code=fs_map.get(fn, default_rel_code if re_ else default_beta_code),
                 record_count_rel=re_.record_count if re_ else 0,
                 record_count_beta=be_.record_count if be_ else 0,
                 byte_size_rel=re_.byte_size if re_ else 0,
@@ -453,10 +490,7 @@ def _composite_pools(
         if len(vals := [a for r in rows if (a := _scalar_anchor(r.get(k))) is not None]) >= min_cov
         and len(uniq := set(vals)) > 1
     )
-    if len(cands) < 2:
-        return ()
-    top = [k for _, _, k in cands[:10]]
-    return ((2, top), (3, top[:6]))
+    return ((2, top := [k for _, _, k in cands[:10]]), (3, top[:6])) if len(cands) >= 2 else ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -582,21 +616,21 @@ def _align_rows(
         )
         if rcands:
             tov, tcnt, _, bok, bnk = rcands[0]
-            bpairs = [(uo[bok][v], un[bnk][v]) for v in uo[bok] if v in un[bnk]]
+            bm_o = uo[bok]
+            bpairs = [(bm_o[v], un[bnk][v]) for v in bm_o if v in un[bnk]]
             if not any(
                 cok == bok
                 and cov == tov
                 and ccnt == tcnt
-                and [(uo[cok][v], un[cnk][v]) for v in uo[cok] if v in un[cnk]] != bpairs
+                and [(bm_o[v], un[cnk][v]) for v in bm_o if v in un[cnk]] != bpairs
                 for cov, ccnt, _, cok, cnk in rcands[1:]
             ):
-                return _align_maps(bnk, uo[bok], un[bnk])
+                return _align_maps(bnk, bm_o, un[bnk])
 
     if len(old_rows) == len(new_rows) == 1:
+        r0, r1 = old_rows[0], new_rows[0]
         for k in shared:
-            if (vs := _scalar_anchor(old_rows[0].get(k))) and vs == _scalar_anchor(
-                new_rows[0].get(k)
-            ):
+            if (vs := _scalar_anchor(r0.get(k))) and vs == _scalar_anchor(r1.get(k)):
                 return _RowAlignment(k, True, [(0, 0)], {0: vs}, {0: vs})
         return _RowAlignment(None, True, [(0, 0)], {}, {})
     return _RowAlignment(None, False, [], {}, {})
@@ -664,11 +698,13 @@ def _align_hash_paths(
             }
             for ps, rows, si in ((only_o, old_rows, 0), (only_n, new_rows, 1))
         )
-        scored: list[tuple[float, int, tuple[str, ...], tuple[str, ...]]] = []
-        for po in only_o:
-            for pn in only_n:
-                ne = [(vo, vn) for vo, vn in zip(ovecs[po], nvecs[pn], strict=True) if vo or vn]
-                eq = sum(
+        scored = [
+            (eq / len(ne), eq, po, pn)
+            for po in only_o
+            for pn in only_n
+            if (ne := [(vo, vn) for vo, vn in zip(ovecs[po], nvecs[pn], strict=True) if vo or vn])
+            and (
+                eq := sum(
                     vo == vn
                     or any(
                         (ot := tuple(old_tms[loc].get(k, "") for k in vo))
@@ -678,8 +714,10 @@ def _align_hash_paths(
                     )
                     for vo, vn in ne
                 )
-                if ne and eq / len(ne) >= 0.5:
-                    scored.append((eq / len(ne), eq, po, pn))
+            )
+            * 2
+            >= len(ne)
+        ]
         for _, _, po, pn in sorted(scored, key=lambda x: (-x[0], -x[1], x[2], x[3])):
             if po not in o2n and pn not in matched_n:
                 o2n[po] = pn
@@ -687,20 +725,18 @@ def _align_hash_paths(
         ro, rn = [p for p in only_o if p not in o2n], [p for p in only_n if p not in matched_n]
         if len(old_rows) == len(new_rows) == len(ro) == len(rn) == 1:
             o2n[ro[0]] = rn[0]
-    n2o = {pn: po for po, pn in o2n.items()}
+    n2o, ex = {pn: po for po, pn in o2n.items()}, _extract_row_slots
     return [
         *(
             (
-                n2o[pn]
-                if pn in n2o
-                else (pn if any(_extract_row_slots(r, pn, "") for r in old_rows) else None),
+                n2o.get(pn) or (pn if any(ex(r, pn, "") for r in old_rows) else None),
                 pn,
                 ".".join(pn),
             )
             for pn in _order_hash_paths(new_paths, new_rows)
         ),
         *(
-            (po, po if any(_extract_row_slots(r, po, "") for r in new_rows) else None, ".".join(po))
+            (po, po if any(ex(r, po, "") for r in new_rows) else None, ".".join(po))
             for po in _order_hash_paths([p for p in old_paths if p not in o2n], old_rows)
         ),
     ]
@@ -780,10 +816,8 @@ def _loc_entries(
 
 
 def _same_oid(old_git: GitSnapshotReader | None, snap: ExcelSnapshotFileData, fn: str) -> bool:
-    return (
-        old_git is not None
-        and bool(snap.blob_oid)
-        and old_git.blob_oid(f"ExcelBinOutput/{fn}.json") == snap.blob_oid
+    return bool(
+        old_git and snap.blob_oid and old_git.blob_oid(f"ExcelBinOutput/{fn}.json") == snap.blob_oid
     )
 
 
@@ -797,10 +831,9 @@ def plan_excel_channel_diff_filenames(
     return [
         n
         for n in sorted(new_snapshot_data)
-        if not _same_oid(old_git, new_snapshot_data[n], n)
+        if not _same_oid(old_git, s := new_snapshot_data[n], n)
         or any(
-            not new_snapshot_data[n].ref_positions.keys().isdisjoint(changed_textmap_keys[loc])
-            for loc in ct.LOCALES
+            not s.ref_positions.keys().isdisjoint(changed_textmap_keys[loc]) for loc in ct.LOCALES
         )
     ]
 
@@ -823,8 +856,11 @@ def build_excel_channel_diffs(
         changed_textmap_keys
         if changed_textmap_keys is not None
         else {
-            loc: {k for k, v in new_textmaps[loc].items() if old_textmaps[loc].get(k, "") != v}
-            | {k for k, v in old_textmaps[loc].items() if v and new_textmaps[loc].get(k, "") != v}
+            loc: {
+                k
+                for k in old_textmaps[loc].keys() | new_textmaps[loc].keys()
+                if old_textmaps[loc].get(k, "") != new_textmaps[loc].get(k, "")
+            }
             for loc in ct.LOCALES
         }
     )
@@ -842,7 +878,6 @@ def build_excel_channel_diffs(
         return []
     old_git = old_reader if isinstance(old_reader, GitSnapshotReader) else None
     changed_ints = {loc: build_valid_hash_ints(cset) for loc, cset in changed_keys.items()}
-
     rows_out: list[bm.ExcelDiffRow] = []
     for start in range(0, len(filenames), _BATCH_SIZE):
         batch = filenames[start : start + _BATCH_SIZE]
@@ -864,7 +899,7 @@ def build_excel_channel_diffs(
                     el.sha256_hex(old_raw) == snap.raw_sha256
                     if snap.raw_sha256
                     else bool(snap.blob_oid)
-                    and hashlib.sha1(f"blob {len(old_raw)}\0".encode("ascii") + old_raw).hexdigest()
+                    and hashlib.sha1(f"blob {len(old_raw)}\0".encode() + old_raw).hexdigest()
                     == snap.blob_oid
                 )
             )
@@ -880,9 +915,8 @@ def build_excel_channel_diffs(
                             flts.append((loc, mkeys))
                 if not flts:
                     continue
-            nb = el.decompress_excel_bytes(snap.content_zstd)
-            npay = ct.decode_json_bytes(nb, context=f"ExcelBinOutput/{name}.json")
-            npaths = set(snap.hash_paths)
+            nb, ctx = el.decompress_excel_bytes(snap.content_zstd), f"ExcelBinOutput/{name}.json"
+            npay, npaths = ct.decode_json_bytes(nb, context=ctx), set(snap.hash_paths)
             if npay is None or (not same_raw and not npaths):
                 continue
             nrows, norig, ndk, ndod = _extract_table_rows(npay)
@@ -890,23 +924,15 @@ def build_excel_channel_diffs(
                 id_f, id_m = _resolve_row_ids(nrows, ndk, npaths)
                 is_add = not same_raw
                 ckind: ct.ChangeKind = "added" if is_add else "modified"
-                orows = [] if is_add else nrows
-                alignment = _RowAlignment(
-                    id_f,
-                    True,
-                    [] if is_add else [(i, i) for i in range(len(nrows))],
-                    {} if is_add else id_m,
-                    id_m,
-                )
+                orows, pairs = ([], []) if is_add else (nrows, [(i, i) for i in range(len(nrows))])
+                alignment = _RowAlignment(id_f, True, pairs, {} if is_add else id_m, id_m)
                 cpairs: list[_ColumnPair] = [
                     (None if is_add else p, p, ".".join(p))
                     for p in _order_hash_paths(npaths, nrows)
                 ]
+            elif (opay := ct.decode_json_bytes(old_raw, context=ctx)) is None:
+                continue
             else:
-                if (
-                    opay := ct.decode_json_bytes(old_raw, context=f"ExcelBinOutput/{name}.json")
-                ) is None:
-                    continue
                 _, opaths = scan_excel_object_refs_detailed(opay, old_hashes)
                 orows, _, odk, odod = _extract_table_rows(opay)
                 ckind = "modified"
@@ -940,28 +966,20 @@ def build_excel_channel_diffs(
                 mod_recs: list[el.ExcelDiffRecord] = []
                 add_recs: list[el.ExcelDiffRecord] = []
                 rem_recs: list[el.ExcelDiffRecord] = []
-
                 if alignment.aligned:
-                    matched_o, matched_n = set[int](), set[int]()
-                    cints = (
-                        build_valid_hash_ints(kflt)
-                        if kflt is not None and scols is not None
-                        else changed_ints[loc]
-                    )
+                    matched_o, matched_n, cints = set[int](), set[int](), changed_ints[loc]
                     for oi, ni in sorted_pairs:
                         matched_o.add(oi)
                         matched_n.add(ni)
                         old_r, new_r = orows[oi], nrows[ni]
-                        if scols is not None:
-                            if not _row_may_change(
-                                new_r if kflt is not None else old_r, new_r, scols, cints
+                        if kflt is not None:
+                            if not any(
+                                h in kflt
+                                for np, b in new_pb
+                                for _, h in _extract_row_slots(new_r, np, b)
                             ):
                                 continue
-                        elif kflt is not None and not any(
-                            h in kflt
-                            for np, b in new_pb
-                            for _, h in _extract_row_slots(new_r, np, b)
-                        ):
+                        elif scols is not None and not _row_may_change(old_r, new_r, scols, cints):
                             continue
                         raw_f: list[tuple[int, str, str, str, str, str, str]] = []
                         for op, np, base in cpairs:
@@ -989,21 +1007,17 @@ def build_excel_channel_diffs(
                                 field=s,
                                 old_text_key=oh,
                                 new_text_key=nh,
-                                diff=dcache[(ot, nt)]
-                                if (ot, nt) in dcache
-                                else dcache.setdefault(
-                                    (ot, nt), compute_diff_blocks(ot, nt, locale=loc)
-                                ),
+                                diff=dcache[pk]
+                                if (pk := (ot, nt)) in dcache
+                                else dcache.setdefault(pk, compute_diff_blocks(ot, nt, locale=loc)),
                                 new_line=flines.get(s),
                             )
                             for k, _, s, oh, nh, ot, nt in raw_f
                         ]
+                        rid = alignment.new_ids.get(ni) or alignment.old_ids.get(oi)
                         mod_recs.append(
                             el.ExcelDiffRecord(
-                                change_kind="modified",
-                                record_id=alignment.new_ids.get(ni) or alignment.old_ids.get(oi),
-                                new_line=rline,
-                                fields=fields,
+                                change_kind="modified", record_id=rid, new_line=rline, fields=fields
                             )
                         )
                     if kflt is None:
@@ -1047,6 +1061,9 @@ def build_excel_channel_diffs(
                         for b in dict.fromkeys((*(b for _, _, b in cpairs), *sorted(fcounts)))
                         if (c := fcounts.get(b)) is not None and any(c)
                     ]
+                    blob = el.ExcelDiffBlob(
+                        id_field=alignment.id_field, field_summaries=summaries, records=all_recs
+                    )
                     rows_out.append(
                         bm.ExcelDiffRow(
                             channel=channel,
@@ -1056,13 +1073,7 @@ def build_excel_channel_diffs(
                             added_records=len(add_recs),
                             removed_records=len(rem_recs),
                             modified_records=len(mod_recs),
-                            diff_zstd=el.encode_excel_diff_blob(
-                                el.ExcelDiffBlob(
-                                    id_field=alignment.id_field,
-                                    field_summaries=summaries,
-                                    records=all_recs,
-                                )
-                            ),
+                            diff_zstd=el.encode_excel_diff_blob(blob),
                         )
                     )
     return rows_out

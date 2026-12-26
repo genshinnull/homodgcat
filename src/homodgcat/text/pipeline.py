@@ -3,9 +3,16 @@ from __future__ import annotations
 import contextlib
 import functools
 import gc
+import itertools
 import tempfile
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait,
+)
 from pathlib import Path
 
 import msgspec
@@ -21,6 +28,7 @@ from homodgcat.schemas import models as sm
 from homodgcat.schemas.loader import resolve_field_mapping
 from homodgcat.sources import timeline as st
 from homodgcat.sources.base import SnapshotReader
+from homodgcat.sources.git_reader import batch_tree_object_sizes
 from homodgcat.text import aggregator as ta
 from homodgcat.text import excel as tx_ex
 from homodgcat.text import extractors as tx_ext
@@ -37,6 +45,9 @@ type _StreamEntry = tuple[int, Version, int, SnapshotReader, SnapshotReader | No
 type _ChunkResult = tuple[str, list[bm.VersionRow], bool, list[str] | None, list[str] | None]
 type _DumpSpec = tuple[str, int, int | None, int | None]
 type _DiffJob = tuple[Channel, st.SnapshotReaderSpec, str, list[str]]
+type _ExJob = tuple[Channel, st.SnapshotReaderSpec, str, list[tuple[str, str]], str]
+
+_diff_base_cache: dict[str, tuple[dict[Locale, dict[str, str]], dict[Locale, set[int]]]] = {}
 
 
 @contextlib.contextmanager
@@ -60,19 +71,16 @@ def _snapshot_to_task(snap: st.Snapshot, locale: Locale) -> _SnapTask | None:
     )
     if (p_spec := st.reader_to_spec(snap.primary_reader, p_paths)) is None:
         return None
-    r_spec = (
-        st.reader_to_spec(
-            snap.readable_reader, p_paths if is_off else (locale, f"Readable/{locale}")
-        )
-        if has_rd
-        else None
-    )
+    r_paths = p_paths if is_off else (locale, f"Readable/{locale}")
+    r_spec = st.reader_to_spec(snap.readable_reader, r_paths) if has_rd else None
     if has_rd and r_spec is None:
         return None
-    return (p_spec, r_spec, snap.readable_is_supplementary, inc_sub)
+    return p_spec, r_spec, snap.readable_is_supplementary, inc_sub
 
 
-def _partition_chunks[T](items: Sequence[T], requested: int, tail_idx: int | None) -> list[list[T]]:
+def _partition_weighted[T](
+    items: Sequence[T], requested: int, group_keys: Sequence[str], tail_idx: int | None
+) -> list[list[T]]:
     total, k_cnt = len(items), max(1, min(requested, len(items)))
     if k_cnt <= 1:
         return [list(items)] if total else []
@@ -82,25 +90,72 @@ def _partition_chunks[T](items: Sequence[T], requested: int, tail_idx: int | Non
         and (k_cnt - 1) <= tail_idx < total
         and (total - tail_idx) <= max(6, total // k_cnt + 2)
     ):
-        tail, items = list(items[tail_idx:]), items[:tail_idx]
+        tail, items, group_keys = list(items[tail_idx:]), items[:tail_idx], group_keys[:tail_idx]
         total, k_cnt = len(items), k_cnt - 1
         if k_cnt == 1:
             return [list(items), tail]
     denom = max(1, total - 1)
-    weights = [1.0 + 4.5 * ((i / denom) ** 3.0) for i in range(total)]
-    rem_w, parts, start, acc = sum(weights), list[list[T]](), 0, 0.0
+    weights = [1.0 + 4.0 * ((i / denom) ** 2.8) for i in range(total)]
+    pw, psw = [0.0] * (total + 1), [0.0] * (total + 1)
     for i, w in enumerate(weights):
-        acc += w
-        rem_p = k_cnt - len(parts) - 1
-        if rem_p > 0 and (
-            acc >= (rem_w / (rem_p + 1)) * (0.85 if not parts else 1.0) or total - i - 1 == rem_p
-        ):
-            parts.append(list(items[start : i + 1]))
-            rem_w -= acc
-            start, acc = i + 1, 0.0
-    if start < total:
-        parts.append(list(items[start:]))
+        pw[i + 1] = pw[i] + w
+        psw[i + 1] = psw[i] + (4.0 * w if i > 1 and group_keys[i] != group_keys[i - 1] else 0.0)
+    inf = float("inf")
+    dp: list[list[tuple[float, int]]] = [[(inf, -1)] * (total + 1) for _ in range(k_cnt + 1)]
+    dp[0][0] = (0.0, 0)
+    for k in range(1, k_cnt + 1):
+        bias, prev = 1.30 if k == 1 else 1.0, dp[k - 1]
+        for end in range(k, total - (k_cnt - k) + 1):
+            pe, pse = pw[end], psw[end]
+            dp[k][end] = min(
+                (max(prev[s][0], (pe - pw[s] + 0.8 * weights[s] + pse - psw[s + 1]) * bias), s)
+                for s in range(k - 1, end)
+            )
+    parts, cur = list[list[T]](), total
+    for k in range(k_cnt, 0, -1):
+        start = dp[k][cur][1]
+        parts.append(list(items[start:cur]))
+        cur = start
+    parts.reverse()
     return [*parts, tail] if tail is not None else parts
+
+
+def _submit_order(n: int) -> list[int]:
+    return {1: [0], 2: [1, 0], 3: [2, 0, 1], 6: [5, 0, 4, 1, 2, 3]}.get(
+        n, [n - 1, 0, n - 2, *range(n - 3, 0, -1)]
+    )
+
+
+def _snapshot_group_keys(tasks: Sequence[_SnapTask]) -> list[str]:
+    by_repo: dict[str, list[tuple[int, str]]] = {}
+    for i, (prim, _, _, _) in enumerate(tasks):
+        if prim.kind == "git" and prim.commit_sha:
+            by_repo.setdefault(prim.path, []).append((i, prim.commit_sha))
+    if not by_repo:
+        return [prim.path for prim, _, _, _ in tasks]
+    with ThreadPoolExecutor(max_workers=min(4, len(by_repo))) as tpool:
+        futs = [
+            (its, tpool.submit(batch_tree_object_sizes, Path(rp), [s for _, s in its], "TextMap"))
+            for rp, its in by_repo.items()
+        ]
+        buckets = [0] * len(tasks)
+        for its, fut in futs:
+            for (i, _), sz in zip(its, fut.result(), strict=True):
+                buckets[i] = sz // 512
+    return [f"{prim.path}|{buckets[i]}" for i, (prim, _, _, _) in enumerate(tasks)]
+
+
+def _lpt_shards[T](items: Sequence[tuple[T, int]], shard_count: int) -> list[list[T]]:
+    count = max(1, min(shard_count, len(items)))
+    if count <= 1:
+        return [[x for x, _ in items]] if items else []
+    buckets: list[list[T]] = [[] for _ in range(count)]
+    loads = [0] * count
+    for _, (item, w) in sorted(enumerate(items), key=lambda p: (-p[1][1], p[0])):
+        idx = min(range(count), key=loads.__getitem__)
+        buckets[idx].append(item)
+        loads[idx] += max(1, w)
+    return [b for _, b in sorted(zip(loads, buckets, strict=True), key=lambda p: -p[0]) if b]
 
 
 def _stream_into_aggregator(
@@ -112,9 +167,11 @@ def _stream_into_aggregator(
 ) -> tuple[ta.TextAggregator, bool, list[str] | None, list[str] | None]:
     agg = ta.TextAggregator(locales=(locale,))
     caches: tuple[dict[str, str], dict[str, str], dict[str, str]] = ({}, {}, {})
-    tm_state, snaps = tx_ext.TextMapDeltaState(), dict[int, dict[str, str]]()
-    dump_codes = {c for c in dump_spec[1:] if c is not None} if dump_spec is not None else set()
-    base_d, rel_ck, beta_ck = False, None, None
+    tm_state, ext_sub = tx_ext.TextMapDeltaState(), tx_ext.extract_subtitle
+    base_d, rel_ck, beta_ck, ro_full = False, None, None, False
+    ro_ov: dict[str, str] | None = None
+    base_t: dict[str, str] | None = None
+    beta_t: set[str] | None = None
     norm = functools.partial(
         normalize_raw_textmap,
         locale=locale,
@@ -123,10 +180,11 @@ def _stream_into_aggregator(
         strict_realnames=True,
     )
 
-    def _dump_ov(base: Mapping[str, str], other: Mapping[str, str], ch: str) -> list[str]:
-        assert dump_spec is not None
-        ov = {k: v for k, v in other.items() if base.get(k) != v}
-        ov.update(dict.fromkeys(base.keys() - other.keys(), ""))
+    def _save_ov(ch: str, src: dict[str, str], *, full: bool = False) -> list[str]:
+        assert dump_spec is not None and base_t is not None
+        ov = {k: v for k, v in src.items() if base_t.get(k, "") != v}
+        if full:
+            ov.update(dict.fromkeys(base_t.keys() - src.keys(), ""))
         dump_msgpack(f"{dump_spec[0]}/delta_{ch}_{locale}.mp", ov)
         return list(ov)
 
@@ -135,30 +193,50 @@ def _stream_into_aggregator(
         is_delta, removed, changed = tx_ext.extract_textmap_delta(
             p_rd, locale, version_label=vl, state=tm_state
         )
+        if ro_ov is not None and not ro_full:
+            if is_delta:
+                for k in itertools.chain(removed, changed):
+                    if k not in ro_ov:
+                        ro_ov[k] = agg.active_textmap_get(locale, k)
+            else:
+                cur_m = agg.active_textmap_texts(locale)
+                cur_m.update(ro_ov)
+                ro_ov, ro_full = cur_m, True
+        if beta_t is not None:
+            if is_delta:
+                beta_t.update(removed, changed)
+            else:
+                beta_t = None
         rd_fn = (
             tx_ext.extract_readable_supplementary if is_supp else tx_ext.extract_readable_official
         )
         raw_rd = (
             rd_fn(rd_rd, locale, version_label=vl, blob_cache=caches[int(is_supp)]) if rd_rd else {}
         )
-        raw_sub = (
-            tx_ext.extract_subtitle(p_rd, locale, version_label=vl, blob_cache=caches[2])
-            if inc_sub
-            else {}
+        raw_sub = ext_sub(p_rd, locale, version_label=vl, blob_cache=caches[2]) if inc_sub else {}
+        agg.add_locale_snapshot_with_raw_textmap(
+            ver, seq_idx, bit_idx, locale, changed, norm, raw_rd, raw_sub, delta=(is_delta, removed)
         )
-        agg.add_snapshot(
-            ver, seq_idx, bit_idx, locale, changed, norm, raw_rd, raw_sub, (is_delta, removed)
-        )
-        if dump_spec is not None and (code := ver.code) in dump_codes:
+        if dump_spec is not None:
             d_dir, bcode, ro, bn = dump_spec
-            cur_t = snaps[code] = agg.active_textmap_texts(locale)
+            code = ver.code
+            if code == ro and ro != bcode:
+                ro_ov, ro_full = dict[str, str](), False
             if code == bcode:
-                dump_msgpack(f"{d_dir}/base_{locale}.mp", cur_t)
+                base_t = agg.active_textmap_texts(locale)
+                dump_msgpack(f"{d_dir}/base_{locale}.mp", base_t)
                 base_d = True
-                if ro in snaps and ro != code:
-                    rel_ck = _dump_ov(cur_t, snaps.pop(ro), "REL")
-            if code == bn and bcode in snaps:
-                beta_ck = _dump_ov(snaps[bcode], cur_t, "BETA")
+                if ro_ov is not None:
+                    rel_ck, ro_ov = _save_ov("REL", ro_ov, full=ro_full), None
+                beta_t = set() if bn is not None else None
+            if code == bn and base_t is not None:
+                beta_ck = _save_ov(
+                    "BETA",
+                    {k: agg.active_textmap_get(locale, k) for k in beta_t}
+                    if beta_t is not None
+                    else agg.active_textmap_texts(locale),
+                    full=beta_t is None,
+                )
     return agg, base_d, rel_ck, beta_ck
 
 
@@ -173,16 +251,8 @@ def _run_chunk_worker(
     with st.git_sessions() as sessions, _suspend_gc():
         open_r = st.open_reader_from_spec
         entries = (
-            (
-                bi,
-                ver,
-                si,
-                pr,
-                None if rs is None else pr if rs == ps else open_r(rs, sessions),
-                is_supp,
-                inc_sub,
-            )
-            for bi, ver, si, (ps, rs, is_supp, inc_sub) in items
+            (bi, ver, si, pr, pr if rs == ps else (open_r(rs, sessions) if rs else None), sup, sub)
+            for bi, ver, si, (ps, rs, sup, sub) in items
             for pr in (open_r(ps, sessions),)
         )
         agg, bd, rck, bck = _stream_into_aggregator(entries, locale, manual, subs, dump_spec)
@@ -201,46 +271,49 @@ def _run_excel_worker(
     spec: st.SnapshotReaderSpec, vh_p: str, sub: list[tuple[str, str]], out_p: str
 ) -> str:
     with st.git_sessions() as sessions, _suspend_gc():
-        data = tx_ex.extract_excel_snapshot_data(
-            st.open_reader_from_spec(spec, sessions),
-            (),
-            valid_text_hashes=set(load_msgpack(vh_p, list[int])),
-            eligible_subset=sub,
+        rd = st.open_reader_from_spec(spec, sessions)
+        vh = set(load_msgpack(vh_p, list[int]))
+        return dump_msgpack(
+            out_p,
+            tx_ex.extract_excel_snapshot_data(rd, (), valid_text_hashes=vh, eligible_subset=sub),
         )
-        return dump_msgpack(out_p, data)
 
 
 def _run_excel_joint_diff_task(td: str, jobs: list[_DiffJob], out_p: str) -> str:
     with st.git_sessions() as sessions, _suspend_gc():
-        btms = {loc: load_msgpack(f"{td}/base_{loc}.mp", dict[str, str]) for loc in LOCALES}
-        bvh = tx_ex.build_valid_hash_ints(btms["CHS"].keys() | btms["EN"].keys())
-        rows: list[bm.ExcelDiffRow] = []
+        if (base_entry := _diff_base_cache.get(td)) is None:
+            btms = {loc: load_msgpack(f"{td}/base_{loc}.mp", dict[str, str]) for loc in LOCALES}
+            bvh = {loc: tx_ex.build_valid_hash_ints(btms[loc]) for loc in LOCALES}
+            _diff_base_cache.clear()
+            base_entry = _diff_base_cache[td] = (btms, bvh)
+        btms, bvh = base_entry
+        rows, bhi = list[bm.ExcelDiffRow](), tx_ex.build_valid_hash_ints
         for ch, ospec, snap_p, subset in jobs:
-            ovs = {
-                loc: load_msgpack(f"{td}/delta_{ch}_{loc}.mp", dict[str, str]) for loc in LOCALES
-            }
-            ov_tms: dict[Locale, dict[str, str]] = {}
+            ovs = {lc: load_msgpack(f"{td}/delta_{ch}_{lc}.mp", dict[str, str]) for lc in LOCALES}
+            ov_tms, old_vh = dict[Locale, dict[str, str]](), set[int]()
             for loc in LOCALES:
-                d = dict(btms[loc]) if (ov := ovs[loc]) else btms[loc]
+                bm_l, ov = btms[loc], ovs[loc]
+                d = dict(bm_l) if ov else bm_l
+                rem, add = list[str](), list[str]()
                 for k, v in ov.items():
                     if v:
+                        if k not in bm_l:
+                            add.append(k)
                         d[k] = v
-                    else:
-                        d.pop(k, None)
+                    elif d.pop(k, None) is not None:
+                        rem.append(k)
                 ov_tms[loc] = d
+                old_vh |= bvh[loc] if ch == "BETA" else (bvh[loc] - bhi(rem)) | bhi(add)
             old_tms, new_tms = (btms, ov_tms) if ch == "BETA" else (ov_tms, btms)
+            snap_d = load_msgpack(snap_p, dict[str, tx_ex.ExcelSnapshotFileData], unlink=True)
             rows.extend(
                 tx_ex.build_excel_channel_diffs(
                     channel=ch,
                     old_reader=st.open_reader_from_spec(ospec, sessions),
                     old_textmaps=old_tms,
                     new_textmaps=new_tms,
-                    new_snapshot_data=load_msgpack(
-                        snap_p, dict[str, tx_ex.ExcelSnapshotFileData], unlink=True
-                    ),
-                    old_valid_text_hashes=bvh
-                    if ch == "BETA"
-                    else tx_ex.build_valid_hash_ints(ov_tms["CHS"].keys() | ov_tms["EN"].keys()),
+                    new_snapshot_data=snap_d,
+                    old_valid_text_hashes=old_vh,
                     changed_textmap_keys={loc: set(ovs[loc]) for loc in LOCALES},
                     filenames_subset=subset,
                 )
@@ -354,24 +427,36 @@ def run_text_pipeline(
         ttms.clear()
         return out
 
+    def _merge_ex(
+        re_: _ExcelMap, be_: _ExcelMap | None, fs: dict[str, int]
+    ) -> tuple[list[bm.ExcelFileRow], list[bm.ExcelRefRow], list[bm.ExcelFileContentRow]]:
+        return tx_ex.merge_excel_snapshot_data(
+            re_,
+            be_,
+            first_seen_codes=fs,
+            default_rel_code=lrel.version.code,
+            default_beta_code=lbeta.version.code if lbeta else 0,
+        )
+
     with contextlib.ExitStack() as stack:
         stack.enter_context(_suspend_gc())
-        all_futs: list[Future[_ChunkResult] | Future[str]] = []
+        pending: set[Future[_ChunkResult] | Future[str]] = set()
         diff_futs: list[Future[str]] = []
+        en_final_f: Future[str] | None = None
         launched: set[Channel] = set()
+        tm_ck: dict[tuple[int, Locale], set[str]] = {}
         try:
             if tasks_by_loc is None:
                 titles = _titles()
-                rel_ex = tx_ex.extract_excel_snapshot_data(
-                    lrel.primary_reader, (), valid_text_hashes=vhs["REL"]
-                )
-                beta_ex = (
+                rel_opt, beta_ex = (
                     tx_ex.extract_excel_snapshot_data(
-                        lbeta.primary_reader, (), valid_text_hashes=vhs["BETA"]
+                        s.primary_reader, (), valid_text_hashes=vhs[ch]
                     )
-                    if lbeta and "BETA" in vhs
+                    if s and ch in vhs
                     else None
+                    for ch, s in zip(CHANNELS, (lrel, lbeta), strict=True)
                 )
+                rel_ex = rel_opt or {}
                 first_seen = tx_ex.collect_excel_first_seen_codes(
                     [(s.version.code, s.primary_reader) for s in snaps]
                 )
@@ -398,19 +483,21 @@ def run_text_pipeline(
                     doc_id_offset=len(chs_d.distinct_texts),
                     capture_version_codes=cap_codes,
                 )
+                ex_files, ex_refs, ex_contents = _merge_ex(rel_ex, beta_ex, first_seen)
                 texts = [
                     "",
-                    *(d.text for d in chs_d.distinct_texts),
-                    *(d.text for d in en_d.distinct_texts),
+                    *(d.text for d in itertools.chain(chs_d.distinct_texts, en_d.distinct_texts)),
                 ]
             else:
                 td = stack.enter_context(
-                    tempfile.TemporaryDirectory(
-                        prefix="homodgcat_text_", ignore_cleanup_errors=True
-                    )
+                    tempfile.TemporaryDirectory(prefix="hdg_text_", ignore_cleanup_errors=True)
                 )
                 pool = executor or stack.enter_context(spawn_executor(workers))
-                n_loc = min(_MAX_CHUNKS_PER_LOCALE, max(1, (workers + 1) // 2))
+                n_loc = min(
+                    _MAX_CHUNKS_PER_LOCALE, max(1, (workers + (2 if workers >= 8 else 1)) // 2)
+                )
+                req_c = min(n_loc, max(1, len(snaps) // 2)) if n_loc > 1 else 1
+                gkeys = _snapshot_group_keys(tasks_by_loc["CHS"])
                 prev_code = timeline.previous_rel.version.code if timeline.previous_rel else None
                 tail_idx = (
                     next((i for i, s in enumerate(snaps) if s.version.code == prev_code), None)
@@ -419,79 +506,89 @@ def run_text_pipeline(
                 )
                 lrel_c, lbeta_c = lrel.version.code, lbeta.version.code if lbeta else None
                 dspec: _DumpSpec = (td, lrel_c, prev_code, lbeta_c)
-                chunk_meta: dict[Future[_ChunkResult], tuple[Locale, int]] = {}
-                en_n = 0
-                for loc in LOCALES:
-                    chunks = _partition_chunks(
+                chunks_by_loc = {
+                    loc: _partition_weighted(
                         [
                             (i, s.version, s.seq_idx, t)
                             for i, (s, t) in enumerate(zip(snaps, tasks_by_loc[loc], strict=True))
                         ],
-                        min(n_loc, max(1, len(snaps) // 2)) if n_loc > 1 else 1,
+                        req_c,
+                        gkeys,
                         tail_idx,
                     )
-                    en_n = n_c = len(chunks)
-                    order = (
-                        [n_c - 1, 0, *range(n_c - 2, 0, -1)]
-                        if n_c >= 3
-                        else list(range(n_c - 1, -1, -1))
-                    )
-                    for idx in order:
+                    for loc in LOCALES
+                }
+                n_c = len(chunks_by_loc["CHS"])
+                chunk_meta: dict[Future[_ChunkResult], tuple[Locale, int]] = {}
+                for idx in _submit_order(n_c):
+                    for loc in LOCALES:
+                        chunk = chunks_by_loc[loc][idx]
+                        has_lr = lrel.has_textmap and any(v.code == lrel_c for _, v, _, _ in chunk)
                         fut = pool.submit(
                             _run_chunk_worker,
-                            chunks[idx],
+                            chunk,
                             loc,
                             manual[loc],
                             substitutions,
                             f"{td}/{loc}_{idx}.mp",
-                            dspec
-                            if lrel.has_textmap
-                            and any(v.code == lrel_c for _, v, _, _ in chunks[idx])
-                            else None,
+                            dspec if has_lr else None,
                         )
                         chunk_meta[fut] = (loc, idx)
-                        all_futs.append(fut)
+                        pending.add(fut)
 
-                ex_meta: dict[Future[str], Channel] = {}
+                str_meta: dict[Future[str], str] = {}
                 ex_rem: dict[Channel, int] = {"REL": 0, "BETA": 0}
+                ex_queue: list[_ExJob] = []
+                n_ex_sh = min(4, max(2, (workers - 2) // 2))
                 for ch, snap in zip(CHANNELS, (lrel, lbeta), strict=True):
                     if not (snap and vhs.get(ch)):
                         continue
                     spec = st.reader_to_spec(snap.primary_reader, _EXCEL_PATHS)
-                    eligs = tx_ex.list_eligible_excel_files(
-                        st.narrow_reader(snap.primary_reader, _EXCEL_PATHS)
-                    )
-                    if spec is None or not eligs:
+                    nr = st.narrow_reader(snap.primary_reader, _EXCEL_PATHS)
+                    if spec is None or not (
+                        eligs := tx_ex.list_eligible_excel_files_with_sizes(nr)
+                    ):
                         continue
                     vh_p = dump_msgpack(f"{td}/vh_{ch}.mp", list(vhs[ch]))
-                    for i in range(3):
-                        if sub := eligs[i::3]:
-                            ef = pool.submit(
-                                _run_excel_worker, spec, vh_p, sub, f"{td}/ex_{ch}_{i}.mp"
-                            )
-                            ex_meta[ef], ex_rem[ch] = ch, ex_rem[ch] + 1
-                            all_futs.append(ef)
+                    shards = _lpt_shards([((p, n), sz) for p, n, sz in eligs], n_ex_sh)
+                    ex_rem[ch] = len(shards)
+                    for i, sub in enumerate(shards):
+                        ex_queue.append((ch, spec, vh_p, sub, f"{td}/ex_{ch}_{i}.mp"))
 
                 titles = _titles()
                 first_seen = tx_ex.collect_excel_first_seen_codes(
-                    [(s.version.code, s.primary_reader) for s in snaps]
+                    [
+                        (s.version.code, st.narrow_reader(s.primary_reader, _EXCEL_PATHS))
+                        for s in snaps
+                    ]
                 )
-                rel_ex: _ExcelMap = {}
-                beta_ex: _ExcelMap | None = {} if lbeta is not None else None
+                rel_ex = {}
+                beta_ex = {} if lbeta is not None else None
                 chs_agg = ta.ChunkMerger(locale="CHS", capture_version_codes=cap_codes)
-                chs_ready: dict[int, str] = {}
-                en_ready: dict[int, str] = {}
+                chs_ready, en_ready = dict[int, str](), dict[int, str]()
                 en_vers: dict[int, list[bm.VersionRow]] = {}
-                chs_next, en_mid = 0, en_n - 2 if en_n >= 4 else 0
-                en_pre_f: Future[str] | None = None
-                en_pre_p: str | None = None
-                en_final_f: Future[str] | None = None
-                base_ready = set[Locale]()
+                chs_next, chs_tail = 0, [n_c - 2, n_c - 1] if n_c >= 5 else []
+                chs_tail_sub, chs_tail_idx = False, None
+                sub_groups = {6: [[0, 1, 2], [4, 5]], 5: [[0, 1], [3, 4]]}.get(
+                    n_c, [list(range(n_c - 2))] if n_c >= 4 else []
+                )
+                rem_en = set(range(n_c)) - {j for g in sub_groups for j in g}
+                sub_futs, sub_done, base_ready = set[int](), dict[int, str](), set[Locale]()
                 delta_ck: dict[Channel, dict[Locale, set[str]]] = {"REL": {}, "BETA": {}}
-                pending: set[Future[_ChunkResult] | Future[str]] = {*chunk_meta, *ex_meta}
+                diff_shards = min(6, max(1, workers - 2))
 
-                def _try_early_diffs() -> None:
-                    if len(base_ready) < 2:
+                def _dispatch_excel() -> None:
+                    while ex_queue and (
+                        not pending or len(pending) + int(en_final_f is not None) < workers
+                    ):
+                        ch, spec, vh_p, sub, out_p = ex_queue.pop(0)
+                        str_meta[ef := pool.submit(_run_excel_worker, spec, vh_p, sub, out_p)] = (
+                            f"EX_{ch}"
+                        )
+                        pending.add(ef)
+
+                def _try_diffs() -> None:
+                    if len(base_ready) < 2 or ex_rem["REL"] + ex_rem["BETA"] > 0:
                         return
                     pby: dict[Channel, tuple[st.SnapshotReaderSpec, _ExcelMap, set[str]]] = {}
                     weighted: list[tuple[tuple[Channel, str], int]] = []
@@ -499,12 +596,7 @@ def run_text_pipeline(
                         ("REL", timeline.previous_rel, rel_ex),
                         ("BETA", lrel, beta_ex),
                     ):
-                        if (
-                            ch in launched
-                            or ex_rem[ch] > 0
-                            or len(delta_ck[ch]) < 2
-                            or not (old_s and sd is not None)
-                        ):
+                        if ch in launched or len(delta_ck[ch]) < 2 or not old_s or sd is None:
                             continue
                         old_rd = st.narrow_reader(old_s.primary_reader, _EXCEL_PATHS)
                         cands = tx_ex.plan_excel_channel_diff_filenames(
@@ -514,58 +606,62 @@ def run_text_pipeline(
                         )
                         if not cands:
                             launched.add(ch)
-                        elif (
-                            len(cands) >= 8
-                            and (ospec := st.reader_to_spec(old_rd, _EXCEL_PATHS)) is not None
-                        ):
+                        elif len(cands) >= 8 and (ospec := st.reader_to_spec(old_rd, _EXCEL_PATHS)):
                             launched.add(ch)
                             pby[ch] = (ospec, sd, delta_ck[ch]["CHS"] | delta_ck[ch]["EN"])
                             weighted.extend(((ch, n), sd[n].byte_size) for n in cands)
                     if not pby:
                         return
                     tag = "_".join(pby)
-                    ws = [pair for pair, _ in sorted(weighted, key=lambda p: -p[1])]
-                    cnt = max(1, min(8, max(1, workers - 1), len(ws)))
-                    for si in range(cnt):
+                    for si, pair_sub in enumerate(_lpt_shards(weighted, diff_shards)):
                         by_ch: dict[Channel, list[str]] = {}
-                        for ch, n in ws[si::cnt]:
+                        for ch, n in pair_sub:
                             by_ch.setdefault(ch, []).append(n)
-                        jobs: list[_DiffJob] = [
-                            (
-                                ch,
-                                ospec,
-                                dump_msgpack(
-                                    f"{td}/snap_{tag}_{ch}_{si}.mp",
-                                    {
-                                        n: msgspec.structs.replace(
-                                            sd[n],
-                                            ref_positions=dict.fromkeys(
-                                                sd[n].ref_positions.keys() & uc, (1, 1)
-                                            ),
-                                        )
-                                        for n in sub
-                                    },
-                                ),
-                                sub,
+                        jobs, fk = list[_DiffJob](), dict.fromkeys
+                        for ch, sub in by_ch.items():
+                            ospec, sd, uc = pby[ch]
+                            trimmed = {
+                                n: msgspec.structs.replace(
+                                    e, ref_positions=fk(e.ref_positions.keys() & uc, (1, 1))
+                                )
+                                for n in sub
+                                for e in (sd[n],)
+                            }
+                            sp = dump_msgpack(f"{td}/snap_{tag}_{ch}_{si}.mp", trimmed)
+                            jobs.append((ch, ospec, sp, sub))
+                        diff_futs.append(
+                            pool.submit(
+                                _run_excel_joint_diff_task, td, jobs, f"{td}/out_{tag}_{si}.mp"
                             )
-                            for ch, sub in by_ch.items()
-                            for ospec, sd, uc in (pby[ch],)
-                        ]
-                        f = pool.submit(
-                            _run_excel_joint_diff_task, td, jobs, f"{td}/out_{tag}_{si}.mp"
                         )
-                        diff_futs.append(f)
-                        all_futs.append(f)
 
                 def _drain_chs() -> None:
                     nonlocal chs_next
                     chs_agg.merge_chunk(
                         load_msgpack(chs_ready.pop(chs_next), ta.ChunkAggregationData, unlink=True)
                     )
-                    chs_next += 1
+                    chs_next += len(chs_tail) if chs_next == chs_tail_idx else 1
 
+                def _wait_en() -> bool:
+                    return (
+                        en_final_f is None
+                        and n_c > 1
+                        and len(sub_futs) == len(sub_groups)
+                        and sum(
+                            (f in chunk_meta and chunk_meta[f][0] == "EN")
+                            or (f in str_meta and str_meta[f].isdigit())
+                            for f in pending
+                        )
+                        <= 2
+                    )
+
+                def _submit_merge(paths: list[str], loc: Locale, fname: str, tag: str) -> None:
+                    str_meta[f := pool.submit(_run_merge_worker, paths, loc, f"{td}/{fname}")] = tag
+                    pending.add(f)
+
+                _dispatch_excel()
                 while pending:
-                    t_out = 0.0 if chs_next in chs_ready else None
+                    t_out = 0.0 if (chs_next in chs_ready and not _wait_en()) else None
                     for fut in wait(pending, timeout=t_out, return_when=FIRST_COMPLETED).done:
                         pending.discard(fut)
                         if fut in chunk_meta:
@@ -581,80 +677,86 @@ def run_text_pipeline(
                                 chs_ready[idx] = op
                             else:
                                 en_ready[idx], en_vers[idx] = op, cvers
-                        elif en_pre_f is not None and fut is en_pre_f:
-                            en_pre_p = en_pre_f.result()
                         else:
-                            ch = ex_meta[fut]
-                            ex_rem[ch] -= 1
-                            part = load_msgpack(
-                                fut.result(), dict[str, tx_ex.ExcelSnapshotFileData], unlink=True
+                            tag, op = str_meta[fut], fut.result()
+                            if tag.startswith("EX_"):
+                                ch: Channel = "REL" if tag == "EX_REL" else "BETA"
+                                ex_rem[ch] -= 1
+                                if (dst := rel_ex if ch == "REL" else beta_ex) is not None:
+                                    dst.update(
+                                        load_msgpack(
+                                            op, dict[str, tx_ex.ExcelSnapshotFileData], unlink=True
+                                        )
+                                    )
+                            elif tag == "CHS_TAIL":
+                                chs_tail_idx = chs_tail[0]
+                                chs_ready[chs_tail_idx] = op
+                            else:
+                                sub_done[int(tag)] = op
+                    if (
+                        chs_tail
+                        and not chs_tail_sub
+                        and chs_next < chs_tail[0]
+                        and all(i in chs_ready for i in chs_tail)
+                    ):
+                        _submit_merge(
+                            [chs_ready.pop(i) for i in chs_tail], "CHS", "chs_tail.mp", "CHS_TAIL"
+                        )
+                        chs_tail_sub = True
+                    for gi, grp in enumerate(sub_groups):
+                        if gi not in sub_futs and all(i in en_ready for i in grp):
+                            _submit_merge([en_ready[i] for i in grp], "EN", f"en_g{gi}.mp", str(gi))
+                            sub_futs.add(gi)
+                    if (
+                        n_c > 1
+                        and en_final_f is None
+                        and len(sub_done) == len(sub_groups)
+                        and rem_en <= en_ready.keys()
+                    ):
+                        ordered = sorted(
+                            (
+                                *((grp[0], sub_done[gi]) for gi, grp in enumerate(sub_groups)),
+                                *((i, en_ready[i]) for i in rem_en),
                             )
-                            if (dst := rel_ex if ch == "REL" else beta_ex) is not None:
-                                dst.update(part)
-                    if en_n > 1 and en_final_f is None:
-                        if len(en_ready) == en_n and (en_pre_f is None or en_pre_p is not None):
-                            en_paths = (
-                                [en_pre_p, *(en_ready[i] for i in range(en_mid, en_n))]
-                                if en_pre_p is not None
-                                else [en_ready[i] for i in range(en_n)]
-                            )
-                            en_final_f = pool.submit(
-                                _run_merge_worker, en_paths, "EN", f"{td}/en_all.mp"
-                            )
-                            all_futs.append(en_final_f)
-                        elif (
-                            en_mid
-                            and en_pre_f is None
-                            and all(i in en_ready for i in range(en_mid))
-                        ):
-                            en_pre_f = pool.submit(
-                                _run_merge_worker,
-                                [en_ready[i] for i in range(en_mid)],
-                                "EN",
-                                f"{td}/en_pre.mp",
-                            )
-                            pending.add(en_pre_f)
-                            all_futs.append(en_pre_f)
-                    _try_early_diffs()
-                    if chs_next in chs_ready:
+                        )
+                        en_final_f = pool.submit(
+                            _run_merge_worker, [p for _, p in ordered], "EN", f"{td}/en_all.mp"
+                        )
+                    _dispatch_excel()
+                    if en_final_f is not None or len(pending) < workers:
+                        _try_diffs()
+                    if chs_next in chs_ready and not _wait_en():
                         _drain_chs()
+                _try_diffs()
                 while chs_next in chs_ready:
                     _drain_chs()
                 mvers = _merge_versions(
-                    chs_agg.version_presence(), [v for i in range(en_n) for v in en_vers[i]]
+                    chs_agg.version_presence(), [v for i in range(n_c) for v in en_vers[i]]
                 )
-                chs_d = chs_agg.finalize(merged_versions=mvers, doc_id_offset=0)
-                texts = ["", *(dt.text for dt in chs_d.distinct_texts)]
+                chs_d = chs_agg.finalize(merged_versions=mvers, textmap_changed_out=tm_ck)
+                ex_files, ex_refs, ex_contents = _merge_ex(rel_ex, beta_ex, first_seen)
                 en_merged = load_msgpack(
                     en_final_f.result() if en_final_f is not None else en_ready[0],
                     ta.ChunkAggregationData,
                     unlink=True,
                 )
-                texts.extend(en_merged.distinct_texts)
+                texts = ["", *(dt.text for dt in chs_d.distinct_texts), *en_merged.distinct_texts]
                 en_d = ta.finalize_from_chunk(
                     en_merged,
                     merged_versions=mvers,
                     doc_id_offset=len(chs_d.distinct_texts),
                     capture_version_codes=cap_codes,
+                    textmap_changed_out=tm_ck,
                 )
 
             lr, pr, lb = chs_d.latest_rel_code, chs_d.previous_rel_code, chs_d.latest_beta_code
-            ex_files, ex_refs, ex_contents = tx_ex.merge_excel_snapshot_data(
-                rel_ex,
-                beta_ex,
-                first_seen_codes=first_seen,
-                default_rel_code=lr or 0,
-                default_beta_code=lb or 0,
-            )
-            distinct_texts = chs_d.distinct_texts
+            distinct_texts, text_records = chs_d.distinct_texts, chs_d.text_records
             distinct_texts.extend(en_d.distinct_texts)
-            text_records = chs_d.text_records
             text_records.extend(en_d.text_records)
             captured = dict(chs_d.captured_snapshots)
             for vc, pm in en_d.captured_snapshots.items():
                 captured.setdefault(vc, {}).update(pm)
             diffs_by_ch: dict[Channel, list[bm.ExcelDiffRow]] = {"REL": [], "BETA": []}
-            n_txt = len(texts)
             for ch, os_, ns_, oc, nc, sd in (
                 ("REL", timeline.previous_rel, lrel, pr, lr, rel_ex),
                 ("BETA", lrel, lbeta, lr, lb, beta_ex),
@@ -666,7 +768,6 @@ def run_text_pipeline(
                         loc: {
                             k: texts[d]
                             for k, d in captured.get(code, {}).get((loc, "TextMap"), {}).items()
-                            if 1 <= d < n_txt
                         }
                         for loc in LOCALES
                     }
@@ -688,6 +789,7 @@ def run_text_pipeline(
                 latest_beta_code=lb,
                 previous_beta_base_code=chs_d.previous_beta_base_code,
                 distinct_text_by_doc_id=texts,
+                textmap_changed_keys=tm_ck or None,
             )
             texts.clear()
             for fut in diff_futs:
@@ -699,16 +801,14 @@ def run_text_pipeline(
                 for r in sorted(diffs_by_ch[ch], key=lambda r: (r.filename, r.locale != "CHS"))
             ]
         except BaseException:
-            for fut in all_futs:
+            for fut in (*pending, *diff_futs, *((en_final_f,) if en_final_f else ())):
                 fut.cancel()
             raise
 
     def _tm_docs(code: int | None) -> dict[Locale, dict[str, int]] | None:
-        return (
-            {loc: captured[code].get((loc, "TextMap"), {}) for loc in LOCALES}
-            if code is not None and code in captured
-            else None
-        )
+        if code is None or code not in captured:
+            return None
+        return {loc: captured[code].get((loc, "TextMap"), {}) for loc in LOCALES}
 
     def _sub(
         code: int | None, cs: dict[Locale, dict[str, int]], es: dict[Locale, dict[str, int]]
