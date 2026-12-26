@@ -19,96 +19,32 @@ export interface HighlightSlice {
   readonly clipRight?: boolean;
 }
 
-interface PlainRun {
-  readonly kind: "text";
-  readonly slices: readonly HighlightSlice[];
-}
-
-interface RubyRun {
-  readonly kind: "ruby";
-  readonly anchorMode: "single" | "boundary";
-  readonly rubyText: string;
-  readonly prefixSlices: readonly HighlightSlice[];
-  readonly baseSlices: readonly HighlightSlice[];
-  readonly suffixSlices: readonly HighlightSlice[];
-  readonly rubySlices: readonly HighlightSlice[];
-}
-
-type AnnotatedRun = PlainRun | RubyRun;
-
-export interface ExcerptWindow {
-  readonly mode: "full" | "lines" | "chars";
-  readonly isCollapsible: boolean;
-  readonly fullLineCount: number;
-  readonly fullCharCount: number;
-  readonly startLine: number;
-  readonly endLine: number;
-  readonly clippedBefore: number;
-  readonly clippedAfter: number;
-  readonly excerptText: string;
-  readonly excerptRubies: readonly RubyAnnotation[];
-  readonly excerptHighlights: readonly HighlightSpan[];
-  readonly excerptRubyHighlights: readonly RubyHighlight[];
-}
-
-interface AnnotatedDiffEqualBlock {
-  readonly kind: "equal";
+interface AnnotatedTextPayload {
   readonly text: string;
   readonly rubies: readonly RubyAnnotation[];
   readonly highlights: readonly HighlightSpan[];
   readonly rubyHighlights: readonly RubyHighlight[];
-}
-
-interface AnnotatedDiffInsertBlock {
-  readonly kind: "insert";
-  readonly text: string;
-  readonly rubies: readonly RubyAnnotation[];
-  readonly highlights: readonly HighlightSpan[];
-  readonly rubyHighlights: readonly RubyHighlight[];
-}
-
-interface AnnotatedDiffDeleteBlock {
-  readonly kind: "delete";
-  readonly text: string;
-  readonly highlights: readonly HighlightSpan[];
 }
 
 type AnnotatedReplaceSegment =
+  | { readonly op: "delete"; readonly text: string; readonly highlights: readonly HighlightSpan[] }
+  | (AnnotatedTextPayload & { readonly op: "equal" | "insert" });
+
+export type AnnotatedDiffBlock =
+  | (AnnotatedTextPayload & { readonly kind: "equal" })
+  | (AnnotatedTextPayload & { readonly kind: "insert" })
   | {
-      readonly op: "delete";
+      readonly kind: "delete";
       readonly text: string;
       readonly highlights: readonly HighlightSpan[];
     }
-  | {
-      readonly op: "equal" | "insert";
-      readonly text: string;
-      readonly rubies: readonly RubyAnnotation[];
-      readonly highlights: readonly HighlightSpan[];
-      readonly rubyHighlights: readonly RubyHighlight[];
-    };
-
-interface AnnotatedDiffReplaceBlock {
-  readonly kind: "replace";
-  readonly segments: readonly AnnotatedReplaceSegment[];
-}
-
-export type AnnotatedDiffBlock =
-  | AnnotatedDiffEqualBlock
-  | AnnotatedDiffInsertBlock
-  | AnnotatedDiffDeleteBlock
-  | AnnotatedDiffReplaceBlock;
+  | { readonly kind: "replace"; readonly segments: readonly AnnotatedReplaceSegment[] };
 
 type AnyDiffBlock = DiffBlock | AnnotatedDiffBlock;
 
 export type RubyChangeEntry =
-  | {
-      readonly kind: "added";
-      readonly text: string;
-    }
-  | {
-      readonly kind: "deleted";
-      readonly text: string;
-    }
+  | { readonly kind: "added"; readonly text: string }
+  | { readonly kind: "deleted"; readonly text: string }
   | {
       readonly kind: "modified";
       readonly oldTexts: readonly string[];
@@ -123,55 +59,6 @@ export type RubyChangeEntry =
       readonly newOffset: number;
     };
 
-interface BuildRubyChangesOptions {
-  readonly oldText?: string;
-  readonly newText?: string;
-  readonly baseTextChanged?: boolean;
-}
-
-interface PrimaryDiffAnnotationOptions {
-  readonly text?: string;
-  readonly rubies?: readonly RubyAnnotation[];
-  readonly highlights?: readonly HighlightSpan[];
-  readonly rubyHighlights?: readonly RubyHighlight[];
-  readonly oldHighlights?: readonly HighlightSpan[];
-  readonly secondaryOldHighlights?: readonly HighlightSpan[];
-}
-
-interface DiffDisplayBlock<T extends AnyDiffBlock = DiffBlock> {
-  readonly kind: "block";
-  readonly index: number;
-  readonly block: T;
-}
-
-interface DiffCollapsedChunk<T extends AnyDiffBlock = DiffBlock> {
-  readonly kind: "collapsed";
-  readonly id: string;
-  readonly startIndex: number;
-  readonly count: number;
-  readonly blocks: readonly Extract<T, { readonly kind: "equal" }>[];
-}
-
-type DiffDisplayEntry<T extends AnyDiffBlock = DiffBlock> =
-  | DiffDisplayBlock<T>
-  | DiffCollapsedChunk<T>;
-
-interface BilingualRow {
-  readonly index: number;
-  readonly primaryText: string;
-  readonly primaryRubies: readonly RubyAnnotation[];
-  readonly primaryHighlights: readonly HighlightSpan[];
-  readonly primaryRubyHighlights: readonly RubyHighlight[];
-  readonly secondaryText: string;
-  readonly secondaryRubies: readonly RubyAnnotation[];
-}
-
-interface BilingualAlignment {
-  readonly aligned: boolean;
-  readonly separator: "\n" | "\n\n" | null;
-  readonly rows: readonly BilingualRow[];
-}
-
 type BilingualDiffCell =
   | {
       readonly kind: "diff";
@@ -179,62 +66,15 @@ type BilingualDiffCell =
       readonly changed: boolean;
       readonly isBlank: boolean;
     }
-  | {
+  | (AnnotatedTextPayload & {
       readonly kind: "plain";
-      readonly text: string;
-      readonly rubies: readonly RubyAnnotation[];
-      readonly highlights: readonly HighlightSpan[];
-      readonly rubyHighlights: readonly RubyHighlight[];
       readonly changed: false;
       readonly isBlank: boolean;
-    };
+    });
 
-export interface BilingualDiffRow {
-  readonly index: number;
-  readonly primary: BilingualDiffCell;
-  readonly secondary: BilingualDiffCell;
-  readonly changed: boolean;
-  readonly isBlank: boolean;
-}
-
-interface BilingualDiffAlignment {
-  readonly aligned: boolean;
-  readonly rows: readonly BilingualDiffRow[];
-}
-
-interface BilingualDiffDisplayRow {
-  readonly kind: "row";
-  readonly row: BilingualDiffRow;
-}
-
-interface BilingualDiffCollapsedChunk {
-  readonly kind: "collapsed";
-  readonly id: string;
-  readonly startIndex: number;
-  readonly count: number;
-  readonly rows: readonly BilingualDiffRow[];
-}
-
-type BilingualDiffDisplayEntry = BilingualDiffDisplayRow | BilingualDiffCollapsedChunk;
-
-interface SharedSecondarySummary {
-  readonly shared: SecondaryText | null;
-  readonly differingByKey: ReadonlyMap<string, SecondaryText>;
-}
-
-interface SpeakerSignalsInput {
-  readonly speaker_name?: string | null;
-  readonly override_speaker_name?: string | null;
-  readonly title_speaker_name?: string | null;
-}
-
-export interface FormattedSpeakerSignals {
-  readonly rolePrefix: string | null;
-  readonly displayName: string;
-  readonly title: string | null;
-  readonly primary: string | null;
-  readonly override: string | null;
-}
+export type ExcerptWindow = ReturnType<typeof buildExcerptWindow>;
+export type BilingualDiffRow = ReturnType<typeof buildBilingualDiffAlignment>["rows"][number];
+export type FormattedSpeakerSignals = NonNullable<ReturnType<typeof formatDialogueSpeaker>>;
 
 const INNER_QUOTE_PAIRS: readonly (readonly [string, string])[] = [
   ["『", "』"],
@@ -244,35 +84,17 @@ const INNER_QUOTE_PAIRS: readonly (readonly [string, string])[] = [
   ["“", "”"],
   ['"', '"'],
 ];
-
 const ASCII_WORD_RE = /^[A-Za-z0-9'\u2019-]$/;
 const CJK_STOP_RE = /^[\s，。！？、；：（）()【】[\]「」『』《》〈〉""''…—,.!?;:\n\r]$/;
-const QUOTE_SENTENCE_STOP_RE = /[，。！？、；：…,.!?;:\n\r]/;
-const WHITESPACE_CHAR_RE = /^\s$/;
+const QUOTE_STOP_RE = /[，。！？、；：…,.!?;:\n\r]/;
+const EMPTY_ANNOTATIONS = { rubies: [], highlights: [], rubyHighlights: [] } as const;
 
-const MAX_INLINE_CHARS = 600;
-const MAX_INLINE_LINES = 8;
-
-function normalizeSpans(spans: readonly HighlightSpan[], length: number): HighlightSpan[] {
-  const clamped = spans
-    .map((span) => ({
-      start: Math.max(0, Math.min(length, span.start)),
-      end: Math.max(0, Math.min(length, span.end)),
-    }))
-    .filter((span) => span.end > span.start)
-    .toSorted((a, b) => a.start - b.start || a.end - b.end);
-
-  const merged: HighlightSpan[] = [];
-  for (const span of clamped) {
-    const prev = merged.at(-1);
-    if (prev && span.start <= prev.end) {
-      prev.end = Math.max(prev.end, span.end);
-    } else {
-      merged.push({ start: span.start, end: span.end });
-    }
-  }
-  return merged;
-}
+const isAscii = (ch: string | undefined): boolean => ch !== undefined && ASCII_WORD_RE.test(ch);
+const isCjkWord = (ch: string | undefined): boolean => !CJK_STOP_RE.test(ch ?? "");
+const sortIndexedRubies = (rubies: readonly RubyAnnotation[]) =>
+  rubies
+    .map((ruby, index) => ({ ruby, index }))
+    .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index);
 
 function sliceCodepoints(
   chars: readonly string[],
@@ -280,183 +102,138 @@ function sliceCodepoints(
   end: number,
   highlights: readonly HighlightSpan[],
 ): HighlightSlice[] {
-  const merged = normalizeSpans(highlights, chars.length);
+  const merged: HighlightSpan[] = [];
+  for (const s of highlights
+    .map((h) => ({
+      start: Math.max(0, Math.min(chars.length, h.start)),
+      end: Math.max(0, Math.min(chars.length, h.end)),
+    }))
+    .filter((h) => h.end > h.start)
+    .toSorted((a, b) => a.start - b.start || a.end - b.end)) {
+    const prev = merged.at(-1);
+    if (prev && s.start <= prev.end) prev.end = Math.max(prev.end, s.end);
+    else merged.push({ ...s });
+  }
   const slices: HighlightSlice[] = [];
   let cursor = start;
-
   for (const span of merged) {
     if (span.end <= start) continue;
     if (span.start >= end) break;
-    const hlStart = Math.max(start, span.start);
-    const hlEnd = Math.min(end, span.end);
-    if (hlStart > cursor) {
-      slices.push({ text: chars.slice(cursor, hlStart).join(""), highlighted: false });
-    }
-    if (hlEnd > hlStart) {
+    const [hlS, hlE] = [Math.max(start, span.start), Math.min(end, span.end)];
+    if (hlS > cursor) slices.push({ text: chars.slice(cursor, hlS).join(""), highlighted: false });
+    if (hlE > hlS) {
       slices.push({
-        text: chars.slice(hlStart, hlEnd).join(""),
+        text: chars.slice(hlS, hlE).join(""),
         highlighted: true,
-        ...(hlStart > span.start ? { clipLeft: true } : {}),
-        ...(hlEnd < span.end ? { clipRight: true } : {}),
+        ...(hlS > span.start ? { clipLeft: true } : {}),
+        ...(hlE < span.end ? { clipRight: true } : {}),
       });
     }
-    cursor = hlEnd;
+    cursor = hlE;
   }
-
-  if (cursor < end) {
-    slices.push({ text: chars.slice(cursor, end).join(""), highlighted: false });
-  }
+  if (cursor < end) slices.push({ text: chars.slice(cursor, end).join(""), highlighted: false });
   return slices;
+}
+
+function projectHighlightSpans(
+  startOffset: number,
+  endOffset: number,
+  highlights: readonly HighlightSpan[],
+): HighlightSpan[] {
+  if (!highlights.length || endOffset <= startOffset) return [];
+  const len = endOffset - startOffset;
+  return highlights.flatMap((s) =>
+    s.end <= startOffset || s.start >= endOffset
+      ? []
+      : [{ start: Math.max(0, s.start - startOffset), end: Math.min(len, s.end - startOffset) }],
+  );
 }
 
 function findTightQuoteRange(
   chars: readonly string[],
   offset: number,
 ): readonly [number, number] | null {
-  const maxInner = 12;
   for (const [open, close] of INNER_QUOTE_PAIRS) {
     if (open === close) {
-      let lineStart = offset;
-      while (lineStart > 0 && chars[lineStart - 1] !== "\n") {
-        lineStart -= 1;
-      }
-      let quotesBefore = 0;
-      for (let k = lineStart; k < offset; k += 1) {
-        if (chars[k] === open) {
-          quotesBefore += 1;
-        }
-      }
-      if (quotesBefore % 2 === 0 && chars[offset] !== open) {
-        continue;
-      }
+      let ls = offset;
+      while (ls > 0 && chars[ls - 1] !== "\n") ls -= 1;
+      let count = 0;
+      for (let k = ls; k < offset; k += 1) if (chars[k] === open) count += 1;
+      if (count % 2 === 0 && chars[offset] !== open) continue;
     }
-    let left = -1;
-    const minLeft = Math.max(0, offset - maxInner);
-    for (let i = Math.min(offset, chars.length - 1); i >= minLeft; i -= 1) {
-      if (chars[i] === "\n") break;
+    let [left, right] = [-1, -1];
+    for (let i = Math.min(offset, chars.length - 1); i >= Math.max(0, offset - 12); i -= 1) {
+      if (chars[i] === "\n" || (i < offset && chars[i] === close && open !== close)) break;
       if (chars[i] === open) {
         left = i;
         break;
       }
-      if (i < offset && chars[i] === close && open !== close) {
-        break;
-      }
     }
     if (left === -1) continue;
-    let right = -1;
-    const maxRight = Math.min(chars.length - 1, left + maxInner + 1);
-    for (let j = Math.max(offset, left + 1); j <= maxRight; j += 1) {
-      if (chars[j] === "\n") break;
+    for (let j = Math.max(offset, left + 1); j <= Math.min(chars.length - 1, left + 13); j += 1) {
+      if (chars[j] === "\n" || (chars[j] === open && open !== close)) break;
       if (chars[j] === close) {
         right = j;
         break;
       }
-      if (chars[j] === open && open !== close) {
-        break;
-      }
     }
-    if (right > left + 1 && offset > left && offset <= right) {
-      const inner = chars.slice(left + 1, right).join("");
-      if (!QUOTE_SENTENCE_STOP_RE.test(inner)) {
-        return [left + 1, right];
-      }
+    if (
+      right > left + 1 &&
+      offset > left &&
+      offset <= right &&
+      !QUOTE_STOP_RE.test(chars.slice(left + 1, right).join(""))
+    ) {
+      return [left + 1, right];
     }
   }
   return null;
 }
 
-function isAsciiWordChar(ch: string | undefined): boolean {
-  return ch !== undefined && ASCII_WORD_RE.test(ch);
+function expandAscii(chars: readonly string[], start: number, end: number, lo: number, hi: number) {
+  while (start > lo && isAscii(chars[start - 1])) start -= 1;
+  while (end < hi && isAscii(chars[end])) end += 1;
+  return [start, end] as const;
 }
 
-function trimRubyTextAndHighlights(
-  text: string,
-  spans: readonly HighlightSpan[],
-): { readonly text: string; readonly slices: readonly HighlightSlice[] } | null {
-  const chars = Array.from(text);
-  let trimStart = 0;
-  while (trimStart < chars.length && WHITESPACE_CHAR_RE.test(chars[trimStart] ?? "")) {
-    trimStart += 1;
-  }
-  let trimEnd = chars.length;
-  while (trimEnd > trimStart && WHITESPACE_CHAR_RE.test(chars[trimEnd - 1] ?? "")) {
-    trimEnd -= 1;
-  }
-  if (trimStart >= trimEnd) {
-    return null;
-  }
-  const trimmedChars = chars.slice(trimStart, trimEnd);
-  const shiftedSpans: HighlightSpan[] = [];
-  for (const span of spans) {
-    const start = Math.max(0, span.start - trimStart);
-    const end = Math.min(trimmedChars.length, span.end - trimStart);
-    if (end > start) {
-      shiftedSpans.push({ start, end });
-    }
-  }
-  return {
-    text: trimmedChars.join(""),
-    slices: sliceCodepoints(trimmedChars, 0, trimmedChars.length, shiftedSpans),
-  };
-}
+const expandCjkOne = (
+  chars: readonly string[],
+  start: number,
+  end: number,
+  lo: number,
+  hi: number,
+) =>
+  [
+    start > lo && isCjkWord(chars[start - 1]) ? start - 1 : start,
+    end < hi && isCjkWord(chars[end]) ? end + 1 : end,
+  ] as const;
 
 function extractRubyAnchorLabel(chars: readonly string[], ruby: RubyAnnotation): string | null {
-  if (chars.length === 0) {
-    return null;
-  }
+  if (!chars.length) return null;
   const offset = Math.max(0, Math.min(chars.length, ruby.offset));
   const quoted = findTightQuoteRange(chars, offset);
-  if (quoted !== null && quoted[1] > quoted[0]) {
-    return chars.slice(quoted[0], quoted[1]).join("");
-  }
-
-  const probeIdx =
-    ruby.kind === "S" && offset > 0 && !isAsciiWordChar(chars[offset])
+  if (quoted && quoted[1] > quoted[0]) return chars.slice(quoted[0], quoted[1]).join("");
+  const probe =
+    ruby.kind === "S" && offset > 0 && !isAscii(chars[offset])
       ? offset - 1
-      : offset < chars.length && isAsciiWordChar(chars[offset])
+      : offset < chars.length && isAscii(chars[offset])
         ? offset
-        : offset > 0 && isAsciiWordChar(chars[offset - 1])
+        : offset > 0 && isAscii(chars[offset - 1])
           ? offset - 1
           : Math.min(chars.length - 1, offset);
-
-  if (isAsciiWordChar(chars[probeIdx])) {
-    let left = probeIdx;
-    while (left > 0 && isAsciiWordChar(chars[left - 1])) {
-      left -= 1;
-    }
-    let right = probeIdx + 1;
-    while (right < chars.length && isAsciiWordChar(chars[right])) {
-      right += 1;
-    }
-    return chars.slice(left, right).join("");
+  if (isAscii(chars[probe])) {
+    const [l, r] = expandAscii(chars, probe, probe + 1, 0, chars.length);
+    return chars.slice(l, r).join("");
   }
-
-  if (ruby.kind === "S" && offset > 0) {
-    const center = offset - 1;
-    let start = center;
-    let end = center + 1;
-    if (start > 0 && !CJK_STOP_RE.test(chars[start - 1] ?? "")) {
-      start -= 1;
-    }
-    if (end < chars.length && !CJK_STOP_RE.test(chars[end] ?? "")) {
-      end += 1;
-    }
-    return chars.slice(start, end).join("");
-  }
-
-  let start = offset;
-  let end = offset;
-  if (start > 0 && !CJK_STOP_RE.test(chars[start - 1] ?? "")) {
-    start -= 1;
-  }
-  if (end < chars.length && !CJK_STOP_RE.test(chars[end] ?? "")) {
-    end += 1;
-  }
-  if (end <= start) {
-    const clamped = Math.min(chars.length - 1, offset);
-    return chars[clamped] ?? null;
-  }
-  return chars.slice(start, end).join("");
+  const [start, end] = expandCjkOne(
+    chars,
+    ruby.kind === "S" && offset > 0 ? offset - 1 : offset,
+    offset,
+    0,
+    chars.length,
+  );
+  return end > start
+    ? chars.slice(start, end).join("")
+    : (chars[Math.min(chars.length - 1, offset)] ?? null);
 }
 
 export function buildAnnotatedRuns(
@@ -464,179 +241,86 @@ export function buildAnnotatedRuns(
   rubies: readonly RubyAnnotation[],
   textHighlights: readonly HighlightSpan[] = [],
   rubyHighlights: readonly RubyHighlight[] = [],
-): AnnotatedRun[] {
+) {
   const chars = Array.from(text);
-  if (chars.length === 0) {
-    return [];
-  }
-  if (rubies.length === 0) {
-    return [{ kind: "text", slices: sliceCodepoints(chars, 0, chars.length, textHighlights) }];
-  }
+  if (!chars.length) return [];
+  const plainRun = (s: number, e: number) => ({
+    kind: "text" as const,
+    slices: sliceCodepoints(chars, s, e, textHighlights),
+  });
+  if (!rubies.length) return [plainRun(0, chars.length)];
 
-  const rubyHighlightMap = new Map<number, readonly HighlightSpan[]>();
-  for (const rh of rubyHighlights) {
-    rubyHighlightMap.set(rh.ruby_index, rh.spans);
-  }
-
-  const indexedRubies = rubies
-    .map((ruby, index) => ({ ruby, index }))
-    .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index);
-
-  const positioned: Array<{
-    anchorMode: "single" | "boundary";
-    coreStart: number;
-    coreEnd: number;
-    rubyText: string;
-    rubySlices: readonly HighlightSlice[];
-  }> = [];
-
+  const rubyHlMap = new Map(rubyHighlights.map((rh) => [rh.ruby_index, rh.spans]));
   let coreCursor = 0;
-  for (const item of indexedRubies) {
-    const trimmed = trimRubyTextAndHighlights(
-      item.ruby.text,
-      rubyHighlightMap.get(item.index) ?? [],
-    );
-    if (trimmed === null) {
-      continue;
-    }
-    const clampedOffset = Math.max(0, Math.min(chars.length, item.ruby.offset));
-    if (item.ruby.kind === "S" && clampedOffset > 0 && clampedOffset - 1 >= coreCursor) {
-      const anchorIdx = clampedOffset - 1;
-      positioned.push({
-        anchorMode: "single",
-        coreStart: anchorIdx,
-        coreEnd: anchorIdx + 1,
-        rubyText: trimmed.text,
-        rubySlices: trimmed.slices,
-      });
-      coreCursor = anchorIdx + 1;
-    } else {
-      const boundary = Math.max(coreCursor, clampedOffset);
-      positioned.push({
-        anchorMode: "boundary",
-        coreStart: boundary,
-        coreEnd: boundary,
-        rubyText: trimmed.text,
-        rubySlices: trimmed.slices,
-      });
-      coreCursor = boundary;
-    }
-  }
+  const positioned = sortIndexedRubies(rubies).flatMap(({ ruby, index }) => {
+    const trimmed = Array.from(ruby.text.trim());
+    if (!trimmed.length) return [];
+    const ts = Array.from(ruby.text).length - Array.from(ruby.text.trimStart()).length;
+    const clamped = Math.max(0, Math.min(chars.length, ruby.offset));
+    const isSingle = ruby.kind === "S" && clamped > 0 && clamped - 1 >= coreCursor;
+    const coreStart = isSingle ? clamped - 1 : Math.max(coreCursor, clamped);
+    const coreEnd = isSingle ? clamped : coreStart;
+    coreCursor = coreEnd;
+    return [
+      {
+        anchorMode: (isSingle ? "single" : "boundary") as "single" | "boundary",
+        coreStart,
+        coreEnd,
+        rubyText: trimmed.join(""),
+        rubySlices: sliceCodepoints(
+          trimmed,
+          0,
+          trimmed.length,
+          projectHighlightSpans(ts, ts + trimmed.length, rubyHlMap.get(index) ?? []),
+        ),
+      },
+    ];
+  });
+  if (!positioned.length) return [plainRun(0, chars.length)];
 
-  if (positioned.length === 0) {
-    return [{ kind: "text", slices: sliceCodepoints(chars, 0, chars.length, textHighlights) }];
-  }
-
-  const runs: AnnotatedRun[] = [];
   let pos = 0;
-
-  for (let i = 0; i < positioned.length; i += 1) {
-    const curr = positioned[i]!;
-    const nextCoreStart = positioned[i + 1]?.coreStart ?? chars.length;
-
-    let wrapStart = curr.coreStart;
-    let wrapEnd = curr.coreEnd;
-
-    if (curr.anchorMode === "single") {
-      if (isAsciiWordChar(chars[curr.coreStart])) {
-        while (wrapStart > pos && isAsciiWordChar(chars[wrapStart - 1])) {
-          wrapStart -= 1;
-        }
-        while (wrapEnd < nextCoreStart && isAsciiWordChar(chars[wrapEnd])) {
-          wrapEnd += 1;
-        }
-      } else if (!CJK_STOP_RE.test(chars[curr.coreStart] ?? "")) {
-        if (wrapStart > pos && !CJK_STOP_RE.test(chars[wrapStart - 1] ?? "")) {
-          wrapStart -= 1;
-        }
-        if (wrapEnd < nextCoreStart && !CJK_STOP_RE.test(chars[wrapEnd] ?? "")) {
-          wrapEnd += 1;
-        }
-      }
-    } else {
-      const prevAscii = wrapStart > pos && isAsciiWordChar(chars[wrapStart - 1]);
-      const nextAscii = wrapEnd < nextCoreStart && isAsciiWordChar(chars[wrapEnd]);
-      if (prevAscii || nextAscii) {
-        if (prevAscii) {
-          while (wrapStart > pos && isAsciiWordChar(chars[wrapStart - 1])) {
-            wrapStart -= 1;
-          }
-        }
-        if (nextAscii) {
-          while (wrapEnd < nextCoreStart && isAsciiWordChar(chars[wrapEnd])) {
-            wrapEnd += 1;
-          }
-        }
-      } else {
-        if (wrapStart > pos && !CJK_STOP_RE.test(chars[wrapStart - 1] ?? "")) {
-          wrapStart -= 1;
-        }
-        if (wrapEnd < nextCoreStart && !CJK_STOP_RE.test(chars[wrapEnd] ?? "")) {
-          wrapEnd += 1;
-        }
-        if (wrapStart === curr.coreStart && wrapEnd === curr.coreEnd) {
-          if (wrapStart > pos && chars[wrapStart - 1] !== "\n") {
-            wrapStart -= 1;
-          } else if (wrapEnd < nextCoreStart && chars[wrapEnd] !== "\n") {
-            wrapEnd += 1;
-          }
-        }
+  const sliceIf = (s: number, e: number) =>
+    s < e ? sliceCodepoints(chars, s, e, textHighlights) : [];
+  const runs = positioned.flatMap((curr, i) => {
+    const nextCore = positioned[i + 1]?.coreStart ?? chars.length;
+    let [ws, we] = [curr.coreStart, curr.coreEnd];
+    const touchAscii =
+      curr.anchorMode === "single"
+        ? isAscii(chars[curr.coreStart])
+        : (ws > pos && isAscii(chars[ws - 1])) || (we < nextCore && isAscii(chars[we]));
+    if (touchAscii) {
+      [ws, we] = expandAscii(chars, ws, we, pos, nextCore);
+    } else if (curr.anchorMode === "boundary" || isCjkWord(chars[curr.coreStart])) {
+      [ws, we] = expandCjkOne(chars, ws, we, pos, nextCore);
+      if (curr.anchorMode === "boundary" && ws === curr.coreStart && we === curr.coreEnd) {
+        if (ws > pos && chars[ws - 1] !== "\n") ws -= 1;
+        else if (we < nextCore && chars[we] !== "\n") we += 1;
       }
     }
-
-    if (wrapStart > pos) {
-      runs.push({
-        kind: "text",
-        slices: sliceCodepoints(chars, pos, wrapStart, textHighlights),
-      });
-    }
-
-    runs.push({
-      kind: "ruby",
+    const rubyRun = {
+      kind: "ruby" as const,
       anchorMode: curr.anchorMode,
       rubyText: curr.rubyText,
-      prefixSlices:
-        wrapStart < curr.coreStart
-          ? sliceCodepoints(chars, wrapStart, curr.coreStart, textHighlights)
-          : [],
-      baseSlices:
-        curr.coreStart < curr.coreEnd
-          ? sliceCodepoints(chars, curr.coreStart, curr.coreEnd, textHighlights)
-          : [],
-      suffixSlices:
-        curr.coreEnd < wrapEnd ? sliceCodepoints(chars, curr.coreEnd, wrapEnd, textHighlights) : [],
+      prefixSlices: sliceIf(ws, curr.coreStart),
+      baseSlices: sliceIf(curr.coreStart, curr.coreEnd),
+      suffixSlices: sliceIf(curr.coreEnd, we),
       rubySlices: curr.rubySlices,
-    });
-    pos = wrapEnd;
-  }
-
-  if (pos < chars.length) {
-    runs.push({
-      kind: "text",
-      slices: sliceCodepoints(chars, pos, chars.length, textHighlights),
-    });
-  }
-  return runs;
+    };
+    const out = ws > pos ? [plainRun(pos, ws), rubyRun] : [rubyRun];
+    pos = we;
+    return out;
+  });
+  return pos < chars.length ? [...runs, plainRun(pos, chars.length)] : runs;
 }
 
-interface LineRange {
-  readonly lineIndex: number;
-  readonly start: number;
-  readonly end: number;
-  readonly text: string;
-}
-
-function splitLineRanges(text: string): LineRange[] {
-  const lines = text.split("\n");
-  const out: LineRange[] = [];
+function splitBySeparator(text: string, separator: "\n" | "\n\n" = "\n") {
   let offset = 0;
-  for (let i = 0; i < lines.length; i += 1) {
-    const lineText = lines[i]!;
-    const len = Array.from(lineText).length;
-    out.push({ lineIndex: i, start: offset, end: offset + len, text: lineText });
-    offset += len + 1;
-  }
-  return out;
+  return text.split(separator).map((part) => {
+    const len = Array.from(part).length;
+    const range = { text: part, start: offset, end: offset + len };
+    offset += len + separator.length;
+    return range;
+  });
 }
 
 function projectSliceAnnotations(
@@ -645,48 +329,90 @@ function projectSliceAnnotations(
   rubies: readonly RubyAnnotation[],
   highlights: readonly HighlightSpan[],
   rubyHighlights: readonly RubyHighlight[],
-): {
-  rubies: RubyAnnotation[];
-  highlights: HighlightSpan[];
-  rubyHighlights: RubyHighlight[];
-} {
-  const sliceLen = Math.max(0, endOffset - startOffset);
-  const projectedHighlights: HighlightSpan[] = [];
-  for (const span of highlights) {
-    if (span.end <= startOffset || span.start >= endOffset) continue;
-    projectedHighlights.push({
-      start: Math.max(0, span.start - startOffset),
-      end: Math.min(sliceLen, span.end - startOffset),
-    });
-  }
-
+  exclusiveStartSingle = false,
+) {
   const rubyIndexMap = new Map<number, number>();
   const projectedRubies: RubyAnnotation[] = [];
-  for (let i = 0; i < rubies.length; i += 1) {
-    const ruby = rubies[i]!;
-    const includeEnd = ruby.kind === "S" && ruby.offset > startOffset && ruby.offset === endOffset;
-    if (ruby.offset < startOffset || (ruby.offset >= endOffset && !includeEnd)) continue;
-    rubyIndexMap.set(i, projectedRubies.length);
-    projectedRubies.push({
-      offset: ruby.offset - startOffset,
-      text: ruby.text,
-      kind: ruby.kind,
-    });
+  const items = exclusiveStartSingle
+    ? sortIndexedRubies(rubies)
+    : rubies.map((ruby, index) => ({ ruby, index }));
+  for (const { ruby, index } of items) {
+    const owned =
+      ruby.kind === "S" && ruby.offset > 0
+        ? (exclusiveStartSingle ? ruby.offset > startOffset : ruby.offset >= startOffset) &&
+          ruby.offset <= endOffset
+        : ruby.offset >= startOffset && ruby.offset < endOffset;
+    if (!owned) continue;
+    rubyIndexMap.set(index, projectedRubies.length);
+    projectedRubies.push({ offset: ruby.offset - startOffset, text: ruby.text, kind: ruby.kind });
   }
-
-  const projectedRubyHighlights: RubyHighlight[] = [];
-  for (const rh of rubyHighlights) {
-    const mapped = rubyIndexMap.get(rh.ruby_index);
-    if (mapped !== undefined) {
-      projectedRubyHighlights.push({ ruby_index: mapped, spans: rh.spans });
-    }
-  }
-
   return {
     rubies: projectedRubies,
-    highlights: projectedHighlights,
-    rubyHighlights: projectedRubyHighlights,
+    highlights: projectHighlightSpans(startOffset, endOffset, highlights),
+    rubyHighlights: rubyHighlights.flatMap((rh) => {
+      const mapped = rubyIndexMap.get(rh.ruby_index);
+      return mapped !== undefined ? [{ ruby_index: mapped, spans: rh.spans }] : [];
+    }),
   };
+}
+
+const makeExcerpt = <M extends "full" | "lines" | "chars">(
+  mode: M,
+  fullLineCount: number,
+  fullCharCount: number,
+  excerptText: string,
+  ann: {
+    readonly rubies: readonly RubyAnnotation[];
+    readonly highlights: readonly HighlightSpan[];
+    readonly rubyHighlights: readonly RubyHighlight[];
+  },
+  win: {
+    readonly startLine?: number;
+    readonly endLine?: number;
+    readonly clippedBefore?: number;
+    readonly clippedAfter?: number;
+  } = {},
+) => ({
+  mode,
+  isCollapsible: mode !== "full",
+  fullLineCount,
+  fullCharCount,
+  startLine: win.startLine ?? 0,
+  endLine: win.endLine ?? fullLineCount,
+  clippedBefore: win.clippedBefore ?? 0,
+  clippedAfter: win.clippedAfter ?? 0,
+  excerptText,
+  excerptRubies: ann.rubies,
+  excerptHighlights: ann.highlights,
+  excerptRubyHighlights: ann.rubyHighlights,
+});
+
+function buildLineExcerptWindow(
+  lineRanges: ReturnType<typeof splitBySeparator>,
+  fullCharCount: number,
+  startLine: number,
+  endLine: number,
+  rubies: readonly RubyAnnotation[],
+  highlights: readonly HighlightSpan[],
+  rubyHighlights: readonly RubyHighlight[],
+) {
+  return makeExcerpt(
+    "lines",
+    lineRanges.length,
+    fullCharCount,
+    lineRanges
+      .slice(startLine, endLine)
+      .map((lr) => lr.text)
+      .join("\n"),
+    projectSliceAnnotations(
+      lineRanges[startLine]!.start,
+      lineRanges[endLine - 1]!.end,
+      rubies,
+      highlights,
+      rubyHighlights,
+    ),
+    { startLine, endLine, clippedBefore: startLine, clippedAfter: lineRanges.length - endLine },
+  );
 }
 
 export function buildExcerptWindow(
@@ -694,144 +420,69 @@ export function buildExcerptWindow(
   rubies: readonly RubyAnnotation[],
   highlights: readonly HighlightSpan[] = [],
   rubyHighlights: readonly RubyHighlight[] = [],
-): ExcerptWindow {
+) {
   const chars = Array.from(text);
-  const lineRanges = splitLineRanges(text);
-  const fullCharCount = chars.length;
-  const fullLineCount = lineRanges.length;
-
-  if (fullCharCount <= MAX_INLINE_CHARS && fullLineCount <= MAX_INLINE_LINES) {
-    return {
-      mode: "full",
-      isCollapsible: false,
-      fullLineCount,
-      fullCharCount,
-      startLine: 0,
-      endLine: fullLineCount,
-      clippedBefore: 0,
-      clippedAfter: 0,
-      excerptText: text,
-      excerptRubies: rubies,
-      excerptHighlights: highlights,
-      excerptRubyHighlights: rubyHighlights,
-    };
+  const lineRanges = splitBySeparator(text);
+  const [fullCharCount, fullLineCount] = [chars.length, lineRanges.length];
+  if (fullCharCount <= 600 && fullLineCount <= 8) {
+    return makeExcerpt("full", fullLineCount, fullCharCount, text, {
+      rubies,
+      highlights,
+      rubyHighlights,
+    });
   }
+  const anchorOffsets = highlights.length
+    ? highlights.map((s) => s.start)
+    : rubyHighlights.flatMap((rh) => {
+        const off = rubies[rh.ruby_index]?.offset;
+        return off !== undefined ? [off] : [];
+      });
+  const anchorOffset = anchorOffsets.length ? Math.min(...anchorOffsets) : null;
 
-  let anchorOffset: number | null = null;
-  if (highlights.length > 0) {
-    anchorOffset = Math.min(...highlights.map((s) => s.start));
-  } else if (rubyHighlights.length > 0) {
-    const offsets = rubyHighlights
-      .map((rh) => rubies[rh.ruby_index]?.offset)
-      .filter((off): off is number => off !== undefined);
-    if (offsets.length > 0) {
-      anchorOffset = Math.min(...offsets);
-    }
-  }
-
-  if (fullLineCount === 1) {
-    const windowSize = 480;
+  const charWindow = () => {
     const rawStart =
-      anchorOffset === null
-        ? 0
-        : Math.max(0, Math.min(fullCharCount - windowSize, anchorOffset - 120));
-    const rawEnd = Math.min(fullCharCount, rawStart + windowSize);
-    const projected = projectSliceAnnotations(rawStart, rawEnd, rubies, highlights, rubyHighlights);
-    const prefix = rawStart > 0 ? "…" : "";
-    const suffix = rawEnd < fullCharCount ? "…" : "";
+      anchorOffset === null ? 0 : Math.max(0, Math.min(fullCharCount - 480, anchorOffset - 120));
+    const rawEnd = Math.min(fullCharCount, rawStart + 480);
+    const p = projectSliceAnnotations(rawStart, rawEnd, rubies, highlights, rubyHighlights);
+    const [prefix, suffix] = [rawStart > 0 ? "…" : "", rawEnd < fullCharCount ? "…" : ""];
     const shift = prefix.length;
-    return {
-      mode: "chars",
-      isCollapsible: true,
+    return makeExcerpt(
+      "chars",
       fullLineCount,
       fullCharCount,
-      startLine: 0,
-      endLine: 1,
-      clippedBefore: rawStart > 0 ? 1 : 0,
-      clippedAfter: rawEnd < fullCharCount ? 1 : 0,
-      excerptText: `${prefix}${chars.slice(rawStart, rawEnd).join("")}${suffix}`,
-      excerptRubies: projected.rubies.map((r) => ({ ...r, offset: r.offset + shift })),
-      excerptHighlights: projected.highlights.map((h) => ({
-        start: h.start + shift,
-        end: h.end + shift,
-      })),
-      excerptRubyHighlights: projected.rubyHighlights,
-    };
-  }
+      `${prefix}${chars.slice(rawStart, rawEnd).join("")}${suffix}`,
+      {
+        rubies: p.rubies.map((r) => ({ ...r, offset: r.offset + shift })),
+        highlights: p.highlights.map((h) => ({ start: h.start + shift, end: h.end + shift })),
+        rubyHighlights: p.rubyHighlights,
+      },
+      { clippedBefore: rawStart > 0 ? 1 : 0, clippedAfter: rawEnd < fullCharCount ? 1 : 0 },
+    );
+  };
+  if (fullLineCount === 1) return charWindow();
 
-  let anchorLine = 0;
-  if (anchorOffset !== null) {
-    const found = lineRanges.findIndex((lr) => anchorOffset >= lr.start && anchorOffset <= lr.end);
-    if (found !== -1) {
-      anchorLine = found;
-    }
-  }
-
-  const startLine = Math.max(0, anchorLine - 1);
+  const found =
+    anchorOffset === null
+      ? -1
+      : lineRanges.findIndex((lr) => anchorOffset >= lr.start && anchorOffset <= lr.end);
+  const startLine = Math.max(0, (found === -1 ? 0 : found) - 1);
   let endLine = Math.min(fullLineCount, startLine + 1);
-  let accChars = lineRanges[startLine]!.end - lineRanges[startLine]!.start;
-  while (endLine < fullLineCount && endLine - startLine < 6 && accChars < 500) {
-    accChars += lineRanges[endLine]!.end - lineRanges[endLine]!.start + 1;
+  let acc = lineRanges[startLine]!.end - lineRanges[startLine]!.start;
+  while (endLine < fullLineCount && endLine - startLine < 6 && acc < 500) {
+    acc += lineRanges[endLine]!.end - lineRanges[endLine]!.start + 1;
     endLine += 1;
   }
-
-  const sliceStart = lineRanges[startLine]!.start;
-  const sliceEnd = lineRanges[endLine - 1]!.end;
-  if (startLine === 0 && endLine === fullLineCount) {
-    const windowSize = 480;
-    const rawStart =
-      anchorOffset === null
-        ? 0
-        : Math.max(0, Math.min(fullCharCount - windowSize, anchorOffset - 120));
-    const rawEnd = Math.min(fullCharCount, rawStart + windowSize);
-    const projected = projectSliceAnnotations(rawStart, rawEnd, rubies, highlights, rubyHighlights);
-    const prefix = rawStart > 0 ? "…" : "";
-    const suffix = rawEnd < fullCharCount ? "…" : "";
-    const shift = prefix.length;
-    return {
-      mode: "chars",
-      isCollapsible: true,
-      fullLineCount,
-      fullCharCount,
-      startLine: 0,
-      endLine: fullLineCount,
-      clippedBefore: rawStart > 0 ? 1 : 0,
-      clippedAfter: rawEnd < fullCharCount ? 1 : 0,
-      excerptText: `${prefix}${chars.slice(rawStart, rawEnd).join("")}${suffix}`,
-      excerptRubies: projected.rubies.map((r) => ({ ...r, offset: r.offset + shift })),
-      excerptHighlights: projected.highlights.map((h) => ({
-        start: h.start + shift,
-        end: h.end + shift,
-      })),
-      excerptRubyHighlights: projected.rubyHighlights,
-    };
-  }
-  const excerptText = lineRanges
-    .slice(startLine, endLine)
-    .map((lr) => lr.text)
-    .join("\n");
-  const projected = projectSliceAnnotations(
-    sliceStart,
-    sliceEnd,
-    rubies,
-    highlights,
-    rubyHighlights,
-  );
-
-  return {
-    mode: "lines",
-    isCollapsible: true,
-    fullLineCount,
-    fullCharCount,
-    startLine,
-    endLine,
-    clippedBefore: startLine,
-    clippedAfter: fullLineCount - endLine,
-    excerptText,
-    excerptRubies: projected.rubies,
-    excerptHighlights: projected.highlights,
-    excerptRubyHighlights: projected.rubyHighlights,
-  };
+  return startLine === 0 && endLine === fullLineCount
+    ? charWindow()
+    : buildLineExcerptWindow(
+        lineRanges,
+        fullCharCount,
+        startLine,
+        endLine,
+        rubies,
+        highlights,
+        rubyHighlights,
+      );
 }
 
 export function buildMatchedLineExcerpt(
@@ -840,198 +491,17 @@ export function buildMatchedLineExcerpt(
   startLine: number,
   endLine: number,
 ): ExcerptWindow {
-  const lineRanges = splitLineRanges(text);
-  const fullLineCount = lineRanges.length;
-  const fullCharCount = Array.from(text).length;
-  const safeStart = Math.max(0, Math.min(fullLineCount - 1, startLine));
-  const safeEnd = Math.max(safeStart + 1, Math.min(fullLineCount, endLine));
-  const sliceStart = lineRanges[safeStart]!.start;
-  const sliceEnd = lineRanges[safeEnd - 1]!.end;
-  const projected = projectSliceAnnotations(sliceStart, sliceEnd, rubies, [], []);
-  return {
-    mode: "lines",
-    isCollapsible: true,
-    fullLineCount,
-    fullCharCount,
-    startLine: safeStart,
-    endLine: safeEnd,
-    clippedBefore: safeStart,
-    clippedAfter: fullLineCount - safeEnd,
-    excerptText: lineRanges
-      .slice(safeStart, safeEnd)
-      .map((lr) => lr.text)
-      .join("\n"),
-    excerptRubies: projected.rubies,
-    excerptHighlights: [],
-    excerptRubyHighlights: [],
-  };
-}
-
-interface PositionedLineRuby {
-  readonly ruby: RubyAnnotation;
-  readonly spans: readonly HighlightSpan[];
-}
-
-function collectLineRubies(
-  rubies: readonly RubyAnnotation[],
-  rubyHighlights: readonly RubyHighlight[] = [],
-): PositionedLineRuby[] {
-  if (rubies.length === 0) {
-    return [];
-  }
-  const rubyHighlightMap = new Map<number, readonly HighlightSpan[]>();
-  for (const rh of rubyHighlights) {
-    rubyHighlightMap.set(rh.ruby_index, rh.spans);
-  }
-  return rubies
-    .map((ruby, index) => ({ ruby, index }))
-    .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index)
-    .map((item) => ({
-      ruby: item.ruby,
-      spans: rubyHighlightMap.get(item.index) ?? [],
-    }));
-}
-
-function projectHighlightSpans(
-  startOffset: number,
-  endOffset: number,
-  highlights: readonly HighlightSpan[],
-): HighlightSpan[] {
-  if (highlights.length === 0 || endOffset <= startOffset) {
-    return [];
-  }
-  const sliceLen = endOffset - startOffset;
-  const out: HighlightSpan[] = [];
-  for (const span of highlights) {
-    if (span.end <= startOffset || span.start >= endOffset) continue;
-    out.push({
-      start: Math.max(0, span.start - startOffset),
-      end: Math.min(sliceLen, span.end - startOffset),
-    });
-  }
-  return out;
-}
-
-function wrapPlainReplaceBlock(
-  block: DiffReplaceBlock,
-  oldLineStart: number,
-  oldHighlights: readonly HighlightSpan[],
-): { block: AnnotatedDiffReplaceBlock; oldLineEnd: number } {
-  let oldCursor = oldLineStart;
-  const segments: AnnotatedReplaceSegment[] = block.segments.map((segment) => {
-    if (segment.op === "delete") {
-      const segLen = Array.from(segment.text).length;
-      const segHighlights = projectHighlightSpans(oldCursor, oldCursor + segLen, oldHighlights);
-      oldCursor += segLen;
-      return { op: "delete", text: segment.text, highlights: segHighlights };
-    }
-    if (segment.op === "equal") {
-      oldCursor += Array.from(segment.text).length;
-    }
-    return {
-      op: segment.op,
-      text: segment.text,
-      rubies: [],
-      highlights: [],
-      rubyHighlights: [],
-    };
-  });
-  return {
-    block: { kind: "replace", segments },
-    oldLineEnd: oldCursor,
-  };
-}
-
-function annotateReplaceBlock(
-  block: DiffReplaceBlock,
-  lineRange: LineRange | undefined,
-  rubies: readonly RubyAnnotation[],
-  highlights: readonly HighlightSpan[],
-  rubyHighlights: readonly RubyHighlight[],
-  oldLineStart: number,
-  oldHighlights: readonly HighlightSpan[],
-): { block: AnnotatedDiffReplaceBlock; oldLineEnd: number } {
-  if (lineRange === undefined) {
-    return wrapPlainReplaceBlock(block, oldLineStart, oldHighlights);
-  }
-  const reconstructed = block.segments
-    .filter((segment) => segment.op !== "delete")
-    .map((segment) => segment.text)
-    .join("");
-  if (reconstructed !== lineRange.text) {
-    return wrapPlainReplaceBlock(block, oldLineStart, oldHighlights);
-  }
-
-  const lineProj = projectSliceAnnotations(
-    lineRange.start,
-    lineRange.end,
+  const lineRanges = splitBySeparator(text);
+  const safeStart = Math.max(0, Math.min(lineRanges.length - 1, startLine));
+  return buildLineExcerptWindow(
+    lineRanges,
+    Array.from(text).length,
+    safeStart,
+    Math.max(safeStart + 1, Math.min(lineRanges.length, endLine)),
     rubies,
-    highlights,
-    rubyHighlights,
+    [],
+    [],
   );
-  const lineRubies = collectLineRubies(lineProj.rubies, lineProj.rubyHighlights);
-
-  let segCursor = 0;
-  let oldCursor = oldLineStart;
-  const annotatedSegments: AnnotatedReplaceSegment[] = [];
-  for (const segment of block.segments) {
-    const segChars = Array.from(segment.text);
-    if (segment.op === "delete") {
-      const segHighlights = projectHighlightSpans(
-        oldCursor,
-        oldCursor + segChars.length,
-        oldHighlights,
-      );
-      oldCursor += segChars.length;
-      annotatedSegments.push({ op: "delete", text: segment.text, highlights: segHighlights });
-      continue;
-    }
-
-    if (segment.op === "equal") {
-      oldCursor += segChars.length;
-    }
-
-    const segStart = segCursor;
-    const segEnd = segStart + segChars.length;
-    segCursor = segEnd;
-
-    const segHighlights = projectHighlightSpans(segStart, segEnd, lineProj.highlights);
-
-    const segRubies: RubyAnnotation[] = [];
-    const segRubyHighlights: RubyHighlight[] = [];
-    for (const item of lineRubies) {
-      const off = item.ruby.offset;
-      const owned =
-        item.ruby.kind === "S" && off > 0
-          ? off > segStart && off <= segEnd
-          : off >= segStart && off < segEnd;
-      if (!owned) {
-        continue;
-      }
-      const nextIndex = segRubies.length;
-      segRubies.push({
-        offset: off - segStart,
-        text: item.ruby.text,
-        kind: item.ruby.kind,
-      });
-      if (item.spans.length > 0) {
-        segRubyHighlights.push({ ruby_index: nextIndex, spans: [...item.spans] });
-      }
-    }
-
-    annotatedSegments.push({
-      op: segment.op,
-      text: segment.text,
-      rubies: segRubies,
-      highlights: segHighlights,
-      rubyHighlights: segRubyHighlights,
-    });
-  }
-
-  return {
-    block: { kind: "replace", segments: annotatedSegments },
-    oldLineEnd: oldCursor,
-  };
 }
 
 export function annotateDiffBlocks(
@@ -1042,199 +512,141 @@ export function annotateDiffBlocks(
   rubyHighlights: readonly RubyHighlight[] = [],
   oldHighlights: readonly HighlightSpan[] = [],
 ): AnnotatedDiffBlock[] {
-  const lineRanges = text !== undefined ? splitLineRanges(text) : null;
-  let lineCursor = 0;
-  let oldOffset = 0;
-  const out: AnnotatedDiffBlock[] = [];
-
-  for (const block of blocks) {
+  const lineRanges = text !== undefined ? splitBySeparator(text) : null;
+  let [lineCursor, oldOffset] = [0, 0];
+  return blocks.map((block): AnnotatedDiffBlock => {
     if (block.kind === "delete") {
       const len = Array.from(block.text).length;
       const delHighlights = projectHighlightSpans(oldOffset, oldOffset + len, oldHighlights);
       oldOffset += len + 1;
-      out.push({ kind: "delete", text: block.text, highlights: delHighlights });
-      continue;
+      return { kind: "delete", text: block.text, highlights: delHighlights };
     }
-
-    const lineRange = lineRanges !== null ? lineRanges[lineCursor] : undefined;
-    lineCursor += 1;
-
+    const lineRange = lineRanges?.[lineCursor++];
     if (block.kind === "replace") {
-      const result = annotateReplaceBlock(
-        block,
-        lineRange,
-        rubies,
-        highlights,
-        rubyHighlights,
-        oldOffset,
-        oldHighlights,
-      );
-      oldOffset = result.oldLineEnd + 1;
-      out.push(result.block);
-      continue;
-    }
-
-    if (block.kind === "equal") {
-      oldOffset += Array.from(block.text).length + 1;
-    }
-
-    if (lineRange !== undefined && lineRange.text === block.text) {
-      const projected = projectSliceAnnotations(
-        lineRange.start,
-        lineRange.end,
-        rubies,
-        highlights,
-        rubyHighlights,
-      );
-      out.push({
-        kind: block.kind,
-        text: block.text,
-        rubies: projected.rubies,
-        highlights: projected.highlights,
-        rubyHighlights: projected.rubyHighlights,
+      const reconstructed = block.segments
+        .filter((s) => s.op !== "delete")
+        .map((s) => s.text)
+        .join("");
+      const lineProj =
+        lineRange && reconstructed === lineRange.text
+          ? projectSliceAnnotations(
+              lineRange.start,
+              lineRange.end,
+              rubies,
+              highlights,
+              rubyHighlights,
+            )
+          : null;
+      let segCursor = 0;
+      const segments: AnnotatedReplaceSegment[] = block.segments.map((seg) => {
+        const segLen = Array.from(seg.text).length;
+        if (seg.op === "delete") {
+          const segHl = projectHighlightSpans(oldOffset, oldOffset + segLen, oldHighlights);
+          oldOffset += segLen;
+          return { op: "delete", text: seg.text, highlights: segHl };
+        }
+        if (seg.op === "equal") oldOffset += segLen;
+        if (!lineProj) return { op: seg.op, text: seg.text, ...EMPTY_ANNOTATIONS };
+        const [segStart, segEnd] = [segCursor, (segCursor += segLen)];
+        return {
+          op: seg.op,
+          text: seg.text,
+          ...projectSliceAnnotations(
+            segStart,
+            segEnd,
+            lineProj.rubies,
+            lineProj.highlights,
+            lineProj.rubyHighlights,
+            true,
+          ),
+        };
       });
-    } else {
-      out.push({
-        kind: block.kind,
-        text: block.text,
-        rubies: [],
-        highlights: [],
-        rubyHighlights: [],
-      });
+      oldOffset += 1;
+      return { kind: "replace", segments };
     }
-  }
-
-  return out;
-}
-
-function extractAnchoredTextsBySortedIndex(
-  text: string | undefined,
-  sortedRubies: readonly RubyAnnotation[],
-): readonly (string | null)[] {
-  if (text === undefined || sortedRubies.length === 0) {
-    return sortedRubies.map(() => null);
-  }
-  const chars = Array.from(text);
-  if (chars.length === 0) {
-    return sortedRubies.map(() => null);
-  }
-  return sortedRubies.map((ruby) => extractRubyAnchorLabel(chars, ruby));
-}
-
-function computeLcsMatches(
-  left: readonly string[],
-  right: readonly string[],
-): Array<readonly [number, number]> {
-  const m = left.length;
-  const n = right.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
-  for (let i = m - 1; i >= 0; i -= 1) {
-    const row = dp[i]!;
-    const nextRow = dp[i + 1]!;
-    for (let j = n - 1; j >= 0; j -= 1) {
-      if (left[i] === right[j]) {
-        row[j] = nextRow[j + 1]! + 1;
-      } else {
-        row[j] = Math.max(nextRow[j]!, row[j + 1]!);
-      }
-    }
-  }
-  const matches: Array<readonly [number, number]> = [];
-  let i = 0;
-  let j = 0;
-  while (i < m && j < n) {
-    if (left[i] === right[j]) {
-      matches.push([i, j]);
-      i += 1;
-      j += 1;
-    } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      i += 1;
-    } else {
-      j += 1;
-    }
-  }
-  return matches;
+    if (block.kind === "equal") oldOffset += Array.from(block.text).length + 1;
+    const projected =
+      lineRange && lineRange.text === block.text
+        ? projectSliceAnnotations(
+            lineRange.start,
+            lineRange.end,
+            rubies,
+            highlights,
+            rubyHighlights,
+          )
+        : EMPTY_ANNOTATIONS;
+    return block.kind === "equal"
+      ? { kind: "equal", text: block.text, ...projected }
+      : { kind: "insert", text: block.text, ...projected };
+  });
 }
 
 export function buildRubyChanges(
   oldRubies: readonly RubyAnnotation[],
   newRubies: readonly RubyAnnotation[],
-  options?: BuildRubyChangesOptions,
+  options?: {
+    readonly oldText?: string;
+    readonly newText?: string;
+    readonly baseTextChanged?: boolean;
+  },
 ): RubyChangeEntry[] {
-  if (oldRubies.length === 0 && newRubies.length === 0) {
-    return [];
+  if (!oldRubies.length && !newRubies.length) return [];
+  const sortedOld = sortIndexedRubies(oldRubies).map((i) => i.ruby);
+  const sortedNew = sortIndexedRubies(newRubies).map((i) => i.ruby);
+  const [oldTexts, newTexts] = [sortedOld.map((r) => r.text), sortedNew.map((r) => r.text)];
+  const [m, n] = [oldTexts.length, newTexts.length];
+  const dp = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      dp[i]![j] =
+        oldTexts[i] === newTexts[j]
+          ? dp[i + 1]![j + 1]! + 1
+          : Math.max(dp[i + 1]![j]!, dp[i]![j + 1]!);
+    }
   }
-
-  const sortedOld = oldRubies
-    .map((ruby, index) => ({ ruby, index }))
-    .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index)
-    .map((item) => item.ruby);
-  const sortedNew = newRubies
-    .map((ruby, index) => ({ ruby, index }))
-    .toSorted((a, b) => a.ruby.offset - b.ruby.offset || a.index - b.index)
-    .map((item) => item.ruby);
-
-  const oldTexts = sortedOld.map((r) => r.text);
-  const newTexts = sortedNew.map((r) => r.text);
-  const matches = computeLcsMatches(oldTexts, newTexts);
-  const sentinels: Array<readonly [number, number]> = [
-    ...matches,
-    [oldTexts.length, newTexts.length],
-  ];
+  const sentinels: Array<readonly [number, number]> = [];
+  for (let i = 0, j = 0; i < m && j < n;) {
+    if (oldTexts[i] === newTexts[j]) sentinels.push([i++, j++]);
+    else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) i += 1;
+    else j += 1;
+  }
+  sentinels.push([m, n]);
 
   const changes: RubyChangeEntry[] = [];
-  let prevOld = 0;
-  let prevNew = 0;
-  for (const [matchOld, matchNew] of sentinels) {
-    const removed = oldTexts.slice(prevOld, matchOld);
-    const added = newTexts.slice(prevNew, matchNew);
-    if (removed.length === 0 && added.length > 0) {
-      for (const text of added) {
-        changes.push({ kind: "added", text });
+  let [prevOld, prevNew] = [0, 0];
+  for (const [mOld, mNew] of sentinels) {
+    const removed = oldTexts.slice(prevOld, mOld);
+    const added = newTexts.slice(prevNew, mNew);
+    if (!removed.length) added.forEach((text) => changes.push({ kind: "added", text }));
+    else if (!added.length) removed.forEach((text) => changes.push({ kind: "deleted", text }));
+    else if (removed.length === 1 || added.length === 1) {
+      changes.push({ kind: "modified", oldTexts: removed, newTexts: added });
+    } else {
+      const pairs = Math.min(removed.length, added.length);
+      for (let k = 0; k < pairs; k += 1) {
+        changes.push({ kind: "modified", oldTexts: [removed[k]!], newTexts: [added[k]!] });
       }
-    } else if (added.length === 0 && removed.length > 0) {
-      for (const text of removed) {
-        changes.push({ kind: "deleted", text });
-      }
-    } else if (removed.length > 0 && added.length > 0) {
-      if (removed.length === 1 || added.length === 1) {
-        changes.push({ kind: "modified", oldTexts: removed, newTexts: added });
-      } else {
-        const pairCount = Math.min(removed.length, added.length);
-        for (let k = 0; k < pairCount; k += 1) {
-          changes.push({ kind: "modified", oldTexts: [removed[k]!], newTexts: [added[k]!] });
-        }
-        for (let k = pairCount; k < removed.length; k += 1) {
-          changes.push({ kind: "deleted", text: removed[k]! });
-        }
-        for (let k = pairCount; k < added.length; k += 1) {
-          changes.push({ kind: "added", text: added[k]! });
-        }
-      }
+      removed.slice(pairs).forEach((text) => changes.push({ kind: "deleted", text }));
+      added.slice(pairs).forEach((text) => changes.push({ kind: "added", text }));
     }
-    prevOld = matchOld + 1;
-    prevNew = matchNew + 1;
+    [prevOld, prevNew] = [mOld + 1, mNew + 1];
   }
+  if (changes.length) return changes;
 
-  if (changes.length > 0) {
-    return changes;
-  }
-
-  const baseTextChanged =
+  const baseChanged =
     options?.baseTextChanged ??
     (options?.oldText !== undefined &&
       options?.newText !== undefined &&
       options.oldText !== options.newText);
-  if (baseTextChanged || sortedOld.length !== sortedNew.length) {
-    return [];
-  }
+  if (baseChanged || m !== n) return [];
 
-  const effectiveOldText = options?.oldText ?? options?.newText;
-  const oldAnchors = extractAnchoredTextsBySortedIndex(effectiveOldText, sortedOld);
-  const newAnchors = extractAnchoredTextsBySortedIndex(options?.newText, sortedNew);
-
-  for (let i = 0; i < sortedOld.length; i += 1) {
-    const prev = sortedOld[i]!;
+  const anchorFor = (text: string | undefined, list: readonly RubyAnnotation[]) => {
+    const chars = text ? Array.from(text) : [];
+    return chars.length ? list.map((r) => extractRubyAnchorLabel(chars, r)) : list.map(() => null);
+  };
+  const oldAnchors = anchorFor(options?.oldText ?? options?.newText, sortedOld);
+  const newAnchors = anchorFor(options?.newText, sortedNew);
+  sortedOld.forEach((prev, i) => {
     const curr = sortedNew[i]!;
     if (prev.offset !== curr.offset) {
       changes.push({
@@ -1246,88 +658,76 @@ export function buildRubyChanges(
         newOffset: curr.offset,
       });
     }
-  }
+  });
   return changes;
 }
 
-function isDiffBlockAnchor(block: AnyDiffBlock): boolean {
-  if (block.kind !== "equal") {
-    return true;
-  }
-  return (
-    ("highlights" in block && block.highlights.length > 0) ||
-    ("rubyHighlights" in block && block.rubyHighlights.length > 0)
-  );
-}
+type CollapsedChunkBase = {
+  readonly kind: "collapsed";
+  readonly id: string;
+  readonly startIndex: number;
+  readonly count: number;
+};
 
-export function collapseDiffBlocks<T extends AnyDiffBlock>(
-  blocks: readonly T[],
-  contextLines = 2,
-): DiffDisplayEntry<T>[] {
-  if (blocks.length <= contextLines * 2 + 3 || !blocks.some((block) => isDiffBlockAnchor(block))) {
-    return blocks.map((block, index) => ({ kind: "block", index, block }));
-  }
-
-  const entries: DiffDisplayEntry<T>[] = [];
-  let i = 0;
-  while (i < blocks.length) {
-    if (isDiffBlockAnchor(blocks[i]!)) {
-      entries.push({ kind: "block", index: i, block: blocks[i]! });
-      i += 1;
+function collapseEqualRuns<T, R>(
+  items: readonly T[],
+  isAnchor: (item: T) => boolean,
+  contextLines: number,
+  makeItem: (item: T, index: number) => R,
+  makeCollapsed: (base: CollapsedChunkBase, slice: readonly T[]) => R,
+  prefix: string,
+): R[] {
+  if (items.length <= contextLines * 2 + 3 || !items.some(isAnchor)) return items.map(makeItem);
+  const entries: R[] = [];
+  for (let i = 0; i < items.length;) {
+    if (isAnchor(items[i]!)) {
+      entries.push(makeItem(items[i]!, i++));
       continue;
     }
     const runStart = i;
-    while (i < blocks.length && !isDiffBlockAnchor(blocks[i]!)) {
-      i += 1;
-    }
-    const runEnd = i;
-    const isLeading = runStart === 0;
-    const isTrailing = runEnd === blocks.length;
-    const keepStart = isLeading ? 0 : contextLines;
-    const keepEnd = isTrailing ? 0 : contextLines;
-    const collapsibleCount = runEnd - runStart - keepStart - keepEnd;
-
-    if (collapsibleCount <= 2) {
-      for (let j = runStart; j < runEnd; j += 1) {
-        entries.push({ kind: "block", index: j, block: blocks[j]! });
-      }
+    while (i < items.length && !isAnchor(items[i]!)) i += 1;
+    const [ks, ke] = [runStart === 0 ? 0 : contextLines, i === items.length ? 0 : contextLines];
+    if (i - runStart - ks - ke <= 2) {
+      for (let j = runStart; j < i; j += 1) entries.push(makeItem(items[j]!, j));
       continue;
     }
-
-    for (let j = runStart; j < runStart + keepStart; j += 1) {
-      entries.push({ kind: "block", index: j, block: blocks[j]! });
-    }
-    const midStart = runStart + keepStart;
-    const midEnd = runEnd - keepEnd;
-    entries.push({
-      kind: "collapsed",
-      id: `diff-collapse-${midStart}-${midEnd}`,
-      startIndex: midStart,
-      count: midEnd - midStart,
-      blocks: blocks.slice(midStart, midEnd) as Extract<T, { readonly kind: "equal" }>[],
-    });
-    for (let j = midEnd; j < runEnd; j += 1) {
-      entries.push({ kind: "block", index: j, block: blocks[j]! });
-    }
+    const [midStart, midEnd] = [runStart + ks, i - ke];
+    for (let j = runStart; j < midStart; j += 1) entries.push(makeItem(items[j]!, j));
+    entries.push(
+      makeCollapsed(
+        {
+          kind: "collapsed",
+          id: `${prefix}-${midStart}-${midEnd}`,
+          startIndex: midStart,
+          count: midEnd - midStart,
+        },
+        items.slice(midStart, midEnd),
+      ),
+    );
+    for (let j = midEnd; j < i; j += 1) entries.push(makeItem(items[j]!, j));
   }
   return entries;
 }
 
-function splitBySeparator(
-  text: string,
-  separator: "\n" | "\n\n",
-): Array<{ text: string; start: number; end: number }> {
-  const parts = text.split(separator);
-  const sepLen = separator.length;
-  const out: Array<{ text: string; start: number; end: number }> = [];
-  let offset = 0;
-  for (const part of parts) {
-    const len = Array.from(part).length;
-    out.push({ text: part, start: offset, end: offset + len });
-    offset += len + sepLen;
-  }
-  return out;
-}
+export const collapseDiffBlocks = <T extends AnyDiffBlock>(
+  blocks: readonly T[],
+  contextLines = 2,
+) =>
+  collapseEqualRuns<
+    T,
+    | { readonly kind: "block"; readonly index: number; readonly block: T }
+    | (CollapsedChunkBase & { readonly blocks: readonly Extract<T, { readonly kind: "equal" }>[] })
+  >(
+    blocks,
+    (b) =>
+      b.kind !== "equal" ||
+      ("highlights" in b && b.highlights.length > 0) ||
+      ("rubyHighlights" in b && b.rubyHighlights.length > 0),
+    contextLines,
+    (block, index) => ({ kind: "block", index, block }),
+    (base, slice) => ({ ...base, blocks: slice as Extract<T, { readonly kind: "equal" }>[] }),
+    "diff-collapse",
+  );
 
 export function buildBilingualAlignment(
   primaryText: string,
@@ -1336,97 +736,90 @@ export function buildBilingualAlignment(
   primaryRubyHighlights: readonly RubyHighlight[],
   secondaryText: string,
   secondaryRubies: readonly RubyAnnotation[],
-): BilingualAlignment {
+) {
   for (const separator of ["\n", "\n\n"] as const) {
-    const primaryParts = splitBySeparator(primaryText, separator);
-    const secondaryParts = splitBySeparator(secondaryText, separator);
-    if (primaryParts.length > 1 && primaryParts.length === secondaryParts.length) {
-      const rows: BilingualRow[] = primaryParts.map((pPart, index) => {
-        const sPart = secondaryParts[index]!;
-        const pProj = projectSliceAnnotations(
-          pPart.start,
-          pPart.end,
-          primaryRubies,
-          primaryHighlights,
-          primaryRubyHighlights,
-        );
-        const sProj = projectSliceAnnotations(sPart.start, sPart.end, secondaryRubies, [], []);
-        return {
-          index,
-          primaryText: pPart.text,
-          primaryRubies: pProj.rubies,
-          primaryHighlights: pProj.highlights,
-          primaryRubyHighlights: pProj.rubyHighlights,
-          secondaryText: sPart.text,
-          secondaryRubies: sProj.rubies,
-        };
-      });
-      return { aligned: true, separator, rows };
+    const pParts = splitBySeparator(primaryText, separator);
+    const sParts = splitBySeparator(secondaryText, separator);
+    if (pParts.length > 1 && pParts.length === sParts.length) {
+      return {
+        aligned: true,
+        separator,
+        rows: pParts.map((p, index) => {
+          const s = sParts[index]!;
+          const pp = projectSliceAnnotations(
+            p.start,
+            p.end,
+            primaryRubies,
+            primaryHighlights,
+            primaryRubyHighlights,
+          );
+          const sp = projectSliceAnnotations(s.start, s.end, secondaryRubies, [], []);
+          return {
+            index,
+            primaryText: p.text,
+            primaryRubies: pp.rubies,
+            primaryHighlights: pp.highlights,
+            primaryRubyHighlights: pp.rubyHighlights,
+            secondaryText: s.text,
+            secondaryRubies: sp.rubies,
+          };
+        }),
+      };
     }
   }
   return { aligned: false, separator: null, rows: [] };
 }
 
-function groupDiffBlocksToCells(blocks: readonly AnnotatedDiffBlock[]): BilingualDiffCell[] {
-  const slots: Array<AnnotatedDiffBlock[]> = [];
-  let pendingDeletes: AnnotatedDiffDeleteBlock[] = [];
-  for (const block of blocks) {
-    if (block.kind === "delete") {
-      pendingDeletes.push(block);
-      continue;
-    }
-    slots.push([...pendingDeletes, block]);
-    pendingDeletes = [];
-  }
-  if (pendingDeletes.length > 0) {
-    const last = slots.at(-1);
-    if (last === undefined) {
-      return [];
-    }
-    last.push(...pendingDeletes);
-  }
-  return slots.map((slotBlocks) => {
-    const changed = slotBlocks.some((b) => b.kind !== "equal");
-    const first = slotBlocks[0];
-    const isBlank =
-      slotBlocks.length === 1 &&
-      first !== undefined &&
-      first.kind === "equal" &&
-      first.text.length === 0;
-    return {
-      kind: "diff",
-      blocks: slotBlocks,
-      changed,
-      isBlank,
-    };
-  });
-}
-
-function splitPlainTextToCells(
-  text: string,
-  rubies: readonly RubyAnnotation[],
-  highlights: readonly HighlightSpan[] = [],
-  rubyHighlights: readonly RubyHighlight[] = [],
+function buildSideCells(
+  blocks: readonly DiffBlock[],
+  side: {
+    readonly text?: string;
+    readonly rubies?: readonly RubyAnnotation[];
+    readonly highlights?: readonly HighlightSpan[];
+    readonly rubyHighlights?: readonly RubyHighlight[];
+    readonly oldHighlights?: readonly HighlightSpan[];
+  },
+  allowPlain: boolean,
 ): BilingualDiffCell[] {
-  const parts = splitBySeparator(text, "\n");
-  return parts.map((part) => {
-    const projected = projectSliceAnnotations(
-      part.start,
-      part.end,
+  const { text, rubies = [], highlights = [], rubyHighlights = [], oldHighlights = [] } = side;
+  if (blocks.length) {
+    const slots: AnnotatedDiffBlock[][] = [];
+    let pending: Extract<AnnotatedDiffBlock, { readonly kind: "delete" }>[] = [];
+    for (const b of annotateDiffBlocks(
+      blocks,
+      text,
       rubies,
       highlights,
       rubyHighlights,
-    );
-    return {
-      kind: "plain",
-      text: part.text,
-      rubies: projected.rubies,
-      highlights: projected.highlights,
-      rubyHighlights: projected.rubyHighlights,
-      changed: false,
-      isBlank: part.text.length === 0,
-    };
-  });
+      oldHighlights,
+    )) {
+      if (b.kind === "delete") pending.push(b);
+      else {
+        slots.push([...pending, b]);
+        pending = [];
+      }
+    }
+    if (pending.length) {
+      const last = slots.at(-1);
+      if (!last) return [];
+      last.push(...pending);
+    }
+    return slots.map((slotBlocks) => ({
+      kind: "diff",
+      blocks: slotBlocks,
+      changed: slotBlocks.some((b) => b.kind !== "equal"),
+      isBlank:
+        slotBlocks.length === 1 && slotBlocks[0]?.kind === "equal" && !slotBlocks[0].text.length,
+    }));
+  }
+  if (!allowPlain || text === undefined) return [];
+  return splitBySeparator(text).map((part) => ({
+    kind: "plain",
+    text: part.text,
+    ...projectSliceAnnotations(part.start, part.end, rubies, highlights, rubyHighlights),
+    changed: false,
+    isBlank: !part.text.length,
+  }));
 }
 
 export function buildBilingualDiffAlignment(
@@ -1434,227 +827,120 @@ export function buildBilingualDiffAlignment(
   secondaryText: string,
   secondaryRubies: readonly RubyAnnotation[],
   secondaryBlocks: readonly DiffBlock[] = [],
-  primaryOptions?: PrimaryDiffAnnotationOptions,
-): BilingualDiffAlignment {
-  let primaryCells: BilingualDiffCell[];
-  if (primaryBlocks.length > 0) {
-    const annotatedPrimary = annotateDiffBlocks(
-      primaryBlocks,
-      primaryOptions?.text,
-      primaryOptions?.rubies ?? [],
-      primaryOptions?.highlights ?? [],
-      primaryOptions?.rubyHighlights ?? [],
-      primaryOptions?.oldHighlights ?? [],
-    );
-    primaryCells = groupDiffBlocksToCells(annotatedPrimary);
-  } else if (primaryOptions?.text !== undefined && secondaryBlocks.length > 0) {
-    primaryCells = splitPlainTextToCells(
-      primaryOptions.text,
-      primaryOptions.rubies ?? [],
-      primaryOptions.highlights ?? [],
-      primaryOptions.rubyHighlights ?? [],
-    );
-  } else {
-    primaryCells = [];
-  }
-
-  if (primaryCells.length <= 1) {
-    return { aligned: false, rows: [] };
-  }
-
-  let secondaryCells: BilingualDiffCell[];
-  if (secondaryBlocks.length > 0) {
-    const annotatedSecondary = annotateDiffBlocks(
-      secondaryBlocks,
-      secondaryText,
-      secondaryRubies,
-      [],
-      [],
-      primaryOptions?.secondaryOldHighlights ?? [],
-    );
-    secondaryCells = groupDiffBlocksToCells(annotatedSecondary);
-  } else {
-    secondaryCells = splitPlainTextToCells(secondaryText, secondaryRubies);
-  }
-
-  if (primaryCells.length !== secondaryCells.length) {
-    return { aligned: false, rows: [] };
-  }
-
-  const rows: BilingualDiffRow[] = primaryCells.map((primary, index) => {
-    const secondary = secondaryCells[index]!;
-    return {
-      index,
-      primary,
-      secondary,
-      changed: primary.changed || secondary.changed,
-      isBlank: primary.isBlank && secondary.isBlank,
-    };
-  });
-  return { aligned: true, rows };
-}
-
-function isBilingualDiffCellHighlighted(cell: BilingualDiffCell): boolean {
-  if (cell.kind === "plain") {
-    return cell.highlights.length > 0 || cell.rubyHighlights.length > 0;
-  }
-  return cell.blocks.some(
-    (block) =>
-      block.kind === "equal" && (block.highlights.length > 0 || block.rubyHighlights.length > 0),
+  opt?: {
+    readonly text?: string;
+    readonly rubies?: readonly RubyAnnotation[];
+    readonly highlights?: readonly HighlightSpan[];
+    readonly rubyHighlights?: readonly RubyHighlight[];
+    readonly oldHighlights?: readonly HighlightSpan[];
+    readonly secondaryOldHighlights?: readonly HighlightSpan[];
+  },
+) {
+  const pCells = buildSideCells(primaryBlocks, opt ?? {}, secondaryBlocks.length > 0);
+  if (pCells.length <= 1) return { aligned: false, rows: [] };
+  const sCells = buildSideCells(
+    secondaryBlocks,
+    { text: secondaryText, rubies: secondaryRubies, oldHighlights: opt?.secondaryOldHighlights },
+    true,
   );
+  if (pCells.length !== sCells.length) return { aligned: false, rows: [] };
+  return {
+    aligned: true,
+    rows: pCells.map((primary, index) => {
+      const secondary = sCells[index]!;
+      return {
+        index,
+        primary,
+        secondary,
+        changed: primary.changed || secondary.changed,
+        isBlank: primary.isBlank && secondary.isBlank,
+      };
+    }),
+  };
 }
 
-function isBilingualDiffRowAnchor(row: BilingualDiffRow): boolean {
-  return (
-    row.changed ||
-    isBilingualDiffCellHighlighted(row.primary) ||
-    isBilingualDiffCellHighlighted(row.secondary)
+const cellHasHighlight = (c: BilingualDiffCell): boolean =>
+  c.kind === "plain"
+    ? c.highlights.length > 0 || c.rubyHighlights.length > 0
+    : c.blocks.some(
+        (b) => b.kind === "equal" && (b.highlights.length > 0 || b.rubyHighlights.length > 0),
+      );
+
+export const collapseBilingualDiffRows = (rows: readonly BilingualDiffRow[], contextLines = 2) =>
+  collapseEqualRuns<
+    BilingualDiffRow,
+    | { readonly kind: "row"; readonly row: BilingualDiffRow }
+    | (CollapsedChunkBase & { readonly rows: readonly BilingualDiffRow[] })
+  >(
+    rows,
+    (r) => r.changed || cellHasHighlight(r.primary) || cellHasHighlight(r.secondary),
+    contextLines,
+    (row) => ({ kind: "row", row }),
+    (base, slice) => ({ ...base, rows: slice }),
+    "bilingual-diff-collapse",
   );
-}
 
-export function collapseBilingualDiffRows(
-  rows: readonly BilingualDiffRow[],
-  contextLines = 2,
-): BilingualDiffDisplayEntry[] {
-  if (rows.length <= contextLines * 2 + 3 || !rows.some((row) => isBilingualDiffRowAnchor(row))) {
-    return rows.map((row) => ({ kind: "row", row }));
-  }
-
-  const entries: BilingualDiffDisplayEntry[] = [];
-  let i = 0;
-  while (i < rows.length) {
-    if (isBilingualDiffRowAnchor(rows[i]!)) {
-      entries.push({ kind: "row", row: rows[i]! });
-      i += 1;
-      continue;
-    }
-    const runStart = i;
-    while (i < rows.length && !isBilingualDiffRowAnchor(rows[i]!)) {
-      i += 1;
-    }
-    const runEnd = i;
-    const isLeading = runStart === 0;
-    const isTrailing = runEnd === rows.length;
-    const keepStart = isLeading ? 0 : contextLines;
-    const keepEnd = isTrailing ? 0 : contextLines;
-    const collapsibleCount = runEnd - runStart - keepStart - keepEnd;
-
-    if (collapsibleCount <= 2) {
-      for (let j = runStart; j < runEnd; j += 1) {
-        entries.push({ kind: "row", row: rows[j]! });
-      }
-      continue;
-    }
-
-    for (let j = runStart; j < runStart + keepStart; j += 1) {
-      entries.push({ kind: "row", row: rows[j]! });
-    }
-    const midStart = runStart + keepStart;
-    const midEnd = runEnd - keepEnd;
-    entries.push({
-      kind: "collapsed",
-      id: `bilingual-diff-collapse-${midStart}-${midEnd}`,
-      startIndex: midStart,
-      count: midEnd - midStart,
-      rows: rows.slice(midStart, midEnd),
-    });
-    for (let j = midEnd; j < runEnd; j += 1) {
-      entries.push({ kind: "row", row: rows[j]! });
-    }
-  }
-  return entries;
-}
-
-function isSameSecondary(a: SecondaryText, b: SecondaryText): boolean {
-  if (a.doc_id !== b.doc_id) {
-    return false;
-  }
-  const aChange = a.change ?? null;
-  const bChange = b.change ?? null;
-  if (aChange === null && bChange === null) {
-    return true;
-  }
-  if (aChange === null || bChange === null || aChange.kind !== bChange.kind) {
-    return false;
-  }
-  if (aChange.kind === "modified" && bChange.kind === "modified") {
-    return aChange.old_doc_id === bChange.old_doc_id;
-  }
-  return true;
-}
-
-export function collectSharedSecondary(keys: readonly HydratedKey[]): SharedSecondarySummary {
-  const withSecondary = keys.filter(
-    (k): k is HydratedKey & { secondary: SecondaryText } =>
-      k.secondary !== undefined && k.secondary !== null,
+export function collectSharedSecondary(keys: readonly HydratedKey[]): {
+  readonly shared: SecondaryText | null;
+  readonly differingByKey: ReadonlyMap<string, SecondaryText>;
+} {
+  const withSec = keys.filter(
+    (k): k is HydratedKey & { secondary: SecondaryText } => k.secondary != null,
   );
-  if (withSecondary.length === 0) {
-    return { shared: null, differingByKey: new Map() };
-  }
-  const primary = withSecondary[0]!.secondary;
-  const differing = new Map<string, SecondaryText>();
-  for (const key of withSecondary.slice(1)) {
-    if (!isSameSecondary(key.secondary, primary)) {
-      differing.set(key.text_key, key.secondary);
-    }
-  }
-  return { shared: primary, differingByKey: differing };
+  if (!withSec.length) return { shared: null, differingByKey: new Map() };
+  const primary = withSec[0]!.secondary;
+  const isSame = (a: SecondaryText, b: SecondaryText) => {
+    if (a.doc_id !== b.doc_id) return false;
+    const [ac, bc] = [a.change ?? null, b.change ?? null];
+    if (!ac || !bc) return ac === bc;
+    return (
+      ac.kind === bc.kind &&
+      (ac.kind !== "modified" || (bc.kind === "modified" && ac.old_doc_id === bc.old_doc_id))
+    );
+  };
+  return {
+    shared: primary,
+    differingByKey: new Map(
+      withSec
+        .slice(1)
+        .filter((k) => !isSame(k.secondary, primary))
+        .map((k) => [k.text_key, k.secondary]),
+    ),
+  };
 }
 
-function normalizeSpeakerSignal(value: string | null | undefined): string | null {
-  if (typeof value !== "string") {
-    return null;
-  }
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
+export function formatDialogueSpeaker(input: {
+  readonly speaker_name?: string | null;
+  readonly override_speaker_name?: string | null;
+  readonly title_speaker_name?: string | null;
+}) {
+  const clean = (v: string | null | undefined) => (typeof v === "string" ? v.trim() || null : null);
+  const [primary, rawOverride, rawTitle] = [
+    clean(input.speaker_name),
+    clean(input.override_speaker_name),
+    clean(input.title_speaker_name),
+  ];
+  const override = rawOverride !== primary ? rawOverride : null;
+  const title = rawTitle !== primary && rawTitle !== override ? rawTitle : null;
+  const displayName = override ?? primary ?? rawTitle;
+  return displayName === null
+    ? null
+    : {
+        rolePrefix: override !== null ? primary : null,
+        displayName,
+        title: override !== null || primary !== null ? title : null,
+        primary,
+        override,
+      };
 }
 
-export function formatDialogueSpeaker(input: SpeakerSignalsInput): FormattedSpeakerSignals | null {
-  const primary = normalizeSpeakerSignal(input.speaker_name);
-  const rawOverride = normalizeSpeakerSignal(input.override_speaker_name);
-  const rawTitle = normalizeSpeakerSignal(input.title_speaker_name);
-  const effectiveOverride = rawOverride !== null && rawOverride !== primary ? rawOverride : null;
-  const effectiveTitle =
-    rawTitle !== null && rawTitle !== primary && rawTitle !== effectiveOverride ? rawTitle : null;
-
-  if (effectiveOverride !== null) {
-    return {
-      rolePrefix: primary,
-      displayName: effectiveOverride,
-      title: effectiveTitle,
-      primary,
-      override: effectiveOverride,
-    };
-  }
-  if (primary !== null) {
-    return {
-      rolePrefix: null,
-      displayName: primary,
-      title: effectiveTitle,
-      primary,
-      override: null,
-    };
-  }
-  if (rawTitle !== null) {
-    return {
-      rolePrefix: null,
-      displayName: rawTitle,
-      title: null,
-      primary: null,
-      override: null,
-    };
-  }
-  return null;
-}
-
-export function shouldShowKeyVersionSpan(
+export const shouldShowKeyVersionSpan = (
   key: Pick<HydratedKey, "version_spans" | "in_latest_rel" | "in_latest_beta">,
   valueFirstSeen: string,
   channel: "BETA" | "REL",
-): boolean {
-  if (key.version_spans.trim().length === 0) {
-    return false;
-  }
-  const inLatest = channel === "BETA" ? key.in_latest_beta : key.in_latest_rel;
-  return !(inLatest && key.version_spans === valueFirstSeen);
-}
+): boolean =>
+  Boolean(key.version_spans.trim()) &&
+  !(
+    (channel === "BETA" ? key.in_latest_beta : key.in_latest_rel) &&
+    key.version_spans === valueFirstSeen
+  );

@@ -5,18 +5,24 @@ import type {
   CollectionSummary,
   QuestSeriesSummary,
   QuestTagQuest,
+  SpeakerSummary,
 } from "@/generated/types";
 import {
+  buildDialogueActivityUrl,
+  buildDialogueChapterUrl,
+  buildDialogueCollectionUrl,
+  buildDialogueSeriesUrl,
+  getCollectionKindLabel,
   getPoolLabel,
   getQuestTagLabel,
   matchesDialogueChangeFilter,
   type DialogueChangeFilter,
   type DialogueModeSub,
 } from "@/lib/dialogue-url.ts";
-import type { Messages } from "@/lib/i18n.svelte.ts";
+import { formatMessage, type Messages } from "@/lib/i18n.svelte.ts";
+import type { Channel, Locale } from "@/lib/search-url.ts";
 
 export const MAX_AUTOCOMPLETE_QUERY_CHARS = 128;
-
 export const KNOWN_POOL_IDS: readonly string[] = [
   "talk_type:GADGET",
   "talk_type:FREE",
@@ -26,267 +32,157 @@ export const KNOWN_POOL_IDS: readonly string[] = [
   "talk_type:OTHER",
 ];
 
-export type DialogueIdPrefix =
-  | "chapter"
-  | "series"
-  | "activity"
-  | "anecdote"
-  | "quest"
-  | "npc"
-  | "homeworld"
-  | "gcg"
-  | "role_combat";
+type PreparedQuery = ReturnType<typeof prepareFilterQuery>;
+export type MappedCollectionHit = NonNullable<ReturnType<typeof mapCollectionHit>>;
 
-export interface PreparedFilterQuery {
-  readonly raw: string;
-  readonly base: string;
-  readonly withoutPunct: string;
-  readonly spacedPunct: string;
-  readonly digitsOnly: string | null;
-  readonly prefixedId: { readonly prefix: string; readonly id: number } | null;
-}
+const COLLECTION_PREFIXES = new Set<string>([
+  "quest",
+  "anecdote",
+  "homeworld",
+  "gcg",
+  "role_combat",
+  "npc",
+]);
 
-export interface QuickJumpTagMatch {
-  readonly tag: string;
-  readonly label: string;
-}
-
-export interface QuickJumpPoolMatch {
-  readonly collectionId: string;
-  readonly label: string;
-}
-
-export interface DialogueChangeCounts {
-  readonly changed: number;
-  readonly new: number;
-}
-
-const COMBINING_MARKS_RE = /\p{Mn}+/gu;
-const PUNCT_SYMBOL_RE = /[\p{P}\p{S}]+/gu;
-const WHITESPACE_RE = /\s+/g;
-const PREFIXED_ID_RE = /^([a-z_]+)\s*:\s*(\d+)$/;
-const DIGITS_ONLY_RE = /^\d+$/;
-
-export function normalizeFilterText(text: string): string {
-  return text
+export const normalizeFilterText = (text: string): string =>
+  text
     .normalize("NFKC")
     .normalize("NFD")
-    .replace(COMBINING_MARKS_RE, "")
+    .replace(/\p{Mn}+/gu, "")
     .toLowerCase()
-    .replace(WHITESPACE_RE, " ")
+    .replace(/\s+/g, " ")
     .trim();
-}
 
-function stripPunctuation(normalized: string): string {
-  return normalized.replace(PUNCT_SYMBOL_RE, "").replace(WHITESPACE_RE, " ").trim();
-}
+const cleanPunct = (s: string, rep: string): string =>
+  s
+    .replace(/[\p{P}\p{S}]+/gu, rep)
+    .replace(/\s+/g, " ")
+    .trim();
 
-function spacePunctuation(normalized: string): string {
-  return normalized.replace(PUNCT_SYMBOL_RE, " ").replace(WHITESPACE_RE, " ").trim();
-}
-
-export function prepareFilterQuery(rawQuery: string): PreparedFilterQuery {
-  const base = normalizeFilterText(rawQuery);
-  const withoutPunct = stripPunctuation(base);
-  const spacedPunct = spacePunctuation(base);
-  const digitsOnly = DIGITS_ONLY_RE.test(base) ? base : null;
-  let prefixedId: { readonly prefix: string; readonly id: number } | null = null;
-  const match = PREFIXED_ID_RE.exec(base);
-  if (match !== null) {
-    const prefix = match[1];
-    const digits = match[2];
-    if (prefix !== undefined && digits !== undefined) {
-      const parsed = Number.parseInt(digits, 10);
-      if (Number.isSafeInteger(parsed)) {
-        prefixedId = { prefix, id: parsed };
-      }
-    }
-  }
+export function prepareFilterQuery(raw: string) {
+  const base = normalizeFilterText(raw);
+  const m = /^([a-z_]+)\s*:\s*(\d+)$/.exec(base);
+  const parsed = m?.[2] ? Number.parseInt(m[2], 10) : Number.NaN;
   return {
-    raw: rawQuery,
+    raw,
     base,
-    withoutPunct,
-    spacedPunct,
-    digitsOnly,
-    prefixedId,
+    withoutPunct: cleanPunct(base, ""),
+    spacedPunct: cleanPunct(base, " "),
+    digitsOnly: /^\d+$/.test(base) ? base : null,
+    prefixedId: m?.[1] && Number.isSafeInteger(parsed) ? { prefix: m[1], id: parsed } : null,
   };
 }
 
-function ensurePrepared(query: string | PreparedFilterQuery): PreparedFilterQuery {
-  return typeof query === "string" ? prepareFilterQuery(query) : query;
-}
+const ensurePrepared = (q: string | PreparedQuery): PreparedQuery =>
+  typeof q === "string" ? prepareFilterQuery(q) : q;
 
-function normalizedCandidateMatches(candidate: string, query: PreparedFilterQuery): boolean {
+const matchRank = (candidate: string, q: PreparedQuery): 0 | 1 | 2 | null => {
   const base = normalizeFilterText(candidate);
-  if (base.length === 0) {
-    return false;
-  }
-  if (base.includes(query.base)) {
-    return true;
-  }
-  if (query.withoutPunct.length > 0 && stripPunctuation(base).includes(query.withoutPunct)) {
-    return true;
-  }
-  if (query.spacedPunct.length > 0 && spacePunctuation(base).includes(query.spacedPunct)) {
-    return true;
-  }
-  return false;
-}
+  if (!base) return null;
+  const forms: readonly (readonly [string, string])[] = [
+    [base, q.base],
+    [cleanPunct(base, ""), q.withoutPunct],
+    [cleanPunct(base, " "), q.spacedPunct],
+  ];
+  return forms.some(([a, b]) => b && a === b)
+    ? 0
+    : forms.some(([a, b]) => b && a.startsWith(b))
+      ? 1
+      : forms.some(([a, b]) => b && a.includes(b))
+        ? 2
+        : null;
+};
 
 export function matchesNormalizedFields(
   fields: readonly (string | null | undefined)[],
-  query: string | PreparedFilterQuery,
+  query: string | PreparedQuery,
 ): boolean {
-  const prepared = ensurePrepared(query);
-  if (prepared.base.length === 0) {
-    return true;
-  }
+  const q = ensurePrepared(query);
+  if (!q.base) return true;
   const nonEmpty: string[] = [];
   for (const field of fields) {
-    if (field !== null && field !== undefined && field.trim().length > 0) {
-      if (normalizedCandidateMatches(field, prepared)) {
-        return true;
-      }
+    if (field?.trim()) {
+      if (matchRank(field, q) !== null) return true;
       nonEmpty.push(field);
     }
   }
-  if (nonEmpty.length > 1) {
-    return normalizedCandidateMatches(nonEmpty.join(" "), prepared);
-  }
-  return false;
+  return nonEmpty.length > 1 && matchRank(nonEmpty.join(" "), q) !== null;
 }
 
-export function matchesPrefixedOrNumericId(
-  prefix: DialogueIdPrefix,
+function matchesId(
+  prefix: string,
   id: number | null | undefined,
   collectionId: string | null | undefined,
-  query: string | PreparedFilterQuery,
+  q: PreparedQuery,
 ): boolean {
-  const prepared = ensurePrepared(query);
-  const expectedPrefixWithColon = `${prefix}:`;
-  if (prepared.prefixedId !== null) {
-    if (prepared.prefixedId.prefix !== prefix) {
-      return false;
-    }
-    if (id !== null && id !== undefined && id === prepared.prefixedId.id) {
-      return true;
-    }
-    if (
-      collectionId !== null &&
-      collectionId !== undefined &&
-      collectionId.toLowerCase() === `${expectedPrefixWithColon}${prepared.prefixedId.id}`
-    ) {
-      return true;
-    }
-    return false;
+  const colon = `${prefix}:`;
+  if (q.prefixedId) {
+    return (
+      q.prefixedId.prefix === prefix &&
+      (id === q.prefixedId.id || collectionId?.toLowerCase() === `${colon}${q.prefixedId.id}`)
+    );
   }
-  if (prepared.digitsOnly !== null) {
-    if (id !== null && id !== undefined && String(id).includes(prepared.digitsOnly)) {
-      return true;
-    }
-    if (collectionId !== null && collectionId !== undefined) {
-      const lowered = collectionId.toLowerCase();
-      const body = lowered.startsWith(expectedPrefixWithColon)
-        ? lowered.slice(expectedPrefixWithColon.length)
-        : lowered;
-      if (body.includes(prepared.digitsOnly)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  if (!q.digitsOnly) return false;
+  if (id != null && String(id).includes(q.digitsOnly)) return true;
+  if (!collectionId) return false;
+  const low = collectionId.toLowerCase();
+  return (low.startsWith(colon) ? low.slice(colon.length) : low).includes(q.digitsOnly);
 }
 
-export function matchesChapterQuery(
-  chapter: Pick<
+const matchesEntity = (
+  query: string | PreparedQuery,
+  idHit: (q: PreparedQuery) => boolean,
+  fields: readonly (string | null | undefined)[],
+): boolean => {
+  const q = ensurePrepared(query);
+  return !q.base || idHit(q) || matchesNormalizedFields(fields, q);
+};
+
+export const matchesChapterQuery = (
+  c: Pick<
     ChapterSummary,
     "chapter_id" | "num" | "title" | "image_title" | "quest_titles" | "series_ids"
   >,
-  query: string | PreparedFilterQuery,
-): boolean {
-  const prepared = ensurePrepared(query);
-  if (prepared.base.length === 0) {
-    return true;
-  }
-  if (matchesPrefixedOrNumericId("chapter", chapter.chapter_id, null, prepared)) {
-    return true;
-  }
-  for (const seriesId of chapter.series_ids ?? []) {
-    if (matchesPrefixedOrNumericId("series", seriesId, null, prepared)) {
-      return true;
-    }
-  }
-  return matchesNormalizedFields(
-    [chapter.num, chapter.title, chapter.image_title, ...(chapter.quest_titles ?? [])],
-    prepared,
+  query: string | PreparedQuery,
+): boolean =>
+  matchesEntity(
+    query,
+    (q) =>
+      matchesId("chapter", c.chapter_id, null, q) ||
+      (c.series_ids ?? []).some((id) => matchesId("series", id, null, q)),
+    [c.num, c.title, c.image_title, ...(c.quest_titles ?? [])],
   );
-}
 
-export function matchesQuestSeriesQuery(
-  series: Pick<QuestSeriesSummary, "series_id" | "title" | "quest_titles">,
-  query: string | PreparedFilterQuery,
-): boolean {
-  const prepared = ensurePrepared(query);
-  if (prepared.base.length === 0) {
-    return true;
-  }
-  if (matchesPrefixedOrNumericId("series", series.series_id, null, prepared)) {
-    return true;
-  }
-  return matchesNormalizedFields([series.title, ...(series.quest_titles ?? [])], prepared);
-}
+export const matchesQuestSeriesQuery = (
+  s: Pick<QuestSeriesSummary, "series_id" | "title" | "quest_titles">,
+  query: string | PreparedQuery,
+): boolean =>
+  matchesEntity(query, (q) => matchesId("series", s.series_id, null, q), [
+    s.title,
+    ...(s.quest_titles ?? []),
+  ]);
 
-export function matchesActivityQuery(
-  activity: Pick<ActivitySummary, "activity_id" | "title">,
-  query: string | PreparedFilterQuery,
-): boolean {
-  const prepared = ensurePrepared(query);
-  if (prepared.base.length === 0) {
-    return true;
-  }
-  if (matchesPrefixedOrNumericId("activity", activity.activity_id, null, prepared)) {
-    return true;
-  }
-  return matchesNormalizedFields([activity.title], prepared);
-}
+export const matchesActivityQuery = (
+  a: Pick<ActivitySummary, "activity_id" | "title">,
+  query: string | PreparedQuery,
+): boolean => matchesEntity(query, (q) => matchesId("activity", a.activity_id, null, q), [a.title]);
 
-export function matchesAnecdoteQuery(
-  anecdote: Pick<CollectionSummary, "collection_id" | "source_id" | "title">,
-  query: string | PreparedFilterQuery,
-): boolean {
-  const prepared = ensurePrepared(query);
-  if (prepared.base.length === 0) {
-    return true;
-  }
-  if (
-    matchesPrefixedOrNumericId("anecdote", anecdote.source_id, anecdote.collection_id, prepared)
-  ) {
-    return true;
-  }
-  return matchesNormalizedFields([anecdote.title], prepared);
-}
+export const matchesAnecdoteQuery = (
+  a: Pick<CollectionSummary, "collection_id" | "source_id" | "title">,
+  query: string | PreparedQuery,
+): boolean =>
+  matchesEntity(query, (q) => matchesId("anecdote", a.source_id, a.collection_id, q), [a.title]);
 
-export function matchesCollectionQuery(
-  item: Pick<CollectionSummary, "collection_id" | "kind" | "source_id" | "title">,
-  query: string | PreparedFilterQuery,
-): boolean {
-  const prepared = ensurePrepared(query);
-  if (prepared.base.length === 0) {
-    return true;
-  }
-  if (
-    (item.kind === "quest" ||
-      item.kind === "anecdote" ||
-      item.kind === "homeworld" ||
-      item.kind === "gcg" ||
-      item.kind === "role_combat" ||
-      item.kind === "npc") &&
-    matchesPrefixedOrNumericId(item.kind, item.source_id, item.collection_id, prepared)
-  ) {
-    return true;
-  }
-  return matchesNormalizedFields([item.title, item.collection_id], prepared);
-}
+export const matchesCollectionQuery = (
+  it: Pick<CollectionSummary, "collection_id" | "kind" | "source_id" | "title">,
+  query: string | PreparedQuery,
+): boolean =>
+  matchesEntity(
+    query,
+    (q) =>
+      COLLECTION_PREFIXES.has(it.kind) && matchesId(it.kind, it.source_id, it.collection_id, q),
+    [it.title, it.collection_id],
+  );
 
 export function filterModeCollections<
   T extends Pick<
@@ -296,164 +192,208 @@ export function filterModeCollections<
 >(
   items: readonly T[],
   sub: DialogueModeSub | null,
-  query: string | PreparedFilterQuery,
+  query: string | PreparedQuery,
   change: DialogueChangeFilter = "all",
 ): T[] {
-  const prepared = ensurePrepared(query);
-  return items.filter((item) => {
-    if (sub !== null && item.kind !== sub) {
-      return false;
-    }
-    if (!matchesCollectionQuery(item, prepared)) {
-      return false;
-    }
-    return matchesDialogueChangeFilter(item.changelog_status, change);
-  });
+  const q = ensurePrepared(query);
+  return items.filter(
+    (it) =>
+      (sub === null || it.kind === sub) &&
+      matchesCollectionQuery(it, q) &&
+      matchesDialogueChangeFilter(it.changelog_status, change),
+  );
 }
 
-export function matchesTagQuestQuery(
+export const matchesTagQuestQuery = (
   quest: Pick<
     QuestTagQuest,
     "quest_id" | "collection_id" | "title" | "chapter_num" | "chapter_title"
   >,
-  query: string | PreparedFilterQuery,
-): boolean {
-  const prepared = ensurePrepared(query);
-  if (prepared.base.length === 0) {
-    return true;
-  }
-  if (matchesPrefixedOrNumericId("quest", quest.quest_id, quest.collection_id, prepared)) {
-    return true;
-  }
-  return matchesNormalizedFields([quest.title, quest.chapter_num, quest.chapter_title], prepared);
-}
+  query: string | PreparedQuery,
+): boolean =>
+  matchesEntity(query, (q) => matchesId("quest", quest.quest_id, quest.collection_id, q), [
+    quest.title,
+    quest.chapter_num,
+    quest.chapter_title,
+  ]);
 
-export function countDialogueChanges(
+export const countDialogueChanges = (
   items: readonly { readonly changelog_status?: "changed" | "new" | null }[],
-): DialogueChangeCounts {
-  let changed = 0;
-  let added = 0;
-  for (const item of items) {
-    if (item.changelog_status === "new") {
-      changed += 1;
-      added += 1;
-    } else if (item.changelog_status === "changed") {
-      changed += 1;
-    }
+) => {
+  let [changed, added] = [0, 0];
+  for (const it of items) {
+    if (it.changelog_status === "new") [changed, added] = [changed + 1, added + 1];
+    else if (it.changelog_status === "changed") changed += 1;
   }
   return { changed, new: added };
-}
+};
 
-export function isPoolCollectionKind(
+export const isPoolCollectionKind = (
   kind: CollectionSearchHit["collection_kind"] | CollectionSummary["kind"],
-): boolean {
-  return kind === "talk_type" || kind === "global_dialog" || kind === "reminder";
+): boolean => kind === "talk_type" || kind === "global_dialog" || kind === "reminder";
+
+export const isPoolCollectionId = (id: string): boolean =>
+  id.startsWith("talk_type:") || id === "global_dialog" || id === "reminder";
+
+export const isPoolCollectionHit = (
+  item: Pick<CollectionSearchHit, "collection_kind" | "collection_id">,
+): boolean =>
+  isPoolCollectionKind(item.collection_kind) ||
+  (item.collection_id != null && isPoolCollectionId(item.collection_id));
+
+function rankQuickJump<T>(
+  rawQuery: string,
+  entries: readonly { readonly item: T; readonly candidates: readonly string[] }[],
+): readonly T[] {
+  const q = prepareFilterQuery(rawQuery);
+  if (!q.base) return [];
+  return entries
+    .flatMap((e, i) => {
+      const ranks = e.candidates
+        .map((c) => matchRank(c, q))
+        .filter((r): r is 0 | 1 | 2 => r !== null);
+      return ranks.length ? [{ rank: Math.min(...ranks), i, item: e.item }] : [];
+    })
+    .toSorted((a, b) => a.rank - b.rank || a.i - b.i)
+    .map((x) => x.item);
 }
 
-function matchRank(candidates: readonly string[], query: PreparedFilterQuery): number | null {
-  let best: number | null = null;
-  for (const rawCandidate of candidates) {
-    const base = normalizeFilterText(rawCandidate);
-    if (base.length === 0) {
-      continue;
-    }
-    const noPunct = stripPunctuation(base);
-    const spPunct = spacePunctuation(base);
-    let rank: number | null = null;
-    if (
-      base === query.base ||
-      (query.withoutPunct.length > 0 && noPunct === query.withoutPunct) ||
-      (query.spacedPunct.length > 0 && spPunct === query.spacedPunct)
-    ) {
-      rank = 0;
-    } else if (
-      base.startsWith(query.base) ||
-      (query.withoutPunct.length > 0 && noPunct.startsWith(query.withoutPunct)) ||
-      (query.spacedPunct.length > 0 && spPunct.startsWith(query.spacedPunct))
-    ) {
-      rank = 1;
-    } else if (
-      base.includes(query.base) ||
-      (query.withoutPunct.length > 0 && noPunct.includes(query.withoutPunct)) ||
-      (query.spacedPunct.length > 0 && spPunct.includes(query.spacedPunct))
-    ) {
-      rank = 2;
-    }
-    if (rank !== null && (best === null || rank < best)) {
-      best = rank;
-    }
-  }
-  return best;
-}
-
-export function matchQuickJumpTags(
+export const matchQuickJumpTags = (
   rawQuery: string,
   t: Messages,
   extraTags: readonly string[] = [],
-): readonly QuickJumpTagMatch[] {
-  const prepared = prepareFilterQuery(rawQuery);
-  if (prepared.base.length === 0) {
-    return [];
-  }
-  const seen = new Set<string>();
-  const allTags: string[] = [];
-  for (const tag of Object.keys(t.dialogue.questTags)) {
-    if (!seen.has(tag)) {
-      seen.add(tag);
-      allTags.push(tag);
-    }
-  }
-  for (const tag of extraTags) {
-    if (tag.length > 0 && !seen.has(tag)) {
-      seen.add(tag);
-      allTags.push(tag);
-    }
-  }
-  const scored: Array<{
-    readonly rank: number;
-    readonly index: number;
-    readonly item: QuickJumpTagMatch;
-  }> = [];
-  for (let i = 0; i < allTags.length; i += 1) {
-    const tag = allTags[i]!;
-    const label = getQuestTagLabel(tag, t);
-    const rank = matchRank([label, tag], prepared);
-    if (rank !== null) {
-      scored.push({ rank, index: i, item: { tag, label } });
-    }
-  }
-  scored.sort((a, b) => a.rank - b.rank || a.index - b.index);
-  return scored.map((entry) => entry.item);
-}
+) =>
+  rankQuickJump(
+    rawQuery,
+    [...new Set([...Object.keys(t.dialogue.questTags), ...extraTags.filter(Boolean)])].map(
+      (tag) => {
+        const label = getQuestTagLabel(tag, t);
+        return { item: { tag, label }, candidates: [label, tag] };
+      },
+    ),
+  );
 
-export function matchQuickJumpPools(
+export const matchQuickJumpPools = (
   rawQuery: string,
   t: Messages,
   excludedIds?: ReadonlySet<string>,
-): readonly QuickJumpPoolMatch[] {
-  const prepared = prepareFilterQuery(rawQuery);
-  if (prepared.base.length === 0) {
-    return [];
+) =>
+  rankQuickJump(
+    rawQuery,
+    KNOWN_POOL_IDS.filter((id) => !excludedIds?.has(id)).map((collectionId) => {
+      const label = getPoolLabel(collectionId, t);
+      return {
+        item: { collectionId, label },
+        candidates: [label, collectionId, collectionId.replace(/^talk_type:/, "")],
+      };
+    }),
+  );
+
+export function formatSpeakerCountMeta(
+  speaker: Pick<SpeakerSummary, "line_count" | "override_line_count" | "title_line_count">,
+  t: Messages,
+  formatNum: (value: number) => string,
+  showZero = false,
+): string {
+  const [p, o, ti] = [
+    speaker.line_count ?? 0,
+    speaker.override_line_count ?? 0,
+    speaker.title_line_count ?? 0,
+  ];
+  const f = t.search.filters;
+  if (o === 0 && ti === 0) {
+    return p > 0 || showZero ? formatMessage(f.speakerLines, { count: formatNum(p) }) : "";
   }
-  const scored: Array<{
-    readonly rank: number;
-    readonly index: number;
-    readonly item: QuickJumpPoolMatch;
-  }> = [];
-  for (let i = 0; i < KNOWN_POOL_IDS.length; i += 1) {
-    const collectionId = KNOWN_POOL_IDS[i]!;
-    if (excludedIds?.has(collectionId)) {
-      continue;
-    }
-    const label = getPoolLabel(collectionId, t);
-    const suffix = collectionId.startsWith("talk_type:")
-      ? collectionId.slice("talk_type:".length)
-      : collectionId;
-    const rank = matchRank([label, collectionId, suffix], prepared);
-    if (rank !== null) {
-      scored.push({ rank, index: i, item: { collectionId, label } });
-    }
+  const parts = (
+    [
+      [p, f.speakerSignalPrimary],
+      [o, f.speakerSignalOverride],
+      [ti, f.speakerSignalTitle],
+    ] as const
+  ).flatMap(([n, tpl]) => (n > 0 ? [formatMessage(tpl, { count: formatNum(n) })] : []));
+  return parts.length
+    ? parts.join(" · ")
+    : showZero
+      ? formatMessage(f.speakerLines, { count: formatNum(0) })
+      : "";
+}
+
+export function mapCollectionHit(
+  hit: CollectionSearchHit,
+  t: Messages,
+  options: { readonly channel?: Channel; readonly locale?: Locale } = {},
+) {
+  const { channel = "REL", locale = "CHS" } = options;
+  const mk = (
+    kind: "chapter" | "series" | "activity" | "pool" | "collection",
+    targetId: string,
+    rawLabel: string,
+    fallback: string,
+    href: string,
+    meta: {
+      metaPrefix?: string | null;
+      metaDataTitle?: string | null;
+      metaCode?: string | null;
+    } = {},
+  ) => ({
+    kind,
+    targetId,
+    label: rawLabel || fallback,
+    labelIsData: rawLabel.length > 0,
+    metaPrefix: meta.metaPrefix ?? null,
+    metaDataTitle: meta.metaDataTitle ?? null,
+    metaCode: meta.metaCode ?? null,
+    href,
+  });
+  const [kinds, browse] = [t.search.filters.matchKinds, t.dialogue.browse];
+  const withFam = (base: string) => (hit.quest_family ? `${base} · ${hit.quest_family}` : base);
+
+  if (hit.match_kind === "chapter" && hit.chapter_id != null) {
+    return mk(
+      "chapter",
+      String(hit.chapter_id),
+      [hit.num, hit.title].filter((p) => p?.trim()).join(" "),
+      formatMessage(browse.untitledChapter, { id: hit.chapter_id }),
+      buildDialogueChapterUrl(hit.chapter_id, locale, channel),
+      { metaPrefix: withFam(kinds.chapter) },
+    );
   }
-  scored.sort((a, b) => a.rank - b.rank || a.index - b.index);
-  return scored.map((entry) => entry.item);
+  if (hit.match_kind === "series" && hit.series_id != null) {
+    return mk(
+      "series",
+      String(hit.series_id),
+      hit.title?.trim() ?? "",
+      formatMessage(browse.untitledSeries, { id: hit.series_id }),
+      buildDialogueSeriesUrl(hit.series_id, locale, channel),
+      { metaPrefix: withFam(kinds.series), metaCode: `series:${hit.series_id}` },
+    );
+  }
+  if (hit.match_kind === "activity" && hit.activity_id != null) {
+    return mk(
+      "activity",
+      String(hit.activity_id),
+      hit.title?.trim() ?? "",
+      formatMessage(browse.untitledActivity, { id: hit.activity_id }),
+      buildDialogueActivityUrl(hit.activity_id, locale, channel),
+      { metaPrefix: kinds.activity },
+    );
+  }
+  const targetId = hit.collection_id ?? hit.direct_collection_id ?? null;
+  if (targetId === null) return null;
+  const href = buildDialogueCollectionUrl(targetId, { channel, locale });
+  if (isPoolCollectionHit(hit)) {
+    return mk("pool", targetId, "", getPoolLabel(targetId, t), href, { metaCode: targetId });
+  }
+  const metaPrefix =
+    hit.quest_family ??
+    (hit.collection_kind ? getCollectionKindLabel(hit.collection_kind, t) : null);
+  const metaDataTitle = hit.parent_title?.trim() || null;
+  return mk(
+    "collection",
+    targetId,
+    hit.title?.trim() ?? "",
+    formatMessage(browse.untitledCollection, { id: targetId }),
+    href,
+    { metaPrefix, metaDataTitle, metaCode: !metaPrefix && !metaDataTitle ? targetId : null },
+  );
 }

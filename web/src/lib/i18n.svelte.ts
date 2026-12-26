@@ -1,58 +1,33 @@
 import catalog from "@/i18n/messages.json";
+import { readStorage, subscribeStorage, writeStorage } from "@/lib/ui.svelte.ts";
 
 export type UiLang = "en" | "zh-Hans";
 
-type StringLeaf = {
-  readonly en: string;
-  readonly "zh-Hans": string;
-};
-
-type StringListLeaf = {
-  readonly en: readonly string[];
-  readonly "zh-Hans": readonly string[];
-};
-
-type CatalogLeaf = StringLeaf | StringListLeaf;
-
-type CatalogBranch = {
-  readonly [key: string]: CatalogNode;
-};
-
-type CatalogNode = CatalogLeaf | CatalogBranch;
-
-type ResolveCatalog<T> = T extends StringLeaf
-  ? string
-  : T extends StringListLeaf
+type Leaf =
+  | { readonly en: string; readonly "zh-Hans": string }
+  | { readonly en: readonly string[]; readonly "zh-Hans": readonly string[] };
+type CatalogNode = Leaf | { readonly [key: string]: CatalogNode };
+type ResolveCatalog<T> = T extends { readonly en: infer V; readonly "zh-Hans": unknown }
+  ? V extends readonly string[]
     ? readonly string[]
-    : { readonly [K in keyof T]: ResolveCatalog<T[K]> };
-
-type ResolvedBranch = {
-  readonly [key: string]: ResolvedNode;
-};
-
-type ResolvedNode = string | readonly string[] | ResolvedBranch;
-
-const verifiedCatalog = catalog satisfies CatalogNode;
-
-export type Messages = ResolveCatalog<typeof verifiedCatalog>;
+    : string
+  : { readonly [K in keyof T]: ResolveCatalog<T[K]> };
 type MessageParams = Readonly<Record<string, string | number>>;
 
-function isCatalogLeaf(node: CatalogNode): node is CatalogLeaf {
-  if (!Object.hasOwn(node, "en") || !Object.hasOwn(node, "zh-Hans")) {
-    return false;
-  }
-  const enValue = node["en"];
-  const zhValue = node["zh-Hans"];
-  return (
-    (typeof enValue === "string" && typeof zhValue === "string") ||
-    (Array.isArray(enValue) && Array.isArray(zhValue))
-  );
-}
+const verifiedCatalog = catalog satisfies CatalogNode;
+export type Messages = ResolveCatalog<typeof verifiedCatalog>;
 
-function projectBranch(branch: CatalogBranch, lang: UiLang): ResolvedBranch {
-  const out: Record<string, ResolvedNode> = {};
+function projectBranch(branch: Readonly<Record<string, CatalogNode>>, lang: UiLang): unknown {
+  const out: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(branch)) {
-    out[key] = isCatalogLeaf(child) ? child[lang] : projectBranch(child, lang);
+    const isLeaf =
+      Object.hasOwn(child, "en") &&
+      Object.hasOwn(child, "zh-Hans") &&
+      ((typeof child["en"] === "string" && typeof child["zh-Hans"] === "string") ||
+        (Array.isArray(child["en"]) && Array.isArray(child["zh-Hans"])));
+    out[key] = isLeaf
+      ? (child as Leaf)[lang]
+      : projectBranch(child as Readonly<Record<string, CatalogNode>>, lang);
   }
   return out;
 }
@@ -62,124 +37,64 @@ export const messages: Readonly<Record<UiLang, Messages>> = {
   "zh-Hans": projectBranch(verifiedCatalog, "zh-Hans") as Messages,
 };
 
+const numberFormatters: Readonly<Record<UiLang, Intl.NumberFormat>> = {
+  en: new Intl.NumberFormat("en"),
+  "zh-Hans": new Intl.NumberFormat("zh-Hans"),
+};
+
 const STORAGE_KEY = "ui-lang";
 const MESSAGE_TOKEN_RE = /\{([a-zA-Z0-9_]+)\}/g;
 
-export function formatMessage(template: string, params?: MessageParams): string {
-  if (!params) {
-    return template;
-  }
-  return template.replace(MESSAGE_TOKEN_RE, (match: string, key: string): string => {
-    if (!Object.hasOwn(params, key)) {
-      return match;
-    }
-    const value = params[key];
-    return value === undefined ? match : String(value);
-  });
-}
+export const formatMessage = (template: string, params?: MessageParams): string =>
+  params
+    ? template.replace(MESSAGE_TOKEN_RE, (m, k: string) =>
+        Object.hasOwn(params, k) && params[k] !== undefined ? String(params[k]) : m,
+      )
+    : template;
 
-function isBrowser(): boolean {
-  return typeof window !== "undefined" && typeof document !== "undefined";
-}
+const parseUiLang = (v: string | null | undefined): UiLang | null =>
+  v === "en" || v === "zh-Hans" ? v : null;
 
-function parseUiLang(value: string | null | undefined): UiLang | null {
-  if (value === "en" || value === "zh-Hans") {
-    return value;
-  }
-  return null;
-}
+const detectNavigatorLang = (): UiLang =>
+  typeof navigator !== "undefined" &&
+  typeof navigator.language === "string" &&
+  navigator.language.toLowerCase().startsWith("zh")
+    ? "zh-Hans"
+    : "en";
 
-function detectNavigatorLang(): UiLang {
-  if (typeof navigator === "undefined" || typeof navigator.language !== "string") {
-    return "en";
-  }
-  return navigator.language.toLowerCase().startsWith("zh") ? "zh-Hans" : "en";
-}
-
-function readInitialUiLang(): UiLang {
-  if (!isBrowser()) {
-    return "en";
-  }
-  try {
-    const stored = parseUiLang(window.localStorage.getItem(STORAGE_KEY));
-    if (stored !== null) {
-      return stored;
-    }
-  } catch {
-    return detectNavigatorLang();
-  }
-  return detectNavigatorLang();
-}
-
-function writeStoredUiLang(lang: UiLang): boolean {
-  if (!isBrowser()) {
-    return false;
-  }
-  try {
-    window.localStorage.setItem(STORAGE_KEY, lang);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function syncDocumentLang(lang: UiLang): void {
-  if (isBrowser() && document.documentElement.lang !== lang) {
+const syncDocumentLang = (lang: UiLang): void => {
+  if (typeof document !== "undefined" && document.documentElement.lang !== lang) {
     document.documentElement.lang = lang;
   }
-}
+};
 
 class I18nState {
-  #lang = $state<UiLang>("en");
+  lang = $state<UiLang>("en");
+  t = $derived(messages[this.lang]);
 
   constructor() {
-    if (!isBrowser()) {
-      return;
-    }
-
-    this.#lang = readInitialUiLang();
-    syncDocumentLang(this.#lang);
-
-    const handleStorage = (event: StorageEvent): void => {
-      if (event.key !== null && event.key !== STORAGE_KEY) {
-        return;
-      }
-      const next: UiLang =
-        event.key === null
-          ? detectNavigatorLang()
-          : (parseUiLang(event.newValue) ?? detectNavigatorLang());
-      this.#lang = next;
-      syncDocumentLang(next);
-    };
-
-    window.addEventListener("storage", handleStorage);
+    if (typeof document === "undefined") return;
+    this.lang = parseUiLang(readStorage(STORAGE_KEY)) ?? detectNavigatorLang();
+    syncDocumentLang(this.lang);
+    subscribeStorage(STORAGE_KEY, (value) => {
+      this.lang = parseUiLang(value) ?? detectNavigatorLang();
+      syncDocumentLang(this.lang);
+    });
   }
 
-  get lang(): UiLang {
-    return this.#lang;
-  }
-
+  num = (value: number): string => numberFormatters[this.lang].format(value);
+  fmt = (template: string, params?: MessageParams): string => formatMessage(template, params);
+  count = (template: string, value: number, params?: MessageParams): string =>
+    formatMessage(template, { ...params, count: this.num(value) });
   setLang = (next: UiLang): void => {
-    this.#lang = next;
-    writeStoredUiLang(next);
+    this.lang = next;
+    writeStorage(STORAGE_KEY, next);
     syncDocumentLang(next);
   };
-
-  toggle = (): void => {
-    this.setLang(this.#lang === "en" ? "zh-Hans" : "en");
-  };
+  toggle = (): void => this.setLang(this.lang === "en" ? "zh-Hans" : "en");
 }
 
 export const i18n = new I18nState();
-
-export function getUiLang(): UiLang {
-  return i18n.lang;
-}
-
-export function toggleUiLang(): void {
-  i18n.toggle();
-}
-
-export function getMessages(lang: UiLang = i18n.lang): Messages {
-  return messages[lang];
-}
+export const getUiLang = (): UiLang => i18n.lang;
+export const toggleUiLang = (): void => i18n.toggle();
+export const getMessages = (lang: UiLang = i18n.lang): Messages => messages[lang];

@@ -1,400 +1,240 @@
 import type { Attachment } from "svelte/attachments";
 
-export interface IntervalSpec {
-  readonly anchorX: number;
-  readonly width: number;
-}
-
-export interface SolvedInterval {
-  readonly left: number;
-  readonly right: number;
-  readonly dx: number;
-  readonly checkSide: "right" | "left";
-}
-
 export const RUBY_HORIZONTAL_GAP = 8;
 const CHECK_MARGIN_PX = 14;
+const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
+const setWrap = (el: HTMLElement, targetW: number): void => {
+  el.style.setProperty("--ruby-ws", "normal");
+  el.style.setProperty("--ruby-max-w", `${Math.max(1, Math.floor(targetW))}px`);
+};
+
+const sumNums = (xs: readonly number[]): number => xs.reduce((a, b) => a + b, 0);
 
 export function solveSinglePlaneIntervals(
-  items: readonly IntervalSpec[],
+  items: readonly { readonly anchorX: number; readonly width: number }[],
   minX: number,
   maxX: number,
   gap = RUBY_HORIZONTAL_GAP,
-): SolvedInterval[] {
-  if (items.length === 0) {
-    return [];
-  }
+) {
+  if (!items.length) return [];
   const availW = Math.max(0, maxX - minX);
   const widths = items.map((item) => Math.min(item.width, availW));
-  const sumWidths = widths.reduce((sum, w) => sum + w, 0);
-  const effectiveGap =
-    items.length > 1 ? Math.min(gap, (availW - sumWidths) / (items.length - 1)) : gap;
-
-  const lefts = items.map((item, i) => {
-    const w = widths[i]!;
-    const ideal = item.anchorX - w / 2;
-    return Math.max(minX, Math.min(maxX - w, ideal));
-  });
+  const effGap =
+    items.length > 1 ? Math.min(gap, (availW - sumNums(widths)) / (items.length - 1)) : gap;
+  const lefts = items.map((it, i) => clamp(it.anchorX - widths[i]! / 2, minX, maxX - widths[i]!));
 
   for (let i = 1; i < items.length; i += 1) {
-    const prevRight = lefts[i - 1]! + widths[i - 1]!;
-    const minCurr = prevRight + effectiveGap;
+    const minCurr = lefts[i - 1]! + widths[i - 1]! + effGap;
     if (lefts[i]! < minCurr) {
-      const overlap = minCurr - lefts[i]!;
-      const prevBound = i === 1 ? minX : lefts[i - 2]! + widths[i - 2]! + effectiveGap;
-      const pullPrev = Math.min(overlap / 2, Math.max(0, lefts[i - 1]! - prevBound));
-      lefts[i - 1] = lefts[i - 1]! - pullPrev;
-      lefts[i] = lefts[i - 1]! + widths[i - 1]! + effectiveGap;
+      const prevBound = i === 1 ? minX : lefts[i - 2]! + widths[i - 2]! + effGap;
+      lefts[i - 1] =
+        lefts[i - 1]! - Math.min((minCurr - lefts[i]!) / 2, Math.max(0, lefts[i - 1]! - prevBound));
+      lefts[i] = lefts[i - 1]! + widths[i - 1]! + effGap;
     }
   }
-
   const last = items.length - 1;
   if (lefts[last]! + widths[last]! > maxX) {
     lefts[last] = Math.max(minX, maxX - widths[last]!);
     for (let i = last - 1; i >= 0; i -= 1) {
-      const maxPrevRight = lefts[i + 1]! - effectiveGap;
-      if (lefts[i]! + widths[i]! > maxPrevRight) {
+      const maxPrevRight = lefts[i + 1]! - effGap;
+      if (lefts[i]! + widths[i]! > maxPrevRight)
         lefts[i] = Math.max(minX, maxPrevRight - widths[i]!);
-      }
     }
   }
-
   for (let i = 1; i < items.length; i += 1) {
-    const minCurr = lefts[i - 1]! + widths[i - 1]! + effectiveGap;
-    if (lefts[i]! < minCurr) {
-      lefts[i] = Math.min(Math.max(minX, maxX - widths[i]!), minCurr);
-    }
+    const minCurr = lefts[i - 1]! + widths[i - 1]! + effGap;
+    if (lefts[i]! < minCurr) lefts[i] = Math.min(Math.max(minX, maxX - widths[i]!), minCurr);
   }
 
   return items.map((item, i) => {
-    const left = lefts[i]!;
-    const width = widths[i]!;
+    const [left, width] = [lefts[i]!, widths[i]!];
     const right = left + width;
-    const dx = Math.round((left + width / 2 - item.anchorX) * 10) / 10;
-    const nextLeft = i + 1 < items.length ? lefts[i + 1]! : maxX;
-    const roomRight = Math.min(maxX, nextLeft) - right;
-    const prevRight = i > 0 ? lefts[i - 1]! + widths[i - 1]! : minX;
-    const roomLeft = left - Math.max(minX, prevRight);
-    const checkSide: "right" | "left" =
-      roomRight < CHECK_MARGIN_PX && (roomLeft >= CHECK_MARGIN_PX || roomLeft > roomRight)
+    const roomR = Math.min(maxX, i + 1 < items.length ? lefts[i + 1]! : maxX) - right;
+    const roomL = left - Math.max(minX, i > 0 ? lefts[i - 1]! + widths[i - 1]! : minX);
+    return {
+      left,
+      right,
+      dx: Math.round((left + width / 2 - item.anchorX) * 10) / 10,
+      checkSide: (roomR < CHECK_MARGIN_PX && (roomL >= CHECK_MARGIN_PX || roomL > roomR)
         ? "left"
-        : "right";
-    return { left, right, dx, checkSide };
+        : "right") as "right" | "left",
+    };
   });
 }
 
-function findBlockContainer(root: HTMLElement): HTMLElement {
-  let curr: HTMLElement | null = root.parentElement;
-  while (curr !== null) {
-    const display = getComputedStyle(curr).display;
-    if (!display.startsWith("inline") && display !== "contents") {
-      return curr;
+function measureAnchorPoint(wrap: HTMLElement) {
+  const anchors: readonly (readonly [string, (r: DOMRect) => number])[] = [
+    ['[data-ruby-anchor="single"]', (r) => r.left + r.width / 2],
+    ["[data-ruby-prefix]", (r) => r.right],
+    ["[data-ruby-suffix]", (r) => r.left],
+  ];
+  for (const [sel, getX] of anchors) {
+    const el = wrap.querySelector<HTMLElement>(sel);
+    if (el) {
+      const r = el.getBoundingClientRect();
+      return { anchorX: getX(r), baseY: r.bottom };
     }
-    curr = curr.parentElement;
   }
-  return root;
+  const r = wrap.getBoundingClientRect();
+  return { anchorX: r.left + r.width / 2, baseY: r.bottom };
 }
 
-interface MeasuredRuby {
-  readonly wrap: HTMLElement;
-  readonly floatEl: HTMLElement;
-  readonly strutEl: HTMLElement;
-  readonly anchorX: number;
-  readonly baseY: number;
-  readonly baseFontPx: number;
-  readonly naturalW: number;
-}
-
-function measureAnchorPoint(wrap: HTMLElement): {
-  readonly anchorX: number;
-  readonly baseY: number;
-} {
-  const single = wrap.querySelector<HTMLElement>('[data-ruby-anchor="single"]');
-  if (single !== null) {
-    const rect = single.getBoundingClientRect();
-    return { anchorX: rect.left + rect.width / 2, baseY: rect.bottom };
-  }
-  const prefix = wrap.querySelector<HTMLElement>("[data-ruby-prefix]");
-  if (prefix !== null) {
-    const rect = prefix.getBoundingClientRect();
-    return { anchorX: rect.right, baseY: rect.bottom };
-  }
-  const suffix = wrap.querySelector<HTMLElement>("[data-ruby-suffix]");
-  if (suffix !== null) {
-    const rect = suffix.getBoundingClientRect();
-    return { anchorX: rect.left, baseY: rect.bottom };
-  }
-  const rect = wrap.getBoundingClientRect();
-  return { anchorX: rect.left + rect.width / 2, baseY: rect.bottom };
-}
-
-export function layoutContainerRubies(container: HTMLElement): void {
-  const containerRect = container.getBoundingClientRect();
-  if (containerRect.width <= 0) {
-    return;
-  }
-
+function layoutContainerRubies(container: HTMLElement): void {
+  const cRect = container.getBoundingClientRect();
+  if (cRect.width <= 0) return;
   const wraps = Array.from(container.querySelectorAll<HTMLElement>("[data-ruby-wrap]"));
-  if (wraps.length === 0) {
-    return;
-  }
-
-  const containerStyle = getComputedStyle(container);
-  const insetLeft =
-    (parseFloat(containerStyle.paddingLeft) || 0) +
-    (parseFloat(containerStyle.borderLeftWidth) || 0);
-  const insetRight =
-    (parseFloat(containerStyle.paddingRight) || 0) +
-    (parseFloat(containerStyle.borderRightWidth) || 0);
-  const minX = containerRect.left + insetLeft;
-  const maxX = containerRect.right - insetRight;
+  if (!wraps.length) return;
+  const cs = getComputedStyle(container);
+  const minX =
+    cRect.left + (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.borderLeftWidth) || 0);
+  const maxX =
+    cRect.right - (parseFloat(cs.paddingRight) || 0) - (parseFloat(cs.borderRightWidth) || 0);
   const availW = maxX - minX;
-  if (availW <= 0) {
-    return;
-  }
+  if (availW <= 0) return;
 
-  const pairs: Array<{ wrap: HTMLElement; floatEl: HTMLElement; strutEl: HTMLElement }> = [];
-  for (const wrap of wraps) {
+  const pairs = wraps.flatMap((wrap) => {
     const floatEl = wrap.querySelector<HTMLElement>("[data-ruby-float]");
     const strutEl = wrap.querySelector<HTMLElement>("[data-ruby-strut]");
-    if (floatEl === null || strutEl === null) {
-      continue;
-    }
+    if (!floatEl || !strutEl) return [];
     floatEl.style.setProperty("--ruby-dx", "0px");
     floatEl.style.setProperty("--ruby-ws", "nowrap");
     floatEl.style.setProperty("--ruby-max-w", "none");
     delete floatEl.dataset.checkSide;
-    pairs.push({ wrap, floatEl, strutEl });
-  }
-
-  if (pairs.length === 0) {
-    return;
-  }
-
-  const measured: MeasuredRuby[] = pairs.map(({ wrap, floatEl, strutEl }) => {
-    const { anchorX, baseY } = measureAnchorPoint(wrap);
-    const rr = floatEl.getBoundingClientRect();
-    const baseFontPx = parseFloat(getComputedStyle(wrap).fontSize) || 14;
-    return {
-      wrap,
-      floatEl,
-      strutEl,
-      anchorX,
-      baseY,
-      baseFontPx,
-      naturalW: rr.width,
-    };
+    return [{ wrap, floatEl, strutEl }];
   });
+  if (!pairs.length) return;
 
-  for (const item of measured) {
-    const maxSoloW = Math.min(availW, item.baseFontPx * 15.5);
-    if (item.naturalW > maxSoloW) {
-      const targetW =
-        item.naturalW <= availW * 1.9
+  const measured = pairs.map(({ wrap, floatEl, strutEl }) => {
+    const { anchorX, baseY } = measureAnchorPoint(wrap);
+    const baseFontPx = parseFloat(getComputedStyle(wrap).fontSize) || 14;
+    const naturalW = floatEl.getBoundingClientRect().width;
+    const maxSoloW = Math.min(availW, baseFontPx * 15.5);
+    if (naturalW > maxSoloW) {
+      setWrap(
+        floatEl,
+        naturalW <= availW * 1.9
           ? Math.min(
               availW,
               Math.max(
-                Math.min(availW, item.baseFontPx * 8.5),
-                Math.ceil(item.naturalW / 2) + item.baseFontPx * 1.4,
+                Math.min(availW, baseFontPx * 8.5),
+                Math.ceil(naturalW / 2) + baseFontPx * 1.4,
               ),
             )
-          : maxSoloW;
-      item.floatEl.style.setProperty("--ruby-ws", "normal");
-      item.floatEl.style.setProperty("--ruby-max-w", `${Math.max(1, Math.floor(targetW))}px`);
+          : maxSoloW,
+      );
     }
-  }
+    return { floatEl, strutEl, anchorX, baseY, baseFontPx, naturalW };
+  });
 
-  const lines: Array<{ y: number; tol: number; items: MeasuredRuby[] }> = [];
+  const lines: Array<{ y: number; tol: number; items: typeof measured }> = [];
   for (const item of measured) {
-    let line = lines.find((candidate) => Math.abs(candidate.y - item.baseY) <= candidate.tol);
-    if (line === undefined) {
-      line = { y: item.baseY, tol: item.baseFontPx * 0.75, items: [] };
-      lines.push(line);
-    }
+    let line = lines.find((c) => Math.abs(c.y - item.baseY) <= c.tol);
+    if (!line) lines.push((line = { y: item.baseY, tol: item.baseFontPx * 0.75, items: [] }));
     line.items.push(item);
   }
 
   for (const line of lines) {
     line.items.sort((a, b) => a.anchorX - b.anchorX);
-    const lineFontPx = line.items[0]!.baseFontPx;
-    const gentleNudgeOverlap = lineFontPx * 1.75;
+    const fp = line.items[0]!.baseFontPx;
+    const n = line.items.length;
+    const gaps = RUBY_HORIZONTAL_GAP * (n - 1);
 
-    if (line.items.length > 1) {
-      const widths = line.items.map((item) => item.floatEl.getBoundingClientRect().width);
-      const totalWithGaps =
-        widths.reduce((sum, w) => sum + w, 0) + RUBY_HORIZONTAL_GAP * (line.items.length - 1);
-      let needsWrapPass = totalWithGaps > availW;
-
-      if (!needsWrapPass) {
-        for (let i = 0; i < line.items.length - 1; i += 1) {
-          const leftHalf = widths[i]! / 2;
-          const rightHalf = widths[i + 1]! / 2;
-          const dist = line.items[i + 1]!.anchorX - line.items[i]!.anchorX;
-          const overlap = leftHalf + rightHalf + RUBY_HORIZONTAL_GAP - dist;
-          if (overlap > gentleNudgeOverlap) {
-            needsWrapPass = true;
-            break;
-          }
-        }
-      }
-
-      if (needsWrapPass) {
-        const slotBudget = Math.max(
-          Math.min(availW, lineFontPx * 3.5),
-          Math.floor((availW - RUBY_HORIZONTAL_GAP * (line.items.length - 1)) / line.items.length),
+    if (n > 1) {
+      const widthsOf = () => line.items.map((it) => it.floatEl.getBoundingClientRect().width);
+      const ws = widthsOf();
+      const totalWithGaps = sumNums(ws) + gaps;
+      const needsWrap =
+        totalWithGaps > availW ||
+        line.items.some(
+          (it, i) =>
+            i + 1 < n &&
+            ws[i]! / 2 +
+              ws[i + 1]! / 2 +
+              RUBY_HORIZONTAL_GAP -
+              (line.items[i + 1]!.anchorX - it.anchorX) >
+              fp * 1.75,
         );
-        for (let i = 0; i < line.items.length; i += 1) {
-          const item = line.items[i]!;
-          const currW = widths[i]!;
-          const prevDist =
-            i > 0 ? item.anchorX - line.items[i - 1]!.anchorX : Number.POSITIVE_INFINITY;
-          const nextDist =
-            i + 1 < line.items.length
-              ? line.items[i + 1]!.anchorX - item.anchorX
-              : Number.POSITIVE_INFINITY;
-          const neighborBudget = Math.max(
-            Math.min(availW, lineFontPx * 4),
-            Math.floor(Math.min(prevDist, nextDist) - RUBY_HORIZONTAL_GAP),
+      if (needsWrap) {
+        const cap = (mult: number) => Math.min(availW, fp * mult);
+        const slotBudget = Math.max(cap(3.5), Math.floor((availW - gaps) / n));
+        line.items.forEach((it, i) => {
+          const currW = ws[i]!;
+          const prevD = i > 0 ? it.anchorX - line.items[i - 1]!.anchorX : Infinity;
+          const nextD = i + 1 < n ? line.items[i + 1]!.anchorX - it.anchorX : Infinity;
+          const nbBudget = Math.max(
+            cap(4),
+            Math.floor(Math.min(prevD, nextD) - RUBY_HORIZONTAL_GAP),
           );
-          const halfWrap = Math.min(currW, Math.ceil(item.naturalW / 2) + lineFontPx);
-          if (currW > neighborBudget || totalWithGaps > availW) {
-            const targetW =
+          const halfWrap = Math.min(currW, Math.ceil(it.naturalW / 2) + fp);
+          if (currW > nbBudget || totalWithGaps > availW) {
+            setWrap(
+              it.floatEl,
               totalWithGaps > availW
-                ? Math.min(
-                    currW,
-                    slotBudget,
-                    Math.max(Math.min(availW, lineFontPx * 3.5), halfWrap),
-                  )
-                : Math.min(currW, availW, Math.max(neighborBudget, halfWrap));
-            item.floatEl.style.setProperty("--ruby-ws", "normal");
-            item.floatEl.style.setProperty("--ruby-max-w", `${Math.max(1, Math.floor(targetW))}px`);
-          }
-        }
-
-        const remeasured = line.items.map((item) => item.floatEl.getBoundingClientRect().width);
-        const remeasuredSum = remeasured.reduce((sum, w) => sum + w, 0);
-        const remeasuredTotal = remeasuredSum + RUBY_HORIZONTAL_GAP * (line.items.length - 1);
-        if (remeasuredTotal > availW && remeasuredSum > 0) {
-          const usableW = Math.max(
-            Math.min(availW, lineFontPx * 3.2 * line.items.length),
-            availW - RUBY_HORIZONTAL_GAP * (line.items.length - 1),
-          );
-          const scale = usableW / remeasuredSum;
-          for (let i = 0; i < line.items.length; i += 1) {
-            const item = line.items[i]!;
-            const capW = Math.max(
-              Math.min(availW, lineFontPx * 3.2),
-              Math.floor(remeasured[i]! * scale),
+                ? Math.min(currW, slotBudget, Math.max(cap(3.5), halfWrap))
+                : Math.min(currW, availW, Math.max(nbBudget, halfWrap)),
             );
-            item.floatEl.style.setProperty("--ruby-ws", "normal");
-            item.floatEl.style.setProperty("--ruby-max-w", `${Math.max(1, capW)}px`);
           }
+        });
+        const rw = widthsOf();
+        const rSum = sumNums(rw);
+        if (rSum > 0 && rSum + gaps > availW) {
+          const scale = Math.max(cap(3.2 * n), availW - gaps) / rSum;
+          line.items.forEach((it, i) =>
+            setWrap(it.floatEl, Math.max(cap(3.2), Math.floor(rw[i]! * scale))),
+          );
         }
       }
     }
 
-    const finalRects = line.items.map((item) => item.floatEl.getBoundingClientRect());
+    const rects = line.items.map((it) => it.floatEl.getBoundingClientRect());
     const solved = solveSinglePlaneIntervals(
-      line.items.map((item, i) => ({
-        anchorX: item.anchorX,
-        width: finalRects[i]!.width,
-      })),
+      line.items.map((it, i) => ({ anchorX: it.anchorX, width: rects[i]!.width })),
       minX,
       maxX,
     );
-
-    for (let i = 0; i < line.items.length; i += 1) {
-      const item = line.items[i]!;
-      const rect = finalRects[i]!;
-      const placement = solved[i]!;
-      const currentCenter = rect.left + rect.width / 2;
-      const targetCenter = (placement.left + placement.right) / 2;
-      const dx = Math.round((targetCenter - currentCenter) * 10) / 10;
-      item.floatEl.style.setProperty("--ruby-dx", `${dx}px`);
-      if (placement.checkSide === "left") {
-        item.floatEl.dataset.checkSide = "left";
-      }
-      const strutPx = Math.ceil(item.baseFontPx * 1.14 + rect.height + 3);
-      item.strutEl.style.setProperty("--ruby-strut-h", `${strutPx}px`);
-    }
+    line.items.forEach((it, i) => {
+      const [rect, p] = [rects[i]!, solved[i]!];
+      const dx = Math.round(((p.left + p.right) / 2 - (rect.left + rect.width / 2)) * 10) / 10;
+      it.floatEl.style.setProperty("--ruby-dx", `${dx}px`);
+      if (p.checkSide === "left") it.floatEl.dataset.checkSide = "left";
+      it.strutEl.style.setProperty(
+        "--ruby-strut-h",
+        `${Math.ceil(it.baseFontPx * 1.14 + rect.height + 3)}px`,
+      );
+    });
   }
 }
 
-interface ContainerCoordinator {
-  refCount: number;
-  lastWidth: number;
-  rafId: number | null;
-  observer: ResizeObserver | null;
-  run: () => void;
-  schedule: () => void;
-}
-
-const containerCoordinators = new WeakMap<HTMLElement, ContainerCoordinator>();
-
-function acquireCoordinator(container: HTMLElement): ContainerCoordinator {
-  const existing = containerCoordinators.get(container);
-  if (existing !== undefined) {
-    existing.refCount += 1;
-    return existing;
-  }
-
-  const coordinator: ContainerCoordinator = {
+function createCoordinator(container: HTMLElement) {
+  const c = {
     refCount: 1,
     lastWidth: -1,
-    rafId: null,
-    observer: null,
+    rafId: null as number | null,
+    observer: null as ResizeObserver | null,
     run: () => {
-      if (coordinator.refCount <= 0) {
-        return;
-      }
-      const width = container.getBoundingClientRect().width;
-      if (width <= 0) {
-        coordinator.lastWidth = 0;
-        return;
-      }
-      coordinator.lastWidth = width;
-      layoutContainerRubies(container);
+      if (c.refCount <= 0) return;
+      const w = container.getBoundingClientRect().width;
+      c.lastWidth = w > 0 ? w : 0;
+      if (w > 0) layoutContainerRubies(container);
     },
     schedule: () => {
-      if (coordinator.refCount <= 0 || coordinator.rafId !== null) {
-        return;
-      }
-      coordinator.rafId = requestAnimationFrame(() => {
-        coordinator.rafId = null;
-        coordinator.run();
+      if (c.refCount <= 0 || c.rafId !== null) return;
+      c.rafId = requestAnimationFrame(() => {
+        c.rafId = null;
+        c.run();
       });
     },
   };
-
   if (typeof ResizeObserver !== "undefined") {
-    coordinator.observer = new ResizeObserver(() => {
-      const nextWidth = container.getBoundingClientRect().width;
-      if (Math.abs(nextWidth - coordinator.lastWidth) <= 0.5) {
-        return;
-      }
-      coordinator.schedule();
+    c.observer = new ResizeObserver(() => {
+      if (Math.abs(container.getBoundingClientRect().width - c.lastWidth) > 0.5) c.schedule();
     });
-    coordinator.observer.observe(container);
+    c.observer.observe(container);
   }
-
-  containerCoordinators.set(container, coordinator);
-  return coordinator;
+  return c;
 }
 
-function releaseCoordinator(container: HTMLElement, coordinator: ContainerCoordinator): void {
-  coordinator.refCount -= 1;
-  if (coordinator.refCount <= 0) {
-    if (coordinator.rafId !== null) {
-      cancelAnimationFrame(coordinator.rafId);
-      coordinator.rafId = null;
-    }
-    coordinator.observer?.disconnect();
-    coordinator.observer = null;
-    containerCoordinators.delete(container);
-    return;
-  }
-  coordinator.schedule();
-}
+const coordinators = new WeakMap<HTMLElement, ReturnType<typeof createCoordinator>>();
 
 export function createRubyLayoutAttachment(
   runs: unknown,
@@ -405,14 +245,28 @@ export function createRubyLayoutAttachment(
   void className;
   void uiLang;
   return (root) => {
-    if (typeof window === "undefined") {
-      return;
+    if (typeof window === "undefined") return;
+    let container: HTMLElement = root;
+    for (let curr = root.parentElement; curr !== null; curr = curr.parentElement) {
+      const display = getComputedStyle(curr).display;
+      if (!display.startsWith("inline") && display !== "contents") {
+        container = curr;
+        break;
+      }
     }
-    const container = findBlockContainer(root);
-    const coordinator = acquireCoordinator(container);
-    coordinator.run();
+    let coord = coordinators.get(container);
+    if (coord) coord.refCount += 1;
+    else coordinators.set(container, (coord = createCoordinator(container)));
+    coord.run();
     return () => {
-      releaseCoordinator(container, coordinator);
+      coord.refCount -= 1;
+      if (coord.refCount <= 0) {
+        if (coord.rafId !== null) cancelAnimationFrame(coord.rafId);
+        coord.observer?.disconnect();
+        coordinators.delete(container);
+      } else {
+        coord.schedule();
+      }
     };
   };
 }

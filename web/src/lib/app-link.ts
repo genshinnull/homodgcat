@@ -9,31 +9,20 @@ export interface LinkClickEventLike {
   readonly currentTarget: EventTarget | null;
 }
 
-export function shouldInterceptLinkClick(event: LinkClickEventLike): boolean {
-  if (event.defaultPrevented) {
+export function shouldInterceptLinkClick(e: LinkClickEventLike): boolean {
+  if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) {
     return false;
   }
   if (
     typeof HTMLElement !== "undefined" &&
-    event.target instanceof HTMLElement &&
-    event.target.isContentEditable
+    e.target instanceof HTMLElement &&
+    e.target.isContentEditable
   ) {
     return false;
   }
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.button !== 0) {
-    return false;
-  }
-  if (
-    typeof HTMLAnchorElement !== "undefined" &&
-    event.currentTarget instanceof HTMLAnchorElement
-  ) {
-    const anchorTarget = event.currentTarget.target;
-    if (anchorTarget !== "" && anchorTarget !== "_self") {
-      return false;
-    }
-    if (event.currentTarget.hasAttribute("download")) {
-      return false;
-    }
+  if (typeof HTMLAnchorElement !== "undefined" && e.currentTarget instanceof HTMLAnchorElement) {
+    const t = e.currentTarget.target;
+    if ((t && t !== "_self") || e.currentTarget.hasAttribute("download")) return false;
   }
   return true;
 }

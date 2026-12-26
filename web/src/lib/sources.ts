@@ -2,21 +2,7 @@ import type { BundleInfo } from "@/generated/types";
 import { formatMessage } from "@/lib/i18n.svelte.ts";
 import type { Channel, TextSource } from "@/lib/search-url.ts";
 
-type DataSourceId = "animeGameData" | "genshinBetasData" | "yuanShenResources" | "animeBook";
-
-interface DataSourceCredit {
-  readonly id: DataSourceId;
-  readonly name: string;
-  readonly url: string;
-  readonly betaOnly: boolean;
-}
-
-interface LaggingTextSource {
-  readonly source: TextSource;
-  readonly version: string;
-}
-
-const DATA_SOURCES: readonly DataSourceCredit[] = [
+const DATA_SOURCES = [
   {
     id: "animeGameData",
     name: "AnimeGameData",
@@ -41,42 +27,30 @@ const DATA_SOURCES: readonly DataSourceCredit[] = [
     url: "https://gitlab.com/R4nggaa/anime-book",
     betaOnly: true,
   },
-];
+] as const;
 
-export function visibleDataSources(hasBeta: boolean): readonly DataSourceCredit[] {
-  return hasBeta ? DATA_SOURCES : DATA_SOURCES.filter((src) => !src.betaOnly);
-}
+export const visibleDataSources = (hasBeta: boolean) =>
+  hasBeta ? DATA_SOURCES : DATA_SOURCES.filter((src) => !src.betaOnly);
 
 export function laggingTextSources(
   bundle: Pick<BundleInfo, "latest_rel" | "latest_beta" | "effective_latest">,
   channel: Channel,
-): readonly LaggingTextSource[] {
-  const channelLatest = channel === "BETA" ? bundle.latest_beta : bundle.latest_rel;
-  const effective = channel === "BETA" ? bundle.effective_latest.beta : bundle.effective_latest.rel;
-  if (channelLatest === null || effective === null || effective === undefined) {
-    return [];
-  }
-  const pairs: readonly (readonly [TextSource, string | null | undefined])[] = [
-    ["TextMap", effective.textmap],
-    ["Readable", effective.readable],
-    ["Subtitle", effective.subtitle],
-  ];
-  const lagging: LaggingTextSource[] = [];
-  for (const [source, version] of pairs) {
-    if (version !== null && version !== undefined && version !== channelLatest) {
-      lagging.push({ source, version });
-    }
-  }
-  return lagging;
+): readonly { readonly source: TextSource; readonly version: string }[] {
+  const latest = channel === "BETA" ? bundle.latest_beta : bundle.latest_rel;
+  const eff = channel === "BETA" ? bundle.effective_latest.beta : bundle.effective_latest.rel;
+  if (!latest || !eff) return [];
+  return (
+    [
+      ["TextMap", eff.textmap],
+      ["Readable", eff.readable],
+      ["Subtitle", eff.subtitle],
+    ] as const
+  ).flatMap(([source, version]) => (version && version !== latest ? [{ source, version }] : []));
 }
 
-export function formatLaggingTextSource(
-  item: LaggingTextSource,
+export const formatLaggingTextSource = (
+  item: { readonly source: TextSource; readonly version: string },
   sourceLabels: Readonly<Record<TextSource, string>>,
   itemTemplate: string,
-): string {
-  return formatMessage(itemTemplate, {
-    source: sourceLabels[item.source],
-    version: item.version,
-  });
-}
+): string =>
+  formatMessage(itemTemplate, { source: sourceLabels[item.source], version: item.version });
