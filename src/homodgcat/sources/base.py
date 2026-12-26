@@ -31,9 +31,7 @@ def filter_files_by_prefix(files: tuple[str, ...], prefix: str | None) -> tuple[
     if not prefix or not (clean := normalize_rel_path(prefix).rstrip("/")):
         return files
     dir_prefix = f"{clean}/"
-    return tuple(
-        file_path for file_path in files if file_path == clean or file_path.startswith(dir_prefix)
-    )
+    return tuple(fp for fp in files if fp == clean or fp.startswith(dir_prefix))
 
 
 @runtime_checkable

@@ -10,7 +10,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import override
 
-from homodgcat.core.types import CHANNELS, Channel, CloseableMixin
+from homodgcat.core.types import CHANNELS, Channel, CloseableMixin, is_ascii_int
+
+_CLOSED_POOL_MSG = "Cannot operate on a closed SqliteConnectionPool"
+_CHANNEL_TABLES = ("dialogue_collections", "chapters", "quests", "activities", "quest_subtitles")
+_FLAG_TABLES = ("conversations", "dialogue_lines", "speakers")
 
 
 def open_readonly_sqlite(
@@ -46,6 +50,11 @@ def load_primary_activity_maps(
     collection_activities: dict[str, set[int]] = defaultdict(set)
     quest_activities: dict[int, set[int]] = defaultdict(set)
     chapter_quests: dict[int, list[int]] = defaultdict(list)
+
+    def _link_quest(qid: int, aid: int) -> None:
+        quest_activities[qid].add(aid)
+        collection_activities[f"quest:{qid}"].add(aid)
+
     for quest_id, chapter_id, activity_id in conn.execute(
         "SELECT quest_id, chapter_id, activity_id FROM quests WHERE channel = ?", (channel,)
     ):
@@ -53,45 +62,40 @@ def load_primary_activity_maps(
         if chapter_id is not None:
             chapter_quests[int(chapter_id)].append(qid)
         if activity_id is not None:
-            aid = int(activity_id)
-            quest_activities[qid].add(aid)
-            collection_activities[f"quest:{qid}"].add(aid)
+            _link_quest(qid, int(activity_id))
     for activity_id, target_kind, target_id in conn.execute(
         "SELECT activity_id, target_kind, target_id FROM activity_links WHERE channel = ?",
         (channel,),
     ):
-        aid, kind_str, target_id_str = int(activity_id), str(target_kind), str(target_id)
+        aid, kind_str, target_str = int(activity_id), str(target_kind), str(target_id)
         if kind_str == "activity_talk":
-            collection_activities[target_id_str].add(aid)
-        elif kind_str == "quest" and target_id_str.isascii() and target_id_str.isdigit():
-            qid = int(target_id_str)
-            quest_activities[qid].add(aid)
-            collection_activities[f"quest:{qid}"].add(aid)
-        elif kind_str == "chapter" and target_id_str.isascii() and target_id_str.isdigit():
-            for qid in chapter_quests.get(int(target_id_str), ()):
-                quest_activities[qid].add(aid)
-                collection_activities[f"quest:{qid}"].add(aid)
+            collection_activities[target_str].add(aid)
+        elif is_ascii_int(target_str):
+            tid = int(target_str)
+            if kind_str == "quest":
+                _link_quest(tid, aid)
+            elif kind_str == "chapter":
+                for qid in chapter_quests.get(tid, ()):
+                    _link_quest(qid, aid)
     return dict(collection_activities), dict(quest_activities)
 
 
 def _detect_dialogue_channels(conn: sqlite3.Connection) -> frozenset[Channel]:
     present: set[Channel] = set()
     for channel in CHANNELS:
-        flag_col = "in_beta" if channel == "BETA" else "in_rel"
-        row = conn.execute(
-            f"SELECT EXISTS(SELECT 1 FROM dialogue_collections WHERE channel = :channel) "
-            f"OR EXISTS(SELECT 1 FROM chapters WHERE channel = :channel) "
-            f"OR EXISTS(SELECT 1 FROM quests WHERE channel = :channel) "
-            f"OR EXISTS(SELECT 1 FROM activities WHERE channel = :channel) "
-            f"OR EXISTS(SELECT 1 FROM quest_subtitles WHERE channel = :channel) "
-            f"OR EXISTS(SELECT 1 FROM conversations WHERE {flag_col} = 1) "
-            f"OR EXISTS(SELECT 1 FROM dialogue_lines WHERE {flag_col} = 1) "
-            f"OR EXISTS(SELECT 1 FROM speakers WHERE {flag_col} = 1)",
-            {"channel": channel},
-        ).fetchone()
-        if row is not None and bool(row[0]):
+        flag = "in_beta" if channel == "BETA" else "in_rel"
+        clauses = (
+            *(f"EXISTS(SELECT 1 FROM {t} WHERE channel = :ch)" for t in _CHANNEL_TABLES),
+            *(f"EXISTS(SELECT 1 FROM {t} WHERE {flag} = 1)" for t in _FLAG_TABLES),
+        )
+        row = conn.execute(f"SELECT {' OR '.join(clauses)}", {"ch": channel}).fetchone()
+        if row and row[0]:
             present.add(channel)
     return frozenset(present)
+
+
+def _freeze_sets[K](mapping: dict[K, set[int]]) -> Mapping[K, tuple[int, ...]]:
+    return MappingProxyType({key: tuple(sorted(values)) for key, values in mapping.items()})
 
 
 class _ConnLocal(threading.local):
@@ -121,45 +125,34 @@ class SqliteConnectionPool(CloseableMixin):
             with self.acquire() as conn:
                 self.version_labels: Mapping[int, str] = MappingProxyType(
                     {
-                        int(code): str(label)
-                        for code, label in conn.execute("SELECT code, label FROM versions")
+                        int(c): str(lbl)
+                        for c, lbl in conn.execute("SELECT code, label FROM versions")
                     }
                 )
                 self.version_spans: Mapping[int, tuple[str, str]] = MappingProxyType(
                     {
-                        int(span_id): (str(spans_rel), str(spans_all))
-                        for span_id, spans_rel, spans_all in conn.execute(
+                        int(sid): (str(sr), str(sa))
+                        for sid, sr, sa in conn.execute(
                             "SELECT span_id, spans_rel, spans_all FROM version_spans"
                         )
                     }
                 )
                 self.talk_role_types: Mapping[int, str] = MappingProxyType(
                     {
-                        int(role_type_id): str(name)
-                        for role_type_id, name in conn.execute(
+                        int(rid): str(name)
+                        for rid, name in conn.execute(
                             "SELECT talk_role_type_id, name FROM talk_role_types"
                         )
                     }
                 )
-                self._dialogue_channels: frozenset[Channel] = _detect_dialogue_channels(conn)
+                self._dialogue_channels = _detect_dialogue_channels(conn)
                 self.primary_activity_maps_by_channel: dict[
                     Channel, tuple[Mapping[str, tuple[int, ...]], Mapping[int, tuple[int, ...]]]
-                ] = {}
-                for channel in CHANNELS:
-                    collection_activities, quest_activities = load_primary_activity_maps(
-                        conn, channel
-                    )
-                    self.primary_activity_maps_by_channel[channel] = (
-                        MappingProxyType(
-                            {
-                                key: tuple(sorted(values))
-                                for key, values in collection_activities.items()
-                            }
-                        ),
-                        MappingProxyType(
-                            {key: tuple(sorted(values)) for key, values in quest_activities.items()}
-                        ),
-                    )
+                ] = {
+                    ch: (_freeze_sets(col_map), _freeze_sets(quest_map))
+                    for ch in CHANNELS
+                    for col_map, quest_map in (load_primary_activity_maps(conn, ch),)
+                }
         except Exception:
             self.close()
             raise
@@ -172,7 +165,7 @@ class SqliteConnectionPool(CloseableMixin):
         holder = self._local.holder
         if holder is None:
             if self._closed:
-                raise sqlite3.ProgrammingError("Cannot operate on a closed SqliteConnectionPool")
+                raise sqlite3.ProgrammingError(_CLOSED_POOL_MSG)
             conn, lock = open_readonly_sqlite(self.path, check_same_thread=False), threading.Lock()
             holder = _ThreadConn(conn, lock)
             weakref.finalize(holder, _close_conn, conn, lock)
@@ -181,14 +174,12 @@ class SqliteConnectionPool(CloseableMixin):
                     with lock:
                         holder.closed = True
                         conn.close()
-                    raise sqlite3.ProgrammingError(
-                        "Cannot operate on a closed SqliteConnectionPool"
-                    )
+                    raise sqlite3.ProgrammingError(_CLOSED_POOL_MSG)
                 self._entries.add(holder)
             self._local.holder = holder
         with holder.lock:
             if self._closed or holder.closed:
-                raise sqlite3.ProgrammingError("Cannot operate on a closed SqliteConnectionPool")
+                raise sqlite3.ProgrammingError(_CLOSED_POOL_MSG)
             yield holder.conn
 
     @override

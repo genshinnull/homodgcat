@@ -14,10 +14,8 @@ encode_msgpack = _MSGPACK_ENCODER.encode
 
 
 class _ZstdLocal(threading.local):
-    compressors: dict[int, zstd.ZstdCompressor]
-
     def __init__(self) -> None:
-        self.compressors = {}
+        self.compressors: dict[int, zstd.ZstdCompressor] = {}
 
 
 _zstd_local = _ZstdLocal()
@@ -39,9 +37,7 @@ def decode_msgpack[T](raw: bytes, target_type: type[T]) -> T:
 
 
 def encode_zstd_msgpack(obj: object, *, level: int = 9) -> bytes:
-    return _zstd_compressor(level).compress(
-        _MSGPACK_ENCODER.encode(obj), zstd.ZstdCompressor.FLUSH_FRAME
-    )
+    return zstd_compress(_MSGPACK_ENCODER.encode(obj), level=level)
 
 
 def decode_zstd_msgpack[T](raw: bytes, target_type: type[T]) -> T:
@@ -64,3 +60,15 @@ def load_msgpack[T](path: Path | str, target_type: type[T], *, unlink: bool = Fa
 
 def staging_path(target: Path, tag: str = "tmp") -> Path:
     return target.parent / f".{target.name}.{tag}.{os.getpid()}.{uuid.uuid4().hex}"
+
+
+def atomic_write_bytes(target: Path, data: bytes, *, tag: str = "tmp") -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = staging_path(target, tag)
+    try:
+        staged.write_bytes(data)
+        staged.replace(target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+    return target

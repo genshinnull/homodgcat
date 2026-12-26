@@ -23,7 +23,7 @@ class DirectorySnapshotReader(CloseableMixin):
     def _ensure_index(self) -> set[str]:
         if self._file_set is not None:
             return self._file_set
-        collected: list[str] = []
+        collected: set[str] = set()
         targets = (
             [self.root_path]
             if self._tree_paths is None
@@ -34,24 +34,22 @@ class DirectorySnapshotReader(CloseableMixin):
                 continue
             if start.is_file():
                 if not start.name.startswith("."):
-                    collected.append(
+                    collected.add(
                         base.normalize_rel_path(start.relative_to(self.root_path).as_posix())
                     )
                 continue
             for root, dirs, files in os.walk(start, followlinks=False):
-                dirs[:] = [dirname for dirname in dirs if not dirname.startswith(".")]
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
                 root_dir = Path(root)
-                rel = (
-                    ""
-                    if root_dir == self.root_path
-                    else base.normalize_rel_path(root_dir.relative_to(self.root_path).as_posix())
+                rel = root_dir.relative_to(self.root_path).as_posix()
+                prefix = "" if rel == "." else f"{base.normalize_rel_path(rel)}/"
+                collected.update(
+                    f"{prefix}{name}"
+                    for name in files
+                    if not name.startswith(".") and (root_dir / name).is_file()
                 )
-                for filename in files:
-                    if not filename.startswith(".") and (root_dir / filename).is_file():
-                        collected.append(f"{rel}/{filename}" if rel else filename)
-        self._sorted_files = tuple(sorted(set(collected)))
-        self._file_set = set(self._sorted_files)
-        return self._file_set
+        self._sorted_files, self._file_set = tuple(sorted(collected)), collected
+        return collected
 
     def list_files(self, prefix: str | None = None) -> tuple[str, ...]:
         self._ensure_index()
@@ -67,7 +65,7 @@ class DirectorySnapshotReader(CloseableMixin):
         return (self.root_path / norm).read_bytes()
 
     def read_bytes_batch(self, paths: Sequence[str]) -> list[bytes]:
-        return [self.read_bytes(file_path) for file_path in paths]
+        return [self.read_bytes(fp) for fp in paths]
 
     def with_tree_paths(self, tree_paths: Sequence[str] | None) -> Self:
         return type(self)(self.root_path, tree_paths=tree_paths)

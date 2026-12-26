@@ -20,15 +20,15 @@ def parse_version(label: str, *, channel: Channel | None = None) -> Version:
         expected = "X.Y" if channel == "REL" else "X.Y.5N" if channel == "BETA" else "X.Y or X.Y.5N"
         raise ValueError(f"Invalid version string {label!r}: expected {expected}")
     patch_str = match.group(3)
-    detected_channel: Channel = "BETA" if patch_str is not None else "REL"
-    if channel is not None and channel != detected_channel:
-        raise ValueError(f"Version {label!r} is {detected_channel}, expected channel {channel!r}")
+    detected: Channel = "BETA" if patch_str is not None else "REL"
+    if channel is not None and channel != detected:
+        raise ValueError(f"Version {label!r} is {detected}, expected channel {channel!r}")
     code = (
         int(match.group(1)) * 10000
         + int(match.group(2)) * 100
         + (int(patch_str) if patch_str else 0)
     )
-    return Version(code=code, label=label, channel=detected_channel)
+    return Version(code=code, label=label, channel=detected)
 
 
 def encode_version(label: str, *, channel: Channel | None = None) -> int:
@@ -36,7 +36,7 @@ def encode_version(label: str, *, channel: Channel | None = None) -> int:
 
 
 def version_channel(code: int) -> Channel:
-    if isinstance(code, bool) or not isinstance(code, int) or code < 0:
+    if type(code) is not int or code < 0:
         raise ValueError(f"Invalid encoded version code: {code!r}")
     patch = code % 100
     if patch == 0:

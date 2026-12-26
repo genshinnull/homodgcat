@@ -34,12 +34,18 @@ def batch_tree_object_sizes(
         ("cat-file", "--batch-check=%(objectsize)"),
         input_text="".join(f"{sha}:{tree_name}\n" for sha in commit_shas),
     )
-    if proc.returncode != 0:
-        return [0] * len(commit_shas)
-    lines = proc.stdout.splitlines()
-    if len(lines) != len(commit_shas):
+    if proc.returncode != 0 or len(lines := proc.stdout.splitlines()) != len(commit_shas):
         return [0] * len(commit_shas)
     return [int(line) if line.isdigit() else 0 for line in lines]
+
+
+def _fast_norm(raw_bytes: bytes) -> str:
+    raw = raw_bytes.decode("utf-8", errors="surrogateescape")
+    return (
+        raw
+        if ("\\" not in raw and not raw.startswith(("/", "./")))
+        else base.normalize_rel_path(raw)
+    )
 
 
 class GitRepoSession(CloseableMixin):
@@ -77,11 +83,12 @@ class GitRepoSession(CloseableMixin):
             verified[sha] = parts[0]
         return verified
 
-    def list_tree(
-        self, commit_sha: str, tree_paths: Sequence[str] | None = base.PRIMARY_TREE_PATHS
-    ) -> dict[str, str]:
+    def _run_ls_tree(
+        self, commit_sha: str, tree_paths: Sequence[str] | None, *, with_sizes: bool
+    ) -> list[bytes]:
         if tree_paths is not None and not tree_paths:
-            return {}
+            return []
+        flags = ("-r", "-l", "-z") if with_sizes else ("-r", "-z")
         cmd = [
             "git",
             "-C",
@@ -89,8 +96,7 @@ class GitRepoSession(CloseableMixin):
             "-c",
             "core.quotepath=false",
             "ls-tree",
-            "-r",
-            "-z",
+            *flags,
             commit_sha,
             *(("--", *tree_paths) if tree_paths else ()),
         ]
@@ -100,60 +106,35 @@ class GitRepoSession(CloseableMixin):
             raise base.SourceError(
                 f"git ls-tree failed for {commit_sha} in {self.repo_path}: {err}"
             )
+        return proc.stdout.split(b"\0")
+
+    def list_tree(
+        self, commit_sha: str, tree_paths: Sequence[str] | None = base.PRIMARY_TREE_PATHS
+    ) -> dict[str, str]:
         blobs: dict[str, str] = {}
-        normalize = base.normalize_rel_path
-        for entry in proc.stdout.split(b"\0"):
+        for entry in self._run_ls_tree(commit_sha, tree_paths, with_sizes=False):
             if len(entry) > 53 and entry[52] == 9 and entry[7:12] == b"blob ":
-                raw = entry[53:].decode("utf-8", errors="surrogateescape")
-                norm = (
-                    raw if ("\\" not in raw and not raw.startswith(("/", "./"))) else normalize(raw)
-                )
-                blobs[norm] = entry[12:52].decode("ascii")
+                blobs[_fast_norm(entry[53:])] = entry[12:52].decode("ascii")
             elif (
                 (tab := entry.find(b"\t")) != -1
                 and len(meta := entry[:tab].split(b" ")) == 3
                 and meta[1] == b"blob"
             ):
-                raw = entry[tab + 1 :].decode("utf-8", errors="surrogateescape")
-                blobs[normalize(raw)] = meta[2].decode("ascii")
+                blobs[_fast_norm(entry[tab + 1 :])] = meta[2].decode("ascii")
         return blobs
 
     def list_tree_sizes(
         self, commit_sha: str, tree_paths: Sequence[str] | None = base.PRIMARY_TREE_PATHS
     ) -> dict[str, int]:
-        if tree_paths is not None and not tree_paths:
-            return {}
-        cmd = [
-            "git",
-            "-C",
-            str(self.repo_path),
-            "-c",
-            "core.quotepath=false",
-            "ls-tree",
-            "-r",
-            "-l",
-            "-z",
-            commit_sha,
-            *(("--", *tree_paths) if tree_paths else ()),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, check=False)
-        if proc.returncode != 0:
-            err = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise base.SourceError(
-                f"git ls-tree failed for {commit_sha} in {self.repo_path}: {err}"
-            )
         sizes: dict[str, int] = {}
-        normalize = base.normalize_rel_path
-        for entry in proc.stdout.split(b"\0"):
-            if (tab := entry.find(b"\t")) == -1:
-                continue
-            meta = entry[:tab].split()
-            if len(meta) == 4 and meta[1] == b"blob" and meta[3].isdigit():
-                raw = entry[tab + 1 :].decode("utf-8", errors="surrogateescape")
-                norm = (
-                    raw if ("\\" not in raw and not raw.startswith(("/", "./"))) else normalize(raw)
-                )
-                sizes[norm] = int(meta[3])
+        for entry in self._run_ls_tree(commit_sha, tree_paths, with_sizes=True):
+            if (
+                (tab := entry.find(b"\t")) != -1
+                and len(meta := entry[:tab].split()) == 4
+                and meta[1] == b"blob"
+                and meta[3].isdigit()
+            ):
+                sizes[_fast_norm(entry[tab + 1 :])] = int(meta[3])
         return sizes
 
     def _fail(self, msg: str, exc: Exception | None = None) -> NoReturn:
@@ -161,23 +142,21 @@ class GitRepoSession(CloseableMixin):
         raise base.SourceError(msg) from exc
 
     def _read_unique_blobs(
-        self,
-        oids: Sequence[str],
-        path_hints: Sequence[str] | None,
-        chunk_size: int,
+        self, oids: Sequence[str], path_hints: Sequence[str] | None, chunk_size: int
     ) -> list[bytes]:
         if self._proc is None or self._proc.poll() is not None:
+            cmd = [
+                "git",
+                "-C",
+                str(self.repo_path),
+                "-c",
+                "core.deltaBaseCacheLimit=512m",
+                "cat-file",
+                "--batch-command",
+                "--buffer",
+            ]
             self._proc = subprocess.Popen(
-                [
-                    "git",
-                    "-C",
-                    str(self.repo_path),
-                    "-c",
-                    "core.deltaBaseCacheLimit=512m",
-                    "cat-file",
-                    "--batch-command",
-                    "--buffer",
-                ],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -202,8 +181,7 @@ class GitRepoSession(CloseableMixin):
             for offset, oid in enumerate(chunk):
                 hint = path_hints[start + offset] if path_hints is not None else ""
                 try:
-                    header = stdout_readline()
-                    if not header:
+                    if not (header := stdout_readline()):
                         self._fail(f"git cat-file EOF in {self.repo_path}")
                     parts = header.strip().split(b" ")
                     if len(parts) == 2 and parts[1] == b"missing":
@@ -321,8 +299,9 @@ class GitSnapshotReader(CloseableMixin):
         return self._ensure_index().get(base.normalize_rel_path(path))
 
     def blob_sizes(self, prefix: str | None = None) -> dict[str, int]:
-        tree_paths = (prefix,) if prefix else self._tree_paths
-        return self._session.list_tree_sizes(self.commit_sha, tree_paths)
+        return self._session.list_tree_sizes(
+            self.commit_sha, (prefix,) if prefix else self._tree_paths
+        )
 
     def read_bytes(self, path: str) -> bytes:
         return self.read_bytes_batch((path,))[0]

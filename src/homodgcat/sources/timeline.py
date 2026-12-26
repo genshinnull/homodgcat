@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import override
 
 from homodgcat.config import loader as config_loader
-from homodgcat.config import models as config_models
+from homodgcat.config import models as cm
 from homodgcat.core.types import LOCALES, CloseableMixin
 from homodgcat.core.version import Version
 from homodgcat.sources import base
@@ -18,7 +18,7 @@ from homodgcat.sources.git_reader import GitRepoSession, GitSnapshotReader
 
 @dataclass(frozen=True, slots=True)
 class SnapshotReaderSpec:
-    kind: config_models.SourceKind
+    kind: cm.SourceKind
     path: str
     commit_sha: str = ""
     tree_paths: tuple[str, ...] = ()
@@ -70,21 +70,13 @@ def open_reader_from_spec(
     return DirectorySnapshotReader(spec.path, tree_paths=paths)
 
 
-def _has_official_readable(reader: base.SnapshotReader) -> bool:
-    return any(
-        file_path.lower().endswith(".txt")
-        for locale in LOCALES
-        for file_path in reader.list_files(f"Readable/{locale}")
+def _has_readable(reader: base.SnapshotReader, *, supplementary: bool = False) -> bool:
+    prefixes = (
+        tuple(p for loc in LOCALES for p in (loc, f"Readable/{loc}"))
+        if supplementary
+        else tuple(f"Readable/{loc}" for loc in LOCALES)
     )
-
-
-def _has_supplementary_readable(reader: base.SnapshotReader) -> bool:
-    return any(
-        file_path.lower().endswith(".txt")
-        for locale in LOCALES
-        for prefix in (locale, f"Readable/{locale}")
-        for file_path in reader.list_files(prefix)
-    )
+    return any(fp.lower().endswith(".txt") for p in prefixes for fp in reader.list_files(p))
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,16 +114,12 @@ class Snapshot:
 
     @property
     def has_readable(self) -> bool:
-        return (
-            _has_supplementary_readable(self.readable_reader)
-            if self.readable_is_supplementary
-            else _has_official_readable(self.readable_reader)
-        )
+        return _has_readable(self.readable_reader, supplementary=self.readable_is_supplementary)
 
     @property
     def has_subtitle(self) -> bool:
         return not self.subtitle_carried_over and any(
-            self.primary_reader.list_files(f"Subtitle/{locale}") for locale in LOCALES
+            self.primary_reader.list_files(f"Subtitle/{loc}") for loc in LOCALES
         )
 
 
@@ -160,11 +148,7 @@ class SnapshotTimeline(CloseableMixin):
         )
 
     def active_schema_snapshots(self) -> tuple[Snapshot, ...]:
-        return tuple(
-            snapshot
-            for snapshot in (self.previous_rel, self.latest_rel, self.latest_beta)
-            if snapshot
-        )
+        return tuple(s for s in (self.previous_rel, self.latest_rel, self.latest_beta) if s)
 
     @override
     def close(self) -> None:
@@ -172,17 +156,15 @@ class SnapshotTimeline(CloseableMixin):
             session.close()
 
 
-def _subtitle_tree_signature(
-    reader: base.SnapshotReader,
-) -> tuple[tuple[str, str | bytes], ...]:
-    paths = [path for locale in LOCALES for path in reader.list_files(f"Subtitle/{locale}")]
+def _subtitle_tree_signature(reader: base.SnapshotReader) -> tuple[tuple[str, str | bytes], ...]:
+    paths = [p for loc in LOCALES for p in reader.list_files(f"Subtitle/{loc}")]
     if not paths:
         return ()
     if isinstance(reader, GitSnapshotReader):
-        return tuple((path, reader.blob_oid(path) or "") for path in paths)
-    blobs = base.read_bytes_batch(reader, paths)
+        return tuple((p, reader.blob_oid(p) or "") for p in paths)
     return tuple(
-        (path, hashlib.sha256(raw).digest()) for path, raw in zip(paths, blobs, strict=True)
+        (p, hashlib.sha256(raw).digest())
+        for p, raw in zip(paths, base.read_bytes_batch(reader, paths), strict=True)
     )
 
 
@@ -191,137 +173,106 @@ def _trailing_carried_over_subtitle_indices(
 ) -> set[int]:
     if len(rel_readers) < 2:
         return set()
-    signatures: dict[int, tuple[tuple[str, str | bytes], ...]] = {}
-
-    def get_sig(idx: int) -> tuple[tuple[str, str | bytes], ...]:
-        if idx not in signatures:
-            signatures[idx] = _subtitle_tree_signature(rel_readers[idx])
-        return signatures[idx]
-
     carried_over: set[int] = set()
+    curr_sig = _subtitle_tree_signature(rel_readers[-1])
     for idx in range(len(rel_readers) - 1, 0, -1):
-        curr_sig = get_sig(idx)
+        prev_sig = _subtitle_tree_signature(rel_readers[idx - 1])
         if not curr_sig:
+            curr_sig = prev_sig
             continue
-        prev_sig = get_sig(idx - 1)
         if prev_sig and curr_sig == prev_sig:
             carried_over.add(idx)
+            curr_sig = prev_sig
         else:
             break
     return carried_over
 
 
-def build_timeline(configs: Sequence[config_models.ResolvedSourceConfig]) -> SnapshotTimeline:
+def build_timeline(configs: Sequence[cm.ResolvedSourceConfig]) -> SnapshotTimeline:
     sessions: list[GitRepoSession] = []
     buckets: dict[str, dict[Version, tuple[str, base.SnapshotReader]]] = {
-        key: {} for key in ("REL", "BETA", config_models.BETA_READABLE_SOURCE_ID)
+        key: {} for key in ("REL", "BETA", cm.BETA_READABLE_SOURCE_ID)
     }
     try:
-        for source_config in configs:
-            is_supplementary = source_config.id == config_models.BETA_READABLE_SOURCE_ID
-            if is_supplementary and source_config.channel != "BETA":
-                raise base.SourceError(f"Source {source_config.id!r} must use channel='BETA'")
-            bucket_name = (
+        for cfg in configs:
+            is_supp = cfg.id == cm.BETA_READABLE_SOURCE_ID
+            if is_supp and cfg.channel != "BETA":
+                raise base.SourceError(f"Source {cfg.id!r} must use channel='BETA'")
+            bname = (
                 "REL"
-                if source_config.channel == "REL"
-                else (config_models.BETA_READABLE_SOURCE_ID if is_supplementary else "BETA")
+                if cfg.channel == "REL"
+                else (cm.BETA_READABLE_SOURCE_ID if is_supp else "BETA")
             )
-            bucket = buckets[bucket_name]
-            tree_paths = (
-                base.SUPPLEMENTARY_READABLE_TREE_PATHS
-                if is_supplementary
-                else base.PRIMARY_TREE_PATHS
-            )
+            bucket = buckets[bname]
+            tpaths = base.SUPPLEMENTARY_READABLE_TREE_PATHS if is_supp else base.PRIMARY_TREE_PATHS
             pairs: list[tuple[Version, base.SnapshotReader]] = []
-            if source_config.kind == "directory":
-                assert source_config.version is not None
-                pairs.append(
-                    (
-                        source_config.version,
-                        DirectorySnapshotReader(source_config.path, tree_paths=tree_paths),
-                    )
-                )
-            elif source_config.commits:
-                session = GitRepoSession(source_config.path)
+            if cfg.kind == "directory":
+                assert cfg.version is not None
+                pairs.append((cfg.version, DirectorySnapshotReader(cfg.path, tree_paths=tpaths)))
+            elif cfg.commits:
+                session = GitRepoSession(cfg.path)
                 sessions.append(session)
-                verified_commits = session.verify_commits(list(source_config.commits.values()))
-                for version, sha in source_config.commits.items():
-                    pairs.append(
-                        (
-                            version,
-                            GitSnapshotReader(
-                                source_config.path,
-                                verified_commits[sha],
-                                tree_paths=tree_paths,
-                                session=session,
-                                verify=False,
-                            ),
-                        )
+                verified = session.verify_commits(list(cfg.commits.values()))
+                pairs.extend(
+                    (
+                        ver,
+                        GitSnapshotReader(
+                            cfg.path,
+                            verified[sha],
+                            tree_paths=tpaths,
+                            session=session,
+                            verify=False,
+                        ),
                     )
-            for version, reader in pairs:
-                if version in bucket:
+                    for ver, sha in cfg.commits.items()
+                )
+            for ver, reader in pairs:
+                if ver in bucket:
                     raise base.SourceError(
-                        f"Duplicate canonical version {version.label!r} for {bucket_name}: "
-                        f"in {bucket[version][0]!r} and {source_config.id!r}"
+                        f"Duplicate canonical version {ver.label!r} for {bname}: "
+                        f"in {bucket[ver][0]!r} and {cfg.id!r}"
                     )
-                bucket[version] = (source_config.id, reader)
-
-        rel_primary = buckets["REL"]
-        beta_primary = buckets["BETA"]
-        beta_readable = buckets[config_models.BETA_READABLE_SOURCE_ID]
+                bucket[ver] = (cfg.id, reader)
+        rel_primary, beta_primary, beta_readable = (
+            buckets["REL"],
+            buckets["BETA"],
+            buckets[cm.BETA_READABLE_SOURCE_ID],
+        )
         if not rel_primary:
             raise base.SourceError("No REL Data Sources configured")
         rel_versions = sorted(rel_primary)
-        latest_rel_version, latest_rel_reader = rel_versions[-1], rel_primary[rel_versions[-1]][1]
-        carried_over_subtitles = _trailing_carried_over_subtitle_indices(
-            [rel_primary[version][1] for version in rel_versions]
-        )
+        latest_rel_ver, latest_rel_rdr = rel_versions[-1], rel_primary[rel_versions[-1]][1]
+        carried = _trailing_carried_over_subtitle_indices([rel_primary[v][1] for v in rel_versions])
         rel_snapshots = tuple(
             Snapshot(
-                version,
-                idx,
-                rel_primary[version][1],
-                rel_primary[version][1],
+                v,
+                i,
+                rel_primary[v][1],
+                rel_primary[v][1],
                 False,
-                version,
-                subtitle_carried_over=(idx in carried_over_subtitles),
+                v,
+                subtitle_carried_over=(i in carried),
             )
-            for idx, version in enumerate(rel_versions)
+            for i, v in enumerate(rel_versions)
         )
-        for is_supplementary_beta, bucket in ((False, beta_primary), (True, beta_readable)):
-            for version, (source_id, _) in sorted(bucket.items()):
-                if version.code <= latest_rel_version.code:
-                    raise base.SourceError(
-                        f"Retired BETA {version.label!r} in {source_id!r} "
-                        f"(latest REL {latest_rel_version.label!r})"
-                    )
-                if is_supplementary_beta and version not in beta_primary:
-                    raise base.SourceError(
-                        f"Orphan {config_models.BETA_READABLE_SOURCE_ID!r} {version.label!r}"
-                    )
-        latest_beta_readable: tuple[base.SnapshotReader, bool, Version] | None = None
+        config_loader.validate_beta_versions(
+            latest_rel_ver,
+            {v: sid for v, (sid, _) in beta_primary.items()},
+            {v: sid for v, (sid, _) in beta_readable.items()},
+            error_cls=base.SourceError,
+        )
+        latest_beta_rd: tuple[base.SnapshotReader, bool, Version] | None = None
         beta_snapshots: list[Snapshot] = []
-        for offset, version in enumerate(sorted(beta_primary)):
-            _, reader = beta_primary[version]
-            supp_entry = beta_readable.get(version)
-            if supp_entry is not None and _has_supplementary_readable(supp_entry[1]):
-                latest_beta_readable = (supp_entry[1], True, version)
-            elif _has_official_readable(reader):
-                latest_beta_readable = (reader, False, version)
-            readable_reader, readable_is_supplementary, readable_version = (
-                latest_beta_readable
-                if latest_beta_readable is not None
-                else (latest_rel_reader, False, latest_rel_version)
-            )
+        for offset, ver in enumerate(sorted(beta_primary)):
+            _, reader = beta_primary[ver]
+            supp = beta_readable.get(ver)
+            if supp is not None and _has_readable(supp[1], supplementary=True):
+                latest_beta_rd = (supp[1], True, ver)
+            elif _has_readable(reader):
+                latest_beta_rd = (reader, False, ver)
+            rd_rdr, rd_supp, rd_ver = latest_beta_rd or (latest_rel_rdr, False, latest_rel_ver)
             beta_snapshots.append(
-                Snapshot(
-                    version,
-                    len(rel_snapshots) + offset,
-                    reader,
-                    readable_reader,
-                    readable_is_supplementary,
-                    readable_version,
-                )
+                Snapshot(ver, len(rel_snapshots) + offset, reader, rd_rdr, rd_supp, rd_ver)
             )
         return SnapshotTimeline(
             rel_snapshots=rel_snapshots,
@@ -335,9 +286,9 @@ def build_timeline(configs: Sequence[config_models.ResolvedSourceConfig]) -> Sna
 
 
 def load_timeline(
-    sources_path: str | Path = config_models.DEFAULT_SOURCES_PATH,
+    sources_path: str | Path = cm.DEFAULT_SOURCES_PATH,
     *,
-    registry_path: str | Path = config_models.DEFAULT_REGISTRY_PATH,
+    registry_path: str | Path = cm.DEFAULT_REGISTRY_PATH,
 ) -> SnapshotTimeline:
     return build_timeline(
         config_loader.load_sources_config(sources_path, registry_path=registry_path)

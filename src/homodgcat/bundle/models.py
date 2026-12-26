@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import msgspec
 
@@ -16,45 +16,35 @@ REF_KIND_OTHER = 0
 REF_KIND_NONE = 1
 REF_KIND_EXCEL = 2
 REF_KIND_DIALOGUE = 3
-
 REF_KIND_TO_CODE: dict[core_types.RefKind, int] = {
     "none": REF_KIND_NONE,
     "excel": REF_KIND_EXCEL,
     "dialogue": REF_KIND_DIALOGUE,
 }
-CODE_TO_REF_KIND: dict[int, core_types.RefKind] = {
-    code: kind for kind, code in REF_KIND_TO_CODE.items()
-}
+CODE_TO_REF_KIND: dict[int, core_types.RefKind] = {v: k for k, v in REF_KIND_TO_CODE.items()}
 
 LOCALE_CHS = 0
 LOCALE_EN = 1
-
-LOCALE_TO_CODE: dict[core_types.Locale, int] = {
-    "CHS": LOCALE_CHS,
-    "EN": LOCALE_EN,
-}
-CODE_TO_LOCALE: dict[int, core_types.Locale] = {
-    code: locale for locale, code in LOCALE_TO_CODE.items()
-}
+LOCALE_TO_CODE: dict[core_types.Locale, int] = {"CHS": LOCALE_CHS, "EN": LOCALE_EN}
+CODE_TO_LOCALE: dict[int, core_types.Locale] = {v: k for k, v in LOCALE_TO_CODE.items()}
 
 TEXT_SOURCE_TEXTMAP = 0
 TEXT_SOURCE_READABLE = 1
 TEXT_SOURCE_SUBTITLE = 2
-
-VOICE_NS_DIALOG = 0
-VOICE_NS_REMINDER = 1
-VOICE_GENDER_ANY = 0
-VOICE_GENDER_FEMALE = 1
-VOICE_GENDER_MALE = 2
-
 TEXT_SOURCE_TO_CODE: dict[core_types.TextSource, int] = {
     "TextMap": TEXT_SOURCE_TEXTMAP,
     "Readable": TEXT_SOURCE_READABLE,
     "Subtitle": TEXT_SOURCE_SUBTITLE,
 }
 CODE_TO_TEXT_SOURCE: dict[int, core_types.TextSource] = {
-    code: source for source, code in TEXT_SOURCE_TO_CODE.items()
+    v: k for k, v in TEXT_SOURCE_TO_CODE.items()
 }
+
+VOICE_NS_DIALOG = 0
+VOICE_NS_REMINDER = 1
+VOICE_GENDER_ANY = 0
+VOICE_GENDER_FEMALE = 1
+VOICE_GENDER_MALE = 2
 
 
 def unbounded_pool_collection_sql(column: str = "collection_id") -> str:
@@ -185,42 +175,30 @@ class StoredConditionBadge(msgspec.Struct, frozen=True, kw_only=True, gc=False, 
 
 
 _JSON_ENCODER = msgspec.json.Encoder()
-_VARIANT_DECODER = msgspec.json.Decoder(tuple[SpeakerVariantCount, ...])
-_CONDITION_BADGES_DECODER = msgspec.json.Decoder(tuple[StoredConditionBadge, ...])
-_INT_LIST_DECODER = msgspec.json.Decoder(list[int])
-_STR_LIST_DECODER = msgspec.json.Decoder(list[str])
 
 
-def encode_speaker_variants(variants: Sequence[SpeakerVariantCount]) -> str:
-    return _JSON_ENCODER.encode(variants).decode("utf-8") if variants else ""
-
-
-def decode_speaker_variants(raw_json: str) -> tuple[SpeakerVariantCount, ...]:
-    return _VARIANT_DECODER.decode(raw_json) if raw_json else ()
-
-
-def encode_condition_badges(badges: Sequence[StoredConditionBadge]) -> str:
-    return _JSON_ENCODER.encode(badges).decode("utf-8") if badges else ""
-
-
-def decode_condition_badges(raw_json: str) -> tuple[StoredConditionBadge, ...]:
-    return _CONDITION_BADGES_DECODER.decode(raw_json) if raw_json else ()
-
-
-def encode_int_list(values: Sequence[int]) -> str:
+def _encode_json_nonempty(values: Sequence[object]) -> str:
     return _JSON_ENCODER.encode(values).decode("utf-8") if values else ""
 
 
-def decode_int_list(raw_json: str) -> list[int]:
-    return _INT_LIST_DECODER.decode(raw_json) if raw_json else []
+def _make_json_decoder[T](
+    decoder: msgspec.json.Decoder[T], empty: Callable[[], T]
+) -> Callable[[str], T]:
+    def _decode(raw_json: str) -> T:
+        return decoder.decode(raw_json) if raw_json else empty()
+
+    return _decode
 
 
-def encode_str_list(values: Sequence[str]) -> str:
-    return _JSON_ENCODER.encode(values).decode("utf-8") if values else ""
-
-
-def decode_str_list(raw_json: str) -> list[str]:
-    return _STR_LIST_DECODER.decode(raw_json) if raw_json else []
+encode_speaker_variants = encode_condition_badges = encode_str_list = _encode_json_nonempty
+decode_speaker_variants = _make_json_decoder(
+    msgspec.json.Decoder(tuple[SpeakerVariantCount, ...]), tuple
+)
+decode_condition_badges = _make_json_decoder(
+    msgspec.json.Decoder(tuple[StoredConditionBadge, ...]), tuple
+)
+decode_int_list = _make_json_decoder(msgspec.json.Decoder(list[int]), list)
+decode_str_list = _make_json_decoder(msgspec.json.Decoder(list[str]), list)
 
 
 class EffectiveLatestChannel(msgspec.Struct, frozen=True, kw_only=True, gc=False):

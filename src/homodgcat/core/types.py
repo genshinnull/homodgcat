@@ -38,20 +38,10 @@ CollectionKind = Literal[
     "reminder",
 ]
 ConversationOriginKind = Literal[
-    "narrator",
-    "quest_optional",
-    "quest_followup",
-    "npc_other",
-    "blossom",
-    "gift_set",
+    "narrator", "quest_optional", "quest_followup", "npc_other", "blossom", "gift_set"
 ]
 ConditionBadgeKind = Literal[
-    "quest_complete",
-    "quest_active",
-    "time_day",
-    "time_night",
-    "fetter_level",
-    "active_avatar",
+    "quest_complete", "quest_active", "time_day", "time_night", "fetter_level", "active_avatar"
 ]
 ConversationSourceKind = Literal["talk", "quest_dialog", "global_dialog", "reminder"]
 DialogueRefSourceKind = Literal["talk", "quest_dialog", "global_dialog", "reminder", "subtitle"]
@@ -62,32 +52,21 @@ LOCALES: tuple[Locale, ...] = ("CHS", "EN")
 TEXT_SOURCES: tuple[TextSource, ...] = ("TextMap", "Readable", "Subtitle")
 TEXT_SOURCE_RANK: dict[TextSource, int] = {"Readable": 0, "Subtitle": 1, "TextMap": 2}
 QUEST_FAMILIES: tuple[QuestFamily, ...] = ("AQ", "LQ", "EQ", "WQ", "IQ")
-BOUNDED_COLLECTION_KINDS: frozenset[CollectionKind] = frozenset(
-    {
-        "quest",
-        "anecdote",
-        "activity_talk",
-        "homeworld",
-        "gcg",
-        "role_combat",
-        "npc",
-    }
+_COLLECTION_KINDS: tuple[CollectionKind, ...] = (
+    "quest",
+    "anecdote",
+    "activity_talk",
+    "homeworld",
+    "gcg",
+    "role_combat",
+    "npc",
+    "talk_type",
+    "global_dialog",
+    "reminder",
 )
-COLLECTION_KIND_ORDER: dict[CollectionKind, int] = {
-    "quest": 0,
-    "anecdote": 1,
-    "activity_talk": 2,
-    "homeworld": 3,
-    "gcg": 4,
-    "role_combat": 5,
-    "npc": 6,
-    "talk_type": 7,
-    "global_dialog": 8,
-    "reminder": 9,
-}
-QUEST_FAMILY_PRIORITY: dict[QuestFamily, int] = {
-    family: idx for idx, family in enumerate(QUEST_FAMILIES)
-}
+BOUNDED_COLLECTION_KINDS: frozenset[CollectionKind] = frozenset(_COLLECTION_KINDS[:7])
+COLLECTION_KIND_ORDER: dict[CollectionKind, int] = {k: i for i, k in enumerate(_COLLECTION_KINDS)}
+QUEST_FAMILY_PRIORITY: dict[QuestFamily, int] = {f: i for i, f in enumerate(QUEST_FAMILIES)}
 TALK_ROLE_PLAYER = "TALK_ROLE_PLAYER"
 UTF8_BOM_BYTES = b"\xef\xbb\xbf"
 _ANY_JSON_DECODER = msgspec.json.Decoder()

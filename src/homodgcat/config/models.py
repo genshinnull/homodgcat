@@ -18,7 +18,6 @@ DEFAULT_SOURCES_PATH = Path("sources.json")
 DEFAULT_REGISTRY_PATH = Path("config/registry.json")
 DEFAULT_SUBSTITUTIONS_PATH = Path("config/substitutions.json")
 DEFAULT_MANIFEST_PIN_PATH = Path("config/manifest.sha256")
-
 REL_CURRENT_SOURCE_ID = "rel-current"
 BETA_READABLE_SOURCE_ID = "beta-readable"
 
