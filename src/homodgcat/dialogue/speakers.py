@@ -18,13 +18,12 @@ TALK_ROLE_GADGET = "TALK_ROLE_GADGET"
 TALK_ROLE_MATE_AVATAR = "TALK_ROLE_MATE_AVATAR"
 TALK_ROLE_REMINDER = "REMINDER"
 
-_ENTITY_OR_NONE = (TALK_ROLE_NPC, TALK_ROLE_GADGET, None)
 _SPEAKER_NEEDS_NORM_RE = re.compile(
     r"[\ufeff\u200b\u200c\u200d\u2060\r\u00a0\t{<]|\\n|  | \n|\n\n\n"
 )
 
 type _Pair = tuple[str, str]
-type _VariantBuckets = dict[tuple[str, int], tuple[dict[int, int], dict[int, int]]]
+type _VMap = dict[tuple[str, int], tuple[dict[int, int], dict[int, int]]]
 
 
 class ResolvedLineSignals(msgspec.Struct, frozen=True, gc=False):
@@ -54,15 +53,13 @@ class SpeakerNormalizer:
         manual_textmap_en: Mapping[str, str] | None = None,
         substitutions: SubstitutionTable | None = None,
     ) -> None:
-        self._raw = {"CHS": raw_textmap_chs, "EN": raw_textmap_en}
+        self._chs, self._en, self._subs = raw_textmap_chs, raw_textmap_en, substitutions
         self._manual = {"CHS": manual_textmap_chs, "EN": manual_textmap_en}
-        self._subs = substitutions
         self._caches: dict[str, dict[str, str]] = {"CHS": {}, "EN": {}}
         self._hash_cache: dict[int, _Pair] = {}
+        s = substitutions
         self.player_pair, self.mate_pair = (
-            self._pair(substitutions.talk_role(r, "CHS"), substitutions.talk_role(r, "EN"))
-            if substitutions is not None
-            else ("", "")
+            self._pair(s.talk_role(r, "CHS"), s.talk_role(r, "EN")) if s is not None else ("", "")
             for r in (TALK_ROLE_PLAYER, TALK_ROLE_MATE_AVATAR)
         )
 
@@ -72,34 +69,23 @@ class SpeakerNormalizer:
     def normalize_string(self, raw: str | None, locale: Locale) -> str:
         if not raw:
             return ""
-        cache = self._caches[locale]
-        if (cached := cache.get(raw)) is None:
-            if raw == raw.strip() and _SPEAKER_NEEDS_NORM_RE.search(raw) is None:
-                cached = raw
-            else:
-                norm = normalize_text(
-                    raw,
-                    locale=locale,
-                    manual_textmap=self._manual[locale],
-                    substitutions=self._subs,
-                )
-                cached = norm.text if norm is not None else ""
-            cache[raw] = cached
-        return cached
+        if (hit := (cache := self._caches[locale]).get(raw)) is not None:
+            return hit
+        if raw == raw.strip() and _SPEAKER_NEEDS_NORM_RE.search(raw) is None:
+            cache[raw] = raw
+            return raw
+        m = self._manual[locale]
+        n = normalize_text(raw, locale=locale, manual_textmap=m, substitutions=self._subs)
+        cache[raw] = hit = n.text if n is not None else ""
+        return hit
 
     def resolve_hash(self, text_hash: int | None) -> _Pair:
         if not text_hash:
             return ("", "")
-        if (cached := self._hash_cache.get(text_hash)) is None:
+        if (hit := self._hash_cache.get(text_hash)) is None:
             k = str(text_hash)
-            self._hash_cache[text_hash] = cached = self._pair(
-                self._raw["CHS"].get(k), self._raw["EN"].get(k)
-            )
-        return cached
-
-
-def _nonempty(pair: _Pair) -> _Pair | None:
-    return pair if pair[0] or pair[1] else None
+            hit = self._hash_cache[text_hash] = self._pair(self._chs.get(k), self._en.get(k))
+        return hit
 
 
 def resolve_line_signals(
@@ -112,57 +98,43 @@ def resolve_line_signals(
     title_hash: int | None = None,
     reminder_speaker_hash: int | None = None,
 ) -> ResolvedLineSignals:
-    trimmed = talk_role_id.strip() if isinstance(talk_role_id, str) else ""
-    parsed_id = int(trimmed) if is_ascii_int(trimmed) else None
-    raw_primary: _Pair = ("", "")
-    if talk_role_type == TALK_ROLE_REMINDER and reminder_speaker_hash:
-        raw_primary = normalizer.resolve_hash(reminder_speaker_hash)
-    elif talk_role_type == TALK_ROLE_PLAYER:
-        raw_primary = normalizer.player_pair
-    elif talk_role_type == TALK_ROLE_MATE_AVATAR:
-        raw_primary = normalizer.mate_pair
-    elif talk_role_type in (TALK_ROLE_NPC, TALK_ROLE_GADGET) and parsed_id is not None:
-        ent = (npcs if talk_role_type == TALK_ROLE_NPC else gadgets).get(parsed_id)
-        raw_primary = normalizer.resolve_hash(ent.name_hash) if ent is not None else ("", "")
-    elif talk_role_type is None and trimmed and parsed_id is None:
-        raw_primary = (normalizer.normalize_string(trimmed, "CHS"), "")
-
-    p_sig = _nonempty(raw_primary)
-    o_sig = _nonempty(normalizer.resolve_hash(role_name_hash))
-    t_sig = _nonempty(normalizer.resolve_hash(title_hash))
-    primary = p_sig or o_sig or t_sig
-    override = o_sig if p_sig is not None and o_sig != primary else None
-    return ResolvedLineSignals(
-        primary,
-        override,
-        t_sig if t_sig not in (primary, override) else None,
-        talk_role_type,
-        trimmed or None,
-        parsed_id if parsed_id and talk_role_type in _ENTITY_OR_NONE else None,
-    )
+    tr = talk_role_id.strip() if isinstance(talk_role_id, str) else ""
+    pid = int(tr) if is_ascii_int(tr) else None
+    rt, rh, raw_p = talk_role_type, normalizer.resolve_hash, ("", "")
+    if rt == TALK_ROLE_REMINDER:
+        raw_p = rh(reminder_speaker_hash)
+    elif rt in (TALK_ROLE_PLAYER, TALK_ROLE_MATE_AVATAR):
+        raw_p = normalizer.player_pair if rt == TALK_ROLE_PLAYER else normalizer.mate_pair
+    elif rt in (TALK_ROLE_NPC, TALK_ROLE_GADGET) and pid is not None:
+        ent = (npcs if rt == TALK_ROLE_NPC else gadgets).get(pid)
+        raw_p = rh(ent.name_hash) if ent is not None else ("", "")
+    elif rt is None and tr and pid is None:
+        raw_p = (normalizer.normalize_string(tr, "CHS"), "")
+    p, o, t = (x if x[0] or x[1] else None for x in (raw_p, rh(role_name_hash), rh(title_hash)))
+    pri = p or o or t
+    ov = o if p is not None and o != pri else None
+    rid = pid if pid and rt in (TALK_ROLE_NPC, TALK_ROLE_GADGET, None) else None
+    return ResolvedLineSignals(pri, ov, t if t not in (pri, ov) else None, rt, tr or None, rid)
 
 
 def _canonicalize_pairs(
-    pairs: AbstractSet[_Pair], base_pairs: AbstractSet[_Pair] = frozenset()
+    pairs: AbstractSet[_Pair], base: AbstractSet[_Pair] = frozenset()
 ) -> dict[_Pair, _Pair]:
     bi: dict[tuple[bool, int, str], list[_Pair]] = defaultdict(list)
-    for is_base, src in ((True, base_pairs), (False, pairs)):
-        for pair in src:
-            if pair[0] and pair[1]:
-                bi[(is_base, 0, pair[0])].append(pair)
-                bi[(is_base, 1, pair[1])].append(pair)
-
-    def resolve(pair: _Pair) -> _Pair:
-        chs, en = pair
-        if bool(chs) == bool(en):
-            return pair
-        idx, key = (0, chs) if chs else (1, en)
-        hits = bi.get((True, idx, key)) or (
-            None if pair in base_pairs else bi.get((False, idx, key))
-        )
-        return hits[0] if hits and len(hits) == 1 else pair
-
-    return {pair: resolve(pair) for pair in pairs}
+    for is_b, src in ((True, base), (False, pairs)):
+        for p in src:
+            if p[0] and p[1]:
+                bi[(is_b, 0, p[0])].append(p)
+                bi[(is_b, 1, p[1])].append(p)
+    out: dict[_Pair, _Pair] = {}
+    for p in pairs:
+        out[p] = p
+        if bool(p[0]) != bool(p[1]):
+            k = (int(not p[0]), p[0] or p[1])
+            hits = bi.get((True, *k)) or (None if p in base else bi.get((False, *k)))
+            if hits and len(hits) == 1:
+                out[p] = hits[0]
+    return out
 
 
 def unify_speakers(
@@ -170,96 +142,41 @@ def unify_speakers(
     *,
     unique_signals: Iterable[ResolvedLineSignals] | None = None,
 ) -> tuple[list[dm.SpeakerRecord], list[UnifiedLineSpeakers]]:
-    unique_list = list(unique_signals) if unique_signals is not None else None
-    observed = {
-        p
-        for sig in (unique_list if unique_list is not None else line_signals)
-        for p in (sig.primary, sig.override, sig.title)
-        if p is not None
-    }
-    canon = _canonicalize_pairs(observed)
-    pair_to_id = {p: i for i, p in enumerate(sorted(set(canon.values())), 1)}
-    raw_to_id = {p: pair_to_id[c] for p, c in canon.items()}
-    slots = len(pair_to_id) + 1
-    counts = ([0] * slots, [0] * slots, [0] * slots)
-    role_types, role_ids = defaultdict[int, set[str]](set), defaultdict[int, set[int]](set)
+    uniq = list(unique_signals) if unique_signals is not None else None
+    src = line_signals if uniq is None else uniq
+    canon = _canonicalize_pairs({p for s in src for p in (s.primary, s.override, s.title) if p})
+    p2i = {p: i for i, p in enumerate(sorted(set(canon.values())), 1)}
+    r2i = {p: p2i[c] for p, c in canon.items()}
+    counts = tuple([0] * (len(p2i) + 1) for _ in range(3))
+    rt, ri = defaultdict[int, set[str]](set), defaultdict[int, set[int]](set)
 
-    def build_entry(sig: ResolvedLineSignals, count: int) -> UnifiedLineSpeakers:
-        pid, oid, tid = (
-            raw_to_id[p] if p is not None else None for p in (sig.primary, sig.override, sig.title)
-        )
-        oid = None if oid == pid else oid
-        tid = None if tid in (pid, oid) else tid
-        for b, sid in zip(counts, (pid, oid, tid), strict=True):
+    def build(sig: ResolvedLineSignals, n: int) -> UnifiedLineSpeakers:
+        p, o, t = (r2i[x] if x else None for x in (sig.primary, sig.override, sig.title))
+        o, t = (None if o == p else o), (None if t in (p, o) else t)
+        for b, sid in zip(counts, (p, o, t), strict=True):
             if sid is not None:
-                b[sid] += count
-        if pid is not None:
-            if sig.talk_role_type:
-                role_types[pid].add(sig.talk_role_type)
-            if sig.resolved_talk_role_id is not None:
-                role_ids[pid].add(sig.resolved_talk_role_id)
-        return UnifiedLineSpeakers(pid, oid, tid, sig.talk_role_type, sig.talk_role_id)
+                b[sid] += n
+        if p is not None and sig.talk_role_type:
+            rt[p].add(sig.talk_role_type)
+        if p is not None and sig.resolved_talk_role_id is not None:
+            ri[p].add(sig.resolved_talk_role_id)
+        return UnifiedLineSpeakers(p, o, t, sig.talk_role_type, sig.talk_role_id)
 
-    unified: list[UnifiedLineSpeakers] | None = None
-    if unique_list is not None:
-        by_id = {id(s): s for s in unique_list}
-        sig_ids = list(map(id, line_signals))
-        if (id_counts := Counter(sig_ids)).keys() <= by_id.keys():
-            mapped_id = {sid: build_entry(by_id[sid], n) for sid, n in id_counts.items()}
-            unified = list(map(mapped_id.__getitem__, sig_ids))
-    if unified is None:
-        mapped = {s: build_entry(s, n) for s, n in Counter(line_signals).items()}
-        unified = list(map(mapped.__getitem__, line_signals))
-    recs = [
-        dm.SpeakerRecord(
-            sid,
-            chs,
-            en,
-            tuple(sorted(role_types.get(sid, ()))),
-            tuple(sorted(role_ids.get(sid, ()))),
-            counts[0][sid],
-            counts[1][sid],
-            counts[2][sid],
-        )
-        for (chs, en), sid in pair_to_id.items()
-    ]
-    return recs, unified
-
-
-def _to_variants(
-    variants: _VariantBuckets, key: tuple[str, int], slot: int
-) -> tuple[SpeakerVariantCount, ...]:
-    if (pair := variants.get(key)) is None or not (counts := pair[slot]):
-        return ()
-    return tuple(
-        SpeakerVariantCount(speaker_id=sid, line_count=n)
-        for sid, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    )
-
-
-def _record_variants(
-    variants: _VariantBuckets, key: tuple[str, int], line: dm.DialogueLineRecord
-) -> None:
-    ov_d, ti_d = variants.setdefault(key, ({}, {}))
-    if (ov := line.override_speaker_id) is not None:
-        ov_d[ov] = ov_d.get(ov, 0) + 1
-    if (ti := line.title_speaker_id) is not None:
-        ti_d[ti] = ti_d.get(ti, 0) + 1
-
-
-def _with_fallbacks[T](
-    records: list[T],
-    existing: set[tuple[str, int]],
-    fallback_ids: Mapping[str, Sequence[int]] | None,
-    make_record: Callable[[str, int], T],
-) -> list[T]:
-    if fallback_ids:
-        for cid, sids in fallback_ids.items():
-            for sid in sids:
-                if (key := (cid, sid)) not in existing:
-                    existing.add(key)
-                    records.append(make_record(cid, sid))
-    return records
+    if (
+        uniq is not None
+        and (idc := Counter(sids := list(map(id, line_signals)))).keys()
+        <= (by_id := {id(s): s for s in uniq}).keys()
+    ):
+        m_id = {sid: build(by_id[sid], n) for sid, n in idc.items()}
+        unified = list(map(m_id.__getitem__, sids))
+    else:
+        m = {s: build(s, n) for s, n in Counter(line_signals).items()}
+        unified = list(map(m.__getitem__, line_signals))
+    c0, c1, c2, sr = *counts, dm.SpeakerRecord
+    return [
+        sr(sid, c, e, tuple(sorted(rt[sid])), tuple(sorted(ri[sid])), c0[sid], c1[sid], c2[sid])
+        for (c, e), sid in p2i.items()
+    ], unified
 
 
 def resolve_metadata_fallback_speakers(
@@ -267,25 +184,57 @@ def resolve_metadata_fallback_speakers(
     metadata_speakers_by_collection: Mapping[str, AbstractSet[_Pair]],
 ) -> tuple[list[dm.SpeakerRecord], dict[str, tuple[int, ...]], dict[int, _Pair]]:
     out = list(speakers)
-    pair_to_id = {(r.name_chs, r.name_en): r.speaker_id for r in out}
-    id_to_pair = {r.speaker_id: (r.name_chs, r.name_en) for r in out}
+    p2i = {(r.name_chs, r.name_en): r.speaker_id for r in out}
+    i2p = {r.speaker_id: (r.name_chs, r.name_en) for r in out}
     if not metadata_speakers_by_collection:
-        return out, {}, id_to_pair
-    canon = _canonicalize_pairs(
-        {p for ps in metadata_speakers_by_collection.values() for p in ps if p[0] or p[1]},
-        pair_to_id.keys(),
+        return out, {}, i2p
+    raw_p = {p for ps in metadata_speakers_by_collection.values() for p in ps if p[0] or p[1]}
+    canon = _canonicalize_pairs(raw_p, p2i.keys())
+    for nid, (c, e) in enumerate(sorted(set(canon.values()) - p2i.keys()), max(i2p, default=0) + 1):
+        p2i[(c, e)], i2p[nid] = nid, (c, e)
+        out.append(dm.SpeakerRecord(nid, c, e))
+    return (
+        out,
+        {
+            cid: tuple(ids)
+            for cid, ps in metadata_speakers_by_collection.items()
+            if (ids := sorted({p2i[canon[p]] for p in ps if p in canon}))
+        },
+        i2p,
     )
-    next_id = max(id_to_pair, default=0) + 1
-    for pair in sorted(set(canon.values()) - pair_to_id.keys()):
-        pair_to_id[pair], id_to_pair[next_id] = next_id, pair
-        out.append(dm.SpeakerRecord(next_id, pair[0], pair[1]))
-        next_id += 1
-    fb_ids = {
-        cid: tuple(ids)
-        for cid, ps in metadata_speakers_by_collection.items()
-        if (ids := sorted({pair_to_id[canon[p]] for p in ps if p in canon}))
-    }
-    return out, fb_ids, id_to_pair
+
+
+def _add_variants(vmap: _VMap, key: tuple[str, int], line: dm.DialogueLineRecord) -> None:
+    for i, sid in enumerate((line.override_speaker_id, line.title_speaker_id)):
+        if sid is not None:
+            d = vmap.setdefault(key, ({}, {}))[i]
+            d[sid] = d.get(sid, 0) + 1
+
+
+def _finalize_counts[T](
+    entries: Iterable[tuple[str, int, list[int]]],
+    vmap: _VMap,
+    fb: Mapping[str, Sequence[int]] | None,
+    ctor: Callable[..., T],
+    zeros: tuple[int, ...],
+) -> list[T]:
+    def mk(d: dict[int, int]) -> tuple[SpeakerVariantCount, ...]:
+        return tuple(
+            SpeakerVariantCount(speaker_id=s, line_count=-c)
+            for c, s in sorted((-n, s) for s, n in d.items())
+        )
+
+    recs, seen = list[T](), set[tuple[str, int]]()
+    for cid, sid, cnt in entries:
+        seen.add(key := (cid, sid))
+        ov, ti = (mk(v[0]), mk(v[1])) if (v := vmap.get(key)) else ((), ())
+        recs.append(ctor(cid, sid, *cnt, False, ov, ti))
+    for cid, sids in (fb or {}).items():
+        for sid in sids:
+            if (key := (cid, sid)) not in seen:
+                seen.add(key)
+                recs.append(ctor(cid, sid, *zeros, True, (), ()))
+    return recs
 
 
 def build_collection_speaker_counts(
@@ -295,40 +244,23 @@ def build_collection_speaker_counts(
     fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
 ) -> list[dm.CollectionSpeakerCountRecord]:
     by_coll: dict[str, dict[int, list[int]]] = {}
-    variants: _VariantBuckets = {}
-    cur_bucket: str | None = None
-    cur_map: dict[int, list[int]] = {}
+    vmap: _VMap = {}
+    cur_b, cur_m, voiced = "", dict[int, list[int]](), voiced_line_ids
     for line in lines:
         if (sid := line.speaker_id) is None:
             continue
-        if (bucket := line.collection_id) != cur_bucket:
-            cur_bucket, cur_map = bucket, by_coll.setdefault(bucket, {})
-        if (cnt := cur_map.get(sid)) is None:
-            cur_map[sid] = cnt = [0, 0]
+        if (b := line.collection_id) != cur_b:
+            cur_b, cur_m = b, by_coll.setdefault(b, {})
+        if (cnt := cur_m.get(sid)) is None:
+            cur_m[sid] = cnt = [0, 0]
         cnt[0] += 1
-        if voiced_line_ids is not None and line.line_id in voiced_line_ids:
+        if voiced and line.line_id in voiced:
             cnt[1] += 1
         if line.override_speaker_id is not None or line.title_speaker_id is not None:
-            _record_variants(variants, (bucket, sid), line)
-    recs = [
-        dm.CollectionSpeakerCountRecord(
-            cid,
-            sid,
-            cnt[0],
-            cnt[1],
-            False,
-            _to_variants(variants, (cid, sid), 0),
-            _to_variants(variants, (cid, sid), 1),
-        )
-        for cid, counts in by_coll.items()
-        for sid, cnt in counts.items()
-    ]
-    _with_fallbacks(
-        recs,
-        {(cid, sid) for cid, counts in by_coll.items() for sid in counts},
-        fallback_speaker_ids_by_collection,
-        lambda cid, sid: dm.CollectionSpeakerCountRecord(cid, sid, 0, 0, True),
-    )
+            _add_variants(vmap, (b, sid), line)
+    ent = ((c, s, n) for c, m in by_coll.items() for s, n in m.items())
+    fb = fallback_speaker_ids_by_collection
+    recs = _finalize_counts(ent, vmap, fb, dm.CollectionSpeakerCountRecord, (0, 0))
     recs.sort(key=lambda r: (r.collection_id, r.is_metadata_fallback, -r.line_count, r.speaker_id))
     return recs
 
@@ -340,39 +272,23 @@ def build_changelog_speaker_counts(
     fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None = None,
 ) -> list[dm.DialogueChangelogSpeakerRecord]:
     buckets: dict[tuple[str, int], list[int]] = {}
-    variants: _VariantBuckets = {}
+    vmap: _VMap = {}
     for line, cl in changed_lines:
         if (sid := line.speaker_id) is None:
             continue
-        key = (line.collection_id, sid)
-        if (cnt := buckets.get(key)) is None:
-            buckets[key] = cnt = [0, 0, 0, 0, 0, 0]
-        iv, is_add = int(voiced_line_ids is not None and line.line_id in voiced_line_ids), False
-        for i, k in enumerate((cl.change_kind_chs, cl.change_kind_en)):
+        if (cnt := buckets.get(key := (line.collection_id, sid))) is None:
+            buckets[key] = cnt = [0] * 6
+        iv = int(bool(voiced_line_ids and line.line_id in voiced_line_ids))
+        kinds = (cl.change_kind_chs, cl.change_kind_en)
+        for i, k in enumerate(kinds):
             if k == "added":
                 cnt[i] += 1
                 cnt[i + 2] += iv
-                is_add = True
             elif k == "modified":
                 cnt[i + 4] += 1
-        if is_add and (line.override_speaker_id is not None or line.title_speaker_id is not None):
-            _record_variants(variants, key, line)
-    recs = [
-        dm.DialogueChangelogSpeakerRecord(
-            cid,
-            sid,
-            *c,
-            False,
-            _to_variants(variants, (cid, sid), 0),
-            _to_variants(variants, (cid, sid), 1),
-        )
-        for (cid, sid), c in buckets.items()
-    ]
-    _with_fallbacks(
-        recs,
-        set(buckets),
-        fallback_speaker_ids_by_collection,
-        lambda cid, sid: dm.DialogueChangelogSpeakerRecord(cid, sid, is_metadata_fallback=True),
-    )
-    recs.sort(key=lambda r: (r.collection_id, r.speaker_id))
-    return recs
+        if "added" in kinds:
+            _add_variants(vmap, key, line)
+    ent = ((c, s, n) for (c, s), n in buckets.items())
+    fb = fallback_speaker_ids_by_collection
+    recs = _finalize_counts(ent, vmap, fb, dm.DialogueChangelogSpeakerRecord, (0,) * 6)
+    return sorted(recs, key=lambda r: (r.collection_id, r.speaker_id))

@@ -4,7 +4,8 @@ import fnmatch
 import logging
 import operator
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from functools import lru_cache
+from collections.abc import Set as AbstractSet
+from functools import lru_cache, partial
 from types import GenericAlias
 from typing import Protocol, cast, runtime_checkable
 
@@ -25,11 +26,7 @@ from homodgcat.text.metadata import extract_localization_subtitle_map
 logger = logging.getLogger(__name__)
 
 _BINOUTPUT_CHUNK_SIZE = 512
-_ANECDOTE_COND_TYPE = "QUEST_COND_ANECDOTE_STATE_EQUALS"
-_CODEX_GENDER_ITEM_TYPE = "SingleDialogGender"
-_CODEX_PLAYER_TEXT_TYPE = "SpeakerPlayer"
 _IGNORED_QUEST_TAGS = frozenset({"MAINQUEST_TAG_ANECDOTE"})
-_STORY_NARRATOR_NPC = "STORY_NARRATOR_TYPE_NPC"
 _STORY_BOUNDARY_EFFECTORS = frozenset({"ACT_BOUNDARY_EFFECTOR_CANCEL", "ACT_BOUNDARY_EFFECTOR_END"})
 _IA_BRANCH_TYPES = frozenset({"CONDITION_JUMP_GROUP", "RANDOM_JUMP_GROUP"})
 _IA_DIALOG_TYPES = frozenset({"DIALOG", "DIALOG_CLEAR"})
@@ -41,17 +38,34 @@ _TALK_LINK_KEYS = (
     "id initDialog npcId nextTalks beginCond "
     "beginCond.type beginCond.param beginCondComb performCfg"
 )
-_SKIP_NON_ORD_FIELDS = frozenset(
-    {"cutscenes", "inactive_coop_talk_ids", "inactive_coop_talk_paths"}
+_DIALOG_NODE_KEYS = (
+    "id nextDialogs talkRole talkRole.type talkRole.id talkContentTextMapHash "
+    "talkRoleNameTextMapHash talkTitleTextMapHash talkShowType optionIcon"
 )
-_GROUP_LINK_ATTRS = (
-    "activity_group_links",
-    "gadget_group_links",
-    "storyboard_group_links",
-    "npc_group_links",
-    "blossom_group_links",
-    "furniture_group_links",
-    "scenery_group_links",
+_TALK_NODE_ATTRS = ("id", "nxt", "role", "ch", "rn", "ti", "st", "ic")
+_IA_ACT_ATTRS = ("t", "d", "o", "dl", "gl", "a", "cs")
+_GROUP_LINK_PREFIXES = (
+    "activity",
+    "gadget",
+    "storyboard",
+    "npc",
+    "blossom",
+    "furniture",
+    "scenery",
+)
+_GET_TALK_DOC = operator.attrgetter("tid", "dlist", "tt")
+_GET_TALK_NODE = operator.attrgetter(*_TALK_NODE_ATTRS)
+_GET_TALK_ROLE = operator.attrgetter("t", "i")
+_GET_IA_ACT = operator.attrgetter(*_IA_ACT_ATTRS)
+_GET_IA_GROUPS = operator.attrgetter("groups")
+_GET_Q_LINK = operator.attrgetter(
+    "talk_id",
+    "init_dialog",
+    "next_talks",
+    "begin_conds",
+    "begin_cond_comb",
+    "npc_ids",
+    "perform_cfg",
 )
 
 type _SourceMappingKey = tuple[tuple[tuple[str, str], ...], tuple[str, ...]]
@@ -93,6 +107,37 @@ class RawNonOrdinaryBinOutput(msgspec.Struct, frozen=True, omit_defaults=True):
     scenery_group_links: tuple[dm.RawTalkLink, ...] = ()
     inactive_coop_talk_ids: tuple[int, ...] = ()
     inactive_coop_talk_paths: tuple[str, ...] = ()
+
+
+def compile_mapped_struct(
+    name: str,
+    field_keys: Sequence[tuple[str, str | None]],
+    *,
+    types: Mapping[str, object] | None = None,
+    required: AbstractSet[str] = frozenset(),
+    extra_required: Sequence[str] = (),
+) -> type[msgspec.Struct]:
+    fields: list[tuple[str, object, object]] = []
+    ns, used, tmap, mf = dict[str, object](), set[str](), types or {}, msgspec.field
+    for attr, key in field_keys:
+        if key and key not in used:
+            used.add(key)
+            fdef = mf(name=key) if key in required else mf(name=key, default=None)
+            fields.append((attr, tmap.get(attr, object), fdef))
+        else:
+            ns[attr] = None
+    for i, rk in enumerate(extra_required):
+        if rk not in used:
+            used.add(rk)
+            fields.append((f"r{i}", object, mf(name=rk)))
+    return msgspec.defstruct(
+        name, fields, namespace=ns or None, frozen=True, gc=False, kw_only=True
+    )
+
+
+def make_json_decoder(target_type: object) -> msgspec.json.Decoder[object]:
+    dec = cast("Callable[[object], msgspec.json.Decoder[object]]", msgspec.json.Decoder)
+    return dec(target_type)
 
 
 def iter_chunked_blobs(reader: SnapshotReader, paths: Sequence[str]) -> Iterator[tuple[str, bytes]]:
@@ -148,25 +193,21 @@ class DialogueBlobCache:
             if ordinary_key is not None
             else self.bucket(cache_key)
         )
-        poids = [reader.blob_oid(p) for p in paths]
-        to_read, sched, uncached = list[tuple[str, str | None]](), set[str](), dict[str, T]()
-        for p, oid in zip(paths, poids, strict=True):
-            if oid is None or (oid not in target and oid not in sched):
+        oid_of = {p: reader.blob_oid(p) for p in paths}
+        to_read, sched, uncached = list[str](), set[str](), dict[str, T]()
+        for p in paths:
+            if (oid := oid_of[p]) is None or (oid not in target and oid not in sched):
+                to_read.append(p)
                 if oid is not None:
                     sched.add(oid)
-                to_read.append((p, oid))
-        for off in range(0, len(to_read), _BINOUTPUT_CHUNK_SIZE):
-            pairs = to_read[off : off + _BINOUTPUT_CHUNK_SIZE]
-            for (p, oid), raw in zip(
-                pairs, read_bytes_batch(reader, [x for x, _ in pairs]), strict=True
-            ):
-                parsed, ok = parse_blob(p, raw)
-                if oid is not None and ok:
-                    target[oid] = parsed
-                else:
-                    uncached[p] = parsed
-        for p, oid in zip(paths, poids, strict=True):
-            if oid is not None and oid in target:
+        for p, raw in iter_chunked_blobs(reader, to_read):
+            parsed, ok = parse_blob(p, raw)
+            if (oid := oid_of[p]) is not None and ok:
+                target[oid] = parsed
+            else:
+                uncached[p] = parsed
+        for p in paths:
+            if (oid := oid_of[p]) is not None and oid in target:
                 yield p, target[oid]
             else:
                 yield p, uncached[p] if p in uncached else parse_blob(p, reader.read_bytes(p))[0]
@@ -189,16 +230,9 @@ def _ints(v: object) -> tuple[int, ...]:
 
 
 def _pints(v: object) -> tuple[int, ...]:
-    xs = _ints(v)
-    if len(xs) <= 1:
-        return xs if xs and xs[0] > 0 else ()
-    return tuple(dict.fromkeys(x for x in xs if x > 0))
-
-
-def _strs(v: object) -> tuple[str, ...]:
     if not isinstance(v, list) or not v:
         return ()
-    return tuple(x if isinstance(x, str) else str(x) if type(x) is int else "" for x in v)
+    return tuple(dict.fromkeys(x for x in v if type(x) is int and x > 0))
 
 
 def _g(d: Mapping[str, object], k: str | None) -> object:
@@ -230,10 +264,7 @@ def _iter_active_docs[T](
     group: str,
     build: Callable[[dict[str, object], Mapping[str, str], str], tuple[T, bool]],
     empty: T,
-    *,
     tag: object = None,
-    check_active: bool = True,
-    paths: Sequence[str] | None = None,
 ) -> Iterator[tuple[str, T]]:
     if (entry := ctx.mapping.sources.get(group)) is None:
         return iter(())
@@ -242,207 +273,121 @@ def _iter_active_docs[T](
     def parse(path: str, raw: bytes) -> tuple[T, bool]:
         if (doc := decode_json_bytes(raw, context=path, version_label=ctx.version)) is None:
             return empty, False
-        if not isinstance(doc, dict) or (
-            check_active
-            and not is_active_binoutput_doc(doc, group, fields, required_element_keys=req)
+        if not isinstance(doc, dict) or not is_active_binoutput_doc(
+            doc, group, fields, required_element_keys=req
         ):
             return empty, True
         return build(doc, fields, path)
 
-    target = list(paths) if paths is not None else list_binoutput_group_files(ctx.reader, group)
-    return ctx.cache.iter_blobs(ctx.reader, target, (tag or group, _sm_key(entry)), parse)
+    files = list_binoutput_group_files(ctx.reader, group)
+    return ctx.cache.iter_blobs(ctx.reader, files, (tag or group, _sm_key(entry)), parse)
 
 
 def _parse_link(
     d: Mapping[str, object],
     ks: Sequence[str | None],
     *,
-    target_id: int | None = None,
-    load_type: str | None = None,
-    with_anec: bool = False,
+    tid_t: int | None = None,
+    lt: str | None = None,
+    anec: bool = False,
     gid: int | None = None,
     cid: int | None = None,
 ) -> dm.RawTalkLink | None:
     if (tid := _i(_g(d, ks[0]))) is None:
         return None
     raw_bc, tk, pk = _g(d, ks[4]), ks[5], ks[6]
-    bcs = (
-        tuple(
-            dm.RawBeginCond(ct, _strs(c.get(pk)))
+    bcs: tuple[dm.RawBeginCond, ...] = ()
+    if isinstance(raw_bc, list) and raw_bc and tk and pk:
+        bcs = tuple(
+            dm.RawBeginCond(
+                ct,
+                tuple(x if isinstance(x, str) else str(x) if type(x) is int else "" for x in pv)
+                if isinstance(pv := c.get(pk), list) and pv
+                else (),
+            )
             for c in raw_bc
             if isinstance(c, dict) and (ct := _s(c.get(tk)))
         )
-        if isinstance(raw_bc, list) and raw_bc and tk and pk
-        else ()
-    )
-    aids = (
-        tuple(
+    aids: tuple[int, ...] = ()
+    if anec and bcs:
+        eq = "QUEST_COND_ANECDOTE_STATE_EQUALS"
+        aids = tuple(
             dict.fromkeys(
-                int(c.param[0])
+                int(p0)
                 for c in bcs
-                if c.type == _ANECDOTE_COND_TYPE
-                and c.param
-                and is_ascii_int(c.param[0])
-                and int(c.param[0]) > 0
+                if c.type == eq and c.param and is_ascii_int(p0 := c.param[0]) and int(p0) > 0
             )
         )
-        if with_anec and bcs
-        else ()
-    )
-    return dm.RawTalkLink(
-        tid,
-        _nz(_g(d, ks[1])),
-        target_id,
-        load_type,
-        _pints(_g(d, ks[2])),
-        aids,
-        _ints(_g(d, ks[3])),
-        bcs,
-        _s(_g(d, ks[7])),
-        _s(_g(d, ks[8])),
-        gid,
-        cid,
-    )
+    init_d, npcs, nxts = _nz(_g(d, ks[1])), _pints(_g(d, ks[2])), _ints(_g(d, ks[3]))
+    comb, pcfg = _s(_g(d, ks[7])), _s(_g(d, ks[8]))
+    return dm.RawTalkLink(tid, init_d, tid_t, lt, npcs, aids, nxts, bcs, comb, pcfg, gid, cid)
 
 
-def _extract_dialog_nodes(raw_list: object, f: Mapping[str, str]) -> tuple[dm.RawDialogNode, ...]:
-    if not isinstance(raw_list, list) or not raw_list:
+def _build_dialog_nodes(
+    raw_list: object, ks: Sequence[str | None] | None = None
+) -> tuple[dm.RawDialogNode, ...]:
+    if not isinstance(raw_list, list) or not raw_list or (ks is not None and ks[0] is None):
         return ()
-    ks = _fget(
-        f,
-        "id nextDialogs talkRole talkRole.type talkRole.id talkContentTextMapHash "
-        "talkRoleNameTextMapHash talkTitleTextMapHash talkShowType optionIcon",
-        "dialogList.",
-    )
-    if (id_k := ks[0]) is None:
-        return ()
+    id_k, nd = ks[0] if ks is not None else None, dm.RawDialogNode
     nodes: list[dm.RawDialogNode] = []
     for el in raw_list:
-        if not isinstance(el, dict) or type(nid := el.get(id_k)) is not int:
+        if ks is None:
+            nid, nxt, role, ch, rn, ti, st, ic = _GET_TALK_NODE(el)
+            if type(nid) is not int:
+                continue
+            rt, rid = _GET_TALK_ROLE(role) if role is not None else (None, None)
+        elif isinstance(el, dict) and id_k is not None and type(nid := el.get(id_k)) is int:
+            nxt, role = _g(el, ks[1]), _g(el, ks[2])
+            rt, rid = (_g(role, ks[3]), _g(role, ks[4])) if isinstance(role, dict) else (None, None)
+            ch, rn, ti, st, ic = (_g(el, k) for k in ks[5:])
+        else:
             continue
-        role = _g(el, ks[2])
-        rt, rid = (_g(role, ks[3]), _g(role, ks[4])) if isinstance(role, dict) else (None, None)
         rid_s = rid if isinstance(rid, str) else str(rid) if type(rid) is int else None
-        nodes.append(
-            dm.RawDialogNode(
-                nid,
-                _ints(_g(el, ks[1])),
-                _s(rt),
-                rid_s,
-                _nz(_g(el, ks[5])),
-                _nz(_g(el, ks[6])),
-                _nz(_g(el, ks[7])),
-                _s(_g(el, ks[8])),
-                _s(_g(el, ks[9])),
-            )
-        )
+        nodes.append(nd(nid, _ints(nxt), _s(rt), rid_s, _nz(ch), _nz(rn), _nz(ti), _s(st), _s(ic)))
     return tuple(nodes)
 
 
 def _extract_talk_excel_links(ctx: _BinCtx) -> tuple[dm.RawTalkLink, ...]:
-    if sm.TALK_EXCEL_TABLE not in ctx.mapping.sources:
-        return ()
-    files = sorted(
-        p
-        for p in ctx.reader.list_files("ExcelBinOutput")
-        if fnmatch.fnmatchcase(p, sm.TALK_EXCEL_TABLE)
+    tbl = sm.TALK_EXCEL_TABLE
+    files = (
+        sorted(p for p in ctx.reader.list_files("ExcelBinOutput") if fnmatch.fnmatchcase(p, tbl))
+        if tbl in ctx.mapping.sources
+        else []
     )
     if not files:
         return ()
-    f, rk = ctx.mapping.get_fields(sm.TALK_EXCEL_TABLE), ctx.mapping.raw_key
-    q_k, load_k = rk(sm.TALK_EXCEL_TABLE, "questId"), rk(sm.TALK_EXCEL_TABLE, "loadType")
-    ks = _fget(f, _TALK_LINK_KEYS)
-    ks[0], ks[1], ks[7] = rk(sm.TALK_EXCEL_TABLE, "id"), rk(sm.TALK_EXCEL_TABLE, "initDialog"), None
+    f, rk = ctx.mapping.get_fields(tbl), ctx.mapping.raw_key
+    q_k, load_k, ks = rk(tbl, "questId"), rk(tbl, "loadType"), _fget(f, _TALK_LINK_KEYS)
+    ks[0], ks[1], ks[7] = rk(tbl, "id"), rk(tbl, "initDialog"), None
 
     def parse_one(path: str, raw: bytes) -> tuple[tuple[dm.RawTalkLink, ...], bool]:
         out: list[dm.RawTalkLink] = []
         for row in decode_json_rows(raw, context=path, version_label=ctx.version):
-            lk = _parse_link(
-                row, ks, target_id=_nz(row.get(q_k)), load_type=_s(row.get(load_k)), with_anec=True
-            )
-            if lk is not None and any(
-                (
-                    lk.target_id is not None,
-                    lk.npc_ids,
-                    lk.anecdote_cond_ids,
-                    lk.begin_conds,
-                    lk.next_talks,
-                    lk.perform_cfg,
-                )
-            ):
+            lk = _parse_link(row, ks, tid_t=_nz(row.get(q_k)), lt=_s(row.get(load_k)), anec=True)
+            if lk is None:
+                continue
+            has_ref = lk.target_id or lk.npc_ids or lk.perform_cfg or lk.next_talks
+            if has_ref or lk.begin_conds or lk.anecdote_cond_ids:
                 out.append(lk)
         return tuple(out), True
 
-    batches = ctx.cache.iter_blobs(
-        ctx.reader, files, ("talk_excel", tuple(sorted(f.items()))), parse_one
-    )
-    return tuple(lk for _, batch in batches for lk in batch)
-
-
-_GET_TALK_NODE = operator.attrgetter("id", "nxt", "role", "ch", "rn", "ti", "st", "ic")
-_GET_TALK_ROLE = operator.attrgetter("t", "i")
+    key = ("talk_excel", tuple(sorted(f.items())))
+    return tuple(lk for _, b in ctx.cache.iter_blobs(ctx.reader, files, key, parse_one) for lk in b)
 
 
 @lru_cache(maxsize=32)
 def _talk_doc_decoder(
-    tid_k: str,
-    dlist_k: str,
-    ttype_k: str | None,
-    node_keys: tuple[str | None, ...],
-    req_keys: tuple[str, ...],
+    tid_k: str, dlist_k: str, ttype_k: str | None, nks: tuple[str | None, ...], req: tuple[str, ...]
 ) -> msgspec.json.Decoder[object] | None:
-    if (id_k := node_keys[0]) is None:
+    if (id_k := nks[0]) is None:
         return None
-    req_set = set(req_keys)
-    role_t: object = object
-    if node_keys[2] is not None:
-        rf, rns, rused = list[tuple[str, object, object]](), dict[str, object](), set[str]()
-        for a, k in (("t", node_keys[3]), ("i", node_keys[4])):
-            if k and k not in rused:
-                rused.add(k)
-                rf.append((a, object, msgspec.field(name=k, default=None)))
-            else:
-                rns[a] = None
-        if rf:
-            role_t = (
-                msgspec.defstruct("_TalkRole", rf, namespace=rns or None, frozen=True, gc=False)
-                | None
-            )
-    nf, nns, nused = list[tuple[str, object, object]](), dict[str, object](), set[str]()
-    for a, tp, k in (
-        ("id", object, id_k),
-        ("nxt", object, node_keys[1]),
-        ("role", role_t, node_keys[2]),
-        ("ch", object, node_keys[5]),
-        ("rn", object, node_keys[6]),
-        ("ti", object, node_keys[7]),
-        ("st", object, node_keys[8]),
-        ("ic", object, node_keys[9]),
-    ):
-        if k and k not in nused:
-            nused.add(k)
-            fdef = msgspec.field(name=k) if k in req_set else msgspec.field(name=k, default=None)
-            nf.append((a, tp, fdef))
-        else:
-            nns[a] = None
-    for i, rk in enumerate(req_keys):
-        if rk not in nused:
-            nused.add(rk)
-            nf.append((f"r{i}", object, msgspec.field(name=rk)))
-    node_t = msgspec.defstruct(
-        "_TalkNode", nf, namespace=nns or None, frozen=True, gc=False, kw_only=True
-    )
-    df: list[tuple[str, object, object]] = [
-        ("tid", int, msgspec.field(name=tid_k)),
-        ("dlist", GenericAlias(list, (node_t,)), msgspec.field(name=dlist_k)),
-    ]
-    dns: dict[str, object] = {}
-    if ttype_k and ttype_k not in (tid_k, dlist_k):
-        df.append(("tt", object, msgspec.field(name=ttype_k, default=None)))
-    else:
-        dns["tt"] = None
-    doc_t = msgspec.defstruct("_TalkDoc", df, namespace=dns or None, frozen=True, gc=False)
-    return msgspec.json.Decoder(doc_t)
+    cms = compile_mapped_struct
+    role_t: object = cms("_TalkRole", (("t", nks[3]), ("i", nks[4]))) | None if nks[2] else object
+    nf = tuple(zip(_TALK_NODE_ATTRS, (id_k, nks[1], nks[2], *nks[5:]), strict=True))
+    nt = cms("_TalkNode", nf, types={"role": role_t}, required=frozenset(req), extra_required=req)
+    df = (("tid", tid_k), ("dlist", dlist_k), ("tt", ttype_k))
+    dt = {"tid": int, "dlist": GenericAlias(list, (nt,))}
+    return make_json_decoder(cms("_TalkDoc", df, types=dt, required=frozenset((tid_k, dlist_k))))
 
 
 def _extract_talks(
@@ -454,119 +399,64 @@ def _extract_talks(
     tid_k, dlist_k = fields["talkId"], fields["dialogList"]
     ttype_k = None if is_coop else fields.get("type")
     fb_fields = {**fields, "talkId": "talkId"} if tid_k != "talkId" else None
-    nks = tuple(
-        _fget(
-            fields,
-            "id nextDialogs talkRole talkRole.type talkRole.id talkContentTextMapHash "
-            "talkRoleNameTextMapHash talkTitleTextMapHash talkShowType optionIcon",
-            "dialogList.",
-        )
-    )
+    nks = tuple(_fget(fields, _DIALOG_NODE_KEYS, "dialogList."))
     tdec = _talk_doc_decoder(tid_k, dlist_k, ttype_k, nks, req)
 
     def parse(path: str, raw: bytes) -> tuple[_TalkBlobResult, bool]:
         if tdec is not None:
             try:
-                tdoc = tdec.decode(raw.removeprefix(UTF8_BOM_BYTES))
-                if raw_dl := cast("list[object] | None", getattr(tdoc, "dlist", None)):
-                    nodes: list[dm.RawDialogNode] = []
-                    for el in raw_dl:
-                        nid, nxt, role, ch, rn, ti, st, ic = _GET_TALK_NODE(el)
-                        if type(nid) is not int:
-                            continue
-                        rt, rid = _GET_TALK_ROLE(role) if role is not None else (None, None)
-                        rid_s = (
-                            rid if isinstance(rid, str) else str(rid) if type(rid) is int else None
-                        )
-                        nodes.append(
-                            dm.RawDialogNode(
-                                nid,
-                                _ints(nxt),
-                                _s(rt),
-                                rid_s,
-                                _nz(ch),
-                                _nz(rn),
-                                _nz(ti),
-                                _s(st),
-                                _s(ic),
-                            )
-                        )
-                    tid = cast("int", getattr(tdoc, "tid", 0))
-                    return (
-                        (tid, _s(getattr(tdoc, "tt", None)), tuple(nodes)) if nodes else None
-                    ), True
-            except msgspec.ValidationError:
-                pass
+                tid, raw_dl, tt = _GET_TALK_DOC(tdec.decode(raw.removeprefix(UTF8_BOM_BYTES)))
+                if raw_dl:
+                    nodes = _build_dialog_nodes(raw_dl)
+                    return ((cast("int", tid), _s(tt), nodes) if nodes else None), True
             except msgspec.DecodeError:
-                decode_json_bytes(raw, context=path, version_label=ctx.version)
-                return None, False
+                pass
         if (doc := decode_json_bytes(raw, context=path, version_label=ctx.version)) is None:
             return None, False
         if not isinstance(doc, dict):
             return None, True
-        use_fb = (
-            fb_fields is not None
-            and _i(doc.get(tid_k)) is None
-            and _i(doc.get("talkId")) is not None
-        )
-        active = fb_fields if (use_fb and fb_fields is not None) else fields
-        eff_k = "talkId" if use_fb else tid_k
+        active, eff_k = fields, tid_k
+        if fb_fields and _i(doc.get(tid_k)) is None and _i(doc.get("talkId")) is not None:
+            active, eff_k = fb_fields, "talkId"
         if not is_active_binoutput_doc(doc, group, active, required_element_keys=req):
             if is_active_binoutput_doc(doc, group, active, required_element_keys=()):
                 return _RejectedTalk(_i(doc.get(eff_k))), True
             if any(k != "talks" and is_strict_dict_list(v) and v for k, v in doc.items()):
                 return _RejectedTalk(_i(doc.get(tid_k)) or _i(doc.get("talkId"))), True
             return None, True
-        if (tid := _i(doc.get(eff_k))) is None or not (
-            nodes_d := _extract_dialog_nodes(doc.get(dlist_k), fields)
-        ):
-            return None, True
-        return (tid, _s(_g(doc, ttype_k)), nodes_d), True
+        tid_d, nodes_d = _i(doc.get(eff_k)), _build_dialog_nodes(doc.get(dlist_k), nks)
+        res = (tid_d, _s(_g(doc, ttype_k)), nodes_d) if tid_d is not None and nodes_d else None
+        return res, True
 
     all_p = list(paths if paths is not None else list_binoutput_group_files(ctx.reader, group))
     sub_ids = {
         p: int(ps[0])
         for p in (all_p if is_coop else ())
         if len(ps := p.rsplit("/", 1)[-1].removesuffix(".json").split("_")) == 2
-        and all(is_ascii_int(x) for x in ps)
+        and all(map(is_ascii_int, ps))
     }
     talks, rej_ids, rej_paths = list[dm.RawTalk](), set[int](), set[str]()
-    stream = ctx.cache.iter_blobs(
-        ctx.reader,
-        list(sub_ids) if is_coop else all_p,
-        ("coop", sm_key),
-        parse,
-        ordinary_key=None if is_coop else sm_key,
-    )
-    for path, item in stream:
-        if item is None:
-            continue
+    target_p = list(sub_ids) if is_coop else all_p
+    for path, item in ctx.cache.iter_blobs(
+        ctx.reader, target_p, ("coop", sm_key), parse, ordinary_key=None if is_coop else sm_key
+    ):
         if isinstance(item, _RejectedTalk):
             rej_paths.add(path)
             if item.talk_id is not None:
                 rej_ids.add(item.talk_id)
-        else:
-            ttype, csub = ("COOP", sub_ids[path]) if is_coop else (item[1], None)
-            talks.append(dm.RawTalk(item[0], path, ttype, csub, item[2]))
+        elif item is not None:
+            tt, cs = ("COOP", sub_ids[path]) if is_coop else (item[1], None)
+            talks.append(dm.RawTalk(item[0], path, tt, cs, item[2]))
     return tuple(talks), frozenset(rej_ids), frozenset(rej_paths)
 
 
-def _extract_global_dialog_nodes(ctx: _BinCtx) -> tuple[dm.RawDialogNode, ...]:
-    if not ctx.reader.has_file(sm.GLOBAL_DIALOG_PATH):
-        return ()
-    docs = _iter_active_docs(
-        ctx,
-        sm.BINOUTPUT_TALK_GROUP,
-        lambda d, f, _p: (_extract_dialog_nodes(d.get(f["dialogList"]), f), True),
-        (),
-        tag="global_dialog",
-        check_active=False,
-        paths=(sm.GLOBAL_DIALOG_PATH,),
-    )
-    return next((nodes for _, nodes in docs), ())
-
-
 def _extract_quest_binoutputs(ctx: _BinCtx) -> dict[int, dm.RawQuestBinOutput]:
+    sub_keys = (
+        "subId order descTextMapHash stepDescTextMapHash showType "
+        "finishCond finishCond.type finishCond.param exclusiveNpcList"
+    )
+    log_w, v = logger.warning, ctx.version
+
     def build(
         doc: dict[str, object], f: Mapping[str, str], path: str
     ) -> tuple[dm.RawQuestBinOutput | None, bool]:
@@ -574,127 +464,82 @@ def _extract_quest_binoutputs(ctx: _BinCtx) -> dict[int, dm.RawQuestBinOutput]:
             raw_subs := doc.get(f["subQuests"]), list
         ):
             return None, True
-        sk = _fget(
-            f,
-            "subId order descTextMapHash stepDescTextMapHash showType "
-            "finishCond finishCond.type finishCond.param exclusiveNpcList",
-            "subQuests.",
-        )
+        sid_k, ord_k, d_k, sd_k, st_k, fc_k, ft_k, fp_k, en_k = _fget(f, sub_keys, "subQuests.")
         subs, seen, had_dup = list[dm.RawSubquest](), set[int](), False
         for rs in raw_subs:
-            if not isinstance(rs, dict) or (sid := _i(_g(rs, sk[0]))) is None:
+            if not isinstance(rs, dict) or (sid := _i(_g(rs, sid_k))) is None:
                 continue
             if sid in seen:
                 had_dup = True
-                logger.warning(
-                    "[%s] Duplicate subId %d in quest %d (%s); keeping first",
-                    ctx.version,
-                    sid,
-                    qid,
-                    path,
-                )
+                log_w("[%s] Duplicate subId %d in quest %d (%s); keeping first", v, sid, qid, path)
                 continue
             seen.add(sid)
-            rfcs, ov = _g(rs, sk[5]), _g(rs, sk[1])
-            fcs = (
-                tuple(
-                    dm.RawFinishCond(ct, _ints(_g(c, sk[7])))
+            fcs: tuple[dm.RawFinishCond, ...] = ()
+            if isinstance(rfcs := _g(rs, fc_k), list) and rfcs:
+                fcs = tuple(
+                    dm.RawFinishCond(ct, _ints(_g(c, fp_k)))
                     for c in rfcs
-                    if isinstance(c, dict) and (ct := _s(_g(c, sk[6])))
+                    if isinstance(c, dict) and (ct := _s(_g(c, ft_k)))
                 )
-                if isinstance(rfcs, list) and rfcs
-                else ()
-            )
-            subs.append(
-                dm.RawSubquest(
-                    sid,
-                    ov if type(ov) is int else 0,
-                    _nz(_g(rs, sk[2])),
-                    _nz(_g(rs, sk[3])),
-                    _s(_g(rs, sk[4])),
-                    fcs,
-                    _pints(_g(rs, sk[8])),
-                )
-            )
+            ov, d, sd = _g(rs, ord_k), _nz(_g(rs, d_k)), _nz(_g(rs, sd_k))
+            st, en = _s(_g(rs, st_k)), _pints(_g(rs, en_k))
+            subs.append(dm.RawSubquest(sid, ov if type(ov) is int else 0, d, sd, st, fcs, en))
         tks, raw_t = _fget(f, _TALK_LINK_KEYS, "talks."), _g(doc, f.get("talks"))
-        qtalks = [
-            dm.RawQuestTalkLink(
-                lk.talk_id,
-                lk.init_dialog,
-                lk.next_talks,
-                lk.begin_conds,
-                lk.begin_cond_comb,
-                lk.npc_ids,
-                lk.perform_cfg,
-            )
+        qtalks = tuple(
+            dm.RawQuestTalkLink(*_GET_Q_LINK(x))
             for rt in (raw_t if isinstance(raw_t, list) else ())
-            if isinstance(rt, dict) and (lk := _parse_link(rt, tks)) is not None
-        ]
-        rfs = _g(doc, f.get("freeStyleDic"))
-        fs_npcs = (
-            tuple(
+            if isinstance(rt, dict) and (x := _parse_link(rt, tks)) is not None
+        )
+        fs_npcs: tuple[int, ...] = ()
+        if isinstance(rfs := _g(doc, f.get("freeStyleDic")), dict) and rfs:
+            fs_npcs = tuple(
                 dict.fromkeys(
                     int(k) for k in rfs if isinstance(k, str) and is_ascii_int(k) and int(k) > 0
                 )
             )
-            if isinstance(rfs, dict) and rfs
-            else ()
-        )
-        return dm.RawQuestBinOutput(
-            qid,
-            tuple(subs),
-            tuple(qtalks),
-            _extract_dialog_nodes(_g(doc, f.get("dialogList")), f),
-            fs_npcs,
-        ), not had_dup
+        dl = _g(doc, f.get("dialogList"))
+        nodes = _build_dialog_nodes(dl, _fget(f, _DIALOG_NODE_KEYS, "dialogList."))
+        return dm.RawQuestBinOutput(qid, tuple(subs), qtalks, nodes, fs_npcs), not had_dup
 
     out: dict[int, dm.RawQuestBinOutput] = {}
-    for path, qb in _iter_active_docs(ctx, sm.BINOUTPUT_QUEST_GROUP, build, None, tag="quests"):
+    for path, qb in _iter_active_docs(ctx, sm.BINOUTPUT_QUEST_GROUP, build, None, "quests"):
         if qb is None:
             continue
         if qb.id in out:
-            logger.warning(
-                "[%s] Duplicate quest id %d in %s; keeping earlier definition",
-                ctx.version,
-                qb.id,
-                path,
-            )
+            log_w("[%s] Duplicate quest id %d in %s; keeping earlier definition", v, qb.id, path)
         else:
             out[qb.id] = qb
     return out
 
 
 def _extract_group_links(
-    ctx: _BinCtx, group: str, doc_f: str | None, item_f: str | None, *, require_target: bool = True
+    ctx: _BinCtx,
+    group: str,
+    doc_f: str | None = None,
+    item_f: str | None = None,
+    req_tgt: bool = True,
 ) -> tuple[dm.RawTalkLink, ...]:
     def build(
         doc: dict[str, object], f: Mapping[str, str], _p: str
     ) -> tuple[tuple[dm.RawTalkLink, ...], bool]:
         doc_tid = _nz(doc.get(f[doc_f])) if doc_f else None
-        if (
-            (doc_f and doc_tid is None)
-            or not isinstance(raw_t := doc.get(f["talks"]), list)
-            or not raw_t
-        ):
+        if (doc_f and doc_tid is None) or not isinstance(raw_t := doc.get(f["talks"]), list):
             return (), True
         gid, cid = _nz(_g(doc, f.get("groupId"))), _nz(_g(doc, f.get("configId")))
         ks, it_k = _fget(f, _TALK_LINK_KEYS, "talks."), f[item_f] if item_f else None
-        out = [
+        return tuple(
             lk
             for rt in raw_t
             if isinstance(rt, dict)
-            and (
-                (tid_t := doc_tid if doc_f else _nz(_g(rt, it_k))) is not None or not require_target
-            )
-            and (lk := _parse_link(rt, ks, target_id=tid_t, gid=gid, cid=cid))
-        ]
-        return tuple(out), True
+            and ((tid_t := doc_tid if doc_f else _nz(_g(rt, it_k))) is not None or not req_tgt)
+            and (lk := _parse_link(rt, ks, tid_t=tid_t, gid=gid, cid=cid))
+        ), True
 
-    batches = _iter_active_docs(ctx, group, build, (), tag=("group", group, require_target))
+    batches = _iter_active_docs(ctx, group, build, (), ("group", group, req_tgt))
     return tuple(lk for _, batch in batches for lk in batch)
 
 
-def _extract_blossom_group_links(ctx: _BinCtx) -> tuple[dm.RawTalkLink, ...]:
+def _extract_blossom_links(ctx: _BinCtx) -> tuple[dm.RawTalkLink, ...]:
     def build(
         doc: dict[str, object], f: Mapping[str, str], _p: str
     ) -> tuple[dm.RawTalkLink | None, bool]:
@@ -702,14 +547,19 @@ def _extract_blossom_group_links(ctx: _BinCtx) -> tuple[dm.RawTalkLink, ...]:
             return None, True
         ks = _fget(f, _TALK_LINK_KEYS)
         ks[3] = ks[8] = None
-        lk = _parse_link(doc, ks, load_type="TALK_BLOSSOM")
+        lk = _parse_link(doc, ks, lt="TALK_BLOSSOM")
         return (lk if lk is not None and lk.npc_ids else None), True
 
-    docs = _iter_active_docs(ctx, sm.BINOUTPUT_BLOSSOM_GROUP, build, None, tag="blossom")
+    docs = _iter_active_docs(ctx, sm.BINOUTPUT_BLOSSOM_GROUP, build, None, "blossom")
     return tuple(lk for _, lk in docs if lk)
 
 
 def _extract_codex_quests(ctx: _BinCtx) -> dict[int, dm.RawCodexQuest]:
+    ik_spec = (
+        "itemId nextItemId nextItemIdList cutsceneIndex "
+        "itemType speakerText speakerText.textType dialogs"
+    )
+
     def build(
         doc: dict[str, object], f: Mapping[str, str], _p: str
     ) -> tuple[dm.RawCodexQuest | None, bool]:
@@ -718,49 +568,33 @@ def _extract_codex_quests(ctx: _BinCtx) -> dict[int, dm.RawCodexQuest]:
         ):
             return None, True
         st_k, st_id_k, items_k = _fget(f, "subQuestTitle subQuestTitle.textId items", "subQuests.")
-        ik = _fget(
-            f,
-            "itemId nextItemId nextItemIdList cutsceneIndex itemType"
-            " speakerText speakerText.textType dialogs",
-            "subQuests.items.",
-        )
-        sid_k, stype_k, dnxt_k = _fget(
-            f, "soundId soundType nextItemId", "subQuests.items.dialogs."
-        )
-        subs, has_player, has_mate = list[dm.RawCodexSubquest](), False, False
+        ik, nk, nlk, ck, itk, spk, stk, dk = _fget(f, ik_spec, "subQuests.items.")
+        sk, dtk, dnk = _fget(f, "soundId soundType nextItemId", "subQuests.items.dialogs.")
+        subs, has_p, has_m, rci = list[dm.RawCodexSubquest](), False, False, dm.RawCodexItem
         for rs in raw_subs:
             if not isinstance(rs, dict):
                 continue
             thash = _nz(_g(td, st_id_k)) if isinstance(td := _g(rs, st_k), dict) else None
             items: list[dm.RawCodexItem] = []
             for ri in raw_it if isinstance(raw_it := _g(rs, items_k), list) else ():
-                if not isinstance(ri, dict) or (iid := _i(_g(ri, ik[0]))) is None:
+                if not isinstance(ri, dict) or (iid := _i(_g(ri, ik))) is None:
                     continue
-                has_mate = has_mate or _g(ri, ik[4]) == _CODEX_GENDER_ITEM_TYPE
-                has_player = has_player or (
-                    isinstance(sp := _g(ri, ik[5]), dict)
-                    and _g(sp, ik[6]) == _CODEX_PLAYER_TEXT_TYPE
-                )
-                nids = [n for n in (_nz(_g(ri, ik[1])), *_ints(_g(ri, ik[2]))) if n]
+                has_m |= _g(ri, itk) == "SingleDialogGender"
+                has_p |= isinstance(sp := _g(ri, spk), dict) and _g(sp, stk) == "SpeakerPlayer"
+                nids = [n for n in (_nz(_g(ri, nk)), *_ints(_g(ri, nlk))) if n]
                 dlgs: list[dm.RawCodexDialog] = []
-                for rd in raw_dl if isinstance(raw_dl := _g(ri, ik[7]), list) else ():
-                    if not isinstance(rd, dict) or (sid := _nz(_g(rd, sid_k))) is None:
-                        continue
-                    if (dn := _nz(_g(rd, dnxt_k))) is not None:
-                        nids.append(dn)
-                    dlgs.append(dm.RawCodexDialog(sid, _g(rd, stype_k) == "Reminder"))
-                items.append(
-                    dm.RawCodexItem(
-                        iid, tuple(dict.fromkeys(nids)), _nz(_g(ri, ik[3])), tuple(dlgs)
-                    )
-                )
+                for rd in raw_dl if isinstance(raw_dl := _g(ri, dk), list) else ():
+                    if isinstance(rd, dict) and (sid := _nz(_g(rd, sk))) is not None:
+                        if (dn := _nz(_g(rd, dnk))) is not None:
+                            nids.append(dn)
+                        dlgs.append(dm.RawCodexDialog(sid, _g(rd, dtk) == "Reminder"))
+                items.append(rci(iid, tuple(dict.fromkeys(nids)), _nz(_g(ri, ck)), tuple(dlgs)))
             subs.append(dm.RawCodexSubquest(thash, tuple(items)))
-        return dm.RawCodexQuest(qid, tuple(subs), has_player, has_mate), True
+        return dm.RawCodexQuest(qid, tuple(subs), has_p, has_m), True
 
     out: dict[int, dm.RawCodexQuest] = {}
-    for _, cq in _iter_active_docs(
-        ctx, sm.BINOUTPUT_CODEX_QUEST_GROUP, build, None, tag="codex_quests"
-    ):
+    docs = _iter_active_docs(ctx, sm.BINOUTPUT_CODEX_QUEST_GROUP, build, None, "codex_quests")
+    for _, cq in docs:
         if cq is not None:
             out.setdefault(cq.quest_id, cq)
     return out
@@ -771,32 +605,23 @@ def _extract_cutscenes(ctx: _BinCtx) -> dict[int, CutsceneConfig]:
         doc: dict[str, object], f: Mapping[str, str], path: str
     ) -> tuple[tuple[int, CutsceneConfig] | None, bool]:
         stem = path.rsplit("/", 1)[-1].removesuffix(".json")
-        if (
-            not is_ascii_int(stem)
-            or not isinstance(norm := doc.get(f["normal"]), dict)
-            or not isinstance(vc := norm.get(f["normal.videoConfig"]), dict)
-        ):
+        if not is_ascii_int(stem) or not isinstance(norm := doc.get(f["normal"]), dict):
             return None, True
-        sids = tuple(
+        if not isinstance(vc := norm.get(f["normal.videoConfig"]), dict):
+            return None, True
+        ks = _fget(f, "subtitleId subtitleIdOther videoName videoNameOther", "normal.videoConfig.")
+        sids = tuple(dict.fromkeys(sid for k in ks[:2] if (sid := _nz(_g(vc, k)))))
+        stems = tuple(
             dict.fromkeys(
-                sid
-                for k in ("subtitleId", "subtitleIdOther")
-                if (sid := _nz(_g(vc, f.get(f"normal.videoConfig.{k}"))))
+                s[:-4] if s.lower().endswith(".usm") else s
+                for k in ks[2:]
+                if isinstance(rn := _g(vc, k), str) and (s := rn.rsplit("/", 1)[-1])
             )
         )
-        stems: list[str] = []
-        for k in ("videoName", "videoNameOther"):
-            if isinstance(rn := _g(vc, f.get(f"normal.videoConfig.{k}")), str) and rn:
-                s = rn.rsplit("/", 1)[-1]
-                s2s = s[:-4] if s.lower().endswith(".usm") else s
-                if s2s and s2s not in stems:
-                    stems.append(s2s)
-        return ((int(stem), (sids, tuple(stems))) if sids or stems else None), True
+        return ((int(stem), (sids, stems)) if sids or stems else None), True
 
     out: dict[int, CutsceneConfig] = {}
-    for _, item in _iter_active_docs(
-        ctx, sm.BINOUTPUT_CUTSCENE_GROUP, build, None, tag="cutscenes"
-    ):
+    for _, item in _iter_active_docs(ctx, sm.BINOUTPUT_CUTSCENE_GROUP, build, None, "cutscenes"):
         if item is not None:
             out.setdefault(item[0], item[1])
     return out
@@ -805,17 +630,89 @@ def _extract_cutscenes(ctx: _BinCtx) -> dict[int, CutsceneConfig]:
 def _story_state2_subs(cond: object) -> list[int]:
     if not isinstance(cond, dict):
         return []
-    out: list[int] = (
-        [q]
-        if type(q := cond.get("questId")) is int
-        and cond.get("state") == 2
-        and "ACT_NOT_EQUAL" not in cond.values()
-        else []
-    )
-    if isinstance(cl := cond.get("condList"), list):
-        for sub in cl:
-            out.extend(_story_state2_subs(sub))
+    q = cond.get("questId")
+    ok = type(q) is int and cond.get("state") == 2 and "ACT_NOT_EQUAL" not in cond.values()
+    out: list[int] = [q] if ok else []
+    for sub in cl if isinstance(cl := cond.get("condList"), list) else ():
+        out.extend(_story_state2_subs(sub))
     return out
+
+
+def _walk_story_graph(
+    items: Sequence[object],
+    mqid: int,
+    keys: tuple[str, str, str | None, str | None],
+    sh: list[tuple[int, int, int]],
+    ph: list[tuple[int, int]],
+) -> list[int]:
+    pay_k, ntid_k, ntype_k, items_k = keys
+    nodes: dict[int, dict[str, object]] = {}
+    out_e: dict[int, list[tuple[int, tuple[int, ...] | None]]] = {}
+    node_fg, node_nested, all_fgs = dict[int, int](), dict[int, list[int]](), list[int]()
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        p, fg = it.get(pay_k), None
+        if isinstance(p, dict) and _g(p, ntype_k) != "STORY_NARRATOR_TYPE_NPC":
+            v = p.get(ntid_k)
+            if type(v) is int and v >= 1000 and mqid in (v // 100, v // 1000, v // 10000):
+                fg = v
+                all_fgs.append(fg)
+        nfgs: list[int] = []
+        if isinstance(ns := _g(it, items_k), list):
+            nfgs = _walk_story_graph(ns, mqid, keys, sh, ph)
+            all_fgs.extend(nfgs)
+        if type(src := it.get("source")) is int and type(tgt := it.get("target")) is int:
+            c = it.get("condition")
+            edge = (tgt, tuple(_story_state2_subs(c)) if isinstance(c, dict) else None)
+            out_e.setdefault(src, []).append(edge)
+        elif type(nid := it.get("id")) is int:
+            nodes[nid] = it
+            if fg is not None:
+                node_fg[nid] = fg
+            if nfgs:
+                node_nested[nid] = nfgs
+    mapped: set[int] = set()
+    for elist in out_e.values() if node_fg or node_nested else ():
+        for tid, subs in elist:
+            for sub_id in subs or ():
+                seen, queue, oidx = set[int](), [tid], 0
+                for cur in queue:
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    for fg in ([node_fg[cur]] if cur in node_fg else []) + node_nested.get(cur, []):
+                        sh.append((fg, sub_id, oidx))
+                        mapped.add(fg)
+                        oidx += 1
+                    queue.extend(nt for nt, ns in out_e.get(cur, ()) if not ns or sub_id in ns)
+    for node in nodes.values() if node_nested else ():
+        if not any(isinstance(v, str) and v in _STORY_BOUNDARY_EFFECTORS for v in node.values()):
+            continue
+        rsubs = [
+            sv
+            for v in node.values()
+            if isinstance(v, dict)
+            for sv in v.values()
+            if type(sv) is int and mqid in (sv // 100, sv // 1000)
+        ]
+        for k, rn in node.items() if rsubs else ():
+            if k != "id" and type(rn) is int and rn in node_nested:
+                for oidx, fg in enumerate(node_nested[rn]):
+                    if fg not in mapped:
+                        sh.extend((fg, sid, oidx) for sid in rsubs)
+    uncond = {nid: [nt for nt, ns in es if ns is None] for nid, es in out_e.items()}
+    for src_nid, fg_a in node_fg.items():
+        seen_p, queue_p = {src_nid}, list(uncond.get(src_nid, ()))
+        for cur in queue_p:
+            if cur in seen_p:
+                continue
+            seen_p.add(cur)
+            if (fg_b := node_fg.get(cur)) is not None and fg_b != fg_a:
+                ph.append((fg_a, fg_b))
+            else:
+                queue_p.extend(uncond.get(cur, ()))
+    return all_fgs
 
 
 def _extract_story_quest_data(ctx: _BinCtx) -> dict[int, dm.RawStoryQuestData]:
@@ -827,142 +724,35 @@ def _extract_story_quest_data(ctx: _BinCtx) -> dict[int, dm.RawStoryQuestData]:
     )
     if pay_k is None or ntid_k is None:
         return {}
-    mq_k, mqid_k, gc_k, g_k, items_k = (
-        f[k]
-        for k in (
-            "mainQuestContainer",
-            "mainQuestContainer.mainQuestId",
-            "graphContainer",
-            "graphContainer.graphs",
-            "graphContainer.graphs.items",
-        )
-    )
-
-    def walk(
-        items: Sequence[object],
-        mqid: int,
-        sh: list[tuple[int, int, int]],
-        ph: list[tuple[int, int]],
-    ) -> list[int]:
-        nodes: dict[int, dict[str, object]] = {}
-        out_e: dict[int, list[dict[str, object]]] = {}
-        node_fg, node_nested, all_fgs = dict[int, int](), dict[int, list[int]](), list[int]()
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            p = it.get(pay_k)
-            fg = (
-                v
-                if isinstance(p, dict)
-                and _g(p, ntype_k) != _STORY_NARRATOR_NPC
-                and type(v := p.get(ntid_k)) is int
-                and v >= 1000
-                and mqid in (v // 100, v // 1000, v // 10000)
-                else None
-            )
-            if fg is not None:
-                all_fgs.append(fg)
-            nfgs = walk(nested, mqid, sh, ph) if isinstance(nested := it.get(items_k), list) else []
-            all_fgs.extend(nfgs)
-            if type(src := it.get("source")) is int and type(it.get("target")) is int:
-                out_e.setdefault(src, []).append(it)
-            elif type(nid := it.get("id")) is int:
-                nodes[nid] = it
-                if fg is not None:
-                    node_fg[nid] = fg
-                if nfgs:
-                    node_nested[nid] = nfgs
-
-        mapped: set[int] = set()
-        cond_edges = [
-            (edge["condition"], tid)
-            for elist in (out_e.values() if node_fg or node_nested else ())
-            for edge in elist
-            if isinstance(edge.get("condition"), dict) and type(tid := edge.get("target")) is int
-        ]
-        for cond, tid in cond_edges:
-            for sub_id in _story_state2_subs(cond):
-                seen, queue, oidx = set[int](), [tid], 0
-                for cur in queue:
-                    if cur in seen:
-                        continue
-                    seen.add(cur)
-                    fgs = [node_fg[cur]] if cur in node_fg else []
-                    fgs.extend(node_nested.get(cur, ()))
-                    for fg in fgs:
-                        sh.append((fg, sub_id, oidx))
-                        mapped.add(fg)
-                        oidx += 1
-                    for ne in out_e.get(cur, ()):
-                        nc = ne.get("condition")
-                        other = _story_state2_subs(nc) if isinstance(nc, dict) else ()
-                        if (not other or sub_id in other) and type(nt := ne.get("target")) is int:
-                            queue.append(nt)
-        for node in nodes.values() if node_nested else ():
-            if not any(
-                isinstance(v, str) and v in _STORY_BOUNDARY_EFFECTORS for v in node.values()
-            ):
-                continue
-            rsubs = [
-                sv
-                for v in node.values()
-                if isinstance(v, dict)
-                for sv in v.values()
-                if type(sv) is int and mqid in (sv // 100, sv // 1000)
-            ]
-            if not rsubs:
-                continue
-            for k, rn in node.items():
-                if k != "id" and type(rn) is int and rn in node_nested:
-                    for oidx, fg in enumerate(node_nested[rn]):
-                        if fg not in mapped:
-                            sh.extend((fg, sid, oidx) for sid in rsubs)
-        uncond = {
-            nid: [
-                nt
-                for e in es
-                if not isinstance(e.get("condition"), dict) and type(nt := e.get("target")) is int
-            ]
-            for nid, es in out_e.items()
-        }
-        for src_nid, fg_a in node_fg.items():
-            seen_p, queue_p = {src_nid}, list(uncond.get(src_nid, ()))
-            for cur in queue_p:
-                if cur in seen_p:
-                    continue
-                seen_p.add(cur)
-                if (fg_b := node_fg.get(cur)) is not None and fg_b != fg_a:
-                    ph.append((fg_a, fg_b))
-                else:
-                    queue_p.extend(uncond.get(cur, ()))
-        return all_fgs
+    mq_k, mqid_k = _fget(f, "mainQuestContainer mainQuestContainer.mainQuestId")
+    gc_k = f.get("graphContainer")
+    g_k, items_k = _fget(f, "graphs graphs.items", "graphContainer.")
+    wkeys = (pay_k, ntid_k, ntype_k, items_k)
 
     def build(
         doc: dict[str, object], _f: Mapping[str, str], _p: str
     ) -> tuple[_ParsedStoryBlob | None, bool]:
-        if (
-            not isinstance(mq_c := doc.get(mq_k), dict)
-            or not isinstance(gc := doc.get(gc_k), dict)
-            or (mqid := _i(mq_c.get(mqid_k))) is None
-            or mqid <= 0
-            or not isinstance(graphs := gc.get(g_k), list)
-        ):
+        m, gc = _g(doc, mq_k), _g(doc, gc_k)
+        if not isinstance(m, dict) or (mqid := _i(_g(m, mqid_k))) is None or mqid <= 0:
+            return None, True
+        if not isinstance(gc, dict) or not isinstance(graphs := _g(gc, g_k), list):
             return None, True
         sh, ph = list[tuple[int, int, int]](), list[tuple[int, int]]()
         for g in graphs:
-            if isinstance(g, dict) and isinstance(items := g.get(items_k), list):
-                walk(items, mqid, sh, ph)
+            if isinstance(g, dict) and isinstance(items := _g(g, items_k), list):
+                _walk_story_graph(items, mqid, wkeys, sh, ph)
         return ((mqid, tuple(sh), tuple(ph)) if sh or ph else None), True
 
     sub_q: dict[int, dict[int, list[tuple[int, int]]]] = {}
     pair_q: dict[int, list[tuple[int, int]]] = {}
-    for _, ps in _iter_active_docs(ctx, sm.BINOUTPUT_STORY_GROUP, build, None, tag="story"):
-        if ps is not None:
-            mqid, sh, ph = ps
-            for fg, sid, oidx in sh:
-                sub_q.setdefault(mqid, {}).setdefault(fg, []).append((sid, oidx))
-            if ph:
-                pair_q.setdefault(mqid, []).extend(ph)
+    for _, ps in _iter_active_docs(ctx, sm.BINOUTPUT_STORY_GROUP, build, None, "story"):
+        if ps is None:
+            continue
+        mqid, sh, ph = ps
+        for fg, sid, oidx in sh:
+            sub_q.setdefault(mqid, {}).setdefault(fg, []).append((sid, oidx))
+        if ph:
+            pair_q.setdefault(mqid, []).extend(ph)
     return {
         mqid: dm.RawStoryQuestData(
             {fg: tuple(dict.fromkeys(h)) for fg, h in sorted(sub_q.get(mqid, {}).items())},
@@ -974,40 +764,13 @@ def _extract_story_quest_data(ctx: _BinCtx) -> dict[int, dm.RawStoryQuestData]:
 
 @lru_cache(maxsize=16)
 def _ia_doc_decoder(
-    grp_k: str,
-    type_k: str,
-    did_k: str,
-    did_oth_k: str | None,
-    dlist_k: str | None,
-    glist_k: str | None,
-    aid_k: str | None,
-    cs_k: str | None,
+    grp_k: str, act_keys: tuple[str | None, ...]
 ) -> tuple[type[msgspec.Struct], msgspec.json.Decoder[object], tuple[tuple[str, str], ...]]:
-    used: set[str] = set()
-    af: list[tuple[str, object, object]] = []
-    kp: list[tuple[str, str]] = []
-    for attr, key in (
-        ("t", type_k),
-        ("d", did_k),
-        ("o", did_oth_k),
-        ("dl", dlist_k),
-        ("gl", glist_k),
-        ("a", aid_k),
-        ("cs", cs_k),
-    ):
-        if key and key not in used:
-            used.add(key)
-            kp.append((attr, key))
-            af.append((attr, object, msgspec.field(name=key, default=None)))
-    act_t = msgspec.defstruct("_IaAct", af, frozen=True, gc=False)
-    groups_t: object = GenericAlias(list, (GenericAlias(list, (act_t,)),)) | None
-    doc_t = msgspec.defstruct(
-        "_IaDoc",
-        [("groups", groups_t, msgspec.field(name=grp_k, default=None))],
-        frozen=True,
-        gc=False,
-    )
-    return act_t, msgspec.json.Decoder(doc_t), tuple(kp)
+    act_t = compile_mapped_struct("_IaAct", tuple(zip(_IA_ACT_ATTRS, act_keys, strict=True)))
+    gt: object = GenericAlias(list, (GenericAlias(list, (act_t,)),)) | None
+    doc_t = compile_mapped_struct("_IaDoc", (("groups", grp_k),), types={"groups": gt})
+    kps = tuple((fi.name, fi.encode_name) for fi in msgspec.structs.fields(act_t))
+    return act_t, make_json_decoder(doc_t), kps
 
 
 def collect_interaction_paths(
@@ -1019,17 +782,16 @@ def collect_interaction_paths(
     p2c, seen = dict[str, list[str]](), set[str]()
     cfgs = (
         *(qt.perform_cfg for qb in raw.quest_binoutputs.values() for qt in qb.talks),
-        *(lk.perform_cfg for attr in _GROUP_LINK_ATTRS for lk in getattr(raw, attr)),
+        *(lk.perform_cfg for a in _GROUP_LINK_PREFIXES for lk in getattr(raw, f"{a}_group_links")),
         *(lk.perform_cfg for lk in raw.talk_excel_links if lk.talk_id in ref_tids),
     )
     for cfg in cfgs:
-        if not cfg or cfg in seen:
-            continue
-        seen.add(cfg)
-        if norm := cfg.strip().replace("\\", "/").lstrip("/"):
-            ia_p = f"BinOutput/InterAction/{norm if norm.endswith('.json') else f'{norm}.json'}"
-            if reader.has_file(ia_p):
-                p2c.setdefault(ia_p, []).append(cfg)
+        if cfg and cfg not in seen:
+            seen.add(cfg)
+            if norm := cfg.strip().replace("\\", "/").lstrip("/"):
+                ia_p = f"BinOutput/InterAction/{norm if norm.endswith('.json') else f'{norm}.json'}"
+                if reader.has_file(ia_p):
+                    p2c.setdefault(ia_p, []).append(cfg)
     return p2c
 
 
@@ -1045,100 +807,60 @@ def extract_interaction_infos_for_paths(
         return {}
     f = entry.fields
     grp_k, type_k, did_k = f["group"], f["group.type"], f["group.dialogID"]
-    did_oth_k = f.get("group.dialogIDOther")
-    oth_k = did_oth_k if did_oth_k and did_oth_k != did_k else None
+    oth_k = d_o if (d_o := f.get("group.dialogIDOther")) and d_o != did_k else None
     dlist_k, glist_k, aid_k, cs_k = _fget(
         f, "dialogIDList grpIDList audioDialogID cutsceneIndex", "group."
     )
-    act_t, dec, key_pairs = _ia_doc_decoder(
-        grp_k, type_k, did_k, oth_k, dlist_k, glist_k, aid_k, cs_k
-    )
+    act_t, dec, kps = _ia_doc_decoder(grp_k, (type_k, did_k, oth_k, dlist_k, glist_k, aid_k, cs_k))
 
     def build_groups(raw_groups: Sequence[Sequence[object]]) -> dm.RawInterActionInfo | None:
-        groups: list[tuple[tuple[int, bool], ...]] = []
-        has_branch, qbin_ids, seen_cs, cs_ids = False, set[int](), set[int](), list[int]()
+        groups, has_branch = list[tuple[tuple[int, bool], ...]](), False
+        qbin_ids, cs_ids = set[int](), dict[int, None]()
         for grp in raw_groups:
             entries: list[tuple[int, bool]] = []
             for act in grp:
-                if (at := getattr(act, "t", None)) not in _IA_RELEVANT_TYPES:
+                at, did, oth, dl, gl, aid, cs = _GET_IA_ACT(act)
+                if at not in _IA_RELEVANT_TYPES:
                     continue
-                if at in _IA_DIALOG_TYPES:
-                    if type(did := getattr(act, "d", None)) is int and did > 0:
-                        entries.append((did, False))
-                        qbin_ids.add(did)
-                elif at in _IA_OTHER_DIALOG_TYPES:
-                    did = getattr(act, "d", None)
-                    oth = getattr(act, "o", None) if oth_k else None
-                    eff = oth if (oth_k and type(oth) is int and oth > 0) else did
-                    for v in (eff, getattr(act, "a", None) if aid_k else None):
-                        if type(v) is int and v > 0 and (v is eff or v != eff):
+                is_oth = at in _IA_OTHER_DIALOG_TYPES
+                if is_oth or at in _IA_DIALOG_TYPES:
+                    eff = oth if is_oth and type(oth) is int and oth > 0 else did
+                    for v in (eff, aid) if is_oth and aid != eff else (eff,):
+                        if type(v) is int and v > 0:
                             entries.append((v, False))
                             qbin_ids.add(v)
                 elif at in _IA_BRANCH_TYPES:
                     has_branch = True
                 elif at == "DIALOG_SELECT" and dlist_k:
-                    dids = [x for x in _ints(getattr(act, "dl", None)) if x > 0]
-                    if len(dids) > 1 or (glist_k and len(set(_ints(getattr(act, "gl", None)))) > 1):
-                        has_branch = True
+                    dids = [x for x in _ints(dl) if x > 0]
+                    has_branch |= len(dids) > 1 or bool(glist_k and len(set(_ints(gl))) > 1)
                     entries.extend((d, True) for d in dids)
                     qbin_ids.update(dids)
-                elif (
-                    at == "CUTSCENE"
-                    and cs_k
-                    and type(cs := getattr(act, "cs", None)) is int
-                    and cs > 0
-                    and cs not in seen_cs
-                ):
-                    seen_cs.add(cs)
-                    cs_ids.append(cs)
+                elif at == "CUTSCENE" and type(cs) is int and cs > 0:
+                    cs_ids[cs] = None
             if entries:
                 groups.append(tuple(entries))
-        return (
-            dm.RawInterActionInfo(tuple(groups), has_branch, frozenset(qbin_ids), tuple(cs_ids))
-            if groups or cs_ids
-            else None
-        )
+        if not groups and not cs_ids:
+            return None
+        return dm.RawInterActionInfo(tuple(groups), has_branch, frozenset(qbin_ids), tuple(cs_ids))
 
     def parse(path: str, raw: bytes) -> tuple[dm.RawInterActionInfo | None, bool]:
         try:
-            doc = dec.decode(raw.removeprefix(UTF8_BOM_BYTES))
-        except msgspec.ValidationError:
+            rg = _GET_IA_GROUPS(dec.decode(raw.removeprefix(UTF8_BOM_BYTES)))
+            return (build_groups(cast("list[list[object]]", rg)) if rg else None), True
+        except msgspec.DecodeError:
             parsed = decode_json_bytes(raw, context=path, version_label=version_label)
             if parsed is None:
                 return None, False
-            if not isinstance(parsed, dict) or not is_strict_dict_list_list(
-                rg := parsed.get(grp_k)
-            ):
+            rg = parsed.get(grp_k) if isinstance(parsed, dict) else None
+            if not is_strict_dict_list_list(rg):
                 return None, True
-            proj = [[act_t(**{a: ad.get(k) for a, k in key_pairs}) for ad in grp] for grp in rg]
-            return (build_groups(proj) if proj else None), True
-        except msgspec.DecodeError:
-            decode_json_bytes(raw, context=path, version_label=version_label)
-            return None, False
-        rg_t = cast("list[list[object]] | None", getattr(doc, "groups", None))
-        return (build_groups(rg_t) if rg_t else None), True
+            gs = [[act_t(**{a: ad.get(k) for a, k in kps}) for ad in g] for g in rg]
+            return build_groups(gs), True
 
     cache = blob_cache or DialogueBlobCache()
-    return {
-        p: info
-        for p, info in cache.iter_blobs(
-            dialogue_reader, paths, ("interaction_v2", _sm_key(entry)), parse
-        )
-        if info is not None
-    }
-
-
-def _extract_interaction_infos(
-    ctx: _BinCtx, raw: dm.RawDialogueSnapshot
-) -> dict[str, dm.RawInterActionInfo]:
-    if sm.BINOUTPUT_INTERACTION_GROUP not in ctx.mapping.sources:
-        return {}
-    if not (p2c := collect_interaction_paths(ctx.reader, raw)):
-        return {}
-    by_path = extract_interaction_infos_for_paths(
-        ctx.reader, ctx.mapping, sorted(p2c), version_label=ctx.version, blob_cache=ctx.cache
-    )
-    return {cfg: info for p, info in by_path.items() for cfg in p2c[p]}
+    it = cache.iter_blobs(dialogue_reader, paths, ("interaction_v2", _sm_key(entry)), parse)
+    return {p: info for p, info in it if info is not None}
 
 
 def extract_ordinary_talks_with_inactive(
@@ -1166,6 +888,46 @@ def extract_ordinary_talks_subset(
     )[0]
 
 
+def _load_global_nodes(ctx: _BinCtx) -> tuple[dm.RawDialogNode, ...]:
+    p = sm.GLOBAL_DIALOG_PATH
+    if (
+        not ctx.reader.has_file(p)
+        or (e := ctx.mapping.sources.get(sm.BINOUTPUT_TALK_GROUP)) is None
+    ):
+        return ()
+    f, nks = e.fields, _fget(e.fields, _DIALOG_NODE_KEYS, "dialogList.")
+
+    def load() -> tuple[dm.RawDialogNode, ...] | None:
+        doc = decode_json_bytes(ctx.reader.read_bytes(p), context=p, version_label=ctx.version)
+        if doc is None:
+            return None
+        return _build_dialog_nodes(doc.get(f["dialogList"]), nks) if isinstance(doc, dict) else ()
+
+    return ctx.cache.get_or_load(ctx.reader, p, ("global_dialog", _sm_key(e)), load) or ()
+
+
+def _extract_non_ordinary(ctx: _BinCtx, for_baseline: bool) -> RawNonOrdinaryBinOutput:
+    coop, inact_ids, inact_paths = _extract_talks(ctx, sm.BINOUTPUT_TALK_COOP_GROUP, is_coop=True)
+    gl = _extract_group_links
+    return RawNonOrdinaryBinOutput(
+        coop,
+        _extract_quest_binoutputs(ctx),
+        _extract_codex_quests(ctx),
+        {} if for_baseline else _extract_story_quest_data(ctx),
+        {} if for_baseline else _extract_cutscenes(ctx),
+        _load_global_nodes(ctx),
+        gl(ctx, sm.BINOUTPUT_ACTIVITY_GROUP, "activityId"),
+        gl(ctx, sm.BINOUTPUT_GADGET_GROUP, None, "talks.questId", False),
+        gl(ctx, sm.BINOUTPUT_STORYBOARD_GROUP, None, "talks.questId"),
+        gl(ctx, sm.BINOUTPUT_NPC_GROUP, "npcId"),
+        _extract_blossom_links(ctx),
+        gl(ctx, sm.BINOUTPUT_FURNITURE_GROUP, "furnitureId"),
+        gl(ctx, sm.BINOUTPUT_SCENERY_GROUP, "sceneryId"),
+        tuple(sorted(inact_ids)),
+        tuple(sorted(inact_paths)),
+    )
+
+
 def extract_non_ordinary_binoutput(
     dialogue_reader: SnapshotReader,
     field_mapping: sm.FieldMapping,
@@ -1175,89 +937,46 @@ def extract_non_ordinary_binoutput(
     for_baseline: bool = False,
 ) -> RawNonOrdinaryBinOutput:
     ctx = _BinCtx(dialogue_reader, field_mapping, version_label, blob_cache or DialogueBlobCache())
-    coop, inact_ids, inact_paths = _extract_talks(ctx, sm.BINOUTPUT_TALK_COOP_GROUP, is_coop=True)
-    return RawNonOrdinaryBinOutput(
-        coop,
-        _extract_quest_binoutputs(ctx),
-        _extract_codex_quests(ctx),
-        {} if for_baseline else _extract_story_quest_data(ctx),
-        {} if for_baseline else _extract_cutscenes(ctx),
-        _extract_global_dialog_nodes(ctx),
-        _extract_group_links(ctx, sm.BINOUTPUT_ACTIVITY_GROUP, "activityId", None),
-        _extract_group_links(
-            ctx, sm.BINOUTPUT_GADGET_GROUP, None, "talks.questId", require_target=False
-        ),
-        _extract_group_links(ctx, sm.BINOUTPUT_STORYBOARD_GROUP, None, "talks.questId"),
-        _extract_group_links(ctx, sm.BINOUTPUT_NPC_GROUP, "npcId", None),
-        _extract_blossom_group_links(ctx),
-        _extract_group_links(ctx, sm.BINOUTPUT_FURNITURE_GROUP, "furnitureId", None),
-        _extract_group_links(ctx, sm.BINOUTPUT_SCENERY_GROUP, "sceneryId", None),
-        tuple(sorted(inact_ids)),
-        tuple(sorted(inact_paths)),
-    )
+    return _extract_non_ordinary(ctx, for_baseline)
 
 
-def _load_excel[T](
+def _load_excel(
     ctx: _BinCtx,
-    table: str,
+    tbl: str,
     spec: str,
-    transform: Callable[[list[tuple[object, ...]]], T],
-    empty: T,
+    ctor: Callable[..., object] | None = None,
     *,
     req: bool = True,
-) -> T:
-    if table not in ctx.mapping.sources or not ctx.reader.has_file(table):
-        return empty
-    fmap = ctx.mapping.get_fields(table)
-    rkeys = tuple(
-        fmap.get(c[:-1]) if c.endswith("?") else ctx.mapping.raw_key(table, c)
-        for item in spec.split()
-        for c, _ in (item.split(":"),)
-    )
-
-    def parse() -> T:
-        rows = decode_json_rows(
-            ctx.reader.read_bytes(table), context=table, version_label=ctx.version
-        )
-        return transform([tuple(_g(r, k) for k in rkeys) for r in rows])
-
-    res = ctx.cache.get_or_load(ctx.reader, table, ("excel", table, rkeys), parse, cached=req)
-    return empty if res is None else res
-
-
-def _load_tbl(
-    ctx: _BinCtx,
-    table: str,
-    ctor: Callable[..., object],
-    spec: str,
-    *,
-    req: bool = True,
-    req_n: int = 0,
+    n: int = 0,
+    skip_disuse: bool = False,
 ) -> object:
-    cs = tuple(_COERCERS[item.split(":")[1]] for item in spec.split())
-    if req_n:
-        return _load_excel(
-            ctx,
-            table,
-            spec,
-            lambda rs: tuple(
-                ctor(*vs)
-                for r in rs
-                if (vs := tuple(fn(x) for fn, x in zip(cs, r, strict=True)))
-                and all(v is not None and (type(v) is not tuple or bool(v)) for v in vs[:req_n])
-            ),
-            (),
-            req=req,
-        )
+    empty: object = () if n else {}
+    if tbl not in ctx.mapping.sources or not ctx.reader.has_file(tbl):
+        return empty
+    fm = ctx.mapping.get_fields(tbl)
+    ps = [
+        (fm.get(c[:-1]) if c.endswith("?") else ctx.mapping.raw_key(tbl, c), _COERCERS[t])
+        for x in spec.split()
+        for c, t in (x.split(":"),)
+    ]
 
-    def to_dict(rs: list[tuple[object, ...]]) -> dict[int, object]:
-        out: dict[int, object] = {}
-        for r in rs:
-            if type(k := cs[0](r[0])) is int:
-                out[k] = ctor(k, *(fn(x) for fn, x in zip(cs[1:], r[1:], strict=True)))
-        return out
+    def parse() -> object:
+        rows = decode_json_rows(ctx.reader.read_bytes(tbl), context=tbl, version_label=ctx.version)
+        vals = (tuple(fn(_g(r, k)) for k, fn in ps) for r in rows)
+        if ctor is None:
+            return {r[0]: r[1] for r in vals if type(r[0]) is int and r[1]}
+        if n:
+            return tuple(
+                ctor(*(r[:-1] if skip_disuse else r))
+                for r in vals
+                if (not skip_disuse or not r[-1])
+                and all(v is not None and (type(v) is not tuple or bool(v)) for v in r[:n])
+            )
+        return {r[0]: ctor(*r) for r in vals if type(r[0]) is int}
 
-    return _load_excel(ctx, table, spec, to_dict, {}, req=req)
+    key = ("excel", tbl, tuple(k for k, _ in ps))
+    res = ctx.cache.get_or_load(ctx.reader, tbl, key, parse, cached=req)
+    return empty if res is None else res
 
 
 def extract_raw_dialogue_snapshot(
@@ -1272,114 +991,81 @@ def extract_raw_dialogue_snapshot(
     for_baseline: bool = False,
     blob_cache: DialogueBlobCache | None = None,
 ) -> dm.RawDialogueSnapshot:
+    pr, dr, fm = primary_reader, dialogue_reader, field_mapping
     cache = blob_cache or DialogueBlobCache()
-    pctx = _BinCtx(primary_reader, field_mapping, version_label, cache)
-    dctx = _BinCtx(dialogue_reader, field_mapping, version_label, cache)
+    pctx, dctx = _BinCtx(pr, fm, version_label, cache), _BinCtx(dr, fm, version_label, cache)
+    ld = partial(_load_excel, pctx)
     kw: dict[str, object] = {}
-
-    def add(
-        key: str,
-        tbl: str,
-        ctor: Callable[..., object],
-        spec: str,
-        *,
-        req: bool = True,
-        req_n: int = 0,
-    ) -> None:
-        kw[key] = _load_tbl(pctx, tbl, ctor, spec, req=req, req_n=req_n)
-
     if include_speaker_tables or for_baseline:
         s = "id:i nameTextMapHash:nz jsonName?:s invisiable?:b isDaily?:b isActivityDailyNpc?:b"
-        add("npcs", sm.NPC_TABLE, dm.RawNpc, s, req=False)
+        kw["npcs"] = ld(sm.NPC_TABLE, s, dm.RawNpc, req=False)
     if include_speaker_tables:
-        add("avatars", sm.AVATAR_TABLE, dm.RawAvatar, "id:i nameTextMapHash:nz", req=False)
+        kw["avatars"] = ld(sm.AVATAR_TABLE, "id:i nameTextMapHash:nz", dm.RawAvatar, req=False)
         s = "eventID:i eventType:s avatarID:nz furnitureSuitID:nz talkID?:nz"
-        add("homeworld_events", sm.HOMEWORLD_EVENT_TABLE, dm.RawHomeWorldEvent, s, req_n=4)
+        kw["homeworld_events"] = ld(sm.HOMEWORLD_EVENT_TABLE, s, dm.RawHomeWorldEvent, n=4)
         s = "suiteID:i suiteNameTextMapHash:nz suiteDescTextMapHash?:nz"
-        add("furniture_suites", sm.FURNITURE_SUITE_TABLE, dm.RawFurnitureSuite, s)
-        add("gadgets", sm.GADGET_TABLE, dm.RawGadget, "id:i nameTextMapHash:nz", req=False)
+        kw["furniture_suites"] = ld(sm.FURNITURE_SUITE_TABLE, s, dm.RawFurnitureSuite)
+        kw["gadgets"] = ld(sm.GADGET_TABLE, "id:i nameTextMapHash:nz", dm.RawGadget, req=False)
     s = "npcID:i avatarID?:nz furnitureID?:nz talkIDs?:pi"
-    add("homeworld_npcs", sm.HOMEWORLD_NPC_TABLE, dm.RawHomeWorldNpc, s)
+    kw["homeworld_npcs"] = ld(sm.HOMEWORLD_NPC_TABLE, s, dm.RawHomeWorldNpc)
     s = "id:i nameTextMapHash:nz descTextMapHash?:nz"
-    add("homeworld_furniture", sm.HOMEWORLD_FURNITURE_TABLE, dm.RawHomeWorldFurniture, s)
+    kw["homeworld_furniture"] = ld(sm.HOMEWORLD_FURNITURE_TABLE, s, dm.RawHomeWorldFurniture)
     s = "sceneryId:i activityCondId:i0 questIdList:it"
-    add("quest_primary_scenery", sm.QUEST_PRIMARY_SCENERY_TABLE, dm.RawQuestPrimaryScenery, s)
+    kw["quest_primary_scenery"] = ld(sm.QUEST_PRIMARY_SCENERY_TABLE, s, dm.RawQuestPrimaryScenery)
     s = (
         "id:i chapterId:nz series:nz type:s mainQuestTag:tag showType?:s activityId:nz "
         "suggestTrackMainQuestList:it titleTextMapHash:nz descTextMapHash:nz"
     )
-    add("quests", sm.MAIN_QUEST_TABLE, dm.RawQuest, s)
+    kw["quests"] = ld(sm.MAIN_QUEST_TABLE, s, dm.RawQuest)
     s = (
         "id:i beginQuestId:nz endQuestId:nz style:s groupId?:nz "
         "chapterImageTitleTextMapHash?:nz chapterTitleTextMapHash:nz chapterNumTextMapHash:nz"
     )
-    add("chapters", sm.CHAPTER_TABLE, dm.RawChapter, s)
-    add("activities", sm.NEW_ACTIVITY_TABLE, dm.RawActivity, "activityId:i nameTextMapHash:nz")
+    kw["chapters"] = ld(sm.CHAPTER_TABLE, s, dm.RawChapter)
+    kw["activities"] = ld(sm.NEW_ACTIVITY_TABLE, "activityId:i nameTextMapHash:nz", dm.RawActivity)
     s = "activityType:nz questIdList:it"
-    add("activity_quests", sm.NEW_ACTIVITY_MAIN_QUEST_TABLE, dm.RawActivityQuest, s, req_n=2)
+    kw["activity_quests"] = ld(sm.NEW_ACTIVITY_MAIN_QUEST_TABLE, s, dm.RawActivityQuest, n=2)
     s = "id:i storyboardIds:it titleTextMapHash:nz descTextMapHash:nz"
-    add("anecdotes", sm.ANECDOTE_TABLE, dm.RawAnecdote, s)
+    kw["anecdotes"] = ld(sm.ANECDOTE_TABLE, s, dm.RawAnecdote)
     s = "id:i nextReminderId:nz speakerTextMapHash:nz contentTextMapHash:nz"
-    add("reminders", sm.REMINDER_TABLE, dm.RawReminder, s, req_n=1)
-    kw["quest_codex"] = _load_excel(
-        pctx,
-        sm.QUEST_CODEX_TABLE,
-        "chapterId:i parentQuestId:i sortOrder:i isDisuse?:b",
-        lambda rs: tuple(
-            dm.RawQuestCodexEntry(c, q, s)
-            for r in rs
-            if r[3] is not True
-            and (c := _nz(r[0]))
-            and (q := _nz(r[1]))
-            and (s := _i(r[2])) is not None
-        ),
-        (),
-    )
-    kw["quest_pre_quests"] = _load_excel(
-        pctx,
-        sm.MAIN_QUEST_FMT_RELATE_TABLE,
-        "mainQuestID:i preMainQuestIds:it",
-        lambda rs: {q: pre for r in rs if (q := _nz(r[0])) is not None and (pre := _pints(r[1]))},
-        {},
-    )
-
-    ord_talks, inact_ids, inact_paths = (
-        _extract_talks(dctx, sm.BINOUTPUT_TALK_GROUP, is_coop=False)
-        if include_ordinary_talks
-        else ((), frozenset[int](), frozenset[str]())
-    )
-    other = extract_non_ordinary_binoutput(
-        dialogue_reader,
-        field_mapping,
-        version_label=version_label,
-        blob_cache=cache,
-        for_baseline=for_baseline,
-    )
-    loc_subs = (
-        extract_localization_subtitle_map(primary_reader, field_mapping) if not for_baseline else {}
-    )
-    for attr in RawNonOrdinaryBinOutput.__struct_fields__:
-        if attr not in _SKIP_NON_ORD_FIELDS:
-            kw[attr] = getattr(other, attr)
-    kw["ordinary_talks"] = ord_talks
-    kw["cutscene_subtitles"] = {
-        cs_id: dm.RawCutsceneSubtitle(cs_id, keys)
-        for cs_id, (sids, stems) in other.cutscenes.items()
-        if (
-            keys := tuple(dict.fromkeys(k for sid in sids if (k := loc_subs.get(sid)) is not None))
-            or tuple(dict.fromkeys(stems))
+    kw["reminders"] = ld(sm.REMINDER_TABLE, s, dm.RawReminder, n=1)
+    s = "chapterId:nz parentQuestId:nz sortOrder:i isDisuse?:b"
+    kw["quest_codex"] = ld(sm.QUEST_CODEX_TABLE, s, dm.RawQuestCodexEntry, n=3, skip_disuse=True)
+    kw["quest_pre_quests"] = ld(sm.MAIN_QUEST_FMT_RELATE_TABLE, "mainQuestID:nz preMainQuestIds:pi")
+    if include_ordinary_talks:
+        ord_talks, inact_ids, inact_paths = _extract_talks(
+            dctx, sm.BINOUTPUT_TALK_GROUP, is_coop=False
         )
+    else:
+        ord_talks, inact_ids, inact_paths = (), frozenset(), frozenset()
+    other = _extract_non_ordinary(dctx, for_baseline)
+    loc_subs = {} if for_baseline else extract_localization_subtitle_map(pr, fm)
+    skip = {"cutscenes", "inactive_coop_talk_ids", "inactive_coop_talk_paths"}
+    nf = RawNonOrdinaryBinOutput.__struct_fields__
+    kw.update((a, getattr(other, a)) for a in nf if a not in skip)
+    cs_subs = {
+        cid: dm.RawCutsceneSubtitle(cid, ks)
+        for cid, (sids, stems) in other.cutscenes.items()
+        if (ks := tuple(dict.fromkeys(loc_subs[i] for i in sids if i in loc_subs)) or stems)
     }
-    kw["talk_excel_links"] = _extract_talk_excel_links(pctx)
-    kw["inactive_talk_ids"] = frozenset((*inact_ids, *other.inactive_coop_talk_ids))
-    kw["inactive_talk_paths"] = frozenset((*inact_paths, *other.inactive_coop_talk_paths))
-    snap = cast("Callable[..., dm.RawDialogueSnapshot]", dm.RawDialogueSnapshot)(
-        version=version_label, **kw
+    kw.update(
+        ordinary_talks=ord_talks,
+        cutscene_subtitles=cs_subs,
+        talk_excel_links=_extract_talk_excel_links(pctx),
+        inactive_talk_ids=frozenset((*inact_ids, *other.inactive_coop_talk_ids)),
+        inactive_talk_paths=frozenset((*inact_paths, *other.inactive_coop_talk_paths)),
     )
+    ctor = cast("Callable[..., dm.RawDialogueSnapshot]", dm.RawDialogueSnapshot)
+    snap = ctor(version=version_label, **kw)
     if (
         include_interaction_orders
         and not for_baseline
-        and (ia := _extract_interaction_infos(dctx, snap))
+        and sm.BINOUTPUT_INTERACTION_GROUP in fm.sources
+        and (p2c := collect_interaction_paths(dr, snap))
     ):
-        return msgspec.structs.replace(snap, interaction_infos=ia)
+        by_path = extract_interaction_infos_for_paths(
+            dr, fm, sorted(p2c), version_label=version_label, blob_cache=cache
+        )
+        if ia := {cfg: info for p, info in by_path.items() for cfg in p2c[p]}:
+            return msgspec.structs.replace(snap, interaction_infos=ia)
     return snap
