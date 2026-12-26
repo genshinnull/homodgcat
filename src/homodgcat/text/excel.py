@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import itertools
 import math
 from collections import Counter, defaultdict
@@ -168,24 +169,25 @@ class _ColumnNode(msgspec.Struct, gc=False):
     children: dict[str, _ColumnNode] = msgspec.field(default_factory=dict)
 
 
-def scan_excel_object_refs_detailed(
+def _scan_excel_object_refs_impl(
     payload: object,
     valid_text_hashes: set[int],
     *,
     min_distinct_matches: int = 3,
     min_hit_rate: float = 0.5,
-) -> tuple[set[str], set[tuple[str, ...]]]:
+    watch_hashes: set[int] | None = None,
+) -> tuple[set[str], set[tuple[str, ...]], bool]:
     if not valid_text_hashes:
-        return set(), set()
+        return set(), set(), watch_hashes is not None
     explicit_hits: set[int] = set()
     explicit_cache: dict[str, bool] = {}
     root = _ColumnNode(path=(), is_explicit=False)
     explicit_add = explicit_hits.add
     explicit_check = excel_localize.is_explicit_hash_field
     node_cls = _ColumnNode
-    _type, _int, _list, _dict = type, int, list, dict
     u32_max = _U32_MAX
     hash_floor = _HASH_FLOOR_100M
+    hit_watch = False
 
     def _get_child(parent: _ColumnNode, key: str) -> _ColumnNode:
         children = parent.children
@@ -197,11 +199,13 @@ def scan_excel_object_refs_detailed(
         return child
 
     def _walk(obj: object, node: _ColumnNode) -> None:
+        nonlocal hit_watch
         if isinstance(obj, list):
             for item in obj:
-                it = _type(item)
-                if it is _int and isinstance(item, int):
+                if type(item) is int:
                     if item != 0:
+                        if watch_hashes is not None and not hit_watch and item in watch_hashes:
+                            hit_watch = True
                         if node.is_explicit:
                             if item in valid_text_hashes:
                                 explicit_add(item)
@@ -215,15 +219,16 @@ def scan_excel_object_refs_detailed(
                             if item in valid_text_hashes:
                                 node.hits += 1
                                 node.distinct.add(item)
-                elif (it is _dict or it is _list) and item:
+                elif (type(item) is dict or type(item) is list) and item:
                     _walk(item, node)
         elif isinstance(obj, dict):
             children = node.children
             children_get = children.get
             for key, val in obj.items():
-                vt = _type(val)
-                if vt is _int and isinstance(val, int):
+                if type(val) is int:
                     if val != 0:
+                        if watch_hashes is not None and not hit_watch and val in watch_hashes:
+                            hit_watch = True
                         if (child := children_get(key)) is None:
                             if (is_explicit := explicit_cache.get(key)) is None:
                                 is_explicit = explicit_cache[key] = explicit_check(key)
@@ -243,7 +248,7 @@ def scan_excel_object_refs_detailed(
                             if val in valid_text_hashes:
                                 child.hits += 1
                                 child.distinct.add(val)
-                elif (vt is _list or vt is _dict) and val:
+                elif (type(val) is list or type(val) is dict) and val:
                     _walk(val, _get_child(node, key))
 
     is_dod = _is_dict_of_dicts(payload)
@@ -254,12 +259,12 @@ def scan_excel_object_refs_detailed(
     root_get = root_children.get
     if isinstance(payload, list):
         for item in payload:
-            it = _type(item)
-            if it is _dict and isinstance(item, dict):
+            if type(item) is dict:
                 for key, val in item.items():
-                    vt = _type(val)
-                    if vt is _int and isinstance(val, int):
+                    if type(val) is int:
                         if val != 0:
+                            if watch_hashes is not None and not hit_watch and val in watch_hashes:
+                                hit_watch = True
                             if (child := root_get(key)) is None:
                                 if (is_explicit := explicit_cache.get(key)) is None:
                                     is_explicit = explicit_cache[key] = explicit_check(key)
@@ -279,10 +284,12 @@ def scan_excel_object_refs_detailed(
                                 if val in valid_text_hashes:
                                     child.hits += 1
                                     child.distinct.add(val)
-                    elif (vt is _list or vt is _dict) and val:
+                    elif (type(val) is list or type(val) is dict) and val:
                         _walk(val, _get_child(root, key))
-            elif it is _int and isinstance(item, int):
+            elif type(item) is int:
                 if item != 0:
+                    if watch_hashes is not None and not hit_watch and item in watch_hashes:
+                        hit_watch = True
                     root.total += 1
                     if item < 0 or item > u32_max:
                         root.has_invalid = True
@@ -291,7 +298,7 @@ def scan_excel_object_refs_detailed(
                     if item in valid_text_hashes:
                         root.hits += 1
                         root.distinct.add(item)
-            elif it is _list and item:
+            elif type(item) is list and item:
                 _walk(item, root)
     elif isinstance(payload, dict):
         for record in payload.values() if is_dod else (payload,):
@@ -331,7 +338,23 @@ def scan_excel_object_refs_detailed(
             ):
                 matched.update(node.distinct)
                 accepted.add(col_path)
-    return {str(val) for val in matched}, accepted
+    return {str(val) for val in matched}, accepted, hit_watch
+
+
+def scan_excel_object_refs_detailed(
+    payload: object,
+    valid_text_hashes: set[int],
+    *,
+    min_distinct_matches: int = 3,
+    min_hit_rate: float = 0.5,
+) -> tuple[set[str], set[tuple[str, ...]]]:
+    matched, accepted, _ = _scan_excel_object_refs_impl(
+        payload,
+        valid_text_hashes,
+        min_distinct_matches=min_distinct_matches,
+        min_hit_rate=min_hit_rate,
+    )
+    return matched, accepted
 
 
 class ExcelSnapshotFileData(msgspec.Struct, frozen=True, kw_only=True):
@@ -402,6 +425,73 @@ def list_eligible_excel_files_with_sizes(reader: FileReader) -> list[tuple[str, 
     return [(path, filename, 1) for path, filename in eligible]
 
 
+def _build_snapshot_file_data(
+    filename: str,
+    raw: bytes,
+    payload: object,
+    matched: set[str],
+    hash_paths: set[tuple[str, ...]],
+    hashes: set[int],
+    blob_oid: str,
+    *,
+    canonical: bytes | None = None,
+    content_zstd: bytes | None = None,
+    raw_sha256: str | None = None,
+    is_dod: bool | None = None,
+    record_count: int | None = None,
+) -> tuple[ExcelSnapshotFileData, bytes, bytes, str, bool, int]:
+    resolved_canonical = (
+        canonical if canonical is not None else excel_localize.format_canonical_excel_json(payload)
+    )
+    resolved_is_dod = is_dod if is_dod is not None else _is_dict_of_dicts(payload)
+    line_hashes, line_count = excel_localize.collect_line_hashes_from_canonical_bytes(
+        resolved_canonical,
+        accepted_paths=hash_paths,
+        valid_hashes=hashes,
+        payload=payload,
+        is_dict_of_dicts=resolved_is_dod,
+        explicit_paths_included=True,
+    )
+    ref_positions = excel_localize.summarize_line_hashes(line_hashes)
+    for text_key in matched:
+        ref_positions.setdefault(text_key, (1, 1))
+    resolved_sha = (
+        raw_sha256
+        if raw_sha256 is not None
+        else ("" if blob_oid else excel_localize.sha256_hex(raw))
+    )
+    resolved_zstd = (
+        content_zstd
+        if content_zstd is not None
+        else excel_localize.compress_excel_bytes(resolved_canonical)
+    )
+    resolved_rc = (
+        record_count
+        if record_count is not None
+        else _count_top_level_records(payload, is_dict_of_dicts=resolved_is_dod)
+    )
+    return (
+        ExcelSnapshotFileData(
+            filename=filename,
+            ref_positions=ref_positions,
+            line_count=line_count,
+            byte_size=len(resolved_canonical),
+            raw_sha256=resolved_sha,
+            content_zstd=resolved_zstd,
+            line_hashes_zstd=excel_localize.encode_line_hashes(line_hashes),
+            hash_paths=sorted(hash_paths),
+            record_count=resolved_rc,
+            blob_oid=blob_oid,
+            raw_byte_size=len(raw),
+        ),
+        resolved_canonical,
+        resolved_zstd,
+        resolved_sha,
+        resolved_is_dod,
+        resolved_rc,
+    )
+
+
 def extract_excel_snapshot_data(
     reader: FileReader,
     textmap_keys: Iterable[str],
@@ -433,33 +523,123 @@ def extract_excel_snapshot_data(
             )
             if not matched:
                 continue
-            canonical = excel_localize.format_canonical_excel_json(payload)
-            is_dod = _is_dict_of_dicts(payload)
-            line_hashes, line_count = excel_localize.collect_line_hashes_from_canonical_bytes(
-                canonical,
-                accepted_paths=hash_paths,
-                valid_hashes=hashes,
-                payload=payload,
-                is_dict_of_dicts=is_dod,
-                explicit_paths_included=True,
-            )
-            ref_positions = excel_localize.summarize_line_hashes(line_hashes)
-            for text_key in matched:
-                ref_positions.setdefault(text_key, (1, 1))
-            out[filename] = ExcelSnapshotFileData(
-                filename=filename,
-                ref_positions=ref_positions,
-                line_count=line_count,
-                byte_size=len(canonical),
-                raw_sha256=excel_localize.sha256_hex(raw),
-                content_zstd=excel_localize.compress_excel_bytes(canonical),
-                line_hashes_zstd=excel_localize.encode_line_hashes(line_hashes),
-                hash_paths=sorted(hash_paths),
-                record_count=_count_top_level_records(payload, is_dict_of_dicts=is_dod),
-                blob_oid=(git_reader.blob_oid(path) or "") if git_reader is not None else "",
-                raw_byte_size=len(raw),
-            )
+            blob_oid = (git_reader.blob_oid(path) or "") if git_reader is not None else ""
+            out[filename] = _build_snapshot_file_data(
+                filename, raw, payload, matched, hash_paths, hashes, blob_oid
+            )[0]
     return out
+
+
+def extract_excel_dual_snapshot_data(
+    rel_reader: FileReader,
+    beta_reader: FileReader | None,
+    *,
+    rel_valid_hashes: set[int],
+    beta_valid_hashes: set[int] | None,
+    items: Sequence[tuple[int, str, str]],
+    min_distinct_matches: int = 3,
+    min_hit_rate: float = 0.5,
+) -> tuple[dict[str, ExcelSnapshotFileData], dict[str, ExcelSnapshotFileData]]:
+    rel_only = [(path, name) for mode, path, name in items if mode == 0]
+    beta_only = [(path, name) for mode, path, name in items if mode == 1]
+    shared = [(path, name) for mode, path, name in items if mode == 2]
+    rel_out = (
+        extract_excel_snapshot_data(
+            rel_reader,
+            (),
+            valid_text_hashes=rel_valid_hashes,
+            eligible_subset=rel_only,
+            min_distinct_matches=min_distinct_matches,
+            min_hit_rate=min_hit_rate,
+        )
+        if rel_only and rel_valid_hashes
+        else {}
+    )
+    beta_out = (
+        extract_excel_snapshot_data(
+            beta_reader,
+            (),
+            valid_text_hashes=beta_valid_hashes,
+            eligible_subset=beta_only,
+            min_distinct_matches=min_distinct_matches,
+            min_hit_rate=min_hit_rate,
+        )
+        if beta_only and beta_reader is not None and beta_valid_hashes
+        else {}
+    )
+    if shared and beta_reader is not None and rel_valid_hashes and beta_valid_hashes:
+        git_reader = rel_reader if isinstance(rel_reader, GitSnapshotReader) else None
+        same_bg = max(len(rel_valid_hashes), _MIN_BACKGROUND_SIZE) == max(
+            len(beta_valid_hashes), _MIN_BACKGROUND_SIZE
+        )
+        vh_delta = (rel_valid_hashes ^ beta_valid_hashes) if same_bg else None
+        for start in range(0, len(shared), _BATCH_SIZE):
+            for path, filename, raw in _read_excel_batch(
+                rel_reader, shared[start : start + _BATCH_SIZE]
+            ):
+                if (payload := core_types.decode_json_bytes(raw, context=path)) is None:
+                    continue
+                rel_matched, rel_paths, hit_delta = _scan_excel_object_refs_impl(
+                    payload,
+                    rel_valid_hashes,
+                    min_distinct_matches=min_distinct_matches,
+                    min_hit_rate=min_hit_rate,
+                    watch_hashes=vh_delta,
+                )
+                blob_oid = (git_reader.blob_oid(path) or "") if git_reader is not None else ""
+                if same_bg and not hit_delta:
+                    if rel_matched:
+                        entry = _build_snapshot_file_data(
+                            filename,
+                            raw,
+                            payload,
+                            rel_matched,
+                            rel_paths,
+                            rel_valid_hashes,
+                            blob_oid,
+                        )[0]
+                        rel_out[filename] = entry
+                        beta_out[filename] = entry
+                    continue
+                canonical: bytes | None = None
+                content_zstd: bytes | None = None
+                raw_sha256: str | None = None
+                is_dod: bool | None = None
+                record_count: int | None = None
+                if rel_matched:
+                    (
+                        rel_entry,
+                        canonical,
+                        content_zstd,
+                        raw_sha256,
+                        is_dod,
+                        record_count,
+                    ) = _build_snapshot_file_data(
+                        filename, raw, payload, rel_matched, rel_paths, rel_valid_hashes, blob_oid
+                    )
+                    rel_out[filename] = rel_entry
+                beta_matched, beta_paths = scan_excel_object_refs_detailed(
+                    payload,
+                    beta_valid_hashes,
+                    min_distinct_matches=min_distinct_matches,
+                    min_hit_rate=min_hit_rate,
+                )
+                if beta_matched:
+                    beta_out[filename] = _build_snapshot_file_data(
+                        filename,
+                        raw,
+                        payload,
+                        beta_matched,
+                        beta_paths,
+                        beta_valid_hashes,
+                        blob_oid,
+                        canonical=canonical,
+                        content_zstd=content_zstd,
+                        raw_sha256=raw_sha256,
+                        is_dod=is_dod,
+                        record_count=record_count,
+                    )[0]
+    return rel_out, beta_out
 
 
 def merge_excel_snapshot_data(
@@ -938,13 +1118,23 @@ def _extract_row_slots(
 def _order_hash_paths(
     paths: Iterable[tuple[str, ...]], rows: Sequence[dict[str, object]]
 ) -> list[tuple[str, ...]]:
+    path_list = list(paths)
+    needed_roots = {path[0] for path in path_list if path}
     first_seen: dict[str, int] = {}
-    for row in rows:
-        for key in row:
-            first_seen.setdefault(key, len(first_seen))
+    if needed_roots:
+        needed_count = len(needed_roots)
+        for row in rows:
+            for key in row:
+                if key in needed_roots and key not in first_seen:
+                    first_seen[key] = len(first_seen)
+                    if len(first_seen) == needed_count:
+                        break
+            else:
+                continue
+            break
     fallback_rank = len(first_seen) + 1
     return sorted(
-        paths,
+        path_list,
         key=lambda path: (first_seen.get(path[0], fallback_rank) if path else fallback_rank, path),
     )
 
@@ -1035,7 +1225,14 @@ def _align_hash_paths(
 
 
 class _NewLineLocator:
-    __slots__ = ("_is_dict_of_dicts", "_lines", "_new_bytes", "_spans", "_target_paths")
+    __slots__ = (
+        "_byte_spans",
+        "_is_dict_of_dicts",
+        "_last_byte",
+        "_last_line",
+        "_new_bytes",
+        "_target_paths",
+    )
 
     def __init__(
         self, new_bytes: bytes, is_dict_of_dicts: bool, target_paths: set[tuple[str, ...]]
@@ -1043,20 +1240,27 @@ class _NewLineLocator:
         self._new_bytes = new_bytes
         self._is_dict_of_dicts = is_dict_of_dicts
         self._target_paths = target_paths
-        self._lines: list[str] | None = None
-        self._spans: list[tuple[int, int]] | None = None
+        self._byte_spans: list[tuple[int, int]] | None = None
+        self._last_byte = 0
+        self._last_line = 1
 
     def locate(self, idx: int) -> tuple[int | None, dict[str, int]]:
-        if self._lines is None or self._spans is None:
-            self._lines = self._new_bytes.decode("utf-8").splitlines()
-            self._spans = excel_localize.find_top_level_record_spans(
-                self._lines, is_dict_of_dicts=self._is_dict_of_dicts
+        if self._byte_spans is None:
+            self._byte_spans = excel_localize.find_top_level_record_byte_spans(
+                self._new_bytes, is_dict_of_dicts=self._is_dict_of_dicts
             )
-        if idx < 0 or idx >= len(self._spans):
+        if idx < 0 or idx >= len(self._byte_spans):
             return None, {}
-        start_line, end_line = self._spans[idx]
+        start_byte, end_byte = self._byte_spans[idx]
+        if start_byte >= self._last_byte:
+            start_line = self._last_line + self._new_bytes.count(b"\n", self._last_byte, start_byte)
+        else:
+            start_line = self._new_bytes.count(b"\n", 0, start_byte) + 1
+        self._last_byte = start_byte
+        self._last_line = start_line
+        record_lines = self._new_bytes[start_byte:end_byte].decode("utf-8").splitlines()
         return start_line, excel_localize.index_record_field_lines(
-            self._lines[start_line - 1 : end_line],
+            record_lines,
             start_line=start_line,
             target_paths=self._target_paths,
         )
@@ -1422,6 +1626,20 @@ def plan_excel_channel_diff_filenames(
     ]
 
 
+def _raw_matches_snap(old_raw: bytes, new_snap: ExcelSnapshotFileData, *, old_is_git: bool) -> bool:
+    if old_is_git and new_snap.blob_oid:
+        return False
+    if new_snap.raw_byte_size != 0 and len(old_raw) != new_snap.raw_byte_size:
+        return False
+    if new_snap.raw_sha256:
+        return excel_localize.sha256_hex(old_raw) == new_snap.raw_sha256
+    if new_snap.blob_oid:
+        digest = hashlib.sha1(f"blob {len(old_raw)}\0".encode("ascii"))
+        digest.update(old_raw)
+        return digest.hexdigest() == new_snap.blob_oid
+    return False
+
+
 def _load_new_excel_state(
     filename: str,
     new_snap: ExcelSnapshotFileData,
@@ -1512,8 +1730,7 @@ def build_excel_channel_diffs(
             )
         if same_oid or (
             old_raw is not None
-            and (new_snap.raw_byte_size == 0 or len(old_raw) == new_snap.raw_byte_size)
-            and excel_localize.sha256_hex(old_raw) == new_snap.raw_sha256
+            and _raw_matches_snap(old_raw, new_snap, old_is_git=old_git is not None)
         ):
             changed_filters: list[tuple[core_types.Locale, set[str] | None]] = []
             line_hashes: list[tuple[int, str]] | None = None

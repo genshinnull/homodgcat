@@ -4,7 +4,7 @@ import codecs
 import logging
 import re
 from collections.abc import Callable, Sequence
-from itertools import filterfalse
+from itertools import compress, filterfalse, repeat
 from typing import Protocol, cast
 
 import msgspec
@@ -251,20 +251,130 @@ def _detect_textmap_line_format(blob: bytes) -> tuple[bytes, bytes] | None:
     return nl, first_line[:quote_pos]
 
 
+_CHUNK_DIFF_MIN_BYTES = 4_000_000
+_CHUNK_ANCHOR_BY_LOCALE: dict[Locale, bytes] = {
+    "CHS": b'\xe3\x80\x82",',
+    "EN": b'.",',
+}
+type _ChunkPathEntry = tuple[bytes, bytes, bytes, int, dict[bytes, int], bytes]
+
+
 def _extract_textmap_entry_lines(blob: bytes, nl: bytes, indent: bytes) -> list[bytes] | None:
-    raw = blob.removeprefix(UTF8_BOM_BYTES).rstrip(b" \t\r\n")
+    sep = nl + indent
+    lines = blob.split(sep)
+    count = len(lines)
+    if count < 2:
+        return None
+    head = lines[0]
+    if head != b"{" and head != UTF8_BOM_BYTES + b"{":
+        return None
+    tail = lines[-1].rstrip(b" \t\r\n")
+    suffix = nl + b"}"
+    if not tail.endswith(suffix):
+        return None
+    last_entry = tail[: -len(suffix)]
+    if not last_entry:
+        return None
+    if not last_entry.endswith(b","):
+        last_entry = last_entry + b","
+    if count == 2:
+        return [last_entry]
+    lines[0] = last_entry
+    lines.pop()
+    return lines
+
+
+def _detect_textmap_order(blob: bytes, sep: bytes) -> int:
+    pos = blob.find(sep)
+    if pos == -1:
+        return 0
+    seplen = len(sep)
+    keys: list[bytes] = []
+    end_limit = min(len(blob), pos + 16384)
+    for _ in range(16):
+        start = pos + seplen
+        if start >= end_limit or blob[start] != 34:
+            break
+        q_end = blob.find(b'":', start + 1, start + 32)
+        if q_end == -1:
+            break
+        keys.append(blob[start + 1 : q_end])
+        pos = blob.find(sep, q_end + 2, end_limit)
+        if pos == -1:
+            break
+    key_count = len(keys)
+    if key_count < 8:
+        return 0
+    if all(keys[idx] < keys[idx + 1] for idx in range(key_count - 1)):
+        return 1
+    if all(key.isdigit() for key in keys):
+        int_keys = [int(key) for key in keys]
+        if all(int_keys[idx] < int_keys[idx + 1] for idx in range(key_count - 1)):
+            return 2
+    return 0
+
+
+def _split_textmap_chunks(
+    blob: bytes, nl: bytes, indent: bytes, tail_tok: bytes
+) -> tuple[list[bytes], bytes] | None:
+    sep = nl + indent
+    start = 3 if blob.startswith(UTF8_BOM_BYTES) else 0
+    prefix = b"{" + sep
+    if not blob.startswith(prefix, start):
+        return None
+    chunks = blob.split(tail_tok + sep)
+    if len(chunks) < 256:
+        return None
+    body_start = start + len(prefix)
+    if len(chunks[0]) < body_start:
+        return None
+    chunks[0] = chunks[0][body_start:]
+    tail = chunks[-1].rstrip(b" \t\r\n")
+    suffix = nl + b"}"
+    if not tail.endswith(suffix):
+        return None
+    last_chunk = tail[: -len(suffix)]
+    if not last_chunk:
+        return None
+    if not last_chunk.endswith(b","):
+        last_chunk = last_chunk + b","
+    chunks.pop()
+    return chunks, last_chunk
+
+
+def _has_exact_single_line_entries(blob: bytes, nl: bytes, indent: bytes, expected: int) -> bool:
+    start = 3 if blob.startswith(UTF8_BOM_BYTES) else 0
+    end = len(blob)
+    while end > start and blob[end - 1] in (32, 9, 13, 10):
+        end -= 1
     sep = nl + indent
     prefix = b"{" + sep
     suffix = nl + b"}"
-    if not raw.startswith(prefix) or not raw.endswith(suffix):
-        return None
-    body = raw[len(prefix) : -len(suffix)]
-    if not body:
-        return None
-    lines = body.split(sep)
-    if not lines[-1].endswith(b","):
-        lines[-1] = lines[-1] + b","
-    return lines
+    if not blob.startswith(prefix, start) or not blob.endswith(suffix, start, end):
+        return False
+    body_start = start + len(prefix)
+    body_end = end - len(suffix)
+    if body_end <= body_start or blob[body_start] != 34:
+        return False
+    if blob[body_end - 1] != 34 and not (
+        body_end - 2 >= body_start and blob[body_end - 2 : body_end] == b'",'
+    ):
+        return False
+    n_sep = blob.count(sep, body_start, body_end)
+    return (
+        n_sep + 1 == expected
+        and blob.count(b"\n", body_start, body_end) == n_sep
+        and blob.count(b'",' + sep + b'"', body_start, body_end) == n_sep
+    )
+
+
+def _expand_chunk_entry_to_lines(entry: _ChunkPathEntry) -> dict[bytes, int]:
+    nl, indent, tail_tok, _, chunk_dict, last_chunk = entry
+    sep = nl + indent
+    anchor = tail_tok + sep
+    lines = (anchor.join(chunk_dict) + tail_tok).split(sep) if chunk_dict else []
+    lines.extend(last_chunk.split(sep))
+    return dict.fromkeys(lines, 0)
 
 
 def _decode_json_lines(lines: Sequence[bytes] | set[bytes]) -> dict[str, str] | None:
@@ -277,11 +387,19 @@ def _decode_json_lines(lines: Sequence[bytes] | set[bytes]) -> dict[str, str] | 
 
 
 class TextMapDeltaState:
-    __slots__ = ("all_keys", "has_lines", "lines_by_path", "oid_by_path", "prev_raw")
+    __slots__ = (
+        "all_keys",
+        "chunks_by_path",
+        "has_lines",
+        "lines_by_path",
+        "oid_by_path",
+        "prev_raw",
+    )
 
     def __init__(self) -> None:
         self.has_lines: bool = False
-        self.lines_by_path: dict[str, set[bytes]] = {}
+        self.lines_by_path: dict[str, dict[bytes, int]] = {}
+        self.chunks_by_path: dict[str, _ChunkPathEntry] = {}
         self.oid_by_path: dict[str, str] = {}
         self.all_keys: set[str] | None = None
         self.prev_raw: dict[str, str] | None = None
@@ -289,6 +407,7 @@ class TextMapDeltaState:
 
 def _seed_delta_state(
     state: TextMapDeltaState,
+    locale: Locale,
     all_paths: Sequence[str],
     blobs_by_path: dict[str, bytes],
     raw_dict: dict[str, str],
@@ -296,7 +415,30 @@ def _seed_delta_state(
 ) -> None:
     state.all_keys = set(raw_dict)
     state.oid_by_path = cur_oids if len(cur_oids) == len(all_paths) else {}
-    per_path: dict[str, set[bytes]] = {}
+    if len(all_paths) == 1:
+        path = all_paths[0]
+        blob = blobs_by_path[path]
+        if (
+            len(blob) >= _CHUNK_DIFF_MIN_BYTES
+            and (fmt := _detect_textmap_line_format(blob)) is not None
+            and (order := _detect_textmap_order(blob, fmt[0] + fmt[1])) != 0
+            and _has_exact_single_line_entries(blob, fmt[0], fmt[1], len(raw_dict))
+        ):
+            nl, indent = fmt
+            tail_tok = _CHUNK_ANCHOR_BY_LOCALE[locale]
+            if (split_res := _split_textmap_chunks(blob, nl, indent, tail_tok)) is not None:
+                chunk_list, last_chunk = split_res
+                chunk_dict = dict.fromkeys(chunk_list, 0)
+                if len(chunk_dict) == len(chunk_list):
+                    state.has_lines = True
+                    state.lines_by_path = {}
+                    state.chunks_by_path = {
+                        path: (nl, indent, tail_tok, order, chunk_dict, last_chunk)
+                    }
+                    state.prev_raw = None
+                    return
+
+    per_path: dict[str, dict[bytes, int]] = {}
     total_lines = 0
     ok = bool(all_paths)
     for path in all_paths:
@@ -309,38 +451,125 @@ def _seed_delta_state(
         if lines is None or not all(ln and ln[0] == 34 and ln[-1] == 44 for ln in lines):
             ok = False
             break
-        line_set = set(lines)
-        if len(line_set) != len(lines):
+        line_dict = dict.fromkeys(lines, 0)
+        if len(line_dict) != len(lines):
             ok = False
             break
-        per_path[path] = line_set
-        total_lines += len(line_set)
+        per_path[path] = line_dict
+        total_lines += len(line_dict)
     if ok:
         if total_lines == len(raw_dict):
             union_ok = True
         elif total_lines > len(raw_dict) and len(per_path) > 1:
-            union_ok = len(set[bytes]().union(*per_path.values())) == len(raw_dict)
+            merged_keys: set[bytes] = set()
+            for ld in per_path.values():
+                merged_keys.update(ld)
+            union_ok = len(merged_keys) == len(raw_dict)
         else:
             union_ok = False
         if union_ok:
             state.has_lines = True
             state.lines_by_path = per_path
+            state.chunks_by_path = {}
             state.prev_raw = None
             return
     state.has_lines = False
     state.lines_by_path = {}
+    state.chunks_by_path = {}
     state.prev_raw = raw_dict
 
 
 def _reconstruct_prev_raw(state: TextMapDeltaState) -> dict[str, str]:
     if state.prev_raw is not None:
         return state.prev_raw
-    sets = list(state.lines_by_path.values())
-    if not sets:
+    line_dicts: list[dict[bytes, int]] = list(state.lines_by_path.values())
+    for chunk_entry in state.chunks_by_path.values():
+        line_dicts.append(_expand_chunk_entry_to_lines(chunk_entry))
+    if not line_dicts:
         return {}
-    unique_lines = sets[0] if len(sets) == 1 else set[bytes]().union(*sets)
+    if len(line_dicts) == 1:
+        unique_lines: Sequence[bytes] | set[bytes] = list(line_dicts[0])
+    else:
+        merged: set[bytes] = set()
+        for ld in line_dicts:
+            merged.update(ld)
+        unique_lines = merged
     decoded = _decode_json_lines(unique_lines)
     return decoded if decoded is not None else {}
+
+
+def _try_chunk_delta(
+    state: TextMapDeltaState,
+    path: str,
+    blob: bytes,
+    cur_oids: dict[str, str],
+) -> tuple[bool, set[str], dict[str, str]] | None:
+    assert state.all_keys is not None
+    prev_nl, prev_indent, tail_tok, prev_order, prev_cd, prev_last = state.chunks_by_path[path]
+    if (fmt := _detect_textmap_line_format(blob)) is None or fmt != (prev_nl, prev_indent):
+        return None
+    sep = prev_nl + prev_indent
+    if _detect_textmap_order(blob, sep) != prev_order:
+        return None
+    if (split_res := _split_textmap_chunks(blob, prev_nl, prev_indent, tail_tok)) is None:
+        return None
+    cur_main, cur_last = split_res
+    rem_cd = prev_cd.copy()
+    add_c = list(compress(cur_main, map(rem_cd.pop, cur_main, repeat(1))))
+    if len(add_c) > len(cur_main) // 3:
+        return None
+    if len(add_c) > 1 and len(set(add_c)) != len(add_c):
+        return None
+    if add_c and not prev_cd.keys().isdisjoint(add_c):
+        return None
+    anchor = tail_tok + sep
+    add_lines = (anchor.join(add_c) + tail_tok).split(sep) if add_c else []
+    rem_lines = (anchor.join(rem_cd) + tail_tok).split(sep) if rem_cd else []
+    if cur_last != prev_last:
+        add_lines.extend(cur_last.split(sep))
+        rem_lines.extend(prev_last.split(sep))
+    if rem_lines and add_lines:
+        rld = dict.fromkeys(rem_lines, 0)
+        add_l = list(compress(add_lines, map(rld.pop, add_lines, repeat(1))))
+        rem_set = set(rld)
+    else:
+        add_l = add_lines
+        rem_set = set(rem_lines)
+    add_set = set(add_l)
+    if len(add_set) != len(add_l):
+        return None
+    if not all(ln and ln[0] == 34 and ln[-1] == 44 for ln in add_set):
+        return None
+    add_d = _decode_json_lines(add_set)
+    rem_d = _decode_json_lines(rem_set)
+    if (
+        add_d is None
+        or rem_d is None
+        or len(add_d) != len(add_set)
+        or len(rem_d) != len(rem_set)
+        or not (
+            add_d.keys().isdisjoint(state.all_keys)
+            if not rem_d
+            else (add_d.keys() - rem_d.keys()).isdisjoint(state.all_keys)
+        )
+    ):
+        return None
+    removed_keys = rem_d.keys() - add_d.keys()
+    rem_get = rem_d.get
+    changed_raw = {key: val for key, val in add_d.items() if rem_get(key) != val}
+    if rem_cd:
+        for chunk in rem_cd:
+            del prev_cd[chunk]
+    if add_c:
+        prev_cd.update(dict.fromkeys(add_c, 0))
+    state.chunks_by_path[path] = (prev_nl, prev_indent, tail_tok, prev_order, prev_cd, cur_last)
+    if removed_keys:
+        state.all_keys -= removed_keys
+    if add_d:
+        state.all_keys.update(add_d)
+    state.oid_by_path = cur_oids if len(cur_oids) == 1 else {}
+    state.prev_raw = None
+    return True, removed_keys, changed_raw
 
 
 def extract_textmap_delta(
@@ -357,6 +586,7 @@ def extract_textmap_delta(
             removed = state.all_keys
             state.has_lines = False
             state.lines_by_path = {}
+            state.chunks_by_path = {}
             state.oid_by_path = {}
             state.all_keys = set()
             state.prev_raw = {}
@@ -379,7 +609,28 @@ def extract_textmap_delta(
         return True, set(), {}
 
     blobs_by_path: dict[str, bytes] = {}
-    if state.has_lines and state.all_keys is not None and state.lines_by_path:
+    if (
+        state.has_lines
+        and state.all_keys is not None
+        and len(all_paths) == 1
+        and len(state.chunks_by_path) == 1
+        and not state.lines_by_path
+        and (single_path := all_paths[0]) in state.chunks_by_path
+    ):
+        single_blob = read_bytes_batch(reader, [single_path])[0]
+        blobs_by_path[single_path] = single_blob
+        if (chunk_res := _try_chunk_delta(state, single_path, single_blob, cur_oids)) is not None:
+            return chunk_res
+
+    if (
+        state.has_lines
+        and state.all_keys is not None
+        and (state.lines_by_path or state.chunks_by_path)
+    ):
+        if state.chunks_by_path:
+            for c_path, c_entry in state.chunks_by_path.items():
+                state.lines_by_path[c_path] = _expand_chunk_entry_to_lines(c_entry)
+            state.chunks_by_path.clear()
         unchanged_paths = {
             p
             for p in all_paths
@@ -387,16 +638,21 @@ def extract_textmap_delta(
             and (oid := cur_oids.get(p)) is not None
             and oid == state.oid_by_path.get(p)
         }
-        paths_to_read = [p for p in all_paths if p not in unchanged_paths]
+        paths_to_read = [
+            p for p in all_paths if p not in unchanged_paths and p not in blobs_by_path
+        ]
         if paths_to_read:
-            blobs_by_path = dict(
+            blobs_by_path.update(
                 zip(paths_to_read, read_bytes_batch(reader, paths_to_read), strict=True)
             )
-        per_path_updates: dict[str, tuple[list[bytes], set[bytes], set[bytes] | None]] = {}
+        paths_to_process = [p for p in all_paths if p not in unchanged_paths]
+        per_path_updates: dict[
+            str, tuple[list[bytes], dict[bytes, int], dict[bytes, int] | None]
+        ] = {}
         all_add_set: set[bytes] = set()
         all_rem_set: set[bytes] = set()
         ok = True
-        for path in paths_to_read:
+        for path in paths_to_process:
             blob = blobs_by_path[path]
             if (fmt := _detect_textmap_line_format(blob)) is None:
                 ok = False
@@ -406,31 +662,30 @@ def extract_textmap_delta(
             if cur_lines is None:
                 ok = False
                 break
-            prev_set = state.lines_by_path.get(path)
-            if prev_set is None:
-                new_set = set(cur_lines)
-                if len(new_set) != len(cur_lines):
+            prev_dict = state.lines_by_path.get(path)
+            if prev_dict is None:
+                new_dict = dict.fromkeys(cur_lines, 0)
+                if len(new_dict) != len(cur_lines):
                     ok = False
                     break
                 add_l = cur_lines
-                rem_s: set[bytes] = set()
-                per_path_updates[path] = (add_l, rem_s, new_set)
+                rem_d: dict[bytes, int] = {}
+                per_path_updates[path] = (add_l, rem_d, new_dict)
             else:
-                add_l = list(filterfalse(prev_set.__contains__, cur_lines))
-                if len(add_l) > len(cur_lines) // 2:
-                    ok = False
-                    break
-                rem_s = prev_set.copy()
-                rem_s.difference_update(cur_lines)
-                if len(cur_lines) - len(add_l) != len(prev_set) - len(rem_s):
+                rem_d = prev_dict.copy()
+                add_l = list(compress(cur_lines, map(rem_d.pop, cur_lines, repeat(1))))
+                if len(add_l) > (len(cur_lines) * 9) // 10:
                     ok = False
                     break
                 if len(add_l) > 1 and len(set(add_l)) != len(add_l):
                     ok = False
                     break
-                per_path_updates[path] = (add_l, rem_s, None)
+                if add_l and not prev_dict.keys().isdisjoint(add_l):
+                    ok = False
+                    break
+                per_path_updates[path] = (add_l, rem_d, None)
             all_add_set.update(add_l)
-            all_rem_set.update(rem_s)
+            all_rem_set.update(rem_d)
         if ok:
             cur_path_set = set(all_paths)
             dropped_paths = [p for p in state.lines_by_path if p not in cur_path_set]
@@ -438,64 +693,97 @@ def extract_textmap_delta(
                 all_rem_set.update(state.lines_by_path[path])
             if len(state.lines_by_path) > 1 or len(all_paths) > 1:
                 raw_add_set = all_add_set
-                prev_sets = tuple(state.lines_by_path.values())
-                if raw_add_set:
-                    all_add_set = {ln for ln in raw_add_set if not any(ln in s for s in prev_sets)}
+                if all_add_set:
+                    filtered_add = all_add_set
+                    for prev_d in state.lines_by_path.values():
+                        if not filtered_add:
+                            break
+                        filtered_add = set(filterfalse(prev_d.__contains__, filtered_add))
+                    all_add_set = filtered_add
                 if all_rem_set:
-                    surviving_checks: list[tuple[set[bytes], set[bytes] | None]] = [
-                        (state.lines_by_path[p], None) for p in unchanged_paths
-                    ]
-                    for path, (_, rem_s, new_set) in per_path_updates.items():
-                        if new_set is not None:
-                            surviving_checks.append((new_set, None))
-                        else:
-                            surviving_checks.append((state.lines_by_path[path], rem_s))
-                    all_rem_set = {
-                        ln
-                        for ln in all_rem_set
-                        if ln not in raw_add_set
-                        and not any(
-                            (ln in s and (rem is None or ln not in rem))
-                            for s, rem in surviving_checks
+                    all_rem_set -= raw_add_set
+                    for path in unchanged_paths:
+                        if not all_rem_set:
+                            break
+                        all_rem_set = set(
+                            filterfalse(state.lines_by_path[path].__contains__, all_rem_set)
                         )
-                    }
+                    for path, (_, rem_d, new_dict) in per_path_updates.items():
+                        if not all_rem_set:
+                            break
+                        if new_dict is not None:
+                            all_rem_set = set(filterfalse(new_dict.__contains__, all_rem_set))
+                        else:
+                            prev_d = state.lines_by_path[path]
+                            surviving = all_rem_set.intersection(prev_d)
+                            if surviving and rem_d:
+                                surviving = set(filterfalse(rem_d.__contains__, surviving))
+                            if surviving:
+                                all_rem_set.difference_update(surviving)
             elif moved := (all_add_set & all_rem_set):
                 all_add_set -= moved
                 all_rem_set -= moved
             if all(ln and ln[0] == 34 and ln[-1] == 44 for ln in all_add_set):
                 add_d = _decode_json_lines(all_add_set)
-                rem_d = _decode_json_lines(all_rem_set)
+                rem_d_dec = _decode_json_lines(all_rem_set)
                 if (
                     add_d is not None
-                    and rem_d is not None
+                    and rem_d_dec is not None
                     and len(add_d) == len(all_add_set)
-                    and len(rem_d) == len(all_rem_set)
+                    and len(rem_d_dec) == len(all_rem_set)
                     and (
                         add_d.keys().isdisjoint(state.all_keys)
-                        if not rem_d
-                        else (add_d.keys() - rem_d.keys()).isdisjoint(state.all_keys)
+                        if not rem_d_dec
+                        else (add_d.keys() - rem_d_dec.keys()).isdisjoint(state.all_keys)
                     )
                 ):
-                    removed_keys = rem_d.keys() - add_d.keys()
-                    rem_get = rem_d.get
+                    removed_keys = rem_d_dec.keys() - add_d.keys()
+                    rem_get = rem_d_dec.get
                     changed_raw = {k: v for k, v in add_d.items() if rem_get(k) != v}
                     for path in dropped_paths:
                         del state.lines_by_path[path]
-                    for path, (add_l, rem_s, new_set) in per_path_updates.items():
-                        if new_set is not None:
-                            state.lines_by_path[path] = new_set
+                    for path, (add_l, rem_d, new_dict) in per_path_updates.items():
+                        if new_dict is not None:
+                            state.lines_by_path[path] = new_dict
                         else:
-                            line_set = state.lines_by_path[path]
-                            if rem_s:
-                                line_set -= rem_s
+                            line_dict = state.lines_by_path[path]
+                            if rem_d:
+                                for ln in rem_d:
+                                    del line_dict[ln]
                             if add_l:
-                                line_set.update(add_l)
+                                line_dict.update(dict.fromkeys(add_l, 0))
                     if removed_keys:
                         state.all_keys -= removed_keys
                     if add_d:
                         state.all_keys.update(add_d)
                     state.oid_by_path = cur_oids if len(cur_oids) == len(all_paths) else {}
                     state.prev_raw = None
+                    if (
+                        len(all_paths) == 1
+                        and len(state.lines_by_path) == 1
+                        and (s_path := all_paths[0]) in blobs_by_path
+                        and len(s_blob := blobs_by_path[s_path]) >= _CHUNK_DIFF_MIN_BYTES
+                        and (s_fmt := _detect_textmap_line_format(s_blob)) is not None
+                        and (s_ord := _detect_textmap_order(s_blob, s_fmt[0] + s_fmt[1])) != 0
+                        and (
+                            s_split := _split_textmap_chunks(
+                                s_blob, s_fmt[0], s_fmt[1], _CHUNK_ANCHOR_BY_LOCALE[locale]
+                            )
+                        )
+                        is not None
+                    ):
+                        s_chunks, s_last = s_split
+                        s_cd = dict.fromkeys(s_chunks, 0)
+                        if len(s_cd) == len(s_chunks):
+                            state.chunks_by_path[s_path] = (
+                                s_fmt[0],
+                                s_fmt[1],
+                                _CHUNK_ANCHOR_BY_LOCALE[locale],
+                                s_ord,
+                                s_cd,
+                                s_last,
+                            )
+                            state.lines_by_path.clear()
                     return True, removed_keys, changed_raw
 
     missing_paths = [p for p in all_paths if p not in blobs_by_path]
@@ -515,9 +803,9 @@ def extract_textmap_delta(
             removed_keys = prev_raw.keys() - raw_dict.keys()
         else:
             removed_keys = set()
-        _seed_delta_state(state, all_paths, blobs_by_path, raw_dict, cur_oids)
+        _seed_delta_state(state, locale, all_paths, blobs_by_path, raw_dict, cur_oids)
         return True, removed_keys, changed_raw
-    _seed_delta_state(state, all_paths, blobs_by_path, raw_dict, cur_oids)
+    _seed_delta_state(state, locale, all_paths, blobs_by_path, raw_dict, cur_oids)
     return False, set(), raw_dict
 
 

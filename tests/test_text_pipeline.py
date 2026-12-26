@@ -28,12 +28,17 @@ from homodgcat.pipeline import builder as builder_mod
 from homodgcat.pipeline import checks as checks_mod
 from homodgcat.pipeline import sqlite_writer as sqlite_writer_mod
 from homodgcat.schemas.models import DOCUMENT_TABLE, LOCALIZATION_TABLE, WEAPON_TABLE
-from homodgcat.sources.git_reader import GitSnapshotReader
+from homodgcat.sources.git_reader import GitSnapshotReader, batch_tree_object_sizes
 from homodgcat.sources.timeline import load_timeline
 from homodgcat.text import excel as tx_excel
 from homodgcat.text import extractors as tx_ext
 from homodgcat.text import metadata as tx_meta
-from homodgcat.text.aggregator import SourceDeltaCache, TextAggregator
+from homodgcat.text.aggregator import (
+    ChunkMerger,
+    SourceDeltaCache,
+    TextAggregator,
+    finalize_from_chunk,
+)
 from homodgcat.text.changelog import build_changelogs
 from homodgcat.text.models import TextBootData, TextPipelineResult
 from homodgcat.text.pipeline import run_text_pipeline
@@ -1826,3 +1831,365 @@ def test_run_text_pipeline_beta_doc_ids_and_preloaded_boot_parity(tmp_path: Path
             )
         assert msgspec.msgpack.encode(serial_pre) == msgspec.msgpack.encode(serial)
         assert msgspec.msgpack.encode(parallel_pre) == msgspec.msgpack.encode(serial)
+
+
+def test_chunk_merger_and_finalize_from_chunk_match_aggregator() -> None:
+    vers = [parse_version(lbl) for lbl in ("7.0", "7.1", "7.2", "7.3", "7.3.50")]
+    tm_snaps: list[dict[str, str]] = [
+        {"1": "风起", "2": "重复文案", "3": "风起"},
+        {"1": "风起", "2": "变更文案", "4": "带注音"},
+        {},
+        {"1": "风起", "2": "变更文案", "4": "带注音", "5": "新增"},
+        {"1": "风起", "2": "测服文案", "5": "新增"},
+    ]
+    sub_snaps: list[dict[str, str]] = [
+        {"s1": "字幕一"},
+        {"s1": "字幕一"},
+        {},
+        {"s1": "字幕二"},
+        {"s1": "字幕二"},
+    ]
+
+    def _norm_with_ruby(changed: _StrMap) -> tuple[list[tuple[str, str]], dict[str, str]]:
+        items = [(k, changed[k]) for k in sorted(changed) if changed[k]]
+        rubies = {k: '[{"text":"注"}]' for k, v in items if v == "带注音"}
+        return items, rubies
+
+    capture_codes = {vers[1].code, vers[3].code, vers[4].code}
+    direct = TextAggregator(capture_version_codes=capture_codes, locales=("CHS",))
+    prev_cache: SourceDeltaCache | None = None
+    for i, ver in enumerate(vers):
+        prev_cache = direct.add_locale_snapshot_with_raw_textmap(
+            version=ver,
+            seq_idx=i,
+            bit_idx=i,
+            locale="CHS",
+            raw_textmap=tm_snaps[i],
+            prev_textmap_cache=prev_cache,
+            normalize_textmap=_norm_with_ruby,
+            raw_subtitle=sub_snaps[i],
+        )
+    direct_res = direct.finalize(doc_id_offset=10)
+
+    chunks = []
+    for start, end in ((0, 2), (2, 3), (3, 5)):
+        part = TextAggregator(locales=("CHS",))
+        for i in range(start, end):
+            part.add_locale_snapshot_with_raw_textmap(
+                version=vers[i],
+                seq_idx=i,
+                bit_idx=i,
+                locale="CHS",
+                raw_textmap=tm_snaps[i],
+                prev_textmap_cache=None,
+                normalize_textmap=_norm_with_ruby,
+                raw_subtitle=sub_snaps[i],
+            )
+        chunks.append(part.export_chunk("CHS"))
+
+    merger = ChunkMerger(locale="CHS", capture_version_codes=capture_codes)
+    for chunk in chunks:
+        merger.merge_chunk(chunk)
+    assert merger.distinct_count == len(direct_res.distinct_texts)
+    assert [v.code for v in merger.version_presence()] == [v.code for v in vers]
+    merged_res = merger.finalize(doc_id_offset=10)
+    assert msgspec.msgpack.encode(merged_res) == msgspec.msgpack.encode(direct_res)
+
+    merger2 = ChunkMerger(locale="CHS")
+    for chunk in chunks:
+        merger2.merge_chunk(chunk)
+    exported = merger2.export_chunk()
+    finalized = finalize_from_chunk(
+        exported,
+        merged_versions=exported.versions,
+        doc_id_offset=10,
+        capture_version_codes=capture_codes,
+    )
+    assert msgspec.msgpack.encode(finalized) == msgspec.msgpack.encode(direct_res)
+
+    bad_merger = ChunkMerger(locale="CHS")
+    bad_merger.merge_chunk(chunks[2])
+    with pytest.raises(ValueError, match="strictly increasing"):
+        bad_merger.merge_chunk(chunks[0])
+
+
+def test_extract_excel_dual_snapshot_data_and_top_level_byte_spans() -> None:
+    same_no_delta = [
+        {"id": 1, "titleTextMapHash": 100001},
+        {"id": 2, "titleTextMapHash": 100002},
+    ]
+    same_with_delta = [
+        {"id": 1, "titleTextMapHash": 100001},
+        {"id": 2, "titleTextMapHash": 200002},
+    ]
+    rel_only = [{"id": 10, "nameTextMapHash": 100001}]
+    beta_only = {"k1": {"id": 20, "nameTextMapHash": 200002}, "k2": {"id": 21}}
+    rel_reader = fx.MemoryReader(
+        {
+            "ExcelBinOutput/SameNoDeltaExcelConfigData.json": same_no_delta,
+            "ExcelBinOutput/SameDeltaHitExcelConfigData.json": same_with_delta,
+            "ExcelBinOutput/RelOnlyExcelConfigData.json": rel_only,
+        }
+    )
+    beta_reader = fx.MemoryReader(
+        {
+            "ExcelBinOutput/SameNoDeltaExcelConfigData.json": same_no_delta,
+            "ExcelBinOutput/SameDeltaHitExcelConfigData.json": same_with_delta,
+            "ExcelBinOutput/BetaOnlyExcelConfigData.json": beta_only,
+        }
+    )
+    rel_vh = {100001, 100002}
+    beta_vh = {100001, 100002, 200002}
+    items = [
+        (2, "ExcelBinOutput/SameNoDeltaExcelConfigData.json", "SameNoDeltaExcelConfigData"),
+        (2, "ExcelBinOutput/SameDeltaHitExcelConfigData.json", "SameDeltaHitExcelConfigData"),
+        (0, "ExcelBinOutput/RelOnlyExcelConfigData.json", "RelOnlyExcelConfigData"),
+        (1, "ExcelBinOutput/BetaOnlyExcelConfigData.json", "BetaOnlyExcelConfigData"),
+    ]
+    got_rel, got_beta = tx_excel.extract_excel_dual_snapshot_data(
+        rel_reader,
+        beta_reader,
+        rel_valid_hashes=rel_vh,
+        beta_valid_hashes=beta_vh,
+        items=items,
+    )
+    exp_rel = tx_excel.extract_excel_snapshot_data(rel_reader, (), valid_text_hashes=rel_vh)
+    exp_beta = tx_excel.extract_excel_snapshot_data(beta_reader, (), valid_text_hashes=beta_vh)
+    assert msgspec.msgpack.encode(dict(sorted(got_rel.items()))) == msgspec.msgpack.encode(
+        dict(sorted(exp_rel.items()))
+    )
+    assert msgspec.msgpack.encode(dict(sorted(got_beta.items()))) == msgspec.msgpack.encode(
+        dict(sorted(exp_beta.items()))
+    )
+    assert "200002" not in got_rel["SameDeltaHitExcelConfigData"].ref_positions
+    assert "200002" in got_beta["SameDeltaHitExcelConfigData"].ref_positions
+
+    canon_list = msgspec.json.format(msgspec.json.encode(same_with_delta), indent=2) + b"\n"
+    spans_list = excel_loc.find_top_level_record_byte_spans(canon_list, is_dict_of_dicts=False)
+    assert len(spans_list) == 2
+    assert (
+        msgspec.json.decode(canon_list[spans_list[0][0] : spans_list[0][1]].rstrip(b","))
+        == same_with_delta[0]
+    )
+    assert (
+        msgspec.json.decode(canon_list[spans_list[1][0] : spans_list[1][1]].rstrip(b","))
+        == same_with_delta[1]
+    )
+
+    canon_dict = msgspec.json.format(msgspec.json.encode(beta_only), indent=2) + b"\n"
+    spans_dict = excel_loc.find_top_level_record_byte_spans(canon_dict, is_dict_of_dicts=True)
+    assert len(spans_dict) == 2
+    assert b'"k1"' in canon_dict[spans_dict[0][0] : spans_dict[0][1]]
+    assert b'"k2"' in canon_dict[spans_dict[1][0] : spans_dict[1][1]]
+
+
+def test_extract_textmap_delta_chunked_large_sorted_and_transitions() -> None:
+    def _dump_lines(entries: Sequence[tuple[str, str]]) -> bytes:
+        body = ",\n".join(f'  "{k}": "{v}"' for k, v in entries)
+        return f"{{\n{body}\n}}\n".encode()
+
+    chs_pad = "蒙德城的风吹过翠绿的草原与高塔" * 6
+    en_pad = "The wind of Mondstadt blows across emerald meadows and towers " * 4
+    chs_base = [(f"{100000 + i}", f"{chs_pad}{i}。") for i in range(13_500)]
+    chs_mod = [
+        (k, (f"{chs_pad}改{k}。" if idx in (5, 7000, 13499) else v))
+        for idx, (k, v) in enumerate(chs_base)
+        if idx != 4000
+    ]
+    chs_mod.append(("999999", f"{chs_pad}新增。"))
+    chs_mod.sort(key=lambda pair: pair[0])
+    chs_unsorted = list(reversed(chs_mod[:200])) + chs_mod[200:]
+    chs_med = [("888888", "中文本条目。")]
+
+    en_base = [(f"{100000 + i}", f"{en_pad}{i}.") for i in range(15_000)]
+    en_mod = [
+        (k, (f"{en_pad}mod {k}." if idx in (10, 8000, 14999) else v))
+        for idx, (k, v) in enumerate(en_base)
+        if idx != 5000
+    ]
+    en_mod.append(("999999", f"{en_pad}added."))
+    en_mod.sort(key=lambda pair: pair[0])
+
+    chs_readers = [
+        fx.MemoryReader({"TextMap/TextMapCHS.json": _dump_lines(chs_base)}),
+        fx.MemoryReader({"TextMap/TextMapCHS.json": _dump_lines(chs_mod)}),
+        fx.MemoryReader({"TextMap/TextMapCHS.json": _dump_lines(chs_unsorted)}),
+        fx.MemoryReader(
+            {
+                "TextMap/TextMapCHS.json": _dump_lines(chs_mod),
+                "TextMap/TextMap_MediumCHS.json": _dump_lines(chs_med),
+            }
+        ),
+    ]
+    en_readers = [
+        fx.MemoryReader({"TextMap/TextMapEN.json": _dump_lines(en_base)}),
+        fx.MemoryReader({"TextMap/TextMapEN.json": _dump_lines(en_mod)}),
+    ]
+    for loc, readers in (("CHS", chs_readers), ("EN", en_readers)):
+        state = tx_ext.TextMapDeltaState()
+        reconstructed: dict[str, str] = {}
+        for idx, rdr in enumerate(readers):
+            label = f"5.{idx}"
+            expected = tx_ext.extract_textmap(rdr, loc, version_label=label)
+            is_delta, removed, changed = tx_ext.extract_textmap_delta(
+                rdr, loc, version_label=label, state=state
+            )
+            if not is_delta:
+                reconstructed = dict(changed)
+            else:
+                for key in removed:
+                    reconstructed.pop(key, None)
+                reconstructed.update(changed)
+            assert reconstructed == expected, f"chunked delta mismatch at {loc} {label}"
+
+
+def test_build_changelogs_locale_subset_matches_full() -> None:
+    v71, v72, v7250 = encode_version("7.1"), encode_version("7.2"), encode_version("7.2.50")
+    captured: dict[int, dict[tuple[Locale, TextSource], dict[str, int]]] = {
+        v71: {("CHS", "TextMap"): {"1": 1}, ("EN", "TextMap"): {"1": 3}},
+        v72: {("CHS", "TextMap"): {"1": 2, "2": 2}, ("EN", "TextMap"): {"1": 4, "2": 4}},
+        v7250: {("CHS", "TextMap"): {"1": 1, "2": 2}, ("EN", "TextMap"): {"1": 3, "2": 4}},
+    }
+    texts = {1: "旧中文", 2: "新中文", 3: "Old EN", 4: "New EN"}
+    full = build_changelogs(
+        captured_snapshots=captured,
+        latest_rel_code=v72,
+        previous_rel_code=v71,
+        latest_beta_code=v7250,
+        previous_beta_base_code=v72,
+        distinct_text_by_doc_id=texts,
+    )
+    chs_only = build_changelogs(
+        captured_snapshots=captured,
+        latest_rel_code=v72,
+        previous_rel_code=v71,
+        latest_beta_code=v7250,
+        previous_beta_base_code=v72,
+        distinct_text_by_doc_id=texts,
+        locales=("CHS",),
+    )
+    en_only = build_changelogs(
+        captured_snapshots=captured,
+        latest_rel_code=v72,
+        previous_rel_code=v71,
+        latest_beta_code=v7250,
+        previous_beta_base_code=v72,
+        distinct_text_by_doc_id=texts,
+        locales=("EN",),
+    )
+    combined = [
+        *[e for e in chs_only if e.channel == "REL"],
+        *[e for e in en_only if e.channel == "REL"],
+        *[e for e in chs_only if e.channel == "BETA"],
+        *[e for e in en_only if e.channel == "BETA"],
+    ]
+    assert combined == full
+
+
+def test_batch_tree_object_sizes_and_wide_parallel_text_pipeline_parity(tmp_path: Path) -> None:
+    rel_versions = [
+        "5.0",
+        "5.1",
+        "5.2",
+        "5.3",
+        "5.4",
+        "5.5",
+        "5.6",
+        "5.7",
+        "5.8",
+        "6.0",
+        "6.1",
+        "6.2",
+    ]
+    beta_versions = ["6.2.50", "6.2.51"]
+    shared_excel = [{"id": 1, "titleTextMapHash": 1001}]
+    beta_hit_excel = [{"id": 1, "titleTextMapHash": 1001}, {"id": 2, "titleTextMapHash": 2002}]
+    rel_commits_in: list[tuple[str, dict[str, bytes]]] = []
+    for idx, ver in enumerate(rel_versions):
+        chs = {"1001": f"基础文案{idx // 3}", str(1100 + idx): f"版本{ver}文案"}
+        en = {"1001": f"Base text {idx // 3}", str(1100 + idx): f"Version {ver} text"}
+        files: dict[str, bytes] = {
+            "TextMap/TextMapCHS.json": msgspec.json.encode(chs),
+            "TextMap/TextMapEN.json": msgspec.json.encode(en),
+            "ExcelBinOutput/ManualTextMapConfigData.json": b"[]",
+            "ExcelBinOutput/LocalizationExcelConfigData.json": b"[]",
+            "ExcelBinOutput/DocumentExcelConfigData.json": b"[]",
+            "ExcelBinOutput/WeaponExcelConfigData.json": b"[]",
+            "ExcelBinOutput/SharedStaticExcelConfigData.json": msgspec.json.encode(shared_excel),
+            "ExcelBinOutput/SharedDeltaHitExcelConfigData.json": msgspec.json.encode(
+                beta_hit_excel
+            ),
+            "ExcelBinOutput/ChangingExcelConfigData.json": msgspec.json.encode(
+                [{"id": 1, "titleTextMapHash": 1100 + idx}]
+            ),
+        }
+        if idx >= 8:
+            files["TextMap/TextMap_MediumCHS.json"] = msgspec.json.encode(
+                {str(1500 + idx): f"中词条{ver}"}
+            )
+            files["TextMap/TextMap_MediumEN.json"] = msgspec.json.encode(
+                {str(1500 + idx): f"Medium {ver}"}
+            )
+        rel_commits_in.append((ver, files))
+
+    beta_commits_in: list[tuple[str, dict[str, bytes]]] = []
+    for b_idx, ver in enumerate(beta_versions):
+        chs = {"1001": "基础文案3", "1111": "版本6.2文案", "2002": f"测服新增{b_idx}"}
+        en = {"1001": "Base text 3", "1111": "Version 6.2 text", "2002": f"Beta add {b_idx}"}
+        files = {
+            "TextMap/TextMapCHS.json": msgspec.json.encode(chs),
+            "TextMap/TextMapEN.json": msgspec.json.encode(en),
+            "TextMap/TextMap_MediumCHS.json": msgspec.json.encode({"1511": "中词条6.2"}),
+            "TextMap/TextMap_MediumEN.json": msgspec.json.encode({"1511": "Medium 6.2"}),
+            "ExcelBinOutput/ManualTextMapConfigData.json": b"[]",
+            "ExcelBinOutput/LocalizationExcelConfigData.json": b"[]",
+            "ExcelBinOutput/DocumentExcelConfigData.json": b"[]",
+            "ExcelBinOutput/WeaponExcelConfigData.json": b"[]",
+            "ExcelBinOutput/SharedStaticExcelConfigData.json": msgspec.json.encode(shared_excel),
+            "ExcelBinOutput/SharedDeltaHitExcelConfigData.json": msgspec.json.encode(
+                beta_hit_excel
+            ),
+            "ExcelBinOutput/ChangingExcelConfigData.json": msgspec.json.encode(
+                [{"id": 1, "titleTextMapHash": 2002}]
+            ),
+        }
+        beta_commits_in.append((ver, files))
+
+    rel_repo, beta_repo = tmp_path / "rel_wide", tmp_path / "beta_wide"
+    rel_shas = fx.make_git_repo(rel_repo, rel_commits_in)
+    beta_shas = fx.make_git_repo(beta_repo, beta_commits_in)
+
+    tree_sizes = batch_tree_object_sizes(rel_repo, rel_shas, "TextMap")
+    assert len(tree_sizes) == len(rel_shas)
+    assert all(sz > 0 for sz in tree_sizes)
+    assert tree_sizes[8] > tree_sizes[7]
+    assert batch_tree_object_sizes(rel_repo, rel_shas[:2], "NoSuchTree") == [0, 0]
+
+    reg = fx.write_json(
+        tmp_path / "registry.json",
+        {
+            "rel-current": {
+                "kind": "git",
+                "channel": "REL",
+                "commits": dict(zip(rel_versions, rel_shas, strict=True)),
+            },
+            "beta-primary": {
+                "kind": "git",
+                "channel": "BETA",
+                "commits": dict(zip(beta_versions, beta_shas, strict=True)),
+            },
+        },
+    )
+    src = fx.write_json(
+        tmp_path / "sources.json",
+        {"rel-current": str(rel_repo), "beta-primary": str(beta_repo)},
+    )
+    schemas = {
+        "6.2": fx.canonical_field_mapping("6.2", include_dialogue=False),
+        "6.2.5x": fx.canonical_field_mapping("6.2.5x", include_dialogue=False),
+    }
+    subs = fx.default_substitutions()
+    with load_timeline(src, registry_path=reg) as timeline:
+        serial = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=1)
+        parallel = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=10)
+    assert msgspec.msgpack.encode(parallel) == msgspec.msgpack.encode(serial)

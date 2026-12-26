@@ -118,6 +118,7 @@ def build_changelogs(
     latest_beta_code: int | None,
     previous_beta_base_code: int | None,
     distinct_text_by_doc_id: Mapping[int, str] | None = None,
+    locales: tuple[Locale, ...] = LOCALES,
 ) -> list[ChangelogEntryRow]:
     entries: list[ChangelogEntryRow] = []
     for channel, base_code, target_code in zip(
@@ -132,13 +133,16 @@ def build_changelogs(
             and base_code in captured_snapshots
             and (target_snapshot := captured_snapshots.get(target_code)) is not None
         ):
-            base_snapshot = _effective_base_snapshot(captured_snapshots, channel, base_code)
+            base_snapshot = _effective_base_snapshot(
+                captured_snapshots, channel, base_code, locales=locales
+            )
             entries.extend(
                 build_channel_changelog(
                     channel=channel,
                     base_snapshot=base_snapshot,
                     target_snapshot=target_snapshot,
                     distinct_text_by_doc_id=distinct_text_by_doc_id,
+                    locales=locales,
                 )
             )
     return entries

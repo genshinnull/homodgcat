@@ -24,6 +24,24 @@ def run_git_text(
     )
 
 
+def batch_tree_object_sizes(
+    repo_path: Path, commit_shas: Sequence[str], tree_name: str
+) -> list[int]:
+    if not commit_shas:
+        return []
+    proc = run_git_text(
+        repo_path,
+        ("cat-file", "--batch-check=%(objectsize)"),
+        input_text="".join(f"{sha}:{tree_name}\n" for sha in commit_shas),
+    )
+    if proc.returncode != 0:
+        return [0] * len(commit_shas)
+    lines = proc.stdout.splitlines()
+    if len(lines) != len(commit_shas):
+        return [0] * len(commit_shas)
+    return [int(line) if line.isdigit() else 0 for line in lines]
+
+
 class GitRepoSession(CloseableMixin):
     def __init__(self, repo_path: str | Path) -> None:
         self.repo_path = Path(repo_path)

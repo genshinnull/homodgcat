@@ -288,48 +288,89 @@ def _finalize_from_chunk(
     has_rubies = bool(chunk.distinct_rubies)
     ruby_get = chunk.distinct_rubies.get
     distinct_cls, record_cls = bundle_models.DistinctTextRow, bundle_models.TextRecordRow
-    flag_cache: list[dict[int, tuple[bool, bool, bool]]] = [{}, {}, {}]
+    flag_cache: list[dict[int, tuple[TextSource, bool, bool, bool]]] = [{}, {}, {}]
     distinct_rows: list[bundle_models.DistinctTextRow] = []
     record_rows: list[bundle_models.TextRecordRow] = []
     append_distinct, append_record = distinct_rows.append, record_rows.append
     if is_single_locale and distinct_locales is None:
         tm_flag_cache = flag_cache[0]
         tm_flag_get = tm_flag_cache.get
-        for idx, (src_code, text, first_seen_code, mask) in enumerate(
-            zip(
+        tm_rel_bit = latest_rel_bits[0]
+        tm_beta_bit = latest_beta_bits[0]
+        if not has_rubies:
+            for doc_id, src_code, text, first_seen_code, mask in zip(
+                itertools.count(doc_id_offset + 1),
                 chunk.distinct_sources,
                 chunk.distinct_texts,
                 chunk.distinct_first_seen_codes,
                 chunk.distinct_version_masks,
-                strict=True,
-            )
-        ):
-            if src_code == 0:
-                if (flags := tm_flag_get(mask)) is None:
-                    flags = tm_flag_cache[mask] = (
-                        bool(mask & latest_rel_bits[0]),
-                        bool(mask & latest_beta_bits[0]),
+                strict=False,
+            ):
+                if src_code == 0:
+                    if (flags := tm_flag_get(mask)) is None:
+                        flags = tm_flag_cache[mask] = (
+                            "TextMap",
+                            bool(mask & tm_rel_bit),
+                            bool(mask & tm_beta_bit),
+                            bool(mask & rel_all_mask),
+                        )
+                elif (flags := flag_cache[src_code].get(mask)) is None:
+                    flags = flag_cache[src_code][mask] = (
+                        code_to_source[src_code],
+                        bool(mask & latest_rel_bits[src_code]),
+                        bool(mask & latest_beta_bits[src_code]),
                         bool(mask & rel_all_mask),
                     )
-            elif (flags := flag_cache[src_code].get(mask)) is None:
-                flags = flag_cache[src_code][mask] = (
-                    bool(mask & latest_rel_bits[src_code]),
-                    bool(mask & latest_beta_bits[src_code]),
-                    bool(mask & rel_all_mask),
+                append_distinct(
+                    distinct_cls(
+                        doc_id=doc_id,
+                        locale=single_locale,
+                        text_source=flags[0],
+                        text=text,
+                        ruby_json="",
+                        value_first_seen_code=first_seen_code,
+                        in_latest_rel=flags[1],
+                        in_latest_beta=flags[2],
+                        has_rel=flags[3],
+                    )
                 )
-            append_distinct(
-                distinct_cls(
-                    doc_id=doc_id_offset + idx + 1,
-                    locale=single_locale,
-                    text_source=code_to_source[src_code],
-                    text=text,
-                    ruby_json=ruby_get(idx, "") if has_rubies else "",
-                    value_first_seen_code=first_seen_code,
-                    in_latest_rel=flags[0],
-                    in_latest_beta=flags[1],
-                    has_rel=flags[2],
+        else:
+            for idx, src_code, text, first_seen_code, mask in zip(
+                itertools.count(),
+                chunk.distinct_sources,
+                chunk.distinct_texts,
+                chunk.distinct_first_seen_codes,
+                chunk.distinct_version_masks,
+                strict=False,
+            ):
+                if src_code == 0:
+                    if (flags := tm_flag_get(mask)) is None:
+                        flags = tm_flag_cache[mask] = (
+                            "TextMap",
+                            bool(mask & tm_rel_bit),
+                            bool(mask & tm_beta_bit),
+                            bool(mask & rel_all_mask),
+                        )
+                elif (flags := flag_cache[src_code].get(mask)) is None:
+                    flags = flag_cache[src_code][mask] = (
+                        code_to_source[src_code],
+                        bool(mask & latest_rel_bits[src_code]),
+                        bool(mask & latest_beta_bits[src_code]),
+                        bool(mask & rel_all_mask),
+                    )
+                append_distinct(
+                    distinct_cls(
+                        doc_id=doc_id_offset + idx + 1,
+                        locale=single_locale,
+                        text_source=flags[0],
+                        text=text,
+                        ruby_json=ruby_get(idx, ""),
+                        value_first_seen_code=first_seen_code,
+                        in_latest_rel=flags[1],
+                        in_latest_beta=flags[2],
+                        has_rel=flags[3],
+                    )
                 )
-            )
     else:
         distinct_locale_iter: Iterable[Locale] = (
             distinct_locales if distinct_locales is not None else itertools.repeat(single_locale)
@@ -346,6 +387,7 @@ def _finalize_from_chunk(
         ):
             if (flags := flag_cache[src_code].get(mask)) is None:
                 flags = flag_cache[src_code][mask] = (
+                    code_to_source[src_code],
                     bool(mask & latest_rel_bits[src_code]),
                     bool(mask & latest_beta_bits[src_code]),
                     bool(mask & rel_all_mask),
@@ -354,13 +396,13 @@ def _finalize_from_chunk(
                 distinct_cls(
                     doc_id=doc_id_offset + idx + 1,
                     locale=distinct_locale,
-                    text_source=code_to_source[src_code],
+                    text_source=flags[0],
                     text=text,
                     ruby_json=ruby_get(idx, "") if has_rubies else "",
                     value_first_seen_code=first_seen_code,
-                    in_latest_rel=flags[0],
-                    in_latest_beta=flags[1],
-                    has_rel=flags[2],
+                    in_latest_rel=flags[1],
+                    in_latest_beta=flags[2],
+                    has_rel=flags[3],
                 )
             )
 
@@ -385,14 +427,26 @@ def _finalize_from_chunk(
     skip_textmap_capture = pre_textmaps is not None
     rel_span_cache: list[dict[int, str]] = [{}, {}, {}]
     all_span_cache: list[dict[int, str]] = [{}, {}, {}]
-    meta_cache: list[dict[int, tuple[str, str, bool, bool, bool]]] = [{}, {}, {}]
     latest_rel_subtitles: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
     latest_beta_subtitles: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
     if is_single_locale and record_locales is None:
-        tm_meta_cache = meta_cache[0]
+        single_meta_cache: list[
+            dict[
+                int,
+                tuple[TextSource, str, str, bool, bool, bool, bool, tuple[dict[str, int], ...]],
+            ]
+        ] = [{}, {}, {}]
+        tm_meta_cache = single_meta_cache[0]
         tm_meta_get = tm_meta_cache.get
+        tm_rel_bit = latest_rel_bits[0]
+        tm_beta_bit = latest_beta_bits[0]
         rel_sub_bucket = latest_rel_subtitles[single_locale]
         beta_sub_bucket = latest_beta_subtitles[single_locale]
+        has_fast_four = fast_four_textmaps is not None
+        if fast_four_textmaps is not None:
+            ft0, ft1, ft2, ft3 = fast_four_textmaps
+        else:
+            ft0 = ft1 = ft2 = ft3 = {}
         for src_code, doc_id, text_key, first_seen_code, mask in zip(
             chunk.record_sources,
             chunk.record_doc_ids,
@@ -403,15 +457,32 @@ def _finalize_from_chunk(
         ):
             if src_code == 0:
                 if (meta := tm_meta_get(mask)) is None:
+                    matched = 0 if skip_textmap_capture else (mask & capture_union)
+                    cap_fast = has_fast_four and matched == capture_union
+                    cap_targets = (
+                        ()
+                        if (not matched or cap_fast)
+                        else tuple(buckets[0] for bit, buckets in capture_buckets if matched & bit)
+                    )
                     meta = tm_meta_cache[mask] = (
+                        "TextMap",
                         _format_mask(mask & rel_all_mask, rel_presence[0], rel_span_cache[0]),
                         _format_mask(mask, all_presence[0], all_span_cache[0]),
-                        bool(mask & latest_rel_bits[0]),
-                        bool(mask & latest_beta_bits[0]),
+                        bool(mask & tm_rel_bit),
+                        bool(mask & tm_beta_bit),
                         bool(mask & rel_all_mask),
+                        cap_fast,
+                        cap_targets,
                     )
-            elif (meta := meta_cache[src_code].get(mask)) is None:
-                meta = meta_cache[src_code][mask] = (
+            elif (meta := single_meta_cache[src_code].get(mask)) is None:
+                matched = mask & capture_union
+                cap_targets = (
+                    tuple(buckets[src_code] for bit, buckets in capture_buckets if matched & bit)
+                    if matched
+                    else ()
+                )
+                meta = single_meta_cache[src_code][mask] = (
+                    code_to_source[src_code],
                     _format_mask(
                         mask & rel_all_mask, rel_presence[src_code], rel_span_cache[src_code]
                     ),
@@ -419,39 +490,37 @@ def _finalize_from_chunk(
                     bool(mask & latest_rel_bits[src_code]),
                     bool(mask & latest_beta_bits[src_code]),
                     bool(mask & rel_all_mask),
+                    False,
+                    cap_targets,
                 )
-            global_doc_id = doc_id + doc_id_offset
+            src_str, sr, sa, in_rel, in_beta, has_rel, cap_fast, cap_targets = meta
+            global_doc_id = doc_id + doc_id_offset if doc_id_offset else doc_id
             append_record(
                 record_cls(
                     doc_id=global_doc_id,
                     locale=single_locale,
-                    text_source=code_to_source[src_code],
+                    text_source=src_str,
                     text_key=text_key,
                     pair_first_seen_code=first_seen_code,
-                    spans_rel=meta[0],
-                    spans_all=meta[1],
-                    in_latest_rel=meta[2],
-                    in_latest_beta=meta[3],
-                    has_rel=meta[4],
+                    spans_rel=sr,
+                    spans_all=sa,
+                    in_latest_rel=in_rel,
+                    in_latest_beta=in_beta,
+                    has_rel=has_rel,
                 )
             )
             if src_code == 2:
-                if meta[2]:
+                if in_rel:
                     rel_sub_bucket[text_key] = global_doc_id
-                if meta[3]:
+                if in_beta:
                     beta_sub_bucket[text_key] = global_doc_id
-            if (not skip_textmap_capture or src_code) and (matched := (mask & capture_union)):
-                if fast_four_textmaps is not None and src_code == 0 and matched == capture_union:
-                    fast_four_textmaps[0][text_key] = fast_four_textmaps[1][
-                        text_key
-                    ] = fast_four_textmaps[2][text_key] = fast_four_textmaps[3][text_key] = (
-                        global_doc_id
-                    )
-                else:
-                    for bit, buckets in capture_buckets:
-                        if matched & bit:
-                            buckets[src_code][text_key] = global_doc_id
+            if cap_fast:
+                ft0[text_key] = ft1[text_key] = ft2[text_key] = ft3[text_key] = global_doc_id
+            elif cap_targets:
+                for bucket in cap_targets:
+                    bucket[text_key] = global_doc_id
     else:
+        meta_cache: list[dict[int, tuple[str, str, bool, bool, bool]]] = [{}, {}, {}]
         record_locale_iter: Iterable[Locale] = (
             record_locales if record_locales is not None else itertools.repeat(single_locale)
         )
@@ -599,11 +668,13 @@ class TextAggregator:
             return
         if state.active:
             prefix_or = state.prefix_or
-            end_prefix = prefix_or[-1]
-            for distinct_state, record_state, start_pos in state.active.values():
-                if span := (end_prefix ^ prefix_or[start_pos]):
-                    distinct_state.presence_mask |= span
-                    record_state.presence_mask |= span
+            if len(prefix_or) > 2:
+                end_prefix = prefix_or[-1]
+                spans = [end_prefix ^ prefix for prefix in prefix_or]
+                for distinct_state, record_state, start_pos in state.active.values():
+                    if span := spans[start_pos]:
+                        distinct_state.presence_mask |= span
+                        record_state.presence_mask |= span
             state.active.clear()
         state.prev_raw, state.prefix_or = {}, [0]
 
@@ -679,48 +750,106 @@ class TextAggregator:
             _RecordState,
             len(distinct_ordered) + 1,
         )
-        _type = type
         snap_docs: dict[str, int] | None = {} if should_capture else None
-        if not has_rubies and snap_docs is None and active_out is not None:
-            for text_key, text in items:
-                if not text:
-                    continue
-                if (distinct_state := plain_get(text)) is None:
-                    doc_id = next_doc_id
-                    next_doc_id += 1
-                    distinct_state = distinct_cls(doc_id, locale, src_code, text, "", code, bit)
-                    plain_index[text] = distinct_state
-                    append_distinct(distinct_state)
-                    record_state = record_cls(doc_id, locale, src_code, text_key, code, bit)
-                    append_slot(record_state)
-                    append_record(record_state)
-                else:
-                    distinct_state.presence_mask |= bit
-                    doc_id = distinct_state.doc_id
-                    slot = records_by_doc[doc_id]
-                    if slot is None:
-                        record_state = records_by_doc[doc_id] = record_cls(
-                            doc_id, locale, src_code, text_key, code, bit
-                        )
+        if snap_docs is None and active_out is not None:
+            if not has_rubies:
+                for text_key, text in items:
+                    if not text:
+                        continue
+                    if (distinct_state := plain_get(text)) is None:
+                        doc_id = next_doc_id
+                        next_doc_id += 1
+                        distinct_state = distinct_cls(doc_id, locale, src_code, text, "", code, bit)
+                        plain_index[text] = distinct_state
+                        append_distinct(distinct_state)
+                        record_state = record_cls(doc_id, locale, src_code, text_key, code, bit)
+                        append_slot(record_state)
                         append_record(record_state)
-                    elif _type(slot) is record_cls:
-                        assert isinstance(slot, _RecordState)
-                        if slot.text_key == text_key:
-                            record_state = slot
-                            record_state.presence_mask |= bit
-                        else:
-                            record_state = record_cls(doc_id, locale, src_code, text_key, code, bit)
-                            records_by_doc[doc_id] = {slot.text_key: slot, text_key: record_state}
-                            append_record(record_state)
                     else:
-                        assert isinstance(slot, dict)
-                        if (record_state := slot.get(text_key)) is None:
+                        distinct_state.presence_mask |= bit
+                        doc_id = distinct_state.doc_id
+                        slot = records_by_doc[doc_id]
+                        if isinstance(slot, record_cls):
+                            if slot.text_key == text_key:
+                                record_state = slot
+                                record_state.presence_mask |= bit
+                            else:
+                                record_state = record_cls(
+                                    doc_id, locale, src_code, text_key, code, bit
+                                )
+                                records_by_doc[doc_id] = {
+                                    slot.text_key: slot,
+                                    text_key: record_state,
+                                }
+                                append_record(record_state)
+                        elif slot is None:
+                            record_state = records_by_doc[doc_id] = record_cls(
+                                doc_id, locale, src_code, text_key, code, bit
+                            )
+                            append_record(record_state)
+                        elif (record_state := slot.get(text_key)) is None:
                             record_state = slot[text_key] = record_cls(
                                 doc_id, locale, src_code, text_key, code, bit
                             )
                             append_record(record_state)
                         else:
                             record_state.presence_mask |= bit
+                    active_out[text_key] = (distinct_state, record_state, start_pos)
+                return None
+            for text_key, text in items:
+                if not text:
+                    continue
+                if (ruby_json := rubies_get(text_key)) is None:
+                    distinct_state = plain_get(text)
+                    if distinct_state is None:
+                        doc_id = next_doc_id
+                        next_doc_id += 1
+                        distinct_state = distinct_cls(doc_id, locale, src_code, text, "", code, bit)
+                        plain_index[text] = distinct_state
+                        append_distinct(distinct_state)
+                        record_state = record_cls(doc_id, locale, src_code, text_key, code, bit)
+                        append_slot(record_state)
+                        append_record(record_state)
+                        active_out[text_key] = (distinct_state, record_state, start_pos)
+                        continue
+                else:
+                    distinct_state = ruby_get((text, ruby_json))
+                    if distinct_state is None:
+                        doc_id = next_doc_id
+                        next_doc_id += 1
+                        distinct_state = distinct_cls(
+                            doc_id, locale, src_code, text, ruby_json, code, bit
+                        )
+                        ruby_index[(text, ruby_json)] = distinct_state
+                        append_distinct(distinct_state)
+                        record_state = record_cls(doc_id, locale, src_code, text_key, code, bit)
+                        append_slot(record_state)
+                        append_record(record_state)
+                        active_out[text_key] = (distinct_state, record_state, start_pos)
+                        continue
+                distinct_state.presence_mask |= bit
+                doc_id = distinct_state.doc_id
+                slot = records_by_doc[doc_id]
+                if isinstance(slot, record_cls):
+                    if slot.text_key == text_key:
+                        record_state = slot
+                        record_state.presence_mask |= bit
+                    else:
+                        record_state = record_cls(doc_id, locale, src_code, text_key, code, bit)
+                        records_by_doc[doc_id] = {slot.text_key: slot, text_key: record_state}
+                        append_record(record_state)
+                elif slot is None:
+                    record_state = records_by_doc[doc_id] = record_cls(
+                        doc_id, locale, src_code, text_key, code, bit
+                    )
+                    append_record(record_state)
+                elif (record_state := slot.get(text_key)) is None:
+                    record_state = slot[text_key] = record_cls(
+                        doc_id, locale, src_code, text_key, code, bit
+                    )
+                    append_record(record_state)
+                else:
+                    record_state.presence_mask |= bit
                 active_out[text_key] = (distinct_state, record_state, start_pos)
             return None
         for text_key, text in items:
@@ -745,13 +874,7 @@ class TextAggregator:
                 distinct_state.presence_mask |= bit
                 doc_id = distinct_state.doc_id
                 slot = records_by_doc[doc_id]
-                if slot is None:
-                    record_state = records_by_doc[doc_id] = record_cls(
-                        doc_id, locale, src_code, text_key, code, bit
-                    )
-                    append_record(record_state)
-                elif _type(slot) is record_cls:
-                    assert isinstance(slot, _RecordState)
+                if isinstance(slot, record_cls):
                     if slot.text_key == text_key:
                         record_state = slot
                         record_state.presence_mask |= bit
@@ -759,15 +882,18 @@ class TextAggregator:
                         record_state = record_cls(doc_id, locale, src_code, text_key, code, bit)
                         records_by_doc[doc_id] = {slot.text_key: slot, text_key: record_state}
                         append_record(record_state)
+                elif slot is None:
+                    record_state = records_by_doc[doc_id] = record_cls(
+                        doc_id, locale, src_code, text_key, code, bit
+                    )
+                    append_record(record_state)
+                elif (record_state := slot.get(text_key)) is None:
+                    record_state = slot[text_key] = record_cls(
+                        doc_id, locale, src_code, text_key, code, bit
+                    )
+                    append_record(record_state)
                 else:
-                    assert isinstance(slot, dict)
-                    if (record_state := slot.get(text_key)) is None:
-                        record_state = slot[text_key] = record_cls(
-                            doc_id, locale, src_code, text_key, code, bit
-                        )
-                        append_record(record_state)
-                    else:
-                        record_state.presence_mask |= bit
+                    record_state.presence_mask |= bit
             if snap_docs is not None:
                 snap_docs[text_key] = doc_id
             if active_out is not None:
@@ -849,23 +975,29 @@ class TextAggregator:
         prefix_or.append(end_prefix | bit)
         next_start = len(prefix_or) - 1
         if not is_delta:
-            for entry in active.values():
-                _apply_span(entry, prefix_or, end_prefix)
-            active.clear()
-            changed = {key: value for key, value in changed_or_full_raw.items() if value}
+            if active:
+                spans = [end_prefix ^ prefix for prefix in prefix_or]
+                for distinct_state, record_state, start_pos in active.values():
+                    if span := spans[start_pos]:
+                        distinct_state.presence_mask |= span
+                        record_state.presence_mask |= span
+                active.clear()
         else:
             active_pop = active.pop
             for key in removed_keys:
-                if (entry := active_pop(key, None)) is not None:
-                    _apply_span(entry, prefix_or, end_prefix)
-            changed = {}
-            for key, value in changed_or_full_raw.items():
-                if (entry := active_pop(key, None)) is not None:
-                    _apply_span(entry, prefix_or, end_prefix)
-                if value:
-                    changed[key] = value
-        if changed:
-            items, rubies = normalizer(changed)
+                if (entry := active_pop(key, None)) is not None and (
+                    span := (end_prefix ^ prefix_or[entry[2]])
+                ):
+                    entry[0].presence_mask |= span
+                    entry[1].presence_mask |= span
+            for key in changed_or_full_raw:
+                if (entry := active_pop(key, None)) is not None and (
+                    span := (end_prefix ^ prefix_or[entry[2]])
+                ):
+                    entry[0].presence_mask |= span
+                    entry[1].presence_mask |= span
+        if changed_or_full_raw:
+            items, rubies = normalizer(changed_or_full_raw)
             if items:
                 self._ingest_items(
                     locale, "TextMap", code, bit, items, rubies, False, active, next_start
@@ -878,6 +1010,12 @@ class TextAggregator:
         if (state := self._pending.get((locale, "TextMap"))) is None:
             return {}
         return {key: entry[0].text for key, entry in state.active.items()}
+
+    def active_textmap_texts_for_keys(self, locale: Locale, keys: Iterable[str]) -> dict[str, str]:
+        if (state := self._pending.get((locale, "TextMap"))) is None:
+            return {}
+        active_get = state.active.get
+        return {key: entry[0].text for key in keys if (entry := active_get(key)) is not None}
 
     def add_locale_snapshot_with_textmap_delta(
         self,
@@ -1367,4 +1505,276 @@ class TextAggregator:
             effective_latest_beta,
             latest_rel_subtitles,
             latest_beta_subtitles,
+        )
+
+
+class ChunkMerger:
+    def __init__(self, *, locale: Locale, capture_version_codes: Iterable[int] = ()) -> None:
+        self._locale = locale
+        self._capture_codes = set(capture_version_codes)
+        self._versions: list[bundle_models.VersionRow] = []
+        self._last_code: int | None = None
+        self._distinct_sources = bytearray()
+        self._distinct_texts: list[str] = []
+        self._distinct_rubies: dict[int, str] = {}
+        self._distinct_first_seen: list[int] = []
+        self._distinct_masks: list[int] = []
+        self._record_sources = bytearray()
+        self._record_doc_ids: list[int] = []
+        self._record_keys: list[str] = []
+        self._record_first_seen: list[int] = []
+        self._record_masks: list[int] = []
+        self._plain_by_code: list[dict[str, int]] = [{}, {}, {}]
+        self._ruby_by_code: list[dict[tuple[str, str], int]] = [{}, {}, {}]
+        self._rec_by_doc: list[int | dict[str, int] | None] = [None]
+        self._version_cap: dict[int, dict[TextSource, dict[str, int]]] = {}
+
+    @property
+    def distinct_count(self) -> int:
+        return len(self._distinct_texts)
+
+    def version_presence(self) -> list[bundle_models.VersionRow]:
+        return list(self._versions)
+
+    def merge_chunk(self, chunk: ChunkAggregationData) -> None:
+        for version in chunk.versions:
+            if self._last_code is not None and version.code <= self._last_code:
+                raise ValueError(
+                    f"Chunks must be merged in strictly increasing chronological order; "
+                    f"got {version.label} ({version.code}) after {self._last_code}"
+                )
+            self._last_code = version.code
+            self._versions.append(version)
+
+        if not chunk.distinct_texts and not chunk.record_keys:
+            for ver_code, src_map in chunk.version_cap.items():
+                self._version_cap.setdefault(ver_code, {}).update(
+                    {src: dict(key_docs) for src, key_docs in src_map.items()}
+                )
+            return
+
+        plain_by_code = self._plain_by_code
+        ruby_by_code = self._ruby_by_code
+        if not self._distinct_texts and not self._record_keys:
+            d_src = self._distinct_sources = bytearray(chunk.distinct_sources)
+            d_txt = self._distinct_texts = list(chunk.distinct_texts)
+            d_rub = self._distinct_rubies = dict(chunk.distinct_rubies)
+            self._distinct_first_seen = list(chunk.distinct_first_seen_codes)
+            self._distinct_masks = list(chunk.distinct_version_masks)
+            self._record_sources = bytearray(chunk.record_sources)
+            r_did = self._record_doc_ids = list(chunk.record_doc_ids)
+            r_key = self._record_keys = list(chunk.record_keys)
+            self._record_first_seen = list(chunk.record_first_seen_codes)
+            self._record_masks = list(chunk.record_version_masks)
+            n_dt = len(d_txt)
+            if not d_rub and d_src.count(0) == n_dt:
+                plain_by_code[0] = dict(zip(d_txt, range(1, n_dt + 1), strict=True))
+            elif not d_rub:
+                tm_plain = plain_by_code[0]
+                for did, sc, tx in zip(itertools.count(1), d_src, d_txt, strict=False):
+                    (tm_plain if sc == 0 else plain_by_code[sc])[tx] = did
+            else:
+                tm_plain = plain_by_code[0]
+                rub_get = d_rub.get
+                for idx, sc, tx in zip(itertools.count(), d_src, d_txt, strict=False):
+                    if (rj := rub_get(idx)) is not None:
+                        ruby_by_code[sc][(tx, rj)] = idx + 1
+                    else:
+                        (tm_plain if sc == 0 else plain_by_code[sc])[tx] = idx + 1
+            rec_by_doc: list[int | dict[str, int] | None] = [None] * (n_dt + 1)
+            for rec_idx, did, tk in zip(itertools.count(), r_did, r_key, strict=False):
+                slot = rec_by_doc[did]
+                if slot is None:
+                    rec_by_doc[did] = rec_idx
+                elif isinstance(slot, int):
+                    rec_by_doc[did] = {r_key[slot]: slot, tk: rec_idx}
+                else:
+                    slot[tk] = rec_idx
+            self._rec_by_doc = rec_by_doc
+            for ver_code, src_map in chunk.version_cap.items():
+                self._version_cap.setdefault(ver_code, {}).update(
+                    {src: dict(key_docs) for src, key_docs in src_map.items()}
+                )
+            return
+
+        d_src = self._distinct_sources
+        d_txt = self._distinct_texts
+        d_rub = self._distinct_rubies
+        d_fs = self._distinct_first_seen
+        d_msk = self._distinct_masks
+        r_src = self._record_sources
+        r_did = self._record_doc_ids
+        r_key = self._record_keys
+        r_fs = self._record_first_seen
+        r_msk = self._record_masks
+        rec_by_doc = self._rec_by_doc
+        tm_plain = plain_by_code[0]
+        tm_plain_get = tm_plain.get
+        d_src_append = d_src.append
+        d_txt_append = d_txt.append
+        d_fs_append = d_fs.append
+        d_msk_append = d_msk.append
+        rec_by_doc_append = rec_by_doc.append
+        r_src_append = r_src.append
+        r_did_append = r_did.append
+        r_key_append = r_key.append
+        r_fs_append = r_fs.append
+        r_msk_append = r_msk.append
+        doc_id_map: list[int] = [0]
+        map_append = doc_id_map.append
+        next_doc_id = len(d_txt) + 1
+        if not chunk.distinct_rubies:
+            for sc, tx, fs, msk in zip(
+                chunk.distinct_sources,
+                chunk.distinct_texts,
+                chunk.distinct_first_seen_codes,
+                chunk.distinct_version_masks,
+                strict=True,
+            ):
+                did = tm_plain_get(tx) if sc == 0 else plain_by_code[sc].get(tx)
+                if did is None:
+                    did = next_doc_id
+                    next_doc_id += 1
+                    (tm_plain if sc == 0 else plain_by_code[sc])[tx] = did
+                    d_src_append(sc)
+                    d_txt_append(tx)
+                    d_fs_append(fs)
+                    d_msk_append(msk)
+                    rec_by_doc_append(None)
+                else:
+                    d_msk[did - 1] |= msk
+                map_append(did)
+        else:
+            rub_get = chunk.distinct_rubies.get
+            for idx, sc, tx, fs, msk in zip(
+                itertools.count(),
+                chunk.distinct_sources,
+                chunk.distinct_texts,
+                chunk.distinct_first_seen_codes,
+                chunk.distinct_version_masks,
+                strict=False,
+            ):
+                if (rj := rub_get(idx)) is not None:
+                    did = ruby_by_code[sc].get((tx, rj))
+                    if did is None:
+                        did = next_doc_id
+                        next_doc_id += 1
+                        ruby_by_code[sc][(tx, rj)] = did
+                        d_src_append(sc)
+                        d_txt_append(tx)
+                        d_rub[did - 1] = rj
+                        d_fs_append(fs)
+                        d_msk_append(msk)
+                        rec_by_doc_append(None)
+                    else:
+                        d_msk[did - 1] |= msk
+                else:
+                    did = tm_plain_get(tx) if sc == 0 else plain_by_code[sc].get(tx)
+                    if did is None:
+                        did = next_doc_id
+                        next_doc_id += 1
+                        (tm_plain if sc == 0 else plain_by_code[sc])[tx] = did
+                        d_src_append(sc)
+                        d_txt_append(tx)
+                        d_fs_append(fs)
+                        d_msk_append(msk)
+                        rec_by_doc_append(None)
+                    else:
+                        d_msk[did - 1] |= msk
+                map_append(did)
+
+        next_rec = len(r_key)
+        for sc, ldid, tk, fs, msk in zip(
+            chunk.record_sources,
+            chunk.record_doc_ids,
+            chunk.record_keys,
+            chunk.record_first_seen_codes,
+            chunk.record_version_masks,
+            strict=True,
+        ):
+            gdid = doc_id_map[ldid]
+            slot = rec_by_doc[gdid]
+            if isinstance(slot, int):
+                if r_key[slot] == tk:
+                    r_msk[slot] |= msk
+                else:
+                    rec_by_doc[gdid] = {r_key[slot]: slot, tk: next_rec}
+                    next_rec += 1
+                    r_src_append(sc)
+                    r_did_append(gdid)
+                    r_key_append(tk)
+                    r_fs_append(fs)
+                    r_msk_append(msk)
+            elif slot is None:
+                rec_by_doc[gdid] = next_rec
+                next_rec += 1
+                r_src_append(sc)
+                r_did_append(gdid)
+                r_key_append(tk)
+                r_fs_append(fs)
+                r_msk_append(msk)
+            elif (rec_idx := slot.get(tk)) is None:
+                slot[tk] = next_rec
+                next_rec += 1
+                r_src_append(sc)
+                r_did_append(gdid)
+                r_key_append(tk)
+                r_fs_append(fs)
+                r_msk_append(msk)
+            else:
+                r_msk[rec_idx] |= msk
+
+        for ver_code, src_map in chunk.version_cap.items():
+            ver_bucket = self._version_cap.setdefault(ver_code, {})
+            for src, key_docs in src_map.items():
+                ver_bucket[src] = {key: doc_id_map[local_id] for key, local_id in key_docs.items()}
+
+    def export_chunk(self) -> ChunkAggregationData:
+        self._plain_by_code.clear()
+        self._ruby_by_code.clear()
+        self._rec_by_doc.clear()
+        chunk = ChunkAggregationData(
+            self._locale,
+            list(self._versions),
+            bytes(self._distinct_sources),
+            self._distinct_texts,
+            self._distinct_rubies,
+            self._distinct_first_seen,
+            self._distinct_masks,
+            bytes(self._record_sources),
+            self._record_doc_ids,
+            self._record_keys,
+            self._record_first_seen,
+            self._record_masks,
+            self._version_cap,
+        )
+        self._distinct_sources = bytearray()
+        self._distinct_texts = []
+        self._distinct_rubies = {}
+        self._distinct_first_seen = []
+        self._distinct_masks = []
+        self._record_sources = bytearray()
+        self._record_doc_ids = []
+        self._record_keys = []
+        self._record_first_seen = []
+        self._record_masks = []
+        self._version_cap = {}
+        return chunk
+
+    def finalize(
+        self,
+        *,
+        merged_versions: Sequence[bundle_models.VersionRow] | None = None,
+        doc_id_offset: int = 0,
+        capture_version_codes: Iterable[int] | None = None,
+    ) -> AggregatedTextData:
+        versions = list(merged_versions) if merged_versions is not None else list(self._versions)
+        capture_codes = (
+            capture_version_codes if capture_version_codes is not None else self._capture_codes
+        )
+        return _finalize_from_chunk(
+            self.export_chunk(),
+            merged_versions=versions,
+            doc_id_offset=doc_id_offset,
+            capture_version_codes=capture_codes,
         )

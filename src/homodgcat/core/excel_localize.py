@@ -29,6 +29,7 @@ EXPLICIT_HASH_SUFFIXES: tuple[str, ...] = (
 _JSON_ENCODER = msgspec.json.Encoder()
 _JSON_DECODER = json.JSONDecoder()
 _SIMPLE_ASCII_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_TOP_LEVEL_LINE_RE = re.compile(rb"(?<=\n)  [^ \n][^\n]*")
 
 
 class _SecondaryTextFieldBase(
@@ -413,6 +414,54 @@ def collect_line_hashes_from_canonical_bytes(
         ),
         len(lines),
     )
+
+
+def find_top_level_record_byte_spans(
+    raw: bytes, *, is_dict_of_dicts: bool = False
+) -> list[tuple[int, int]]:
+    if not raw:
+        return []
+    nl0 = raw.find(b"\n")
+    first = raw if nl0 == -1 else raw[:nl0]
+    if first not in (b"[", b"{"):
+        return []
+    if first == b"{" and not is_dict_of_dicts:
+        return [(0, len(raw))]
+    trimmed_end = len(raw) - 1 if raw.endswith(b"\n") else len(raw)
+    last_nl = raw.rfind(b"\n", 0, trimmed_end)
+    if last_nl <= nl0:
+        return []
+    is_list = first == b"["
+    matches = list(_TOP_LEVEL_LINE_RE.finditer(raw, nl0, last_nl))
+    total = len(matches)
+    spans: list[tuple[int, int]] = []
+    append = spans.append
+    idx = 0
+    while idx < total:
+        match = matches[idx]
+        line = match.group(0)
+        closing: tuple[bytes, bytes] | None = (
+            (b"  }", b"  },")
+            if (line == b"  {" if is_list else line.startswith(b'  "') and line.endswith(b": {"))
+            else (b"  ]", b"  ],")
+            if is_list and line == b"  ["
+            else None
+        )
+        if closing is not None:
+            close_idx = idx + 1
+            while close_idx < total and matches[close_idx].group(0) not in closing:
+                close_idx += 1
+            if close_idx < total:
+                append((match.start(), matches[close_idx].end()))
+                idx = close_idx + 1
+            else:
+                append((match.start(), trimmed_end))
+                break
+        else:
+            if is_list or line.startswith(b'  "'):
+                append((match.start(), match.end()))
+            idx += 1
+    return spans
 
 
 def find_top_level_record_spans(

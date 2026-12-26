@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from operator import itemgetter
 from typing import Literal
 
 from homodgcat.config.models import SubstitutionTable
@@ -311,5 +310,5 @@ def normalize_raw_textmap(
         raise ValueError(
             f"Unmapped REALNAME placeholder ID(s) missing from config/substitutions.json: {ids}"
         )
-    items.sort(key=itemgetter(0))
+    items.sort()
     return items, rubies
