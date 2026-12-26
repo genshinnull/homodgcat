@@ -7,8 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-DEFAULT_TEXT_WORKERS_CAP: Final = 8
+DEFAULT_WORKERS_CAP: Final = 16
+DEFAULT_TEXT_WORKERS_CAP: Final = 12
 MAX_TEXT_WORKERS: Final = 12
+MAX_DIALOGUE_WORKERS: Final = 4
+MAX_TANTIVY_WORKERS: Final = 10
 _GIB: Final = 1024 * 1024 * 1024
 _CGROUP_SENTINEL_BYTES: Final = 1 << 60
 _MEMORY_BUDGET_RATIO: Final = 0.68
@@ -165,22 +168,27 @@ def resolve_build_concurrency(
             else (detect_memory_bytes() if auto_detect_memory else None)
         )
         mem_cap = memory_worker_cap(mem)
-        effective = min(cpu, DEFAULT_TEXT_WORKERS_CAP)
+        effective = min(cpu, DEFAULT_WORKERS_CAP)
         if mem_cap is not None:
             effective = min(effective, mem_cap)
         effective = max(1, effective)
     else:
         effective = workers
 
+    dialogue_overlap = effective >= 3
+    dialogue_workers = 1 if effective < 6 else min(MAX_DIALOGUE_WORKERS, effective // 3)
+    text_budget = max(1, effective - dialogue_workers) if dialogue_overlap else effective
+    tantivy_threads = 1 if effective <= 2 else (2 if effective <= 6 else 3)
+
     return BuildConcurrency(
         workers=effective,
         schema_workers=min(3, effective),
-        text_workers=min(MAX_TEXT_WORKERS, effective),
-        dialogue_overlap=effective >= 3,
-        dialogue_workers=1 if effective < 8 else 2,
+        text_workers=min(MAX_TEXT_WORKERS, text_budget),
+        dialogue_overlap=dialogue_overlap,
+        dialogue_workers=dialogue_workers,
         sqlite_threads=0 if effective == 1 else min(8, effective - 1),
-        tantivy_workers=1 if effective == 1 else min(8, effective),
-        tantivy_threads=1 if effective <= 2 else min(4, max(1, (effective + 2) // 3)),
+        tantivy_workers=1 if effective == 1 else min(MAX_TANTIVY_WORKERS, effective),
+        tantivy_threads=tantivy_threads,
         manifest_workers=min(8, effective),
         archive_workers=min(16, effective),
     )

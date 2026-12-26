@@ -546,8 +546,9 @@ class TestBuildConcurrencyResources:
         assert resources_mod.memory_worker_cap(12 * gib) == 2
         assert resources_mod.memory_worker_cap(16 * gib) == 4
         assert resources_mod.memory_worker_cap(24 * gib) == 8
+        assert resources_mod.memory_worker_cap(32 * gib) == 11
         cap48 = resources_mod.memory_worker_cap(48 * gib)
-        assert cap48 is not None and cap48 >= 8
+        assert cap48 is not None and cap48 >= 14
 
         c8 = resources_mod.resolve_build_concurrency(cpu_count=14, memory_bytes=8 * gib)
         assert (c8.workers, c8.schema_workers, c8.text_workers) == (1, 1, 1)
@@ -561,28 +562,79 @@ class TestBuildConcurrencyResources:
         assert (c12.tantivy_workers, c12.tantivy_threads) == (2, 1)
 
         c16 = resources_mod.resolve_build_concurrency(cpu_count=14, memory_bytes=16 * gib)
-        assert (c16.workers, c16.schema_workers, c16.text_workers) == (4, 3, 4)
+        assert (c16.workers, c16.schema_workers, c16.text_workers) == (4, 3, 3)
         assert (c16.dialogue_overlap, c16.dialogue_workers, c16.sqlite_threads) == (True, 1, 3)
         assert (c16.tantivy_workers, c16.tantivy_threads) == (4, 2)
         assert (c16.manifest_workers, c16.archive_workers) == (4, 4)
 
+        c4 = resources_mod.resolve_build_concurrency(cpu_count=4, memory_bytes=16 * gib)
+        assert c4 == c16
+        assert c4.text_workers + c4.dialogue_workers <= 4
+
+        c_cpu8 = resources_mod.resolve_build_concurrency(cpu_count=8, memory_bytes=24 * gib)
+        assert (c_cpu8.workers, c_cpu8.schema_workers, c_cpu8.text_workers) == (8, 3, 6)
+        assert (c_cpu8.dialogue_overlap, c_cpu8.dialogue_workers, c_cpu8.sqlite_threads) == (
+            True,
+            2,
+            7,
+        )
+        assert (c_cpu8.tantivy_workers, c_cpu8.tantivy_threads) == (8, 3)
+        assert (c_cpu8.manifest_workers, c_cpu8.archive_workers) == (8, 8)
+        assert c_cpu8.text_workers + c_cpu8.dialogue_workers <= 8
+
         c48 = resources_mod.resolve_build_concurrency(cpu_count=14, memory_bytes=48 * gib)
-        assert c48.workers == resources_mod.DEFAULT_TEXT_WORKERS_CAP == 8
-        assert (c48.text_workers, c48.dialogue_workers, c48.sqlite_threads) == (8, 2, 7)
-        assert (c48.tantivy_workers, c48.tantivy_threads) == (8, 3)
-        assert (c48.manifest_workers, c48.archive_workers) == (8, 8)
+        assert (c48.workers, c48.schema_workers, c48.text_workers) == (14, 3, 10)
+        assert (c48.dialogue_overlap, c48.dialogue_workers, c48.sqlite_threads) == (True, 4, 8)
+        assert (c48.tantivy_workers, c48.tantivy_threads) == (10, 3)
+        assert (c48.manifest_workers, c48.archive_workers) == (8, 14)
+        assert c48.text_workers + c48.dialogue_workers <= 14
+
+        c64 = resources_mod.resolve_build_concurrency(cpu_count=32, memory_bytes=128 * gib)
+        assert c64.workers == resources_mod.DEFAULT_WORKERS_CAP == 16
+        assert (c64.text_workers, c64.dialogue_workers) == (
+            resources_mod.MAX_TEXT_WORKERS,
+            resources_mod.MAX_DIALOGUE_WORKERS,
+        )
+        assert (c64.tantivy_workers, c64.tantivy_threads, c64.archive_workers) == (10, 3, 16)
 
         c_cpu1 = resources_mod.resolve_build_concurrency(cpu_count=1, auto_detect_memory=False)
         assert (c_cpu1.workers, c_cpu1.dialogue_overlap, c_cpu1.sqlite_threads) == (1, False, 0)
 
         c3 = resources_mod.resolve_build_concurrency(3)
-        assert (c3.workers, c3.dialogue_overlap, c3.sqlite_threads) == (3, True, 2)
+        assert (c3.workers, c3.text_workers, c3.dialogue_overlap, c3.dialogue_workers) == (
+            3,
+            2,
+            True,
+            1,
+        )
+        assert c3.sqlite_threads == 2
 
         c_explicit12 = resources_mod.resolve_build_concurrency(12)
-        assert c_explicit12.workers == 12
-        assert c_explicit12.text_workers == resources_mod.MAX_TEXT_WORKERS == 12
-        assert (c_explicit12.sqlite_threads, c_explicit12.tantivy_workers) == (8, 8)
-        assert (c_explicit12.tantivy_threads, c_explicit12.archive_workers) == (4, 12)
+        assert (c_explicit12.workers, c_explicit12.text_workers, c_explicit12.dialogue_workers) == (
+            12,
+            8,
+            4,
+        )
+        assert (c_explicit12.sqlite_threads, c_explicit12.tantivy_workers) == (8, 10)
+        assert (c_explicit12.tantivy_threads, c_explicit12.archive_workers) == (3, 12)
+
+        c_explicit16 = resources_mod.resolve_build_concurrency(16)
+        assert c_explicit16.workers == 16
+        assert c_explicit16.text_workers == resources_mod.MAX_TEXT_WORKERS == 12
+        assert (c_explicit16.dialogue_workers, c_explicit16.archive_workers) == (4, 16)
+
+        for w in range(1, 20):
+            cfg = resources_mod.resolve_build_concurrency(w)
+            if cfg.dialogue_overlap:
+                assert cfg.text_workers + cfg.dialogue_workers <= cfg.workers
+            assert (
+                resources_mod.resolve_build_concurrency(cfg.tantivy_workers).tantivy_workers
+                == cfg.tantivy_workers
+            )
+            assert (
+                resources_mod.resolve_build_concurrency(cfg.schema_workers).schema_workers
+                == cfg.schema_workers
+            )
 
         detected = resources_mod.detect_memory_bytes()
         assert detected is None or detected > 0

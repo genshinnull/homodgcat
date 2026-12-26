@@ -25,6 +25,7 @@ from homodgcat.core.types import Channel
 from homodgcat.core.version import encode_version
 from homodgcat.dialogue import models as dm
 from homodgcat.dialogue.voice import VoiceRef, overlay_beta_voices
+from homodgcat.pipeline import builder as builder_mod
 from homodgcat.pipeline import sqlite_writer as sw
 from homodgcat.pipeline.builder import build_bundle, build_bundle_from_pipeline_result
 from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
@@ -1777,3 +1778,145 @@ def test_tantivy_parallel_matches_sequential_on_large_synthetic_db(tmp_path: Pat
             assert r1.total == r2.total and [h.doc_id for h in r1.hits] == [
                 h.doc_id for h in r2.hits
             ]
+
+
+def test_split_phase_build_bundle_schemas_out_no_dialogue_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _schema_bytes(directory: Path) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in sorted(directory.glob("*.json"))}
+
+    ws_dual = fx.build_synthetic_workspace(
+        tmp_path / "split_dual_ws",
+        pad_for_schema_cli=True,
+        rel_dialogue=True,
+        beta_dialogue=True,
+    )
+    out_w1 = tmp_path / "split_w1"
+    out_split = tmp_path / "split_w3"
+    schemas_out = tmp_path / "split_schemas_out"
+    build_bundle(
+        out_dir=out_w1,
+        sources_path=ws_dual.sources_path,
+        registry_path=ws_dual.registry_path,
+        substitutions_path=ws_dual.substitutions_path,
+        schemas_dir=None,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=1,
+    )
+    stages: list[tuple[int, int]] = []
+    build_bundle(
+        out_dir=out_split,
+        sources_path=ws_dual.sources_path,
+        registry_path=ws_dual.registry_path,
+        substitutions_path=ws_dual.substitutions_path,
+        schemas_dir=None,
+        schemas_out_dir=schemas_out,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=3,
+        async_dialogue_min_docs=1,
+        on_stage=lambda step, total, _lbl: stages.append((step, total)),
+    )
+    assert stages == [(i, 6) for i in range(1, 7)]
+    assert _dump_sqlite_text(out_w1 / "data.sqlite") == _dump_sqlite_text(out_split / "data.sqlite")
+    expected_schemas = _schema_bytes(out_w1 / "schemas")
+    assert set(expected_schemas) == {
+        "field_mappings_7.1.json",
+        "field_mappings_7.2.json",
+        "field_mappings_7.2.5x.json",
+    }
+    assert _schema_bytes(out_split / "schemas") == expected_schemas
+    assert _schema_bytes(schemas_out) == expected_schemas
+    assert inspect_bundle(out_split).checksums_ok is True
+
+    ws_nodlg = fx.build_synthetic_workspace(
+        tmp_path / "split_nodlg_ws",
+        pad_for_schema_cli=True,
+        rel_dialogue=False,
+        beta_dialogue=False,
+    )
+    out_nodlg = tmp_path / "split_nodlg"
+    schemas_nodlg = tmp_path / "split_nodlg_schemas"
+    mf_nodlg = build_bundle(
+        out_dir=out_nodlg,
+        sources_path=ws_nodlg.sources_path,
+        registry_path=ws_nodlg.registry_path,
+        substitutions_path=ws_nodlg.substitutions_path,
+        schemas_dir=None,
+        schemas_out_dir=schemas_nodlg,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=3,
+        async_dialogue_min_docs=1,
+    )
+    assert mf_nodlg.effective_latest.rel.dialogue is None
+    assert mf_nodlg.effective_latest.beta is not None
+    assert mf_nodlg.effective_latest.beta.dialogue is None
+    assert read_sqlite_stats(out_nodlg / "data.sqlite")[1].dialogue is None
+    assert set(_schema_bytes(out_nodlg / "schemas")) == {
+        "field_mappings_7.1.json",
+        "field_mappings_7.2.json",
+        "field_mappings_7.2.5x.json",
+    }
+    assert _schema_bytes(schemas_nodlg) == _schema_bytes(out_nodlg / "schemas")
+    assert inspect_bundle(out_nodlg).checksums_ok is True
+
+    ws_beta_only = fx.build_synthetic_workspace(
+        tmp_path / "split_beta_only_ws",
+        pad_for_schema_cli=True,
+        rel_dialogue=False,
+        beta_dialogue=True,
+    )
+    out_bo_w1 = tmp_path / "split_bo_w1"
+    out_bo_w3 = tmp_path / "split_bo_w3"
+    build_bundle(
+        out_dir=out_bo_w1,
+        sources_path=ws_beta_only.sources_path,
+        registry_path=ws_beta_only.registry_path,
+        substitutions_path=ws_beta_only.substitutions_path,
+        schemas_dir=None,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=1,
+    )
+    mf_bo_w3 = build_bundle(
+        out_dir=out_bo_w3,
+        sources_path=ws_beta_only.sources_path,
+        registry_path=ws_beta_only.registry_path,
+        substitutions_path=ws_beta_only.substitutions_path,
+        schemas_dir=None,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=3,
+        async_dialogue_min_docs=1,
+    )
+    assert mf_bo_w3.effective_latest.rel.dialogue is None
+    assert mf_bo_w3.effective_latest.beta is not None
+    assert mf_bo_w3.effective_latest.beta.dialogue == "7.2.51"
+    assert _dump_sqlite_text(out_bo_w1 / "data.sqlite") == _dump_sqlite_text(
+        out_bo_w3 / "data.sqlite"
+    )
+
+    def _boom(*_a: object, **_k: object) -> object:
+        raise RuntimeError("split stage 3 boom")
+
+    monkeypatch.setattr(builder_mod, "run_text_pipeline", _boom)
+    fail_bundle = tmp_path / "split_fail_bundle"
+    fail_schemas = tmp_path / "split_fail_schemas"
+    with pytest.raises(RuntimeError, match="split stage 3 boom"):
+        build_bundle(
+            out_dir=fail_bundle,
+            sources_path=ws_dual.sources_path,
+            registry_path=ws_dual.registry_path,
+            substitutions_path=ws_dual.substitutions_path,
+            schemas_dir=None,
+            schemas_out_dir=fail_schemas,
+            heap_size=15_000_000,
+            num_threads=1,
+            workers=3,
+            async_dialogue_min_docs=1,
+        )
+    assert not fail_bundle.exists() and not fail_schemas.exists()
+    assert not list(tmp_path.glob(".*.build.*"))
