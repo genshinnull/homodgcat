@@ -6,13 +6,11 @@ from pathlib import Path
 import msgspec
 
 from homodgcat.config.loader import load_substitutions
-from homodgcat.config.models import DEFAULT_SUBSTITUTIONS_PATH, SubstitutionTable
+from homodgcat.config.models import DEFAULT_SUBSTITUTIONS_PATH
 from homodgcat.core.types import LOCALES, Locale, TextSource
 from homodgcat.sources.timeline import Snapshot, SnapshotTimeline
-from homodgcat.text import extractors as text_extractors
+from homodgcat.text import extractors as te
 from homodgcat.text.normalize import find_unmapped_realname_ids
-
-_MAX_SAMPLE_CHARS = 240
 
 
 class RealnameSample(msgspec.Struct, kw_only=True, frozen=True):
@@ -35,30 +33,6 @@ class SubstitutionCheckReport(msgspec.Struct, kw_only=True, frozen=True):
     unmapped_realnames: tuple[UnmappedRealname, ...] = ()
 
 
-def _scan_mapping(
-    raw_map: dict[str, str],
-    ver: str,
-    loc: Locale,
-    src: TextSource,
-    subs: SubstitutionTable,
-    counts: Counter[str],
-    samples: dict[tuple[str, Locale], list[RealnameSample]],
-    limit: int,
-) -> None:
-    for key, val in raw_map.items():
-        if "{REALNAME[" not in val:
-            continue
-        for rid in find_unmapped_realname_ids(val, locale=loc, substitutions=subs):
-            counts[rid] += 1
-            bucket = samples.setdefault((rid, loc), [])
-            if len(bucket) < limit:
-                c = " ".join(val.split())
-                txt = c if len(c) <= _MAX_SAMPLE_CHARS else c[: _MAX_SAMPLE_CHARS - 1] + "…"
-                bucket.append(
-                    RealnameSample(version=ver, locale=loc, source=src, key=key, text=txt)
-                )
-
-
 def check_active_substitutions(
     timeline: SnapshotTimeline,
     *,
@@ -74,32 +48,34 @@ def check_active_substitutions(
     if (beta := timeline.latest_beta) is not None:
         targets.append((beta, beta.readable_version != timeline.latest_rel.version))
     for snap, inc_read in targets:
-        ver = snap.version.label
+        ver, rdr = snap.version.label, snap.primary_reader
+        read_fn = (
+            te.extract_readable_supplementary
+            if snap.readable_is_supplementary
+            else te.extract_readable_official
+        )
         for loc in LOCALES:
             maps: list[tuple[TextSource, dict[str, str]]] = [
-                (
-                    "TextMap",
-                    text_extractors.extract_textmap(snap.primary_reader, loc, version_label=ver),
-                )
+                ("TextMap", te.extract_textmap(rdr, loc, version_label=ver))
             ]
             if inc_read and snap.has_readable:
-                fn = (
-                    text_extractors.extract_readable_supplementary
-                    if snap.readable_is_supplementary
-                    else text_extractors.extract_readable_official
-                )
-                maps.append(("Readable", fn(snap.readable_reader, loc, version_label=ver)))
+                maps.append(("Readable", read_fn(snap.readable_reader, loc, version_label=ver)))
             if snap.has_subtitle:
-                maps.append(
-                    (
-                        "Subtitle",
-                        text_extractors.extract_subtitle(
-                            snap.primary_reader, loc, version_label=ver
-                        ),
-                    )
-                )
+                maps.append(("Subtitle", te.extract_subtitle(rdr, loc, version_label=ver)))
             for src, raw_map in maps:
-                _scan_mapping(raw_map, ver, loc, src, subs, counts, samples, max_samples_per_locale)
+                for key, val in raw_map.items():
+                    if "{REALNAME[" not in val:
+                        continue
+                    for rid in find_unmapped_realname_ids(val, locale=loc, substitutions=subs):
+                        counts[rid] += 1
+                        bkt = samples.setdefault((rid, loc), [])
+                        if len(bkt) < max_samples_per_locale:
+                            c = " ".join(val.split())
+                            txt = c if len(c) <= 240 else c[:239] + "…"
+                            s = RealnameSample(
+                                version=ver, locale=loc, source=src, key=key, text=txt
+                            )
+                            bkt.append(s)
     unmapped = tuple(
         UnmappedRealname(
             id=rid,
