@@ -141,23 +141,24 @@ def _bg_schema_dialogue_worker(
             filtered = dm.MultiChannelDialogueSpecs(
                 rel_latest=rel_s, rel_previous=_spec(rel_p) if rel_s else None, beta_latest=beta_s
             )
-            stages = dp.extract_all_dialogue_stages_from_specs(
-                filtered,
-                schemas=mappings,
-                substitutions=substitutions,
-                preassemble=True,
-                max_workers=dlg_w,
-                executor=pool if dpw > 0 else None,
-                preloaded_boot=core_boot,
-            )
-            payload = {
-                ch: (st.prebuilt_result, st.preassembled_missing_keys, st.previous_baseline)
-                for ch, st in stages.items()
-                if st.prebuilt_result is not None
-            }
-            if len(payload) != len(stages):
-                raise RuntimeError("Preassembled dialogue missing result")
-            stage_path = dump_msgpack(out_path, _PreassembledPayload(payload))
+            with dm.suspend_gc():
+                stages = dp.extract_all_dialogue_stages_from_specs(
+                    filtered,
+                    schemas=mappings,
+                    substitutions=substitutions,
+                    preassemble=True,
+                    max_workers=dlg_w,
+                    executor=pool if dpw > 0 else None,
+                    preloaded_boot=core_boot,
+                )
+                payload = {
+                    ch: (st.prebuilt_result, st.preassembled_missing_keys, st.previous_baseline)
+                    for ch, st in stages.items()
+                    if st.prebuilt_result is not None
+                }
+                if len(payload) != len(stages):
+                    raise RuntimeError("Preassembled dialogue missing result")
+                stage_path = dump_msgpack(out_path, _PreassembledPayload(payload))
         return active, stage_path
     except BaseException:
         failed = True
@@ -303,43 +304,60 @@ def build_bundle_from_pipeline_result(
                         concurrency=resolved,
                     )
                 )
-            if not dlg_by_ch and dialogue_builder is not None:
-                dlg_by_ch = dialogue_builder(*_extract_result_doc_ids(result, target_chs))
-            prep_dlg = None
-            if session is not None:
-                prep_dlg = sw.prepare_dialogue_write_data(dlg_by_ch)
-                session.start_alpha_merge()
-            prep_text = sw.prepare_text_write_data(
-                text_records=result.text_records,
-                excel_files=result.excel_files,
-                excel_refs=result.excel_refs,
-                excel_file_contents=result.excel_file_contents,
-                excel_diffs=result.excel_diffs,
-                dialogue_result=dlg_by_ch,
-                populate_ref_kinds=True,
-                prepared_dialogue=prep_dlg,
-                rec_shard_targets=session.rec_shard_targets if session is not None else None,
-            )
-            if session is not None:
-                meta_path, dlg_bkts = index_stream.prepare_in_memory_stream_data_with_buckets(
-                    session.tmp_dir,
-                    changelog_entries=result.changelog_entries,
-                    prepared_text=prep_text,
-                    prepared_dialogue=prep_dlg,
-                    shard_ranges_by_locale=session.shard_ranges_by_locale,
-                )
-                session.dispatch_tokenizers(meta_path, dlg_bkts)
-
             conn, tmp_path = sw.open_sqlite_staging(sqlite_path)
             try:
-                sw.write_text_tables(
-                    conn,
-                    versions=result.versions,
-                    distinct_texts=result.distinct_texts,
-                    readable_titles=result.readable_titles,
-                    changelog_entries=result.changelog_entries,
-                    prepared=prep_text,
-                )
+                pre_rec_spans = None
+                static_written = False
+                with sw.sqlite_transaction(conn):
+                    if not dlg_by_ch and dialogue_builder is not None:
+                        pre_rec_spans = sw.prepare_record_spans(result.text_records)
+                        sw.write_static_text_tables(
+                            conn, result.versions, result.distinct_texts, pre_rec_spans[1]
+                        )
+                        static_written = True
+                        if session is not None:
+                            session.start_alpha_merge()
+                        dlg_by_ch = dialogue_builder(*_extract_result_doc_ids(result, target_chs))
+                    prep_dlg = None
+                    if session is not None:
+                        prep_dlg = sw.prepare_dialogue_write_data(dlg_by_ch)
+                        session.start_alpha_merge()
+                    prep_text = sw.prepare_text_write_data(
+                        text_records=result.text_records,
+                        excel_files=result.excel_files,
+                        excel_refs=result.excel_refs,
+                        excel_file_contents=result.excel_file_contents,
+                        excel_diffs=result.excel_diffs,
+                        dialogue_result=dlg_by_ch,
+                        populate_ref_kinds=True,
+                        prepared_dialogue=prep_dlg,
+                        rec_shard_targets=session.rec_shard_targets
+                        if session is not None
+                        else None,
+                        pre_record_spans=pre_rec_spans,
+                    )
+                    pre_rec_spans = None
+                    if session is not None:
+                        meta_path, dlg_bkts = (
+                            index_stream.prepare_in_memory_stream_data_with_buckets(
+                                session.tmp_dir,
+                                changelog_entries=result.changelog_entries,
+                                prepared_text=prep_text,
+                                prepared_dialogue=prep_dlg,
+                                shard_ranges_by_locale=session.shard_ranges_by_locale,
+                            )
+                        )
+                        session.dispatch_tokenizers(meta_path, dlg_bkts)
+                    sw.write_text_tables(
+                        conn,
+                        versions=result.versions,
+                        distinct_texts=result.distinct_texts,
+                        readable_titles=result.readable_titles,
+                        changelog_entries=result.changelog_entries,
+                        prepared=prep_text,
+                        static_written=static_written,
+                        in_transaction=True,
+                    )
                 del result
                 prep_text = None
                 if not high_mem:

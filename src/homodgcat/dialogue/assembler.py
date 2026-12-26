@@ -910,13 +910,14 @@ def assemble_core(
     rem_cache: dict[int | None, spk.ResolvedLineSignals] = {}
     enc, npcs, gads, dl_cls = do.encode_dialog_id_list, raw.npcs, raw.gadgets, dm.DialogueLineRecord
     add_sig, add_line = staged_sigs.append, dlines.append
+    sig_get, rem_get = sig_cache.get, rem_cache.get
 
     def stage_dlg(conv_id: int, cid: str, ol: Sequence[_OLine]) -> None:
         for lid, it in enumerate(ol, len(dlines) + 1):
             n = it.node
             assert n.content_hash is not None
             k: _SigKey = (n.talk_role_type, n.talk_role_id, n.role_name_hash, n.title_hash)
-            if (sig := sig_cache.get(k)) is None:
+            if (sig := sig_get(k)) is None:
                 sig = sig_cache[k] = spk.resolve_line_signals(norm, npcs, gads, *k)
             add_sig(sig)
             ln = dl_cls(lid, conv_id, cid, it.seq_idx, n.id, str(n.content_hash))
@@ -927,7 +928,7 @@ def assemble_core(
         for lid, it in enumerate(orem, len(dlines) + 1):
             r = it.reminder
             assert r.content_hash is not None
-            if (sig := rem_cache.get(r.speaker_hash)) is None:
+            if (sig := rem_get(r.speaker_hash)) is None:
                 sig = rem_cache[r.speaker_hash] = spk.resolve_line_signals(
                     norm, npcs, gads, spk.TALK_ROLE_REMINDER, None, None, None, r.speaker_hash
                 )
@@ -1035,11 +1036,13 @@ def assemble_core(
     voiced_by_coll: dict[str, int] = {}
     if vf_dlg or vf_rem:
         rem_convs = {c.conversation_id for c in conv_recs if c.source_kind == "reminder"}
+        add_v, vc_get = voiced_ids.add, voiced_by_coll.get
         for ln in dlines:
             vm = vf_rem if rem_convs and ln.conversation_id in rem_convs else vf_dlg
             if ln.dialog_node_id in vm:
-                voiced_ids.add(ln.line_id)
-                voiced_by_coll[ln.collection_id] = voiced_by_coll.get(ln.collection_id, 0) + 1
+                add_v(ln.line_id)
+                cid_l = ln.collection_id
+                voiced_by_coll[cid_l] = vc_get(cid_l, 0) + 1
 
     rb = _RedactedBuild(spks)
     if bp is not None and idx is not None:
@@ -1176,16 +1179,21 @@ def patch_preassembled_dialogue_result(
     in_place: bool = False,
 ) -> _Res | None:
     dc, de = doc_id_by_key_chs, doc_id_by_key_en
-    if missing_keys and any(k in dc or k in de for k in missing_keys):
-        return None
+    if missing_keys:
+        if isinstance(dc, dict) and isinstance(de, dict):
+            if not (dc.keys().isdisjoint(missing_keys) and de.keys().isdisjoint(missing_keys)):
+                return None
+        elif any(k in dc or k in de for k in missing_keys):
+            return None
     sub_c, sub_e = subtitle_doc_id_by_key_chs or {}, subtitle_doc_id_by_key_en or {}
     rep, lines = msgspec.structs.replace, prebuilt.dialogue_lines
     with dm.suspend_gc():
         tks = list(map(_GET_TEXT_KEY, lines))
         d_c, d_e = list(map(dc.get, tks)), list(map(de.get, tks))
         del tks
-        if any(c is None and e is None for c, e in zip(d_c, d_e, strict=True)):
-            return None
+        for c, e in zip(d_c, d_e, strict=True):
+            if c is None and e is None:
+                return None
         if in_place:
             for ln, c, e in zip(lines, d_c, d_e, strict=True):
                 ln.doc_id_chs, ln.doc_id_en = c, e

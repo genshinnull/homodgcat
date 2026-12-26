@@ -273,9 +273,10 @@ class OverlappedTantivySession:
                             sub(index_stream.write_alpha_key_part_from_mem_shard, dp, loc, ap)
                         )
                     loc_docs.clear()
+            for loc in ("EN", "CHS"):
                 wf = sub(
                     _write_locale_index_streaming,
-                    base / pfx,
+                    base / loc.lower(),
                     loc,
                     [s[4] for s in self._shards[loc]],
                     self._abort_marker,

@@ -210,12 +210,12 @@ def weakly_connected_components[T: (int, str)](
 ) -> list[list[T]]:
     if len(node_ids) <= 1:
         return [list(node_ids)] if node_ids else []
-    und: dict[T, set[T]] = {nid: set() for nid in node_ids}
+    und: dict[T, list[T]] = {nid: [] for nid in node_ids}
     for src in node_ids:
         for dst in adjacency.get(src, ()):
             if dst in node_ids and dst != src:
-                und[src].add(dst)
-                und[dst].add(src)
+                und[src].append(dst)
+                und[dst].append(src)
     visited, comps = set[T](), list[list[T]]()
     for start in sorted(node_ids):
         if start in visited:
@@ -224,9 +224,10 @@ def weakly_connected_components[T: (int, str)](
         visited.add(start)
         while stack:
             comp.append(cur := stack.pop())
-            if new := und[cur] - visited:
-                visited.update(new)
-                stack.extend(new)
+            for nbr in und[cur]:
+                if nbr not in visited:
+                    visited.add(nbr)
+                    stack.append(nbr)
         comps.append(sorted(comp))
         if len(visited) == len(node_ids):
             break
@@ -253,10 +254,38 @@ def _conv_talk_ids(talk_id: int | None, aliases: tuple[int, ...]) -> tuple[int, 
 
 
 def _direct_adj(nm: _NodeMap) -> _Adj:
-    return {
-        nid: tuple(dict.fromkeys(x for x in nd.next_dialogs if x in nm and x != nid))
-        for nid, nd in nm.items()
-    }
+    adj: _Adj = {}
+    for nid, nd in nm.items():
+        nxts = nd.next_dialogs
+        if not nxts:
+            adj[nid] = ()
+        elif len(nxts) == 1:
+            adj[nid] = (x,) if (x := nxts[0]) in nm and x != nid else ()
+        else:
+            adj[nid] = tuple(dict.fromkeys(x for x in nxts if x in nm and x != nid))
+    return adj
+
+
+def _try_linear_chain_order(nm: _NodeMap, adj: _Adj) -> list[OrderedDialogLine] | None:
+    has_in: set[int] = set()
+    for ch in adj.values():
+        if len(ch) > 1 or (ch and ch[0] in has_in):
+            return None
+        if ch:
+            has_in.add(ch[0])
+    if (
+        len(has_in) != len(nm) - 1
+        or (root := next((n for n in nm if n not in has_in), None)) is None
+    ):
+        return None
+    out: list[OrderedDialogLine] = []
+    cur: int | None = root
+    cls = OrderedDialogLine
+    while cur is not None and len(out) < len(nm):
+        nd, nxt = nm[cur], adj[cur]
+        out.append(cls(nd, len(out), nxt, _is_explicit_choice(nd)))
+        cur = nxt[0] if nxt else None
+    return out if len(out) == len(nm) and cur is None else None
 
 
 def _push_ready[T: (int, str)](
@@ -409,7 +438,17 @@ def order_dialog_nodes(
     if len(nm) == 1:
         only = next(iter(nm.values()))
         return [OrderedDialogLine(only, 0, (), _is_explicit_choice(only))]
-    adj, e_res, bridged = _bridge_empty_graph(nm, present)
+    if (
+        len(present) == len(nm)
+        and not preferred_order
+        and (interaction_info is None or not interaction_info.groups)
+    ):
+        adj = _direct_adj(nm)
+        if (linear := _try_linear_chain_order(nm, adj)) is not None:
+            return linear
+        e_res, bridged = dict[int, tuple[tuple[int, ...], frozenset[int]]](), set[int]()
+    else:
+        adj, e_res, bridged = _bridge_empty_graph(nm, present)
     pref: tuple[int, ...] = ()
     if (id0 := init_dialog_id) is not None:
         pref, cids = ((id0,), ()) if id0 in present else e_res.get(id0, ((), ()))

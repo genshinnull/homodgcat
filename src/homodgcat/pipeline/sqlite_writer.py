@@ -37,6 +37,9 @@ type _LinePayload = tuple[
     str, int, int, str, _OptInt, _OptInt, _OptInt, _OptInt, _OptInt, _OptStr, _OptStr, int, str
 ]
 type _ExcelRefTuple = tuple[str, int, int, int, int, int, int, int]
+type _RecordSpans = tuple[
+    list[bm.TextRecordRow], list[tuple[int, str, str]], dict[str, dict[str, int]]
+]
 type _SpkMetric = dm.CollectionSpeakerCountRecord | dm.DialogueChangelogSpeakerRecord
 
 _JSON_ENCODER: Final = msgspec.json.Encoder()
@@ -157,7 +160,7 @@ def _set_pragmas(conn: sqlite3.Connection, *pragmas: str) -> None:
 
 
 @contextlib.contextmanager
-def _transaction(conn: sqlite3.Connection) -> Generator[None]:
+def sqlite_transaction(conn: sqlite3.Connection) -> Generator[None]:
     conn.execute("BEGIN")
     try:
         yield
@@ -231,7 +234,9 @@ def _prepare_excel_data(
     ex_rel: set[str] = set()
     ex_beta: set[str] = set()
     fid_get, rel_has, beta_has = fid_map.__getitem__, rel_dlg.__contains__, beta_dlg.__contains__
+    rc_get, bc_get, er_add, eb_add = rel_cnts.get, beta_cnts.get, ex_rel.add, ex_beta.add
     ref_tuples: list[_ExcelRefTuple] = []
+    append_ref = ref_tuples.append
     for r in raw_refs:
         tk, fid = r.text_key, fid_get(r.filename)
         in_r = r.in_rel and (not pruned_rel or not rel_has(tk))
@@ -239,14 +244,14 @@ def _prepare_excel_data(
         if pruned_any and not (in_r or in_b):
             continue
         if in_r:
-            rel_cnts[fid] = rel_cnts.get(fid, 0) + 1
-            ex_rel.add(tk)
+            rel_cnts[fid] = rc_get(fid, 0) + 1
+            er_add(tk)
         if in_b:
-            beta_cnts[fid] = beta_cnts.get(fid, 0) + 1
-            ex_beta.add(tk)
+            beta_cnts[fid] = bc_get(fid, 0) + 1
+            eb_add(tk)
         r_m = (r.first_line_rel, r.match_count_rel) if (in_r or not pruned_rel) else (0, 0)
         b_m = (r.first_line_beta, r.match_count_beta) if (in_b or not pruned_beta) else (0, 0)
-        ref_tuples.append((tk, fid, int(in_r), int(in_b), *r_m, *b_m))
+        append_ref((tk, fid, 1 if in_r else 0, 1 if in_b else 0, *r_m, *b_m))
     ref_tuples.sort()
 
     rel_ids, beta_ids = set(rel_cnts), set(beta_cnts)
@@ -311,18 +316,41 @@ def _build_dialogue_lookups(
     return keys, lks
 
 
+def prepare_record_spans(records: Iterable[bm.TextRecordRow]) -> _RecordSpans:
+    ordered = sorted(records, key=attrgetter("doc_id"))
+    span_counts: dict[str, dict[str, int]] = {}
+    nested_get = span_counts.get
+    for rec in ordered:
+        sr, sa = rec.spans_rel, rec.spans_all
+        if (inner := nested_get(sr)) is None:
+            span_counts[sr] = {sa: 1}
+        else:
+            inner[sa] = inner.get(sa, 0) + 1
+    ord_pairs = sorted(
+        ((sr, sa, c) for sr, inner in span_counts.items() for sa, c in inner.items()),
+        key=lambda x: (-x[2], x[0], x[1]),
+    )
+    span_ids: dict[str, dict[str, int]] = {}
+    ord_spans: list[tuple[int, str, str]] = []
+    for idx, (sr, sa, _) in enumerate(ord_pairs, start=1):
+        span_ids.setdefault(sr, {})[sa] = idx
+        ord_spans.append((idx, sr, sa))
+    return ordered, ord_spans, span_ids
+
+
 def _prepare_records_and_ref_kinds(
     records: Iterable[bm.TextRecordRow],
     populate: bool,
     dialogue_lookups: Mapping[Channel, _DialogueLookup],
     excel_keys: tuple[set[str], set[str]],
     rec_shard_targets: Mapping[Locale, Sequence[tuple[int, int, Path]]] | None = None,
+    pre_record_spans: _RecordSpans | None = None,
 ) -> tuple[
     list[bm.TextRecordRow], list[tuple[int, str, str]], dict[str, dict[str, int]], bytearray | None
 ]:
-    ordered = sorted(records, key=attrgetter("doc_id"))
-    span_counts: dict[str, dict[str, int]] = {}
-    nested_get = span_counts.get
+    ordered, ord_spans, span_ids = (
+        pre_record_spans if pre_record_spans is not None else prepare_record_spans(records)
+    )
     loc_get, src_get = bm.LOCALE_TO_CODE.get, bm.TEXT_SOURCE_TO_CODE.get
     src_tm, rk_o, rk_n = bm.TEXT_SOURCE_TEXTMAP, bm.REF_KIND_OTHER, bm.REF_KIND_NONE
     rk_e, rk_d = bm.REF_KIND_EXCEL, bm.REF_KIND_DIALOGUE
@@ -340,18 +368,13 @@ def _prepare_records_and_ref_kinds(
     in_rel_ex, in_beta_ex = excel_keys[0].__contains__, excel_keys[1].__contains__
 
     for idx, rec in enumerate(ordered):
-        sr, sa = rec.spans_rel, rec.spans_all
-        if (inner := nested_get(sr)) is None:
-            span_counts[sr] = {sa: 1}
-        else:
-            inner[sa] = inner.get(sa, 0) + 1
         if (lc := loc_get(rec.locale)) is None or (sc := src_get(rec.text_source)) is None:
             raise check_locale_source_error("text_records", rec.locale, rec.text_source)
         did, in_r, in_b = rec.doc_id, rec.in_latest_rel, rec.in_latest_beta
         ex_key: _OptStr = None
         if ref_kinds is not None:
-            rkr = rkb = rk_o
             if sc == src_tm and (in_r or in_b):
+                rkr = rkb = rk_o
                 tk = rec.text_key
                 if in_r:
                     if rel_p[lc](tk) == did or (rel_he[lc] and (tk, did) in rel_e[lc]):
@@ -367,7 +390,9 @@ def _prepare_records_and_ref_kinds(
                         rkb, ex_key = rk_e, tk
                     else:
                         rkb = rk_n
-            rk_byte = rkr | (rkb << 3)
+                rk_byte = rkr | (rkb << 3)
+            else:
+                rk_byte = def_rk
             ref_kinds[idx] = rk_byte
         else:
             rk_byte = def_rk
@@ -380,23 +405,13 @@ def _prepare_records_and_ref_kinds(
                 u64_app(did)
                 u64_app(
                     (rec.pair_first_seen_code << 9)
-                    | int(in_r)
-                    | (int(in_b) << 1)
-                    | (int(rec.has_rel) << 2)
+                    | (1 if in_r else 0)
+                    | (2 if in_b else 0)
+                    | (4 if rec.has_rel else 0)
                     | (rk_byte << 3)
                 )
     for buf in bufs:
         buf.advance(_EXHAUSTED_DOC_ID)
-
-    ord_pairs = sorted(
-        ((sr, sa, c) for sr, inner in span_counts.items() for sa, c in inner.items()),
-        key=lambda x: (-x[2], x[0], x[1]),
-    )
-    span_ids: dict[str, dict[str, int]] = {}
-    ord_spans: list[tuple[int, str, str]] = []
-    for idx, (sr, sa, _) in enumerate(ord_pairs, start=1):
-        span_ids.setdefault(sr, {})[sa] = idx
-        ord_spans.append((idx, sr, sa))
     return ordered, ord_spans, span_ids, ref_kinds
 
 
@@ -411,6 +426,7 @@ def prepare_text_write_data(
     populate_ref_kinds: bool | None = None,
     prepared_dialogue: PreparedDialogueWriteData | None = None,
     rec_shard_targets: Mapping[Locale, Sequence[tuple[int, int, Path]]] | None = None,
+    pre_record_spans: _RecordSpans | None = None,
 ) -> PreparedTextWriteData:
     if prepared_dialogue is not None:
         populate = True if populate_ref_kinds is None else populate_ref_kinds
@@ -435,7 +451,12 @@ def prepare_text_write_data(
     )
     dlg_keys.clear()
     ord_recs, ord_spans, span_ids, ref_kinds = _prepare_records_and_ref_kinds(
-        text_records, populate, dlg_lookups, (ex_r, ex_b), rec_shard_targets=rec_shard_targets
+        text_records,
+        populate,
+        dlg_lookups,
+        (ex_r, ex_b),
+        rec_shard_targets=rec_shard_targets,
+        pre_record_spans=pre_record_spans,
     )
     return PreparedTextWriteData(
         ef_t, ref_t, cnt_t, diff_t, ord_recs, ord_spans, span_ids, ref_kinds
@@ -484,6 +505,21 @@ def _backfill_changelog_diffs(conn: sqlite3.Connection) -> None:
         )
 
 
+def write_static_text_tables(
+    conn: sqlite3.Connection,
+    versions: Iterable[bm.VersionRow],
+    distinct_texts: Iterable[bm.DistinctTextRow],
+    ordered_spans: Sequence[tuple[int, str, str]],
+) -> None:
+    _insert_rows(conn, "versions", map(_astuple, versions))
+    conn.execute("PRAGMA ignore_check_constraints = ON")
+    try:
+        _insert_rows(conn, "distinct_texts", _iter_distinct_text_rows(distinct_texts), bulk=True)
+        _insert_rows(conn, "version_spans", ordered_spans, bulk=True)
+    finally:
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
+
+
 def write_text_tables(
     conn: sqlite3.Connection,
     *,
@@ -499,6 +535,8 @@ def write_text_tables(
     dialogue_result: _DialogueInput = None,
     populate_ref_kinds: bool | None = None,
     prepared: PreparedTextWriteData | None = None,
+    static_written: bool = False,
+    in_transaction: bool = False,
 ) -> None:
     prep = prepared or prepare_text_write_data(
         text_records=text_records,
@@ -510,14 +548,11 @@ def write_text_tables(
         populate_ref_kinds=populate_ref_kinds,
     )
     loc_c, src_c = bm.LOCALE_TO_CODE, bm.TEXT_SOURCE_TO_CODE
-    with _transaction(conn):
-        _insert_rows(conn, "versions", map(_astuple, versions))
+    with contextlib.nullcontext() if in_transaction else sqlite_transaction(conn):
+        if not static_written:
+            write_static_text_tables(conn, versions, distinct_texts, prep.ordered_spans)
         conn.execute("PRAGMA ignore_check_constraints = ON")
         try:
-            _insert_rows(
-                conn, "distinct_texts", _iter_distinct_text_rows(distinct_texts), bulk=True
-            )
-            _insert_rows(conn, "version_spans", prep.ordered_spans, bulk=True)
             lg, sg, spg = loc_c.__getitem__, src_c.__getitem__, prep.span_nested_ids.__getitem__
             def_rk = bm.REF_KIND_OTHER | (bm.REF_KIND_OTHER << 3)
             rks: Iterable[int] = (
@@ -620,7 +655,7 @@ def _line_payload(ln: dm.DialogueLineRecord, smap: Mapping[int, int]) -> _LinePa
         smap[ln.title_speaker_id] if ln.title_speaker_id is not None else None,
         ln.talk_role_type,
         ln.talk_role_id,
-        int(ln.is_choice),
+        1 if ln.is_choice else 0,
         _compact_next_json(ln.next_dialog_ids_json, ln.dialog_node_id),
     )
 
@@ -750,7 +785,7 @@ def write_dialogue_tables(
     def _ins(tbl: str, rows: Iterable[_SqlRow], *, bulk: bool = False) -> None:
         _insert_rows(conn, tbl, rows, bulk=bulk)
 
-    with _transaction(conn):
+    with sqlite_transaction(conn):
         _ins("speakers", prep.speaker_rows)
         act_rows = (
             (ch, a.activity_id, *_norm_pair(a.name_chs, a.name_en), int(a.is_new))
@@ -901,7 +936,7 @@ _BACKFILL_REF_KINDS_SQL: Final = (
 
 def prune_dialogue_excel_overlap(conn: sqlite3.Connection) -> tuple[int, int]:
     if conn.execute("SELECT 1 FROM dialogue_lines LIMIT 1").fetchone() is not None:
-        with _transaction(conn):
+        with sqlite_transaction(conn):
             updated = sum(
                 conn.execute(
                     f"UPDATE text_excel_refs SET in_{s} = 0, first_line_{s} = 0, "
@@ -944,7 +979,7 @@ def finalize_sqlite(
         if prune_overlap:
             prune_dialogue_excel_overlap(conn)
         if not ref_kinds_populated:
-            with _transaction(conn):
+            with sqlite_transaction(conn):
                 conn.execute(_BACKFILL_REF_KINDS_SQL)
         if fk_err := conn.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError(f"SQLite foreign key integrity check failed: {fk_err[:5]}")

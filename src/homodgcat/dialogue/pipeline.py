@@ -44,9 +44,9 @@ type _MetaInputs = tuple[
 ]
 type _DocMap = Mapping[str, int]
 type _DocIds = Mapping[Locale, _DocMap]
-type _WorkKind = Literal["side", "ord", "prev", "ia", "preasm"]
+type _WorkKind = Literal["side", "ord", "voice", "prev", "ia", "preasm"]
 type _WorkArg = list[str] | SubstitutionTable | str | None
-type _IaWork = tuple[dict[str, list[str]], dict[str, dm.RawInterActionInfo], list[Future[str]]]
+type _IaWork = tuple[dict[str, list[str]], list[str], list[Future[str]]]
 type _Raw = dm.RawDialogueSnapshot
 type _Base = dm.DialogueBaselineSnapshot
 type _Res = dm.DialogueBuildResult
@@ -261,7 +261,10 @@ def _collect_metadata_hashes(raw: _Raw) -> set[int]:
         for s in qb.subquests:
             h.update((s.desc_hash, s.step_desc_hash))
     for dn in dm.iter_raw_dialog_nodes(raw):
-        h.update((dn.role_name_hash, dn.title_hash))
+        if dn.role_name_hash:
+            h.add(dn.role_name_hash)
+        if dn.title_hash:
+            h.add(dn.title_hash)
     return {x for x in h if x}
 
 
@@ -304,6 +307,15 @@ def _partition_hashes(
     return rem
 
 
+def _extract_voice_entries(
+    dialogue_reader: SnapshotReader, fm: sm.FieldMapping, cache: ex.DialogueBlobCache | None
+) -> _Voice:
+    vidx = dv.extract_voice_index(dialogue_reader, fm, blob_cache=cache)
+    return tuple(
+        dm.DialogueVoiceEntry(ns, nid, refs) for (ns, nid), refs in sorted(vidx.items()) if refs
+    )
+
+
 def _prepare_text_inputs(
     raw: _Raw, tb: _TextBundle, subs: SubstitutionTable, *, need_valid: bool
 ) -> tuple[_MetaInputs, set[int]]:
@@ -323,7 +335,12 @@ def _prepare_text_inputs(
 
 
 def _extract_side_local(
-    side: _Side, cache: ex.DialogueBlobCache, *, ia: bool = True, ord_t: bool = True
+    side: _Side,
+    cache: ex.DialogueBlobCache,
+    *,
+    ia: bool = True,
+    ord_t: bool = True,
+    voice: bool = True,
 ) -> _ExtractedSide:
     raw = ex.extract_raw_dialogue_snapshot(
         side.primary,
@@ -334,11 +351,8 @@ def _extract_side_local(
         include_ordinary_talks=ord_t,
         blob_cache=cache,
     )
-    vidx = dv.extract_voice_index(side.dialogue, side.field_mapping, blob_cache=cache)
-    voice = tuple(
-        dm.DialogueVoiceEntry(ns, nid, refs) for (ns, nid), refs in sorted(vidx.items()) if refs
-    )
-    return _ExtractedSide(raw, voice)
+    ve = _extract_voice_entries(side.dialogue, side.field_mapping, cache) if voice else ()
+    return _ExtractedSide(raw, ve)
 
 
 def _extract_prev_baseline_local(
@@ -431,6 +445,8 @@ def _worker_run(
                 res = _OrdTalksRes(
                     *ex.extract_ordinary_talks_with_inactive(dlg, fm, tp, version_label=ver)
                 )
+            elif kind == "voice":
+                res = _extract_voice_entries(dlg, fm, None)
             elif kind == "ia":
                 assert isinstance(arg, list)
                 res = ex.extract_interaction_infos_for_paths(dlg, fm, arg, version_label=ver)
@@ -438,7 +454,7 @@ def _worker_run(
                 trees = _PRIMARY_TREES if kind == "side" else _TEXTMAP_ONLY_TREES
                 side, cache = _Side(open_git(ws, trees), dlg, ver, fm, ws), ex.DialogueBlobCache()
                 if kind == "side":
-                    res = _extract_side_local(side, cache, ia=False, ord_t=False)
+                    res = _extract_side_local(side, cache, ia=False, ord_t=False, voice=False)
                 else:
                     assert arg is None or isinstance(arg, SubstitutionTable)
                     res = _extract_prev_baseline_local(side, arg, cache)
@@ -489,30 +505,31 @@ class _StageRunner:
         if sm.BINOUTPUT_INTERACTION_GROUP not in fm.sources or not (
             p2c := ex.collect_interaction_paths(side.dialogue, raw)
         ):
-            return {}, {}, []
+            return {}, [], []
         paths = sorted(p2c)
         k = min(shards, len(paths))
         par = k > 1 and side.git is not None and len(paths) >= _MIN_PARALLEL_TALKS
         nw = (k - 1 if run_coord else k) if par else 0
         futs = [self.submit("ia", f"ia_{tag}_{i}.mp", side.git, paths[i::k]) for i in range(nw)]
         coord = paths[k - 1 :: k] if (par and run_coord) else ([] if par else paths)
+        return p2c, coord, futs
+
+    def finish_ia(self, side: _Side, raw: _Raw, work: _IaWork) -> _Raw:
+        p2c, coord, futs = work
         ia = (
             ex.extract_interaction_infos_for_paths(
-                side.dialogue, fm, coord, version_label=side.version_label
+                side.dialogue, side.field_mapping, coord, version_label=side.version_label
             )
             if coord
             else {}
         )
-        return p2c, ia, futs
-
-    def finish_ia(self, es: _ExtractedSide, work: _IaWork) -> _ExtractedSide:
-        p2c, ia, futs = work
         for fut in futs:
             ia.update(load_msgpack(fut.result(), dict[str, dm.RawInterActionInfo], unlink=True))
         if not ia:
-            return es
-        ia_m = {cfg: info for p, info in ia.items() for cfg in p2c[p]}
-        return _ExtractedSide(msgspec.structs.replace(es.raw, interaction_infos=ia_m), es.voice)
+            return raw
+        return msgspec.structs.replace(
+            raw, interaction_infos={cfg: info for p, info in ia.items() for cfg in p2c[p]}
+        )
 
     def build_state(
         self,
@@ -536,7 +553,10 @@ class _StageRunner:
         return dm.DialogueExtractionState(raw, *meta[:4], prev, beta, voice, pb, meta[4]), der
 
     def run(
-        self, rel_latest: _Side | None, rel_previous: _Side | None, beta_latest: _Side | None
+        self,
+        rel_latest: _Side | None,
+        rel_previous: _Side | None,
+        beta_latest: _Side | None,
     ) -> dict[Channel, _State]:
         boot, subs, pre = self.opts.preloaded_boot, self.opts.subs, self.opts.preassemble
         stages: dict[Channel, _State] = {}
@@ -549,6 +569,8 @@ class _StageRunner:
             rs_fut = self.submit("side", "rel.mp", rel_latest.git)
             bt_fut = self.submit("ord", "bt.mp", b_git) if b_git else None
             bs_fut = self.submit("side", "beta.mp", b_git) if b_git else None
+            vr_fut = self.submit("voice", "vrel.mp", rel_latest.git)
+            vb_fut = self.submit("voice", "vbeta.mp", b_git) if b_git else None
             rel_tb = _load_side_textmaps(rel_latest, "REL", boot)
             if beta_latest is not None:
                 beta_tb = _load_side_textmaps(beta_latest, "BETA", boot)
@@ -556,22 +578,32 @@ class _StageRunner:
             ia_w = self.start_ia(
                 rel_latest, rel_ex.raw, min(self.workers, 4), "rel", run_coord=True
             )
-            rel_ex = self.finish_ia(rel_ex, ia_w)
             beta_ia: _IaWork | None = None
             if beta_latest is not None and bs_fut is not None and bt_fut is not None:
                 beta_ex = self.join_side(bs_fut, bt_fut)
-                b_sh = min(self.workers - 1 if pre else self.workers, 3)
-                beta_ia = self.start_ia(beta_latest, beta_ex.raw, b_sh, "beta", run_coord=False)
+                beta_ia = self.start_ia(
+                    beta_latest, beta_ex.raw, min(self.workers, 3), "beta", run_coord=False
+                )
+            rel_valid: set[int] = set()
             if pre and beta_latest is not None:
-                rel_meta, valid = _prepare_text_inputs(rel_ex.raw, rel_tb, subs, need_valid=True)
+                rel_meta, rel_valid = _prepare_text_inputs(
+                    rel_ex.raw, rel_tb, subs, need_valid=True
+                )
                 rel_tb = None
-                task = _PreasmRelTask(rel_ex.raw, frozenset(valid), rel_meta, subs, rel_ex.voice)
+            v_type = tuple[dm.DialogueVoiceEntry, ...]
+            rel_raw = self.finish_ia(rel_latest, rel_ex.raw, ia_w)
+            rel_voice = load_msgpack(vr_fut.result(), v_type, unlink=True)
+            rel_ex = _ExtractedSide(rel_raw, rel_voice)
+            if pre and beta_latest is not None and rel_meta is not None:
+                task = _PreasmRelTask(rel_raw, frozenset(rel_valid), rel_meta, subs, rel_voice)
                 tpath = dump_msgpack(self.ipc_root / "preasm_rel_task.mp", task)
                 rel_pfut = self.submit("preasm", "preasm_rel.mp", arg=tpath)
-            if beta_ex is not None and beta_ia is not None:
-                beta_ex = self.finish_ia(beta_ex, beta_ia)
             if rel_previous is not None and rel_previous.git is not None:
                 prev_fut = self.submit("prev", "prev_base.mp", rel_previous.git, subs)
+            if beta_latest is not None and beta_ex is not None and beta_ia is not None:
+                beta_raw = self.finish_ia(beta_latest, beta_ex.raw, beta_ia)
+                beta_voice = load_msgpack(vb_fut.result(), v_type, unlink=True) if vb_fut else ()
+                beta_ex = _ExtractedSide(beta_raw, beta_voice)
         elif rel_latest is not None:
             rel_ex = _extract_side_local(rel_latest, self.cache)
             rel_tb = _load_side_textmaps(rel_latest, "REL", boot)
