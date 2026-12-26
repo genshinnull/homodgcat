@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+import gc
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -17,10 +20,23 @@ from homodgcat.schemas.resolve_dialogue import resolve_dialogue_schemas
 from homodgcat.schemas.solver import ResolverEnv
 from homodgcat.schemas.validator import validate_snapshot_schema
 from homodgcat.sources import timeline as source_timeline
-from homodgcat.sources.base import DIALOGUE_TREE_PATHS, SourceError
+from homodgcat.sources.base import SourceError
 
-_SCHEMA_PATHS: tuple[str, ...] = ("TextMap", "ExcelBinOutput", *DIALOGUE_TREE_PATHS)
+_CORE_SCHEMA_PATHS: tuple[str, ...] = ("TextMap", "ExcelBinOutput")
 _CHECK_ERRORS = (schema_models.SchemaError, SourceError, OSError, KeyError, ValueError)
+
+type _SchemaPair = tuple[schema_models.FieldMapping, schema_models.ResolutionReport]
+
+
+@contextlib.contextmanager
+def _suspend_gc() -> Generator[None]:
+    if was_enabled := gc.isenabled():
+        gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +46,8 @@ class _ResolveJob:
     version_label: str
     primary_spec: source_timeline.SnapshotReaderSpec
     config: schema_models.ResolverConfig | None
+    include_dialogue: bool | None = None
+    core_result: _SchemaPair | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,12 +57,10 @@ class _PreparedResolver:
     job: _ResolveJob | None
 
 
-def _resolve_worker(
-    job: _ResolveJob,
-) -> tuple[schema_models.FieldMapping, schema_models.ResolutionReport]:
+def _resolve_worker(job: _ResolveJob) -> _SchemaPair:
     with source_timeline.git_sessions() as sessions:
         primary = source_timeline.open_reader_from_spec(
-            job.primary_spec, sessions, tree_paths=_SCHEMA_PATHS
+            job.primary_spec, sessions, tree_paths=_CORE_SCHEMA_PATHS
         )
         snapshot = source_timeline.Snapshot(
             job.version,
@@ -54,7 +70,31 @@ def _resolve_worker(
             False,
             job.version,
         )
-        return resolve_snapshot_schema(snapshot, config=job.config, version_label=job.version_label)
+        return resolve_snapshot_schema(
+            snapshot,
+            config=job.config,
+            version_label=job.version_label,
+            include_dialogue=job.include_dialogue,
+            core_result=job.core_result,
+        )
+
+
+def _resolve_core_boot_worker(job: _ResolveJob) -> schema_models.CoreSchemaBootData:
+    with source_timeline.git_sessions() as sessions:
+        primary = source_timeline.open_reader_from_spec(
+            job.primary_spec, sessions, tree_paths=_CORE_SCHEMA_PATHS
+        )
+        snapshot = source_timeline.Snapshot(
+            job.version,
+            job.seq_idx,
+            primary,
+            primary,
+            False,
+            job.version,
+        )
+        return resolve_snapshot_core_boot(
+            snapshot, config=job.config, version_label=job.version_label
+        )
 
 
 def resolve_snapshot_schema(
@@ -63,48 +103,134 @@ def resolve_snapshot_schema(
     config: schema_models.ResolverConfig | None = None,
     version_label: str | None = None,
     include_dialogue: bool | None = None,
-) -> tuple[schema_models.FieldMapping, schema_models.ResolutionReport]:
+    core_result: _SchemaPair | None = None,
+) -> _SchemaPair:
     cfg = config if config is not None else schema_models.ResolverConfig()
+    snapshot = _narrow_snapshot(snapshot)
     channel = snapshot.version.channel
-    should_resolve_dialogue = (
-        include_dialogue
-        if include_dialogue is not None
-        else helpers.snapshot_has_dialogue_sources(snapshot)
+    want_dialogue_check = include_dialogue is not False and (
+        include_dialogue is True or helpers.snapshot_has_dialogue_excel_sources(snapshot)
     )
-    cache = helpers.SnapshotDataCache(snapshot)
-    textmap_keys, textmap_lengths = cache.textmap_keys_and_lengths(
-        include_lengths=should_resolve_dialogue
-    )
-    if not textmap_keys:
-        raise schema_models.SchemaResolutionError(
-            f"Snapshot {snapshot.version.label} has no numeric TextMap keys for schema resolution"
+    with _suspend_gc(), helpers.SnapshotDataCache(snapshot) as cache:
+        textmap_keys, textmap_lengths = cache.textmap_keys_and_lengths(
+            include_lengths=want_dialogue_check
         )
-    env = ResolverEnv(cache, textmap_keys, textmap_lengths, channel, cfg)
-    resolve_core_text_schemas(env)
-    if should_resolve_dialogue:
-        resolve_dialogue_schemas(env)
-    out_version = snapshot.version.label if version_label is None else version_label
-    mapping = schema_models.FieldMapping(version=out_version, sources=env.sources_out)
-    validate_snapshot_schema(
+        if not textmap_keys:
+            raise schema_models.SchemaResolutionError(
+                f"Snapshot {snapshot.version.label} has no numeric TextMap keys "
+                "for schema resolution"
+            )
+        env = ResolverEnv(cache, textmap_keys, textmap_lengths, channel, cfg)
+        if core_result is not None:
+            env.sources_out.update(core_result[0].sources)
+            env.diagnostics.extend(core_result[1].diagnostics)
+        else:
+            resolve_core_text_schemas(env)
+        should_resolve_dialogue = (
+            include_dialogue
+            if include_dialogue is not None
+            else (
+                want_dialogue_check
+                and cache.has_binoutput_group(schema_models.BINOUTPUT_TALK_GROUP)
+                and cache.has_binoutput_group(schema_models.BINOUTPUT_QUEST_GROUP)
+            )
+        )
+        if should_resolve_dialogue:
+            resolve_dialogue_schemas(env)
+        out_version = snapshot.version.label if version_label is None else version_label
+        mapping = schema_models.FieldMapping(version=out_version, sources=env.sources_out)
+        validate_snapshot_schema(
+            snapshot,
+            mapping,
+            config=cfg,
+            include_dialogue=should_resolve_dialogue,
+            cache=cache,
+        )
+        return mapping, schema_models.ResolutionReport(
+            version=out_version, diagnostics=tuple(env.diagnostics)
+        )
+
+
+def resolve_snapshot_core_schema(
+    snapshot: source_timeline.Snapshot,
+    *,
+    config: schema_models.ResolverConfig | None = None,
+    version_label: str | None = None,
+) -> _SchemaPair:
+    return resolve_snapshot_schema(
         snapshot,
-        mapping,
-        config=cfg,
-        include_dialogue=should_resolve_dialogue,
-        cache=cache,
+        config=config,
+        version_label=version_label,
+        include_dialogue=False,
     )
-    return mapping, schema_models.ResolutionReport(
-        version=out_version, diagnostics=tuple(env.diagnostics)
-    )
+
+
+def resolve_snapshot_core_boot(
+    snapshot: source_timeline.Snapshot,
+    *,
+    config: schema_models.ResolverConfig | None = None,
+    version_label: str | None = None,
+) -> schema_models.CoreSchemaBootData:
+    cfg = config if config is not None else schema_models.ResolverConfig()
+    snapshot = _narrow_snapshot(snapshot)
+    channel = snapshot.version.channel
+    with _suspend_gc(), helpers.SnapshotDataCache(snapshot) as cache:
+        textmap_keys, textmap_lengths = cache.textmap_keys_and_lengths(
+            include_lengths=False, retain_locale_maps=True
+        )
+        if not textmap_keys:
+            raise schema_models.SchemaResolutionError(
+                f"Snapshot {snapshot.version.label} has no numeric TextMap keys "
+                "for schema resolution"
+            )
+        env = ResolverEnv(cache, textmap_keys, textmap_lengths, channel, cfg)
+        resolve_core_text_schemas(env)
+        out_version = snapshot.version.label if version_label is None else version_label
+        mapping = schema_models.FieldMapping(version=out_version, sources=env.sources_out)
+        validate_snapshot_schema(
+            snapshot,
+            mapping,
+            config=cfg,
+            include_dialogue=False,
+            cache=cache,
+        )
+        report = schema_models.ResolutionReport(
+            version=out_version, diagnostics=tuple(env.diagnostics)
+        )
+        return cache.extract_core_boot_data(mapping, report)
+
+
+def _narrow_snapshot(snapshot: source_timeline.Snapshot) -> source_timeline.Snapshot:
+    narrow = source_timeline.narrow_reader(snapshot.primary_reader, _CORE_SCHEMA_PATHS)
+    if narrow is not snapshot.primary_reader:
+        return replace(snapshot, primary_reader=narrow)
+    return snapshot
 
 
 def _resolve_narrow(
+    item: _PreparedResolver,
+    config: schema_models.ResolverConfig | None,
+    *,
+    include_dialogue: bool | None = None,
+    core_result: _SchemaPair | None = None,
+) -> _SchemaPair:
+    return resolve_snapshot_schema(
+        _narrow_snapshot(item.snapshot),
+        config=config,
+        version_label=item.version_label,
+        include_dialogue=include_dialogue,
+        core_result=core_result,
+    )
+
+
+def _resolve_core_boot_narrow(
     item: _PreparedResolver, config: schema_models.ResolverConfig | None
-) -> tuple[schema_models.FieldMapping, schema_models.ResolutionReport]:
-    snapshot = item.snapshot
-    narrow = source_timeline.narrow_reader(snapshot.primary_reader, _SCHEMA_PATHS)
-    if narrow is not snapshot.primary_reader:
-        snapshot = replace(snapshot, primary_reader=narrow)
-    return resolve_snapshot_schema(snapshot, config=config, version_label=item.version_label)
+) -> schema_models.CoreSchemaBootData:
+    return resolve_snapshot_core_boot(
+        _narrow_snapshot(item.snapshot),
+        config=config,
+        version_label=item.version_label,
+    )
 
 
 def active_schema_snapshots(
@@ -123,14 +249,17 @@ def active_schema_snapshots(
 
 
 def _prepare_jobs(
-    timeline: source_timeline.SnapshotTimeline,
+    snapshots: Sequence[source_timeline.Snapshot],
     *,
     config: schema_models.ResolverConfig | None,
+    include_dialogue: bool | None = None,
+    core_results: Mapping[str, _SchemaPair] | None = None,
 ) -> list[_PreparedResolver]:
     prepared: list[_PreparedResolver] = []
-    for snapshot in active_schema_snapshots(timeline):
+    for snapshot in snapshots:
         version_label = schema_loader.mapping_version_label(snapshot.version)
         primary_spec = source_timeline.reader_to_spec(snapshot.primary_reader)
+        core_result = core_results.get(version_label) if core_results is not None else None
         job = (
             _ResolveJob(
                 snapshot.version,
@@ -138,6 +267,8 @@ def _prepare_jobs(
                 version_label,
                 primary_spec,
                 config,
+                include_dialogue=include_dialogue,
+                core_result=core_result,
             )
             if primary_spec is not None
             else None
@@ -146,32 +277,66 @@ def _prepare_jobs(
     return prepared
 
 
+def _execute_prepared[T](
+    prepared: Sequence[_PreparedResolver],
+    *,
+    worker_fn: Callable[[_ResolveJob], T],
+    local_fn: Callable[[_PreparedResolver], T],
+    max_workers: int | None,
+    executor: ProcessPoolExecutor | None,
+) -> list[T]:
+    jobs = [item.job for item in prepared if item.job is not None]
+    if len(jobs) < 2 or len(jobs) != len(prepared):
+        return [local_fn(item) for item in prepared]
+    local_idx = len(prepared) - 1
+    worker_indices = [idx for idx in range(len(prepared)) if idx != local_idx]
+    if executor is not None:
+        futures = {idx: executor.submit(worker_fn, jobs[idx]) for idx in worker_indices}
+        by_idx: dict[int, T] = {local_idx: local_fn(prepared[local_idx])}
+        by_idx.update({idx: future.result() for idx, future in futures.items()})
+        return [by_idx[idx] for idx in range(len(prepared))]
+    schema_workers = resolve_build_concurrency(max_workers).schema_workers
+    spawn_cap = min(len(worker_indices), max(0, schema_workers - 1))
+    if spawn_cap < 1:
+        return [local_fn(item) for item in prepared]
+    with spawn_executor(spawn_cap) as owned_executor:
+        futures = {idx: owned_executor.submit(worker_fn, jobs[idx]) for idx in worker_indices}
+        by_idx = {local_idx: local_fn(prepared[local_idx])}
+        by_idx.update({idx: future.result() for idx, future in futures.items()})
+    return [by_idx[idx] for idx in range(len(prepared))]
+
+
 def resolve_active_schemas(
     timeline: source_timeline.SnapshotTimeline,
     *,
     out_dir: Path | None = None,
     config: schema_models.ResolverConfig | None = None,
     max_workers: int | None = None,
-) -> dict[str, tuple[schema_models.FieldMapping, schema_models.ResolutionReport]]:
-    schema_workers = resolve_build_concurrency(max_workers).schema_workers
-    prepared = _prepare_jobs(timeline, config=config)
-    jobs = [item.job for item in prepared if item.job is not None]
-    spawn_cap = min(2, max(0, schema_workers - 1))
-    if spawn_cap >= 1 and len(jobs) >= 2 and len(jobs) == len(prepared):
-        local_idx = max(
-            range(len(prepared)),
-            key=lambda idx: (helpers.snapshot_has_dialogue_sources(prepared[idx].snapshot), idx),
-        )
-        worker_indices = [idx for idx in range(len(prepared)) if idx != local_idx]
-        with spawn_executor(min(spawn_cap, len(worker_indices))) as executor:
-            futures = {idx: executor.submit(_resolve_worker, jobs[idx]) for idx in worker_indices}
-            by_idx = {local_idx: _resolve_narrow(prepared[local_idx], config)}
-            by_idx.update({idx: future.result() for idx, future in futures.items()})
-        pairs = [by_idx[idx] for idx in range(len(prepared))]
-    else:
-        pairs = [_resolve_narrow(item, config) for item in prepared]
-
-    results: dict[str, tuple[schema_models.FieldMapping, schema_models.ResolutionReport]] = {}
+    snapshots: Sequence[source_timeline.Snapshot] | None = None,
+    core_results: Mapping[str, _SchemaPair] | None = None,
+    executor: ProcessPoolExecutor | None = None,
+) -> dict[str, _SchemaPair]:
+    target_snapshots = active_schema_snapshots(timeline) if snapshots is None else tuple(snapshots)
+    prepared = _prepare_jobs(
+        target_snapshots,
+        config=config,
+        include_dialogue=None,
+        core_results=core_results,
+    )
+    pairs = _execute_prepared(
+        prepared,
+        worker_fn=_resolve_worker,
+        local_fn=lambda item: _resolve_narrow(
+            item,
+            config,
+            core_result=(
+                core_results.get(item.version_label) if core_results is not None else None
+            ),
+        ),
+        max_workers=max_workers,
+        executor=executor,
+    )
+    results: dict[str, _SchemaPair] = {}
     for item, (mapping, report) in zip(prepared, pairs, strict=True):
         results[item.version_label] = (mapping, report)
         if out_dir is not None:
@@ -181,11 +346,74 @@ def resolve_active_schemas(
     return results
 
 
+def resolve_core_active_schemas(
+    timeline: source_timeline.SnapshotTimeline,
+    *,
+    out_dir: Path | None = None,
+    config: schema_models.ResolverConfig | None = None,
+    max_workers: int | None = None,
+    snapshots: Sequence[source_timeline.Snapshot] | None = None,
+    executor: ProcessPoolExecutor | None = None,
+) -> dict[str, _SchemaPair]:
+    target_snapshots = active_schema_snapshots(timeline) if snapshots is None else tuple(snapshots)
+    prepared = _prepare_jobs(
+        target_snapshots,
+        config=config,
+        include_dialogue=False,
+    )
+    pairs = _execute_prepared(
+        prepared,
+        worker_fn=_resolve_worker,
+        local_fn=lambda item: _resolve_narrow(item, config, include_dialogue=False),
+        max_workers=max_workers,
+        executor=executor,
+    )
+    results: dict[str, _SchemaPair] = {}
+    for item, (mapping, report) in zip(prepared, pairs, strict=True):
+        results[item.version_label] = (mapping, report)
+        if out_dir is not None:
+            schema_loader.save_field_mapping(
+                mapping, out_dir / schema_loader.mapping_filename_for_version(item.snapshot.version)
+            )
+    return results
+
+
+def resolve_core_active_schemas_with_boot(
+    timeline: source_timeline.SnapshotTimeline,
+    *,
+    out_dir: Path | None = None,
+    config: schema_models.ResolverConfig | None = None,
+    max_workers: int | None = None,
+    snapshots: Sequence[source_timeline.Snapshot] | None = None,
+    executor: ProcessPoolExecutor | None = None,
+) -> dict[str, schema_models.CoreSchemaBootData]:
+    target_snapshots = active_schema_snapshots(timeline) if snapshots is None else tuple(snapshots)
+    prepared = _prepare_jobs(
+        target_snapshots,
+        config=config,
+        include_dialogue=False,
+    )
+    items = _execute_prepared(
+        prepared,
+        worker_fn=_resolve_core_boot_worker,
+        local_fn=lambda item: _resolve_core_boot_narrow(item, config),
+        max_workers=max_workers,
+        executor=executor,
+    )
+    results: dict[str, schema_models.CoreSchemaBootData] = {}
+    for item, boot_data in zip(prepared, items, strict=True):
+        results[item.version_label] = boot_data
+        if out_dir is not None:
+            schema_loader.save_field_mapping(
+                boot_data.mapping,
+                out_dir / schema_loader.mapping_filename_for_version(item.snapshot.version),
+            )
+    return results
+
+
 def _collect_check_items(
     prepared: Sequence[_PreparedResolver],
-    getters: Sequence[
-        Callable[[], tuple[schema_models.FieldMapping, schema_models.ResolutionReport]]
-    ],
+    getters: Sequence[Callable[[], _SchemaPair]],
     include_diagnostics: bool,
 ) -> tuple[schema_models.SchemaCheckItem, ...]:
     items: list[schema_models.SchemaCheckItem] = []
@@ -226,14 +454,36 @@ def check_active_schemas(
     max_workers: int | None = None,
 ) -> schema_models.SchemaCheckReport:
     schema_workers = resolve_build_concurrency(max_workers).schema_workers
-    prepared = _prepare_jobs(timeline, config=config)
+    prepared = _prepare_jobs(active_schema_snapshots(timeline), config=config)
     jobs = [item.job for item in prepared if item.job is not None]
-    if schema_workers > 1 and len(jobs) >= 2 and len(jobs) == len(prepared):
-        with spawn_executor(min(schema_workers, len(jobs))) as executor:
-            futures = [executor.submit(_resolve_worker, job) for job in jobs]
-            items = _collect_check_items(
-                prepared, [future.result for future in futures], include_diagnostics
-            )
+    spawn_cap = min(max(0, len(jobs) - 1), max(0, schema_workers - 1))
+    if spawn_cap >= 1 and len(jobs) >= 2 and len(jobs) == len(prepared):
+        local_idx = len(prepared) - 1
+        with spawn_executor(spawn_cap) as executor:
+            futures = {
+                idx: executor.submit(_resolve_worker, jobs[idx])
+                for idx in range(len(prepared))
+                if idx != local_idx
+            }
+            local_item = prepared[local_idx]
+            try:
+                local_pair: _SchemaPair | None = _resolve_narrow(local_item, config)
+                local_err: BaseException | None = None
+            except _CHECK_ERRORS as exc:
+                local_pair = None
+                local_err = exc
+
+            def _get_local() -> _SchemaPair:
+                if local_err is not None:
+                    raise local_err
+                assert local_pair is not None
+                return local_pair
+
+            getters: list[Callable[[], _SchemaPair]] = [
+                _get_local if idx == local_idx else futures[idx].result
+                for idx in range(len(prepared))
+            ]
+            items = _collect_check_items(prepared, getters, include_diagnostics)
     else:
         getters = [
             partial(

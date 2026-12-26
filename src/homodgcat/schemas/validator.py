@@ -36,58 +36,131 @@ def validate_source_fields(
     local_nested[""] = rows
     declared_fields = set(required_fields) | set(optional_fields)
 
+    pending_events: list[tuple[str, str, str, schema_models.FieldKind | None]] = []
+    checks_by_prefix: dict[str, list[tuple[int, str, schema_models.FieldKind]]] = {}
+    prefix_order: list[str] = []
+
     for canon, is_required in (
         *((field_name, True) for field_name in required_fields),
         *((field_name, False) for field_name in optional_fields),
     ):
         if not (raw_key := field_map.get(canon)):
             if is_required:
-                errors.append(f"Missing mapping for {source_path}.{canon}")
+                pending_events.append(
+                    ("err", f"Missing mapping for {source_path}.{canon}", "", None)
+                )
             elif raw_key is not None:
-                errors.append(
-                    f"Empty raw key mapping for optional {source_path}.{canon}; "
-                    "omit absent optional fields instead"
+                pending_events.append(
+                    (
+                        "err",
+                        (
+                            f"Empty raw key mapping for optional {source_path}.{canon}; "
+                            "omit absent optional fields instead"
+                        ),
+                        "",
+                        None,
+                    )
                 )
             continue
 
         parent_prefix = canon.rpartition(".")[0]
         dedup_key = (parent_prefix, raw_key)
         if dedup_key in seen_raw:
-            errors.append(
-                f"Duplicate raw key {raw_key!r} mapped to both "
-                f"{source_path}.{seen_raw[dedup_key]} and {source_path}.{canon}"
+            pending_events.append(
+                (
+                    "err",
+                    (
+                        f"Duplicate raw key {raw_key!r} mapped to both "
+                        f"{source_path}.{seen_raw[dedup_key]} and {source_path}.{canon}"
+                    ),
+                    "",
+                    None,
+                )
             )
         else:
             seen_raw[dedup_key] = canon
 
-        target_rows = rows
         if parent_prefix:
             parts = canon.split(".")
             ancestors = [".".join(parts[:idx]) for idx in range(1, len(parts))]
             if all(field_map.get(anc) for anc in ancestors):
                 if parent_prefix not in local_nested:
-                    local_nested[parent_prefix] = helpers.extract_nested_rows(
-                        rows, [field_map[anc] for anc in ancestors]
-                    )
-                target_rows = local_nested[parent_prefix]
+                    cur_rows: Sequence[Mapping[str, object]] = rows
+                    for anc in ancestors:
+                        if anc in local_nested:
+                            cur_rows = local_nested[anc]
+                        else:
+                            raw_anc = field_map[anc]
+                            cur_rows = (
+                                cache.nested_rows(cur_rows, raw_anc)
+                                if cache is not None
+                                else helpers.extract_nested_rows(cur_rows, [raw_anc])
+                            )
+                            local_nested[anc] = cur_rows
+                    local_nested[parent_prefix] = cur_rows
             elif any(anc in declared_fields for anc in ancestors):
                 continue
+            else:
+                parent_prefix = ""
 
         expected_kind = field_kinds[(source_path, canon)]
-        if not (
-            cache.source_profile(target_rows).matches_kind(raw_key, expected_kind)
-            if cache is not None and cache.has_source_profile(target_rows)
-            else helpers.field_matches_kind(target_rows, raw_key, expected_kind)
+        event_idx = len(pending_events)
+        pending_events.append(("check", canon, raw_key, expected_kind))
+        if parent_prefix not in checks_by_prefix:
+            checks_by_prefix[parent_prefix] = []
+            prefix_order.append(parent_prefix)
+        checks_by_prefix[parent_prefix].append((event_idx, raw_key, expected_kind))
+
+    check_results: dict[int, bool] = {}
+    for parent_prefix in prefix_order:
+        target_rows = local_nested[parent_prefix]
+        group_checks = checks_by_prefix[parent_prefix]
+        if cache is not None and cache.has_source_profile(target_rows):
+            profile = cache.source_profile(target_rows)
+            for event_idx, raw_key, expected_kind in group_checks:
+                check_results[event_idx] = profile.matches_kind(raw_key, expected_kind)
+        elif (
+            cache is not None
+            and (sup_profile := cache.superset_source_profile(target_rows)) is not None
         ):
+            fallback_checks: list[tuple[int, str, schema_models.FieldKind]] = []
+            for event_idx, raw_key, expected_kind in group_checks:
+                if sup_profile.matches_kind(raw_key, expected_kind):
+                    check_results[event_idx] = any(
+                        row.get(raw_key) is not None for row in target_rows
+                    )
+                else:
+                    fallback_checks.append((event_idx, raw_key, expected_kind))
+            if fallback_checks:
+                results = helpers.fields_match_kinds(
+                    target_rows,
+                    [(raw_key, expected_kind) for _, raw_key, expected_kind in fallback_checks],
+                )
+                for (event_idx, _, _), matched in zip(fallback_checks, results, strict=True):
+                    check_results[event_idx] = matched
+        else:
+            results = helpers.fields_match_kinds(
+                target_rows,
+                [(raw_key, expected_kind) for _, raw_key, expected_kind in group_checks],
+            )
+            for (event_idx, _, _), matched in zip(group_checks, results, strict=True):
+                check_results[event_idx] = matched
+
+    for event_idx, (ev_type, canon_or_msg, raw_key, expected_kind) in enumerate(pending_events):
+        if ev_type == "err":
+            errors.append(canon_or_msg)
+            continue
+        assert expected_kind is not None
+        if not check_results[event_idx]:
             errors.append(
-                f"{source_path}.{canon} -> {raw_key!r}: column missing or fails "
+                f"{source_path}.{canon_or_msg} -> {raw_key!r}: column missing or fails "
                 f"expected JSON type {expected_kind!r}"
             )
             continue
         diagnostics.append(
             schema_models.FieldDiagnostic(
                 source=source_path,
-                canonical_field=canon,
+                canonical_field=canon_or_msg,
                 raw_key=raw_key,
                 detail=f"type={expected_kind} ok",
             )
@@ -124,7 +197,8 @@ class _Validator:
         sources: Sequence[str],
         errors_out: list[str],
         *,
-        loader: Callable[[str, Mapping[str, str]], list[dict[str, object]] | None] | None = None,
+        loader: Callable[[str, Mapping[str, str]], Sequence[Mapping[str, object]] | None]
+        | None = None,
         track_nested: bool = False,
         optional_sources: frozenset[str] = frozenset(),
     ) -> None:
@@ -176,7 +250,7 @@ class _Validator:
         if (cached := self.bin_nested.get(source_path, {}).get(key)) is not None:
             return cached
         base_rows = self.loaded[source_path] if parent_rows is None else parent_rows
-        return helpers.extract_nested_rows(base_rows, [self.mapping.get_fields(source_path)[key]])
+        return self.cache.nested_rows(base_rows, self.mapping.get_fields(source_path)[key])
 
     def ids(self, source_path: str, field_name: str = "id") -> set[int]:
         return helpers.collect_int_ids(
@@ -208,6 +282,7 @@ class _Validator:
             raw_key,
             self.textmap_keys,
             positive_only=False,
+            strict_int=True,
         )
         if (
             (require_nonzero and non_zero == 0)
@@ -235,9 +310,11 @@ class _Validator:
         target_rows = self.loaded[source_path] if rows is None else rows
         threshold = self.cfg.min_fk_join_rate if min_rate is None else min_rate
         _, hits, rate = (
-            helpers.int_list_fk_stats(target_rows, raw_key, target_ids)
+            helpers.int_list_fk_stats(target_rows, raw_key, target_ids, strict_int_list=True)
             if is_list
-            else helpers.int_hit_stats(target_rows, raw_key, target_ids, divisor=divisor)
+            else helpers.int_hit_stats(
+                target_rows, raw_key, target_ids, divisor=divisor, strict_int=True
+            )
         )
         if hits < min_matches or rate < threshold:
             self.errors.append(
@@ -320,7 +397,9 @@ def _validate_dialogue_sources(
     )
     storyboard_stems: set[int] = set()
 
-    def _load_bin(source_path: str, field_map: Mapping[str, str]) -> list[dict[str, object]] | None:
+    def _load_bin(
+        source_path: str, field_map: Mapping[str, str]
+    ) -> Sequence[Mapping[str, object]] | None:
         nonlocal storyboard_stems
         limit = (
             validator.cfg.talk_sample_size
@@ -328,23 +407,19 @@ def _validate_dialogue_sources(
             in (schema_models.BINOUTPUT_TALK_GROUP, schema_models.BINOUTPUT_INTERACTION_GROUP)
             else None
         )
-        raw_pairs = validator.cache.binoutput_group_docs(source_path, max_files=limit)
+        raw_docs = validator.cache.binoutput_group_values(source_path, max_files=limit)
         if source_path == schema_models.BINOUTPUT_STORYBOARD_GROUP:
             storyboard_stems = validator.cache.storyboard_stems()
         required_element_keys = validator.mapping.sources[source_path].required_element_keys
-        active = [
-            doc
-            for _, doc in raw_pairs
-            if helpers.is_active_binoutput_doc(
-                doc, source_path, field_map, required_element_keys=required_element_keys
-            )
-        ]
+        active = helpers.filter_active_binoutput_docs(
+            raw_docs, source_path, field_map, required_element_keys=required_element_keys
+        )
         if not active:
             struct_errors.append(
                 f"{source_path}: 0 active files matched FieldMapping after stale-file exclusion"
             )
             return None
-        return active
+        return validator.cache.canonicalize_source_rows(source_path, active)
 
     validator.load_batch(
         schema_models.DIALOGUE_BINOUTPUT_GROUPS,
@@ -713,7 +788,24 @@ def _validate_dialogue_sources(
         ia_fields = validator.mapping.get_fields(schema_models.BINOUTPUT_INTERACTION_GROUP)
         ia_action_rows = validator.nested(schema_models.BINOUTPUT_INTERACTION_GROUP, "group")
         ia_type_key = ia_fields["group.type"]
-        ia_dialog_rows = [row for row in ia_action_rows if row.get(ia_type_key) == "DIALOG"]
+        ia_dialog_rows: list[Mapping[str, object]] = []
+        ia_other_rows: list[Mapping[str, object]] = []
+        ia_bs_rows: list[Mapping[str, object]] = []
+        ia_select_rows: list[Mapping[str, object]] = []
+        ia_cs_rows: list[Mapping[str, object]] = []
+        for row in ia_action_rows:
+            rt = row.get(ia_type_key)
+            if rt == "DIALOG":
+                ia_dialog_rows.append(row)
+            elif rt == "BLACK_SCREEN":
+                ia_other_rows.append(row)
+                ia_bs_rows.append(row)
+            elif rt in _INTERACTION_OTHER_DIALOG_TYPES:
+                ia_other_rows.append(row)
+            elif rt == "DIALOG_SELECT":
+                ia_select_rows.append(row)
+            elif rt == "CUTSCENE":
+                ia_cs_rows.append(row)
         known_dialog_ids = validator.ids(schema_models.TALK_EXCEL_TABLE, "initDialog")
         for src_grp in (schema_models.BINOUTPUT_TALK_GROUP, schema_models.BINOUTPUT_QUEST_GROUP):
             if src_grp in validator.loaded:
@@ -738,11 +830,6 @@ def _validate_dialogue_sources(
                 min_matches=1,
             )
         if "group.dialogIDOther" in ia_fields:
-            ia_other_rows = [
-                row
-                for row in ia_action_rows
-                if row.get(ia_type_key) in _INTERACTION_OTHER_DIALOG_TYPES
-            ]
             validator.fk(
                 schema_models.BINOUTPUT_INTERACTION_GROUP,
                 "group.dialogIDOther",
@@ -752,9 +839,8 @@ def _validate_dialogue_sources(
                 min_matches=1,
             )
         if "group.audioDialogID" in ia_fields:
-            ia_bs_rows = [row for row in ia_action_rows if row.get(ia_type_key) == "BLACK_SCREEN"]
             audio_key = ia_fields["group.audioDialogID"]
-            if any(audio_key in row for row in ia_action_rows if row.get(ia_type_key) == "DIALOG"):
+            if any(audio_key in row for row in ia_dialog_rows):
                 validator.errors.append(
                     f"{schema_models.BINOUTPUT_INTERACTION_GROUP}.group.audioDialogID "
                     f"({audio_key!r}): unexpectedly present on DIALOG actions"
@@ -776,9 +862,6 @@ def _validate_dialogue_sources(
                     min_matches=1,
                 )
         if "group.dialogIDList" in ia_fields:
-            ia_select_rows = [
-                row for row in ia_action_rows if row.get(ia_type_key) == "DIALOG_SELECT"
-            ]
             validator.fk(
                 schema_models.BINOUTPUT_INTERACTION_GROUP,
                 "group.dialogIDList",
@@ -818,7 +901,6 @@ def _validate_dialogue_sources(
                 if is_ascii_int(stem := path.rsplit("/", 1)[-1].removesuffix(".json"))
             }
             if cutscene_stems:
-                ia_cs_rows = [row for row in ia_action_rows if row.get(ia_type_key) == "CUTSCENE"]
                 validator.fk(
                     schema_models.BINOUTPUT_INTERACTION_GROUP,
                     "group.cutsceneIndex",

@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from homodgcat.core.types import Channel
+from homodgcat.core.logging import spawn_executor
+from homodgcat.core.types import LOCALES, Channel
 from homodgcat.core.version import beta_series_label, parse_version
 from homodgcat.dialogue import extractors as dialogue_extractors
 from homodgcat.schemas import helpers as schema_helpers
@@ -17,6 +18,9 @@ from homodgcat.schemas import resolver as schema_resolver
 from homodgcat.schemas import solver as schema_solver
 from homodgcat.schemas import validator as schema_validator
 from homodgcat.sources.timeline import Snapshot, load_timeline
+from homodgcat.text import excel as text_excel
+from homodgcat.text import extractors as text_extractors
+from homodgcat.text import metadata as text_metadata
 
 from . import _fixtures as fx
 
@@ -584,3 +588,198 @@ class TestSchemas:
             (lnk.talk_id, lnk.target_id) for lnk in raw_non_ord.storyboard_group_links
         )
         assert got_links == sorted(expected_links)
+
+    def test_split_phase_core_and_boot_apis_match_full_resolution_bytes(
+        self, schema_cli_workspace: fx.SyntheticWorkspace, tmp_path: Path
+    ) -> None:
+        ws = schema_cli_workspace
+        full_dir = tmp_path / "full"
+        split_dir = tmp_path / "split"
+        core_dir = tmp_path / "core"
+        boot_dir = tmp_path / "boot"
+        with load_timeline(ws.sources_path, registry_path=ws.registry_path) as tl:
+            full = schema_resolver.resolve_active_schemas(tl, out_dir=full_dir)
+            subset = tuple(s for s in (tl.latest_rel, tl.latest_beta) if s is not None)
+            core = schema_resolver.resolve_core_active_schemas(
+                tl, out_dir=core_dir, snapshots=subset
+            )
+            boot = schema_resolver.resolve_core_active_schemas_with_boot(
+                tl, out_dir=boot_dir, snapshots=subset
+            )
+            with spawn_executor(2) as pool:
+                split = schema_resolver.resolve_active_schemas(
+                    tl, out_dir=split_dir, core_results=core, executor=pool
+                )
+            single_core, single_rep = schema_resolver.resolve_snapshot_core_schema(
+                tl.latest_rel, version_label="7.2"
+            )
+            assert single_core == core["7.2"][0]
+            assert single_rep == core["7.2"][1]
+            assert set(single_core.sources) == set(schema_models.CORE_TEXT_TABLES)
+            assert set(core) == set(boot) == {"7.2", "7.2.5x"}
+            for ver, bdata in boot.items():
+                assert bdata.mapping == core[ver][0]
+                assert bdata.report == core[ver][1]
+            for snap in subset:
+                ver_label = schema_loader.mapping_version_label(snap.version)
+                bdata = boot[ver_label]
+                raw_tm = {
+                    loc: text_extractors.extract_textmap(
+                        snap.primary_reader, loc, version_label=snap.version.label
+                    )
+                    for loc in LOCALES
+                }
+                exp_manual = text_metadata.extract_manual_textmap_for_snapshot(
+                    snap.primary_reader, bdata.mapping, raw_tm
+                )
+                exp_hashes = text_excel.build_valid_hash_ints(
+                    raw_tm["CHS"].keys() | raw_tm["EN"].keys()
+                )
+                exp_title_keys = text_metadata.collect_readable_title_hash_keys(
+                    snap.primary_reader, bdata.mapping
+                )
+                exp_titles = {
+                    loc: {k: raw_tm[loc][k] for k in exp_title_keys if k in raw_tm[loc]}
+                    for loc in LOCALES
+                }
+                assert bdata.manual_textmap == exp_manual
+                assert set(bdata.valid_hash_ints) == exp_hashes
+                assert bdata.title_textmaps == exp_titles
+
+        assert set(full) == set(split) == {"7.1", "7.2", "7.2.5x"}
+        for ver in full:
+            assert full[ver][0] == split[ver][0]
+            assert full[ver][1] == split[ver][1]
+        for fname in (
+            "field_mappings_7.1.json",
+            "field_mappings_7.2.json",
+            "field_mappings_7.2.5x.json",
+        ):
+            assert (full_dir / fname).read_bytes() == (split_dir / fname).read_bytes()
+        for fname in ("field_mappings_7.2.json", "field_mappings_7.2.5x.json"):
+            assert (core_dir / fname).read_bytes() == (boot_dir / fname).read_bytes()
+
+    def test_fields_match_kinds_keys_with_prefix_and_cache_superset_invariants(self) -> None:
+        rows: list[dict[str, object]] = [
+            {
+                "s": "PFX_a",
+                "i": 1,
+                "b": True,
+                "il": [1, 2],
+                "sl": ["x"],
+                "d": {"k": 1},
+                "dl": [{"a": 1}],
+                "dll": [[{"a": 1}]],
+                "si": "txt",
+                "bad_int": True,
+                "empty_list": [],
+                "only_none": None,
+            },
+            {
+                "s": "other",
+                "i": 2,
+                "b": False,
+                "il": [],
+                "sl": [],
+                "d": {"k": 2},
+                "dl": [],
+                "dll": [[]],
+                "si": 42,
+                "bad_int": 3,
+                "empty_list": [],
+                "only_none": None,
+            },
+        ]
+        checks: list[tuple[str, schema_models.FieldKind]] = [
+            ("s", "str"),
+            ("i", "int"),
+            ("b", "bool"),
+            ("il", "int_list"),
+            ("sl", "str_list"),
+            ("d", "dict"),
+            ("dl", "dict_list"),
+            ("dll", "dict_list_list"),
+            ("si", "str_or_int"),
+            ("bad_int", "int"),
+            ("empty_list", "int_list"),
+            ("empty_list", "dict_list"),
+            ("only_none", "int"),
+            ("missing", "str"),
+            ("i", "str"),
+        ]
+        batch = schema_helpers.fields_match_kinds(rows, checks)
+        single = [schema_helpers.field_matches_kind(rows, k, kind) for k, kind in checks]
+        assert batch == single
+
+        pfx_rows: list[dict[str, object]] = [
+            {"a": "no", "b": "TALK_1", "c": 123, "d": "no"},
+            {"a": "TALK_2", "b": "no", "d": "no"},
+        ]
+        assert schema_helpers.keys_with_prefix(pfx_rows, ("d", "a", "b", "c"), "TALK_") == [
+            "a",
+            "b",
+        ]
+        assert schema_helpers.keys_with_prefix(pfx_rows, ("d", "c"), "TALK_") == []
+        assert schema_helpers.keys_with_prefix(pfx_rows, ("b",), "TALK_") == ["b"]
+
+        snap = _make_snapshot(fx.build_snapshot_files("7.2", include_dialogue=False))
+        with schema_helpers.SnapshotDataCache(snap) as cache:
+            full_rows: list[dict[str, object]] = [
+                {"id": 1, "opt": "x", "nested": [{"nid": 10}]},
+                {"id": 2, "opt": None, "nested": [{"nid": 20}]},
+            ]
+            cache.source_profile(full_rows)
+            cache.record_source_rows("src", full_rows)
+            cache.source_profile(cache.nested_rows(full_rows, "nested"))
+
+            same_copy = list(full_rows)
+            assert cache.canonicalize_source_rows("src", same_copy) is full_rows
+
+            subset = [full_rows[1]]
+            canon_sub = cache.canonicalize_source_rows("src", subset)
+            assert canon_sub is subset
+            assert cache.superset_source_profile(subset) is cache.source_profile(full_rows)
+            sub_nested = cache.nested_rows(subset, "nested")
+            assert cache.superset_source_profile(sub_nested) is not None
+
+            ks: dict[tuple[str, str], schema_models.FieldKind] = {
+                ("src", "id"): "int",
+                ("src", "opt"): "str",
+                ("src", "nested"): "dict_list",
+                ("src", "nested.nid"): "int",
+            }
+            _, errs = schema_validator.validate_source_fields(
+                "src",
+                subset,
+                {"id": "id", "opt": "opt", "nested": "nested", "nested.nid": "nid"},
+                required_fields=("id", "opt", "nested", "nested.nid"),
+                field_kinds=ks,
+                cache=cache,
+            )
+            assert len(errs) == 1 and "src.opt" in errs[0]
+
+    def test_filter_active_binoutput_docs_matches_is_active_binoutput_doc(self) -> None:
+        for grp, keys, doc, expected in _ACTIVE_CASES:
+            fmap = {k: k for k in keys}
+            filtered = schema_helpers.filter_active_binoutput_docs([doc], grp, fmap)
+            assert bool(filtered) is expected
+        vi_docs: list[dict[str, object]] = [
+            {"t": "Dialog", "a": 100, "s": [{"f": "a.wem"}]},
+            {"t": "Dialog", "a": 0, "s": [{"f": "b.wem"}]},
+            {"t": "Other", "a": 101, "s": [{"f": "c.wem"}]},
+        ]
+        vi_map = {
+            "gameTrigger": "t",
+            "gameTriggerArgs": "a",
+            "sourceNames": "s",
+            "sourceNames.sourceFileName": "f",
+        }
+        assert schema_helpers.filter_active_binoutput_docs(
+            vi_docs, schema_models.BINOUTPUT_VOICE_ITEMS_GROUP, vi_map
+        ) == [
+            d
+            for d in vi_docs
+            if schema_helpers.is_active_binoutput_doc(
+                d, schema_models.BINOUTPUT_VOICE_ITEMS_GROUP, vi_map
+            )
+        ]

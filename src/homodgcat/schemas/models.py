@@ -2,6 +2,8 @@ from typing import Literal
 
 import msgspec
 
+from homodgcat.core.types import Locale
+
 FieldKind = Literal[
     "str",
     "int",
@@ -383,3 +385,12 @@ class SchemaCheckItem(msgspec.Struct, kw_only=True, frozen=True):
 class SchemaCheckReport(msgspec.Struct, kw_only=True, frozen=True):
     ok: bool
     snapshots: tuple[SchemaCheckItem, ...]
+
+
+class CoreSchemaBootData(msgspec.Struct, kw_only=True, frozen=True):
+    version: str
+    mapping: FieldMapping
+    report: ResolutionReport
+    valid_hash_ints: tuple[int, ...] = ()
+    manual_textmap: dict[Locale, dict[str, str]] = msgspec.field(default_factory=dict)
+    title_textmaps: dict[Locale, dict[str, str]] = msgspec.field(default_factory=dict)

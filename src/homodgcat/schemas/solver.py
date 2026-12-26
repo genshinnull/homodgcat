@@ -117,9 +117,7 @@ class ResolverEnv:
     def binoutput(
         self, source_group: str, *, max_files: int | None = None
     ) -> tuple[SourceScope, str]:
-        docs = [
-            doc for _, doc in self.cache.binoutput_group_docs(source_group, max_files=max_files)
-        ]
+        docs = self.cache.binoutput_group_values(source_group, max_files=max_files)
         dom_docs, dom_key = helpers.select_dominant_binoutput_docs(docs)
         required_element_keys = helpers.detect_required_element_keys(dom_docs, dom_key)
         if required_element_keys:
@@ -166,6 +164,7 @@ class SourceScope:
     ) -> None:
         self.env, self.cfg, self.source_path = env, env.cfg, source_path
         self.rows, self.resolved, self.profile = rows, resolved, env.cache.source_profile(rows)
+        env.cache.record_source_rows(source_path, rows)
         self.required_element_keys = required_element_keys
 
     def with_rows(self, rows: Sequence[Mapping[str, object]]) -> SourceScope:
@@ -180,10 +179,13 @@ class SourceScope:
     def nested(
         self, raw_key: str, *, precomputed: Mapping[str, list[dict[str, object]]] | None = None
     ) -> SourceScope:
-        nested_rows = (
-            precomputed[raw_key]
+        nested_rows = self.env.cache.nested_rows(
+            self.rows,
+            raw_key,
+            kind_mask=self.profile.kind_masks.get(raw_key, 0),
+            precomputed=precomputed[raw_key]
             if precomputed is not None and raw_key in precomputed
-            else helpers.extract_nested_rows(self.rows, [raw_key])
+            else None,
         )
         return self.with_rows(nested_rows)
 
@@ -202,20 +204,36 @@ class SourceScope:
 
     def unique_id_cands(self, *, exclude: set[str] | None = None) -> list[str]:
         total = len(self.rows)
+        if not total:
+            return []
+        min_cov = self.cfg.min_id_coverage
+        _type, _int = type, int
         matches: list[str] = []
         for key in self.profile.keys_of_kind("int"):
             if exclude and key in exclude:
                 continue
             seen: set[int] = set()
+            seen_add = seen.add
             valid = True
+            missing = 0
             for row in self.rows:
-                if (val := row.get(key)) is None:
+                val = row.get(key)
+                if val is None:
+                    missing += 1
+                    if (total - missing) / total < min_cov:
+                        valid = False
+                        break
                     continue
-                if not helpers.is_strict_int(val) or val <= 0 or val in seen:
+                if _type(val) is _int or helpers.is_strict_int(val):
+                    int_val = val
+                else:
                     valid = False
                     break
-                seen.add(val)
-            if valid and seen and (len(seen) / total) >= self.cfg.min_id_coverage:
+                if int_val <= 0 or int_val in seen:
+                    valid = False
+                    break
+                seen_add(int_val)
+            if valid and seen and (len(seen) / total) >= min_cov:
                 matches.append(key)
         return matches
 
@@ -230,20 +248,42 @@ class SourceScope:
         total = len(self.rows)
         if not total:
             return []
-        return [
-            key
-            for key in self.profile.keys_of_kind("int")
-            if (not exclude or key not in exclude)
-            and (
-                any(helpers.is_strict_int(val := row.get(key)) and val > 0 for row in self.rows)
-                if min_coverage <= 0.0
-                else sum(
-                    1 for row in self.rows if helpers.is_strict_int(val := row.get(key)) and val > 0
-                )
-                / total
-                >= min_coverage
-            )
-        ]
+        _type, _int = type, int
+        rows = self.rows
+        matches: list[str] = []
+        if min_coverage <= 0.0:
+            for key in self.profile.keys_of_kind("int"):
+                if exclude and key in exclude:
+                    continue
+                for row in rows:
+                    if (
+                        (val := row.get(key))
+                        and (_type(val) is _int or helpers.is_strict_int(val))
+                        and val > 0
+                    ):
+                        matches.append(key)
+                        break
+            return matches
+        for key in self.profile.keys_of_kind("int"):
+            if exclude and key in exclude:
+                continue
+            hits = 0
+            misses = 0
+            for row in rows:
+                if (
+                    (val := row.get(key))
+                    and (_type(val) is _int or helpers.is_strict_int(val))
+                    and val > 0
+                ):
+                    hits += 1
+                    if hits / total >= min_coverage:
+                        matches.append(key)
+                        break
+                else:
+                    misses += 1
+                    if (total - misses) / total < min_coverage:
+                        break
+        return matches
 
     def tm_ranked(self, *, min_rate: float | None = None) -> list[tuple[str, float]]:
         threshold = self.cfg.min_textmap_hit_rate if min_rate is None else min_rate
@@ -319,11 +359,7 @@ class SourceScope:
         return self.resolve(field_name, candidates, "int_list FK" if is_list else "int FK")
 
     def str_prefix_cands(self, prefix: str) -> list[str]:
-        return [
-            key
-            for key in self.profile.keys_of_kind("str")
-            if helpers.has_prefix_values(self.rows, key, prefix)
-        ]
+        return helpers.keys_with_prefix(self.rows, self.profile.keys_of_kind("str"), prefix)
 
     def str_prefix(self, field_name: str, prefix: str) -> str:
         return self.resolve(field_name, self.str_prefix_cands(prefix), f"{prefix}* enum")
@@ -331,11 +367,14 @@ class SourceScope:
     def find_nested_by_prefix(
         self, kind: schema_models.FieldKind, prefix: str
     ) -> tuple[list[str], dict[str, list[dict[str, object]]]]:
+        kind_masks = self.profile.kind_masks
         rows_by_key = {
             key: nested_rows
             for key in self.profile.keys_of_kind(kind)
             if self.with_rows(
-                nested_rows := helpers.extract_nested_rows(self.rows, [key])
+                nested_rows := self.env.cache.nested_rows(
+                    self.rows, key, kind_mask=kind_masks.get(key, 0)
+                )
             ).str_prefix_cands(prefix)
         }
         return list(rows_by_key), rows_by_key
