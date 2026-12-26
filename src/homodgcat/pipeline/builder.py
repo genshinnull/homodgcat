@@ -36,8 +36,13 @@ from homodgcat.dialogue.models import (
     DialogueSnapshotSpec,
     MultiChannelDialogueSpecs,
 )
+from homodgcat.pipeline import index_stream
 from homodgcat.pipeline import sqlite_writer as sw
-from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
+from homodgcat.pipeline.tantivy_writer import (
+    OverlappedTantivySession,
+    build_tantivy_indexes,
+    start_overlapped_tantivy,
+)
 from homodgcat.schemas.helpers import snapshot_has_dialogue_sources
 from homodgcat.schemas.loader import load_mapping_for_version, mapping_version_label
 from homodgcat.schemas.models import (
@@ -76,6 +81,7 @@ DEFAULT_ASYNC_DIALOGUE_MIN_DOCS = 10_000
 _DEFAULT_TANTIVY_HEAP_SIZE = 512_000_000
 _DEFAULT_TANTIVY_NUM_THREADS = 0
 _HIGH_MEMORY_BYTES: Final = 16 * 1024 * 1024 * 1024
+_OVERLAP_TANTIVY_MIN_DOCS: Final = 1_000
 
 
 class _PreassembledChannelPayload(msgspec.Struct, kw_only=True, frozen=True):
@@ -502,125 +508,145 @@ def _build_bundle_from_pipeline_result(
             total,
             "Writing SQLite and dialogue" if has_dialogue else "Writing SQLite",
         )
-        if not should_defer and not dialogue_by_channel and dialogue_builder is not None:
-            tm_doc_ids, sub_doc_ids = _extract_result_doc_ids(result, target_channels)
-            dialogue_by_channel = dialogue_builder(tm_doc_ids, sub_doc_ids)
-            dialogue_builder = None
-        deferred = dialogue_builder if not dialogue_by_channel else None
-        single_pass = deferred is None
+        high_mem = mem_bytes is not None and mem_bytes >= _HIGH_MEMORY_BYTES
+        can_overlap_tantivy = (
+            (not should_defer)
+            and high_mem
+            and resolved.workers >= 4
+            and resolved.tantivy_workers > 1
+            and len(result.distinct_texts) >= _OVERLAP_TANTIVY_MIN_DOCS
+        )
+        with contextlib.ExitStack() as build_stack:
+            tantivy_session: OverlappedTantivySession | None = (
+                build_stack.enter_context(
+                    start_overlapped_tantivy(
+                        staging_dir,
+                        result.distinct_texts,
+                        heap_size=heap_size,
+                        num_threads=num_threads,
+                        concurrency=resolved,
+                    )
+                )
+                if can_overlap_tantivy
+                else None
+            )
+            if not should_defer and not dialogue_by_channel and dialogue_builder is not None:
+                tm_doc_ids, sub_doc_ids = _extract_result_doc_ids(result, target_channels)
+                dialogue_by_channel = dialogue_builder(tm_doc_ids, sub_doc_ids)
+                dialogue_builder = None
+            deferred = dialogue_builder if not dialogue_by_channel else None
+            single_pass = deferred is None
 
-        conn, tmp_path = sw.open_sqlite_staging(sqlite_path)
-        dialogue_pruned = False
-        try:
-            sw.write_text_tables(
-                conn,
-                versions=result.versions,
-                distinct_texts=result.distinct_texts,
-                text_records=result.text_records,
-                readable_titles=result.readable_titles,
-                excel_files=result.excel_files,
-                excel_refs=result.excel_refs,
-                excel_file_contents=result.excel_file_contents,
-                excel_diffs=result.excel_diffs,
-                changelog_entries=result.changelog_entries,
-                dialogue_result=dialogue_by_channel if single_pass else None,
-                populate_ref_kinds=True if single_pass else None,
-            )
-            del result
-            if run_gc:
-                gc.collect()
-            if deferred is not None:
-                conn.execute("PRAGMA shrink_memory")
-                tm_doc_ids = {
-                    ch: dp.read_channel_doc_ids(conn, ch, bm.TEXT_SOURCE_TEXTMAP)
-                    for ch in target_channels
-                }
-                sub_doc_ids = {
-                    ch: dp.read_channel_doc_ids(conn, ch, bm.TEXT_SOURCE_SUBTITLE)
-                    for ch in target_channels
-                }
-                dialogue_by_channel = deferred(tm_doc_ids, sub_doc_ids)
-            rel_dialogue_ver = (
-                version_labels[0]
-                if (rel_dlg := dialogue_by_channel.get("REL")) is not None
-                and _has_dialogue_content(rel_dlg)
-                else None
-            )
-            beta_dialogue_ver = (
-                version_labels[2]
-                if (beta_dlg := dialogue_by_channel.get("BETA")) is not None
-                and _has_dialogue_content(beta_dlg)
-                else None
-            )
-            effective_latest = bm.EffectiveLatest(
-                rel=_effective_channel(effective_latest_rel, dialogue_version=rel_dialogue_ver),
-                beta=(
-                    _effective_channel(effective_latest_beta, dialogue_version=beta_dialogue_ver)
-                    if has_beta_version
-                    else None
-                ),
-            )
-            if dialogue_by_channel:
-                sw.write_dialogue_tables(conn, dialogue_by_channel)
-                del dialogue_by_channel
+            prepared_text: sw.PreparedTextWriteData | None = None
+            prepared_dialogue: sw.PreparedDialogueWriteData | None = None
+            if tantivy_session is not None:
+                prepared_dialogue = sw.prepare_dialogue_write_data(dialogue_by_channel)
+                tantivy_session.start_alpha_merge()
+                prepared_text = sw.prepare_text_write_data(
+                    text_records=result.text_records,
+                    excel_files=result.excel_files,
+                    excel_refs=result.excel_refs,
+                    excel_file_contents=result.excel_file_contents,
+                    excel_diffs=result.excel_diffs,
+                    dialogue_result=dialogue_by_channel,
+                    populate_ref_kinds=True,
+                    prepared_dialogue=prepared_dialogue,
+                    rec_shard_targets=tantivy_session.rec_shard_targets,
+                )
+                shared_meta_path, dlg_buckets = (
+                    index_stream.prepare_in_memory_stream_data_with_buckets(
+                        tantivy_session.tmp_dir,
+                        changelog_entries=result.changelog_entries,
+                        prepared_text=prepared_text,
+                        prepared_dialogue=prepared_dialogue,
+                        shard_ranges_by_locale=tantivy_session.shard_ranges_by_locale,
+                    )
+                )
+                tantivy_session.dispatch_tokenizers(shared_meta_path, dlg_buckets)
+
+            conn, tmp_path = sw.open_sqlite_staging(sqlite_path)
+            dialogue_pruned = False
+            try:
+                sw.write_text_tables(
+                    conn,
+                    versions=result.versions,
+                    distinct_texts=result.distinct_texts,
+                    text_records=result.text_records,
+                    readable_titles=result.readable_titles,
+                    excel_files=result.excel_files,
+                    excel_refs=result.excel_refs,
+                    excel_file_contents=result.excel_file_contents,
+                    excel_diffs=result.excel_diffs,
+                    changelog_entries=result.changelog_entries,
+                    dialogue_result=dialogue_by_channel if single_pass else None,
+                    populate_ref_kinds=True if single_pass else None,
+                    prepared=prepared_text,
+                )
+                del result
+                prepared_text = None
                 if run_gc:
                     gc.collect()
-                if not single_pass:
-                    sw.prune_dialogue_excel_overlap(conn)
-                    dialogue_pruned = True
-        except BaseException:
-            conn.close()
-            tmp_path.unlink(missing_ok=True)
-            raise
+                if deferred is not None:
+                    conn.execute("PRAGMA shrink_memory")
+                    tm_doc_ids = {
+                        ch: dp.read_channel_doc_ids(conn, ch, bm.TEXT_SOURCE_TEXTMAP)
+                        for ch in target_channels
+                    }
+                    sub_doc_ids = {
+                        ch: dp.read_channel_doc_ids(conn, ch, bm.TEXT_SOURCE_SUBTITLE)
+                        for ch in target_channels
+                    }
+                    dialogue_by_channel = deferred(tm_doc_ids, sub_doc_ids)
+                rel_dialogue_ver = (
+                    version_labels[0]
+                    if (rel_dlg := dialogue_by_channel.get("REL")) is not None
+                    and _has_dialogue_content(rel_dlg)
+                    else None
+                )
+                beta_dialogue_ver = (
+                    version_labels[2]
+                    if (beta_dlg := dialogue_by_channel.get("BETA")) is not None
+                    and _has_dialogue_content(beta_dlg)
+                    else None
+                )
+                effective_latest = bm.EffectiveLatest(
+                    rel=_effective_channel(effective_latest_rel, dialogue_version=rel_dialogue_ver),
+                    beta=(
+                        _effective_channel(
+                            effective_latest_beta, dialogue_version=beta_dialogue_ver
+                        )
+                        if has_beta_version
+                        else None
+                    ),
+                )
+                if dialogue_by_channel:
+                    sw.write_dialogue_tables(conn, dialogue_by_channel, prepared=prepared_dialogue)
+                    del dialogue_by_channel
+                    prepared_dialogue = None
+                    if run_gc:
+                        gc.collect()
+                    if not single_pass:
+                        sw.prune_dialogue_excel_overlap(conn)
+                        dialogue_pruned = True
+                else:
+                    prepared_dialogue = None
+            except BaseException:
+                conn.close()
+                tmp_path.unlink(missing_ok=True)
+                raise
 
-        sw.finalize_sqlite(
-            conn,
-            tmp_path,
-            sqlite_path,
-            prune_overlap=not single_pass and not dialogue_pruned,
-            ref_kinds_populated=single_pass,
-            threads=resolved.sqlite_threads,
-        )
-
-        resolved_stats: tuple[list[bm.VersionRow], bm.BundleCounts] | None = None
-        archive_target = Path(pack_path) if pack_path is not None else None
-        if resolved.workers <= 1:
-            _emit(on_stage, stage_offset + 2, total, "Building Tantivy indexes")
-            build_tantivy_indexes(
-                staging_dir,
+            sw.finalize_sqlite(
+                conn,
+                tmp_path,
                 sqlite_path,
-                heap_size=heap_size,
-                num_threads=num_threads,
-                max_workers=resolved.tantivy_workers,
+                prune_overlap=not single_pass and not dialogue_pruned,
+                ref_kinds_populated=single_pass,
+                threads=resolved.sqlite_threads,
             )
-            _emit(on_stage, stage_offset + 3, total, "Writing manifest and checksums")
-            _copy_embedded_schemas(schemas_embed_dir, staging_dir)
-            manifest = mf.build_manifest(
-                bundle_dir=staging_dir,
-                latest_rel=version_labels[0],
-                previous_rel=version_labels[1],
-                latest_beta=version_labels[2],
-                previous_beta_base=version_labels[3],
-                effective_latest=effective_latest,
-                built_at_utc=built_at_utc,
-                max_workers=resolved.manifest_workers,
-            )
-            mf.write_manifest(staging_dir, manifest)
-            if archive_target is not None:
-                _emit(on_stage, stage_offset + 4, total, "Packing .tar.zst archive")
-                staged_archive = stage_bundle_archive(
-                    staging_dir, archive_target, nb_workers=resolved.archive_workers
-                )
-            if on_stats is not None:
-                resolved_stats = mf.read_sqlite_stats(sqlite_path)
-        else:
-            bg_pool = ThreadPoolExecutor(max_workers=2 if on_stats is not None else 1)
-            bg_failed = False
-            try:
-                sha_future = bg_pool.submit(mf.compute_file_sha256, sqlite_path)
-                stats_future = (
-                    bg_pool.submit(mf.read_sqlite_stats, sqlite_path) if on_stats else None
-                )
+
+            resolved_stats: tuple[list[bm.VersionRow], bm.BundleCounts] | None = None
+            archive_target = Path(pack_path) if pack_path is not None else None
+            if resolved.workers <= 1:
                 _emit(on_stage, stage_offset + 2, total, "Building Tantivy indexes")
                 build_tantivy_indexes(
                     staging_dir,
@@ -639,7 +665,6 @@ def _build_bundle_from_pipeline_result(
                     previous_beta_base=version_labels[3],
                     effective_latest=effective_latest,
                     built_at_utc=built_at_utc,
-                    precomputed_sha256={bm.SQLITE_FILENAME: sha_future.result()},
                     max_workers=resolved.manifest_workers,
                 )
                 mf.write_manifest(staging_dir, manifest)
@@ -648,13 +673,54 @@ def _build_bundle_from_pipeline_result(
                     staged_archive = stage_bundle_archive(
                         staging_dir, archive_target, nb_workers=resolved.archive_workers
                     )
-                if stats_future is not None:
-                    resolved_stats = stats_future.result()
-            except BaseException:
-                bg_failed = True
-                raise
-            finally:
-                bg_pool.shutdown(wait=True, cancel_futures=bg_failed)
+                if on_stats is not None:
+                    resolved_stats = mf.read_sqlite_stats(sqlite_path)
+            else:
+                bg_pool = ThreadPoolExecutor(max_workers=2 if on_stats is not None else 1)
+                bg_failed = False
+                try:
+                    sha_future = bg_pool.submit(mf.compute_file_sha256, sqlite_path)
+                    stats_future = (
+                        bg_pool.submit(mf.read_sqlite_stats, sqlite_path) if on_stats else None
+                    )
+                    _emit(on_stage, stage_offset + 2, total, "Building Tantivy indexes")
+                    if tantivy_session is not None:
+                        tantivy_session.finish()
+                        tantivy_session.close()
+                    else:
+                        build_tantivy_indexes(
+                            staging_dir,
+                            sqlite_path,
+                            heap_size=heap_size,
+                            num_threads=num_threads,
+                            max_workers=resolved.tantivy_workers,
+                        )
+                    _emit(on_stage, stage_offset + 3, total, "Writing manifest and checksums")
+                    _copy_embedded_schemas(schemas_embed_dir, staging_dir)
+                    manifest = mf.build_manifest(
+                        bundle_dir=staging_dir,
+                        latest_rel=version_labels[0],
+                        previous_rel=version_labels[1],
+                        latest_beta=version_labels[2],
+                        previous_beta_base=version_labels[3],
+                        effective_latest=effective_latest,
+                        built_at_utc=built_at_utc,
+                        precomputed_sha256={bm.SQLITE_FILENAME: sha_future.result()},
+                        max_workers=resolved.manifest_workers,
+                    )
+                    mf.write_manifest(staging_dir, manifest)
+                    if archive_target is not None:
+                        _emit(on_stage, stage_offset + 4, total, "Packing .tar.zst archive")
+                        staged_archive = stage_bundle_archive(
+                            staging_dir, archive_target, nb_workers=resolved.archive_workers
+                        )
+                    if stats_future is not None:
+                        resolved_stats = stats_future.result()
+                except BaseException:
+                    bg_failed = True
+                    raise
+                finally:
+                    bg_pool.shutdown(wait=True, cancel_futures=bg_failed)
 
         replace_dir(staging_dir, bundle_dir)
         if staged_archive is not None and archive_target is not None:

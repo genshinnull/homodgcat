@@ -3,8 +3,10 @@ from __future__ import annotations
 import contextlib
 import itertools
 import sqlite3
+from array import array
 from collections import defaultdict
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from operator import attrgetter
 from pathlib import Path
 from typing import Final, cast
@@ -12,11 +14,11 @@ from typing import Final, cast
 import msgspec
 
 from homodgcat.bundle import models as bm
-from homodgcat.core.codec import staging_path
+from homodgcat.core.codec import encode_msgpack, staging_path
 from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
 from homodgcat.core.resources import detect_memory_bytes, resolve_build_concurrency
 from homodgcat.core.tokenize import normalize_for_search
-from homodgcat.core.types import CHANNELS, Channel
+from homodgcat.core.types import CHANNELS, Channel, Locale
 from homodgcat.dialogue.models import (
     DialogueBuildResult,
     DialogueChangelogLineRecord,
@@ -72,6 +74,33 @@ _SQLITE_VACUUM_MEM_THRESHOLD_BYTES: Final = 16 * 1024 * 1024 * 1024
 _SQLITE_MMAP_BYTES: Final = 1_073_741_824
 _JSON_ENCODER: Final = msgspec.json.Encoder()
 _EMPTY_LOOKUP: Final[_DialogueLookup] = ({}, set(), {}, set())
+_EMPTY_REC_SHARD: Final = encode_msgpack((b"", []))
+
+
+@dataclass(slots=True)
+class PreparedTextWriteData:
+    excel_file_tuples: list[_SqlRow]
+    ref_tuples: list[tuple[str, int, int, int, int, int, int, int]]
+    content_tuples: list[_SqlRow]
+    diff_tuples: list[_SqlRow]
+    ordered_records: list[bm.TextRecordRow]
+    ordered_spans: list[tuple[str, str, int]]
+    span_nested_ids: dict[str, dict[str, int]]
+    ref_kinds: bytearray | None
+
+
+@dataclass(slots=True)
+class PreparedDialogueWriteData:
+    by_channel: dict[Channel, DialogueBuildResult]
+    speaker_rows: list[_SqlRow]
+    speaker_maps: dict[Channel, dict[int, int]]
+    unified_convs: list[tuple[int, _ConvHeader, int]]
+    conv_in_beta: bytearray
+    unified_lines: list[tuple[int, int, _LinePayload, int]]
+    line_in_beta: bytearray
+    remapped_changelog_lines: dict[Channel, list[DialogueChangelogLineRecord]]
+    ordered_role_types: list[tuple[str, int]]
+    role_type_ids: dict[str, int]
 
 
 def _normalize_dialogue_input(dialogue: _DialogueInput) -> dict[Channel, DialogueBuildResult]:
@@ -480,23 +509,293 @@ def _insert_distinct_texts(
     _insert_flat_chunks(conn, "distinct_texts", 9, _chunks(), batch_rows=batch_rows)
 
 
-def _insert_text_records(
-    conn: sqlite3.Connection,
+def _build_dialogue_lookups_from_prepared(
+    prepared_dialogue: PreparedDialogueWriteData, *, need_pairs: bool
+) -> tuple[dict[Channel, set[str]], dict[Channel, _DialogueLookup]]:
+    rel_keys: set[str] = set()
+    beta_keys: set[str] = set()
+    rel_chs_p: dict[str, int] = {}
+    rel_en_p: dict[str, int] = {}
+    rel_chs_e: set[tuple[str, int]] = set()
+    rel_en_e: set[tuple[str, int]] = set()
+    beta_chs_p: dict[str, int] = {}
+    beta_en_p: dict[str, int] = {}
+    beta_chs_e: set[tuple[str, int]] = set()
+    beta_en_e: set[tuple[str, int]] = set()
+
+    rel_add = rel_keys.add
+    beta_add = beta_keys.add
+    rc_sd = rel_chs_p.setdefault
+    re_sd = rel_en_p.setdefault
+    bc_sd = beta_chs_p.setdefault
+    be_sd = beta_en_p.setdefault
+
+    for (_, _, payload, in_rel), in_beta in zip(
+        prepared_dialogue.unified_lines, prepared_dialogue.line_in_beta, strict=True
+    ):
+        text_key = payload[3]
+        d_chs = payload[4]
+        d_en = payload[5]
+        if in_rel:
+            rel_add(text_key)
+            if need_pairs:
+                if d_chs is not None and rc_sd(text_key, d_chs) != d_chs:
+                    rel_chs_e.add((text_key, d_chs))
+                if d_en is not None and re_sd(text_key, d_en) != d_en:
+                    rel_en_e.add((text_key, d_en))
+        if in_beta:
+            beta_add(text_key)
+            if need_pairs:
+                if d_chs is not None and bc_sd(text_key, d_chs) != d_chs:
+                    beta_chs_e.add((text_key, d_chs))
+                if d_en is not None and be_sd(text_key, d_en) != d_en:
+                    beta_en_e.add((text_key, d_en))
+    return (
+        {"REL": rel_keys, "BETA": beta_keys},
+        {
+            "REL": (rel_chs_p, rel_chs_e, rel_en_p, rel_en_e),
+            "BETA": (beta_chs_p, beta_chs_e, beta_en_p, beta_en_e),
+        },
+    )
+
+
+def _flush_rec_shard(path: Path, u64_buf: array[int], ex_buf: list[tuple[int, str]]) -> None:
+    if u64_buf:
+        path.write_bytes(encode_msgpack((u64_buf.tobytes(), ex_buf)))
+        del u64_buf[:]
+        ex_buf.clear()
+    else:
+        path.write_bytes(_EMPTY_REC_SHARD)
+
+
+def _prepare_records_and_ref_kinds(
     records: Iterable[bm.TextRecordRow],
     populate: bool,
     dialogue_lookups: Mapping[Channel, _DialogueLookup],
     excel_keys: tuple[set[str], set[str]],
-) -> None:
+    rec_shard_targets: Mapping[Locale, Sequence[tuple[int, int, Path]]] | None = None,
+) -> tuple[
+    list[bm.TextRecordRow],
+    list[tuple[str, str, int]],
+    dict[str, dict[str, int]],
+    bytearray | None,
+]:
     ordered_records = sorted(records, key=attrgetter("doc_id"))
     span_nested_counts: dict[str, dict[str, int]] = {}
     nested_get = span_nested_counts.get
-    for record in ordered_records:
-        sr = record.spans_rel
-        sa = record.spans_all
-        if (inner := nested_get(sr)) is None:
-            span_nested_counts[sr] = {sa: 1}
-        else:
-            inner[sa] = inner.get(sa, 0) + 1
+    locale_map = bm.LOCALE_TO_CODE
+    source_map = bm.TEXT_SOURCE_TO_CODE
+    loc_chs = bm.LOCALE_CHS
+    src_textmap = bm.TEXT_SOURCE_TEXTMAP
+    ref_other = bm.REF_KIND_OTHER
+    ref_none = bm.REF_KIND_NONE
+    ref_excel = bm.REF_KIND_EXCEL
+    ref_dialogue = bm.REF_KIND_DIALOGUE
+
+    ref_kinds = bytearray(len(ordered_records)) if populate else None
+    dump_shards = rec_shard_targets is not None
+    chs_targets = list(rec_shard_targets.get("CHS", ())) if rec_shard_targets is not None else []
+    en_targets = list(rec_shard_targets.get("EN", ())) if rec_shard_targets is not None else []
+    n_chs = len(chs_targets)
+    n_en = len(en_targets)
+    chs_idx = 0
+    en_idx = 0
+    chs_lo, chs_hi = (chs_targets[0][0], chs_targets[0][1]) if n_chs else (0, 0)
+    en_lo, en_hi = (en_targets[0][0], en_targets[0][1]) if n_en else (0, 0)
+    chs_u64: array[int] = array("Q")
+    en_u64: array[int] = array("Q")
+    chs_u64_append = chs_u64.append
+    en_u64_append = en_u64.append
+    chs_ex: list[tuple[int, str]] = []
+    en_ex: list[tuple[int, str]] = []
+    chs_ex_append = chs_ex.append
+    en_ex_append = en_ex.append
+
+    if populate:
+        assert ref_kinds is not None
+        rel_chs_p, rel_chs_e, rel_en_p, rel_en_e = dialogue_lookups.get("REL", _EMPTY_LOOKUP)
+        beta_chs_p, beta_chs_e, beta_en_p, beta_en_e = dialogue_lookups.get("BETA", _EMPTY_LOOKUP)
+        rc_get = rel_chs_p.get
+        re_get = rel_en_p.get
+        bc_get = beta_chs_p.get
+        be_get = beta_en_p.get
+        has_rc_e = bool(rel_chs_e)
+        has_re_e = bool(rel_en_e)
+        has_bc_e = bool(beta_chs_e)
+        has_be_e = bool(beta_en_e)
+        in_rel_excel = excel_keys[0].__contains__
+        in_beta_excel = excel_keys[1].__contains__
+
+        for idx, record in enumerate(ordered_records):
+            sr = record.spans_rel
+            sa = record.spans_all
+            if (inner := nested_get(sr)) is None:
+                span_nested_counts[sr] = {sa: 1}
+            else:
+                inner[sa] = inner.get(sa, 0) + 1
+            loc_str = record.locale
+            if loc_str == "CHS":
+                locale_code = 0
+            elif loc_str == "EN":
+                locale_code = 1
+            else:
+                raise sqlite3.IntegrityError(
+                    f"CHECK constraint failed for text_records: "
+                    f"locale={record.locale!r}, source={record.text_source!r}"
+                )
+            src_str = record.text_source
+            if src_str == "TextMap":
+                source_code = 0
+            else:
+                try:
+                    source_code = source_map[src_str]
+                except KeyError:
+                    raise sqlite3.IntegrityError(
+                        f"CHECK constraint failed for text_records: "
+                        f"locale={record.locale!r}, source={record.text_source!r}"
+                    ) from None
+            doc_id = record.doc_id
+            in_rel = record.in_latest_rel
+            in_beta = record.in_latest_beta
+            ref_kind_rel = ref_other
+            ref_kind_beta = ref_other
+            excel_key: str | None = None
+            if source_code == src_textmap and (in_rel or in_beta):
+                text_key = record.text_key
+                if locale_code == loc_chs:
+                    if in_rel:
+                        if rc_get(text_key) == doc_id or (
+                            has_rc_e and (text_key, doc_id) in rel_chs_e
+                        ):
+                            ref_kind_rel = ref_dialogue
+                        elif in_rel_excel(text_key):
+                            ref_kind_rel = ref_excel
+                            excel_key = text_key
+                        else:
+                            ref_kind_rel = ref_none
+                    if in_beta:
+                        if bc_get(text_key) == doc_id or (
+                            has_bc_e and (text_key, doc_id) in beta_chs_e
+                        ):
+                            ref_kind_beta = ref_dialogue
+                        elif in_beta_excel(text_key):
+                            ref_kind_beta = ref_excel
+                            excel_key = text_key
+                        else:
+                            ref_kind_beta = ref_none
+                else:
+                    if in_rel:
+                        if re_get(text_key) == doc_id or (
+                            has_re_e and (text_key, doc_id) in rel_en_e
+                        ):
+                            ref_kind_rel = ref_dialogue
+                        elif in_rel_excel(text_key):
+                            ref_kind_rel = ref_excel
+                            excel_key = text_key
+                        else:
+                            ref_kind_rel = ref_none
+                    if in_beta:
+                        if be_get(text_key) == doc_id or (
+                            has_be_e and (text_key, doc_id) in beta_en_e
+                        ):
+                            ref_kind_beta = ref_dialogue
+                        elif in_beta_excel(text_key):
+                            ref_kind_beta = ref_excel
+                            excel_key = text_key
+                        else:
+                            ref_kind_beta = ref_none
+            rk_byte = ref_kind_rel | (ref_kind_beta << 3)
+            ref_kinds[idx] = rk_byte
+            if dump_shards:
+                if locale_code == loc_chs:
+                    while chs_idx < n_chs and doc_id >= chs_hi:
+                        _flush_rec_shard(chs_targets[chs_idx][2], chs_u64, chs_ex)
+                        chs_idx += 1
+                        if chs_idx < n_chs:
+                            chs_lo, chs_hi = chs_targets[chs_idx][0], chs_targets[chs_idx][1]
+                    if chs_idx < n_chs and doc_id >= chs_lo:
+                        if excel_key is not None:
+                            chs_ex_append((len(chs_u64) >> 1, excel_key))
+                        chs_u64_append(doc_id)
+                        chs_u64_append(
+                            (record.pair_first_seen_code << 9)
+                            | (1 if in_rel else 0)
+                            | (2 if in_beta else 0)
+                            | (4 if record.has_rel else 0)
+                            | (rk_byte << 3)
+                        )
+                else:
+                    while en_idx < n_en and doc_id >= en_hi:
+                        _flush_rec_shard(en_targets[en_idx][2], en_u64, en_ex)
+                        en_idx += 1
+                        if en_idx < n_en:
+                            en_lo, en_hi = en_targets[en_idx][0], en_targets[en_idx][1]
+                    if en_idx < n_en and doc_id >= en_lo:
+                        if excel_key is not None:
+                            en_ex_append((len(en_u64) >> 1, excel_key))
+                        en_u64_append(doc_id)
+                        en_u64_append(
+                            (record.pair_first_seen_code << 9)
+                            | (1 if in_rel else 0)
+                            | (2 if in_beta else 0)
+                            | (4 if record.has_rel else 0)
+                            | (rk_byte << 3)
+                        )
+    else:
+        for record in ordered_records:
+            sr = record.spans_rel
+            sa = record.spans_all
+            if (inner := nested_get(sr)) is None:
+                span_nested_counts[sr] = {sa: 1}
+            else:
+                inner[sa] = inner.get(sa, 0) + 1
+            try:
+                locale_code = locale_map[record.locale]
+                _ = source_map[record.text_source]
+            except KeyError:
+                raise sqlite3.IntegrityError(
+                    f"CHECK constraint failed for text_records: "
+                    f"locale={record.locale!r}, source={record.text_source!r}"
+                ) from None
+            if dump_shards:
+                doc_id = record.doc_id
+                in_rel = record.in_latest_rel
+                in_beta = record.in_latest_beta
+                packed_rec = (
+                    (record.pair_first_seen_code << 9)
+                    | (1 if in_rel else 0)
+                    | (2 if in_beta else 0)
+                    | (4 if record.has_rel else 0)
+                    | (ref_other << 3)
+                    | (ref_other << 6)
+                )
+                if locale_code == loc_chs:
+                    while chs_idx < n_chs and doc_id >= chs_hi:
+                        _flush_rec_shard(chs_targets[chs_idx][2], chs_u64, chs_ex)
+                        chs_idx += 1
+                        if chs_idx < n_chs:
+                            chs_lo, chs_hi = chs_targets[chs_idx][0], chs_targets[chs_idx][1]
+                    if chs_idx < n_chs and doc_id >= chs_lo:
+                        chs_u64_append(doc_id)
+                        chs_u64_append(packed_rec)
+                else:
+                    while en_idx < n_en and doc_id >= en_hi:
+                        _flush_rec_shard(en_targets[en_idx][2], en_u64, en_ex)
+                        en_idx += 1
+                        if en_idx < n_en:
+                            en_lo, en_hi = en_targets[en_idx][0], en_targets[en_idx][1]
+                    if en_idx < n_en and doc_id >= en_lo:
+                        en_u64_append(doc_id)
+                        en_u64_append(packed_rec)
+
+    if dump_shards:
+        while chs_idx < n_chs:
+            _flush_rec_shard(chs_targets[chs_idx][2], chs_u64, chs_ex)
+            chs_idx += 1
+        while en_idx < n_en:
+            _flush_rec_shard(en_targets[en_idx][2], en_u64, en_ex)
+            en_idx += 1
+
     ordered_spans = sorted(
         (
             (spans_rel, spans_all, count)
@@ -511,6 +810,86 @@ def _insert_text_records(
             span_nested_ids[spans_rel] = {spans_all: idx}
         else:
             id_inner[spans_all] = idx
+    return ordered_records, ordered_spans, span_nested_ids, ref_kinds
+
+
+def prepare_text_write_data(
+    *,
+    text_records: Iterable[bm.TextRecordRow],
+    excel_files: Iterable[bm.ExcelFileRow],
+    excel_refs: Iterable[bm.ExcelRefRow],
+    excel_file_contents: Iterable[bm.ExcelFileContentRow] = (),
+    excel_diffs: Iterable[bm.ExcelDiffRow] = (),
+    dialogue_result: _DialogueInput = None,
+    populate_ref_kinds: bool | None = None,
+    prepared_dialogue: PreparedDialogueWriteData | None = None,
+    rec_shard_targets: Mapping[Locale, Sequence[tuple[int, int, Path]]] | None = None,
+) -> PreparedTextWriteData:
+    if prepared_dialogue is not None:
+        should_populate = True if populate_ref_kinds is None else populate_ref_kinds
+        dialogue_keys_by_channel, dialogue_lookups = _build_dialogue_lookups_from_prepared(
+            prepared_dialogue, need_pairs=should_populate
+        )
+    else:
+        by_channel = _normalize_dialogue_input(dialogue_result)
+        should_populate = bool(by_channel) if populate_ref_kinds is None else populate_ref_kinds
+        dialogue_keys_by_channel = {}
+        dialogue_lookups = {}
+        for channel in CHANNELS:
+            keys, lookup = _build_channel_dialogue_lookup(
+                by_channel.get(channel), need_pairs=should_populate
+            )
+            dialogue_keys_by_channel[channel] = keys
+            dialogue_lookups[channel] = lookup
+    (
+        excel_file_tuples,
+        ref_tuples,
+        content_tuples,
+        diff_tuples,
+        excel_rel_keys,
+        excel_beta_keys,
+    ) = _prepare_excel_data(
+        excel_files,
+        excel_refs,
+        excel_file_contents,
+        excel_diffs,
+        dialogue_keys_by_channel,
+        collect_excel_keys=should_populate,
+    )
+    for keys in dialogue_keys_by_channel.values():
+        keys.clear()
+    ordered_records, ordered_spans, span_nested_ids, ref_kinds = _prepare_records_and_ref_kinds(
+        text_records,
+        should_populate,
+        dialogue_lookups,
+        (excel_rel_keys, excel_beta_keys),
+        rec_shard_targets=rec_shard_targets,
+    )
+    for lookup in dialogue_lookups.values():
+        for bucket in lookup:
+            bucket.clear()
+    excel_rel_keys.clear()
+    excel_beta_keys.clear()
+    return PreparedTextWriteData(
+        excel_file_tuples=excel_file_tuples,
+        ref_tuples=ref_tuples,
+        content_tuples=content_tuples,
+        diff_tuples=diff_tuples,
+        ordered_records=ordered_records,
+        ordered_spans=ordered_spans,
+        span_nested_ids=span_nested_ids,
+        ref_kinds=ref_kinds,
+    )
+
+
+def _insert_prepared_text_records(
+    conn: sqlite3.Connection,
+    prepared: PreparedTextWriteData,
+) -> None:
+    ordered_records = prepared.ordered_records
+    ordered_spans = prepared.ordered_spans
+    span_nested_ids = prepared.span_nested_ids
+    ref_kinds = prepared.ref_kinds
     _insert_rows(
         conn,
         "version_spans",
@@ -521,34 +900,27 @@ def _insert_text_records(
         bulk=True,
     )
 
-    locale_map = bm.LOCALE_TO_CODE
-    source_map = bm.TEXT_SOURCE_TO_CODE
+    loc_get = bm.LOCALE_TO_CODE.__getitem__
+    src_get = bm.TEXT_SOURCE_TO_CODE.__getitem__
+    span_get = span_nested_ids.__getitem__
     ref_other = bm.REF_KIND_OTHER
     batch_rows = _bulk_batch_rows(11)
     limit = batch_rows * 11
 
-    if not populate:
+    if ref_kinds is None:
 
         def _chunks_unpopulated() -> Iterator[list[_SqlValue]]:
             buf: list[_SqlValue] = []
             extend = buf.extend
             for record in ordered_records:
-                try:
-                    locale_code = locale_map[record.locale]
-                    source_code = source_map[record.text_source]
-                except KeyError:
-                    raise sqlite3.IntegrityError(
-                        f"CHECK constraint failed for text_records: "
-                        f"locale={record.locale!r}, source={record.text_source!r}"
-                    ) from None
                 extend(
                     (
                         record.doc_id,
-                        locale_code,
-                        source_code,
+                        loc_get(record.locale),
+                        src_get(record.text_source),
                         record.text_key,
                         record.pair_first_seen_code,
-                        span_nested_ids[record.spans_rel][record.spans_all],
+                        span_get(record.spans_rel)[record.spans_all],
                         record.in_latest_rel,
                         record.in_latest_beta,
                         record.has_rel,
@@ -566,102 +938,23 @@ def _insert_text_records(
         _insert_flat_chunks(conn, "text_records", 11, _chunks_unpopulated(), batch_rows=batch_rows)
         return
 
-    rel_chs_p, rel_chs_e, rel_en_p, rel_en_e = dialogue_lookups.get("REL", _EMPTY_LOOKUP)
-    beta_chs_p, beta_chs_e, beta_en_p, beta_en_e = dialogue_lookups.get("BETA", _EMPTY_LOOKUP)
-    rc_get = rel_chs_p.get
-    re_get = rel_en_p.get
-    bc_get = beta_chs_p.get
-    be_get = beta_en_p.get
-    has_rc_e = bool(rel_chs_e)
-    has_re_e = bool(rel_en_e)
-    has_bc_e = bool(beta_chs_e)
-    has_be_e = bool(beta_en_e)
-    in_rel_excel = excel_keys[0].__contains__
-    in_beta_excel = excel_keys[1].__contains__
-    loc_chs = bm.LOCALE_CHS
-    src_textmap = bm.TEXT_SOURCE_TEXTMAP
-    ref_none = bm.REF_KIND_NONE
-    ref_excel = bm.REF_KIND_EXCEL
-    ref_dialogue = bm.REF_KIND_DIALOGUE
-
     def _chunks_populated() -> Iterator[list[_SqlValue]]:
         buf: list[_SqlValue] = []
         extend = buf.extend
-        for record in ordered_records:
-            try:
-                locale_code = locale_map[record.locale]
-                source_code = source_map[record.text_source]
-            except KeyError:
-                raise sqlite3.IntegrityError(
-                    f"CHECK constraint failed for text_records: "
-                    f"locale={record.locale!r}, source={record.text_source!r}"
-                ) from None
-            doc_id = record.doc_id
-            in_rel = record.in_latest_rel
-            in_beta = record.in_latest_beta
-            ref_kind_rel = ref_other
-            ref_kind_beta = ref_other
-            if source_code == src_textmap and (in_rel or in_beta):
-                text_key = record.text_key
-                if locale_code == loc_chs:
-                    if in_rel:
-                        ref_kind_rel = (
-                            ref_dialogue
-                            if (
-                                rc_get(text_key) == doc_id
-                                or (has_rc_e and (text_key, doc_id) in rel_chs_e)
-                            )
-                            else ref_excel
-                            if in_rel_excel(text_key)
-                            else ref_none
-                        )
-                    if in_beta:
-                        ref_kind_beta = (
-                            ref_dialogue
-                            if (
-                                bc_get(text_key) == doc_id
-                                or (has_bc_e and (text_key, doc_id) in beta_chs_e)
-                            )
-                            else ref_excel
-                            if in_beta_excel(text_key)
-                            else ref_none
-                        )
-                else:
-                    if in_rel:
-                        ref_kind_rel = (
-                            ref_dialogue
-                            if (
-                                re_get(text_key) == doc_id
-                                or (has_re_e and (text_key, doc_id) in rel_en_e)
-                            )
-                            else ref_excel
-                            if in_rel_excel(text_key)
-                            else ref_none
-                        )
-                    if in_beta:
-                        ref_kind_beta = (
-                            ref_dialogue
-                            if (
-                                be_get(text_key) == doc_id
-                                or (has_be_e and (text_key, doc_id) in beta_en_e)
-                            )
-                            else ref_excel
-                            if in_beta_excel(text_key)
-                            else ref_none
-                        )
+        for record, rk_byte in zip(ordered_records, ref_kinds, strict=True):
             extend(
                 (
-                    doc_id,
-                    locale_code,
-                    source_code,
+                    record.doc_id,
+                    loc_get(record.locale),
+                    src_get(record.text_source),
                     record.text_key,
                     record.pair_first_seen_code,
-                    span_nested_ids[record.spans_rel][record.spans_all],
-                    in_rel,
-                    in_beta,
+                    span_get(record.spans_rel)[record.spans_all],
+                    record.in_latest_rel,
+                    record.in_latest_beta,
                     record.has_rel,
-                    ref_kind_rel,
-                    ref_kind_beta,
+                    rk_byte & 7,
+                    rk_byte >> 3,
                 )
             )
             if len(buf) == limit:
@@ -716,59 +1009,40 @@ def write_text_tables(
     excel_diffs: Iterable[bm.ExcelDiffRow] = (),
     dialogue_result: _DialogueInput = None,
     populate_ref_kinds: bool | None = None,
+    prepared: PreparedTextWriteData | None = None,
 ) -> None:
-    by_channel = _normalize_dialogue_input(dialogue_result)
-    should_populate = bool(by_channel) if populate_ref_kinds is None else populate_ref_kinds
-    dialogue_keys_by_channel: dict[Channel, set[str]] = {}
-    dialogue_lookups: dict[Channel, _DialogueLookup] = {}
-    for channel in CHANNELS:
-        keys, lookup = _build_channel_dialogue_lookup(
-            by_channel.get(channel), need_pairs=should_populate
+    prep = (
+        prepared
+        if prepared is not None
+        else prepare_text_write_data(
+            text_records=text_records,
+            excel_files=excel_files,
+            excel_refs=excel_refs,
+            excel_file_contents=excel_file_contents,
+            excel_diffs=excel_diffs,
+            dialogue_result=dialogue_result,
+            populate_ref_kinds=populate_ref_kinds,
         )
-        dialogue_keys_by_channel[channel] = keys
-        dialogue_lookups[channel] = lookup
-    (
-        excel_file_tuples,
-        ref_tuples,
-        content_tuples,
-        diff_tuples,
-        excel_rel_keys,
-        excel_beta_keys,
-    ) = _prepare_excel_data(
-        excel_files,
-        excel_refs,
-        excel_file_contents,
-        excel_diffs,
-        dialogue_keys_by_channel,
-        collect_excel_keys=should_populate,
     )
-    for keys in dialogue_keys_by_channel.values():
-        keys.clear()
 
     with _transaction(conn):
         _insert_rows(conn, "versions", _as_sql_rows(versions))
         conn.execute("PRAGMA ignore_check_constraints = ON")
         try:
             _insert_distinct_texts(conn, distinct_texts)
-            _insert_text_records(
-                conn,
-                text_records,
-                should_populate,
-                dialogue_lookups,
-                (excel_rel_keys, excel_beta_keys),
-            )
+            _insert_prepared_text_records(conn, prep)
         finally:
             conn.execute("PRAGMA ignore_check_constraints = OFF")
-        for lookup in dialogue_lookups.values():
-            for bucket in lookup:
-                bucket.clear()
-        excel_rel_keys.clear()
-        excel_beta_keys.clear()
+        prep.ordered_records.clear()
+        prep.ordered_spans.clear()
+        prep.span_nested_ids.clear()
+        if prep.ref_kinds is not None:
+            prep.ref_kinds.clear()
         for table, rows, bulk in (
-            ("excel_files", excel_file_tuples, False),
-            ("text_excel_refs", ref_tuples, True),
-            ("excel_file_contents", content_tuples, False),
-            ("excel_changelogs", diff_tuples, False),
+            ("excel_files", prep.excel_file_tuples, False),
+            ("text_excel_refs", prep.ref_tuples, True),
+            ("excel_file_contents", prep.content_tuples, False),
+            ("excel_changelogs", prep.diff_tuples, False),
         ):
             _insert_rows(conn, table, rows, bulk=bulk)
             rows.clear()
@@ -1122,6 +1396,7 @@ def _dedup_conversations_and_lines(
 
     if (beta_result := by_channel.get("BETA")) is not None:
         beta_speaker_map = speaker_maps["BETA"]
+        beta_spk_get = beta_speaker_map.__getitem__
         beta_cl_by_line = {entry.line_id: entry for entry in beta_result.changelog_lines}
         has_beta_cl = bool(beta_cl_by_line)
         beta_cl_remapped: list[DialogueChangelogLineRecord] = []
@@ -1150,36 +1425,73 @@ def _dedup_conversations_and_lines(
                 conv.conds_json,
             )
             local_lines = beta_lines_by_conv.get(conv.conversation_id, ())
-            payloads = [_line_payload(line, beta_speaker_map) for line in local_lines]
             rel_match = rel_index_get(conv.conv_key)
+            matched = False
             if (
                 rel_match is not None
                 and rel_match[1] == header
-                and (rel_match[3] - rel_match[2]) == len(payloads)
-                and all(
-                    unified_lines[rel_match[2] + idx][2] == payload
-                    for idx, payload in enumerate(payloads)
-                )
+                and (rel_match[3] - rel_match[2]) == len(local_lines)
             ):
                 rel_conv_idx, _, line_start, line_end = rel_match
-                conv_in_beta[rel_conv_idx] = 1
-                if line_end > line_start:
-                    line_in_beta[line_start:line_end] = b"\x01" * (line_end - line_start)
-                if has_beta_cl:
-                    for idx, line in enumerate(local_lines):
-                        if (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
-                            beta_cl_remapped.append(
-                                msgspec.structs.replace(
-                                    cl_entry, line_id=unified_lines[line_start + idx][0]
+                matched = True
+                for idx, line in enumerate(local_lines):
+                    existing = unified_lines[line_start + idx][2]
+                    if (
+                        existing[0] != line.collection_id
+                        or existing[1] != line.seq_idx
+                        or existing[2] != line.dialog_node_id
+                        or existing[3] != line.text_key
+                        or existing[4] != line.doc_id_chs
+                        or existing[5] != line.doc_id_en
+                        or existing[6]
+                        != (beta_spk_get(line.speaker_id) if line.speaker_id is not None else None)
+                        or existing[7]
+                        != (
+                            beta_spk_get(line.override_speaker_id)
+                            if line.override_speaker_id is not None
+                            else None
+                        )
+                        or existing[8]
+                        != (
+                            beta_spk_get(line.title_speaker_id)
+                            if line.title_speaker_id is not None
+                            else None
+                        )
+                        or existing[9] != line.talk_role_type
+                        or existing[10] != line.talk_role_id
+                        or existing[11] != int(line.is_choice)
+                    ):
+                        matched = False
+                        break
+                    next_json = line.next_dialog_ids_json
+                    if (
+                        len(next_json) > 2
+                        and "," not in next_json
+                        and next_json == f"[{line.dialog_node_id + 1}]"
+                    ):
+                        next_json = "+"
+                    if existing[12] != next_json:
+                        matched = False
+                        break
+                if matched:
+                    conv_in_beta[rel_conv_idx] = 1
+                    if line_end > line_start:
+                        line_in_beta[line_start:line_end] = b"\x01" * (line_end - line_start)
+                    if has_beta_cl:
+                        for idx, line in enumerate(local_lines):
+                            if (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
+                                beta_cl_remapped.append(
+                                    msgspec.structs.replace(
+                                        cl_entry, line_id=unified_lines[line_start + idx][0]
+                                    )
                                 )
-                            )
-            else:
+            if not matched:
                 conv_id = len(unified_convs) + 1
                 append_conv((conv_id, header, 0))
                 append_conv_beta(1)
-                for line, payload in zip(local_lines, payloads, strict=True):
+                for line in local_lines:
                     line_id = len(unified_lines) + 1
-                    append_line((line_id, conv_id, payload, 0))
+                    append_line((line_id, conv_id, _line_payload(line, beta_speaker_map), 0))
                     append_line_beta(1)
                     if has_beta_cl and (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
                         beta_cl_remapped.append(msgspec.structs.replace(cl_entry, line_id=line_id))
@@ -1264,24 +1576,55 @@ def _insert_dialogue_lines(
     _insert_flat_chunks(conn, "dialogue_lines", 17, _chunks(), batch_rows=batch_rows)
 
 
-def write_dialogue_tables(
-    conn: sqlite3.Connection,
-    dialogue: Mapping[Channel, DialogueBuildResult] | DialogueBuildResult,
-) -> None:
+def prepare_dialogue_write_data(
+    dialogue: _DialogueInput,
+) -> PreparedDialogueWriteData | None:
     by_channel = _normalize_dialogue_input(dialogue)
     if not by_channel:
-        return
+        return None
     speaker_rows, speaker_maps = _merge_speakers(by_channel)
     unified_convs, conv_in_beta, unified_lines, line_in_beta, remapped_changelog_lines = (
         _dedup_conversations_and_lines(by_channel, speaker_maps)
     )
-
     role_type_counts: dict[str, int] = {}
     for _, _, payload, _ in unified_lines:
         if (role_type := payload[9]) is not None:
             role_type_counts[role_type] = role_type_counts.get(role_type, 0) + 1
     ordered_role_types = sorted(role_type_counts.items(), key=lambda item: (-item[1], item[0]))
     role_type_ids = {name: idx for idx, (name, _) in enumerate(ordered_role_types)}
+    return PreparedDialogueWriteData(
+        by_channel=by_channel,
+        speaker_rows=speaker_rows,
+        speaker_maps=speaker_maps,
+        unified_convs=unified_convs,
+        conv_in_beta=conv_in_beta,
+        unified_lines=unified_lines,
+        line_in_beta=line_in_beta,
+        remapped_changelog_lines=remapped_changelog_lines,
+        ordered_role_types=ordered_role_types,
+        role_type_ids=role_type_ids,
+    )
+
+
+def write_dialogue_tables(
+    conn: sqlite3.Connection,
+    dialogue: Mapping[Channel, DialogueBuildResult] | DialogueBuildResult,
+    *,
+    prepared: PreparedDialogueWriteData | None = None,
+) -> None:
+    prep = prepared if prepared is not None else prepare_dialogue_write_data(dialogue)
+    if prep is None:
+        return
+    by_channel = prep.by_channel
+    speaker_rows = prep.speaker_rows
+    speaker_maps = prep.speaker_maps
+    unified_convs = prep.unified_convs
+    conv_in_beta = prep.conv_in_beta
+    unified_lines = prep.unified_lines
+    line_in_beta = prep.line_in_beta
+    remapped_changelog_lines = prep.remapped_changelog_lines
+    ordered_role_types = prep.ordered_role_types
+    role_type_ids = prep.role_type_ids
 
     ordered_channels: tuple[Channel, ...] = tuple(ch for ch in ("BETA", "REL") if ch in by_channel)
 
@@ -1754,15 +2097,18 @@ def finalize_sqlite(
         sqlite_threads = (
             resolve_build_concurrency().sqlite_threads if threads is None else min(8, threads)
         )
+        mem_bytes = detect_memory_bytes()
+        high_mem = mem_bytes is not None and mem_bytes >= _SQLITE_VACUUM_MEM_THRESHOLD_BYTES
         _set_pragmas(
             conn,
             f"mmap_size = {_SQLITE_MMAP_BYTES}",
-            "temp_store = FILE",
-            f"cache_size = {_SQLITE_INDEX_CACHE_KB}",
+            "temp_store = MEMORY" if high_mem else "temp_store = FILE",
+            f"cache_size = {_SQLITE_STAGING_CACHE_KB if high_mem else _SQLITE_INDEX_CACHE_KB}",
             f"threads = {sqlite_threads}",
         )
         conn.execute(INDEXES_DDL[0])
-        _set_pragmas(conn, "temp_store = MEMORY", f"cache_size = {_SQLITE_STAGING_CACHE_KB}")
+        if not high_mem:
+            _set_pragmas(conn, "temp_store = MEMORY", f"cache_size = {_SQLITE_STAGING_CACHE_KB}")
         for index_ddl in INDEXES_DDL[1:]:
             conn.execute(index_ddl)
 
@@ -1774,8 +2120,7 @@ def finalize_sqlite(
         if fk_violations := conn.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError(f"SQLite foreign key integrity check failed: {fk_violations[:5]}")
 
-        mem_bytes = detect_memory_bytes()
-        if mem_bytes is not None and mem_bytes >= _SQLITE_VACUUM_MEM_THRESHOLD_BYTES:
+        if high_mem:
             _set_pragmas(
                 conn,
                 "journal_mode = OFF",

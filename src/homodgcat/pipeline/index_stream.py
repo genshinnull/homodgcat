@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import mmap
 import sqlite3
 import unicodedata
@@ -8,6 +9,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
+from operator import attrgetter
 from pathlib import Path
 from typing import Final, cast
 
@@ -18,6 +20,7 @@ from homodgcat.bundle.connection import load_primary_activity_maps, open_readonl
 from homodgcat.core.codec import encode_msgpack
 from homodgcat.core.tokenize import chs_alpha_sort_key
 from homodgcat.core.types import CHANNELS, TEXT_SOURCE_RANK, Channel, Locale
+from homodgcat.pipeline import sqlite_writer as sw
 
 _CHS_ALPHA_PREFIX_LEN: Final = 32
 _EN_ALPHA_PREFIX_LEN: Final = 80
@@ -31,6 +34,8 @@ type _DialogueRow = tuple[int, int, int | None, int | None, int | None, str | No
 type _CollectionScopeEntry = tuple[str, str | None, tuple[str, ...]]
 type _CollectionBothEntry = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
 type _SubtitleScopeEntry = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
+type _DocStreamRow = tuple[int, str, str, int, int]
+type _RecStreamRow = tuple[int, int, str | None]
 
 _REF_KIND_RANK_MAP: Final[dict[int, int]] = {
     bm.REF_KIND_DIALOGUE: 0,
@@ -125,6 +130,9 @@ class _SharedIndexMetadata(msgspec.Struct, kw_only=True, gc=False):
 
 _META_DECODER: Final = msgspec.msgpack.Decoder(_SharedIndexMetadata)
 _DLG_BUCKET_DECODER: Final = msgspec.msgpack.Decoder(list[_DialogueRow])
+_MEM_DOCS_DECODER: Final = msgspec.msgpack.Decoder(list[_DocStreamRow])
+_MEM_RECS_BIN_DECODER: Final = msgspec.msgpack.Decoder(tuple[bytes, list[tuple[int, str]]])
+_EMPTY_MSGPACK_LIST: Final = encode_msgpack([])
 _worker_meta_cache: dict[str, _SharedIndexMetadata] = {}
 
 
@@ -210,6 +218,158 @@ def compute_alpha_key_shard(
     return encode_msgpack(items["CHS"]), encode_msgpack(items["EN"]), bounds["CHS"], bounds["EN"]
 
 
+def split_distinct_texts_by_locale(
+    distinct_texts: Sequence[bm.DistinctTextRow],
+) -> dict[Locale, list[bm.DistinctTextRow]]:
+    by_locale: dict[Locale, list[bm.DistinctTextRow]] = {"CHS": [], "EN": []}
+    chs_list = by_locale["CHS"]
+    en_list = by_locale["EN"]
+    chs_append = chs_list.append
+    en_append = en_list.append
+    chs_prev = -1
+    en_prev = -1
+    chs_sorted = True
+    en_sorted = True
+    for row in distinct_texts:
+        doc_id = row.doc_id
+        if row.locale == "CHS":
+            if doc_id < chs_prev:
+                chs_sorted = False
+            chs_prev = doc_id
+            chs_append(row)
+        elif row.locale == "EN":
+            if doc_id < en_prev:
+                en_sorted = False
+            en_prev = doc_id
+            en_append(row)
+        else:
+            raise sqlite3.IntegrityError(
+                f"CHECK constraint failed for distinct_texts: "
+                f"locale={row.locale!r}, source={row.text_source!r}"
+            )
+    if not chs_sorted:
+        chs_list.sort(key=attrgetter("doc_id"))
+    if not en_sorted:
+        en_list.sort(key=attrgetter("doc_id"))
+    return by_locale
+
+
+def split_slice_bounds(
+    total: int, num_shards: int, *, starters: bool = False
+) -> list[tuple[int, int]]:
+    if total <= 0:
+        return []
+    if starters and total > 80_000 and num_shards > 5:
+        cuts = (0, 6_000, 18_000, 38_000, 68_000)
+        rem_shards = max(1, num_shards - 4)
+        rem_total = total - cuts[-1]
+        step = (rem_total + rem_shards - 1) // rem_shards
+        return [
+            *itertools.pairwise(cuts),
+            *((cur, min(total, cur + step)) for cur in range(cuts[-1], total, step)),
+        ]
+    shards = max(1, min(num_shards, total))
+    step = (total + shards - 1) // shards
+    return [(cur, min(total, cur + step)) for cur in range(0, total, step)]
+
+
+def write_locale_doc_shard(rows: Sequence[bm.DistinctTextRow], out_path: Path) -> tuple[int, int]:
+    source_map = bm.TEXT_SOURCE_TO_CODE
+    packed: list[_DocStreamRow] = []
+    append = packed.append
+    for row in rows:
+        try:
+            src_code = source_map[row.text_source]
+        except KeyError:
+            raise sqlite3.IntegrityError(
+                f"CHECK constraint failed for distinct_texts: "
+                f"locale={row.locale!r}, source={row.text_source!r}"
+            ) from None
+        text = row.text
+        if not text or (text[0].isspace() and not text.strip()):
+            continue
+        doc_flags = (
+            src_code
+            | (4 if row.in_latest_rel else 0)
+            | (8 if row.in_latest_beta else 0)
+            | (16 if row.has_rel else 0)
+        )
+        append((row.doc_id, text, row.ruby_json, row.value_first_seen_code, doc_flags))
+    out_path.write_bytes(encode_msgpack(packed) if packed else _EMPTY_MSGPACK_LIST)
+    return rows[0].doc_id, rows[-1].doc_id + 1
+
+
+def compute_alpha_key_from_mem_shard(shard_path: Path, locale: Locale) -> bytes:
+    rows = _MEM_DOCS_DECODER.decode(shard_path.read_bytes())
+    items: list[tuple[str, str, int]] = []
+    append = items.append
+    if locale == "CHS":
+        chs_cut = _CHS_ALPHA_PREFIX_LEN * 2
+        for doc_id, text, _, _, _ in rows:
+            if not text or (text[0].isspace() and not text.strip()):
+                continue
+            key = chs_alpha_sort_key(text[:chs_cut], _CHS_ALPHA_PREFIX_LEN)
+            append((key, text[:_CHS_ALPHA_PREFIX_LEN], doc_id))
+    else:
+        en_cut = _EN_ALPHA_PREFIX_LEN + 16
+        is_normalized = unicodedata.is_normalized
+        normalize = unicodedata.normalize
+        for doc_id, text, _, _, _ in rows:
+            if not text or (text[0].isspace() and not text.strip()):
+                continue
+            prefix = text[:en_cut]
+            if prefix.isascii() or is_normalized("NFKC", prefix):
+                key = prefix.lower()
+            else:
+                key = normalize("NFKC", prefix).lower()
+            append((key, text[:_EN_ALPHA_PREFIX_LEN], doc_id))
+    items.sort()
+    return encode_msgpack(items)
+
+
+def write_alpha_key_part_from_mem_shard(shard_path: Path, locale: Locale, out_path: Path) -> Path:
+    out_path.write_bytes(compute_alpha_key_from_mem_shard(shard_path, locale))
+    return out_path
+
+
+def _build_collection_scope_maps(
+    conversation_collection: Mapping[int, str],
+    collection_chapter: Mapping[Channel, Mapping[str, int]],
+    collection_activities: Mapping[Channel, Mapping[str, set[int]]],
+) -> tuple[
+    dict[str, _CollectionScopeEntry],
+    dict[str, _CollectionScopeEntry],
+    dict[str, _CollectionBothEntry],
+]:
+    collection_rel_scopes: dict[str, _CollectionScopeEntry] = {}
+    collection_beta_scopes: dict[str, _CollectionScopeEntry] = {}
+    collection_both_scopes: dict[str, _CollectionBothEntry] = {}
+    unique_collections = set(conversation_collection.values())
+    rel_ch_map = collection_chapter["REL"]
+    beta_ch_map = collection_chapter["BETA"]
+    rel_act_map = collection_activities["REL"]
+    beta_act_map = collection_activities["BETA"]
+    for col_id in unique_collections:
+        r_col = f"rel:{col_id}"
+        b_col = f"beta:{col_id}"
+        r_ch = rel_ch_map.get(col_id)
+        r_ch_str = f"rel:{r_ch}" if r_ch is not None else None
+        r_acts = rel_act_map.get(col_id)
+        r_act_tup = tuple(sorted(f"rel:{aid}" for aid in r_acts)) if r_acts else ()
+        collection_rel_scopes[col_id] = (r_col, r_ch_str, r_act_tup)
+
+        b_ch = beta_ch_map.get(col_id)
+        b_ch_str = f"beta:{b_ch}" if b_ch is not None else None
+        b_acts = beta_act_map.get(col_id)
+        b_act_tup = tuple(sorted(f"beta:{aid}" for aid in b_acts)) if b_acts else ()
+        collection_beta_scopes[col_id] = (b_col, b_ch_str, b_act_tup)
+
+        both_chs = tuple(s for s in (b_ch_str, r_ch_str) if s is not None)
+        both_acts = (*b_act_tup, *r_act_tup)
+        collection_both_scopes[col_id] = ((b_col, r_col), both_chs, both_acts)
+    return collection_rel_scopes, collection_beta_scopes, collection_both_scopes
+
+
 def _load_shared_metadata(conn: sqlite3.Connection) -> _SharedIndexMetadata:
     chs_cl: dict[int, set[str]] = defaultdict(set)
     en_cl: dict[int, set[str]] = defaultdict(set)
@@ -272,29 +432,11 @@ def _load_shared_metadata(conn: sqlite3.Connection) -> _SharedIndexMetadata:
         for ch in CHANNELS:
             collection_activities[ch], _ = load_primary_activity_maps(conn, ch)
 
-        unique_collections = set(conversation_collection.values())
-        rel_ch_map = collection_chapter["REL"]
-        beta_ch_map = collection_chapter["BETA"]
-        rel_act_map = collection_activities["REL"]
-        beta_act_map = collection_activities["BETA"]
-        for col_id in unique_collections:
-            r_col = f"rel:{col_id}"
-            b_col = f"beta:{col_id}"
-            r_ch = rel_ch_map.get(col_id)
-            r_ch_str = f"rel:{r_ch}" if r_ch is not None else None
-            r_acts = rel_act_map.get(col_id)
-            r_act_tup = tuple(sorted(f"rel:{aid}" for aid in r_acts)) if r_acts else ()
-            collection_rel_scopes[col_id] = (r_col, r_ch_str, r_act_tup)
-
-            b_ch = beta_ch_map.get(col_id)
-            b_ch_str = f"beta:{b_ch}" if b_ch is not None else None
-            b_acts = beta_act_map.get(col_id)
-            b_act_tup = tuple(sorted(f"beta:{aid}" for aid in b_acts)) if b_acts else ()
-            collection_beta_scopes[col_id] = (b_col, b_ch_str, b_act_tup)
-
-            both_chs = tuple(s for s in (b_ch_str, r_ch_str) if s is not None)
-            both_acts = (*b_act_tup, *r_act_tup)
-            collection_both_scopes[col_id] = ((b_col, r_col), both_chs, both_acts)
+        collection_rel_scopes, collection_beta_scopes, collection_both_scopes = (
+            _build_collection_scope_maps(
+                conversation_collection, collection_chapter, collection_activities
+            )
+        )
 
         sub_acc: dict[Locale, dict[int, tuple[set[str], set[str], set[str]]]] = {
             "CHS": {},
@@ -347,6 +489,196 @@ def _load_shared_metadata(conn: sqlite3.Connection) -> _SharedIndexMetadata:
         subtitle_scopes_chs=subtitle_scopes_chs,
         subtitle_scopes_en=subtitle_scopes_en,
     )
+
+
+def prepare_in_memory_stream_data_with_buckets(
+    tmp_dir: Path,
+    *,
+    changelog_entries: Sequence[bm.ChangelogEntryRow],
+    prepared_text: sw.PreparedTextWriteData,
+    prepared_dialogue: sw.PreparedDialogueWriteData | None,
+    shard_ranges_by_locale: Mapping[Locale, Sequence[tuple[int, int]]],
+) -> tuple[Path, dict[Locale, list[Path | None]]]:
+    chs_cl: dict[int, set[str]] = defaultdict(set)
+    en_cl: dict[int, set[str]] = defaultdict(set)
+    for entry in changelog_entries:
+        target = chs_cl if entry.locale == "CHS" else en_cl
+        prefix = "beta" if entry.channel == "BETA" else "rel"
+        target[entry.new_doc_id].add(f"{prefix}:{entry.change_kind}")
+        if entry.change_kind == "modified" and entry.old_doc_id is not None:
+            target[entry.old_doc_id].add(f"{prefix}:modified_old")
+
+    excel_rel_names: dict[int, str] = {}
+    excel_beta_names: dict[int, str] = {}
+    for row in prepared_text.excel_file_tuples:
+        file_id = cast("int", row[0])
+        filename = cast("str", row[1])
+        excel_rel_names[file_id] = f"rel:{filename}"
+        excel_beta_names[file_id] = f"beta:{filename}"
+
+    excel_refs: dict[str, int | list[int]] = {}
+    if excel_rel_names:
+        get_ref = excel_refs.get
+        for text_key, file_id, in_rel, in_beta, *_ in prepared_text.ref_tuples:
+            packed = (file_id << 2) | (2 if in_rel else 0) | (1 if in_beta else 0)
+            if (existing := get_ref(text_key)) is None:
+                excel_refs[text_key] = packed
+            elif isinstance(existing, int):
+                excel_refs[text_key] = [existing, packed]
+            else:
+                existing.append(packed)
+
+    conversation_collection: dict[int, str] = {}
+    collection_rel_scopes: dict[str, _CollectionScopeEntry] = {}
+    collection_beta_scopes: dict[str, _CollectionScopeEntry] = {}
+    collection_both_scopes: dict[str, _CollectionBothEntry] = {}
+    subtitle_scopes_chs: dict[int, _SubtitleScopeEntry] = {}
+    subtitle_scopes_en: dict[int, _SubtitleScopeEntry] = {}
+    has_dialogue = prepared_dialogue is not None and (
+        bool(prepared_dialogue.unified_lines)
+        or any(res.quest_subtitles for res in prepared_dialogue.by_channel.values())
+    )
+    chs_ranges = shard_ranges_by_locale.get("CHS", ())
+    en_ranges = shard_ranges_by_locale.get("EN", ())
+    dlg_buckets_by_locale: dict[Locale, list[Path | None]] = {
+        "CHS": [None] * len(chs_ranges),
+        "EN": [None] * len(en_ranges),
+    }
+
+    if has_dialogue:
+        assert prepared_dialogue is not None
+        conversation_collection = {
+            conv_id: header[1] for conv_id, header, _ in prepared_dialogue.unified_convs
+        }
+        collection_chapter: dict[Channel, dict[str, int]] = {"REL": {}, "BETA": {}}
+        collection_activities: dict[Channel, dict[str, set[int]]] = {"REL": {}, "BETA": {}}
+        quest_info_by_channel: dict[Channel, dict[int, tuple[str, int | None]]] = {}
+        for ch in CHANNELS:
+            if (res := prepared_dialogue.by_channel.get(ch)) is None:
+                continue
+            chapter_quests: dict[int, list[int]] = defaultdict(list)
+            col_acts: dict[str, set[int]] = defaultdict(set)
+            q_info: dict[int, tuple[str, int | None]] = {}
+            for quest in res.quests:
+                qid = quest.quest_id
+                q_info[qid] = (quest.collection_id, quest.chapter_id)
+                if quest.chapter_id is not None:
+                    collection_chapter[ch][quest.collection_id] = quest.chapter_id
+                    chapter_quests[quest.chapter_id].append(qid)
+                if quest.activity_id is not None:
+                    col_acts[f"quest:{qid}"].add(quest.activity_id)
+            quest_info_by_channel[ch] = q_info
+            for link in res.activity_links:
+                aid, kind_str, target_id_str = link.activity_id, link.target_kind, link.target_id
+                if kind_str == "activity_talk":
+                    col_acts[target_id_str].add(aid)
+                elif kind_str == "quest" and target_id_str.isascii() and target_id_str.isdigit():
+                    col_acts[f"quest:{int(target_id_str)}"].add(aid)
+                elif kind_str == "chapter" and target_id_str.isascii() and target_id_str.isdigit():
+                    for qid in chapter_quests.get(int(target_id_str), ()):
+                        col_acts[f"quest:{qid}"].add(aid)
+            collection_activities[ch] = dict(col_acts)
+
+        collection_rel_scopes, collection_beta_scopes, collection_both_scopes = (
+            _build_collection_scope_maps(
+                conversation_collection, collection_chapter, collection_activities
+            )
+        )
+
+        sub_acc: dict[Locale, dict[int, tuple[set[str], set[str], set[str]]]] = {
+            "CHS": {},
+            "EN": {},
+        }
+        for ch in CHANNELS:
+            if (res := prepared_dialogue.by_channel.get(ch)) is None or not res.quest_subtitles:
+                continue
+            prefix = "beta" if ch == "BETA" else "rel"
+            q_info = quest_info_by_channel[ch]
+            act_map = collection_activities[ch]
+            for qs in res.quest_subtitles:
+                if (q_entry := q_info.get(qs.quest_id)) is None:
+                    continue
+                col_id, ch_id = q_entry
+                col_scope = f"{prefix}:{col_id}"
+                ch_scope = f"{prefix}:{ch_id}" if ch_id is not None else None
+                act_ids = act_map.get(col_id)
+                act_scopes = tuple(f"{prefix}:{aid}" for aid in act_ids) if act_ids else ()
+                for loc_name, sub_doc_id in (("CHS", qs.doc_id_chs), ("EN", qs.doc_id_en)):
+                    if sub_doc_id is None:
+                        continue
+                    loc_map = sub_acc[loc_name]
+                    if (triple := loc_map.get(sub_doc_id)) is None:
+                        triple = (set(), set(), set())
+                        loc_map[sub_doc_id] = triple
+                    triple[0].add(col_scope)
+                    if ch_scope is not None:
+                        triple[1].add(ch_scope)
+                    if act_scopes:
+                        triple[2].update(act_scopes)
+
+        subtitle_scopes_chs = {
+            doc_id: (tuple(sorted(cols)), tuple(sorted(chs)), tuple(sorted(acts)))
+            for doc_id, (cols, chs, acts) in sub_acc["CHS"].items()
+        }
+        subtitle_scopes_en = {
+            doc_id: (tuple(sorted(cols)), tuple(sorted(chs)), tuple(sorted(acts)))
+            for doc_id, (cols, chs, acts) in sub_acc["EN"].items()
+        }
+
+        n_chs = len(chs_ranges)
+        n_en = len(en_ranges)
+        chs_starts = [lo for lo, _ in chs_ranges]
+        chs_ends = [hi for _, hi in chs_ranges]
+        en_starts = [lo for lo, _ in en_ranges]
+        en_ends = [hi for _, hi in en_ranges]
+        chs_buckets: list[list[_DialogueRow]] = [[] for _ in range(n_chs)]
+        en_buckets: list[list[_DialogueRow]] = [[] for _ in range(n_en)]
+        for (_, conv_id, payload, in_rel), in_beta in zip(
+            prepared_dialogue.unified_lines, prepared_dialogue.line_in_beta, strict=True
+        ):
+            d_chs = payload[4]
+            d_en = payload[5]
+            if d_chs is None and d_en is None:
+                continue
+            role_raw = payload[10]
+            role_str = stripped if role_raw is not None and (stripped := role_raw.strip()) else None
+            flags = in_rel | (in_beta << 1)
+            s1, s2, s3 = payload[6], payload[7], payload[8]
+            if d_chs is not None and n_chs:
+                idx = bisect_right(chs_starts, d_chs) - 1
+                if 0 <= idx < n_chs and d_chs < chs_ends[idx]:
+                    chs_buckets[idx].append((d_chs, conv_id, s1, s2, s3, role_str, flags))
+            if d_en is not None and n_en:
+                idx = bisect_right(en_starts, d_en) - 1
+                if 0 <= idx < n_en and d_en < en_ends[idx]:
+                    en_buckets[idx].append((d_en, conv_id, s1, s2, s3, role_str, flags))
+        for locale, buckets in (("CHS", chs_buckets), ("EN", en_buckets)):
+            prefix = locale.lower()
+            out_paths = dlg_buckets_by_locale[locale]
+            for idx, bucket in enumerate(buckets):
+                if bucket:
+                    out_path = tmp_dir / f"dlg_{prefix}_{idx}.bin"
+                    out_path.write_bytes(encode_msgpack(bucket))
+                    out_paths[idx] = out_path
+                    bucket.clear()
+
+    meta = _SharedIndexMetadata(
+        changelog_scopes_chs={doc_id: sorted(vals) for doc_id, vals in chs_cl.items()},
+        changelog_scopes_en={doc_id: sorted(vals) for doc_id, vals in en_cl.items()},
+        excel_rel_names=excel_rel_names,
+        excel_beta_names=excel_beta_names,
+        excel_refs_by_key=excel_refs,
+        has_dialogue=has_dialogue,
+        conversation_collection=conversation_collection,
+        collection_rel_scopes=collection_rel_scopes,
+        collection_beta_scopes=collection_beta_scopes,
+        collection_both_scopes=collection_both_scopes,
+        subtitle_scopes_chs=subtitle_scopes_chs,
+        subtitle_scopes_en=subtitle_scopes_en,
+    )
+    meta_path = tmp_dir / "shared_meta.bin"
+    meta_path.write_bytes(encode_msgpack(meta))
+    return meta_path, dlg_buckets_by_locale
 
 
 def prepare_parallel_stream_data(
@@ -416,12 +748,13 @@ def _finish_set[T: (int, str)](vals: set[T]) -> list[T]:
 
 
 def _load_dialogue_bucket_map(
-    bucket_path: Path,
+    bucket_path: Path, *, unlink: bool = True
 ) -> dict[int, _DialogueRow | list[_DialogueRow]]:
     try:
         rows = _DLG_BUCKET_DECODER.decode(bucket_path.read_bytes())
     finally:
-        bucket_path.unlink(missing_ok=True)
+        if unlink:
+            bucket_path.unlink(missing_ok=True)
     by_doc: dict[int, _DialogueRow | list[_DialogueRow]] = {}
     get_doc = by_doc.get
     for row in rows:
@@ -435,54 +768,21 @@ def _load_dialogue_bucket_map(
     return by_doc
 
 
-def _iter_doc_payloads_range(
-    conn: sqlite3.Connection,
+def _iter_doc_payloads_from_batches(
     locale: Locale,
-    doc_id_range: tuple[int, int],
+    doc_batches: Iterator[Sequence[_DocStreamRow]],
+    rec_batches: Iterator[Sequence[_RecStreamRow]],
     *,
     alpha_ranks: memoryview | Mapping[int, int] | None,
     alpha_base_id: int,
     meta: _SharedIndexMetadata,
-    dialogue_bucket_path: Path | None = None,
-    dialogue_preloaded: bool = False,
+    dialogue_by_doc: dict[int, _DialogueRow | list[_DialogueRow]] | None = None,
+    dialogue_cur: sqlite3.Cursor | None = None,
 ) -> Iterator[tuple[str, str, dict[str, object]]]:
-    dialogue_by_doc: dict[int, _DialogueRow | list[_DialogueRow]] | None = None
-    dialogue_cur: sqlite3.Cursor | None = None
-    next_dialogue: _DialogueRow | None = None
-    if dialogue_preloaded:
-        if dialogue_bucket_path is not None:
-            dialogue_by_doc = _load_dialogue_bucket_map(dialogue_bucket_path)
-    elif meta.has_dialogue:
-        doc_col = "doc_id_chs" if locale == "CHS" else "doc_id_en"
-        dialogue_cur = conn.execute(
-            f"""SELECT {doc_col}, conversation_id, speaker_id, override_speaker_id,
-                       title_speaker_id, talk_role_id, (in_rel | (in_beta << 1))
-                FROM dialogue_lines WHERE {doc_col} >= ? AND {doc_col} < ?
-                ORDER BY {doc_col} ASC""",
-            doc_id_range,
-        )
-        next_dialogue = next(dialogue_cur, None)
-
-    params = (*doc_id_range, bm.LOCALE_TO_CODE[locale])
-    doc_cur = conn.execute(
-        """SELECT doc_id, text, ruby_json, value_first_seen_code,
-                  text_source | (in_latest_rel << 2) | (in_latest_beta << 3) | (has_rel << 4)
-           FROM distinct_texts
-           WHERE doc_id >= ? AND doc_id < ? AND locale = ? ORDER BY doc_id ASC""",
-        params,
+    next_dialogue: _DialogueRow | None = (
+        next(dialogue_cur, None) if dialogue_cur is not None else None
     )
-    rec_cur = conn.execute(
-        f"""SELECT doc_id,
-                   (pair_first_seen_code << 9) | in_latest_rel | (in_latest_beta << 1)
-                   | (has_rel << 2) | (ref_kind_rel << 3) | (ref_kind_beta << 6),
-                   CASE WHEN ref_kind_rel = {bm.REF_KIND_EXCEL}
-                             OR ref_kind_beta = {bm.REF_KIND_EXCEL}
-                        THEN text_key END
-            FROM text_records
-            WHERE doc_id >= ? AND doc_id < ? AND locale = ? ORDER BY doc_id ASC""",
-        params,
-    )
-    rec_batch = rec_cur.fetchmany(_FETCH_BATCH_SIZE)
+    rec_batch: Sequence[_RecStreamRow] = next(rec_batches, ())
     rec_idx = 0
     rec_len = len(rec_batch)
 
@@ -513,8 +813,7 @@ def _iter_doc_payloads_range(
     u32_max = _U32_MAX
     u24_mask = _U24_MASK
 
-    while raw_doc_batch := doc_cur.fetchmany(_FETCH_BATCH_SIZE):
-        doc_batch = cast("list[tuple[int, str, str, int, int]]", raw_doc_batch)
+    for doc_batch in doc_batches:
         for doc_id, text, ruby_json, value_first_seen_code, doc_flags in doc_batch:
             if not text or (text[0].isspace() and not text.strip()):
                 continue
@@ -524,7 +823,7 @@ def _iter_doc_payloads_range(
             while rec_len and rec_batch[rec_idx][0] < doc_id:
                 rec_idx += 1
                 if rec_idx == rec_len:
-                    rec_batch = rec_cur.fetchmany(_FETCH_BATCH_SIZE)
+                    rec_batch = next(rec_batches, ())
                     rec_idx = 0
                     rec_len = len(rec_batch)
 
@@ -540,7 +839,7 @@ def _iter_doc_payloads_range(
                 first_row = rec_batch[rec_idx]
                 rec_idx += 1
                 if rec_idx == rec_len:
-                    rec_batch = rec_cur.fetchmany(_FETCH_BATCH_SIZE)
+                    rec_batch = next(rec_batches, ())
                     rec_idx = 0
                     rec_len = len(rec_batch)
 
@@ -676,7 +975,7 @@ def _iter_doc_payloads_range(
                                             add_excel(excel_beta_names[fid])
                         rec_idx += 1
                         if rec_idx == rec_len:
-                            rec_batch = rec_cur.fetchmany(_FETCH_BATCH_SIZE)
+                            rec_batch = next(rec_batches, ())
                             rec_idx = 0
                             rec_len = len(rec_batch)
 
@@ -1004,6 +1303,166 @@ def _iter_doc_payloads_range(
             yield text, ruby_json, doc
 
 
+def _iter_doc_payloads_range(
+    conn: sqlite3.Connection,
+    locale: Locale,
+    doc_id_range: tuple[int, int],
+    *,
+    alpha_ranks: memoryview | Mapping[int, int] | None,
+    alpha_base_id: int,
+    meta: _SharedIndexMetadata,
+    dialogue_bucket_path: Path | None = None,
+    dialogue_preloaded: bool = False,
+) -> Iterator[tuple[str, str, dict[str, object]]]:
+    dialogue_by_doc: dict[int, _DialogueRow | list[_DialogueRow]] | None = None
+    dialogue_cur: sqlite3.Cursor | None = None
+    if dialogue_preloaded:
+        if dialogue_bucket_path is not None:
+            dialogue_by_doc = _load_dialogue_bucket_map(dialogue_bucket_path)
+    elif meta.has_dialogue:
+        doc_col = "doc_id_chs" if locale == "CHS" else "doc_id_en"
+        dialogue_cur = conn.execute(
+            f"""SELECT {doc_col}, conversation_id, speaker_id, override_speaker_id,
+                       title_speaker_id, talk_role_id, (in_rel | (in_beta << 1))
+                FROM dialogue_lines WHERE {doc_col} >= ? AND {doc_col} < ?
+                ORDER BY {doc_col} ASC""",
+            doc_id_range,
+        )
+
+    params = (*doc_id_range, bm.LOCALE_TO_CODE[locale])
+    doc_cur = conn.execute(
+        """SELECT doc_id, text, ruby_json, value_first_seen_code,
+                  text_source | (in_latest_rel << 2) | (in_latest_beta << 3) | (has_rel << 4)
+           FROM distinct_texts
+           WHERE doc_id >= ? AND doc_id < ? AND locale = ? ORDER BY doc_id ASC""",
+        params,
+    )
+    rec_cur = conn.execute(
+        f"""SELECT doc_id,
+                   (pair_first_seen_code << 9) | in_latest_rel | (in_latest_beta << 1)
+                   | (has_rel << 2) | (ref_kind_rel << 3) | (ref_kind_beta << 6),
+                   CASE WHEN ref_kind_rel = {bm.REF_KIND_EXCEL}
+                             OR ref_kind_beta = {bm.REF_KIND_EXCEL}
+                        THEN text_key END
+            FROM text_records
+            WHERE doc_id >= ? AND doc_id < ? AND locale = ? ORDER BY doc_id ASC""",
+        params,
+    )
+    doc_batches = cast(
+        "Iterator[Sequence[_DocStreamRow]]",
+        iter(lambda: doc_cur.fetchmany(_FETCH_BATCH_SIZE), []),
+    )
+    rec_batches = cast(
+        "Iterator[Sequence[_RecStreamRow]]",
+        iter(lambda: rec_cur.fetchmany(_FETCH_BATCH_SIZE), []),
+    )
+    yield from _iter_doc_payloads_from_batches(
+        locale,
+        doc_batches,
+        rec_batches,
+        alpha_ranks=alpha_ranks,
+        alpha_base_id=alpha_base_id,
+        meta=meta,
+        dialogue_by_doc=dialogue_by_doc,
+        dialogue_cur=dialogue_cur,
+    )
+
+
+def _load_or_cache_meta(shared_meta_path: Path) -> _SharedIndexMetadata:
+    cache_key = str(shared_meta_path)
+    if (meta := _worker_meta_cache.get(cache_key)) is None:
+        meta = _META_DECODER.decode(shared_meta_path.read_bytes())
+        _worker_meta_cache.clear()
+        _worker_meta_cache[cache_key] = meta
+    return meta
+
+
+def _map_alpha_ranks(
+    stack: contextlib.ExitStack,
+    alpha_ranks_file: Path | None,
+    alpha_ranks_map: Mapping[int, int] | None,
+) -> memoryview | Mapping[int, int] | None:
+    if alpha_ranks_file is not None and alpha_ranks_file.stat().st_size > 0:
+        with alpha_ranks_file.open("rb") as fh:
+            mapped = stack.enter_context(mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ))
+        ranks_view = memoryview(mapped).cast("I")
+        stack.callback(ranks_view.release)
+        return ranks_view
+    return alpha_ranks_map
+
+
+def _iter_binary_rec_batches(
+    raw_u64: bytes, ex_list: list[tuple[int, str]]
+) -> Iterator[Sequence[_RecStreamRow]]:
+    if not raw_u64:
+        return
+    mv = memoryview(raw_u64).cast("Q")
+    try:
+        n_rows = len(mv) >> 1
+        ex_len = len(ex_list)
+        ex_pos = 0
+        next_ex_idx = ex_list[0][0] if ex_len else -1
+        batch_size = _FETCH_BATCH_SIZE
+        for start in range(0, n_rows, batch_size):
+            end = min(n_rows, start + batch_size)
+            batch: list[_RecStreamRow] = []
+            append = batch.append
+            for row_idx in range(start, end):
+                base = row_idx << 1
+                if row_idx == next_ex_idx:
+                    ek: str | None = ex_list[ex_pos][1]
+                    ex_pos += 1
+                    next_ex_idx = ex_list[ex_pos][0] if ex_pos < ex_len else -1
+                else:
+                    ek = None
+                append((mv[base], mv[base + 1], ek))
+            yield batch
+    finally:
+        mv.release()
+
+
+def iter_mem_shard_payloads(
+    docs_path: Path,
+    recs_path: Path,
+    locale: Locale,
+    *,
+    alpha_source: tuple[Path | None, int, Mapping[int, int] | None] = (None, 0, None),
+    shared_meta_path: Path,
+    dialogue_bucket_path: Path | None = None,
+    unlink_inputs: bool = True,
+) -> Iterator[tuple[str, str, dict[str, object]]]:
+    alpha_ranks_file, alpha_base_id, alpha_ranks_map = alpha_source
+    with contextlib.ExitStack() as stack:
+        meta = _load_or_cache_meta(shared_meta_path)
+        alpha_ranks = _map_alpha_ranks(stack, alpha_ranks_file, alpha_ranks_map)
+        dialogue_by_doc = (
+            _load_dialogue_bucket_map(dialogue_bucket_path, unlink=unlink_inputs)
+            if dialogue_bucket_path is not None
+            else None
+        )
+        try:
+            doc_rows = _MEM_DOCS_DECODER.decode(docs_path.read_bytes())
+        finally:
+            if unlink_inputs:
+                docs_path.unlink(missing_ok=True)
+        try:
+            raw_u64, ex_list = _MEM_RECS_BIN_DECODER.decode(recs_path.read_bytes())
+        finally:
+            if unlink_inputs:
+                recs_path.unlink(missing_ok=True)
+        doc_batches: Iterator[Sequence[_DocStreamRow]] = iter((doc_rows,)) if doc_rows else iter(())
+        rec_batches = _iter_binary_rec_batches(raw_u64, ex_list)
+        yield from _iter_doc_payloads_from_batches(
+            locale,
+            doc_batches,
+            rec_batches,
+            alpha_ranks=alpha_ranks,
+            alpha_base_id=alpha_base_id,
+            meta=meta,
+            dialogue_by_doc=dialogue_by_doc,
+        )
+
+
 def iter_doc_payloads(
     sqlite_path: Path,
     locale: Locale,
@@ -1031,21 +1490,15 @@ def iter_doc_payloads(
             doc_id_range = (loc_bounds[0], loc_bounds[1] + 1)
             meta = _load_shared_metadata(conn)
         else:
-            cache_key = str(shared_meta_path) if shared_meta_path is not None else str(resolved)
-            if (meta := _worker_meta_cache.get(cache_key)) is None:
-                meta = (
-                    _META_DECODER.decode(shared_meta_path.read_bytes())
-                    if shared_meta_path is not None
-                    else _load_shared_metadata(conn)
-                )
-                _worker_meta_cache.clear()
-                _worker_meta_cache[cache_key] = meta
-            if alpha_ranks_file is not None and alpha_ranks_file.stat().st_size > 0:
-                with alpha_ranks_file.open("rb") as fh:
-                    mapped = stack.enter_context(mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ))
-                ranks_view = memoryview(mapped).cast("I")
-                stack.callback(ranks_view.release)
-                alpha_ranks = ranks_view
+            if shared_meta_path is not None:
+                meta = _load_or_cache_meta(shared_meta_path)
+            else:
+                cache_key = str(resolved)
+                if (meta := _worker_meta_cache.get(cache_key)) is None:
+                    meta = _load_shared_metadata(conn)
+                    _worker_meta_cache.clear()
+                    _worker_meta_cache[cache_key] = meta
+            alpha_ranks = _map_alpha_ranks(stack, alpha_ranks_file, alpha_ranks_map)
         yield from _iter_doc_payloads_range(
             conn,
             locale,

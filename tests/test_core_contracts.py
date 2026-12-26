@@ -355,11 +355,26 @@ class TestCoreContracts:
             "AİB",
             "a\x01b",
             "派蒙Paimon",
+            "z",
+            "Z",
+            " \n\t\r\x0c",
+            "A\nB\tC\rD\x0cE",
+            "🌟",
+            "A🌟B",
+            "Hello 🌟 WORLD!",
+            "AbCd123! " * 600,
+            "Paimon’s — Café… " * 400,
         ]
         for s in samples:
             bi_ci, uni_ci, bi_cs, uni_cs = tokenize_mod.tokenize_literal_pair(s)
             assert (bi_ci, uni_ci) == tokenize_mod.tokenize_literal(s, case_sensitive=False)
             assert (bi_cs, uni_cs) == tokenize_mod.tokenize_literal(s, case_sensitive=True)
+
+        all_ascii = "".join(chr(cp) for cp in range(128))
+        assert tokenize_mod.tokenize_stem_input(all_ascii) == (
+            "0123456789 abcdefghijklmnopqrstuvwxyz abcdefghijklmnopqrstuvwxyz"
+        )
+        assert tokenize_mod.tokenize_stem_input("ＡＢＣ_123! Café") == "abc 123 café"
 
     def test_literal_tokenizers_and_sentinel_guards(self) -> None:
         p = tokenize_mod.LITERAL_START_PREFIX

@@ -6,6 +6,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+import msgspec
 import pytest
 from click.testing import CliRunner
 from litestar import Litestar
@@ -21,11 +22,13 @@ from homodgcat.bundle.manifest import (
     write_manifest,
 )
 from homodgcat.cli import main as cli_main
-from homodgcat.core.types import Channel
+from homodgcat.core import ruby
+from homodgcat.core.types import LOCALES, Channel, Locale
 from homodgcat.core.version import encode_version
 from homodgcat.dialogue import models as dm
 from homodgcat.dialogue.voice import VoiceRef, overlay_beta_voices
 from homodgcat.pipeline import builder as builder_mod
+from homodgcat.pipeline import index_stream
 from homodgcat.pipeline import sqlite_writer as sw
 from homodgcat.pipeline.builder import build_bundle, build_bundle_from_pipeline_result
 from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
@@ -1919,4 +1922,622 @@ def test_split_phase_build_bundle_schemas_out_no_dialogue_and_rollback(
             async_dialogue_min_docs=1,
         )
     assert not fail_bundle.exists() and not fail_schemas.exists()
+    assert not list(tmp_path.glob(".*.build.*"))
+
+
+def _build_rich_overlapped_synthetic_inputs(
+    *, extra_padding_per_locale: int = 0
+) -> tuple[fx.TextPipelineResult, dict[Channel, dm.DialogueBuildResult]]:
+    base_text, base_dlg = _build_dual_channel_synthetic_inputs()
+    v71 = encode_version("7.1")
+    v72 = encode_version("7.2")
+    v7251 = encode_version("7.2.51")
+
+    ruby_chs = ruby.encode_ruby_annotations([ruby.RubyAnnotation(offset=0, text="风神", kind="S")])
+    ruby_en = ruby.encode_ruby_annotations(
+        [
+            ruby.RubyAnnotation(offset=0, text="Barbatos", kind="S"),
+            ruby.RubyAnnotation(offset=4, text="Archon’s Wind", kind="D"),
+        ]
+    )
+
+    distinct_texts = list(base_text.distinct_texts)
+    text_records = list(base_text.text_records)
+    next_id = max(row.doc_id for row in distinct_texts) + 1
+
+    extra_docs: list[bm.DistinctTextRow] = [
+        bm.DistinctTextRow(
+            doc_id=next_id,
+            locale="CHS",
+            text_source="TextMap",
+            text="   \t\n  ",
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=next_id + 1,
+            locale="EN",
+            text_source="TextMap",
+            text="",
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=next_id + 2,
+            locale="CHS",
+            text_source="Subtitle",
+            text="过场字幕台词",
+            ruby_json=ruby_chs,
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=next_id + 3,
+            locale="EN",
+            text_source="Subtitle",
+            text="Cutscene Subtitle — Paimon’s Café… 🌟",
+            ruby_json=ruby_en,
+            value_first_seen_code=v72,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=next_id + 4,
+            locale="EN",
+            text_source="Readable",
+            text="Mondstadt Readable ΟΔΥΣΣΕΥΣ İSTANBUL",
+            value_first_seen_code=v71,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=next_id + 5,
+            locale="CHS",
+            text_source="TextMap",
+            text="多重引用条目",
+            value_first_seen_code=v71,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+        bm.DistinctTextRow(
+            doc_id=next_id + 6,
+            locale="EN",
+            text_source="TextMap",
+            text="Multi-record Excel and Dialogue entry",
+            value_first_seen_code=v71,
+            in_latest_rel=True,
+            in_latest_beta=True,
+            has_rel=True,
+        ),
+    ]
+    sub_chs_id = next_id + 2
+    sub_en_id = next_id + 3
+    multi_chs_id = next_id + 5
+    multi_en_id = next_id + 6
+    distinct_texts.extend(extra_docs)
+    text_records.extend(
+        [
+            bm.TextRecordRow(
+                doc_id=sub_chs_id,
+                locale="CHS",
+                text_source="Subtitle",
+                text_key="cs_sub_1",
+                pair_first_seen_code=v72,
+                spans_rel="7.2",
+                spans_all="7.2-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            ),
+            bm.TextRecordRow(
+                doc_id=sub_en_id,
+                locale="EN",
+                text_source="Subtitle",
+                text_key="cs_sub_1",
+                pair_first_seen_code=v72,
+                spans_rel="7.2",
+                spans_all="7.2-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            ),
+            bm.TextRecordRow(
+                doc_id=next_id + 4,
+                locale="EN",
+                text_source="Readable",
+                text_key="Book1",
+                pair_first_seen_code=v71,
+                spans_rel="7.1-7.2",
+                spans_all="7.1-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            ),
+            bm.TextRecordRow(
+                doc_id=multi_chs_id,
+                locale="CHS",
+                text_source="TextMap",
+                text_key="k_excel_only",
+                pair_first_seen_code=v71,
+                spans_rel="7.1-7.2",
+                spans_all="7.1-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            ),
+            bm.TextRecordRow(
+                doc_id=multi_chs_id,
+                locale="CHS",
+                text_source="TextMap",
+                text_key="k_multi_extra",
+                pair_first_seen_code=v7251,
+                spans_rel="",
+                spans_all="7.2.51",
+                in_latest_rel=False,
+                in_latest_beta=True,
+                has_rel=False,
+            ),
+            bm.TextRecordRow(
+                doc_id=multi_en_id,
+                locale="EN",
+                text_source="TextMap",
+                text_key="k_excel_only",
+                pair_first_seen_code=v71,
+                spans_rel="7.1-7.2",
+                spans_all="7.1-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            ),
+            bm.TextRecordRow(
+                doc_id=multi_en_id,
+                locale="EN",
+                text_source="TextMap",
+                text_key="k_multi_dlg",
+                pair_first_seen_code=v72,
+                spans_rel="7.2",
+                spans_all="7.2-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            ),
+        ]
+    )
+
+    cur_id = next_id + len(extra_docs)
+    for idx in range(extra_padding_per_locale):
+        chs_id = cur_id
+        en_id = cur_id + 1
+        cur_id += 2
+        distinct_texts.append(
+            bm.DistinctTextRow(
+                doc_id=chs_id,
+                locale="CHS",
+                text_source="TextMap",
+                text=f"填充中文台词{idx}：风起之地",
+                value_first_seen_code=v71 if idx % 2 == 0 else v72,
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+        text_records.append(
+            bm.TextRecordRow(
+                doc_id=chs_id,
+                locale="CHS",
+                text_source="TextMap",
+                text_key=f"pad_chs_{idx}",
+                pair_first_seen_code=v71 if idx % 2 == 0 else v72,
+                spans_rel="7.1-7.2",
+                spans_all="7.1-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+        distinct_texts.append(
+            bm.DistinctTextRow(
+                doc_id=en_id,
+                locale="EN",
+                text_source="TextMap",
+                text=f"Padding EN entry {idx}: Mondstadt Wind’s Grace",
+                value_first_seen_code=v71 if idx % 2 == 0 else v72,
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+        text_records.append(
+            bm.TextRecordRow(
+                doc_id=en_id,
+                locale="EN",
+                text_source="TextMap",
+                text_key=f"pad_en_{idx}",
+                pair_first_seen_code=v71 if idx % 2 == 0 else v72,
+                spans_rel="7.1-7.2",
+                spans_all="7.1-7.2.51",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+
+    rel_base = base_dlg["REL"]
+    beta_base = base_dlg["BETA"]
+    rel_dlg = msgspec.structs.replace(
+        rel_base,
+        activities=[dm.ActivityRecord(activity_id=501, name_chs="风花节", name_en="Windblume")],
+        activity_links=[
+            dm.ActivityLinkRecord(activity_id=501, target_kind="chapter", target_id="101"),
+            dm.ActivityLinkRecord(activity_id=501, target_kind="quest", target_id="1"),
+            dm.ActivityLinkRecord(
+                activity_id=501, target_kind="activity_talk", target_id="activity_talk:9"
+            ),
+        ],
+        chapters=[
+            dm.ChapterRecord(
+                chapter_id=101,
+                quest_family="AQ",
+                title_chs="第一章",
+                title_en="Chapter I",
+                quest_count=1,
+                conversation_count=2,
+                line_count=4,
+            )
+        ],
+        collections=[
+            *rel_base.collections,
+            dm.DialogueCollectionRecord(
+                collection_id="activity_talk:9",
+                kind="activity_talk",
+                sort_order=9,
+                title_chs="活动对话",
+                title_en="Activity Talk",
+                line_count=1,
+                conversation_count=1,
+            ),
+        ],
+        quests=[
+            dm.QuestRecord(quest_id=1, collection_id="quest:1", chapter_id=101, activity_id=501)
+        ],
+        quest_subtitles=[
+            dm.QuestSubtitleRecord(
+                quest_id=1,
+                cutscene_id=7001,
+                subtitle_key="cs_sub_1",
+                seq_idx=0,
+                doc_id_chs=sub_chs_id,
+                doc_id_en=sub_en_id,
+            )
+        ],
+        conversations=[
+            *rel_base.conversations,
+            dm.ConversationRecord(
+                conversation_id=30,
+                conv_key="activity_talk:9/talk:30:1:0",
+                collection_id="activity_talk:9",
+                source_kind="talk",
+                talk_id=30,
+                talk_type="ACTIVITY",
+                seq_idx=0,
+                line_count=1,
+            ),
+        ],
+        dialogue_lines=[
+            *rel_base.dialogue_lines,
+            dm.DialogueLineRecord(
+                line_id=104,
+                conversation_id=30,
+                collection_id="activity_talk:9",
+                seq_idx=0,
+                dialog_node_id=3099,
+                text_key="k_multi_dlg",
+                doc_id_chs=1,
+                doc_id_en=multi_en_id,
+                speaker_id=1,
+                title_speaker_id=2,
+                talk_role_type="TALK_ROLE_NPC",
+                talk_role_id=" 2001 ",
+            ),
+        ],
+    )
+    beta_dlg = msgspec.structs.replace(
+        beta_base,
+        activities=[
+            dm.ActivityRecord(activity_id=501, name_chs="风花节", name_en="Windblume"),
+            dm.ActivityRecord(
+                activity_id=502, name_chs="测试活动", name_en="Beta Event", is_new=True
+            ),
+        ],
+        activity_links=[
+            dm.ActivityLinkRecord(activity_id=501, target_kind="chapter", target_id="101"),
+            dm.ActivityLinkRecord(activity_id=502, target_kind="quest", target_id="2"),
+            dm.ActivityLinkRecord(
+                activity_id=501, target_kind="activity_talk", target_id="activity_talk:9"
+            ),
+        ],
+        chapters=[
+            dm.ChapterRecord(
+                chapter_id=101,
+                quest_family="AQ",
+                title_chs="第一章",
+                title_en="Chapter I",
+                quest_count=1,
+                conversation_count=2,
+                line_count=3,
+            )
+        ],
+        collections=[
+            *beta_base.collections,
+            dm.DialogueCollectionRecord(
+                collection_id="activity_talk:9",
+                kind="activity_talk",
+                sort_order=9,
+                title_chs="活动对话",
+                title_en="Activity Talk",
+                line_count=1,
+                conversation_count=1,
+            ),
+        ],
+        quests=[
+            dm.QuestRecord(quest_id=1, collection_id="quest:1", chapter_id=101, activity_id=501),
+            dm.QuestRecord(quest_id=2, collection_id="quest:2", activity_id=502),
+        ],
+        quest_subtitles=[
+            dm.QuestSubtitleRecord(
+                quest_id=1,
+                cutscene_id=7001,
+                subtitle_key="cs_sub_1",
+                seq_idx=0,
+                doc_id_chs=sub_chs_id,
+                doc_id_en=sub_en_id,
+            ),
+            dm.QuestSubtitleRecord(
+                quest_id=2,
+                cutscene_id=7002,
+                subtitle_key="cs_sub_2",
+                seq_idx=1,
+                doc_id_chs=sub_chs_id,
+                doc_id_en=sub_en_id,
+            ),
+        ],
+        conversations=[
+            *beta_base.conversations,
+            dm.ConversationRecord(
+                conversation_id=60,
+                conv_key="activity_talk:9/talk:30:1:0",
+                collection_id="activity_talk:9",
+                source_kind="talk",
+                talk_id=30,
+                talk_type="ACTIVITY",
+                seq_idx=0,
+                line_count=1,
+            ),
+        ],
+        dialogue_lines=[
+            *beta_base.dialogue_lines,
+            dm.DialogueLineRecord(
+                line_id=204,
+                conversation_id=60,
+                collection_id="activity_talk:9",
+                seq_idx=0,
+                dialog_node_id=3099,
+                text_key="k_multi_dlg",
+                doc_id_chs=1,
+                doc_id_en=multi_en_id,
+                speaker_id=9,
+                title_speaker_id=11,
+                talk_role_type="TALK_ROLE_NPC",
+                talk_role_id="2001",
+            ),
+        ],
+    )
+    rich_text = msgspec.structs.replace(
+        base_text,
+        versions=[
+            msgspec.structs.replace(v, has_readable=True, has_subtitle=True)
+            for v in base_text.versions
+        ],
+        distinct_texts=distinct_texts,
+        text_records=text_records,
+        readable_titles=[
+            bm.ReadableTitleRow(
+                text_key="Book1",
+                locale="EN",
+                title_rel="Book One",
+                title_beta="Book One",
+                in_rel=True,
+                in_beta=True,
+            )
+        ],
+        effective_latest_rel={"TextMap": v72, "Readable": v72, "Subtitle": v72},
+        effective_latest_beta={"TextMap": v7251, "Readable": v7251, "Subtitle": v7251},
+    )
+    return rich_text, {"REL": rel_dlg, "BETA": beta_dlg}
+
+
+def test_in_memory_tantivy_stream_matches_sqlite_payloads_exactly(tmp_path: Path) -> None:
+    text_result, by_channel = _build_rich_overlapped_synthetic_inputs()
+    db_path = tmp_path / "ref.sqlite"
+    conn, staging = sw.open_sqlite_staging(db_path)
+    sw.write_text_tables(
+        conn,
+        versions=text_result.versions,
+        distinct_texts=text_result.distinct_texts,
+        text_records=text_result.text_records,
+        readable_titles=text_result.readable_titles,
+        excel_files=text_result.excel_files,
+        excel_refs=text_result.excel_refs,
+        excel_file_contents=text_result.excel_file_contents,
+        excel_diffs=text_result.excel_diffs,
+        changelog_entries=text_result.changelog_entries,
+        dialogue_result=by_channel,
+        populate_ref_kinds=True,
+    )
+    sw.write_dialogue_tables(conn, by_channel)
+    sw.finalize_sqlite(
+        conn, staging, db_path, prune_overlap=False, ref_kinds_populated=True, threads=1
+    )
+
+    mem_dir = tmp_path / "mem_shards"
+    mem_dir.mkdir()
+    docs_by_locale = index_stream.split_distinct_texts_by_locale(
+        list(reversed(text_result.distinct_texts))
+    )
+    shard_specs: dict[Locale, list[tuple[int, int, Path, Path]]] = {"CHS": [], "EN": []}
+    for locale in LOCALES:
+        loc_docs = docs_by_locale[locale]
+        for idx, (s_lo, s_hi) in enumerate(
+            index_stream.split_slice_bounds(len(loc_docs), 3, starters=False)
+        ):
+            docs_path = mem_dir / f"docs_{locale.lower()}_{idx}.bin"
+            doc_lo, doc_hi = index_stream.write_locale_doc_shard(loc_docs[s_lo:s_hi], docs_path)
+            recs_path = mem_dir / f"recs_{locale.lower()}_{idx}.bin"
+            shard_specs[locale].append((doc_lo, doc_hi, docs_path, recs_path))
+
+    rec_targets: dict[Locale, list[tuple[int, int, Path]]] = {
+        locale: [(lo, hi, recs_path) for lo, hi, _, recs_path in shard_specs[locale]]
+        for locale in LOCALES
+    }
+    shard_ranges: dict[Locale, list[tuple[int, int]]] = {
+        locale: [(lo, hi) for lo, hi, _, _ in shard_specs[locale]] for locale in LOCALES
+    }
+    prep_dlg = sw.prepare_dialogue_write_data(by_channel)
+    prep_txt = sw.prepare_text_write_data(
+        text_records=list(reversed(text_result.text_records)),
+        excel_files=text_result.excel_files,
+        excel_refs=text_result.excel_refs,
+        excel_file_contents=text_result.excel_file_contents,
+        excel_diffs=text_result.excel_diffs,
+        dialogue_result=by_channel,
+        populate_ref_kinds=True,
+        prepared_dialogue=prep_dlg,
+        rec_shard_targets=rec_targets,
+    )
+    shared_meta_path, dlg_buckets = index_stream.prepare_in_memory_stream_data_with_buckets(
+        mem_dir,
+        changelog_entries=text_result.changelog_entries,
+        prepared_text=prep_txt,
+        prepared_dialogue=prep_dlg,
+        shard_ranges_by_locale=shard_ranges,
+    )
+
+    decode_alpha = msgspec.msgpack.Decoder(list[tuple[str, str, int]]).decode
+    for locale in LOCALES:
+        alpha_items: list[tuple[str, str, int]] = []
+        for _, _, docs_path, _ in shard_specs[locale]:
+            alpha_items.extend(
+                decode_alpha(index_stream.compute_alpha_key_from_mem_shard(docs_path, locale))
+            )
+        alpha_items.sort()
+        alpha_map = {doc_id: rank for rank, (_, _, doc_id) in enumerate(alpha_items, start=1)}
+
+        mem_payloads: list[tuple[str, str, dict[str, object]]] = []
+        for idx, (_, _, docs_path, recs_path) in enumerate(shard_specs[locale]):
+            mem_payloads.extend(
+                index_stream.iter_mem_shard_payloads(
+                    docs_path,
+                    recs_path,
+                    locale,
+                    alpha_source=(None, 0, alpha_map),
+                    shared_meta_path=shared_meta_path,
+                    dialogue_bucket_path=dlg_buckets[locale][idx],
+                    unlink_inputs=False,
+                )
+            )
+        sqlite_payloads = list(index_stream.iter_doc_payloads(db_path, locale))
+        assert mem_payloads == sqlite_payloads, f"Payload mismatch for locale {locale}"
+        assert len(mem_payloads) > 0
+
+
+def test_overlapped_stage45_matches_sequential_sqlite_and_tantivy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text_result, by_channel = _build_rich_overlapped_synthetic_inputs(extra_padding_per_locale=600)
+    monkeypatch.setattr(builder_mod, "detect_memory_bytes", lambda: 32 * 1024**3)
+    out_seq = tmp_path / "seq_bundle"
+    out_ovl = tmp_path / "ovl_bundle"
+
+    mf_seq = build_bundle_from_pipeline_result(
+        text_result,
+        out_seq,
+        dialogue=by_channel,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=1,
+        built_at_utc="2026-01-01T00:00:00Z",
+    )
+    stages: list[tuple[int, int]] = []
+    mf_ovl = build_bundle_from_pipeline_result(
+        text_result,
+        out_ovl,
+        dialogue_builder=lambda _tm, _sub: by_channel,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=4,
+        built_at_utc="2026-01-01T00:00:00Z",
+        on_stage=lambda step, total, _lbl: stages.append((step, total)),
+    )
+    assert stages == [(1, 3), (2, 3), (3, 3)]
+    assert mf_ovl.effective_latest == mf_seq.effective_latest
+    assert (out_seq / "data.sqlite").read_bytes() == (out_ovl / "data.sqlite").read_bytes()
+    assert mf_ovl.sha256["data.sqlite"] == mf_seq.sha256["data.sqlite"]
+    assert inspect_bundle(out_ovl).checksums_ok is True
+
+    with (
+        q.BundleSearcher(out_seq, manifest_sha256=None) as s1,
+        q.BundleSearcher(out_ovl, manifest_sha256=None) as s2,
+    ):
+        for req in (
+            q.SearchRequest(locale="CHS", query=q.FuzzyQuery(text="风神"), sort="alpha_asc"),
+            q.SearchRequest(locale="CHS", channel="BETA", ref_kinds=["dialogue"], sort="newest"),
+            q.SearchRequest(locale="CHS", chapter_id=101, sort="alpha_asc"),
+            q.SearchRequest(locale="CHS", activity_id=501, sort="alpha_asc"),
+            q.SearchRequest(locale="CHS", text_sources=["Subtitle"], sort="alpha_asc"),
+            q.SearchRequest(locale="CHS", excel_filename="KeepBoth", sort="alpha_asc"),
+            q.SearchRequest(locale="CHS", changelog="modified", sort="alpha_asc"),
+            q.SearchRequest(locale="EN", query=q.FuzzyQuery(text="Barbatos"), sort="alpha_asc"),
+            q.SearchRequest(
+                locale="EN",
+                query=q.ExactQuery(expr=q.ExactTerm(text="ΟΔΥΣΣΕΥΣ"), case_sensitive=True),
+                sort="alpha_asc",
+            ),
+            q.SearchRequest(
+                locale="EN",
+                query=q.ExactQuery(expr=q.ExactTerm(text="paimon’s"), case_sensitive=False),
+                sort="alpha_asc",
+            ),
+            q.SearchRequest(locale="EN", channel="BETA", activity_id=502, sort="newest"),
+            q.SearchRequest(locale="EN", speaker_name="Amber", sort="alpha_asc"),
+            q.SearchRequest(locale="EN", include_history=True, sort="oldest"),
+        ):
+            r1 = s1.text.search(req)
+            r2 = s2.text.search(req)
+            assert r1.total == r2.total and [h.doc_id for h in r1.hits] == [
+                h.doc_id for h in r2.hits
+            ], f"Search parity mismatch for {req!r}"
+
+    def _boom_dlg(_tm: object, _sub: object) -> dict[Channel, dm.DialogueBuildResult]:
+        raise RuntimeError("overlapped dialogue boom")
+
+    fail_out = tmp_path / "ovl_fail"
+    with pytest.raises(RuntimeError, match="overlapped dialogue boom"):
+        build_bundle_from_pipeline_result(
+            text_result,
+            fail_out,
+            dialogue_builder=_boom_dlg,
+            heap_size=15_000_000,
+            num_threads=1,
+            workers=4,
+        )
+    assert not fail_out.exists()
     assert not list(tmp_path.glob(".*.build.*"))

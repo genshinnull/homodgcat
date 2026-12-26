@@ -6,21 +6,23 @@ import shutil
 import tempfile
 import time
 from array import array
-from collections import defaultdict
-from collections.abc import Generator, Mapping
-from concurrent.futures import Future, as_completed
+from collections import defaultdict, deque
+from collections.abc import Generator, Mapping, Sequence
+from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Final
+from types import TracebackType
+from typing import Final, Self
 
 import msgspec
 import tantivy
 
+from homodgcat.bundle import models as bm
 from homodgcat.bundle.archive import replace_dir
 from homodgcat.bundle.models import TANTIVY_DIRNAME
 from homodgcat.core import tokenize as tok
 from homodgcat.core.codec import staging_path
 from homodgcat.core.logging import spawn_executor
-from homodgcat.core.resources import resolve_build_concurrency
+from homodgcat.core.resources import BuildConcurrency, resolve_build_concurrency
 from homodgcat.core.ruby import decode_ruby_annotations
 from homodgcat.core.types import LOCALES, Locale
 from homodgcat.pipeline import index_stream
@@ -30,9 +32,12 @@ _PARALLEL_SQLITE_MIN_BYTES: Final = 1_000_000
 _DEFAULT_HEAP_SIZE: Final = 512_000_000
 _DENSE_ALPHA_MAX_SPAN_RATIO: Final = 4
 _DENSE_ALPHA_MIN_SPAN_LIMIT: Final = 1_000_000
-_JSONL_FLUSH_BYTES: Final = 262_144
+_JSONL_FLUSH_BYTES: Final = 1 << 20
+_JSONL_READ_CHUNK_BYTES: Final = 4 << 20
 _STREAM_POLL_SECONDS: Final = 0.002
 type _AlphaSource = tuple[Path | None, int, Mapping[int, int] | None]
+type _MemShardSpec = tuple[int, int, Path, Path, Path]
+_OVERLAP_MAX_TOK_WORKERS: Final = 4
 
 
 class _StreamAbortedError(Exception):
@@ -209,7 +214,7 @@ def _tokenize_shard_to_jsonl(
     append_byte = buf.append
     flush_threshold = _JSONL_FLUSH_BYTES
     write_path = out_path.with_suffix(".jsonl.tmp") if atomic else out_path
-    with write_path.open("wb", buffering=1 << 20) as fh:
+    with write_path.open("wb", buffering=0) as fh:
         write = fh.write
         for text, ruby_json, doc in index_stream.iter_doc_payloads(
             sqlite_path,
@@ -232,13 +237,54 @@ def _tokenize_shard_to_jsonl(
     return out_path
 
 
+def _tokenize_mem_shard_to_jsonl(
+    docs_path: Path,
+    recs_path: Path,
+    locale: Locale,
+    out_path: Path,
+    alpha: _AlphaSource,
+    shared_meta_path: Path,
+    dialogue_bucket_path: Path | None = None,
+    atomic: bool = True,
+) -> Path:
+    is_chs = locale == "CHS"
+    encode_into = msgspec.json.Encoder().encode_into
+    buf = bytearray()
+    append_byte = buf.append
+    flush_threshold = _JSONL_FLUSH_BYTES
+    write_path = out_path.with_suffix(".jsonl.tmp") if atomic else out_path
+    with write_path.open("wb", buffering=0) as fh:
+        write = fh.write
+        for text, ruby_json, doc in index_stream.iter_mem_shard_payloads(
+            docs_path,
+            recs_path,
+            locale,
+            alpha_source=alpha,
+            shared_meta_path=shared_meta_path,
+            dialogue_bucket_path=dialogue_bucket_path,
+            unlink_inputs=True,
+        ):
+            encode_into(_populate_text_tokens(doc, text, ruby_json, is_chs=is_chs), buf, -1)
+            append_byte(10)
+            if len(buf) >= flush_threshold:
+                write(buf)
+                buf.clear()
+        if buf:
+            write(buf)
+    if atomic:
+        write_path.replace(out_path)
+    return out_path
+
+
 def _feed_jsonl_file(writer: tantivy.IndexWriter, shard_path: Path) -> int:
     add_json, count = writer.add_json, 0
     try:
         with shard_path.open("r", encoding="utf-8", buffering=1 << 20) as fh:
-            for line in fh:
-                add_json(line)
-                count += 1
+            readlines = fh.readlines
+            chunk_bytes = _JSONL_READ_CHUNK_BYTES
+            while lines := readlines(chunk_bytes):
+                deque(map(add_json, lines), maxlen=0)
+                count += len(lines)
     finally:
         shard_path.unlink(missing_ok=True)
     return count
@@ -252,6 +298,8 @@ def _write_locale_index_streaming(
     heap_size: int,
     threads: int,
 ) -> int:
+    if abort_marker.exists():
+        return 0
     try:
         with _staged_writer(out_dir, locale, heap_size=heap_size, threads=threads) as (_, writer):
             count, remaining = 0, list(paths)
@@ -441,6 +489,272 @@ def _build_tantivy_indexes_parallel(
         for chs_future in chs_futures:
             chs_future.result()
         return {"CHS": chs_writer_future.result(), "EN": en_count}
+
+
+def _build_alpha_ranks_from_parts(
+    part_paths: Sequence[Path],
+    loc_range: tuple[int, int, int] | None,
+    out_file: Path,
+) -> _AlphaSource:
+    decode_alpha = msgspec.msgpack.Decoder(list[tuple[str, str, int]]).decode
+    items: list[tuple[str, str, int]] = []
+    for part_path in part_paths:
+        try:
+            if raw := part_path.read_bytes():
+                items.extend(decode_alpha(raw))
+        finally:
+            part_path.unlink(missing_ok=True)
+    return _prepare_alpha_ranks(items, loc_range, out_file)
+
+
+class OverlappedTantivySession:
+    def __init__(
+        self,
+        tmp_dir_obj: tempfile.TemporaryDirectory[str],
+        pool: ProcessPoolExecutor,
+        tok_workers: int,
+        abort_marker: Path,
+        shards_by_locale: dict[Locale, list[_MemShardSpec]],
+        loc_ranges: dict[Locale, tuple[int, int, int] | None],
+        alpha_part_futures: dict[Locale, list[Future[Path]]],
+        en_writer_future: Future[int],
+        chs_writer_future: Future[int],
+    ) -> None:
+        self._tmp_dir_obj = tmp_dir_obj
+        self.tmp_dir = Path(tmp_dir_obj.name)
+        self._pool = pool
+        self._tok_workers = tok_workers
+        self._abort_marker = abort_marker
+        self._shards_by_locale = shards_by_locale
+        self._loc_ranges = loc_ranges
+        self._alpha_part_futures = alpha_part_futures
+        self._alpha_merge_futures: dict[Locale, Future[_AlphaSource]] = {}
+        self._en_writer_future = en_writer_future
+        self._chs_writer_future = chs_writer_future
+        self._shard_futures: list[Future[Path]] = []
+        self._finished = False
+        self._closed = False
+        self.rec_shard_targets: dict[Locale, list[tuple[int, int, Path]]] = {
+            locale: [(lo, hi, recs_path) for lo, hi, _, recs_path, _ in shards_by_locale[locale]]
+            for locale in LOCALES
+        }
+        self.shard_ranges_by_locale: dict[Locale, list[tuple[int, int]]] = {
+            locale: [(lo, hi) for lo, hi, _, _, _ in shards_by_locale[locale]] for locale in LOCALES
+        }
+        en_writer_future.add_done_callback(self._on_writer_done)
+        chs_writer_future.add_done_callback(self._on_writer_done)
+
+    def _on_writer_done(self, future: Future[int]) -> None:
+        if future.cancelled() or future.exception() is not None:
+            self.abort()
+
+    def _on_shard_done(self, future: Future[Path]) -> None:
+        if future.cancelled() or future.exception() is not None:
+            self.abort()
+
+    def abort(self) -> None:
+        with contextlib.suppress(OSError):
+            self._abort_marker.write_bytes(b"1")
+
+    def start_alpha_merge(self) -> None:
+        if self._alpha_merge_futures:
+            return
+        try:
+            for locale in ("EN", "CHS"):
+                part_paths = [future.result() for future in self._alpha_part_futures[locale]]
+                self._alpha_part_futures[locale].clear()
+                self._alpha_merge_futures[locale] = self._pool.submit(
+                    _build_alpha_ranks_from_parts,
+                    part_paths,
+                    self._loc_ranges[locale],
+                    self.tmp_dir / f"alpha_{locale.lower()}.bin",
+                )
+        except BaseException:
+            self.abort()
+            raise
+
+    def dispatch_tokenizers(
+        self,
+        shared_meta_path: Path,
+        dlg_buckets_by_locale: Mapping[Locale, Sequence[Path | None]] | None,
+    ) -> None:
+        if not self._alpha_merge_futures:
+            self.start_alpha_merge()
+        alphas: dict[Locale, _AlphaSource] = {}
+
+        def _submit_mem_shard(locale: Locale, idx: int, spec: _MemShardSpec) -> Future[Path]:
+            _, _, docs_path, recs_path, jsonl_path = spec
+            bucket = (
+                dlg_buckets_by_locale[locale][idx] if dlg_buckets_by_locale is not None else None
+            )
+            future = self._pool.submit(
+                _tokenize_mem_shard_to_jsonl,
+                docs_path,
+                recs_path,
+                locale,
+                jsonl_path,
+                alphas[locale],
+                shared_meta_path,
+                bucket,
+                True,
+            )
+            future.add_done_callback(self._on_shard_done)
+            return future
+
+        try:
+            alphas["EN"] = self._alpha_merge_futures["EN"].result()
+            en_shards = self._shards_by_locale["EN"]
+            lead = min(max(1, self._tok_workers // 2), len(en_shards))
+            for idx in range(lead):
+                self._shard_futures.append(_submit_mem_shard("EN", idx, en_shards[idx]))
+
+            alphas["CHS"] = self._alpha_merge_futures["CHS"].result()
+            chs_shards = self._shards_by_locale["CHS"]
+            for en_entry, chs_entry in itertools.zip_longest(
+                enumerate(en_shards[lead:], lead), enumerate(chs_shards)
+            ):
+                if en_entry is not None:
+                    self._shard_futures.append(_submit_mem_shard("EN", *en_entry))
+                if chs_entry is not None:
+                    self._shard_futures.append(_submit_mem_shard("CHS", *chs_entry))
+        except BaseException:
+            self.abort()
+            raise
+
+    def finish(self) -> dict[Locale, int]:
+        try:
+            for future in self._shard_futures:
+                future.result()
+            en_count = self._en_writer_future.result()
+            chs_count = self._chs_writer_future.result()
+            self._finished = True
+            return {"CHS": chs_count, "EN": en_count}
+        except BaseException:
+            self.abort()
+            raise
+
+    def close(self, *, cancel: bool = False) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if cancel or not self._finished:
+            self.abort()
+        try:
+            self._pool.shutdown(wait=True, cancel_futures=cancel or not self._finished)
+        finally:
+            self._tmp_dir_obj.cleanup()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        self.close(cancel=exc_type is not None)
+
+
+def start_overlapped_tantivy(
+    bundle_dir: Path,
+    distinct_texts: Sequence[bm.DistinctTextRow],
+    *,
+    heap_size: int = _DEFAULT_HEAP_SIZE,
+    num_threads: int = 0,
+    max_workers: int | None = None,
+    concurrency: BuildConcurrency | None = None,
+) -> OverlappedTantivySession:
+    if max_workers is not None and max_workers < 1:
+        raise ValueError("max_workers must be >= 1")
+    bundle_dir = Path(bundle_dir)
+    chs_dir = bundle_dir / TANTIVY_DIRNAME / "chs"
+    en_dir = bundle_dir / TANTIVY_DIRNAME / "en"
+    resolved = concurrency if concurrency is not None else resolve_build_concurrency(max_workers)
+    en_threads = num_threads if num_threads > 0 else resolved.tantivy_threads
+    chs_threads = num_threads if num_threads > 0 else min(en_threads, 2)
+    tok_workers = max(
+        2, min(_OVERLAP_MAX_TOK_WORKERS, resolved.tantivy_workers, max(2, resolved.workers - 2))
+    )
+
+    tmp_dir_obj = tempfile.TemporaryDirectory(
+        prefix="homodgcat_tantivy_", ignore_cleanup_errors=True
+    )
+    tmp_dir = Path(tmp_dir_obj.name)
+    abort_marker = tmp_dir / ".abort"
+    pool = spawn_executor(tok_workers + 2)
+    try:
+        docs_by_locale = index_stream.split_distinct_texts_by_locale(distinct_texts)
+        shards_by_locale: dict[Locale, list[_MemShardSpec]] = {"CHS": [], "EN": []}
+        loc_ranges: dict[Locale, tuple[int, int, int] | None] = {"CHS": None, "EN": None}
+        alpha_part_futures: dict[Locale, list[Future[Path]]] = {"CHS": [], "EN": []}
+        shard_targets: tuple[tuple[Locale, int], ...] = (
+            ("EN", max(tok_workers + 8, 16)),
+            ("CHS", max(tok_workers + 4, 12)),
+        )
+        for locale, num_shards in shard_targets:
+            loc_docs = docs_by_locale[locale]
+            if not loc_docs:
+                continue
+            loc_ranges[locale] = (loc_docs[0].doc_id, loc_docs[-1].doc_id, len(loc_docs))
+            slices = index_stream.split_slice_bounds(len(loc_docs), num_shards, starters=True)
+            prefix = locale.lower()
+            loc_shards = shards_by_locale[locale]
+            loc_alphas = alpha_part_futures[locale]
+            for idx, (s_lo, s_hi) in enumerate(slices):
+                docs_path = tmp_dir / f"mem_docs_{prefix}_{idx}.bin"
+                doc_lo, doc_hi = index_stream.write_locale_doc_shard(loc_docs[s_lo:s_hi], docs_path)
+                recs_path = tmp_dir / f"mem_recs_{prefix}_{idx}.bin"
+                jsonl_path = tmp_dir / f"{prefix}_{idx}.jsonl"
+                part_path = tmp_dir / f"alpha_part_{prefix}_{idx}.bin"
+                loc_shards.append((doc_lo, doc_hi, docs_path, recs_path, jsonl_path))
+                loc_alphas.append(
+                    pool.submit(
+                        index_stream.write_alpha_key_part_from_mem_shard,
+                        docs_path,
+                        locale,
+                        part_path,
+                    )
+                )
+            loc_docs.clear()
+
+        en_jsonl_paths = [spec[4] for spec in shards_by_locale["EN"]]
+        chs_jsonl_paths = [spec[4] for spec in shards_by_locale["CHS"]]
+        en_writer_future = pool.submit(
+            _write_locale_index_streaming,
+            en_dir,
+            "EN",
+            en_jsonl_paths,
+            abort_marker,
+            heap_size,
+            en_threads,
+        )
+        chs_writer_future = pool.submit(
+            _write_locale_index_streaming,
+            chs_dir,
+            "CHS",
+            chs_jsonl_paths,
+            abort_marker,
+            heap_size,
+            chs_threads,
+        )
+        return OverlappedTantivySession(
+            tmp_dir_obj=tmp_dir_obj,
+            pool=pool,
+            tok_workers=tok_workers,
+            abort_marker=abort_marker,
+            shards_by_locale=shards_by_locale,
+            loc_ranges=loc_ranges,
+            alpha_part_futures=alpha_part_futures,
+            en_writer_future=en_writer_future,
+            chs_writer_future=chs_writer_future,
+        )
+    except BaseException:
+        with contextlib.suppress(OSError):
+            abort_marker.write_bytes(b"1")
+        pool.shutdown(wait=True, cancel_futures=True)
+        tmp_dir_obj.cleanup()
+        raise
 
 
 def build_tantivy_indexes(
