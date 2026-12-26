@@ -10,45 +10,32 @@ from homodgcat.bundle.manifest import normalize_sha256
 from homodgcat.config.loader import load_manifest_pin
 from homodgcat.config.models import DEFAULT_MANIFEST_PIN_PATH
 
-_TRUE_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-_FALSE_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 
-def _parse_bool_env(name: str, *, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
+def _parse_bool_env(name: str, default: bool) -> bool:
+    if (raw := os.getenv(name)) is None:
         return default
-    normalized = raw.strip().lower()
-    if normalized in _TRUE_VALUES:
+    if (norm := raw.strip().lower()) in _TRUE_VALUES:
         return True
-    if normalized in _FALSE_VALUES:
+    if norm in _FALSE_VALUES:
         return False
-    msg = f"Invalid boolean environment variable {name}={raw!r}"
-    raise ValueError(msg)
+    raise ValueError(f"Invalid boolean environment variable {name}={raw!r}")
 
 
-def _parse_int_env(
-    name: str,
-    *,
-    default: int,
-    minimum: int = 0,
-    maximum: int | None = None,
-) -> int:
-    raw = os.getenv(name)
-    if raw is None:
+def _parse_int_env(name: str, default: int, lo: int = 0, hi: int | None = None) -> int:
+    if (raw := os.getenv(name)) is None:
         return default
     try:
-        value = int(raw.strip())
+        val = int(raw.strip())
     except ValueError as exc:
-        msg = f"Invalid integer environment variable {name}={raw!r}"
-        raise ValueError(msg) from exc
-    if value < minimum:
-        msg = f"Environment variable {name} must be >= {minimum}, got {value}"
-        raise ValueError(msg)
-    if maximum is not None and value > maximum:
-        msg = f"Environment variable {name} must be <= {maximum}, got {value}"
-        raise ValueError(msg)
-    return value
+        raise ValueError(f"Invalid integer environment variable {name}={raw!r}") from exc
+    if val < lo:
+        raise ValueError(f"Environment variable {name} must be >= {lo}, got {val}")
+    if hi is not None and val > hi:
+        raise ValueError(f"Environment variable {name} must be <= {hi}, got {val}")
+    return val
 
 
 def default_project_root() -> Path:
@@ -56,9 +43,7 @@ def default_project_root() -> Path:
     if (cwd / "web").is_dir():
         return cwd
     candidate = Path(__file__).resolve().parents[3]
-    if (candidate / "web").is_dir():
-        return candidate
-    return cwd
+    return candidate if (candidate / "web").is_dir() else cwd
 
 
 def resolve_manifest_pin(
@@ -70,39 +55,35 @@ def resolve_manifest_pin(
     pin_path: Path | None = None,
 ) -> str | None:
     if allow_unpinned and (explicit_sha256 is not None or require_pin):
-        msg = "Cannot combine allow_unpinned with require_pin or explicit manifest_sha256"
-        raise ValueError(msg)
+        raise ValueError(
+            "Cannot combine allow_unpinned with require_pin or explicit manifest_sha256"
+        )
     if explicit_sha256 is not None:
         return normalize_sha256(explicit_sha256)
     if allow_unpinned or not require_pin:
         return None
-    resolved_pin = (project_root / DEFAULT_MANIFEST_PIN_PATH) if pin_path is None else pin_path
-    return load_manifest_pin(resolved_pin)
+    return load_manifest_pin(pin_path or project_root / DEFAULT_MANIFEST_PIN_PATH)
 
 
 def ensure_built_frontend_assets(bundle_output_dir: Path) -> Path:
     manifest_path = bundle_output_dir / "manifest.json"
     if not manifest_path.is_file():
-        msg = (
+        raise FileNotFoundError(
             f"Built frontend assets not found at {manifest_path}. "
             "Run 'homodgcat build web' first, or use 'homodgcat dev' for live development."
         )
-        raise FileNotFoundError(msg)
     return manifest_path
 
 
 def normalize_voice_url(raw: str) -> str:
     cleaned = raw.strip()
     if not cleaned or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
-        msg = f"Invalid voice URL {raw!r}: expected an http(s) URL without whitespace"
-        raise ValueError(msg)
+        raise ValueError(f"Invalid voice URL {raw!r}: expected an http(s) URL without whitespace")
     parsed = urlsplit(cleaned)
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
-        msg = f"Invalid voice URL {raw!r}: expected an http:// or https:// URL"
-        raise ValueError(msg)
+        raise ValueError(f"Invalid voice URL {raw!r}: expected an http:// or https:// URL")
     if parsed.query or parsed.fragment:
-        msg = f"Invalid voice URL {raw!r}: query strings and fragments are not allowed"
-        raise ValueError(msg)
+        raise ValueError(f"Invalid voice URL {raw!r}: query strings and fragments are not allowed")
     return cleaned.rstrip("/")
 
 
@@ -128,104 +109,64 @@ class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
 
     def __post_init__(self) -> None:
         if self.voice_url is not None and self.voice_dir is not None:
-            msg = "Cannot combine HOMODGCAT_VOICE_URL and HOMODGCAT_VOICE_DIR"
-            raise ValueError(msg)
+            raise ValueError("Cannot combine HOMODGCAT_VOICE_URL and HOMODGCAT_VOICE_DIR")
         if self.voice_url is not None:
             normalize_voice_url(self.voice_url)
         if self.voice_dir is not None and not self.voice_dir.is_dir():
-            msg = f"Voice directory does not exist or is not a directory: {self.voice_dir}"
-            raise ValueError(msg)
+            raise ValueError(
+                f"Invalid HOMODGCAT_VOICE_DIR: directory does not exist: {self.voice_dir}"
+            )
         if self.voice_refresh_seconds < 0:
-            msg = f"HOMODGCAT_VOICE_REFRESH_SECONDS must be >= 0, got {self.voice_refresh_seconds}"
-            raise ValueError(msg)
+            raise ValueError(
+                f"HOMODGCAT_VOICE_REFRESH_SECONDS must be >= 0, got {self.voice_refresh_seconds}"
+            )
 
 
 def load_web_settings() -> WebSettings:
-    project_root = default_project_root()
-    web_root = Path(os.getenv("HOMODGCAT_WEB_ROOT", str(project_root / "web"))).resolve()
-    bundle_dir = Path(
-        os.getenv("HOMODGCAT_BUNDLE", str(project_root / "dist" / "bundle"))
-    ).resolve()
-    bundle_output_dir = Path(os.getenv("HOMODGCAT_ASSETS_DIR", str(web_root / "dist"))).resolve()
-    dev_mode = (
-        _parse_bool_env("HOMODGCAT_DEV_MODE", default=False)
-        if os.getenv("HOMODGCAT_DEV_MODE") is not None
-        else _parse_bool_env("VITE_DEV_MODE", default=False)
+    env, root = os.getenv, default_project_root()
+    web_root = Path(env("HOMODGCAT_WEB_ROOT", str(root / "web"))).resolve()
+    dev = _parse_bool_env(
+        "HOMODGCAT_DEV_MODE" if env("HOMODGCAT_DEV_MODE") is not None else "VITE_DEV_MODE", False
     )
-    debug = _parse_bool_env("HOMODGCAT_DEBUG", default=dev_mode)
-    log_json = _parse_bool_env("HOMODGCAT_LOG_JSON", default=not dev_mode)
-    allow_unpinned = _parse_bool_env("HOMODGCAT_ALLOW_UNPINNED", default=False)
-    require_pin = _parse_bool_env("HOMODGCAT_REQUIRE_PIN", default=False)
-    explicit_sha256 = os.getenv("HOMODGCAT_MANIFEST_SHA256")
-    if allow_unpinned and require_pin:
-        msg = "Cannot combine allow_unpinned with require_pin or explicit manifest_sha256"
-        raise ValueError(msg)
-    manifest_sha256 = resolve_manifest_pin(
-        project_root,
-        explicit_sha256=explicit_sha256,
-        require_pin=require_pin and not dev_mode,
-        allow_unpinned=allow_unpinned,
-    )
-    verify_checksums = _parse_bool_env("HOMODGCAT_VERIFY_CHECKSUMS", default=False)
-    asset_url = os.getenv("ASSET_URL", "/static/").strip()
-    if not asset_url or not asset_url.startswith(("/", "http://", "https://")):
-        msg = (
-            f"Invalid ASSET_URL {asset_url!r}: expected a root-relative path ('/...') "
-            "or http(s) URL"
+    debug = _parse_bool_env("HOMODGCAT_DEBUG", dev)
+    allow_unp = _parse_bool_env("HOMODGCAT_ALLOW_UNPINNED", False)
+    req_pin = _parse_bool_env("HOMODGCAT_REQUIRE_PIN", False)
+    if allow_unp and req_pin:
+        raise ValueError(
+            "Cannot combine allow_unpinned with require_pin or explicit manifest_sha256"
         )
-        raise ValueError(msg)
-    vite_port = _parse_int_env("VITE_PORT", default=5173, minimum=1, maximum=65535)
-    vite_set_environment = _parse_bool_env("HOMODGCAT_VITE_SET_ENVIRONMENT", default=dev_mode)
-    trusted_proxies_raw = os.getenv("LITESTAR_TRUSTED_PROXIES")
-    trusted_proxies = (
-        "127.0.0.1,::1" if trusted_proxies_raw is None else (trusted_proxies_raw or None)
-    )
-    cache_max_entries = _parse_int_env("HOMODGCAT_CACHE_MAX_ENTRIES", default=512, minimum=0)
-    max_concurrency = _parse_int_env("HOMODGCAT_MAX_CONCURRENCY", default=8, minimum=1)
-    log_level = os.getenv("HOMODGCAT_LOG_LEVEL", "DEBUG" if debug else "INFO").strip().upper()
-    raw_voice_url = os.getenv("HOMODGCAT_VOICE_URL")
+    asset_url = env("ASSET_URL", "/static/").strip()
+    if not asset_url.startswith(("/", "http://", "https://")):
+        raise ValueError(f"Invalid ASSET_URL {asset_url!r}: expected '/...' or http(s) URL")
     voice_url: str | None = None
-    if raw_voice_url is not None and raw_voice_url.strip():
+    if raw_url := (env("HOMODGCAT_VOICE_URL") or "").strip():
         try:
-            voice_url = normalize_voice_url(raw_voice_url)
+            voice_url = normalize_voice_url(raw_url)
         except ValueError as exc:
-            msg = f"Invalid HOMODGCAT_VOICE_URL={raw_voice_url!r}: {exc}"
-            raise ValueError(msg) from exc
-    raw_voice_dir = os.getenv("HOMODGCAT_VOICE_DIR")
-    voice_dir: Path | None = None
-    if raw_voice_dir is not None and raw_voice_dir.strip():
-        voice_dir = Path(raw_voice_dir.strip()).expanduser().resolve()
-        if not voice_dir.is_dir():
-            msg = (
-                f"Invalid HOMODGCAT_VOICE_DIR={raw_voice_dir!r}: "
-                f"directory does not exist: {voice_dir}"
-            )
-            raise ValueError(msg)
-    if voice_url is not None and voice_dir is not None:
-        msg = "Cannot combine HOMODGCAT_VOICE_URL and HOMODGCAT_VOICE_DIR"
-        raise ValueError(msg)
-    voice_refresh_seconds = _parse_int_env(
-        "HOMODGCAT_VOICE_REFRESH_SECONDS",
-        default=900,
-        minimum=0,
-    )
+            raise ValueError(f"Invalid HOMODGCAT_VOICE_URL={raw_url!r}: {exc}") from exc
+    raw_dir, trusted = (env("HOMODGCAT_VOICE_DIR") or "").strip(), env("LITESTAR_TRUSTED_PROXIES")
     return WebSettings(
-        bundle_dir=bundle_dir,
-        manifest_sha256=manifest_sha256,
-        verify_checksums=verify_checksums,
-        dev_mode=dev_mode,
+        bundle_dir=Path(env("HOMODGCAT_BUNDLE", str(root / "dist" / "bundle"))).resolve(),
+        manifest_sha256=resolve_manifest_pin(
+            root,
+            explicit_sha256=env("HOMODGCAT_MANIFEST_SHA256"),
+            require_pin=req_pin and not dev,
+            allow_unpinned=allow_unp,
+        ),
+        verify_checksums=_parse_bool_env("HOMODGCAT_VERIFY_CHECKSUMS", False),
+        dev_mode=dev,
         debug=debug,
         web_root=web_root,
-        bundle_output_dir=bundle_output_dir,
+        bundle_output_dir=Path(env("HOMODGCAT_ASSETS_DIR", str(web_root / "dist"))).resolve(),
         asset_url=asset_url,
-        vite_port=vite_port,
-        vite_set_environment=vite_set_environment,
-        trusted_proxies=trusted_proxies,
-        cache_max_entries=cache_max_entries,
-        max_concurrency=max_concurrency,
-        log_json=log_json,
-        log_level=log_level,
+        vite_port=_parse_int_env("VITE_PORT", 5173, 1, 65535),
+        vite_set_environment=_parse_bool_env("HOMODGCAT_VITE_SET_ENVIRONMENT", dev),
+        trusted_proxies="127.0.0.1,::1" if trusted is None else (trusted or None),
+        cache_max_entries=_parse_int_env("HOMODGCAT_CACHE_MAX_ENTRIES", 512, 0),
+        max_concurrency=_parse_int_env("HOMODGCAT_MAX_CONCURRENCY", 8, 1),
+        log_json=_parse_bool_env("HOMODGCAT_LOG_JSON", not dev),
+        log_level=env("HOMODGCAT_LOG_LEVEL", "DEBUG" if debug else "INFO").strip().upper(),
         voice_url=voice_url,
-        voice_dir=voice_dir,
-        voice_refresh_seconds=voice_refresh_seconds,
+        voice_dir=Path(raw_dir).expanduser().resolve() if raw_dir else None,
+        voice_refresh_seconds=_parse_int_env("HOMODGCAT_VOICE_REFRESH_SECONDS", 900, 0),
     )

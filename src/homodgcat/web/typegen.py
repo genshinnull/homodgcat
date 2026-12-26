@@ -15,25 +15,13 @@ from homodgcat.web.settings import default_project_root
 type JsonSchema = dict[str, object]
 
 _IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
-_REF_PREFIX = "#/$defs/"
-
-
-def _format_prop_key(name: str) -> str:
-    return name if _IDENT_RE.match(name) else json.dumps(name)
-
-
-def _needs_array_parens(ts_type: str) -> bool:
-    return " | " in ts_type or " & " in ts_type or "\n" in ts_type
-
-
-def _dedupe_preserve_order(items: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    out: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+_PRIMITIVES = {
+    "null": "null",
+    "boolean": "boolean",
+    "integer": "number",
+    "number": "number",
+    "string": "string",
+}
 
 
 def _as_schema(value: object) -> JsonSchema:
@@ -44,99 +32,59 @@ def _as_schema(value: object) -> JsonSchema:
 
 def _render_object_body(schema: JsonSchema, indent: int) -> str:
     raw_props = schema.get("properties")
-    props = _as_schema(raw_props) if isinstance(raw_props, dict) else {}
-    raw_required = schema.get("required")
-    required: set[str] = (
-        {str(item) for item in raw_required} if isinstance(raw_required, list) else set()
-    )
-    if not props:
+    if not isinstance(raw_props, dict) or not raw_props:
         return "{}"
+    raw_req = schema.get("required")
+    req = {str(i) for i in raw_req} if isinstance(raw_req, list) else set()
     pad = " " * (indent + 2)
-    closing = " " * indent
-    lines = ["{"]
-    for key, raw_prop_schema in props.items():
-        opt = "" if key in required else "?"
-        rendered = _render_schema(_as_schema(raw_prop_schema), indent + 2)
-        lines.append(f"{pad}{_format_prop_key(key)}{opt}: {rendered};")
-    lines.append(f"{closing}}}")
-    return "\n".join(lines)
+    rows = [
+        f"{pad}{k if _IDENT_RE.match(k) else json.dumps(k)}{'' if k in req else '?'}: "
+        f"{_render_schema(_as_schema(v), indent + 2)};"
+        for k, v in _as_schema(raw_props).items()
+    ]
+    return "\n".join(["{", *rows, f"{' ' * indent}}}"])
 
 
 def _render_primitive_type(type_name: str, schema: JsonSchema, indent: int) -> str:
-    if type_name == "null":
-        return "null"
-    if type_name == "boolean":
-        return "boolean"
-    if type_name in {"integer", "number"}:
-        return "number"
-    if type_name == "string":
-        return "string"
+    if (prim := _PRIMITIVES.get(type_name)) is not None:
+        return prim
     if type_name == "array":
-        prefix_items = schema.get("prefixItems")
-        if isinstance(prefix_items, list):
-            rendered_tuple = [_render_schema(_as_schema(item), indent) for item in prefix_items]
-            return f"[{', '.join(rendered_tuple)}]"
-        raw_items = schema.get("items")
-        item_ts = (
-            _render_schema(_as_schema(raw_items), indent) if raw_items is not None else "unknown"
-        )
-        return f"({item_ts})[]" if _needs_array_parens(item_ts) else f"{item_ts}[]"
+        if isinstance(prefix := schema.get("prefixItems"), list):
+            return f"[{', '.join(_render_schema(_as_schema(i), indent) for i in prefix)}]"
+        raw = schema.get("items")
+        ts = _render_schema(_as_schema(raw), indent) if raw is not None else "unknown"
+        return f"({ts})[]" if any(s in ts for s in (" | ", " & ", "\n")) else f"{ts}[]"
     if type_name == "object":
-        raw_props = schema.get("properties")
-        raw_additional = schema.get("additionalProperties")
-        has_props = isinstance(raw_props, dict) and len(raw_props) > 0
-        if isinstance(raw_additional, dict):
-            val_ts = _render_schema(_as_schema(raw_additional), indent)
-            record_ts = f"Record<string, {val_ts}>"
-            return (
-                f"{_render_object_body(schema, indent)} & {record_ts}" if has_props else record_ts
-            )
+        raw_props, raw_add = schema.get("properties"), schema.get("additionalProperties")
+        has_props = isinstance(raw_props, dict) and bool(raw_props)
+        if isinstance(raw_add, dict):
+            rec = f"Record<string, {_render_schema(_as_schema(raw_add), indent)}>"
+            return f"{_render_object_body(schema, indent)} & {rec}" if has_props else rec
         if has_props:
             return _render_object_body(schema, indent)
-        if raw_additional is False:
-            return "Record<string, never>"
-        return "Record<string, unknown>"
+        return "Record<string, never>" if raw_add is False else "Record<string, unknown>"
     raise ValueError(f"Unsupported JSON schema type: {type_name!r}")
 
 
 def _render_schema(schema: JsonSchema, indent: int = 0) -> str:
-    ref = schema.get("$ref")
-    if isinstance(ref, str):
-        if not ref.startswith(_REF_PREFIX):
+    if isinstance(ref := schema.get("$ref"), str):
+        if not ref.startswith("#/$defs/"):
             raise ValueError(f"Unsupported JSON schema $ref: {ref!r}")
-        return ref.removeprefix(_REF_PREFIX)
-
+        return ref.removeprefix("#/$defs/")
     if "const" in schema:
         return json.dumps(schema["const"])
-
-    enum_values = schema.get("enum")
-    if isinstance(enum_values, list):
-        return " | ".join(json.dumps(val) for val in enum_values)
-
-    for union_key in ("anyOf", "oneOf"):
-        variants = schema.get(union_key)
-        if isinstance(variants, list):
-            rendered = _dedupe_preserve_order(
-                [_render_schema(_as_schema(variant), indent) for variant in variants]
-            )
-            return " | ".join(rendered)
-
-    all_of = schema.get("allOf")
-    if isinstance(all_of, list):
-        rendered = _dedupe_preserve_order(
-            [_render_schema(_as_schema(part), indent) for part in all_of]
-        )
-        return " & ".join(rendered)
-
+    if isinstance(enum_vals := schema.get("enum"), list):
+        return " | ".join(json.dumps(v) for v in enum_vals)
+    for key, sep in (("anyOf", " | "), ("oneOf", " | "), ("allOf", " & ")):
+        if isinstance(parts := schema.get(key), list):
+            return sep.join(dict.fromkeys(_render_schema(_as_schema(p), indent) for p in parts))
     raw_type = schema.get("type")
     if isinstance(raw_type, str):
         return _render_primitive_type(raw_type, schema, indent)
     if isinstance(raw_type, list):
-        rendered = _dedupe_preserve_order(
-            [_render_primitive_type(str(t), schema, indent) for t in raw_type]
+        return " | ".join(
+            dict.fromkeys(_render_primitive_type(str(t), schema, indent) for t in raw_type)
         )
-        return " | ".join(rendered)
-
     return "unknown"
 
 
@@ -146,32 +94,30 @@ def render_typescript_types(exported_types: Sequence[object]) -> str:
     for name in sorted(raw_components):
         schema = _as_schema(raw_components[name])
         raw_props = schema.get("properties")
-        is_plain_object = (
+        is_iface = (
             schema.get("type") == "object"
             and isinstance(raw_props, dict)
-            and len(raw_props) > 0
+            and bool(raw_props)
             and not isinstance(schema.get("additionalProperties"), dict)
         )
-        if is_plain_object:
-            body = _render_object_body(schema, indent=0)
-            blocks.append(f"export interface {name} {body}")
-        else:
-            ts_type = _render_schema(schema, indent=0)
-            blocks.append(f"export type {name} = {ts_type};")
+        blocks.append(
+            f"export interface {name} {_render_object_body(schema, 0)}"
+            if is_iface
+            else f"export type {name} = {_render_schema(schema, 0)};"
+        )
     return "\n\n".join(blocks) + "\n"
 
 
 def default_types_output_path(project_root: Path | None = None) -> Path:
-    if project_root is None:
-        if env_web_root := os.getenv("HOMODGCAT_WEB_ROOT"):
-            return Path(env_web_root).resolve() / "src" / "generated" / "types.ts"
-        return default_project_root() / "web" / "src" / "generated" / "types.ts"
-    return project_root / "web" / "src" / "generated" / "types.ts"
+    if project_root is None and (env_web := os.getenv("HOMODGCAT_WEB_ROOT")):
+        web_root = Path(env_web).resolve()
+    else:
+        web_root = (default_project_root() if project_root is None else project_root) / "web"
+    return web_root / "src" / "generated" / "types.ts"
 
 
 def sync_typescript_types(
-    output_path: Path | None = None,
-    exported_types: Sequence[object] = WEB_EXPORTED_TYPES,
+    output_path: Path | None = None, exported_types: Sequence[object] = WEB_EXPORTED_TYPES
 ) -> tuple[Path, bool]:
     target = default_types_output_path() if output_path is None else output_path
     rendered = render_typescript_types(exported_types).encode("utf-8")
@@ -190,14 +136,6 @@ def sync_typescript_types(
         staged.unlink(missing_ok=True)
         raise
     return target, True
-
-
-def write_typescript_types(
-    output_path: Path | None = None,
-    exported_types: Sequence[object] = WEB_EXPORTED_TYPES,
-) -> Path:
-    target, _ = sync_typescript_types(output_path=output_path, exported_types=exported_types)
-    return target
 
 
 if __name__ == "__main__":
