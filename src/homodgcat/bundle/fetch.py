@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import urllib.request as urlreq
 from collections.abc import Callable
 from http.client import HTTPMessage
@@ -10,14 +11,13 @@ from urllib.parse import urlsplit
 
 import msgspec
 
-from homodgcat.bundle import archive as archive_mod
-from homodgcat.bundle import manifest as manifest_mod
+from homodgcat.bundle import archive as arc
+from homodgcat.bundle import manifest as mf
 from homodgcat.bundle.models import DEFAULT_BUNDLE_URL, BundleInspectReport
 from homodgcat.core.codec import staging_path
+from homodgcat.core.types import is_ascii_int
 
-_DOWNLOAD_CHUNK_BYTES = 262_144
-_DEFAULT_TIMEOUT_SECONDS = 60.0
-_ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+_DEFAULT_TIMEOUT = 60.0
 
 type DownloadProgressCallback = Callable[[int, int | None], None]
 
@@ -36,14 +36,13 @@ class FetchResult(msgspec.Struct, frozen=True, kw_only=True):
     archive_size_bytes: int | None = None
 
 
-def _validate_download_url(url: str) -> str:
-    cleaned = url.strip()
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+def _validate_url(url: str) -> str:
+    s = url.strip()
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
         raise ValueError(f"Unsupported bundle download URL (invalid characters): {url!r}")
-    parsed = urlsplit(cleaned)
-    if parsed.scheme.lower() not in _ALLOWED_SCHEMES or not parsed.netloc:
+    if (p := urlsplit(s)).scheme.lower() not in ("http", "https") or not p.netloc:
         raise ValueError(f"Unsupported bundle download URL (expected http/https): {url!r}")
-    return cleaned
+    return s
 
 
 class _SafeRedirectHandler(urlreq.HTTPRedirectHandler):
@@ -57,82 +56,19 @@ class _SafeRedirectHandler(urlreq.HTTPRedirectHandler):
         headers: HTTPMessage,
         newurl: str,
     ) -> urlreq.Request | None:
-        validated = _validate_download_url(newurl)
-        if (
-            urlsplit(req.full_url).scheme.lower() == "https"
-            and urlsplit(validated).scheme.lower() != "https"
-        ):
-            raise URLError(f"Refusing insecure redirect from HTTPS to HTTP: {validated!r}")
-        return super().redirect_request(req, fp, code, msg, headers, validated)
+        v = _validate_url(newurl)
+        if req.full_url.lower().startswith("https:") and not v.lower().startswith("https:"):
+            raise URLError(f"Refusing insecure redirect from HTTPS to HTTP: {v!r}")
+        return super().redirect_request(req, fp, code, msg, headers, v)
 
 
-def _download_to_file(
-    url: str,
-    dest_path: Path,
-    *,
-    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
-    on_progress: DownloadProgressCallback | None = None,
-) -> int:
-    opener = urlreq.OpenerDirector()
-    for handler in (
-        urlreq.HTTPHandler(),
-        urlreq.HTTPSHandler(),
-        _SafeRedirectHandler(),
-        urlreq.HTTPErrorProcessor(),
-        urlreq.HTTPDefaultErrorHandler(),
-    ):
-        opener.add_handler(handler)
-    downloaded = 0
-    try:
-        with (
-            opener.open(
-                urlreq.Request(url, headers={"User-Agent": "homodgcat"}), timeout=timeout
-            ) as resp,
-            dest_path.open("wb") as out_fh,
-        ):
-            raw_len = resp.headers.get("Content-Length")
-            total = (
-                int(s)
-                if raw_len is not None and (s := raw_len.strip()).isascii() and s.isdigit()
-                else None
-            )
-            while chunk := resp.read(_DOWNLOAD_CHUNK_BYTES):
-                out_fh.write(chunk)
-                downloaded += len(chunk)
-                if on_progress is not None:
-                    on_progress(downloaded, total)
-            if total is not None and downloaded != total:
-                raise EOFError(
-                    f"Incomplete download from {url}: expected {total}, got {downloaded}"
-                )
-    except HTTPError as exc:
-        exc.close()
-        raise
-    return downloaded
-
-
-def _result_from_report(
-    url: str,
-    target_dir: Path,
-    report: BundleInspectReport,
-    *,
-    downloaded: bool,
-    archive_path: str | None = None,
-    archive_size_bytes: int | None = None,
-) -> FetchResult:
-    return FetchResult(
-        url=url,
-        target_dir=str(target_dir),
-        manifest_sha256=report.manifest_sha256,
-        latest_rel=report.manifest.latest_rel,
-        latest_beta=report.manifest.latest_beta,
-        schema_files=report.schema_files,
-        files_verified=len(report.manifest.sha256),
-        total_size_bytes=report.total_size_bytes,
-        downloaded=downloaded,
-        archive_path=archive_path,
-        archive_size_bytes=archive_size_bytes,
-    )
+_HANDLERS = (
+    urlreq.HTTPHandler,
+    urlreq.HTTPSHandler,
+    _SafeRedirectHandler,
+    urlreq.HTTPErrorProcessor,
+    urlreq.HTTPDefaultErrorHandler,
+)
 
 
 def fetch_bundle(
@@ -143,83 +79,85 @@ def fetch_bundle(
     overwrite: bool = False,
     force: bool = False,
     keep_archive_path: str | Path | None = None,
-    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    timeout: float = _DEFAULT_TIMEOUT,
     on_download_start: Callable[[], None] | None = None,
     on_progress: DownloadProgressCallback | None = None,
 ) -> FetchResult:
-    resolved_url = _validate_download_url(url)
-    expected_norm = manifest_mod.normalize_optional_sha256(expected_manifest_sha256)
-    resolved_target = archive_mod.resolve_target_path(target_dir)
-    resolved_archive = Path(keep_archive_path).resolve() if keep_archive_path is not None else None
-    if resolved_archive is not None:
-        if resolved_archive == resolved_target or resolved_archive.is_relative_to(resolved_target):
-            raise ValueError(
-                "Keep-archive path cannot be inside or equal to target directory: "
-                f"{resolved_archive}"
+    resolved_url = _validate_url(url)
+    exp = mf.normalize_optional_sha256(expected_manifest_sha256)
+    target = arc.resolve_target_path(target_dir)
+    keep = Path(keep_archive_path).resolve() if keep_archive_path is not None else None
+    if keep is not None:
+        msg = "Keep-archive path cannot be inside or equal to target directory"
+        arc.ensure_outside_dir(target, keep, msg)
+        if keep.is_dir():
+            raise IsADirectoryError(f"Keep-archive path is a directory: {keep}")
+    report: BundleInspectReport | None = None
+    if not force and exp and keep is None and target.is_dir() and not target.is_symlink():
+        with contextlib.suppress(OSError, ValueError, msgspec.ValidationError, msgspec.DecodeError):
+            cand = mf.inspect_bundle(
+                target, verify_checksums=True, include_counts=False, expected_manifest_sha256=exp
             )
-        if resolved_archive.is_dir():
-            raise IsADirectoryError(f"Keep-archive path is a directory: {resolved_archive}")
-    if resolved_target.exists() or resolved_target.is_symlink():
-        if (
-            not force
-            and expected_norm is not None
-            and resolved_archive is None
-            and resolved_target.is_dir()
-            and not resolved_target.is_symlink()
-        ):
-            try:
-                existing = manifest_mod.inspect_bundle(
-                    resolved_target,
-                    verify_checksums=True,
-                    include_counts=False,
-                    expected_manifest_sha256=expected_norm,
-                )
-            except OSError, ValueError, msgspec.ValidationError, msgspec.DecodeError:
-                existing = None
-            if existing is not None and existing.checksums_ok is True:
-                return _result_from_report(
-                    resolved_url, resolved_target, existing, downloaded=False
-                )
-        if not overwrite and not force:
+            if cand.checksums_ok is True:
+                report = cand
+    downloaded, saved_arc, saved_sz = False, None, None
+    if report is None:
+        if not overwrite and not force and (target.exists() or target.is_symlink()):
             raise FileExistsError(
-                f"Target directory already exists: {resolved_target} (pass --overwrite to replace)"
+                f"Target directory already exists: {target} (pass --overwrite to replace)"
             )
-    stage_anchor = resolved_archive or resolved_target
-    stage_anchor.parent.mkdir(parents=True, exist_ok=True)
-    staged_archive = staging_path(stage_anchor, "fetch.tar.zst")
-    try:
-        if on_download_start is not None:
-            on_download_start()
-        archive_size = _download_to_file(
-            resolved_url, staged_archive, timeout=timeout, on_progress=on_progress
-        )
-        extracted_dir = archive_mod.unpack_bundle(
-            staged_archive,
-            resolved_target,
-            overwrite=overwrite or force,
-            expected_manifest_sha256=expected_norm,
-        )
-        report = manifest_mod.inspect_bundle(
-            extracted_dir,
-            verify_checksums=False,
-            include_counts=False,
-            expected_manifest_sha256=expected_norm,
-        )
-        saved_archive: str | None = None
-        if resolved_archive is not None:
-            resolved_archive.parent.mkdir(parents=True, exist_ok=True)
-            staged_archive.replace(resolved_archive)
-            saved_archive = str(resolved_archive)
-        else:
-            staged_archive.unlink(missing_ok=True)
-        return _result_from_report(
-            resolved_url,
-            extracted_dir,
-            report,
-            downloaded=True,
-            archive_path=saved_archive,
-            archive_size_bytes=archive_size if saved_archive is not None else None,
-        )
-    except BaseException:
-        archive_mod.remove_path(staged_archive)
-        raise
+        anchor = keep or target
+        anchor.parent.mkdir(parents=True, exist_ok=True)
+        staged = staging_path(anchor, "fetch.tar.zst")
+        try:
+            if on_download_start is not None:
+                on_download_start()
+            opener = urlreq.OpenerDirector()
+            for cls in _HANDLERS:
+                opener.add_handler(cls())
+            req, got = urlreq.Request(resolved_url, headers={"User-Agent": "homodgcat"}), 0
+            try:
+                with opener.open(req, timeout=timeout) as resp, staged.open("wb") as out:
+                    cl = resp.headers.get("Content-Length")
+                    total = int(s) if cl is not None and is_ascii_int(s := cl.strip()) else None
+                    while chunk := resp.read(262_144):
+                        out.write(chunk)
+                        got += len(chunk)
+                        if on_progress is not None:
+                            on_progress(got, total)
+                    if total is not None and got != total:
+                        raise EOFError(
+                            f"Incomplete download from {resolved_url}: expected {total}, got {got}"
+                        )
+            except HTTPError as exc:
+                exc.close()
+                raise
+            target = arc.unpack_bundle(
+                staged, target, overwrite=overwrite or force, expected_manifest_sha256=exp
+            )
+            report = mf.inspect_bundle(
+                target, verify_checksums=False, include_counts=False, expected_manifest_sha256=exp
+            )
+            if keep is not None:
+                keep.parent.mkdir(parents=True, exist_ok=True)
+                staged.replace(keep)
+                saved_arc, saved_sz = str(keep), got
+            else:
+                staged.unlink(missing_ok=True)
+            downloaded = True
+        except BaseException:
+            arc.remove_path(staged)
+            raise
+    return FetchResult(
+        url=resolved_url,
+        target_dir=str(target),
+        manifest_sha256=report.manifest_sha256,
+        latest_rel=report.manifest.latest_rel,
+        latest_beta=report.manifest.latest_beta,
+        schema_files=report.schema_files,
+        files_verified=len(report.manifest.sha256),
+        total_size_bytes=report.total_size_bytes,
+        downloaded=downloaded,
+        archive_path=saved_arc,
+        archive_size_bytes=saved_sz,
+    )

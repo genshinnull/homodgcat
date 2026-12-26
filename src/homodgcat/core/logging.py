@@ -17,17 +17,15 @@ def current_log_level() -> int:
 
 def configure_logging(log_level: int) -> Callable[[], None]:
     root = logging.getLogger(ROOT_LOGGER_NAME)
-    prev_handlers, prev_level, prev_propagate = list(root.handlers), root.level, root.propagate
+    prev = (list(root.handlers), root.level, root.propagate)
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
-    root.handlers[:] = [handler]
-    root.propagate = False
+    root.handlers[:], root.propagate = [handler], False
     root.setLevel(logging.DEBUG if log_level == logging.NOTSET else log_level)
 
     def _restore() -> None:
-        root.handlers[:] = prev_handlers
-        root.setLevel(prev_level)
-        root.propagate = prev_propagate
+        root.handlers[:], root.propagate = prev[0], prev[2]
+        root.setLevel(prev[1])
 
     return _restore
 

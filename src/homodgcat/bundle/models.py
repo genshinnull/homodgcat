@@ -1,62 +1,33 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
-
 import msgspec
 
-from homodgcat.core import types as core_types
+from homodgcat.core import codec
+from homodgcat.core import types as ct
 
-MANIFEST_FILENAME = "manifest.json"
-SQLITE_FILENAME = "data.sqlite"
-TANTIVY_DIRNAME = "tantivy"
-SCHEMAS_DIRNAME = "schemas"
+MANIFEST_FILENAME, SQLITE_FILENAME = "manifest.json", "data.sqlite"
+TANTIVY_DIRNAME, SCHEMAS_DIRNAME = "tantivy", "schemas"
 DEFAULT_BUNDLE_URL = "https://storage.homodgcat.wiki/bundle.tar.zst"
-
-REF_KIND_OTHER = 0
-REF_KIND_NONE = 1
-REF_KIND_EXCEL = 2
-REF_KIND_DIALOGUE = 3
-REF_KIND_TO_CODE: dict[core_types.RefKind, int] = {
-    "none": REF_KIND_NONE,
-    "excel": REF_KIND_EXCEL,
-    "dialogue": REF_KIND_DIALOGUE,
-}
-CODE_TO_REF_KIND: dict[int, core_types.RefKind] = {v: k for k, v in REF_KIND_TO_CODE.items()}
-
-LOCALE_CHS = 0
-LOCALE_EN = 1
-LOCALE_TO_CODE: dict[core_types.Locale, int] = {"CHS": LOCALE_CHS, "EN": LOCALE_EN}
-CODE_TO_LOCALE: dict[int, core_types.Locale] = {v: k for k, v in LOCALE_TO_CODE.items()}
-
-TEXT_SOURCE_TEXTMAP = 0
-TEXT_SOURCE_READABLE = 1
-TEXT_SOURCE_SUBTITLE = 2
-TEXT_SOURCE_TO_CODE: dict[core_types.TextSource, int] = {
-    "TextMap": TEXT_SOURCE_TEXTMAP,
-    "Readable": TEXT_SOURCE_READABLE,
-    "Subtitle": TEXT_SOURCE_SUBTITLE,
-}
-CODE_TO_TEXT_SOURCE: dict[int, core_types.TextSource] = {
-    v: k for k, v in TEXT_SOURCE_TO_CODE.items()
-}
-
-VOICE_NS_DIALOG = 0
-VOICE_NS_REMINDER = 1
-VOICE_GENDER_ANY = 0
-VOICE_GENDER_FEMALE = 1
-VOICE_GENDER_MALE = 2
+REF_KIND_OTHER, REF_KIND_NONE, REF_KIND_EXCEL, REF_KIND_DIALOGUE = 0, 1, 2, 3
+REF_KIND_TO_CODE: dict[ct.RefKind, int] = {"none": 1, "excel": 2, "dialogue": 3}
+CODE_TO_REF_KIND: dict[int, ct.RefKind] = {v: k for k, v in REF_KIND_TO_CODE.items()}
+LOCALE_CHS, LOCALE_EN = 0, 1
+LOCALE_TO_CODE: dict[ct.Locale, int] = {"CHS": 0, "EN": 1}
+CODE_TO_LOCALE: dict[int, ct.Locale] = {v: k for k, v in LOCALE_TO_CODE.items()}
+TEXT_SOURCE_TEXTMAP, TEXT_SOURCE_READABLE, TEXT_SOURCE_SUBTITLE = 0, 1, 2
+TEXT_SOURCE_TO_CODE: dict[ct.TextSource, int] = {"TextMap": 0, "Readable": 1, "Subtitle": 2}
+CODE_TO_TEXT_SOURCE: dict[int, ct.TextSource] = {v: k for k, v in TEXT_SOURCE_TO_CODE.items()}
+VOICE_NS_DIALOG, VOICE_NS_REMINDER = 0, 1
 
 
 def unbounded_pool_collection_sql(column: str = "collection_id") -> str:
-    return " AND ".join(
-        f"{column} NOT GLOB '{kind}:*'" for kind in sorted(core_types.BOUNDED_COLLECTION_KINDS)
-    )
+    return " AND ".join(f"{column} NOT GLOB '{k}:*'" for k in sorted(ct.BOUNDED_COLLECTION_KINDS))
 
 
 class VersionRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     code: int
     label: str
-    channel: core_types.Channel
+    channel: ct.Channel
     seq_idx: int
     has_textmap: bool
     has_readable: bool
@@ -65,8 +36,8 @@ class VersionRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
 
 class DistinctTextRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     doc_id: int
-    locale: core_types.Locale
-    text_source: core_types.TextSource
+    locale: ct.Locale
+    text_source: ct.TextSource
     text: str
     ruby_json: str = ""
     value_first_seen_code: int
@@ -77,8 +48,8 @@ class DistinctTextRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
 
 class TextRecordRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     doc_id: int
-    locale: core_types.Locale
-    text_source: core_types.TextSource
+    locale: ct.Locale
+    text_source: ct.TextSource
     text_key: str
     pair_first_seen_code: int
     spans_rel: str
@@ -90,7 +61,7 @@ class TextRecordRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
 
 class ReadableTitleRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     text_key: str
-    locale: core_types.Locale
+    locale: ct.Locale
     title_rel: str | None = None
     title_beta: str | None = None
     source_kind: str = ""
@@ -127,7 +98,7 @@ class ExcelRefRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
 
 class ExcelFileContentRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     filename: str
-    channel: core_types.Channel
+    channel: ct.Channel
     line_count: int
     byte_size: int
     content_zstd: bytes
@@ -135,10 +106,10 @@ class ExcelFileContentRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
 
 
 class ExcelDiffRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
-    channel: core_types.Channel
-    locale: core_types.Locale
+    channel: ct.Channel
+    locale: ct.Locale
     filename: str
-    change_kind: core_types.ChangeKind
+    change_kind: ct.ChangeKind
     added_records: int = 0
     removed_records: int = 0
     modified_records: int = 0
@@ -146,11 +117,11 @@ class ExcelDiffRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
 
 
 class ChangelogEntryRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
-    channel: core_types.Channel
-    locale: core_types.Locale
-    text_source: core_types.TextSource
+    channel: ct.Channel
+    locale: ct.Locale
+    text_source: ct.TextSource
     text_key: str
-    change_kind: core_types.ChangeKind
+    change_kind: ct.ChangeKind
     old_doc_id: int | None
     new_doc_id: int
     diff_json: str = ""
@@ -167,38 +138,17 @@ class SpeakerVariantCount(msgspec.Struct, frozen=True, kw_only=True, gc=False):
 
 
 class StoredConditionBadge(msgspec.Struct, frozen=True, kw_only=True, gc=False, omit_defaults=True):
-    kind: core_types.ConditionBadgeKind
+    kind: ct.ConditionBadgeKind
     quest_id: int | None = None
     level: int | None = None
     label_chs: str = ""
     label_en: str = ""
 
 
-_JSON_ENCODER = msgspec.json.Encoder()
-
-
-def _encode_json_nonempty(values: Sequence[object]) -> str:
-    return _JSON_ENCODER.encode(values).decode("utf-8") if values else ""
-
-
-def _make_json_decoder[T](
-    decoder: msgspec.json.Decoder[T], empty: Callable[[], T]
-) -> Callable[[str], T]:
-    def _decode(raw_json: str) -> T:
-        return decoder.decode(raw_json) if raw_json else empty()
-
-    return _decode
-
-
-encode_speaker_variants = encode_condition_badges = encode_str_list = _encode_json_nonempty
-decode_speaker_variants = _make_json_decoder(
-    msgspec.json.Decoder(tuple[SpeakerVariantCount, ...]), tuple
-)
-decode_condition_badges = _make_json_decoder(
-    msgspec.json.Decoder(tuple[StoredConditionBadge, ...]), tuple
-)
-decode_int_list = _make_json_decoder(msgspec.json.Decoder(list[int]), list)
-decode_str_list = _make_json_decoder(msgspec.json.Decoder(list[str]), list)
+encode_speaker_variants = encode_condition_badges = encode_str_list = codec.encode_json_nonempty
+decode_speaker_variants = codec.make_json_decoder(tuple[SpeakerVariantCount, ...], tuple)
+decode_condition_badges = codec.make_json_decoder(tuple[StoredConditionBadge, ...], tuple)
+decode_str_list = codec.make_json_decoder(list[str], list)
 
 
 class EffectiveLatestChannel(msgspec.Struct, frozen=True, kw_only=True, gc=False):
@@ -241,7 +191,7 @@ class BundleCounts(msgspec.Struct, frozen=True, kw_only=True):
     text_excel_refs: int
     changelog: dict[str, dict[str, dict[str, dict[str, ChangelogCountPair]]]]
     excel_changelogs: dict[str, dict[str, dict[str, int]]] | None = None
-    dialogue: dict[core_types.Channel, DialogueCounts] | None = None
+    dialogue: dict[ct.Channel, DialogueCounts] | None = None
 
 
 class Manifest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
@@ -254,27 +204,25 @@ class Manifest(msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=
     sha256: dict[str, str]
 
 
-class BundleInspectReport(msgspec.Struct, frozen=True, kw_only=True):
-    bundle_dir: str
+class _InspectReportBase(msgspec.Struct, frozen=True, kw_only=True):
     manifest: Manifest
     manifest_sha256: str
+    schema_files: list[str] = msgspec.field(default_factory=list)
+    checksums_ok: bool | None
+    checksum_errors: list[str]
+
+
+class BundleInspectReport(_InspectReportBase, frozen=True, kw_only=True):
+    bundle_dir: str
     versions: list[VersionRow] = msgspec.field(default_factory=list)
     counts: BundleCounts | None = None
-    schema_files: list[str] = msgspec.field(default_factory=list)
     total_size_bytes: int
     sqlite_size_bytes: int
     tantivy_chs_size_bytes: int
     tantivy_en_size_bytes: int
     schemas_size_bytes: int = 0
-    checksums_ok: bool | None
-    checksum_errors: list[str]
 
 
-class ArchiveInspectReport(msgspec.Struct, frozen=True, kw_only=True):
+class ArchiveInspectReport(_InspectReportBase, frozen=True, kw_only=True):
     archive_path: str
-    manifest: Manifest
-    manifest_sha256: str
-    schema_files: list[str] = msgspec.field(default_factory=list)
     archive_size_bytes: int
-    checksums_ok: bool | None
-    checksum_errors: list[str]

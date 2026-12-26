@@ -18,8 +18,7 @@ DEFAULT_SOURCES_PATH = Path("sources.json")
 DEFAULT_REGISTRY_PATH = Path("config/registry.json")
 DEFAULT_SUBSTITUTIONS_PATH = Path("config/substitutions.json")
 DEFAULT_MANIFEST_PIN_PATH = Path("config/manifest.sha256")
-REL_CURRENT_SOURCE_ID = "rel-current"
-BETA_READABLE_SOURCE_ID = "beta-readable"
+REL_CURRENT_SOURCE_ID, BETA_READABLE_SOURCE_ID = "rel-current", "beta-readable"
 
 
 class ConfigError(ValueError):
@@ -64,10 +63,8 @@ class SubstitutionEntry(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     en: NonBlankStr = msgspec.field(name="EN")
 
     def for_locale(self, locale: Locale) -> str:
-        if locale == "CHS":
-            return self.chs
-        if locale == "EN":
-            return self.en
+        if locale in ("CHS", "EN"):
+            return self.chs if locale == "CHS" else self.en
         raise ValueError(f"Unsupported locale {locale!r}; expected 'CHS' or 'EN'")
 
 

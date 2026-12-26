@@ -5,7 +5,7 @@ import itertools
 import json
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from collections.abc import Set as AbstractSet
 from typing import cast
 
@@ -16,19 +16,14 @@ from homodgcat.core.diff import DiffBlock
 from homodgcat.core.types import ExcelChangeKind, is_ascii_int
 
 EXPLICIT_HASH_SUFFIXES: tuple[str, ...] = (
-    "TextMapHash",
-    "TextMapHashs",
-    "TextMapHashes",
-    "TextMapHashList",
-    "TextMapHashVec",
-    "_text_map_hash",
-    "_text_map_hashes",
-    "_text_map_hash_list",
+    *(f"TextMapHash{s}" for s in ("", "s", "es", "List", "Vec")),
+    *(f"_text_map_hash{s}" for s in ("", "es", "_list")),
 )
-_JSON_ENCODER = msgspec.json.Encoder()
 _JSON_DECODER = json.JSONDecoder()
 _SIMPLE_ASCII_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 _TOP_LEVEL_LINE_RE = re.compile(rb"(?<=\n)  [^ \n][^\n]*")
+_BYTES_TOKS = (b"  {", b"  [", b'  "', b": {", (b"  }", b"  },"), (b"  ]", b"  ],"))
+_STR_TOKS = ("  {", "  [", '  "', ": {", ("  }", "  },"), ("  ]", "  ],"))
 
 
 class _SecondaryTextFieldBase(
@@ -119,17 +114,17 @@ class ExcelDiffBlob(msgspec.Struct, frozen=True, kw_only=True):
     records: list[ExcelDiffRecord] = msgspec.field(default_factory=list)
 
 
+compress_excel_bytes = codec.zstd_compress
+decompress_excel_bytes = codec.zstd_decompress
+encode_excel_diff_blob = codec.encode_zstd_msgpack
+
+
 def is_explicit_hash_field(field_name: str) -> bool:
     return field_name.endswith(EXPLICIT_HASH_SUFFIXES)
 
 
 def format_canonical_excel_json(payload: object) -> bytes:
-    return msgspec.json.format(_JSON_ENCODER.encode(payload), indent=2)
-
-
-compress_excel_bytes = codec.zstd_compress
-decompress_excel_bytes = codec.zstd_decompress
-encode_excel_diff_blob = codec.encode_zstd_msgpack
+    return msgspec.json.format(codec.JSON_ENCODER.encode(payload), indent=2)
 
 
 def sha256_hex(raw: bytes) -> str:
@@ -139,13 +134,8 @@ def sha256_hex(raw: bytes) -> str:
 def encode_line_hashes(line_hashes: Sequence[tuple[int, str]]) -> bytes:
     if not line_hashes:
         return b""
-    deltas: list[int] = []
-    hashes: list[int | str] = []
-    prev = 0
-    for line_no, key in line_hashes:
-        deltas.append(line_no - prev)
-        prev = line_no
-        hashes.append(int(key) if is_ascii_int(key, allow_negative=True) else key)
+    deltas = [b - a for a, b in itertools.pairwise((0, *(ln for ln, _ in line_hashes)))]
+    hashes = [int(k) if is_ascii_int(k, allow_negative=True) else k for _, k in line_hashes]
     return codec.encode_zstd_msgpack((deltas, hashes))
 
 
@@ -161,63 +151,51 @@ def decode_excel_diff_blob(raw: bytes) -> ExcelDiffBlob:
 
 
 def _walk_json_lines(
-    lines: Sequence[str],
-    *,
-    start_line: int = 1,
-    is_dict_of_dicts: bool = False,
-    allow_keyed_root: bool = False,
+    lines: Sequence[str], *, start_line: int = 1, dod: bool = False, keyed: bool = False
 ) -> Generator[tuple[int, list[str], list[str], str | None, str, int | None]]:
-    stack: list[tuple[bool, bool, bool]] = []
-    counts: list[int] = []
-    path: list[str] = []
-    slots: list[str] = []
-    for offset, raw in enumerate(lines):
+    stack, path, slots = list[tuple[int, int, int]](), list[str](), list[str]()
+    for ln, raw in enumerate(lines, start_line):
         if not (s := raw.strip()):
             continue
         if not stack:
-            if s in ("[", "{") or (allow_keyed_root and s.endswith(": {")):
-                stack.append((s != "[", False, False))
-                counts.append(0)
+            if s in ("[", "{") or (keyed and s.endswith(": {")):
+                stack.append((0 if s == "[" else -1, 0, 0))
             continue
         if s in ("}", "},", "]", "],"):
-            _, has_path, has_slot = stack.pop()
-            counts.pop()
-            if has_path:
-                path.pop()
-            if has_slot:
-                slots.pop()
+            _, pd, sd = stack.pop()
+            del path[pd:], slots[sd:]
             continue
-        if stack[-1][0]:
-            if not s.startswith('"'):
-                continue
-            if (sep := s.find('": ', 1)) != -1 and "\\" not in s[1:sep] and '"' not in s[1:sep]:
-                key, val = s[1:sep], s[sep + 3 :]
+        state, pd, sd = stack[-1]
+        if state < 0:
+            sep = s.find('": ', 1) if s[0] == '"' else -1
+            if sep != -1 and "\\" not in (k := s[1:sep]) and '"' not in k:
+                key, val = k, s[sep + 3 :]
             else:
                 try:
-                    key, end = _JSON_DECODER.raw_decode(s)
+                    rk, end = _JSON_DECODER.raw_decode(s)
                 except ValueError:
                     continue
-                if not isinstance(key, str) or s[end : end + 2] != ": ":
+                if not isinstance(rk, str) or s[end : end + 2] != ": ":
                     continue
-                val = s[end + 2 :]
-            if val in ("{", "["):
-                push = not (val == "{" and is_dict_of_dicts and len(stack) == 1)
-                stack.append((val == "{", push, push))
-                counts.append(0)
-                if push:
-                    path.append(key)
-                    slots.append(key)
-            else:
-                yield start_line + offset, path, slots, key, val, None
+                key, val = rk, s[end + 2 :]
+            idx = None
         else:
-            idx = counts[-1]
-            counts[-1] = idx + 1
-            if s in ("{", "["):
-                stack.append((s == "{", False, True))
-                counts.append(0)
+            stack[-1] = (state + 1, pd, sd)
+            key, val, idx = None, s, state
+        if val in ("{", "["):
+            stack.append((0 if val == "[" else -1, len(path), len(slots)))
+            if key is None:
                 slots.append(f"[{idx}]")
-            else:
-                yield start_line + offset, path, slots, None, s, idx
+            elif not (val == "{" and dod and len(stack) == 2):
+                path.append(key)
+                slots.append(key)
+        else:
+            yield ln, path, slots, key, val, idx
+
+
+def _slot_path(slots: Sequence[str], key: str | None, idx: int | None) -> str:
+    leaf = key if key is not None else f"[{idx}]"
+    return "".join(p if i == 0 or p[0] == "[" else f".{p}" for i, p in enumerate((*slots, leaf)))
 
 
 def collect_line_hashes(
@@ -228,31 +206,22 @@ def collect_line_hashes(
     is_dict_of_dicts: bool = False,
     explicit_field_check: Callable[[str], bool] = is_explicit_hash_field,
 ) -> list[tuple[int, str]]:
-    if not lines or not valid_hashes:
+    if not valid_hashes:
         return []
-    leaf_keys = frozenset(p[-1] for p in accepted_paths if p)
-    explicit_cache: dict[str, bool] = {}
-    results: list[tuple[int, str]] = []
-    for line_no, path, _, key, raw_val, _ in _walk_json_lines(
-        lines, is_dict_of_dicts=is_dict_of_dicts
-    ):
-        if not raw_val or raw_val[0] not in "-0123456789":
+    cache, out = dict[str, bool](), list[tuple[int, str]]()
+    for ln, path, _, key, rv, _ in _walk_json_lines(lines, dod=is_dict_of_dicts):
+        if not rv or rv[0] not in "-0123456789":
             continue
-        check_key = key if key is not None else (path[-1] if path else None)
-        if check_key is None:
+        if (ck := key if key is not None else (path[-1] if path else None)) is None:
             continue
-        if (is_exp := explicit_cache.get(check_key)) is None:
-            is_exp = explicit_cache[check_key] = explicit_field_check(check_key)
-        if not is_exp and not (
-            (key in leaf_keys and (*path, key) in accepted_paths)
-            if key is not None
-            else tuple(path) in accepted_paths
-        ):
+        if (exp := cache.get(ck)) is None:
+            exp = cache[ck] = explicit_field_check(ck)
+        if not exp and ((*path, key) if key is not None else tuple(path)) not in accepted_paths:
             continue
-        tok = raw_val.removesuffix(",")
+        tok = rv.removesuffix(",")
         if is_ascii_int(tok, allow_negative=True) and (iv := int(tok)) and iv in valid_hashes:
-            results.append((line_no, str(iv)))
-    return results
+            out.append((ln, str(iv)))
+    return out
 
 
 def _collect_depth1_line_hashes_bytes(
@@ -318,65 +287,46 @@ def collect_line_hashes_from_canonical_bytes(
 ) -> tuple[list[tuple[int, str]], int]:
     if not canonical:
         return [], 0
-    if accepted_paths and valid_hashes and (explicit_paths_included or b"Hash" not in canonical):
-        fast = _collect_depth1_line_hashes_bytes(
-            canonical, accepted_paths, valid_hashes, payload, is_dict_of_dicts
-        )
-        if fast is not None:
-            return fast, canonical.count(b"\n") + (not canonical.endswith(b"\n"))
+    ap, vh, dod = accepted_paths, valid_hashes, is_dict_of_dicts
+    can_fast = bool(ap and vh and (explicit_paths_included or b"Hash" not in canonical))
+    fast = _collect_depth1_line_hashes_bytes(canonical, ap, vh, payload, dod) if can_fast else None
+    if fast is not None:
+        return fast, canonical.count(b"\n") + (not canonical.endswith(b"\n"))
     lines = canonical.decode("utf-8").splitlines()
-    hashes = collect_line_hashes(
-        lines,
-        accepted_paths=accepted_paths,
-        valid_hashes=valid_hashes,
-        is_dict_of_dicts=is_dict_of_dicts,
-    )
-    return hashes, len(lines)
+    res = collect_line_hashes(lines, accepted_paths=ap, valid_hashes=vh, is_dict_of_dicts=dod)
+    return res, len(lines)
 
 
-def _block_close_byte(line: bytes, *, is_list: bool) -> bytes | None:
-    if line == b"  {" if is_list else line.startswith(b'  "') and line.endswith(b": {"):
-        return b"}"
-    return b"]" if is_list and line == b"  [" else None
+def _scan_spans[S: (str, bytes)](
+    items: Iterable[tuple[S, int, int]],
+    is_list: bool,
+    toks: tuple[S, S, S, S, tuple[S, S], tuple[S, S]],
+    fallback_end: int,
+) -> list[tuple[int, int]]:
+    oo, oa, q, co, clo, cla = toks
+    it, spans = iter(items), list[tuple[int, int]]()
+    for ln, s, e in it:
+        is_obj = ln == oo if is_list else ln[:3] == q and ln[-3:] == co
+        if cl := clo if is_obj else (cla if is_list and ln == oa else None):
+            spans.append((s, next((ce for cln, _, ce in it if cln in cl), fallback_end)))
+        elif is_list or ln[:3] == q:
+            spans.append((s, e))
+    return spans
 
 
 def find_top_level_record_byte_spans(
     raw: bytes, *, is_dict_of_dicts: bool = False
 ) -> list[tuple[int, int]]:
-    if not raw:
-        return []
-    nl0 = raw.find(b"\n")
-    first = raw if nl0 == -1 else raw[:nl0]
-    if first not in (b"[", b"{"):
+    first = raw if (nl0 := raw.find(b"\n")) == -1 else raw[:nl0]
+    if not raw or first not in (b"[", b"{"):
         return []
     if first == b"{" and not is_dict_of_dicts:
         return [(0, len(raw))]
-    trimmed_end = len(raw) - raw.endswith(b"\n")
-    if (last_nl := raw.rfind(b"\n", 0, trimmed_end)) <= nl0:
+    trimmed = len(raw) - raw.endswith(b"\n")
+    if (last_nl := raw.rfind(b"\n", 0, trimmed)) <= nl0:
         return []
-    is_list = first == b"["
-    matches = list(_TOP_LEVEL_LINE_RE.finditer(raw, nl0, last_nl))
-    total, idx = len(matches), 0
-    spans: list[tuple[int, int]] = []
-    while idx < total:
-        match = matches[idx]
-        line = match.group(0)
-        if (close_ch := _block_close_byte(line, is_list=is_list)) is not None:
-            closing = (b"  " + close_ch, b"  " + close_ch + b",")
-            close_idx = idx + 1
-            while close_idx < total and matches[close_idx].group(0) not in closing:
-                close_idx += 1
-            if close_idx < total:
-                spans.append((match.start(), matches[close_idx].end()))
-                idx = close_idx + 1
-            else:
-                spans.append((match.start(), trimmed_end))
-                break
-        else:
-            if is_list or line.startswith(b'  "'):
-                spans.append((match.start(), match.end()))
-            idx += 1
-    return spans
+    it = ((m.group(0), m.start(), m.end()) for m in _TOP_LEVEL_LINE_RE.finditer(raw, nl0, last_nl))
+    return _scan_spans(it, first == b"[", _BYTES_TOKS, trimmed)
 
 
 def find_top_level_record_spans(
@@ -386,144 +336,79 @@ def find_top_level_record_spans(
         return []
     if lines[0] == "{" and not is_dict_of_dicts:
         return [(1, len(lines))]
-    spans: list[tuple[int, int]] = []
-    idx, end, is_list = 1, len(lines) - 1, lines[0] == "["
-    while idx < end:
-        line = lines[idx]
-        closing = (
-            ("  }", "  },")
-            if (line == "  {" if is_list else line.startswith('  "') and line.endswith(": {"))
-            else ("  ]", "  ],")
-            if is_list and line == "  ["
-            else None
-        )
-        if closing:
-            close_idx = next((p for p in range(idx + 1, end) if lines[p] in closing), end)
-            spans.append((idx + 1, close_idx + 1))
-            idx = close_idx + 1
-        else:
-            if is_list or line.startswith('  "'):
-                spans.append((idx + 1, idx + 1))
-            idx += 1
-    return spans
-
-
-def _format_slot_path(slots: Sequence[str], key: str | None, idx: int | None) -> str | None:
-    parts = (*slots, key) if key is not None else (*slots, f"[{idx}]") if idx is not None else ()
-    if not parts:
-        return None
-    return "".join(p if (i == 0 or p.startswith("[")) else f".{p}" for i, p in enumerate(parts))
+    end = len(lines) - 1
+    it = ((lines[i], i + 1, i + 1) for i in range(1, end))
+    return _scan_spans(it, lines[0] == "[", _STR_TOKS, end + 1)
 
 
 def index_record_field_lines(
     record_lines: Sequence[str], *, start_line: int, target_paths: AbstractSet[tuple[str, ...]]
 ) -> dict[str, int]:
-    if not record_lines or not target_paths:
-        return {}
-    leaf_keys = frozenset(p[-1] for p in target_paths if p)
-    field_lines: dict[str, int] = {}
-    for line_no, path, slots, key, _, idx in _walk_json_lines(
-        record_lines, start_line=start_line, allow_keyed_root=True
-    ):
-        matched = (
-            (key in leaf_keys and (*path, key) in target_paths)
-            if key is not None
-            else (idx is not None and tuple(path) in target_paths)
-        )
-        if matched and (formatted := _format_slot_path(slots, key, idx)):
-            field_lines.setdefault(formatted, line_no)
-    return field_lines
-
-
-def summarize_line_hashes(line_hashes: Sequence[tuple[int, str]]) -> dict[str, tuple[int, int]]:
-    summary: dict[str, tuple[int, int]] = {}
-    for line_no, text_key in line_hashes:
-        prev = summary.get(text_key)
-        summary[text_key] = (prev[0], prev[1] + 1) if prev is not None else (line_no, 1)
-    return summary
-
-
-def is_canonical_dict_of_dicts(lines: Sequence[str]) -> bool:
-    if len(lines) < 3 or lines[0] != "{":
-        return False
-    top_props = [line for line in lines[1:-1] if line.startswith('  "')]
-    return bool(top_props) and all(line.endswith((": {", ": {}", ": {},")) for line in top_props)
+    out: dict[str, int] = {}
+    if target_paths:
+        for ln, p, sl, k, _, i in _walk_json_lines(record_lines, start_line=start_line, keyed=True):
+            if ((*p, k) if k is not None else tuple(p)) in target_paths:
+                out.setdefault(_slot_path(sl, k, i), ln)
+    return out
 
 
 def index_record_line_paths(
     record_lines: Sequence[str], *, start_line: int, target_lines: AbstractSet[int]
 ) -> dict[int, str]:
-    if not record_lines or not target_lines:
+    if not target_lines:
         return {}
-    return {
-        line_no: formatted
-        for line_no, _, slots, key, _, idx in _walk_json_lines(
-            record_lines, start_line=start_line, allow_keyed_root=True
-        )
-        if line_no in target_lines and (formatted := _format_slot_path(slots, key, idx))
-    }
+    it = _walk_json_lines(record_lines, start_line=start_line, keyed=True)
+    return {ln: _slot_path(sl, k, i) for ln, _, sl, k, _, i in it if ln in target_lines}
 
 
-def _scalar_anchor(value: object) -> str | None:
-    return (
-        str(value) if type(value) is int else (value if isinstance(value, str) and value else None)
-    )
+def summarize_line_hashes(line_hashes: Sequence[tuple[int, str]]) -> dict[str, tuple[int, int]]:
+    out: dict[str, tuple[int, int]] = {}
+    for ln, k in line_hashes:
+        out[k] = (out[k][0], out[k][1] + 1) if k in out else (ln, 1)
+    return out
 
 
-def _anchor_priority(field_name: str, hash_roots: AbstractSet[str]) -> tuple[int, int, str]:
-    lower = field_name.lower()
-    tier = (
-        0
-        if lower == "id"
-        else 1
-        if lower.endswith(("id", "_id"))
-        else 3
-        if lower.endswith("hash")
-        else 2
-    )
-    return (int(field_name in hash_roots or is_explicit_hash_field(field_name)), tier, field_name)
+def is_canonical_dict_of_dicts(lines: Sequence[str]) -> bool:
+    if len(lines) < 3 or lines[0] != "{":
+        return False
+    top = [ln for ln in lines[1:-1] if ln.startswith('  "')]
+    return bool(top) and all(ln.endswith((": {", ": {}", ": {},")) for ln in top)
+
+
+def _scalar_anchor(v: object) -> str | None:
+    return str(v) if type(v) is int else (v if isinstance(v, str) and v else None)
+
+
+def _anchor_priority(name: str) -> tuple[int, str]:
+    lo = name.lower()
+    return (0 if lo == "id" else 1 if lo.endswith("id") else 3 if lo.endswith("hash") else 2, name)
 
 
 def _unique_ids(
-    rows: Sequence[dict[str, object]], columns: tuple[str, ...]
+    rows: Sequence[dict[str, object]], cols: tuple[str, ...]
 ) -> list[str | None] | None:
-    total, needed, single = len(rows), 0.95 * len(rows), len(columns) == 1
-    seen: set[str | tuple[str, ...]] = set()
-    values: list[str | None] = [None] * total
-    missing_idx, missing_count = -1, 0
-    all_pos_int, has_one, missing_absent = single, False, single
-    for idx, row in enumerate(rows):
-        if single:
-            absent = columns[0] not in row
-            raw = None if absent else row[columns[0]]
-            key: str | tuple[str, ...] | None = None if absent else _scalar_anchor(raw)
-            label = key or ""
-        else:
-            absent, raw = False, None
-            parts = [a for c in columns if (a := _scalar_anchor(row.get(c))) is not None]
-            key, label = (
-                (tuple(parts), ", ".join(parts)) if len(parts) == len(columns) else (None, "")
-            )
-        if key is None:
-            missing_absent = missing_absent and absent
-            missing_count += 1
-            missing_idx = idx
-            if (not single or missing_count > 1) and total - missing_count < needed:
+    n, need, single = len(rows), 0.95 * len(rows), len(cols) == 1
+    seen, vals = set[str | tuple[str, ...]](), list[str | None]([None] * n)
+    mi, mn, pos, one, abs_ = -1, 0, single, False, single
+    for i, row in enumerate(rows):
+        parts = [a for c in cols if (a := _scalar_anchor(row.get(c))) is not None]
+        if len(parts) < len(cols):
+            abs_, mn, mi = abs_ and cols[0] not in row, mn + 1, i
+            if (not single or mn > 1) and n - mn < need:
                 return None
             continue
         if single:
-            if type(raw) is not int or raw <= 0:
-                all_pos_int = False
-            elif raw == 1:
-                has_one = True
+            raw = row[cols[0]]
+            pos, one = pos and type(raw) is int and raw > 0, one or raw == 1
+        key: str | tuple[str, ...] = parts[0] if single else tuple(parts)
         if key in seen:
             return None
         seen.add(key)
-        values[idx] = label
-    if missing_count == 1 and missing_absent and all_pos_int and has_one and len(seen) >= 2:
-        values[missing_idx] = "0"
+        vals[i] = parts[0] if single else ", ".join(parts)
+    if mn == 1 and abs_ and pos and one and len(seen) >= 2:
+        vals[mi] = "0"
         seen.add("0")
-    return values if len(seen) >= needed else None
+    return vals if len(seen) >= need else None
 
 
 def resolve_record_ids(
@@ -531,72 +416,57 @@ def resolve_record_ids(
 ) -> tuple[str | None, list[str | None], list[int]]:
     if isinstance(payload, dict):
         if payload and all(isinstance(v, dict) for v in payload.values()):
-            return (
-                None,
-                [str(k) for k in payload],
-                [len(cast("dict[str, object]", v)) for v in payload.values()],
-            )
+            vs = cast("Sequence[dict[str, object]]", list(payload.values()))
+            return None, [str(k) for k in payload], [len(v) for v in vs]
         return None, [None], [len(payload)]
     if not isinstance(payload, list):
         return None, [], []
-    total_items = len(payload)
-    field_counts = [len(item) if isinstance(item, dict) else 0 for item in payload]
-    dict_indices = [idx for idx, item in enumerate(payload) if isinstance(item, dict)]
-    rows = [cast("dict[str, object]", payload[idx]) for idx in dict_indices]
-    if not rows:
-        return None, [None] * total_items, field_counts
-
-    def _scatter(ids: list[str | None]) -> list[str | None]:
-        out: list[str | None] = [None] * total_items
-        for pos, item_idx in enumerate(dict_indices):
-            out[item_idx] = ids[pos]
-        return out
-
+    counts = [len(x) if isinstance(x, dict) else 0 for x in payload]
+    didx = [i for i, x in enumerate(payload) if isinstance(x, dict)]
+    if not (rows := [cast("dict[str, object]", payload[i]) for i in didx]):
+        return None, [None] * len(payload), counts
     sample = rows if len(rows) <= 512 else (*rows[:256], *rows[-256:])
-    ordered_keys = sorted(
-        {k for row in sample for k in row}, key=lambda name: _anchor_priority(name, hash_roots)
+    cands = sorted(
+        {k for r in sample for k in r if k not in hash_roots and not is_explicit_hash_field(k)},
+        key=_anchor_priority,
     )
-    non_unique: list[str] = []
-    for key in ordered_keys:
-        if key in hash_roots or is_explicit_hash_field(key):
-            continue
-        if (unique_ids := _unique_ids(rows, (key,))) is not None:
-            return key, _scatter(unique_ids), field_counts
-        non_unique.append(key)
-    if 2 <= len(rows) <= 5_000:
-        min_cov = 0.95 * len(rows)
-        ranked = [
-            (len(uniq), key)
-            for key in non_unique
-            if len(sc := [a for r in rows if (a := _scalar_anchor(r.get(key))) is not None])
-            >= min_cov
-            and len(uniq := set(sc)) > 1
-        ]
-        ranked.sort(key=lambda item: (-item[0], _anchor_priority(item[1], hash_roots)))
-        pool = [key for _, key in ranked[:10]]
-        for arity, cols_pool in ((2, pool), (3, pool[:6])):
-            for cols in itertools.combinations(cols_pool, arity):
-                if (comp_ids := _unique_ids(rows, cols)) is not None:
-                    return ", ".join(cols), _scatter(comp_ids), field_counts
-    return None, [None] * total_items, field_counts
+
+    def _pick(seq: Iterable[tuple[str, ...]]) -> tuple[str, list[str | None]] | None:
+        return next(((", ".join(cs), ids) for cs in seq if (ids := _unique_ids(rows, cs))), None)
+
+    found = _pick((k,) for k in cands)
+    if found is None and 2 <= len(rows) <= 5_000:
+        ranked = sorted(
+            (-len(u), _anchor_priority(k), k)
+            for k in cands
+            if len(sc := [a for r in rows if (a := _scalar_anchor(r.get(k))) is not None])
+            >= 0.95 * len(rows)
+            and len(u := set(sc)) > 1
+        )
+        pool = [k for _, _, k in ranked[:10]]
+        found = _pick((*itertools.combinations(pool, 2), *itertools.combinations(pool[:6], 3)))
+    if found is None:
+        return None, [None] * len(payload), counts
+    if len(rows) == len(payload):
+        return found[0], found[1], counts
+    out: list[str | None] = [None] * len(payload)
+    for pos, i in enumerate(didx):
+        out[i] = found[1][pos]
+    return found[0], out, counts
 
 
 def extract_hash_root_fields(
     lines: Sequence[str], line_hashes: Sequence[tuple[int, str]]
 ) -> set[str]:
     roots: set[str] = set()
-    total_lines = len(lines)
-    for line_no, _ in line_hashes if total_lines else ():
-        idx = line_no - 1
-        while 0 <= idx < total_lines:
-            ln = lines[idx]
-            if ln.startswith('    "'):
-                if (end_quote := ln.find('": ', 5)) != -1:
-                    roots.add(ln[5:end_quote])
+    for line_no, _ in line_hashes:
+        for idx in range(line_no - 1, -1, -1) if 0 < line_no <= len(lines) else ():
+            if (ln := lines[idx]).startswith('    "'):
+                if (end := ln.find('": ', 5)) != -1:
+                    roots.add(ln[5:end])
                 break
             if ln.startswith("  ") and not ln.startswith("    "):
                 break
-            idx -= 1
     return roots
 
 
@@ -605,48 +475,12 @@ def align_line_window_to_records(
 ) -> tuple[int, int]:
     if not spans or start_line > end_line:
         return start_line, end_line
-    first_idx = bisect_left([s[1] for s in spans], start_line)
-    last_idx = bisect_right([s[0] for s in spans], end_line) - 1
-    if first_idx >= len(spans) or last_idx < 0 or first_idx > last_idx:
+    first = bisect_left(spans, start_line, key=lambda s: s[1])
+    last = bisect_right(spans, end_line, key=lambda s: s[0]) - 1
+    if first >= len(spans) or last < 0 or first > last:
         return start_line, end_line
-    aligned_start = min(start_line, spans[first_idx][0])
-    aligned_end = max(end_line, spans[last_idx][1])
-    return (
-        1 if aligned_start <= 2 else max(1, aligned_start),
-        total_lines if aligned_end >= total_lines - 1 else min(total_lines, aligned_end),
-    )
-
-
-def _find_record_byte_bounds(
-    raw: bytes, hit_pos: int, *, is_list: bool, is_dict_of_dicts: bool
-) -> tuple[int, int] | None:
-    if not is_list and not is_dict_of_dicts:
-        return (0, len(raw))
-    raw_len = len(raw)
-    line_end_pos = raw.find(b"\n", hit_pos)
-    search_end = min(raw_len, max(hit_pos + 3, raw_len if line_end_pos == -1 else line_end_pos))
-    rec_start, first_end = -1, -1
-    while search_end > 0:
-        if (cand := raw.rfind(b"\n  ", 0, search_end)) == -1:
-            return None
-        line_start = cand + 1
-        line_end = raw_len if (nl := raw.find(b"\n", line_start)) == -1 else nl
-        if (
-            line_start + 2 >= raw_len
-            or raw[line_start + 2] == 32
-            or raw[line_start:line_end] in (b"  }", b"  },", b"  ]", b"  ],")
-        ):
-            search_end = cand
-            continue
-        rec_start, first_end = line_start, line_end
-        break
-    if rec_start == -1:
-        return None
-    if (close_ch := _block_close_byte(raw[rec_start:first_end], is_list=is_list)) is None:
-        return (rec_start, first_end)
-    if (close_pos := raw.find(b"\n  " + close_ch, first_end)) == -1:
-        return (rec_start, raw_len)
-    return (rec_start, raw_len if (nl := raw.find(b"\n", close_pos + 1)) == -1 else nl)
+    a_s, a_e = min(start_line, spans[first][0]), max(end_line, spans[last][1])
+    return (1 if a_s <= 2 else a_s), (total_lines if a_e >= total_lines - 1 else a_e)
 
 
 def search_raw_excel_records(
@@ -657,33 +491,25 @@ def search_raw_excel_records(
     max_matches: int = 1_000,
     max_snippets_per_record: int = 2,
 ) -> tuple[list[tuple[int, int, list[tuple[int, str]]]], bool]:
-    needle = query.encode("utf-8").lower()
-    if not raw or not needle:
+    needle, hay = query.encode("utf-8").lower(), raw.lower()
+    if not needle or (hit := hay.find(needle)) == -1:
         return [], False
-    is_list, haystack, raw_len = raw.startswith(b"["), raw.lower(), len(raw)
-    pos, seen_starts = 0, set[int]()
-    matches: list[tuple[int, int, list[tuple[int, str]]]] = []
-    while pos < raw_len and (hit_pos := haystack.find(needle, pos)) != -1:
-        bounds = _find_record_byte_bounds(
-            raw, hit_pos, is_list=is_list, is_dict_of_dicts=is_dict_of_dicts
-        )
-        if bounds is None:
-            pos = hit_pos + len(needle)
+    if not (spans := find_top_level_record_byte_spans(raw, is_dict_of_dicts=is_dict_of_dicts)):
+        return [], False
+    starts, matches = [s for s, _ in spans], list[tuple[int, int, list[tuple[int, str]]]]()
+    while hit != -1:
+        if (idx := bisect_right(starts, hit) - 1) < 0 or hit > spans[idx][1]:
+            hit = hay.find(needle, hit + len(needle))
             continue
-        rec_start, rec_end = bounds
-        if hit_pos < rec_start or hit_pos > rec_end or rec_start in seen_starts:
-            pos = max(rec_end, hit_pos) + 1
-            continue
+        rs, re_ = spans[idx]
         if len(matches) >= max_matches:
             return matches, True
-        seen_starts.add(rec_start)
-        snippets: list[tuple[int, str]] = []
-        snip_pos = hit_pos
-        while snip_pos != -1 and snip_pos < rec_end and len(snippets) < max_snippets_per_record:
-            ln_start = rec_start if (nl := raw.rfind(b"\n", rec_start, snip_pos)) == -1 else nl + 1
-            ln_end = rec_end if (nl := raw.find(b"\n", snip_pos, rec_end)) == -1 else nl
-            snippets.append((ln_start, raw[ln_start:ln_end].decode("utf-8", errors="replace")))
-            snip_pos = haystack.find(needle, ln_end + 1, rec_end) if ln_end + 1 < rec_end else -1
-        matches.append((rec_start, rec_end, snippets))
-        pos = max(rec_end, hit_pos) + 1
+        snips, sp = list[tuple[int, str]](), hit
+        while sp != -1 and sp < re_ and len(snips) < max_snippets_per_record:
+            ls = rs if (nl := raw.rfind(b"\n", rs, sp)) == -1 else nl + 1
+            le = re_ if (nl := raw.find(b"\n", sp, re_)) == -1 else nl
+            snips.append((ls, raw[ls:le].decode("utf-8", errors="replace")))
+            sp = hay.find(needle, le + 1, re_) if le + 1 < re_ else -1
+        matches.append((rs, re_, snips))
+        hit = hay.find(needle, max(re_, hit) + 1)
     return matches, False

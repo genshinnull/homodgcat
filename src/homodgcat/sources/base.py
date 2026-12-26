@@ -2,18 +2,21 @@ from collections.abc import Sequence
 from types import TracebackType
 from typing import Protocol, Self, runtime_checkable
 
-PRIMARY_TREE_PATHS: tuple[str, ...] = ("TextMap", "Readable", "Subtitle", "ExcelBinOutput")
-DIALOGUE_TREE_PATHS: tuple[str, ...] = (
-    "BinOutput/Talk",
-    "BinOutput/Quest",
-    "BinOutput/CodexQuest",
-    "BinOutput/Cutscene",
-    "BinOutput/InterAction",
-    "BinOutput/Story",
-    "BinOutput/Voice/Items",
-    "BinOutput/Voice/Lut",
+PRIMARY_TREE_PATHS = ("TextMap", "Readable", "Subtitle", "ExcelBinOutput")
+DIALOGUE_TREE_PATHS = tuple(
+    f"BinOutput/{p}"
+    for p in (
+        "Talk",
+        "Quest",
+        "CodexQuest",
+        "Cutscene",
+        "InterAction",
+        "Story",
+        "Voice/Items",
+        "Voice/Lut",
+    )
 )
-SUPPLEMENTARY_READABLE_TREE_PATHS: tuple[str, ...] = ("CHS", "EN", "Readable")
+SUPPLEMENTARY_READABLE_TREE_PATHS = ("CHS", "EN", "Readable")
 
 
 class SourceError(RuntimeError):
@@ -30,8 +33,8 @@ def normalize_rel_path(path: str) -> str:
 def filter_files_by_prefix(files: tuple[str, ...], prefix: str | None) -> tuple[str, ...]:
     if not prefix or not (clean := normalize_rel_path(prefix).rstrip("/")):
         return files
-    dir_prefix = f"{clean}/"
-    return tuple(fp for fp in files if fp == clean or fp.startswith(dir_prefix))
+    pfx = f"{clean}/"
+    return tuple(fp for fp in files if fp == clean or fp.startswith(pfx))
 
 
 @runtime_checkable
@@ -42,11 +45,7 @@ class SnapshotReader(Protocol):
     def close(self) -> None: ...
     def __enter__(self) -> Self: ...
     def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-        /,
+        self, et: type[BaseException] | None, ev: BaseException | None, tb: TracebackType | None, /
     ) -> None: ...
 
 

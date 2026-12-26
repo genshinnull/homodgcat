@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import uuid
+from collections.abc import Callable, Sequence
 from compression import zstd
 from pathlib import Path
 
 import msgspec
 
 _MSGPACK_ENCODER = msgspec.msgpack.Encoder()
+JSON_ENCODER = msgspec.json.Encoder()
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 zstd_decompress = zstd.decompress
 encode_msgpack = _MSGPACK_ENCODER.encode
 
@@ -21,15 +25,10 @@ class _ZstdLocal(threading.local):
 _zstd_local = _ZstdLocal()
 
 
-def _zstd_compressor(level: int) -> zstd.ZstdCompressor:
-    compressors = _zstd_local.compressors
-    if (compressor := compressors.get(level)) is None:
-        compressor = compressors[level] = zstd.ZstdCompressor(level=level)
-    return compressor
-
-
 def zstd_compress(raw: bytes, *, level: int = 9) -> bytes:
-    return _zstd_compressor(level).compress(raw, zstd.ZstdCompressor.FLUSH_FRAME)
+    if (comp := _zstd_local.compressors.get(level)) is None:
+        comp = _zstd_local.compressors[level] = zstd.ZstdCompressor(level=level)
+    return comp.compress(raw, zstd.ZstdCompressor.FLUSH_FRAME)
 
 
 def decode_msgpack[T](raw: bytes, target_type: type[T]) -> T:
@@ -44,18 +43,35 @@ def decode_zstd_msgpack[T](raw: bytes, target_type: type[T]) -> T:
     return msgspec.msgpack.decode(zstd.decompress(raw), type=target_type)
 
 
+def encode_json_nonempty(values: Sequence[object]) -> str:
+    return JSON_ENCODER.encode(values).decode("utf-8") if values else ""
+
+
+def make_json_decoder[T](target_type: type[T], empty: Callable[[], T]) -> Callable[[str], T]:
+    dec = msgspec.json.Decoder(target_type)
+    return lambda raw: dec.decode(raw) if raw else empty()
+
+
+def normalize_sha256_hex(
+    digest: str, *, label: str = "manifest_sha256 digest", error_cls: type[Exception] = ValueError
+) -> str:
+    if _SHA256_RE.fullmatch(cleaned := digest.strip()) is None:
+        raise error_cls(f"Invalid {label}: expected 64 hex characters, got {digest!r}")
+    return cleaned.lower()
+
+
 def dump_msgpack(path: Path | str, obj: object) -> str:
-    file_path = Path(path)
-    file_path.write_bytes(_MSGPACK_ENCODER.encode(obj))
-    return str(file_path)
+    p = Path(path)
+    p.write_bytes(_MSGPACK_ENCODER.encode(obj))
+    return str(p)
 
 
 def load_msgpack[T](path: Path | str, target_type: type[T], *, unlink: bool = False) -> T:
-    file_path = Path(path)
-    decoded = msgspec.msgpack.decode(file_path.read_bytes(), type=target_type)
+    p = Path(path)
+    out = msgspec.msgpack.decode(p.read_bytes(), type=target_type)
     if unlink:
-        file_path.unlink(missing_ok=True)
-    return decoded
+        p.unlink(missing_ok=True)
+    return out
 
 
 def staging_path(target: Path, tag: str = "tmp") -> Path:

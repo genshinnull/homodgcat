@@ -12,8 +12,8 @@ from typing import override
 
 from homodgcat.core.types import CHANNELS, Channel, CloseableMixin, is_ascii_int
 
-_CLOSED_POOL_MSG = "Cannot operate on a closed SqliteConnectionPool"
-_CHANNEL_TABLES = ("dialogue_collections", "chapters", "quests", "activities", "quest_subtitles")
+_CLOSED_MSG = "Cannot operate on a closed SqliteConnectionPool"
+_CH_TABLES = ("dialogue_collections", "chapters", "quests", "activities", "quest_subtitles")
 _FLAG_TABLES = ("conversations", "dialogue_lines", "speakers")
 
 
@@ -24,20 +24,15 @@ def open_readonly_sqlite(
     cache_size: int = -16000,
     mmap_size: int = 268_435_456,
 ) -> sqlite3.Connection:
-    db_path = Path(sqlite_path).resolve()
-    if not db_path.is_file():
-        raise FileNotFoundError(f"SQLite database not found: {db_path}")
-    conn = sqlite3.connect(
-        f"{db_path.as_uri()}?mode=ro&immutable=1", uri=True, check_same_thread=check_same_thread
-    )
+    if not (db := Path(sqlite_path).resolve()).is_file():
+        raise FileNotFoundError(f"SQLite database not found: {db}")
+    uri = f"{db.as_uri()}?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=check_same_thread)
     try:
-        for pragma in (
-            "PRAGMA query_only = ON",
-            "PRAGMA temp_store = MEMORY",
-            f"PRAGMA cache_size = {cache_size}",
-            f"PRAGMA mmap_size = {mmap_size}",
-        ):
-            conn.execute(pragma)
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute(f"PRAGMA cache_size = {cache_size}")
+        conn.execute(f"PRAGMA mmap_size = {mmap_size}")
     except Exception:
         conn.close()
         raise
@@ -47,55 +42,27 @@ def open_readonly_sqlite(
 def load_primary_activity_maps(
     conn: sqlite3.Connection, channel: Channel
 ) -> tuple[dict[str, set[int]], dict[int, set[int]]]:
-    collection_activities: dict[str, set[int]] = defaultdict(set)
-    quest_activities: dict[int, set[int]] = defaultdict(set)
-    chapter_quests: dict[int, list[int]] = defaultdict(list)
-
-    def _link_quest(qid: int, aid: int) -> None:
-        quest_activities[qid].add(aid)
-        collection_activities[f"quest:{qid}"].add(aid)
-
-    for quest_id, chapter_id, activity_id in conn.execute(
-        "SELECT quest_id, chapter_id, activity_id FROM quests WHERE channel = ?", (channel,)
-    ):
-        qid = int(quest_id)
-        if chapter_id is not None:
-            chapter_quests[int(chapter_id)].append(qid)
-        if activity_id is not None:
-            _link_quest(qid, int(activity_id))
-    for activity_id, target_kind, target_id in conn.execute(
-        "SELECT activity_id, target_kind, target_id FROM activity_links WHERE channel = ?",
-        (channel,),
-    ):
-        aid, kind_str, target_str = int(activity_id), str(target_kind), str(target_id)
-        if kind_str == "activity_talk":
-            collection_activities[target_str].add(aid)
-        elif is_ascii_int(target_str):
-            tid = int(target_str)
-            if kind_str == "quest":
-                _link_quest(tid, aid)
-            elif kind_str == "chapter":
-                for qid in chapter_quests.get(tid, ()):
-                    _link_quest(qid, aid)
-    return dict(collection_activities), dict(quest_activities)
-
-
-def _detect_dialogue_channels(conn: sqlite3.Connection) -> frozenset[Channel]:
-    present: set[Channel] = set()
-    for channel in CHANNELS:
-        flag = "in_beta" if channel == "BETA" else "in_rel"
-        clauses = (
-            *(f"EXISTS(SELECT 1 FROM {t} WHERE channel = :ch)" for t in _CHANNEL_TABLES),
-            *(f"EXISTS(SELECT 1 FROM {t} WHERE {flag} = 1)" for t in _FLAG_TABLES),
-        )
-        row = conn.execute(f"SELECT {' OR '.join(clauses)}", {"ch": channel}).fetchone()
-        if row and row[0]:
-            present.add(channel)
-    return frozenset(present)
-
-
-def _freeze_sets[K](mapping: dict[K, set[int]]) -> Mapping[K, tuple[int, ...]]:
-    return MappingProxyType({key: tuple(sorted(values)) for key, values in mapping.items()})
+    col_acts, quest_acts = defaultdict[str, set[int]](set), defaultdict[int, set[int]](set)
+    ch_quests: dict[int, list[int]] = defaultdict(list)
+    q1 = "SELECT quest_id, chapter_id, activity_id FROM quests WHERE channel=?"
+    for qr, cr, ar in conn.execute(q1, (channel,)):
+        if cr is not None:
+            ch_quests[int(cr)].append(int(qr))
+        if ar is not None:
+            quest_acts[int(qr)].add(int(ar))
+    q2 = "SELECT activity_id, target_kind, target_id FROM activity_links WHERE channel=?"
+    for ar, kind, tgt in conn.execute(q2, (channel,)):
+        aid, ks, ts = int(ar), str(kind), str(tgt)
+        if ks == "activity_talk":
+            col_acts[ts].add(aid)
+        elif ks == "quest" and is_ascii_int(ts):
+            quest_acts[int(ts)].add(aid)
+        elif ks == "chapter" and is_ascii_int(ts):
+            for qid in ch_quests.get(int(ts), ()):
+                quest_acts[qid].add(aid)
+    for qid, aids in quest_acts.items():
+        col_acts[f"quest:{qid}"].update(aids)
+    return dict(col_acts), dict(quest_acts)
 
 
 class _ConnLocal(threading.local):
@@ -103,10 +70,10 @@ class _ConnLocal(threading.local):
 
 
 class _ThreadConn:
-    __slots__ = ("__weakref__", "closed", "conn", "lock")
+    __slots__ = ("__weakref__", "conn", "lock")
 
     def __init__(self, conn: sqlite3.Connection, lock: threading.Lock) -> None:
-        self.conn, self.lock, self.closed = conn, lock, False
+        self.conn, self.lock = conn, lock
 
 
 def _close_conn(conn: sqlite3.Connection, lock: threading.Lock) -> None:
@@ -114,44 +81,37 @@ def _close_conn(conn: sqlite3.Connection, lock: threading.Lock) -> None:
         conn.close()
 
 
+def _dlg_sql(ch: Channel) -> str:
+    q1 = (f"EXISTS(SELECT 1 FROM {t} WHERE channel=:ch)" for t in _CH_TABLES)
+    q2 = (f"EXISTS(SELECT 1 FROM {t} WHERE in_{ch.lower()}=1)" for t in _FLAG_TABLES)
+    return f"SELECT {' OR '.join((*q1, *q2))}"
+
+
+def _freeze_map[K](m: dict[K, set[int]]) -> Mapping[K, tuple[int, ...]]:
+    return MappingProxyType({k: tuple(sorted(v)) for k, v in m.items()})
+
+
 class SqliteConnectionPool(CloseableMixin):
     def __init__(self, sqlite_path: str | Path) -> None:
         self.path = Path(sqlite_path).resolve()
-        if not self.path.is_file():
-            raise FileNotFoundError(f"SQLite database not found: {self.path}")
         self._local, self._lock, self._closed = _ConnLocal(), threading.Lock(), False
         self._entries: weakref.WeakSet[_ThreadConn] = weakref.WeakSet()
+        mp = MappingProxyType
         try:
-            with self.acquire() as conn:
-                self.version_labels: Mapping[int, str] = MappingProxyType(
-                    {
-                        int(c): str(lbl)
-                        for c, lbl in conn.execute("SELECT code, label FROM versions")
-                    }
+            with self.acquire() as c:
+                qs = ("code, label FROM versions", "talk_role_type_id, name FROM talk_role_types")
+                self.version_labels, self.talk_role_types = (
+                    mp({int(k): str(v) for k, v in c.execute(f"SELECT {q}")}) for q in qs
                 )
-                self.version_spans: Mapping[int, tuple[str, str]] = MappingProxyType(
-                    {
-                        int(sid): (str(sr), str(sa))
-                        for sid, sr, sa in conn.execute(
-                            "SELECT span_id, spans_rel, spans_all FROM version_spans"
-                        )
-                    }
+                q_sp = "SELECT span_id, spans_rel, spans_all FROM version_spans"
+                self.version_spans = mp({int(s): (str(r), str(a)) for s, r, a in c.execute(q_sp)})
+                self._dialogue_channels = frozenset(
+                    ch for ch in CHANNELS if next(c.execute(_dlg_sql(ch), {"ch": ch}))[0]
                 )
-                self.talk_role_types: Mapping[int, str] = MappingProxyType(
-                    {
-                        int(rid): str(name)
-                        for rid, name in conn.execute(
-                            "SELECT talk_role_type_id, name FROM talk_role_types"
-                        )
-                    }
-                )
-                self._dialogue_channels = _detect_dialogue_channels(conn)
-                self.primary_activity_maps_by_channel: dict[
-                    Channel, tuple[Mapping[str, tuple[int, ...]], Mapping[int, tuple[int, ...]]]
-                ] = {
-                    ch: (_freeze_sets(col_map), _freeze_sets(quest_map))
+                self.primary_activity_maps_by_channel = {
+                    ch: (_freeze_map(cm), _freeze_map(qm))
                     for ch in CHANNELS
-                    for col_map, quest_map in (load_primary_activity_maps(conn, ch),)
+                    for cm, qm in (load_primary_activity_maps(c, ch),)
                 }
         except Exception:
             self.close()
@@ -162,25 +122,22 @@ class SqliteConnectionPool(CloseableMixin):
 
     @contextmanager
     def acquire(self) -> Generator[sqlite3.Connection]:
-        holder = self._local.holder
-        if holder is None:
+        if (h := self._local.holder) is None:
             if self._closed:
-                raise sqlite3.ProgrammingError(_CLOSED_POOL_MSG)
+                raise sqlite3.ProgrammingError(_CLOSED_MSG)
             conn, lock = open_readonly_sqlite(self.path, check_same_thread=False), threading.Lock()
-            holder = _ThreadConn(conn, lock)
-            weakref.finalize(holder, _close_conn, conn, lock)
+            h = _ThreadConn(conn, lock)
+            weakref.finalize(h, _close_conn, conn, lock)
             with self._lock:
                 if self._closed:
-                    with lock:
-                        holder.closed = True
-                        conn.close()
-                    raise sqlite3.ProgrammingError(_CLOSED_POOL_MSG)
-                self._entries.add(holder)
-            self._local.holder = holder
-        with holder.lock:
-            if self._closed or holder.closed:
-                raise sqlite3.ProgrammingError(_CLOSED_POOL_MSG)
-            yield holder.conn
+                    _close_conn(conn, lock)
+                    raise sqlite3.ProgrammingError(_CLOSED_MSG)
+                self._entries.add(h)
+            self._local.holder = h
+        with h.lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError(_CLOSED_MSG)
+            yield h.conn
 
     @override
     def close(self) -> None:
@@ -188,8 +145,5 @@ class SqliteConnectionPool(CloseableMixin):
             self._closed = True
             holders = list(self._entries)
         self._local.holder = None
-        for holder in holders:
-            with holder.lock:
-                if not holder.closed:
-                    holder.closed = True
-                    holder.conn.close()
+        for h in holders:
+            _close_conn(h.conn, h.lock)

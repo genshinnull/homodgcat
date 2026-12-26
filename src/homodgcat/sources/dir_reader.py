@@ -23,33 +23,25 @@ class DirectorySnapshotReader(CloseableMixin):
     def _ensure_index(self) -> set[str]:
         if self._file_set is not None:
             return self._file_set
-        collected: set[str] = set()
-        targets = (
-            [self.root_path]
-            if self._tree_paths is None
-            else [self.root_path / sub for sub in self._tree_paths]
-        )
-        for start in targets:
+        out, r = set[str](), self.root_path
+        roots = [r] if self._tree_paths is None else [r / s for s in self._tree_paths]
+        for start in roots:
             if not start.exists():
                 continue
             if start.is_file():
                 if not start.name.startswith("."):
-                    collected.add(
-                        base.normalize_rel_path(start.relative_to(self.root_path).as_posix())
-                    )
+                    out.add(base.normalize_rel_path(start.relative_to(r).as_posix()))
                 continue
             for root, dirs, files in os.walk(start, followlinks=False):
                 dirs[:] = [d for d in dirs if not d.startswith(".")]
-                root_dir = Path(root)
-                rel = root_dir.relative_to(self.root_path).as_posix()
-                prefix = "" if rel == "." else f"{base.normalize_rel_path(rel)}/"
-                collected.update(
-                    f"{prefix}{name}"
-                    for name in files
-                    if not name.startswith(".") and (root_dir / name).is_file()
+                rdir = Path(root)
+                rel = rdir.relative_to(r).as_posix()
+                pfx = "" if rel == "." else f"{base.normalize_rel_path(rel)}/"
+                out.update(
+                    f"{pfx}{n}" for n in files if not n.startswith(".") and (rdir / n).is_file()
                 )
-        self._sorted_files, self._file_set = tuple(sorted(collected)), collected
-        return collected
+        self._sorted_files, self._file_set = tuple(sorted(out)), out
+        return out
 
     def list_files(self, prefix: str | None = None) -> tuple[str, ...]:
         self._ensure_index()
