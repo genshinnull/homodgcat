@@ -3,12 +3,14 @@ from __future__ import annotations
 import itertools
 import subprocess
 import sys
+from compression import zstd as std_zstd
 from pathlib import Path
 from typing import Literal
 
 import msgspec
 import pytest
 
+from homodgcat.core import codec as codec_mod
 from homodgcat.core import diff as diff_mod
 from homodgcat.core import excel_localize as excel_loc
 from homodgcat.core import resources as resources_mod
@@ -619,3 +621,95 @@ class TestBuildConcurrencyResources:
             )
             is None
         )
+
+
+def test_collect_line_hashes_from_canonical_bytes_parity() -> None:
+    valid_hashes = {1001, 2002, -3003, 4004, 5005}
+    cases: list[tuple[object, set[tuple[str, ...]], bool, bool]] = [
+        (
+            [
+                {"id": 1, "nameTextMapHash": 1001, "descTextMapHash": 0},
+                {"id": 2, "nameTextMapHash": -3003, "descTextMapHash": 9999},
+                {"id": 3, "nameTextMapHash": 2002, "descTextMapHash": 4004},
+            ],
+            {("nameTextMapHash",)},
+            False,
+            False,
+        ),
+        (
+            [
+                {"id": 1, "nameTextMapHash": 1001, "other": 0},
+                {"id": 2, "nameTextMapHash": -3003, "other": 9999},
+                {"id": 3, "nameTextMapHash": 2002, "other": 4004},
+            ],
+            {("nameTextMapHash",)},
+            False,
+            True,
+        ),
+        (
+            [
+                {
+                    "id": 1,
+                    "titleTextMapHash": 1001,
+                    "descTextMapHash": 2002,
+                    "tags": [4004, 0, -3003],
+                },
+                {"id": 2, "titleTextMapHash": 9999, "descTextMapHash": 5005, "tags": []},
+            ],
+            {("titleTextMapHash",), ("descTextMapHash",), ("tags",)},
+            False,
+            True,
+        ),
+        (
+            {
+                "10": {"nameTextMapHash": 1001, "sub": 2002},
+                "20": {"nameTextMapHash": -3003, "sub": 0},
+            },
+            {("nameTextMapHash",), ("sub",)},
+            True,
+            True,
+        ),
+        (
+            [
+                {"id": 1, "nested": {"innerHash": 1001}},
+                {"id": 2, "nested": {"innerHash": 2002}},
+            ],
+            {("nested", "innerHash")},
+            False,
+            True,
+        ),
+        (
+            [
+                {"id": 1, "matrix": [[1001, 2002]]},
+            ],
+            {("matrix",)},
+            False,
+            True,
+        ),
+    ]
+    for payload, accepted_paths, is_dod, explicit_included in cases:
+        canonical = excel_loc.format_canonical_excel_json(payload)
+        lines = canonical.decode("utf-8").splitlines()
+        exp = excel_loc.collect_line_hashes(
+            lines,
+            accepted_paths=accepted_paths,
+            valid_hashes=valid_hashes,
+            is_dict_of_dicts=is_dod,
+        )
+        got, line_count = excel_loc.collect_line_hashes_from_canonical_bytes(
+            canonical,
+            accepted_paths=accepted_paths,
+            valid_hashes=valid_hashes,
+            payload=payload,
+            is_dict_of_dicts=is_dod,
+            explicit_paths_included=explicit_included,
+        )
+        assert got == exp
+        assert line_count == len(lines)
+
+
+def test_zstd_compress_reused_compressor_parity() -> None:
+    samples = [b"", b"short", b"{" + b'"k": "v",' * 500 + b'"z": 1}', bytes(range(256)) * 64]
+    for sample in samples:
+        assert codec_mod.zstd_compress(sample, level=9) == std_zstd.compress(sample, level=9)
+        assert codec_mod.zstd_compress(sample, level=3) == std_zstd.compress(sample, level=3)

@@ -28,13 +28,14 @@ from homodgcat.pipeline import builder as builder_mod
 from homodgcat.pipeline import checks as checks_mod
 from homodgcat.pipeline import sqlite_writer as sqlite_writer_mod
 from homodgcat.schemas.models import DOCUMENT_TABLE, LOCALIZATION_TABLE, WEAPON_TABLE
+from homodgcat.sources.git_reader import GitSnapshotReader
 from homodgcat.sources.timeline import load_timeline
 from homodgcat.text import excel as tx_excel
 from homodgcat.text import extractors as tx_ext
 from homodgcat.text import metadata as tx_meta
 from homodgcat.text.aggregator import SourceDeltaCache, TextAggregator
 from homodgcat.text.changelog import build_changelogs
-from homodgcat.text.models import TextPipelineResult
+from homodgcat.text.models import TextBootData, TextPipelineResult
 from homodgcat.text.pipeline import run_text_pipeline
 
 from . import _fixtures as fx
@@ -1701,3 +1702,127 @@ def test_prune_dialogue_excel_overlap_reconciles_rel_metrics_and_keeps_beta(
     finally:
         conn.close()
         staging_path.unlink(missing_ok=True)
+
+
+def test_extract_textmap_delta_edge_cases(tmp_path: Path) -> None:
+    repo = tmp_path / "delta_repo"
+    s0 = {"TextMap/TextMapCHS.json": '{\r\n    "1": "一",\r\n    "2": "二",\r\n    "3": "三"\r\n}'}
+    s1 = dict(s0)
+    s2 = {
+        "TextMap/TextMapCHS.json": '{\r\n    "1": "一",\r\n    "2": "二改",\r\n    "4": "四"\r\n}'
+    }
+    s3 = {
+        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "2": "二改",\n  "4": "四",\n  "5": "五"\n}'
+    }
+    s4 = {
+        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "2": "二改",\n  "4": "四"\n}',
+        "TextMap/TextMap_MediumCHS.json": '{\n  "4": "四",\n  "5": "五",\n  "6": "六"\n}',
+    }
+    s5 = {
+        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "2": "二改",\n  "4": "四",\n  "7": "七"\n}',
+        "TextMap/TextMap_MediumCHS.json": '{\n  "4": "四",\n  "5": "五改",\n  "6": "六"\n}',
+    }
+    s6 = {
+        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "4": "主版本"\n}',
+        "TextMap/TextMap_MediumCHS.json": '{\n  "4": "中版本",\n  "6": "六"\n}',
+    }
+    s7 = {"TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "1": "一",\n  "8": "八"\n}'}
+    s8: dict[str, str] = {"Readable/CHS/empty.txt": "placeholder"}
+    s9 = {"TextMap/TextMapCHS.json": '{\n  "9": "九"\n}'}
+    shas = fx.make_git_repo(
+        repo,
+        [
+            ("1.0", s0),
+            ("1.1", s1),
+            ("1.2", s2),
+            ("1.3", s3),
+            ("1.4", s4),
+            ("1.5", s5),
+            ("1.6", s6),
+            ("1.7", s7),
+            ("1.8", s8),
+            ("1.9", s9),
+        ],
+    )
+    state = tx_ext.TextMapDeltaState()
+    reconstructed: dict[str, str] = {}
+    for idx, sha in enumerate(shas):
+        label = f"1.{idx}"
+        with GitSnapshotReader(repo, sha) as rdr:
+            expected = tx_ext.extract_textmap(rdr, "CHS", version_label=label)
+            is_delta, removed, changed = tx_ext.extract_textmap_delta(
+                rdr, "CHS", version_label=label, state=state
+            )
+            if not is_delta:
+                reconstructed = dict(changed)
+            else:
+                for key in removed:
+                    reconstructed.pop(key, None)
+                reconstructed.update(changed)
+            assert reconstructed == expected, f"mismatch at {label}"
+
+
+def test_run_text_pipeline_beta_doc_ids_and_preloaded_boot_parity(tmp_path: Path) -> None:
+    ws = fx.build_synthetic_workspace(tmp_path)
+    subs = load_substitutions(ws.substitutions_path)
+    with load_timeline(ws.sources_path, registry_path=ws.registry_path) as timeline:
+        serial = run_text_pipeline(
+            timeline, substitutions=subs, schemas=ws.schemas_dir, max_workers=1
+        )
+        parallel = run_text_pipeline(
+            timeline, substitutions=subs, schemas=ws.schemas_dir, max_workers=2
+        )
+        assert msgspec.msgpack.encode(parallel) == msgspec.msgpack.encode(serial)
+        assert serial.latest_beta_textmap_doc_ids is not None
+        assert serial.latest_beta_subtitle_doc_ids is not None
+        assert serial.latest_rel_subtitle_doc_ids is not None
+        exp_beta_tm: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
+        exp_beta_sub: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
+        for rec in serial.text_records:
+            if rec.in_latest_beta:
+                if rec.text_source == "TextMap":
+                    exp_beta_tm[rec.locale][rec.text_key] = rec.doc_id
+                elif rec.text_source == "Subtitle":
+                    exp_beta_sub[rec.locale][rec.text_key] = rec.doc_id
+        assert serial.latest_beta_textmap_doc_ids == exp_beta_tm
+        assert serial.latest_beta_subtitle_doc_ids == exp_beta_sub
+
+        boot_map: dict[Channel, TextBootData] = {}
+        for ch, snap in (("REL", timeline.latest_rel), ("BETA", timeline.latest_beta)):
+            if snap is None:
+                continue
+            fmap = fx.canonical_field_mapping(snap.version.label, include_dialogue=False)
+            raw: dict[Locale, dict[str, str]] = {
+                loc: tx_ext.extract_textmap(
+                    snap.primary_reader, loc, version_label=snap.version.label
+                )
+                for loc in ("CHS", "EN")
+            }
+            man = tx_meta.extract_manual_textmap_for_snapshot(snap.primary_reader, fmap, raw)
+            tkeys = tx_meta.collect_readable_title_hash_keys(snap.primary_reader, fmap)
+            titles: dict[Locale, dict[str, str]] = {
+                loc: {k: raw[loc][k] for k in tkeys if k in raw[loc]} for loc in ("CHS", "EN")
+            }
+            vh = tuple(tx_excel.build_valid_hash_ints(raw["CHS"].keys() | raw["EN"].keys()))
+            boot_map[ch] = TextBootData(
+                valid_hash_ints=vh, manual_textmap=man, title_textmaps=titles
+            )
+
+        serial_pre = run_text_pipeline(
+            timeline,
+            substitutions=subs,
+            schemas=ws.schemas_dir,
+            max_workers=1,
+            preloaded_boot=boot_map,
+        )
+        with log_mod.spawn_executor(2) as pool:
+            parallel_pre = run_text_pipeline(
+                timeline,
+                substitutions=subs,
+                schemas=ws.schemas_dir,
+                max_workers=2,
+                preloaded_boot=boot_map,
+                executor=pool,
+            )
+        assert msgspec.msgpack.encode(serial_pre) == msgspec.msgpack.encode(serial)
+        assert msgspec.msgpack.encode(parallel_pre) == msgspec.msgpack.encode(serial)

@@ -15,9 +15,11 @@ _BRACE_TAG_RE = re.compile(
     r"\{(?:NON_BREAK_SPACE\}|SPACE\}|(?:PLAYER|MATE)AVATAR#SEXPRO\[|[MF]#|LAYOUT_"
     r"|REALNAME\[|NICKNAME\}|RUBY#|/?[Ll][Ii][Nn][Kk]|(?:\{)?[Ss][Pp][Rr][Ii][Tt][Ee])"
 )
+_ZERO_WIDTH_RE = re.compile(r"[\ufeff\u200b\u200c\u200d\u2060\u00a0]")
 _ZERO_WIDTH_TRANSLATION = str.maketrans(
     {"\ufeff": None, "\u200b": None, "\u200c": None, "\u200d": None, "\u2060": None, "\u00a0": " "}
 )
+_BRACE_MARKUP_RE = re.compile(r"\{(?:/?LINK|(?:\{)?SPRITE)", re.IGNORECASE)
 _SEXPRO_TAG_RE = re.compile(r"\{(?:PLAYER|MATE)AVATAR#SEXPRO\[([^|\]]+)\|([^\]]+)\]\}")
 _GENDER_PAIR_RE = re.compile(r"\{M#([^}]*)\} ?\{F#([^}]*)\}|\{F#([^}]*)\} ?\{M#([^}]*)\}")
 _GENDER_SINGLE_RE = re.compile(r"\{[MF]#([^}]*)\}")
@@ -176,18 +178,22 @@ def _normalize_slow(
     raw_text: str, replacers: _Replacers
 ) -> tuple[str, tuple[RubyAnnotation, ...], str] | None:
     sexpro_repl, realname_repl, nickname = replacers
-    text = raw_text if raw_text.isascii() else raw_text.translate(_ZERO_WIDTH_TRANSLATION)
+    text = (
+        raw_text.translate(_ZERO_WIDTH_TRANSLATION)
+        if not raw_text.isascii() and _ZERO_WIDTH_RE.search(raw_text) is not None
+        else raw_text
+    )
     if text.startswith("#") and not text.startswith("##") and "{" in text:
         text = text[1:]
     if "\\n" in text:
         text = text.replace("\\n", "\n")
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
-    if "{NON_BREAK_SPACE}" in text:
-        text = text.replace("{NON_BREAK_SPACE}", " ")
-    if "{SPACE}" in text:
-        text = text.replace("{SPACE}", " ")
     if "{" in text:
+        if "{NON_BREAK_SPACE}" in text:
+            text = text.replace("{NON_BREAK_SPACE}", " ")
+        if "{SPACE}" in text:
+            text = text.replace("{SPACE}", " ")
         if "#SEXPRO[" in text:
             text = _SEXPRO_TAG_RE.sub(sexpro_repl, text)
         if "{M#" in text or "{F#" in text:
@@ -201,7 +207,7 @@ def _normalize_slow(
             text = _REALNAME_TAG_RE.sub(realname_repl, text)
         if nickname is not None and "{NICKNAME}" in text:
             text = text.replace("{NICKNAME}", nickname)
-    if "<" in text or "{" in text:
+    if "<" in text or ("{" in text and _BRACE_MARKUP_RE.search(text) is not None):
         text = _STRIP_MARKUP_RE.sub("", text)
     raw_rubies: list[tuple[int, str, Literal["S", "D"] | None]] = []
     if "{RUBY#" in text:
@@ -268,13 +274,36 @@ def normalize_raw_textmap(
     )
     items: list[tuple[str, str]] = []
     rubies: dict[str, str] = {}
+    append_item = items.append
+    non_ascii_search = _NON_ASCII_SPECIAL_RE.search
+    brace_search = _BRACE_TAG_RE.search
+    slow_norm = _normalize_slow
     for text_key, raw_value in raw_textmap.items():
         if not raw_value:
             continue
-        if not _needs_normalize(raw_value):
-            items.append((text_key, raw_value))
-        elif (normalized := _normalize_slow(raw_value, replacers)) is not None:
-            items.append((text_key, normalized[0]))
+        needs = (
+            raw_value[0].isspace()
+            or raw_value[-1].isspace()
+            or "  " in raw_value
+            or " \n" in raw_value
+            or "\n\n\n" in raw_value
+            or (
+                ("<" in raw_value or "\\n" in raw_value or "\r" in raw_value or "\t" in raw_value)
+                if raw_value.isascii()
+                else non_ascii_search(raw_value) is not None
+            )
+            or (
+                "{" in raw_value
+                and (
+                    (raw_value[0] == "#" and not raw_value.startswith("##"))
+                    or brace_search(raw_value) is not None
+                )
+            )
+        )
+        if not needs:
+            append_item((text_key, raw_value))
+        elif (normalized := slow_norm(raw_value, replacers)) is not None:
+            append_item((text_key, normalized[0]))
             if normalized[2]:
                 rubies[text_key] = normalized[2]
     if unmapped_realnames:

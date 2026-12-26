@@ -19,30 +19,54 @@ def build_channel_changelog(
     locales: tuple[Locale, ...] = LOCALES,
 ) -> list[ChangelogEntryRow]:
     entries: list[ChangelogEntryRow] = []
+    append_entry = entries.append
+    row_cls = ChangelogEntryRow
     for locale in locales:
         diff_cache: dict[tuple[int, int], str] = {}
         for text_source in TEXT_SOURCES:
-            base_keys = base_snapshot.get((locale, text_source), {})
-            target_keys = target_snapshot.get((locale, text_source), {})
-            for text_key in sorted(
-                key for key, doc_id in target_keys.items() if base_keys.get(key) != doc_id
-            ):
-                new_doc_id = target_keys[text_key]
-                old_doc_id = base_keys.get(text_key)
+            base_keys = base_snapshot.get((locale, text_source))
+            target_keys = target_snapshot.get((locale, text_source))
+            if not target_keys:
+                continue
+            if not base_keys:
+                for text_key in sorted(target_keys):
+                    append_entry(
+                        row_cls(
+                            channel=channel,
+                            locale=locale,
+                            text_source=text_source,
+                            text_key=text_key,
+                            change_kind="added",
+                            old_doc_id=None,
+                            new_doc_id=target_keys[text_key],
+                            diff_json="",
+                        )
+                    )
+                continue
+            base_get = base_keys.get
+            changed = [
+                (key, doc_id, prev_id)
+                for key, doc_id in target_keys.items()
+                if (prev_id := base_get(key)) != doc_id
+            ]
+            if not changed:
+                continue
+            changed.sort()
+            for text_key, new_doc_id, old_doc_id in changed:
                 diff_json = ""
                 if old_doc_id is not None and distinct_text_by_doc_id is not None:
                     pair_key = (old_doc_id, new_doc_id)
-                    if pair_key not in diff_cache:
+                    if (cached := diff_cache.get(pair_key)) is None:
                         old_text = distinct_text_by_doc_id.get(old_doc_id)
                         new_text = distinct_text_by_doc_id.get(new_doc_id)
-                        diff_cache[pair_key] = (
+                        cached = diff_cache[pair_key] = (
                             encode_diff_json(compute_diff_blocks(old_text, new_text, locale=locale))
                             if old_text is not None and new_text is not None
                             else ""
                         )
-                    diff_json = diff_cache[pair_key]
-                entries.append(
-                    ChangelogEntryRow(
+                    diff_json = cached
+                append_entry(
+                    row_cls(
                         channel=channel,
                         locale=locale,
                         text_source=text_source,

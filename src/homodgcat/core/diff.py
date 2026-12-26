@@ -106,7 +106,11 @@ def _line_similarity(
         if not old_score or not new_score:
             return None
         score_matcher = difflib.SequenceMatcher(None, old_score, new_score, autojunk=False)
-        if score_matcher.quick_ratio() < min_ratio or (ratio := score_matcher.ratio()) < min_ratio:
+        if (
+            score_matcher.real_quick_ratio() < min_ratio
+            or score_matcher.quick_ratio() < min_ratio
+            or (ratio := score_matcher.ratio()) < min_ratio
+        ):
             return None
         full_matcher = (
             score_matcher
@@ -117,7 +121,11 @@ def _line_similarity(
     matcher = difflib.SequenceMatcher(None, old_units, new_units, autojunk=False)
     if min_ratio == 0.0:
         return (1.0, matcher) if matcher.quick_ratio() > 0.0 else None
-    if matcher.quick_ratio() < min_ratio or (ratio := matcher.ratio()) < min_ratio:
+    if (
+        matcher.real_quick_ratio() < min_ratio
+        or matcher.quick_ratio() < min_ratio
+        or (ratio := matcher.ratio()) < min_ratio
+    ):
         return None
     return ratio, matcher
 

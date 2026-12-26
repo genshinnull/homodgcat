@@ -83,19 +83,134 @@ class GitRepoSession(CloseableMixin):
                 f"git ls-tree failed for {commit_sha} in {self.repo_path}: {err}"
             )
         blobs: dict[str, str] = {}
+        normalize = base.normalize_rel_path
         for entry in proc.stdout.split(b"\0"):
-            if (
+            if len(entry) > 53 and entry[52] == 9 and entry[7:12] == b"blob ":
+                raw = entry[53:].decode("utf-8", errors="surrogateescape")
+                norm = (
+                    raw if ("\\" not in raw and not raw.startswith(("/", "./"))) else normalize(raw)
+                )
+                blobs[norm] = entry[12:52].decode("ascii")
+            elif (
                 (tab := entry.find(b"\t")) != -1
                 and len(meta := entry[:tab].split(b" ")) == 3
                 and meta[1] == b"blob"
             ):
                 raw = entry[tab + 1 :].decode("utf-8", errors="surrogateescape")
-                blobs[base.normalize_rel_path(raw)] = meta[2].decode("ascii")
+                blobs[normalize(raw)] = meta[2].decode("ascii")
         return blobs
+
+    def list_tree_sizes(
+        self, commit_sha: str, tree_paths: Sequence[str] | None = base.PRIMARY_TREE_PATHS
+    ) -> dict[str, int]:
+        if tree_paths is not None and not tree_paths:
+            return {}
+        cmd = [
+            "git",
+            "-C",
+            str(self.repo_path),
+            "-c",
+            "core.quotepath=false",
+            "ls-tree",
+            "-r",
+            "-l",
+            "-z",
+            commit_sha,
+            *(("--", *tree_paths) if tree_paths else ()),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise base.SourceError(
+                f"git ls-tree failed for {commit_sha} in {self.repo_path}: {err}"
+            )
+        sizes: dict[str, int] = {}
+        normalize = base.normalize_rel_path
+        for entry in proc.stdout.split(b"\0"):
+            if (tab := entry.find(b"\t")) == -1:
+                continue
+            meta = entry[:tab].split()
+            if len(meta) == 4 and meta[1] == b"blob" and meta[3].isdigit():
+                raw = entry[tab + 1 :].decode("utf-8", errors="surrogateescape")
+                norm = (
+                    raw if ("\\" not in raw and not raw.startswith(("/", "./"))) else normalize(raw)
+                )
+                sizes[norm] = int(meta[3])
+        return sizes
 
     def _fail(self, msg: str, exc: Exception | None = None) -> NoReturn:
         self._terminate()
         raise base.SourceError(msg) from exc
+
+    def _read_unique_blobs(
+        self,
+        oids: Sequence[str],
+        path_hints: Sequence[str] | None,
+        chunk_size: int,
+    ) -> list[bytes]:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                [
+                    "git",
+                    "-C",
+                    str(self.repo_path),
+                    "-c",
+                    "core.deltaBaseCacheLimit=512m",
+                    "cat-file",
+                    "--batch-command",
+                    "--buffer",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=1024 * 1024,
+            )
+        proc = self._proc
+        assert proc.stdin and proc.stdout
+        stdin_write, stdin_flush = proc.stdin.write, proc.stdin.flush
+        stdout_readline, stdout_read = proc.stdout.readline, proc.stdout.read
+        blobs: list[bytes] = []
+        append_blob = blobs.append
+        for start in range(0, len(oids), chunk_size):
+            chunk = oids[start : start + chunk_size]
+            try:
+                stdin_write(
+                    ("".join(f"contents {oid}\n" for oid in chunk) + "flush\n").encode("ascii")
+                )
+                stdin_flush()
+            except OSError as exc:
+                self._fail(f"git cat-file write failed in {self.repo_path}: {exc}", exc)
+            missing: tuple[str, str] | None = None
+            for offset, oid in enumerate(chunk):
+                hint = path_hints[start + offset] if path_hints is not None else ""
+                try:
+                    header = stdout_readline()
+                    if not header:
+                        self._fail(f"git cat-file EOF in {self.repo_path}")
+                    parts = header.strip().split(b" ")
+                    if len(parts) == 2 and parts[1] == b"missing":
+                        missing = missing or (oid, hint)
+                        continue
+                    if len(parts) != 3:
+                        self._fail(f"Bad git cat-file header {header!r}")
+                    size = int(parts[2])
+                    if size <= 8192:
+                        framed = stdout_read(size + 1)
+                        if len(framed) != size + 1 or framed[-1] != 10:
+                            self._fail(f"Bad git cat-file framing in {self.repo_path}")
+                        append_blob(framed[:-1])
+                    else:
+                        data = stdout_read(size)
+                        if len(data) != size or stdout_read(1) != b"\n":
+                            self._fail(f"Bad git cat-file framing in {self.repo_path}")
+                        append_blob(data)
+                except (OSError, ValueError) as exc:
+                    self._fail(f"git cat-file error in {self.repo_path}: {exc}", exc)
+            if missing:
+                raise FileNotFoundError(
+                    f"Git object {missing[0]} ({missing[1]}) missing in {self.repo_path}"
+                )
+        return blobs
 
     def read_blobs(
         self,
@@ -110,49 +225,21 @@ class GitRepoSession(CloseableMixin):
             raise ValueError("Invalid chunk_size or path_hints length")
         if self._closed:
             raise base.SourceError(f"GitRepoSession for {self.repo_path} is closed")
-        if self._proc is None or self._proc.poll() is not None:
-            self._proc = subprocess.Popen(
-                ["git", "-C", str(self.repo_path), "cat-file", "--batch"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=1024 * 1024,
-            )
-        proc = self._proc
-        assert proc.stdin and proc.stdout
-        blobs: list[bytes] = []
-        for start in range(0, len(oids), chunk_size):
-            chunk = oids[start : start + chunk_size]
-            try:
-                proc.stdin.write("".join(f"{oid}\n" for oid in chunk).encode("ascii"))
-                proc.stdin.flush()
-            except OSError as exc:
-                self._fail(f"git cat-file write failed in {self.repo_path}: {exc}", exc)
-            missing: tuple[str, str] | None = None
-            for offset, oid in enumerate(chunk):
-                hint = path_hints[start + offset] if path_hints is not None else ""
-                try:
-                    header = proc.stdout.readline()
-                    parts = header.strip().split(b" ")
-                    if not header:
-                        self._fail(f"git cat-file EOF in {self.repo_path}")
-                    if len(parts) == 2 and parts[1] == b"missing":
-                        missing = missing or (oid, hint)
-                        continue
-                    if len(parts) != 3:
-                        self._fail(f"Bad git cat-file header {header!r}")
-                    size = int(parts[2])
-                    data = proc.stdout.read(size)
-                    if len(data) != size or proc.stdout.read(1) != b"\n":
-                        self._fail(f"Bad git cat-file framing in {self.repo_path}")
-                    blobs.append(data)
-                except (OSError, ValueError) as exc:
-                    self._fail(f"git cat-file error in {self.repo_path}: {exc}", exc)
-            if missing:
-                raise FileNotFoundError(
-                    f"Git object {missing[0]} ({missing[1]}) missing in {self.repo_path}"
-                )
-        return blobs
+        if len(oids) == 1:
+            return self._read_unique_blobs(oids, path_hints, chunk_size)
+        oid_to_idx: dict[str, int] = {}
+        unique_oids: list[str] = []
+        unique_hints: list[str] | None = [] if path_hints is not None else None
+        for pos, oid in enumerate(oids):
+            if oid not in oid_to_idx:
+                oid_to_idx[oid] = len(unique_oids)
+                unique_oids.append(oid)
+                if unique_hints is not None and path_hints is not None:
+                    unique_hints.append(path_hints[pos])
+        unique_blobs = self._read_unique_blobs(unique_oids, unique_hints, chunk_size)
+        if len(unique_oids) == len(oids):
+            return unique_blobs
+        return [unique_blobs[oid_to_idx[oid]] for oid in oids]
 
     def _terminate(self) -> None:
         proc, self._proc = self._proc, None
@@ -214,6 +301,10 @@ class GitSnapshotReader(CloseableMixin):
 
     def blob_oid(self, path: str) -> str | None:
         return self._ensure_index().get(base.normalize_rel_path(path))
+
+    def blob_sizes(self, prefix: str | None = None) -> dict[str, int]:
+        tree_paths = (prefix,) if prefix else self._tree_paths
+        return self._session.list_tree_sizes(self.commit_sha, tree_paths)
 
     def read_bytes(self, path: str) -> bytes:
         return self.read_bytes_batch((path,))[0]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Generator, Sequence
 from collections.abc import Set as AbstractSet
@@ -27,6 +28,7 @@ EXPLICIT_HASH_SUFFIXES: tuple[str, ...] = (
 )
 _JSON_ENCODER = msgspec.json.Encoder()
 _JSON_DECODER = json.JSONDecoder()
+_SIMPLE_ASCII_KEY_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
 class _SecondaryTextFieldBase(
@@ -243,27 +245,174 @@ def collect_line_hashes(
     leaf_keys = frozenset(path_parts[-1] for path_parts in accepted_paths if path_parts)
     explicit_cache: dict[str, bool] = {}
     results: list[tuple[int, str]] = []
-    for line_no, path, _, key, val, _ in _walk_json_lines(lines, is_dict_of_dicts=is_dict_of_dicts):
-        check_key = key if key is not None else (path[-1] if path else None)
-        if check_key is None:
+    append = results.append
+    vh_contains = valid_hashes.__contains__
+    stack: list[list[object]] = []
+    path: list[str] = []
+    for offset, raw in enumerate(lines):
+        if not (stripped := raw.strip()):
             continue
-        if check_key not in explicit_cache:
-            explicit_cache[check_key] = explicit_field_check(check_key)
-        is_accepted = explicit_cache[check_key] or (
-            (key in leaf_keys and (*path, key) in accepted_paths)
-            if key is not None
-            else (tuple(path) in accepted_paths)
-        )
-        if not is_accepted:
+        if not stack:
+            if stripped in ("[", "{"):
+                stack.append(["list" if stripped == "[" else "dict", None])
             continue
-        value_token = val.removesuffix(",")
-        if (
-            is_ascii_int(value_token, allow_negative=True)
-            and (int_value := int(value_token)) != 0
-            and int_value in valid_hashes
-        ):
-            results.append((line_no, str(int_value)))
+        if stripped in ("}", "},", "]", "],"):
+            frame = stack.pop()
+            if frame[1] is not None:
+                path.pop()
+            continue
+        top = stack[-1]
+        if top[0] == "dict":
+            if not stripped.startswith('"'):
+                continue
+            if (
+                (sep := stripped.find('": ', 1)) != -1
+                and "\\" not in stripped[1:sep]
+                and '"' not in stripped[1:sep]
+            ):
+                key, val = stripped[1:sep], stripped[sep + 3 :]
+            else:
+                try:
+                    key, end = _JSON_DECODER.raw_decode(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(key, str) or stripped[end : end + 2] != ": ":
+                    continue
+                val = stripped[end + 2 :]
+            if val in ("{", "["):
+                kind: Literal["dict", "list"] = "dict" if val == "{" else "list"
+                segment = None if (kind == "dict" and is_dict_of_dicts and len(stack) == 1) else key
+                stack.append([kind, segment])
+                if segment is not None:
+                    path.append(segment)
+                continue
+            if not val or val[0] not in "-0123456789":
+                continue
+            if (is_explicit := explicit_cache.get(key)) is None:
+                is_explicit = explicit_cache[key] = explicit_field_check(key)
+            if not (is_explicit or (key in leaf_keys and (*path, key) in accepted_paths)):
+                continue
+            value_token = val[:-1] if val[-1] == "," else val
+            if (
+                is_ascii_int(value_token, allow_negative=True)
+                and (int_value := int(value_token)) != 0
+                and vh_contains(int_value)
+            ):
+                append((1 + offset, str(int_value)))
+        elif stripped in ("{", "["):
+            stack.append(["dict" if stripped == "{" else "list", None])
+        else:
+            if not path or stripped[0] not in "-0123456789":
+                continue
+            check_key = path[-1]
+            if (is_explicit := explicit_cache.get(check_key)) is None:
+                is_explicit = explicit_cache[check_key] = explicit_field_check(check_key)
+            if not (is_explicit or tuple(path) in accepted_paths):
+                continue
+            value_token = stripped[:-1] if stripped[-1] == "," else stripped
+            if (
+                is_ascii_int(value_token, allow_negative=True)
+                and (int_value := int(value_token)) != 0
+                and vh_contains(int_value)
+            ):
+                append((1 + offset, str(int_value)))
     return results
+
+
+def _collect_depth1_line_hashes_bytes(
+    canonical: bytes,
+    accepted_paths: AbstractSet[tuple[str, ...]],
+    valid_hashes: AbstractSet[int],
+    payload: object,
+    is_dict_of_dicts: bool,
+) -> list[tuple[int, str]] | None:
+    if not all(
+        len(p) == 1 and _SIMPLE_ASCII_KEY_RE.match(p[0]) is not None for p in accepted_paths
+    ):
+        return None
+    if not is_dict_of_dicts and not (
+        isinstance(payload, list) and all(type(item) is dict for item in payload)
+    ):
+        return None
+    find = canonical.find
+    clen = len(canonical)
+    results: list[tuple[int, str]] = []
+    append = results.append
+    count_nl = canonical.count
+    last_pos = 0
+    cur_line = 1
+    keys_alt = (
+        next(iter(accepted_paths))[0].encode("ascii")
+        if len(accepted_paths) == 1
+        else b"(?:" + b"|".join(sorted(p[0].encode("ascii") for p in accepted_paths)) + b")"
+    )
+    pat = re.compile(b'\n    "' + keys_alt + b'": (-?[1-9][0-9]*|\\[)(?=,|\n)')
+    for match in pat.finditer(canonical):
+        pos = match.start()
+        cur_line += count_nl(b"\n", last_pos, pos) + 1
+        last_pos = pos + 1
+        val_b = match.group(1)
+        if val_b != b"[":
+            iv = int(val_b)
+            if iv in valid_hashes:
+                append((cur_line, val_b.decode("ascii")))
+        else:
+            sub_line = cur_line
+            scan_pos = match.end() + 1
+            while scan_pos < clen:
+                snl = find(b"\n", scan_pos)
+                send = clen if snl == -1 else snl
+                sline = canonical[scan_pos:send]
+                sub_line += 1
+                if sline in (b"    ]", b"    ],"):
+                    break
+                if not sline.startswith(b"      "):
+                    return None
+                item_b = sline[6:]
+                if not item_b:
+                    return None
+                ib0 = item_b[0]
+                if ib0 in (91, 123):
+                    return None
+                if 48 <= ib0 <= 57 or ib0 == 45:
+                    tok = item_b[:-1] if item_b[-1] == 44 else item_b
+                    digits = tok[1:] if ib0 == 45 else tok
+                    if digits and digits.isdigit():
+                        iv = int(tok)
+                        if iv != 0 and iv in valid_hashes:
+                            append((sub_line, str(iv)))
+                scan_pos = send + 1
+    return results
+
+
+def collect_line_hashes_from_canonical_bytes(
+    canonical: bytes,
+    *,
+    accepted_paths: AbstractSet[tuple[str, ...]],
+    valid_hashes: AbstractSet[int],
+    payload: object,
+    is_dict_of_dicts: bool = False,
+    explicit_paths_included: bool = False,
+) -> tuple[list[tuple[int, str]], int]:
+    if not canonical:
+        return [], 0
+    if accepted_paths and valid_hashes and (explicit_paths_included or b"Hash" not in canonical):
+        fast_hashes = _collect_depth1_line_hashes_bytes(
+            canonical, accepted_paths, valid_hashes, payload, is_dict_of_dicts
+        )
+        if fast_hashes is not None:
+            line_count = canonical.count(b"\n") + (0 if canonical.endswith(b"\n") else 1)
+            return fast_hashes, line_count
+    lines = canonical.decode("utf-8").splitlines()
+    return (
+        collect_line_hashes(
+            lines,
+            accepted_paths=accepted_paths,
+            valid_hashes=valid_hashes,
+            is_dict_of_dicts=is_dict_of_dicts,
+        ),
+        len(lines),
+    )
 
 
 def find_top_level_record_spans(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from compression import zstd
 from pathlib import Path
@@ -12,8 +13,25 @@ zstd_decompress = zstd.decompress
 encode_msgpack = _MSGPACK_ENCODER.encode
 
 
+class _ZstdLocal(threading.local):
+    compressors: dict[int, zstd.ZstdCompressor]
+
+    def __init__(self) -> None:
+        self.compressors = {}
+
+
+_zstd_local = _ZstdLocal()
+
+
+def _zstd_compressor(level: int) -> zstd.ZstdCompressor:
+    compressors = _zstd_local.compressors
+    if (compressor := compressors.get(level)) is None:
+        compressor = compressors[level] = zstd.ZstdCompressor(level=level)
+    return compressor
+
+
 def zstd_compress(raw: bytes, *, level: int = 9) -> bytes:
-    return zstd.compress(raw, level=level)
+    return _zstd_compressor(level).compress(raw, zstd.ZstdCompressor.FLUSH_FRAME)
 
 
 def decode_msgpack[T](raw: bytes, target_type: type[T]) -> T:
@@ -21,7 +39,9 @@ def decode_msgpack[T](raw: bytes, target_type: type[T]) -> T:
 
 
 def encode_zstd_msgpack(obj: object, *, level: int = 9) -> bytes:
-    return zstd.compress(_MSGPACK_ENCODER.encode(obj), level=level)
+    return _zstd_compressor(level).compress(
+        _MSGPACK_ENCODER.encode(obj), zstd.ZstdCompressor.FLUSH_FRAME
+    )
 
 
 def decode_zstd_msgpack[T](raw: bytes, target_type: type[T]) -> T:

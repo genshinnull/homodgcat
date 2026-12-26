@@ -278,6 +278,17 @@ class TestSourcesAndConfig:
             exp10 = [f"payload-{i}".encode() for i in range(10)]
             with GitRepoSession(repo) as ses:
                 assert ses.read_blobs(oids, chunk_size=3) == exp10
+                dup_oids = [oids[0], oids[2], oids[0], oids[1], oids[2]]
+                assert ses.read_blobs(dup_oids, chunk_size=2) == [
+                    exp10[0],
+                    exp10[2],
+                    exp10[0],
+                    exp10[1],
+                    exp10[2],
+                ]
+            sizes = rdr.blob_sizes("TextMap")
+            assert sizes["TextMap/large_blob.bin"] == len(large)
+            assert sizes["TextMap/file_00.txt"] == len(b"payload-0")
             sib = rdr.with_tree_paths(DIALOGUE_TREE_PATHS)
             assert sib.list_files() == ("BinOutput/Talk/Quest/1.json",)
             assert sib.read_bytes("BinOutput/Talk/Quest/1.json") == b'{"talkId": 1}'

@@ -125,15 +125,23 @@ def _is_u32_hash_column(
 ) -> bool:
     if not (count := len(values)) or hits <= 0:
         return False
-    quadrant_mask = ge_100m = ge_sign = 0
-    min_val = _U32_MAX
+    if count == 1:
+        val = next(iter(values))
+        return is_single_row and total == 1 and _SINGLE_ROW_FLOOR <= val <= _U32_MAX
+    quadrant_mask = ge_100m = ge_sign = lt_100m = 0
+    max_lt_100m = count // 2
     for val in values:
         if val <= 0 or val > _U32_MAX:
             return False
         quadrant_mask |= 1 << (val >> 30)
-        ge_100m += val >= _HASH_FLOOR_100M
-        ge_sign += val >= _U32_SIGN_BIT
-        min_val = min(min_val, val)
+        if val >= _HASH_FLOOR_100M:
+            ge_100m += 1
+            if val >= _U32_SIGN_BIT:
+                ge_sign += 1
+        else:
+            lt_100m += 1
+            if lt_100m > max_lt_100m:
+                return False
     frac_100m, quadrant_count = ge_100m / count, quadrant_mask.bit_count()
     if hits >= 2 and frac_100m >= 0.5 and _is_binomial_significant(hits, count, background_prob):
         return True
@@ -146,9 +154,7 @@ def _is_u32_hash_column(
         )
     ):
         return True
-    if count == 2 and quadrant_count == 2 and ge_sign >= 1 and ge_100m == 2:
-        return True
-    return is_single_row and total == 1 and count == 1 and min_val >= _SINGLE_ROW_FLOOR
+    return count == 2 and quadrant_count == 2 and ge_sign >= 1 and ge_100m == 2
 
 
 class _ColumnNode(msgspec.Struct, gc=False):
@@ -156,6 +162,8 @@ class _ColumnNode(msgspec.Struct, gc=False):
     is_explicit: bool
     total: int = 0
     hits: int = 0
+    has_invalid: bool = False
+    has_ge_100m: bool = False
     distinct: set[int] = msgspec.field(default_factory=set)
     children: dict[str, _ColumnNode] = msgspec.field(default_factory=dict)
 
@@ -172,50 +180,124 @@ def scan_excel_object_refs_detailed(
     explicit_hits: set[int] = set()
     explicit_cache: dict[str, bool] = {}
     root = _ColumnNode(path=(), is_explicit=False)
+    explicit_add = explicit_hits.add
+    explicit_check = excel_localize.is_explicit_hash_field
+    node_cls = _ColumnNode
+    _type, _int, _list, _dict = type, int, list, dict
+    u32_max = _U32_MAX
+    hash_floor = _HASH_FLOOR_100M
 
     def _get_child(parent: _ColumnNode, key: str) -> _ColumnNode:
-        if (child := parent.children.get(key)) is not None:
+        children = parent.children
+        if (child := children.get(key)) is not None:
             return child
         if (is_explicit := explicit_cache.get(key)) is None:
-            is_explicit = explicit_cache[key] = excel_localize.is_explicit_hash_field(key)
-        child = parent.children[key] = _ColumnNode(
-            path=(*parent.path, key), is_explicit=is_explicit
-        )
+            is_explicit = explicit_cache[key] = explicit_check(key)
+        child = children[key] = node_cls(path=(*parent.path, key), is_explicit=is_explicit)
         return child
-
-    def _record_value(node: _ColumnNode, val: int) -> None:
-        if node.is_explicit:
-            if val in valid_text_hashes:
-                explicit_hits.add(val)
-                node.hits = 1
-        else:
-            node.total += 1
-            if val in valid_text_hashes:
-                node.hits += 1
-                node.distinct.add(val)
 
     def _walk(obj: object, node: _ColumnNode) -> None:
         if isinstance(obj, list):
             for item in obj:
-                if type(item) is int:
+                it = _type(item)
+                if it is _int and isinstance(item, int):
                     if item != 0:
-                        _record_value(node, item)
-                elif isinstance(item, (dict, list)) and item:
+                        if node.is_explicit:
+                            if item in valid_text_hashes:
+                                explicit_add(item)
+                                node.hits = 1
+                        else:
+                            node.total += 1
+                            if item < 0 or item > u32_max:
+                                node.has_invalid = True
+                            elif item >= hash_floor:
+                                node.has_ge_100m = True
+                            if item in valid_text_hashes:
+                                node.hits += 1
+                                node.distinct.add(item)
+                elif (it is _dict or it is _list) and item:
                     _walk(item, node)
         elif isinstance(obj, dict):
+            children = node.children
+            children_get = children.get
             for key, val in obj.items():
-                if type(val) is int:
+                vt = _type(val)
+                if vt is _int and isinstance(val, int):
                     if val != 0:
-                        _record_value(_get_child(node, key), val)
-                elif isinstance(val, (list, dict)) and val:
+                        if (child := children_get(key)) is None:
+                            if (is_explicit := explicit_cache.get(key)) is None:
+                                is_explicit = explicit_cache[key] = explicit_check(key)
+                            child = children[key] = node_cls(
+                                path=(*node.path, key), is_explicit=is_explicit
+                            )
+                        if child.is_explicit:
+                            if val in valid_text_hashes:
+                                explicit_add(val)
+                                child.hits = 1
+                        else:
+                            child.total += 1
+                            if val < 0 or val > u32_max:
+                                child.has_invalid = True
+                            elif val >= hash_floor:
+                                child.has_ge_100m = True
+                            if val in valid_text_hashes:
+                                child.hits += 1
+                                child.distinct.add(val)
+                elif (vt is _list or vt is _dict) and val:
                     _walk(val, _get_child(node, key))
 
     is_dod = _is_dict_of_dicts(payload)
     is_single_row = isinstance(payload, (list, dict)) and (
         len(payload) == 1 or (isinstance(payload, dict) and not is_dod)
     )
-    for record in cast("dict[str, object]", payload).values() if is_dod else (payload,):
-        _walk(record, root)
+    root_children = root.children
+    root_get = root_children.get
+    if isinstance(payload, list):
+        for item in payload:
+            it = _type(item)
+            if it is _dict and isinstance(item, dict):
+                for key, val in item.items():
+                    vt = _type(val)
+                    if vt is _int and isinstance(val, int):
+                        if val != 0:
+                            if (child := root_get(key)) is None:
+                                if (is_explicit := explicit_cache.get(key)) is None:
+                                    is_explicit = explicit_cache[key] = explicit_check(key)
+                                child = root_children[key] = node_cls(
+                                    path=(key,), is_explicit=is_explicit
+                                )
+                            if child.is_explicit:
+                                if val in valid_text_hashes:
+                                    explicit_add(val)
+                                    child.hits = 1
+                            else:
+                                child.total += 1
+                                if val < 0 or val > u32_max:
+                                    child.has_invalid = True
+                                elif val >= hash_floor:
+                                    child.has_ge_100m = True
+                                if val in valid_text_hashes:
+                                    child.hits += 1
+                                    child.distinct.add(val)
+                    elif (vt is _list or vt is _dict) and val:
+                        _walk(val, _get_child(root, key))
+            elif it is _int and isinstance(item, int):
+                if item != 0:
+                    root.total += 1
+                    if item < 0 or item > u32_max:
+                        root.has_invalid = True
+                    elif item >= hash_floor:
+                        root.has_ge_100m = True
+                    if item in valid_text_hashes:
+                        root.hits += 1
+                        root.distinct.add(item)
+            elif it is _list and item:
+                _walk(item, root)
+    elif isinstance(payload, dict):
+        for record in payload.values() if is_dod else (payload,):
+            _walk(record, root)
+    else:
+        _walk(payload, root)
 
     matched, accepted = set(explicit_hits), set[tuple[str, ...]]()
     unresolved: dict[tuple[str, ...], _ColumnNode] = {}
@@ -234,7 +316,7 @@ def scan_excel_object_refs_detailed(
             ):
                 matched.update(current.distinct)
                 accepted.add(current.path)
-            else:
+            elif not current.has_invalid and current.has_ge_100m:
                 unresolved[current.path] = current
     if unresolved:
         background_prob = max(len(valid_text_hashes), _MIN_BACKGROUND_SIZE) / _U32_SPACE
@@ -263,6 +345,7 @@ class ExcelSnapshotFileData(msgspec.Struct, frozen=True, kw_only=True):
     hash_paths: list[tuple[str, ...]]
     record_count: int = 0
     blob_oid: str = ""
+    raw_byte_size: int = 0
 
 
 def _count_top_level_records(payload: object, *, is_dict_of_dicts: bool) -> int:
@@ -309,6 +392,16 @@ def list_eligible_excel_files(reader: FileReader) -> list[tuple[str, str]]:
     ]
 
 
+def list_eligible_excel_files_with_sizes(reader: FileReader) -> list[tuple[str, str, int]]:
+    eligible = list_eligible_excel_files(reader)
+    if not eligible:
+        return []
+    if isinstance(reader, GitSnapshotReader):
+        sizes = reader.blob_sizes("ExcelBinOutput")
+        return [(path, filename, sizes.get(path, 1)) for path, filename in eligible]
+    return [(path, filename, 1) for path, filename in eligible]
+
+
 def extract_excel_snapshot_data(
     reader: FileReader,
     textmap_keys: Iterable[str],
@@ -341,13 +434,14 @@ def extract_excel_snapshot_data(
             if not matched:
                 continue
             canonical = excel_localize.format_canonical_excel_json(payload)
-            lines = canonical.decode("utf-8").splitlines()
             is_dod = _is_dict_of_dicts(payload)
-            line_hashes = excel_localize.collect_line_hashes(
-                lines,
+            line_hashes, line_count = excel_localize.collect_line_hashes_from_canonical_bytes(
+                canonical,
                 accepted_paths=hash_paths,
                 valid_hashes=hashes,
+                payload=payload,
                 is_dict_of_dicts=is_dod,
+                explicit_paths_included=True,
             )
             ref_positions = excel_localize.summarize_line_hashes(line_hashes)
             for text_key in matched:
@@ -355,7 +449,7 @@ def extract_excel_snapshot_data(
             out[filename] = ExcelSnapshotFileData(
                 filename=filename,
                 ref_positions=ref_positions,
-                line_count=len(lines),
+                line_count=line_count,
                 byte_size=len(canonical),
                 raw_sha256=excel_localize.sha256_hex(raw),
                 content_zstd=excel_localize.compress_excel_bytes(canonical),
@@ -363,6 +457,7 @@ def extract_excel_snapshot_data(
                 hash_paths=sorted(hash_paths),
                 record_count=_count_top_level_records(payload, is_dict_of_dicts=is_dod),
                 blob_oid=(git_reader.blob_oid(path) or "") if git_reader is not None else "",
+                raw_byte_size=len(raw),
             )
     return out
 
@@ -422,20 +517,70 @@ def merge_excel_snapshot_data(
                         line_hashes_zstd=entry.line_hashes_zstd,
                     )
                 )
-        for text_key in sorted(rel_positions.keys() | beta_positions.keys()):
-            rel_pos, beta_pos = rel_positions.get(text_key), beta_positions.get(text_key)
-            ref_rows.append(
-                bundle_models.ExcelRefRow(
-                    text_key=text_key,
-                    filename=filename,
-                    in_rel=rel_pos is not None,
-                    in_beta=beta_pos is not None,
-                    first_line_rel=rel_pos[0] if rel_pos else 0,
-                    match_count_rel=rel_pos[1] if rel_pos else 0,
-                    first_line_beta=beta_pos[0] if beta_pos else 0,
-                    match_count_beta=beta_pos[1] if beta_pos else 0,
+        ref_cls = bundle_models.ExcelRefRow
+        append_ref = ref_rows.append
+        if not beta_positions:
+            for text_key in sorted(rel_positions):
+                rel_pos = rel_positions[text_key]
+                append_ref(
+                    ref_cls(
+                        text_key=text_key,
+                        filename=filename,
+                        in_rel=True,
+                        in_beta=False,
+                        first_line_rel=rel_pos[0],
+                        match_count_rel=rel_pos[1],
+                        first_line_beta=0,
+                        match_count_beta=0,
+                    )
                 )
-            )
+        elif not rel_positions:
+            for text_key in sorted(beta_positions):
+                beta_pos = beta_positions[text_key]
+                append_ref(
+                    ref_cls(
+                        text_key=text_key,
+                        filename=filename,
+                        in_rel=False,
+                        in_beta=True,
+                        first_line_rel=0,
+                        match_count_rel=0,
+                        first_line_beta=beta_pos[0],
+                        match_count_beta=beta_pos[1],
+                    )
+                )
+        elif rel_positions.keys() == beta_positions.keys():
+            for text_key in sorted(rel_positions):
+                rel_pos = rel_positions[text_key]
+                beta_pos = beta_positions[text_key]
+                append_ref(
+                    ref_cls(
+                        text_key=text_key,
+                        filename=filename,
+                        in_rel=True,
+                        in_beta=True,
+                        first_line_rel=rel_pos[0],
+                        match_count_rel=rel_pos[1],
+                        first_line_beta=beta_pos[0],
+                        match_count_beta=beta_pos[1],
+                    )
+                )
+        else:
+            rel_get, beta_get = rel_positions.get, beta_positions.get
+            for text_key in sorted(rel_positions.keys() | beta_positions.keys()):
+                rel_pos, beta_pos = rel_get(text_key), beta_get(text_key)
+                append_ref(
+                    ref_cls(
+                        text_key=text_key,
+                        filename=filename,
+                        in_rel=rel_pos is not None,
+                        in_beta=beta_pos is not None,
+                        first_line_rel=rel_pos[0] if rel_pos else 0,
+                        match_count_rel=rel_pos[1] if rel_pos else 0,
+                        first_line_beta=beta_pos[0] if beta_pos else 0,
+                        match_count_beta=beta_pos[1] if beta_pos else 0,
+                    )
+                )
     return file_rows, ref_rows, content_rows
 
 
@@ -1366,7 +1511,9 @@ def build_excel_channel_diffs(
                 else None
             )
         if same_oid or (
-            old_raw is not None and excel_localize.sha256_hex(old_raw) == new_snap.raw_sha256
+            old_raw is not None
+            and (new_snap.raw_byte_size == 0 or len(old_raw) == new_snap.raw_byte_size)
+            and excel_localize.sha256_hex(old_raw) == new_snap.raw_sha256
         ):
             changed_filters: list[tuple[core_types.Locale, set[str] | None]] = []
             line_hashes: list[tuple[int, str]] | None = None

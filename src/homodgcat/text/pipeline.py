@@ -4,7 +4,13 @@ import contextlib
 import gc
 import tempfile
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait,
+)
 from dataclasses import dataclass
 from pathlib import Path
 from typing import override
@@ -27,7 +33,7 @@ from homodgcat.text import excel as text_excel
 from homodgcat.text import extractors as text_extractors
 from homodgcat.text import metadata as text_metadata
 from homodgcat.text.changelog import build_changelogs
-from homodgcat.text.models import TextPipelineResult
+from homodgcat.text.models import TextBootDataLike, TextPipelineResult
 from homodgcat.text.normalize import normalize_raw_textmap
 
 _MAX_CHUNKS_PER_LOCALE = 6
@@ -45,6 +51,24 @@ class _SnapshotTask:
     locale: Locale
 
 
+@dataclass(frozen=True, slots=True)
+class _ChunkDiffDumpSpec:
+    base_code: int
+    base_out_path: str
+    base_vh_out_path: str
+    rel_old_code: int | None
+    rel_delta_out_path: str | None
+    beta_new_code: int | None
+    beta_delta_out_path: str | None
+
+
+class _LocaleDiffDeltaDump(msgspec.Struct):
+    changed_keys: list[str]
+    old_overrides: dict[str, str]
+    new_overrides: dict[str, str]
+    old_valid_hashes: list[int]
+
+
 class _DiffDeltaContext(msgspec.Struct):
     channel: Channel
     old_spec: sources_timeline.SnapshotReaderSpec
@@ -53,6 +77,19 @@ class _DiffDeltaContext(msgspec.Struct):
     new_overrides: dict[Locale, dict[str, str]]
     old_valid_hashes: list[int]
     changed_keys: dict[Locale, list[str]]
+
+
+_diff_base_cache: dict[tuple[str, str], dict[Locale, dict[str, str]]] = {}
+_diff_ctx_cache: dict[
+    str,
+    tuple[
+        _DiffDeltaContext,
+        set[int],
+        dict[Locale, set[str]],
+        dict[Locale, Mapping[str, str]],
+        dict[Locale, Mapping[str, str]],
+    ],
+] = {}
 
 
 class _ListDocTextMapping(Mapping[int, str]):
@@ -105,8 +142,8 @@ class _DeltaTextMap(Mapping[str, str]):
 
 type _ChunkItem = tuple[int, Version, int, _SnapshotTask]
 type _StreamEntry = tuple[int, Version, int, SnapshotReader, SnapshotReader | None, bool, bool]
-type _BootResult = tuple[dict[str, str], dict[str, str], list[tuple[str, str]], bool]
-type _ChunkResult = tuple[str, list[bundle_models.VersionRow]]
+type _BootResult = tuple[dict[str, str], dict[str, str], list[tuple[str, str, int]], bool]
+type _ChunkResult = tuple[str, list[bundle_models.VersionRow], bool, bool, bool]
 type _LocaleDelta = tuple[set[str], dict[str, str], dict[str, str]]
 type _DiffExtra = tuple[set[int], dict[Locale, set[str]], list[str]] | None
 type _SerialDiff = tuple[Channel, SnapshotReader, int, int, _ExcelSnapshotMap, _DiffExtra]
@@ -187,7 +224,7 @@ def _partition_weighted[T](
     chunk_count = max(1, min(requested_chunks, total))
     if chunk_count <= 1:
         return [list(items)] if total else []
-    weights = [1.0 + 6.0 * ((idx / (total - 1)) ** 3.5) for idx in range(total)]
+    weights = [1.0 + 5.0 * ((idx / (total - 1)) ** 3.0) for idx in range(total)]
     partitions: list[list[T]] = []
     start, remaining = 0, sum(weights)
     for chunk_idx in range(chunk_count):
@@ -219,9 +256,50 @@ def _partition_weighted[T](
 
 def _submit_order(count: int) -> list[int]:
     if count <= 2:
-        return list(range(count))
-    mid = count // 2
-    return [mid, 0, *(idx for idx in range(count - 1, 0, -1) if idx != mid)]
+        return list(reversed(range(count)))
+    if count == 3:
+        return [2, 0, 1]
+    return [count - 1, count - 2, 0, *(idx for idx in range(count - 3, 0, -1))]
+
+
+def _lpt_shards[T](items: Sequence[tuple[T, int]], shard_count: int) -> list[list[T]]:
+    count = max(1, min(shard_count, len(items)))
+    if count <= 1:
+        return [[item for item, _ in items]] if items else []
+    ordered = sorted(enumerate(items), key=lambda pair: (-pair[1][1], pair[0]))
+    buckets: list[list[T]] = [[] for _ in range(count)]
+    loads = [0] * count
+    for _, (item, weight) in ordered:
+        lightest = min(range(count), key=loads.__getitem__)
+        buckets[lightest].append(item)
+        loads[lightest] += max(1, weight)
+    return [
+        bucket
+        for _, bucket in sorted(zip(loads, buckets, strict=True), key=lambda pair: -pair[0])
+        if bucket
+    ]
+
+
+def _dump_diff_delta(
+    base: dict[str, str],
+    other: dict[str, str],
+    *,
+    other_is_old: bool,
+    out_path: str,
+) -> None:
+    base_get = base.get
+    overrides = {key: val for key, val in other.items() if base_get(key) != val}
+    overrides.update(dict.fromkeys(base.keys() - other.keys(), ""))
+    old_vh = list(text_excel.build_valid_hash_ints(other.keys())) if other_is_old else []
+    dump_msgpack(
+        out_path,
+        _LocaleDiffDeltaDump(
+            changed_keys=list(overrides),
+            old_overrides=overrides if other_is_old else {},
+            new_overrides={} if other_is_old else overrides,
+            old_valid_hashes=old_vh,
+        ),
+    )
 
 
 def _derive_valid_hashes(
@@ -312,14 +390,19 @@ def _stream_into_aggregator(
     manual_textmap: Mapping[str, str],
     substitutions: SubstitutionTable,
     capture_codes: set[int],
-) -> text_aggregator.TextAggregator:
+    diff_dump: _ChunkDiffDumpSpec | None = None,
+) -> tuple[text_aggregator.TextAggregator, bool, bool, bool]:
     aggregator = text_aggregator.TextAggregator(
         capture_version_codes=capture_codes, locales=(locale,)
     )
     readable_official_cache: dict[str, str] = {}
     readable_supp_cache: dict[str, str] = {}
     subtitle_cache: dict[str, str] = {}
-    prev_textmap_cache: text_aggregator.SourceDeltaCache | None = None
+    textmap_delta_state = text_extractors.TextMapDeltaState()
+    base_texts: dict[str, str] | None = None
+    rel_old_texts: dict[str, str] | None = None
+    beta_new_texts: dict[str, str] | None = None
+    base_dumped = rel_delta_dumped = beta_delta_dumped = False
 
     def _normalize_batch(
         raw_map: Mapping[str, str],
@@ -342,8 +425,11 @@ def _stream_into_aggregator(
         include_subtitle,
     ) in entries:
         version_label = version.label
-        raw_textmap = text_extractors.extract_textmap(
-            primary_reader, locale, version_label=version_label
+        is_delta, removed_keys, changed_or_full = text_extractors.extract_textmap_delta(
+            primary_reader,
+            locale,
+            version_label=version_label,
+            state=textmap_delta_state,
         )
         raw_readable: dict[str, str] = {}
         if readable_reader is not None:
@@ -365,19 +451,63 @@ def _stream_into_aggregator(
             if include_subtitle
             else {}
         )
-        prev_textmap_cache = aggregator.add_locale_snapshot_with_raw_textmap(
+        aggregator.add_locale_snapshot_with_textmap_delta(
             version=version,
             seq_idx=seq_idx,
             bit_idx=bit_idx,
             locale=locale,
-            raw_textmap=raw_textmap,
-            prev_textmap_cache=prev_textmap_cache,
+            is_delta=is_delta,
+            removed_textmap_keys=removed_keys,
+            changed_or_full_textmap=changed_or_full,
             normalize_textmap=_normalize_batch,
             raw_readable=raw_readable,
             raw_subtitle=raw_subtitle,
         )
-        del raw_textmap, raw_readable, raw_subtitle
-    return aggregator
+        del removed_keys, changed_or_full, raw_readable, raw_subtitle
+        if diff_dump is not None:
+            code = version.code
+            if diff_dump.rel_old_code is not None and code == diff_dump.rel_old_code:
+                rel_old_texts = aggregator.active_textmap_texts(locale)
+            if code == diff_dump.base_code:
+                base_texts = aggregator.active_textmap_texts(locale)
+                dump_msgpack(diff_dump.base_out_path, base_texts)
+                dump_msgpack(
+                    diff_dump.base_vh_out_path,
+                    list(text_excel.build_valid_hash_ints(base_texts.keys())),
+                )
+                base_dumped = True
+            if diff_dump.beta_new_code is not None and code == diff_dump.beta_new_code:
+                beta_new_texts = aggregator.active_textmap_texts(locale)
+            if (
+                base_texts is not None
+                and rel_old_texts is not None
+                and not rel_delta_dumped
+                and diff_dump.rel_delta_out_path is not None
+            ):
+                _dump_diff_delta(
+                    base_texts,
+                    rel_old_texts,
+                    other_is_old=True,
+                    out_path=diff_dump.rel_delta_out_path,
+                )
+                rel_delta_dumped = True
+                rel_old_texts = None
+            if (
+                base_texts is not None
+                and beta_new_texts is not None
+                and not beta_delta_dumped
+                and diff_dump.beta_delta_out_path is not None
+            ):
+                _dump_diff_delta(
+                    base_texts,
+                    beta_new_texts,
+                    other_is_old=False,
+                    out_path=diff_dump.beta_delta_out_path,
+                )
+                beta_delta_dumped = True
+                beta_new_texts = None
+    del base_texts, rel_old_texts, beta_new_texts
+    return aggregator, base_dumped, rel_delta_dumped, beta_delta_dumped
 
 
 def _run_boot_task(
@@ -397,7 +527,9 @@ def _run_boot_task(
         if has_hashes := bool(valid_hashes := text_excel.build_valid_hash_ints(raw_textmap.keys())):
             dump_msgpack(valid_hashes_out, list(valid_hashes))
         title_keys = text_metadata.collect_readable_title_hash_keys(reader, field_mapping)
-        excel_files = text_excel.list_eligible_excel_files(reader) if want_excel_files else []
+        excel_files = (
+            text_excel.list_eligible_excel_files_with_sizes(reader) if want_excel_files else []
+        )
         return (
             manual_map,
             {key: raw_textmap[key] for key in title_keys if key in raw_textmap},
@@ -412,6 +544,7 @@ def _run_chunk_worker(
     manual_textmap: Mapping[str, str],
     substitutions: SubstitutionTable,
     out_path: str,
+    diff_dump: _ChunkDiffDumpSpec | None = None,
 ) -> _ChunkResult:
     with sources_timeline.git_sessions() as sessions, _suspend_gc():
 
@@ -435,14 +568,14 @@ def _run_chunk_worker(
                     task.include_subtitle,
                 )
 
-        aggregator = _stream_into_aggregator(
-            _iter_entries(), locale, manual_textmap, substitutions, set()
+        aggregator, base_dumped, rel_delta_dumped, beta_delta_dumped = _stream_into_aggregator(
+            _iter_entries(), locale, manual_textmap, substitutions, set(), diff_dump=diff_dump
         )
         versions, chunk = aggregator.version_presence(), aggregator.export_chunk(locale)
         del aggregator
         dump_msgpack(out_path, chunk)
         del chunk
-        return out_path, versions
+        return out_path, versions, base_dumped, rel_delta_dumped, beta_delta_dumped
 
 
 def _run_merge_worker(paths: list[str], locale: Locale, out_path: str) -> str:
@@ -479,42 +612,70 @@ def _run_excel_snapshot_task(
 def _run_excel_first_seen_task(
     items: list[tuple[int, sources_timeline.SnapshotReaderSpec]], out_path: str
 ) -> str:
-    with sources_timeline.git_sessions() as sessions:
-        snapshots = [
-            (version_code, sources_timeline.open_reader_from_spec(spec, sessions))
-            for version_code, spec in items
-        ]
-        return dump_msgpack(out_path, text_excel.collect_excel_first_seen_codes(snapshots))
+    if len(items) <= 1:
+        with sources_timeline.git_sessions() as sessions:
+            snapshots = [
+                (version_code, sources_timeline.open_reader_from_spec(spec, sessions))
+                for version_code, spec in items
+            ]
+            return dump_msgpack(out_path, text_excel.collect_excel_first_seen_codes(snapshots))
+
+    def _list_snapshot_excel(spec: sources_timeline.SnapshotReaderSpec) -> Sequence[str]:
+        return sources_timeline.open_reader_from_spec(spec, {}).list_files("ExcelBinOutput")
+
+    first_seen: dict[str, int] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+        results = list(pool.map(_list_snapshot_excel, (spec for _, spec in items)))
+    for (version_code, _), paths in zip(items, results, strict=True):
+        for path in paths:
+            if (filename := text_excel.eligible_excel_name(path)) is not None:
+                first_seen.setdefault(filename, version_code)
+    return dump_msgpack(out_path, first_seen)
 
 
 def _run_excel_diff_task(ctx_path: str, snap_path: str, subset: list[str], out_path: str) -> str:
     with sources_timeline.git_sessions() as sessions, _suspend_gc():
-        ctx = load_msgpack(ctx_path, _DiffDeltaContext)
-        base_textmaps: dict[Locale, dict[str, str]] = {
-            "CHS": load_msgpack(ctx.base_paths[0], dict[str, str]),
-            "EN": load_msgpack(ctx.base_paths[1], dict[str, str]),
-        }
-        snap = load_msgpack(snap_path, dict[str, text_excel.ExcelSnapshotFileData])
+        if (cached_ctx := _diff_ctx_cache.get(ctx_path)) is None:
+            ctx = load_msgpack(ctx_path, _DiffDeltaContext)
+            cached_base = _diff_base_cache.get(ctx.base_paths)
+            if cached_base is None:
+                base_textmaps: dict[Locale, dict[str, str]] = {
+                    "CHS": load_msgpack(ctx.base_paths[0], dict[str, str]),
+                    "EN": load_msgpack(ctx.base_paths[1], dict[str, str]),
+                }
+                _diff_base_cache.clear()
+                _diff_base_cache[ctx.base_paths] = base_textmaps
+            else:
+                base_textmaps = cached_base
+
+            def _apply_overrides(
+                overrides: Mapping[Locale, dict[str, str]],
+            ) -> dict[Locale, Mapping[str, str]]:
+                return {
+                    loc: _DeltaTextMap(base_textmaps[loc], delta)
+                    if (delta := overrides[loc])
+                    else base_textmaps[loc]
+                    for loc in LOCALES
+                }
+
+            old_vh = set(ctx.old_valid_hashes)
+            changed_keys = {loc: set(keys) for loc, keys in ctx.changed_keys.items()}
+            old_textmaps = _apply_overrides(ctx.old_overrides)
+            new_textmaps = _apply_overrides(ctx.new_overrides)
+            cached_ctx = (ctx, old_vh, changed_keys, old_textmaps, new_textmaps)
+            _diff_ctx_cache.clear()
+            _diff_ctx_cache[ctx_path] = cached_ctx
+        ctx, old_vh, changed_keys, old_textmaps, new_textmaps = cached_ctx
+        snap = load_msgpack(snap_path, dict[str, text_excel.ExcelSnapshotFileData], unlink=True)
         old_reader = sources_timeline.open_reader_from_spec(ctx.old_spec, sessions)
-
-        def _apply_overrides(
-            overrides: Mapping[Locale, dict[str, str]],
-        ) -> dict[Locale, Mapping[str, str]]:
-            return {
-                loc: _DeltaTextMap(base_textmaps[loc], delta)
-                if (delta := overrides[loc])
-                else base_textmaps[loc]
-                for loc in LOCALES
-            }
-
         rows = text_excel.build_excel_channel_diffs(
             channel=ctx.channel,
             old_reader=old_reader,
-            old_textmaps=_apply_overrides(ctx.old_overrides),
-            new_textmaps=_apply_overrides(ctx.new_overrides),
+            old_textmaps=old_textmaps,
+            new_textmaps=new_textmaps,
             new_snapshot_data=snap,
-            old_valid_text_hashes=set(ctx.old_valid_hashes),
-            changed_textmap_keys={loc: set(keys) for loc, keys in ctx.changed_keys.items()},
+            old_valid_text_hashes=old_vh,
+            changed_textmap_keys=changed_keys,
             filenames_subset=subset,
         )
         return dump_msgpack(out_path, rows)
@@ -592,6 +753,8 @@ def _run_parallel(
     diff_futures: dict[Channel, list[Future[str]]],
     all_futures: list[_AnyFuture],
     serial_specs: list[_SerialDiff],
+    preloaded_boot: Mapping[Channel, TextBootDataLike] | None = None,
+    warm_pool: bool = False,
 ) -> _StageOutput:
     snapshots, latest_rel, latest_beta = (
         timeline.snapshots,
@@ -628,21 +791,41 @@ def _run_parallel(
     )
     assert rel_boot_spec is not None and rel_excel_spec is not None
 
+    rel_preboot = preloaded_boot.get("REL") if preloaded_boot is not None else None
+    beta_preboot = (
+        preloaded_boot.get("BETA")
+        if preloaded_boot is not None and latest_beta and beta_map
+        else None
+    )
     rel_en_vh_path = str(tmp_dir / "vh_re.mp")
     beta_chs_vh_path = str(tmp_dir / "vh_bc.mp")
     beta_en_vh_path = str(tmp_dir / "vh_be.mp")
-    rel_en_future = executor.submit(
-        _run_boot_task,
-        rel_boot_spec,
-        "EN",
-        latest_rel.version.label,
-        rel_map,
-        rel_en_vh_path,
-        False,
-    )
-    all_futures.append(rel_en_future)
+    str_meta: dict[Future[str], str] = {}
+    first_seen_items = [
+        (snap.version.code, spec)
+        for snap in snapshots
+        if (spec := sources_timeline.reader_to_spec(snap.primary_reader, _EXCEL_PATHS)) is not None
+    ]
+    if first_seen_items:
+        fs_fut = executor.submit(
+            _run_excel_first_seen_task, first_seen_items, str(tmp_dir / "ex_fs.mp")
+        )
+        str_meta[fs_fut] = "EX_FS"
+        all_futures.append(fs_fut)
+    rel_en_future: Future[_BootResult] | None = None
+    if rel_preboot is None:
+        rel_en_future = executor.submit(
+            _run_boot_task,
+            rel_boot_spec,
+            "EN",
+            latest_rel.version.label,
+            rel_map,
+            rel_en_vh_path,
+            False,
+        )
+        all_futures.append(rel_en_future)
     beta_chs_future = beta_en_future = None
-    if latest_beta and beta_map and beta_boot_spec:
+    if latest_beta and beta_map and beta_boot_spec and beta_preboot is None:
         beta_chs_future = executor.submit(
             _run_boot_task,
             beta_boot_spec,
@@ -662,32 +845,65 @@ def _run_parallel(
             False,
         )
         all_futures.extend((beta_chs_future, beta_en_future))
-    all_futures.extend(
-        executor.submit(_noop_warmup) for _ in range(max(0, workers - len(all_futures)))
-    )
+    if not warm_pool and (rel_en_future is not None or beta_chs_future is not None):
+        all_futures.extend(
+            executor.submit(_noop_warmup) for _ in range(max(0, workers - len(all_futures)))
+        )
 
     rel_reader = sources_timeline.narrow_reader(latest_rel.primary_reader, _BOOT_PATHS)
-    rel_raw_chs = text_extractors.extract_textmap(
-        rel_reader, "CHS", version_label=latest_rel.version.label
-    )
-    rel_manual_chs = text_metadata.extract_manual_textmap_for_snapshot(
-        rel_reader, rel_map, {"CHS": rel_raw_chs}
-    )["CHS"]
-    rel_valid_hashes = text_excel.build_valid_hash_ints(rel_raw_chs.keys())
-    rel_eligible = text_excel.list_eligible_excel_files(rel_reader)
-    rel_manual_en, rel_title_en, _, rel_en_has_hashes = rel_en_future.result()
-    rel_manual: dict[Locale, dict[str, str]] = {"CHS": rel_manual_chs, "EN": rel_manual_en}
-    rel_title_textmaps: dict[Locale, dict[str, str]] = {"CHS": rel_raw_chs, "EN": rel_title_en}
+    rel_eligible = text_excel.list_eligible_excel_files_with_sizes(rel_reader)
+    rel_en_has_hashes = False
+    rel_raw_chs: dict[str, str] | None = None
+    rel_manual: dict[Locale, dict[str, str]]
+    rel_title_textmaps: dict[Locale, Mapping[str, str]]
+    if rel_preboot is not None:
+        rel_manual = {loc: dict(rel_preboot.manual_textmap.get(loc, {})) for loc in LOCALES}
+        rel_title_textmaps = {loc: rel_preboot.title_textmaps.get(loc, {}) for loc in LOCALES}
+        rel_valid_hashes: set[int] = set(rel_preboot.valid_hash_ints)
+    else:
+        assert rel_en_future is not None
+        rel_raw_chs = text_extractors.extract_textmap(
+            rel_reader, "CHS", version_label=latest_rel.version.label
+        )
+        rel_manual_chs = text_metadata.extract_manual_textmap_for_snapshot(
+            rel_reader, rel_map, {"CHS": rel_raw_chs}
+        )["CHS"]
+        rel_valid_hashes = text_excel.build_valid_hash_ints(rel_raw_chs.keys())
+        rel_manual_en, rel_title_en, _, rel_en_has_hashes = rel_en_future.result()
+        rel_manual = {"CHS": rel_manual_chs, "EN": rel_manual_en}
+        rel_title_textmaps = {"CHS": rel_raw_chs, "EN": rel_title_en}
     beta_manual: dict[Locale, dict[str, str]] | None = None
-    beta_title_textmaps: dict[Locale, dict[str, str]] | None = None
-    beta_eligible: list[tuple[str, str]] = []
+    beta_title_textmaps: dict[Locale, Mapping[str, str]] | None = None
+    beta_eligible: list[tuple[str, str, int]] = []
     beta_chs_has_hashes = beta_en_has_hashes = beta_has_hashes = False
-    if beta_chs_future and beta_en_future:
+    if beta_preboot is not None and latest_beta:
+        beta_manual = {loc: dict(beta_preboot.manual_textmap.get(loc, {})) for loc in LOCALES}
+        beta_title_textmaps = {loc: beta_preboot.title_textmaps.get(loc, {}) for loc in LOCALES}
+        beta_eligible = text_excel.list_eligible_excel_files_with_sizes(
+            sources_timeline.narrow_reader(latest_beta.primary_reader, _EXCEL_PATHS)
+        )
+    elif beta_chs_future and beta_en_future:
         beta_man_chs, beta_title_chs, beta_eligible, beta_chs_has_hashes = beta_chs_future.result()
         beta_man_en, beta_title_en, _, beta_en_has_hashes = beta_en_future.result()
         beta_manual = {"CHS": beta_man_chs, "EN": beta_man_en}
         beta_title_textmaps = {"CHS": beta_title_chs, "EN": beta_title_en}
     merged_manual = text_metadata.merge_manual_textmaps(rel_manual, beta_manual)
+
+    base_chs_path, base_en_path = str(tmp_dir / "base_chs.mp"), str(tmp_dir / "base_en.mp")
+    base_paths_by_loc: dict[Locale, str] = {"CHS": base_chs_path, "EN": base_en_path}
+    base_vh_paths: dict[Locale, str] = {
+        "CHS": str(tmp_dir / "base_vh_chs.mp"),
+        "EN": str(tmp_dir / "base_vh_en.mp"),
+    }
+    delta_paths: dict[tuple[Channel, Locale], str] = {
+        ("REL", "CHS"): str(tmp_dir / "delta_REL_chs.mp"),
+        ("REL", "EN"): str(tmp_dir / "delta_REL_en.mp"),
+        ("BETA", "CHS"): str(tmp_dir / "delta_BETA_chs.mp"),
+        ("BETA", "EN"): str(tmp_dir / "delta_BETA_en.mp"),
+    }
+    latest_rel_code = latest_rel.version.code
+    previous_rel_code = timeline.previous_rel.version.code if timeline.previous_rel else None
+    latest_beta_code = latest_beta.version.code if latest_beta else None
 
     chunk_meta: dict[Future[_ChunkResult], tuple[Locale, int]] = {}
     chs_chunks, en_chunks = chunks_by_locale["CHS"], chunks_by_locale["EN"]
@@ -697,8 +913,41 @@ def _run_parallel(
             if pos < len(order):
                 idx = order[pos]
                 out_path = str(tmp_dir / f"{loc}_{idx}.mp")
+                diff_dump: _ChunkDiffDumpSpec | None = None
+                if latest_rel.has_textmap:
+                    chunk_codes = {ver.code for _, ver, _, _ in chunks[idx]}
+                    if latest_rel_code in chunk_codes:
+                        rel_old = (
+                            previous_rel_code
+                            if (previous_rel_code is not None and previous_rel_code in chunk_codes)
+                            else None
+                        )
+                        beta_new = (
+                            latest_beta_code
+                            if (latest_beta_code is not None and latest_beta_code in chunk_codes)
+                            else None
+                        )
+                        diff_dump = _ChunkDiffDumpSpec(
+                            base_code=latest_rel_code,
+                            base_out_path=base_paths_by_loc[loc],
+                            base_vh_out_path=base_vh_paths[loc],
+                            rel_old_code=rel_old,
+                            rel_delta_out_path=(
+                                delta_paths[("REL", loc)] if rel_old is not None else None
+                            ),
+                            beta_new_code=beta_new,
+                            beta_delta_out_path=(
+                                delta_paths[("BETA", loc)] if beta_new is not None else None
+                            ),
+                        )
                 fut = executor.submit(
-                    _run_chunk_worker, chunks[idx], loc, merged_manual[loc], substitutions, out_path
+                    _run_chunk_worker,
+                    chunks[idx],
+                    loc,
+                    merged_manual[loc],
+                    substitutions,
+                    out_path,
+                    diff_dump,
                 )
                 chunk_meta[fut] = (loc, idx)
                 all_futures.append(fut)
@@ -709,7 +958,12 @@ def _run_parallel(
     if rel_has_hashes := bool(rel_valid_hashes):
         dump_msgpack(rel_vh_path, list(rel_valid_hashes))
     del rel_valid_hashes
-    if beta_chs_future and beta_en_future:
+    if beta_preboot is not None:
+        beta_vh_list = list(beta_preboot.valid_hash_ints)
+        if beta_has_hashes := bool(beta_vh_list):
+            dump_msgpack(beta_vh_path, beta_vh_list)
+        del beta_vh_list
+    elif beta_chs_future and beta_en_future:
         beta_valid_hashes = {
             hash_int
             for has_flag, path in (
@@ -723,35 +977,28 @@ def _run_parallel(
             dump_msgpack(beta_vh_path, list(beta_valid_hashes))
         del beta_valid_hashes
 
-    str_meta: dict[Future[str], str] = {}
-    excel_shards = min(2, max(1, workers // 4))
+    excel_shards = min(4, max(2, workers // 2))
+    diff_shards = min(3, max(1, workers // 2))
     rel_excel: _ExcelSnapshotMap = {}
     beta_excel: _ExcelSnapshotMap | None = {} if latest_beta else None
     excel_first_seen: dict[str, int] = {}
-    first_seen_items = [
-        (snap.version.code, spec)
-        for snap in snapshots
-        if (spec := sources_timeline.reader_to_spec(snap.primary_reader, _EXCEL_PATHS)) is not None
-    ]
-    if first_seen_items:
-        fs_fut = executor.submit(
-            _run_excel_first_seen_task, first_seen_items, str(tmp_dir / "ex_fs.mp")
-        )
-        str_meta[fs_fut] = "EX_FS"
-        all_futures.append(fs_fut)
-    for tag, spec, has_vh, vh_path, eligible in (
-        ("REL_EX", rel_excel_spec, rel_has_hashes, rel_vh_path, rel_eligible),
-        ("BETA_EX", beta_excel_spec, beta_has_hashes, beta_vh_path, beta_eligible),
+    excel_remaining: dict[Channel, int] = {"REL": 0, "BETA": 0}
+    for channel, tag, spec, has_vh, vh_path, eligible in (
+        ("REL", "REL_EX", rel_excel_spec, rel_has_hashes, rel_vh_path, rel_eligible),
+        ("BETA", "BETA_EX", beta_excel_spec, beta_has_hashes, beta_vh_path, beta_eligible),
     ):
         if spec and has_vh and eligible:
-            shard_count = min(excel_shards, len(eligible))
-            for shard_idx in range(shard_count):
+            shards = _lpt_shards(
+                [((path, filename), size) for path, filename, size in eligible], excel_shards
+            )
+            excel_remaining[channel] = len(shards)
+            for shard_idx, subset in enumerate(shards):
                 out_path = str(tmp_dir / f"{tag}_{shard_idx}.mp")
                 fut = executor.submit(
                     _run_excel_snapshot_task,
                     spec,
                     vh_path,
-                    eligible[shard_idx::shard_count],
+                    subset,
                     out_path,
                 )
                 str_meta[fut] = tag
@@ -784,6 +1031,68 @@ def _run_parallel(
     del beta_title_textmaps
     readable_titles = text_metadata.merge_readable_titles(rel_titles, beta_titles)
 
+    def _submit_diff_channel(
+        channel: Channel,
+        old_reader: SnapshotReader,
+        old_code: int,
+        new_code: int,
+        snap_data: _ExcelSnapshotMap,
+        old_vh: set[int],
+        changed_keys: dict[Locale, set[str]],
+        old_overrides: dict[Locale, dict[str, str]],
+        new_overrides: dict[Locale, dict[str, str]],
+    ) -> None:
+        candidates = text_excel.plan_excel_channel_diff_filenames(
+            old_reader=old_reader,
+            new_snapshot_data=snap_data,
+            changed_textmap_keys=changed_keys,
+        )
+        if not candidates:
+            return
+        old_spec = sources_timeline.reader_to_spec(old_reader, _EXCEL_PATHS)
+        if old_spec is not None and len(candidates) >= 8:
+            changed_lists = {loc: list(keys) for loc, keys in changed_keys.items()}
+            ctx = _DiffDeltaContext(
+                channel=channel,
+                old_spec=old_spec,
+                base_paths=(base_chs_path, base_en_path),
+                old_overrides=old_overrides,
+                new_overrides=new_overrides,
+                old_valid_hashes=list(old_vh),
+                changed_keys=changed_lists,
+            )
+            ctx_path = dump_msgpack(tmp_dir / f"ctx_{channel}.mp", ctx)
+            union_changed = changed_keys["CHS"] | changed_keys["EN"]
+            shards = _lpt_shards(
+                [(name, snap_data[name].byte_size) for name in candidates], diff_shards
+            )
+            for shard_idx, subset in enumerate(shards):
+                snap_file = tmp_dir / f"snap_{channel}_{shard_idx}.mp"
+                snap_path = dump_msgpack(
+                    snap_file,
+                    {name: _strip_refs(snap_data[name], union_changed) for name in subset},
+                )
+                diff_fut = executor.submit(
+                    _run_excel_diff_task,
+                    ctx_path,
+                    snap_path,
+                    subset,
+                    str(tmp_dir / f"out_{channel}_{shard_idx}.mp"),
+                )
+                diff_futures[channel].append(diff_fut)
+                all_futures.append(diff_fut)
+        else:
+            serial_specs.append(
+                (
+                    channel,
+                    old_reader,
+                    old_code,
+                    new_code,
+                    snap_data,
+                    (old_vh, changed_keys, candidates),
+                )
+            )
+
     with _suspend_gc():
         chs_agg = text_aggregator.TextAggregator(
             capture_version_codes=capture_codes, locales=("CHS",)
@@ -806,7 +1115,58 @@ def _run_parallel(
         sub_done: dict[int, str] = {}
         en_final_future: Future[str] | None = None
         en_final_path: str | None = None
+        base_ready: set[Locale] = set()
+        delta_ready: dict[Channel, set[Locale]] = {"REL": set(), "BETA": set()}
+        launched_diffs: set[Channel] = set()
+        base_vh_early: set[int] | None = None
         pending: set[Future[_ChunkResult] | Future[str]] = {*chunk_meta, *str_meta}
+
+        def _try_launch_early_diffs() -> None:
+            nonlocal base_vh_early
+            if len(base_ready) < 2:
+                return
+            for channel, old_snap, old_code, new_code, snap_data in (
+                ("REL", timeline.previous_rel, previous_rel_code, latest_rel_code, rel_excel),
+                ("BETA", latest_rel, latest_rel_code, latest_beta_code, beta_excel),
+            ):
+                if (
+                    channel in launched_diffs
+                    or excel_remaining[channel] > 0
+                    or len(delta_ready[channel]) < 2
+                    or old_snap is None
+                    or old_code is None
+                    or new_code is None
+                    or snap_data is None
+                ):
+                    continue
+                if base_vh_early is None:
+                    base_vh_early = set(
+                        load_msgpack(base_vh_paths["CHS"], list[int], unlink=True)
+                    ) | set(load_msgpack(base_vh_paths["EN"], list[int], unlink=True))
+                delta_chs = load_msgpack(
+                    delta_paths[(channel, "CHS")], _LocaleDiffDeltaDump, unlink=True
+                )
+                delta_en = load_msgpack(
+                    delta_paths[(channel, "EN")], _LocaleDiffDeltaDump, unlink=True
+                )
+                old_vh = (
+                    base_vh_early
+                    if channel == "BETA"
+                    else (set(delta_chs.old_valid_hashes) | set(delta_en.old_valid_hashes))
+                )
+                old_reader = sources_timeline.narrow_reader(old_snap.primary_reader, _EXCEL_PATHS)
+                _submit_diff_channel(
+                    channel,
+                    old_reader,
+                    old_code,
+                    new_code,
+                    snap_data,
+                    old_vh,
+                    {"CHS": set(delta_chs.changed_keys), "EN": set(delta_en.changed_keys)},
+                    {"CHS": delta_chs.old_overrides, "EN": delta_en.old_overrides},
+                    {"CHS": delta_chs.new_overrides, "EN": delta_en.new_overrides},
+                )
+                launched_diffs.add(channel)
 
         def _drain_chs() -> None:
             nonlocal chs_next
@@ -831,7 +1191,13 @@ def _run_parallel(
                 pending.discard(fut)
                 if fut in chunk_meta:
                     loc, idx = chunk_meta[fut]
-                    out_path, chunk_versions = fut.result()
+                    out_path, chunk_versions, base_dumped, rel_dumped, beta_dumped = fut.result()
+                    if base_dumped:
+                        base_ready.add(loc)
+                    if rel_dumped:
+                        delta_ready["REL"].add(loc)
+                    if beta_dumped:
+                        delta_ready["BETA"].add(loc)
                     if loc == "CHS":
                         chs_ready[idx] = out_path
                     else:
@@ -839,12 +1205,14 @@ def _run_parallel(
                 else:
                     tag, out_path = str_meta[fut], fut.result()
                     if tag == "REL_EX":
+                        excel_remaining["REL"] -= 1
                         rel_excel.update(
                             load_msgpack(
                                 out_path, dict[str, text_excel.ExcelSnapshotFileData], unlink=True
                             )
                         )
                     elif tag == "BETA_EX":
+                        excel_remaining["BETA"] -= 1
                         assert beta_excel is not None
                         beta_excel.update(
                             load_msgpack(
@@ -886,8 +1254,11 @@ def _run_parallel(
                         _run_merge_worker, final_inputs, "EN", str(tmp_dir / "en_all.mp")
                     )
                     all_futures.append(en_final_future)
+            if en_final_future is not None or en_final_path is not None or len(pending) < workers:
+                _try_launch_early_diffs()
             if chs_next in chs_ready and not waiting_for_final:
                 _drain_chs()
+        _try_launch_early_diffs()
         while chs_next in chs_ready:
             _drain_chs()
 
@@ -896,128 +1267,98 @@ def _run_parallel(
         chs_distinct_count = chs_agg.distinct_count
         chs_data = chs_agg.finalize(merged_versions=merged_versions, doc_id_offset=0)
         texts = ["", *(dt.text for dt in chs_data.distinct_texts)]
+        diff_specs = _diff_specs_for(timeline, chs_data, rel_excel, beta_excel)
+        unlaunched_specs = [spec for spec in diff_specs if spec[0] not in launched_diffs]
         chs_captured, base_code = chs_data.captured_snapshots, chs_data.latest_rel_code
-        base_chs_path, base_en_path = str(tmp_dir / "base_chs.mp"), str(tmp_dir / "base_en.mp")
         chs_base_vh: set[int] = set()
         chs_deltas: dict[Channel, _LocaleDelta] = {}
-        if base_code is not None and base_code in chs_captured:
+        if unlaunched_specs and base_code is not None and base_code in chs_captured:
             chs_base_docs = chs_captured[base_code].get(("CHS", "TextMap"), {})
-            dump_msgpack(
-                base_chs_path, {key: texts[doc_id] for key, doc_id in chs_base_docs.items()}
-            )
+            if "CHS" not in base_ready:
+                dump_msgpack(
+                    base_chs_path, {key: texts[doc_id] for key, doc_id in chs_base_docs.items()}
+                )
             chs_base_vh = text_excel.build_valid_hash_ints(chs_base_docs.keys())
-            for channel, old_code, new_code in (
-                ("REL", chs_data.previous_rel_code, chs_data.latest_rel_code),
-                ("BETA", chs_data.latest_rel_code, chs_data.latest_beta_code),
-            ):
-                if old_code is not None and new_code is not None:
-                    old_docs = (
-                        chs_base_docs
-                        if old_code == base_code
-                        else chs_captured.get(old_code, {}).get(("CHS", "TextMap"), {})
-                    )
-                    new_docs = (
-                        chs_base_docs
-                        if new_code == base_code
-                        else chs_captured.get(new_code, {}).get(("CHS", "TextMap"), {})
-                    )
-                    chs_deltas[channel] = _locale_deltas(chs_base_docs, old_docs, new_docs, texts)
+            for channel, _, old_code, new_code, _ in unlaunched_specs:
+                old_docs = (
+                    chs_base_docs
+                    if old_code == base_code
+                    else chs_captured.get(old_code, {}).get(("CHS", "TextMap"), {})
+                )
+                new_docs = (
+                    chs_base_docs
+                    if new_code == base_code
+                    else chs_captured.get(new_code, {}).get(("CHS", "TextMap"), {})
+                )
+                chs_deltas[channel] = _locale_deltas(chs_base_docs, old_docs, new_docs, texts)
 
         if en_final_future is not None:
             en_final_path = en_final_future.result()
         assert en_final_path is not None
         en_merged = load_msgpack(en_final_path, text_aggregator.ChunkAggregationData, unlink=True)
         texts.extend(en_merged.distinct_texts)
-        en_textmaps = text_aggregator.extract_chunk_textmaps(
-            en_merged, merged_versions, capture_codes, chs_distinct_count
-        )
-        diff_shards = min(4, max(1, workers // 2))
+        en_textmaps: dict[int, dict[str, int]] | None = None
+        if unlaunched_specs:
+            en_textmaps = text_aggregator.extract_chunk_textmaps(
+                en_merged, merged_versions, capture_codes, chs_distinct_count
+            )
 
-        def _locale_docs(ver_code: int) -> dict[Locale, dict[str, int]]:
-            return {
-                "CHS": chs_captured.get(ver_code, {}).get(("CHS", "TextMap"), {}),
-                "EN": en_textmaps.get(ver_code, {}),
-            }
+            def _locale_docs(ver_code: int) -> dict[Locale, dict[str, int]]:
+                assert en_textmaps is not None
+                return {
+                    "CHS": chs_captured.get(ver_code, {}).get(("CHS", "TextMap"), {}),
+                    "EN": en_textmaps.get(ver_code, {}),
+                }
 
-        base_docs = _locale_docs(base_code) if base_code is not None else None
-        diff_specs = _diff_specs_for(timeline, chs_data, rel_excel, beta_excel)
-        base_valid_hashes: set[int] | None = None
-        if base_docs is not None and diff_specs:
-            base_valid_hashes = set(chs_base_vh)
-            if en_only := base_docs["EN"].keys() - base_docs["CHS"].keys():
-                base_valid_hashes.update(text_excel.build_valid_hash_ints(en_only))
-            if not Path(base_chs_path).exists():
-                dump_msgpack(
-                    base_chs_path, {key: texts[doc_id] for key, doc_id in base_docs["CHS"].items()}
+            base_docs = _locale_docs(base_code) if base_code is not None else None
+            base_valid_hashes: set[int] | None = None
+            if base_docs is not None:
+                base_valid_hashes = set(chs_base_vh)
+                if en_only := base_docs["EN"].keys() - base_docs["CHS"].keys():
+                    base_valid_hashes.update(text_excel.build_valid_hash_ints(en_only))
+                if "CHS" not in base_ready and not Path(base_chs_path).exists():
+                    dump_msgpack(
+                        base_chs_path,
+                        {key: texts[doc_id] for key, doc_id in base_docs["CHS"].items()},
+                    )
+                if "EN" not in base_ready:
+                    dump_msgpack(
+                        base_en_path,
+                        {key: texts[doc_id] for key, doc_id in base_docs["EN"].items()},
+                    )
+            for channel, old_src_reader, old_code, new_code, snap_data in unlaunched_specs:
+                old_reader = sources_timeline.narrow_reader(old_src_reader, _EXCEL_PATHS)
+                if base_docs is None or base_valid_hashes is None:
+                    serial_specs.append((channel, old_reader, old_code, new_code, snap_data, None))
+                    continue
+                old_docs = base_docs if old_code == base_code else _locale_docs(old_code)
+                new_docs = base_docs if new_code == base_code else _locale_docs(new_code)
+                chs_delta = (
+                    chs_deltas[channel]
+                    if channel in chs_deltas
+                    else _locale_deltas(base_docs["CHS"], old_docs["CHS"], new_docs["CHS"], texts)
                 )
-            dump_msgpack(
-                base_en_path, {key: texts[doc_id] for key, doc_id in base_docs["EN"].items()}
-            )
-        for channel, old_src_reader, old_code, new_code, snap_data in diff_specs:
-            old_reader = sources_timeline.narrow_reader(old_src_reader, _EXCEL_PATHS)
-            if base_docs is None or base_valid_hashes is None:
-                serial_specs.append((channel, old_reader, old_code, new_code, snap_data, None))
-                continue
-            old_docs = base_docs if old_code == base_code else _locale_docs(old_code)
-            new_docs = base_docs if new_code == base_code else _locale_docs(new_code)
-            chs_delta = (
-                chs_deltas[channel]
-                if channel in chs_deltas
-                else _locale_deltas(base_docs["CHS"], old_docs["CHS"], new_docs["CHS"], texts)
-            )
-            en_delta = _locale_deltas(base_docs["EN"], old_docs["EN"], new_docs["EN"], texts)
-            changed_keys: dict[Locale, set[str]] = {"CHS": chs_delta[0], "EN": en_delta[0]}
-            old_overrides: dict[Locale, dict[str, str]] = {"CHS": chs_delta[1], "EN": en_delta[1]}
-            new_overrides: dict[Locale, dict[str, str]] = {"CHS": chs_delta[2], "EN": en_delta[2]}
-            candidates = text_excel.plan_excel_channel_diff_filenames(
-                old_reader=old_reader,
-                new_snapshot_data=snap_data,
-                changed_textmap_keys=changed_keys,
-            )
-            if not candidates:
-                continue
-            old_vh = _derive_valid_hashes(base_valid_hashes, old_overrides, old_docs)
-            old_spec = sources_timeline.reader_to_spec(old_reader, _EXCEL_PATHS)
-            if old_spec is not None and len(candidates) >= 8:
-                changed_lists = {loc: list(keys) for loc, keys in changed_keys.items()}
-                ctx = _DiffDeltaContext(
-                    channel=channel,
-                    old_spec=old_spec,
-                    base_paths=(base_chs_path, base_en_path),
-                    old_overrides=old_overrides,
-                    new_overrides=new_overrides,
-                    old_valid_hashes=list(old_vh),
-                    changed_keys=changed_lists,
-                )
-                ctx_path = dump_msgpack(tmp_dir / f"ctx_{channel}.mp", ctx)
-                union_changed = changed_keys["CHS"] | changed_keys["EN"]
-                shard_count = min(diff_shards, len(candidates))
-                for shard_idx in range(shard_count):
-                    subset = candidates[shard_idx::shard_count]
-                    snap_file = tmp_dir / f"snap_{channel}_{shard_idx}.mp"
-                    snap_path = dump_msgpack(
-                        snap_file,
-                        {name: _strip_refs(snap_data[name], union_changed) for name in subset},
-                    )
-                    diff_fut = executor.submit(
-                        _run_excel_diff_task,
-                        ctx_path,
-                        snap_path,
-                        subset,
-                        str(tmp_dir / f"out_{channel}_{shard_idx}.mp"),
-                    )
-                    diff_futures[channel].append(diff_fut)
-                    all_futures.append(diff_fut)
-            else:
-                serial_specs.append(
-                    (
-                        channel,
-                        old_reader,
-                        old_code,
-                        new_code,
-                        snap_data,
-                        (old_vh, changed_keys, candidates),
-                    )
+                en_delta = _locale_deltas(base_docs["EN"], old_docs["EN"], new_docs["EN"], texts)
+                changed_keys: dict[Locale, set[str]] = {"CHS": chs_delta[0], "EN": en_delta[0]}
+                old_overrides: dict[Locale, dict[str, str]] = {
+                    "CHS": chs_delta[1],
+                    "EN": en_delta[1],
+                }
+                new_overrides: dict[Locale, dict[str, str]] = {
+                    "CHS": chs_delta[2],
+                    "EN": en_delta[2],
+                }
+                old_vh = _derive_valid_hashes(base_valid_hashes, old_overrides, old_docs)
+                _submit_diff_channel(
+                    channel,
+                    old_reader,
+                    old_code,
+                    new_code,
+                    snap_data,
+                    old_vh,
+                    changed_keys,
+                    old_overrides,
+                    new_overrides,
                 )
         en_data = text_aggregator.finalize_from_chunk(
             en_merged,
@@ -1036,26 +1377,38 @@ def _run_serial(
     substitutions: SubstitutionTable,
     capture_codes: set[int],
     serial_specs: list[_SerialDiff],
+    preloaded_boot: Mapping[Channel, TextBootDataLike] | None = None,
 ) -> _StageOutput:
     latest_rel, latest_beta = timeline.latest_rel, timeline.latest_beta
     boot: dict[
         Channel,
-        tuple[SnapshotReader, schema_models.FieldMapping, dict[Locale, dict[str, str]]],
+        tuple[SnapshotReader, schema_models.FieldMapping, Mapping[Locale, Mapping[str, str]]],
     ] = {}
     manual_by_channel: dict[Channel, dict[Locale, dict[str, str]]] = {}
+    valid_hashes_by_channel: dict[Channel, set[int]] = {}
     for channel, snapshot, mapping in zip(
         CHANNELS, (latest_rel, latest_beta), field_mappings, strict=True
     ):
         if snapshot and mapping:
             reader, version_label = snapshot.primary_reader, snapshot.version.label
-            raw_textmaps = {
-                loc: text_extractors.extract_textmap(reader, loc, version_label=version_label)
-                for loc in LOCALES
-            }
-            boot[channel] = (reader, mapping, raw_textmaps)
-            manual_by_channel[channel] = text_metadata.extract_manual_textmap_for_snapshot(
-                reader, mapping, raw_textmaps
-            )
+            if preloaded_boot is not None and (pre := preloaded_boot.get(channel)) is not None:
+                boot[channel] = (reader, mapping, pre.title_textmaps)
+                manual_by_channel[channel] = {
+                    loc: dict(pre.manual_textmap.get(loc, {})) for loc in LOCALES
+                }
+                valid_hashes_by_channel[channel] = set(pre.valid_hash_ints)
+            else:
+                raw_textmaps = {
+                    loc: text_extractors.extract_textmap(reader, loc, version_label=version_label)
+                    for loc in LOCALES
+                }
+                boot[channel] = (reader, mapping, raw_textmaps)
+                manual_by_channel[channel] = text_metadata.extract_manual_textmap_for_snapshot(
+                    reader, mapping, raw_textmaps
+                )
+                valid_hashes_by_channel[channel] = text_excel.build_valid_hash_ints(
+                    raw_textmaps["CHS"].keys() | raw_textmaps["EN"].keys()
+                )
     merged_manual = text_metadata.merge_manual_textmaps(
         manual_by_channel["REL"], manual_by_channel.get("BETA")
     )
@@ -1068,12 +1421,6 @@ def _run_serial(
             substitutions=substitutions,
         )
         for channel, (reader, mapping, raw_textmaps) in boot.items()
-    }
-    valid_hashes_by_channel = {
-        channel: text_excel.build_valid_hash_ints(
-            raw_textmaps["CHS"].keys() | raw_textmaps["EN"].keys()
-        )
-        for channel, (_, _, raw_textmaps) in boot.items()
     }
     readable_titles = text_metadata.merge_readable_titles(
         titles_by_channel["REL"], titles_by_channel.get("BETA")
@@ -1105,13 +1452,19 @@ def _run_serial(
         for idx, snap in enumerate(timeline.snapshots)
     ]
     chs_agg, en_agg = (
-        _stream_into_aggregator(entries, loc, merged_manual[loc], substitutions, capture_codes)
+        _stream_into_aggregator(entries, loc, merged_manual[loc], substitutions, set())[0]
         for loc in LOCALES
     )
     merged_versions = _merge_versions(chs_agg.version_presence(), en_agg.version_presence())
-    chs_data = chs_agg.finalize(merged_versions=merged_versions, doc_id_offset=0)
+    chs_data = chs_agg.finalize(
+        merged_versions=merged_versions,
+        doc_id_offset=0,
+        capture_version_codes=capture_codes,
+    )
     en_data = en_agg.finalize(
-        merged_versions=merged_versions, doc_id_offset=len(chs_data.distinct_texts)
+        merged_versions=merged_versions,
+        doc_id_offset=len(chs_data.distinct_texts),
+        capture_version_codes=capture_codes,
     )
     texts = [
         "",
@@ -1133,6 +1486,8 @@ def run_text_pipeline(
     | Mapping[int, schema_models.FieldMapping]
     | Mapping[str, schema_models.FieldMapping],
     max_workers: int | None = None,
+    preloaded_boot: Mapping[Channel, TextBootDataLike] | None = None,
+    executor: ProcessPoolExecutor | None = None,
 ) -> TextPipelineResult:
     latest_rel, latest_beta, snapshots = (
         timeline.latest_rel,
@@ -1206,7 +1561,11 @@ def run_text_pipeline(
                         )
                     )
                 )
-                executor = stack.enter_context(spawn_executor(workers))
+                pool = (
+                    executor
+                    if executor is not None
+                    else stack.enter_context(spawn_executor(workers))
+                )
                 (
                     chs_data,
                     en_data,
@@ -1216,7 +1575,7 @@ def run_text_pipeline(
                     readable_titles,
                     texts,
                 ) = _run_parallel(
-                    executor,
+                    pool,
                     tmp_dir,
                     workers,
                     timeline,
@@ -1228,6 +1587,8 @@ def run_text_pipeline(
                     diff_futures,
                     all_futures,
                     serial_specs,
+                    preloaded_boot=preloaded_boot,
+                    warm_pool=executor is not None,
                 )
             else:
                 (
@@ -1239,7 +1600,12 @@ def run_text_pipeline(
                     readable_titles,
                     texts,
                 ) = _run_serial(
-                    timeline, (rel_map, beta_map), substitutions, capture_codes, serial_specs
+                    timeline,
+                    (rel_map, beta_map),
+                    substitutions,
+                    capture_codes,
+                    serial_specs,
+                    preloaded_boot=preloaded_boot,
                 )
 
             with _suspend_gc():
@@ -1309,10 +1675,16 @@ def run_text_pipeline(
                 fut.cancel()
             raise
 
-    latest_rel_code, previous_rel_code = chs_data.latest_rel_code, chs_data.previous_rel_code
+    latest_rel_code, previous_rel_code, latest_beta_code = (
+        chs_data.latest_rel_code,
+        chs_data.previous_rel_code,
+        chs_data.latest_beta_code,
+    )
+    eff_rel_tm_code = chs_data.effective_latest_rel.get("TextMap")
+    eff_beta_tm_code = chs_data.effective_latest_beta.get("TextMap")
     latest_rel_doc_ids = (
-        {loc: captured[latest_rel_code].get((loc, "TextMap"), {}) for loc in LOCALES}
-        if latest_rel_code is not None and latest_rel_code in captured
+        {loc: captured[eff_rel_tm_code].get((loc, "TextMap"), {}) for loc in LOCALES}
+        if eff_rel_tm_code is not None and eff_rel_tm_code in captured
         else None
     )
     previous_rel_doc_ids = (
@@ -1320,13 +1692,27 @@ def run_text_pipeline(
         if previous_rel_code is not None and previous_rel_code in captured
         else None
     )
-    latest_rel_subtitle_doc_ids: dict[Locale, dict[str, int]] | None = None
-    if latest_rel_code is not None:
-        sub_doc_ids: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
-        for rec in text_records:
-            if rec.text_source == "Subtitle" and rec.in_latest_rel:
-                sub_doc_ids[rec.locale][rec.text_key] = rec.doc_id
-        latest_rel_subtitle_doc_ids = sub_doc_ids
+    latest_beta_doc_ids = (
+        {loc: captured[eff_beta_tm_code].get((loc, "TextMap"), {}) for loc in LOCALES}
+        if eff_beta_tm_code is not None and eff_beta_tm_code in captured
+        else None
+    )
+    latest_rel_subtitle_doc_ids: dict[Locale, dict[str, int]] | None = (
+        {
+            "CHS": chs_data.latest_rel_subtitles.get("CHS", {}),
+            "EN": en_data.latest_rel_subtitles.get("EN", {}),
+        }
+        if latest_rel_code is not None
+        else None
+    )
+    latest_beta_subtitle_doc_ids: dict[Locale, dict[str, int]] | None = (
+        {
+            "CHS": chs_data.latest_beta_subtitles.get("CHS", {}),
+            "EN": en_data.latest_beta_subtitles.get("EN", {}),
+        }
+        if latest_beta_code is not None
+        else None
+    )
     return TextPipelineResult(
         versions=chs_data.versions,
         distinct_texts=distinct_texts,
@@ -1339,11 +1725,13 @@ def run_text_pipeline(
         changelog_entries=changelog_entries,
         latest_rel_code=latest_rel_code,
         previous_rel_code=previous_rel_code,
-        latest_beta_code=chs_data.latest_beta_code,
+        latest_beta_code=latest_beta_code,
         previous_beta_base_code=chs_data.previous_beta_base_code,
         effective_latest_rel=chs_data.effective_latest_rel,
         effective_latest_beta=chs_data.effective_latest_beta,
         latest_rel_textmap_doc_ids=latest_rel_doc_ids,
         latest_rel_subtitle_doc_ids=latest_rel_subtitle_doc_ids,
         previous_rel_textmap_doc_ids=previous_rel_doc_ids,
+        latest_beta_textmap_doc_ids=latest_beta_doc_ids,
+        latest_beta_subtitle_doc_ids=latest_beta_subtitle_doc_ids,
     )
