@@ -9,6 +9,7 @@ from pathlib import Path
 from homodgcat.bundle import models as bm
 from homodgcat.config import models as cm
 from homodgcat.core.codec import decode_msgpack, encode_msgpack
+from homodgcat.core.logging import spawn_executor
 from homodgcat.core.types import CHANNELS, Channel, Locale
 from homodgcat.core.version import parse_version
 from homodgcat.dialogue import assembler as asm
@@ -1880,3 +1881,116 @@ def test_redacted_talks_dedup_exact_subset_and_interaction_ordering() -> None:
         if line.redacted_talk_id == q_rtalks[0].redacted_talk_id
     ]
     assert sup_lines == [970101, 970102, 970121]
+
+
+def test_shared_executor_preloaded_boot_and_in_place_patch_parity(tmp_path: Path) -> None:
+    rel_repo = tmp_path / "rel"
+    beta_repo = tmp_path / "beta"
+    rel_71 = fx.build_snapshot_files("7.1", include_dialogue=True)
+    rel_72 = fx.build_snapshot_files("7.2", include_dialogue=True)
+    beta_7250 = _make_beta_snapshot_files(redacted_q9001=True)
+    rel_shas = fx.make_git_repo(rel_repo, [("REL 7.1", rel_71), ("REL 7.2", rel_72)])
+    beta_shas = fx.make_git_repo(beta_repo, [("BETA 7.2.50", beta_7250)])
+    subs = fx.default_substitutions()
+    rel_cfg = cm.ResolvedSourceConfig(
+        id="rel-current",
+        kind="git",
+        channel="REL",
+        path=rel_repo,
+        commits={parse_version("7.1"): rel_shas[0], parse_version("7.2"): rel_shas[1]},
+    )
+    beta_cfg = cm.ResolvedSourceConfig(
+        id="beta-primary",
+        kind="git",
+        channel="BETA",
+        path=beta_repo,
+        commits={parse_version("7.2.50"): beta_shas[0]},
+    )
+    doc_ids_by_channel: dict[Channel, dict[Locale, dict[str, int]]] = {
+        "REL": _doc_id_maps_from_files(rel_72),
+        "BETA": _doc_id_maps_from_files(beta_7250),
+    }
+    prev_rel_doc_ids = _doc_id_maps_from_files(rel_71)
+    with build_timeline((rel_cfg, beta_cfg)) as tl_both:
+        subset = tuple(s for s in (tl_both.latest_rel, tl_both.latest_beta) if s is not None)
+        boot = schema_resolver.resolve_core_active_schemas_with_boot(
+            tl_both, out_dir=tmp_path / "boot", config=_LOW_CFG, snapshots=subset
+        )
+        specs = dp.resolve_dialogue_channel_specs(tl_both)
+        default_dir = tmp_path / "schemas_default"
+        shared_dir = tmp_path / "schemas_shared"
+        default_resolved = schema_resolver.resolve_active_schemas(
+            tl_both, out_dir=default_dir, config=_LOW_CFG, max_workers=1
+        )
+        default_mappings = {k: v[0] for k, v in default_resolved.items()}
+        default_stages = dp.extract_all_dialogue_stages_from_specs(
+            specs, schemas=default_mappings, substitutions=subs, preassemble=True, max_workers=2
+        )
+        with spawn_executor(2) as pool:
+            shared_resolved = schema_resolver.resolve_active_schemas(
+                tl_both,
+                out_dir=shared_dir,
+                config=_LOW_CFG,
+                core_boot=boot,
+                executor=pool,
+            )
+            shared_mappings = {k: v[0] for k, v in shared_resolved.items()}
+            shared_stages = dp.extract_all_dialogue_stages_from_specs(
+                specs,
+                schemas=shared_mappings,
+                substitutions=subs,
+                preassemble=True,
+                executor=pool,
+                preloaded_boot=boot,
+            )
+            assert pool.submit(int, "7").result() == 7
+
+        for fname in sorted(p.name for p in default_dir.glob("*.json")):
+            assert (shared_dir / fname).read_bytes() == (default_dir / fname).read_bytes()
+
+        for ch in CHANNELS:
+            baseline_tm = prev_rel_doc_ids if ch == "REL" else doc_ids_by_channel["REL"]
+            default_res = dp.assemble_dialogue_stage(
+                default_stages[ch],
+                substitutions=subs,
+                textmap_doc_ids=doc_ids_by_channel[ch],
+                baseline_textmap_doc_ids=baseline_tm,
+            )
+            prebuilt = shared_stages[ch].prebuilt_result
+            assert prebuilt is not None
+            copy_res = asm.patch_preassembled_dialogue_result(
+                prebuilt,
+                missing_keys=shared_stages[ch].preassembled_missing_keys,
+                doc_id_by_key_chs=doc_ids_by_channel[ch]["CHS"],
+                doc_id_by_key_en=doc_ids_by_channel[ch]["EN"],
+                previous_baseline=shared_stages[ch].previous_baseline,
+                baseline_doc_id_by_key_chs=baseline_tm["CHS"],
+                baseline_doc_id_by_key_en=baseline_tm["EN"],
+                in_place=False,
+            )
+            assert copy_res == default_res
+            orig_lines = prebuilt.dialogue_lines
+            assert (
+                asm.patch_preassembled_dialogue_result(
+                    prebuilt,
+                    missing_keys=shared_stages[ch].preassembled_missing_keys,
+                    doc_id_by_key_chs={},
+                    doc_id_by_key_en={},
+                    previous_baseline=shared_stages[ch].previous_baseline,
+                    in_place=True,
+                )
+                is None
+            )
+            assert all(line.doc_id_chs is None and line.doc_id_en is None for line in orig_lines)
+            inplace_res = asm.patch_preassembled_dialogue_result(
+                prebuilt,
+                missing_keys=shared_stages[ch].preassembled_missing_keys,
+                doc_id_by_key_chs=doc_ids_by_channel[ch]["CHS"],
+                doc_id_by_key_en=doc_ids_by_channel[ch]["EN"],
+                previous_baseline=shared_stages[ch].previous_baseline,
+                baseline_doc_id_by_key_chs=baseline_tm["CHS"],
+                baseline_doc_id_by_key_en=baseline_tm["EN"],
+                in_place=True,
+            )
+            assert inplace_res == default_res
+            assert inplace_res is not None and inplace_res.dialogue_lines is orig_lines

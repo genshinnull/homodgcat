@@ -956,6 +956,7 @@ def patch_preassembled_dialogue_result(
     previous_baseline: dm.DialogueBaselineSnapshot | None = None,
     baseline_doc_id_by_key_chs: Mapping[str, int] | None = None,
     baseline_doc_id_by_key_en: Mapping[str, int] | None = None,
+    in_place: bool = False,
 ) -> dm.DialogueBuildResult | None:
     if missing_keys:
         if isinstance(doc_id_by_key_chs, dict) and isinstance(doc_id_by_key_en, dict):
@@ -974,10 +975,22 @@ def patch_preassembled_dialogue_result(
     lines = prebuilt.dialogue_lines
     with _suspend_gc():
         text_keys = list(map(_GET_LINE_TEXT_KEY, lines))
-        doc_chs_iter = map(get_chs, text_keys)
-        doc_en_iter = map(get_en, text_keys)
-        patched_lines: list[dm.DialogueLineRecord] = []
-        append_line = patched_lines.append
+        doc_chs_list = list(map(get_chs, text_keys))
+        doc_en_list = list(map(get_en, text_keys))
+        del text_keys
+        for doc_chs, doc_en in zip(doc_chs_list, doc_en_list, strict=True):
+            if doc_chs is None and doc_en is None:
+                return None
+        if in_place:
+            for line, doc_chs, doc_en in zip(lines, doc_chs_list, doc_en_list, strict=True):
+                line.doc_id_chs = doc_chs
+                line.doc_id_en = doc_en
+            patched_lines = lines
+        else:
+            patched_lines = [
+                replace_struct(line, doc_id_chs=doc_chs, doc_id_en=doc_en)
+                for line, doc_chs, doc_en in zip(lines, doc_chs_list, doc_en_list, strict=True)
+            ]
         changelog_lines = prebuilt.changelog_lines
         changelog_collections = prebuilt.changelog_collections
         changelog_speakers = prebuilt.changelog_speakers
@@ -985,12 +998,7 @@ def patch_preassembled_dialogue_result(
         activities = prebuilt.activities
         previous_version = prebuilt.previous_version
 
-        if previous_baseline is None:
-            for line, doc_chs, doc_en in zip(lines, doc_chs_iter, doc_en_iter, strict=True):
-                if doc_chs is None and doc_en is None:
-                    return None
-                append_line(replace_struct(line, doc_id_chs=doc_chs, doc_id_en=doc_en))
-        else:
+        if previous_baseline is not None:
             extra_dialog_ids, extra_reminder_ids = _extra_baseline_line_ids(previous_baseline)
             has_extra_line_keys = bool(extra_dialog_ids or extra_reminder_ids)
             base_dialog_get = previous_baseline.dialog_text_keys.get
@@ -1020,38 +1028,41 @@ def patch_preassembled_dialogue_result(
                 baseline_doc_id_by_key_chs is None or isinstance(baseline_doc_id_by_key_chs, dict)
             ) and (baseline_doc_id_by_key_en is None or isinstance(baseline_doc_id_by_key_en, dict))
             if can_fast_base_map:
-                base_dialog_tks = list(map(base_dialog_get, map(_GET_LINE_NODE_ID, lines)))
-                base_chs_iter: Iterator[int | None] = (
-                    map(
-                        cast("Callable[[str | None], int | None]", baseline_doc_id_by_key_chs.get),
-                        base_dialog_tks,
+                base_dialog_tks = list(map(base_dialog_get, map(_GET_LINE_NODE_ID, patched_lines)))
+                base_chs_vals: Sequence[int | None] | Iterator[int | None] = (
+                    list(
+                        map(
+                            cast(
+                                "Callable[[str | None], int | None]", baseline_doc_id_by_key_chs.get
+                            ),
+                            base_dialog_tks,
+                        )
                     )
                     if isinstance(baseline_doc_id_by_key_chs, dict)
-                    else itertools.repeat(None, len(lines))
+                    else itertools.repeat(None, len(patched_lines))
                 )
-                base_en_iter: Iterator[int | None] = (
-                    map(
-                        cast("Callable[[str | None], int | None]", baseline_doc_id_by_key_en.get),
-                        base_dialog_tks,
+                base_en_vals: Sequence[int | None] | Iterator[int | None] = (
+                    list(
+                        map(
+                            cast(
+                                "Callable[[str | None], int | None]", baseline_doc_id_by_key_en.get
+                            ),
+                            base_dialog_tks,
+                        )
                     )
                     if isinstance(baseline_doc_id_by_key_en, dict)
-                    else itertools.repeat(None, len(lines))
+                    else itertools.repeat(None, len(patched_lines))
                 )
-                for line, doc_chs, doc_en, b_tk, b_chs, b_en in zip(
-                    lines,
-                    doc_chs_iter,
-                    doc_en_iter,
+                for patched_line, doc_chs, doc_en, b_tk, b_chs, b_en in zip(
+                    patched_lines,
+                    doc_chs_list,
+                    doc_en_list,
                     base_dialog_tks,
-                    base_chs_iter,
-                    base_en_iter,
+                    base_chs_vals,
+                    base_en_vals,
                     strict=True,
                 ):
-                    if doc_chs is None and doc_en is None:
-                        return None
-                    patched_line = replace_struct(line, doc_id_chs=doc_chs, doc_id_en=doc_en)
-                    append_line(patched_line)
-                    conv_id = line.conversation_id
-                    is_rem = has_reminders and conv_id in reminder_conv_ids
+                    is_rem = has_reminders and patched_line.conversation_id in reminder_conv_ids
                     if (
                         not is_rem
                         and b_tk is not None
@@ -1059,7 +1070,7 @@ def patch_preassembled_dialogue_result(
                         and (not has_base_en or doc_en is None or b_en == doc_en)
                     ):
                         continue
-                    node_id = line.dialog_node_id
+                    node_id = patched_line.dialog_node_id
                     kind_chs: ct.ChangeKind | None = None
                     kind_en: ct.ChangeKind | None = None
                     old_chs: int | None = None
@@ -1111,7 +1122,7 @@ def patch_preassembled_dialogue_result(
                                 kind_en = "added"
                     if kind_chs is None and kind_en is None:
                         continue
-                    cid = line.collection_id
+                    cid = patched_line.collection_id
                     counts = counts_by_coll.get(cid)
                     if counts is None:
                         counts = counts_by_coll[cid] = [0, 0, 0, 0]
@@ -1123,17 +1134,15 @@ def patch_preassembled_dialogue_result(
                         counts[1] += 1
                     elif kind_en == "modified":
                         counts[3] += 1
-                    cl_line = cl_line_cls(line.line_id, kind_chs, kind_en, old_chs, old_en)
+                    cl_line = cl_line_cls(patched_line.line_id, kind_chs, kind_en, old_chs, old_en)
                     append_cl(cl_line)
                     append_pair((patched_line, cl_line))
             else:
-                for line, doc_chs, doc_en in zip(lines, doc_chs_iter, doc_en_iter, strict=True):
-                    if doc_chs is None and doc_en is None:
-                        return None
-                    patched_line = replace_struct(line, doc_id_chs=doc_chs, doc_id_en=doc_en)
-                    append_line(patched_line)
-                    conv_id = line.conversation_id
-                    node_id = line.dialog_node_id
+                for patched_line, doc_chs, doc_en in zip(
+                    patched_lines, doc_chs_list, doc_en_list, strict=True
+                ):
+                    conv_id = patched_line.conversation_id
+                    node_id = patched_line.dialog_node_id
                     is_rem = has_reminders and conv_id in reminder_conv_ids
                     base_text_key = (
                         base_reminder_get(node_id) if is_rem else base_dialog_get(node_id)
@@ -1168,7 +1177,7 @@ def patch_preassembled_dialogue_result(
                             kind_en = "added"
                     if kind_chs is None and kind_en is None:
                         continue
-                    cid = line.collection_id
+                    cid = patched_line.collection_id
                     counts = counts_by_coll.get(cid)
                     if counts is None:
                         counts = counts_by_coll[cid] = [0, 0, 0, 0]
@@ -1180,7 +1189,7 @@ def patch_preassembled_dialogue_result(
                         counts[1] += 1
                     elif kind_en == "modified":
                         counts[3] += 1
-                    cl_line = cl_line_cls(line.line_id, kind_chs, kind_en, old_chs, old_en)
+                    cl_line = cl_line_cls(patched_line.line_id, kind_chs, kind_en, old_chs, old_en)
                     append_cl(cl_line)
                     append_pair((patched_line, cl_line))
 

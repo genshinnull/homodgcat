@@ -20,7 +20,8 @@ from homodgcat.schemas.resolve_dialogue import resolve_dialogue_schemas
 from homodgcat.schemas.solver import ResolverEnv
 from homodgcat.schemas.validator import validate_snapshot_schema
 from homodgcat.sources import timeline as source_timeline
-from homodgcat.sources.base import SourceError
+from homodgcat.sources.base import SnapshotReader, SourceError
+from homodgcat.sources.git_reader import GitRepoSession, GitSnapshotReader
 
 _CORE_SCHEMA_PATHS: tuple[str, ...] = ("TextMap", "ExcelBinOutput")
 _CHECK_ERRORS = (schema_models.SchemaError, SourceError, OSError, KeyError, ValueError)
@@ -48,6 +49,7 @@ class _ResolveJob:
     config: schema_models.ResolverConfig | None
     include_dialogue: bool | None = None
     core_result: _SchemaPair | None = None
+    preloaded_valid_hash_ints: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,44 +59,53 @@ class _PreparedResolver:
     job: _ResolveJob | None
 
 
+def _open_worker_primary(
+    spec: source_timeline.SnapshotReaderSpec,
+) -> SnapshotReader:
+    if spec.kind == "git":
+        session = helpers.get_worker_git_session(spec.path)
+        return GitSnapshotReader(
+            spec.path,
+            spec.commit_sha,
+            tree_paths=_CORE_SCHEMA_PATHS,
+            session=session,
+            verify=False,
+        )
+    sessions: dict[str, GitRepoSession] = {}
+    return source_timeline.open_reader_from_spec(spec, sessions, tree_paths=_CORE_SCHEMA_PATHS)
+
+
 def _resolve_worker(job: _ResolveJob) -> _SchemaPair:
-    with source_timeline.git_sessions() as sessions:
-        primary = source_timeline.open_reader_from_spec(
-            job.primary_spec, sessions, tree_paths=_CORE_SCHEMA_PATHS
-        )
-        snapshot = source_timeline.Snapshot(
-            job.version,
-            job.seq_idx,
-            primary,
-            primary,
-            False,
-            job.version,
-        )
-        return resolve_snapshot_schema(
-            snapshot,
-            config=job.config,
-            version_label=job.version_label,
-            include_dialogue=job.include_dialogue,
-            core_result=job.core_result,
-        )
+    primary = _open_worker_primary(job.primary_spec)
+    snapshot = source_timeline.Snapshot(
+        job.version,
+        job.seq_idx,
+        primary,
+        primary,
+        False,
+        job.version,
+    )
+    return resolve_snapshot_schema(
+        snapshot,
+        config=job.config,
+        version_label=job.version_label,
+        include_dialogue=job.include_dialogue,
+        core_result=job.core_result,
+        preloaded_valid_hash_ints=job.preloaded_valid_hash_ints,
+    )
 
 
 def _resolve_core_boot_worker(job: _ResolveJob) -> schema_models.CoreSchemaBootData:
-    with source_timeline.git_sessions() as sessions:
-        primary = source_timeline.open_reader_from_spec(
-            job.primary_spec, sessions, tree_paths=_CORE_SCHEMA_PATHS
-        )
-        snapshot = source_timeline.Snapshot(
-            job.version,
-            job.seq_idx,
-            primary,
-            primary,
-            False,
-            job.version,
-        )
-        return resolve_snapshot_core_boot(
-            snapshot, config=job.config, version_label=job.version_label
-        )
+    primary = _open_worker_primary(job.primary_spec)
+    snapshot = source_timeline.Snapshot(
+        job.version,
+        job.seq_idx,
+        primary,
+        primary,
+        False,
+        job.version,
+    )
+    return resolve_snapshot_core_boot(snapshot, config=job.config, version_label=job.version_label)
 
 
 def resolve_snapshot_schema(
@@ -104,14 +115,24 @@ def resolve_snapshot_schema(
     version_label: str | None = None,
     include_dialogue: bool | None = None,
     core_result: _SchemaPair | None = None,
+    boot_data: schema_models.CoreSchemaBootData | None = None,
+    preloaded_valid_hash_ints: Sequence[int] | None = None,
 ) -> _SchemaPair:
     cfg = config if config is not None else schema_models.ResolverConfig()
     snapshot = _narrow_snapshot(snapshot)
     channel = snapshot.version.channel
+    if core_result is None and boot_data is not None:
+        core_result = (boot_data.mapping, boot_data.report)
+    if preloaded_valid_hash_ints is None and boot_data is not None and boot_data.valid_hash_ints:
+        preloaded_valid_hash_ints = boot_data.valid_hash_ints
+    preloaded_keys = set(preloaded_valid_hash_ints) if preloaded_valid_hash_ints else None
     want_dialogue_check = include_dialogue is not False and (
         include_dialogue is True or helpers.snapshot_has_dialogue_excel_sources(snapshot)
     )
-    with _suspend_gc(), helpers.SnapshotDataCache(snapshot) as cache:
+    with (
+        _suspend_gc(),
+        helpers.SnapshotDataCache(snapshot, preloaded_textmap_keys=preloaded_keys) as cache,
+    ):
         textmap_keys, textmap_lengths = cache.textmap_keys_and_lengths(
             include_lengths=want_dialogue_check
         )
@@ -145,6 +166,7 @@ def resolve_snapshot_schema(
             config=cfg,
             include_dialogue=should_resolve_dialogue,
             cache=cache,
+            skip_core_validation=core_result is not None,
         )
         return mapping, schema_models.ResolutionReport(
             version=out_version, diagnostics=tuple(env.diagnostics)
@@ -213,6 +235,7 @@ def _resolve_narrow(
     *,
     include_dialogue: bool | None = None,
     core_result: _SchemaPair | None = None,
+    boot_data: schema_models.CoreSchemaBootData | None = None,
 ) -> _SchemaPair:
     return resolve_snapshot_schema(
         _narrow_snapshot(item.snapshot),
@@ -220,6 +243,7 @@ def _resolve_narrow(
         version_label=item.version_label,
         include_dialogue=include_dialogue,
         core_result=core_result,
+        boot_data=boot_data,
     )
 
 
@@ -254,12 +278,19 @@ def _prepare_jobs(
     config: schema_models.ResolverConfig | None,
     include_dialogue: bool | None = None,
     core_results: Mapping[str, _SchemaPair] | None = None,
+    core_boot: Mapping[str, schema_models.CoreSchemaBootData] | None = None,
 ) -> list[_PreparedResolver]:
     prepared: list[_PreparedResolver] = []
     for snapshot in snapshots:
         version_label = schema_loader.mapping_version_label(snapshot.version)
         primary_spec = source_timeline.reader_to_spec(snapshot.primary_reader)
-        core_result = core_results.get(version_label) if core_results is not None else None
+        boot = core_boot.get(version_label) if core_boot is not None else None
+        core_result = (
+            core_results.get(version_label)
+            if core_results is not None
+            else ((boot.mapping, boot.report) if boot is not None else None)
+        )
+        valid_hashes = boot.valid_hash_ints if boot is not None and boot.valid_hash_ints else None
         job = (
             _ResolveJob(
                 snapshot.version,
@@ -269,6 +300,7 @@ def _prepare_jobs(
                 config,
                 include_dialogue=include_dialogue,
                 core_result=core_result,
+                preloaded_valid_hash_ints=valid_hashes,
             )
             if primary_spec is not None
             else None
@@ -314,6 +346,7 @@ def resolve_active_schemas(
     max_workers: int | None = None,
     snapshots: Sequence[source_timeline.Snapshot] | None = None,
     core_results: Mapping[str, _SchemaPair] | None = None,
+    core_boot: Mapping[str, schema_models.CoreSchemaBootData] | None = None,
     executor: ProcessPoolExecutor | None = None,
 ) -> dict[str, _SchemaPair]:
     target_snapshots = active_schema_snapshots(timeline) if snapshots is None else tuple(snapshots)
@@ -322,6 +355,7 @@ def resolve_active_schemas(
         config=config,
         include_dialogue=None,
         core_results=core_results,
+        core_boot=core_boot,
     )
     pairs = _execute_prepared(
         prepared,
@@ -332,6 +366,7 @@ def resolve_active_schemas(
             core_result=(
                 core_results.get(item.version_label) if core_results is not None else None
             ),
+            boot_data=(core_boot.get(item.version_label) if core_boot is not None else None),
         ),
         max_workers=max_workers,
         executor=executor,

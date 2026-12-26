@@ -16,17 +16,17 @@ TALK_TYPE_SORT_ORDER: dict[str, int] = {
 }
 
 
-class RawBeginCond(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawBeginCond(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     type: str
     param: tuple[str, ...] = ()
 
 
-class RawFinishCond(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawFinishCond(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     type: str
     param: tuple[int, ...] = ()
 
 
-class RawNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     name_hash: int | None = None
     json_name: str | None = None
@@ -35,19 +35,19 @@ class RawNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     is_activity_daily_npc: bool = False
 
 
-class RawAvatar(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawAvatar(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     name_hash: int | None = None
 
 
-class RawHomeWorldNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawHomeWorldNpc(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     npc_id: int
     avatar_id: int | None = None
     furniture_id: int | None = None
     talk_ids: tuple[int, ...] = ()
 
 
-class RawHomeWorldEvent(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawHomeWorldEvent(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     event_id: int
     event_type: str
     avatar_id: int
@@ -55,30 +55,34 @@ class RawHomeWorldEvent(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     talk_id: int | None = None
 
 
-class RawFurnitureSuite(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawFurnitureSuite(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     suite_id: int
     name_hash: int | None = None
     desc_hash: int | None = None
 
 
-class RawHomeWorldFurniture(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawHomeWorldFurniture(
+    msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True
+):
     id: int
     name_hash: int | None = None
     desc_hash: int | None = None
 
 
-class RawQuestPrimaryScenery(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawQuestPrimaryScenery(
+    msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True
+):
     scenery_id: int
     activity_cond_id: int
     quest_ids: tuple[int, ...] = ()
 
 
-class RawGadget(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawGadget(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     name_hash: int | None = None
 
 
-class RawQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     chapter_id: int | None = None
     series: int | None = None
@@ -91,7 +95,7 @@ class RawQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     desc_hash: int | None = None
 
 
-class RawChapter(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawChapter(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     begin_quest_id: int | None = None
     end_quest_id: int | None = None
@@ -102,31 +106,31 @@ class RawChapter(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     num_hash: int | None = None
 
 
-class RawActivity(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawActivity(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     activity_id: int
     name_hash: int | None = None
 
 
-class RawActivityQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawActivityQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     activity_id: int
     quest_ids: tuple[int, ...] = ()
 
 
-class RawAnecdote(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawAnecdote(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     storyboard_ids: tuple[int, ...] = ()
     title_hash: int | None = None
     desc_hash: int | None = None
 
 
-class RawReminder(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawReminder(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     next_reminder_id: int | None = None
     speaker_hash: int | None = None
     content_hash: int | None = None
 
 
-class RawDialogNode(msgspec.Struct, frozen=True, gc=False):
+class RawDialogNode(msgspec.Struct, frozen=True, gc=False, omit_defaults=True):
     id: int
     next_dialogs: tuple[int, ...] = ()
     talk_role_type: str | None = None
@@ -138,7 +142,7 @@ class RawDialogNode(msgspec.Struct, frozen=True, gc=False):
     option_icon: str | None = None
 
 
-class RawTalk(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawTalk(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     talk_id: int
     source_path: str
     talk_type: str | None = None
@@ -146,7 +150,7 @@ class RawTalk(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     dialog_list: tuple[RawDialogNode, ...] = ()
 
 
-class RawSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     sub_id: int
     order: int = 0
     desc_hash: int | None = None
@@ -156,7 +160,7 @@ class RawSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     exclusive_npc_ids: tuple[int, ...] = ()
 
 
-class RawQuestTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawQuestTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     talk_id: int
     init_dialog: int | None = None
     next_talks: tuple[int, ...] = ()
@@ -166,7 +170,7 @@ class RawQuestTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     perform_cfg: str | None = None
 
 
-class RawQuestBinOutput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawQuestBinOutput(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     id: int
     subquests: tuple[RawSubquest, ...] = ()
     talks: tuple[RawQuestTalkLink, ...] = ()
@@ -174,7 +178,7 @@ class RawQuestBinOutput(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     freestyle_npc_ids: tuple[int, ...] = ()
 
 
-class RawTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     talk_id: int
     init_dialog: int | None = None
     target_id: int | None = None
@@ -189,60 +193,60 @@ class RawTalkLink(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     config_id: int | None = None
 
 
-class RawQuestCodexEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawQuestCodexEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     chapter_id: int
     quest_id: int
     sort_order: int
 
 
-class RawCodexDialog(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawCodexDialog(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     sound_id: int
     is_reminder: bool = False
 
 
-class RawCodexItem(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawCodexItem(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     item_id: int
     next_item_ids: tuple[int, ...] = ()
     cutscene_index: int | None = None
     dialogs: tuple[RawCodexDialog, ...] = ()
 
 
-class RawCodexSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawCodexSubquest(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     title_hash: int | None = None
     items: tuple[RawCodexItem, ...] = ()
 
 
-class RawCodexQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawCodexQuest(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     quest_id: int
     subquests: tuple[RawCodexSubquest, ...] = ()
     has_player: bool = False
     has_mate: bool = False
 
 
-class RawCutsceneConfig(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawCutsceneConfig(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     cutscene_id: int
     subtitle_ids: tuple[int, ...] = ()
     video_stems: tuple[str, ...] = ()
 
 
-class RawCutsceneSubtitle(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawCutsceneSubtitle(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     cutscene_id: int
     subtitle_keys: tuple[str, ...] = ()
 
 
-class RawInterActionInfo(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawInterActionInfo(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     groups: tuple[tuple[tuple[int, bool], ...], ...] = ()
     has_branch: bool = False
     qbin_dialog_ids: frozenset[int] = frozenset()
     cutscene_ids: tuple[int, ...] = ()
 
 
-class RawStoryQuestData(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawStoryQuestData(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     fg_sub_orders: dict[int, tuple[tuple[int, int], ...]] = msgspec.field(default_factory=dict)
     fg_pair_edges: tuple[tuple[int, int], ...] = ()
 
 
-class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True):
+class RawDialogueSnapshot(msgspec.Struct, kw_only=True, frozen=True, omit_defaults=True):
     version: str
     npcs: dict[int, RawNpc] = msgspec.field(default_factory=dict)
     avatars: dict[int, RawAvatar] = msgspec.field(default_factory=dict)
@@ -293,7 +297,7 @@ class MergedBetaRawDialogue(msgspec.Struct, kw_only=True, frozen=True):
     provenance: BetaProvenance
 
 
-class SpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class SpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     speaker_id: int
     name_chs: str
     name_en: str
@@ -304,20 +308,20 @@ class SpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     title_line_count: int = 0
 
 
-class ActivityRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class ActivityRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     activity_id: int
     name_chs: str = ""
     name_en: str = ""
     is_new: bool = False
 
 
-class ActivityLinkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class ActivityLinkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     activity_id: int
     target_kind: ct.ActivityTargetKind
     target_id: str
 
 
-class ChapterRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class ChapterRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     chapter_id: int
     quest_family: ct.QuestFamily
     chapter_style: str | None = None
@@ -335,7 +339,9 @@ class ChapterRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     is_new: bool = False
 
 
-class DialogueCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class DialogueCollectionRecord(
+    msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True
+):
     collection_id: str
     kind: ct.CollectionKind
     quest_family: ct.QuestFamily | None = None
@@ -351,7 +357,7 @@ class DialogueCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=Fal
     voiced_line_count: int = 0
 
 
-class QuestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class QuestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     quest_id: int
     collection_id: str
     chapter_id: int | None = None
@@ -361,7 +367,7 @@ class QuestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     activity_id: int | None = None
 
 
-class SubquestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class SubquestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     subquest_id: int
     quest_id: int
     sub_order: int
@@ -371,7 +377,7 @@ class SubquestRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     step_desc_en: str = ""
 
 
-class QuestSubtitleRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class QuestSubtitleRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     quest_id: int
     subquest_id: int | None = None
     cutscene_id: int
@@ -382,7 +388,7 @@ class QuestSubtitleRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     after_conv_seq_idx: int | None = None
 
 
-class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     conversation_id: int
     conv_key: str
     collection_id: str
@@ -401,7 +407,7 @@ class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     conds_json: str = ""
 
 
-class DialogueLineRecord(msgspec.Struct, frozen=True, gc=False):
+class DialogueLineRecord(msgspec.Struct, frozen=False, gc=False, omit_defaults=True):
     line_id: int
     conversation_id: int
     collection_id: str
@@ -419,7 +425,9 @@ class DialogueLineRecord(msgspec.Struct, frozen=True, gc=False):
     next_dialog_ids_json: str = ""
 
 
-class CollectionSpeakerCountRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class CollectionSpeakerCountRecord(
+    msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True
+):
     collection_id: str
     speaker_id: int
     line_count: int
@@ -429,7 +437,7 @@ class CollectionSpeakerCountRecord(msgspec.Struct, kw_only=True, frozen=True, gc
     title_variants: tuple[SpeakerVariantCount, ...] = ()
 
 
-class DialogueChangelogLineRecord(msgspec.Struct, frozen=True, gc=False):
+class DialogueChangelogLineRecord(msgspec.Struct, frozen=True, gc=False, omit_defaults=True):
     line_id: int
     change_kind_chs: ct.ChangeKind | None = None
     change_kind_en: ct.ChangeKind | None = None
@@ -437,7 +445,9 @@ class DialogueChangelogLineRecord(msgspec.Struct, frozen=True, gc=False):
     old_doc_id_en: int | None = None
 
 
-class DialogueChangelogCollectionRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class DialogueChangelogCollectionRecord(
+    msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True
+):
     collection_id: str
     is_new_collection: bool
     new_line_count_chs: int = 0
@@ -447,7 +457,9 @@ class DialogueChangelogCollectionRecord(msgspec.Struct, kw_only=True, frozen=Tru
     redacted_line_count: int = 0
 
 
-class DialogueChangelogSpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class DialogueChangelogSpeakerRecord(
+    msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True
+):
     collection_id: str
     speaker_id: int
     new_line_count_chs: int = 0
@@ -461,18 +473,20 @@ class DialogueChangelogSpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, 
     title_variants: tuple[SpeakerVariantCount, ...] = ()
 
 
-class DialogueVoiceRefRecord(msgspec.Struct, frozen=True, gc=False):
+class DialogueVoiceRefRecord(msgspec.Struct, frozen=True, gc=False, omit_defaults=True):
     source_file: str
     gender: int = 0
 
 
-class DialogueVoiceEntry(msgspec.Struct, frozen=True, gc=False):
+class DialogueVoiceEntry(msgspec.Struct, frozen=True, gc=False, omit_defaults=True):
     source_ns: int
     dialog_node_id: int
     refs: tuple[DialogueVoiceRefRecord, ...]
 
 
-class RedactedVoiceCueRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RedactedVoiceCueRecord(
+    msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True
+):
     collection_id: str
     seq_idx: int
     voice_dir: str
@@ -481,7 +495,7 @@ class RedactedVoiceCueRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False
     sample_file: str
 
 
-class RedactedTalkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RedactedTalkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     redacted_talk_id: int
     collection_id: str
     seq_idx: int
@@ -495,7 +509,7 @@ class RedactedTalkRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     metadata_speakers_en_json: str = ""
 
 
-class RedactedLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RedactedLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False, omit_defaults=True):
     redacted_talk_id: int
     seq_idx: int
     source_ns: int
@@ -509,7 +523,7 @@ class RedactedLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 type BaselineLineKey = tuple[ct.ConversationSourceKind, int]
 
 
-class DialogueBaselineSnapshot(msgspec.Struct, kw_only=True, frozen=True):
+class DialogueBaselineSnapshot(msgspec.Struct, kw_only=True, frozen=True, omit_defaults=True):
     version: str
     bounded_collection_ids: frozenset[str]
     line_keys: frozenset[BaselineLineKey] = frozenset()
@@ -545,7 +559,7 @@ class DialogueExtractionState(msgspec.Struct, kw_only=True, frozen=True):
     preassembled_missing_keys: tuple[str, ...] = ()
 
 
-class DialogueBuildResult(msgspec.Struct, kw_only=True, frozen=True):
+class DialogueBuildResult(msgspec.Struct, kw_only=True, frozen=True, omit_defaults=True):
     version: str
     previous_version: str | None = None
     speakers: list[SpeakerRecord]

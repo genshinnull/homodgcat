@@ -595,6 +595,7 @@ class TestSchemas:
         ws = schema_cli_workspace
         full_dir = tmp_path / "full"
         split_dir = tmp_path / "split"
+        boot_split_dir = tmp_path / "boot_split"
         core_dir = tmp_path / "core"
         boot_dir = tmp_path / "boot"
         with load_timeline(ws.sources_path, registry_path=ws.registry_path) as tl:
@@ -610,9 +611,17 @@ class TestSchemas:
                 split = schema_resolver.resolve_active_schemas(
                     tl, out_dir=split_dir, core_results=core, executor=pool
                 )
+                boot_split = schema_resolver.resolve_active_schemas(
+                    tl, out_dir=boot_split_dir, core_boot=boot, executor=pool
+                )
             single_core, single_rep = schema_resolver.resolve_snapshot_core_schema(
                 tl.latest_rel, version_label="7.2"
             )
+            single_boot_map, single_boot_rep = schema_resolver.resolve_snapshot_schema(
+                tl.latest_rel, version_label="7.2", boot_data=boot["7.2"]
+            )
+            assert single_boot_map == full["7.2"][0]
+            assert single_boot_rep == full["7.2"][1]
             assert single_core == core["7.2"][0]
             assert single_rep == core["7.2"][1]
             assert set(single_core.sources) == set(schema_models.CORE_TEXT_TABLES)
@@ -646,16 +655,18 @@ class TestSchemas:
                 assert set(bdata.valid_hash_ints) == exp_hashes
                 assert bdata.title_textmaps == exp_titles
 
-        assert set(full) == set(split) == {"7.1", "7.2", "7.2.5x"}
+        assert set(full) == set(split) == set(boot_split) == {"7.1", "7.2", "7.2.5x"}
         for ver in full:
-            assert full[ver][0] == split[ver][0]
-            assert full[ver][1] == split[ver][1]
+            assert full[ver][0] == split[ver][0] == boot_split[ver][0]
+            assert full[ver][1] == split[ver][1] == boot_split[ver][1]
         for fname in (
             "field_mappings_7.1.json",
             "field_mappings_7.2.json",
             "field_mappings_7.2.5x.json",
         ):
-            assert (full_dir / fname).read_bytes() == (split_dir / fname).read_bytes()
+            expected_bytes = (full_dir / fname).read_bytes()
+            assert (split_dir / fname).read_bytes() == expected_bytes
+            assert (boot_split_dir / fname).read_bytes() == expected_bytes
         for fname in ("field_mappings_7.2.json", "field_mappings_7.2.5x.json"):
             assert (core_dir / fname).read_bytes() == (boot_dir / fname).read_bytes()
 

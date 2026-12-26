@@ -112,6 +112,7 @@ _GET_DECODED_NODE = operator.attrgetter(
 )
 _GET_DECODED_ROLE = operator.attrgetter("role_type", "role_id")
 _GET_DECODED_TALK = operator.attrgetter("talk_id", "fallback_talk_id", "talk_type", "dialog_list")
+_GET_IA_GROUP = operator.attrgetter("group")
 _GET_IA_ACT_TYPE = operator.attrgetter("act_type")
 _GET_IA_DIALOG_ID = operator.attrgetter("dialog_id")
 _GET_IA_OTHER_DIALOG = operator.attrgetter("dialog_id", "dialog_id_other", "audio_dialog_id")
@@ -636,10 +637,8 @@ def _decode_typed_rows(
 ) -> list[tuple[object, ...]]:
     if (decoder := _row_list_decoder(keys, field_types)) is not None:
         try:
-            return [
-                msgspec.structs.astuple(row)
-                for row in decoder.decode(raw.removeprefix(UTF8_BOM_BYTES))
-            ]
+            body = raw[3:] if raw.startswith(UTF8_BOM_BYTES) else raw
+            return [msgspec.structs.astuple(row) for row in decoder.decode(body)]
         except msgspec.ValidationError:
             pass
         except msgspec.DecodeError:
@@ -2239,7 +2238,7 @@ def _extract_story_quest_data(
     return story_data
 
 
-class RawExcelTables(msgspec.Struct, kw_only=True, frozen=True):
+class RawExcelTables(msgspec.Struct, kw_only=True, frozen=True, omit_defaults=True):
     npcs: dict[int, dm.RawNpc]
     avatars: dict[int, dm.RawAvatar] = msgspec.field(default_factory=dict)
     homeworld_npcs: dict[int, dm.RawHomeWorldNpc] = msgspec.field(default_factory=dict)
@@ -2262,7 +2261,7 @@ class RawExcelTables(msgspec.Struct, kw_only=True, frozen=True):
     talk_excel_links: tuple[dm.RawTalkLink, ...]
 
 
-class RawNonOrdinaryBinOutput(msgspec.Struct, kw_only=True, frozen=True):
+class RawNonOrdinaryBinOutput(msgspec.Struct, kw_only=True, frozen=True, omit_defaults=True):
     coop_talks: tuple[dm.RawTalk, ...]
     quest_binoutputs: dict[int, dm.RawQuestBinOutput]
     codex_quests: dict[int, dm.RawCodexQuest] = msgspec.field(default_factory=dict)
@@ -3159,12 +3158,15 @@ def extract_interaction_infos_for_paths(
             cutscene_ids=tuple(cutscene_ids),
         )
 
+    get_group = _GET_IA_GROUP
+    bom = UTF8_BOM_BYTES
+
     def parse_blob(path: str, blob: bytes) -> tuple[dm.RawInterActionInfo | None, bool]:
         if decoder is not None:
             try:
-                decoded = decoder.decode(blob.removeprefix(UTF8_BOM_BYTES))
-                raw_groups = getattr(decoded, "group", None)
-                if isinstance(raw_groups, list) and raw_groups:
+                decoded = decoder.decode(blob[3:] if blob.startswith(bom) else blob)
+                raw_groups = get_group(decoded)
+                if type(raw_groups) is list and raw_groups:
                     return build_info_from_typed(raw_groups), True
                 return None, True
             except msgspec.ValidationError:

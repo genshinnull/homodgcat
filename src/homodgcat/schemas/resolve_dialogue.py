@@ -215,21 +215,29 @@ def _select_quest_docs_cluster(
             )
     required_element_keys = helpers.detect_required_element_keys(quest_docs, dom_subquest_key)
     if required_element_keys:
-        quest_docs = [
+        filtered_docs = [
             doc
             for doc in quest_docs
             if helpers.doc_matches_required_element_keys(
                 doc, dom_subquest_key, required_element_keys
             )
         ]
-        quest_scope = env.scope(
-            schema_models.BINOUTPUT_QUEST_GROUP,
-            quest_docs,
-            required_element_keys=required_element_keys,
-        )
-        subquest_cands, talks_cands, dialog_cands, nested_by_key = _classify_quest_containers(
-            quest_scope, quest_ids
-        )
+        if len(filtered_docs) < len(quest_docs):
+            quest_docs = filtered_docs
+            quest_scope = env.scope(
+                schema_models.BINOUTPUT_QUEST_GROUP,
+                quest_docs,
+                required_element_keys=required_element_keys,
+            )
+            subquest_cands, talks_cands, dialog_cands, nested_by_key = _classify_quest_containers(
+                quest_scope, quest_ids
+            )
+        else:
+            quest_scope = env.scope(
+                schema_models.BINOUTPUT_QUEST_GROUP,
+                quest_docs,
+                required_element_keys=required_element_keys,
+            )
     return quest_scope, dom_subquest_key, subquest_cands, talks_cands, dialog_cands, nested_by_key
 
 
@@ -257,8 +265,23 @@ def _resolve_perform_cfg_field(talks_scope: SourceScope) -> None:
         )
 
 
-def _find_interaction_group_and_type(doc: dict[str, object]) -> tuple[str, str] | None:
+def _find_interaction_group_and_type(
+    doc: dict[str, object], hint: tuple[str, str] | None = None
+) -> tuple[str, str] | None:
     _type, _list = type, list
+    if hint is not None:
+        h_grp, h_type = hint
+        h_val = doc.get(h_grp)
+        if (
+            h_val
+            and (_type(h_val) is _list or isinstance(h_val, _list))
+            and (_type(h_val[0]) is _list or isinstance(h_val[0], _list))
+            and helpers.is_strict_dict_list_list(h_val)
+        ):
+            for grp in h_val:
+                for action in grp:
+                    if action.get(h_type) == "DIALOG":
+                        return hint
     for key, val in doc.items():
         if not val or (_type(val) is not _list and not isinstance(val, _list)):
             continue
@@ -292,8 +315,10 @@ def _resolve_interaction_schema(
         schema_models.BINOUTPUT_INTERACTION_GROUP, max_files=env.cfg.talk_sample_size
     )
     clusters: dict[tuple[str, str], list[dict[str, object]]] = {}
+    hint: tuple[str, str] | None = None
     for doc in raw_docs:
-        if (pair := _find_interaction_group_and_type(doc)) is not None:
+        if (pair := _find_interaction_group_and_type(doc, hint)) is not None:
+            hint = pair
             clusters.setdefault(pair, []).append(doc)
     if not clusters:
         return
@@ -348,17 +373,33 @@ def _resolve_interaction_schema(
         raw_grp_id = gid_scope.resolve("groupId.grpId", matched_gid[2], "InterAction groupId.grpId")
         grp_ids = helpers.collect_int_ids(gid_scope.rows, raw_grp_id, positive_only=True)
 
-    action_scope = ia_scope.nested(raw_group)
-    action_str_keys = action_scope.profile.keys_of_kind("str")
-    action_str_set = set(action_str_keys)
-    found_type_keys: set[str] = set()
-    for row in action_scope.rows:
-        if "DIALOG" in row.values():
+    action_rows = env.cache.nested_rows(
+        ia_scope.rows,
+        raw_group,
+        kind_mask=ia_scope.profile.kind_masks.get(raw_group, 0),
+    )
+    dom_type_key = dom_pair[1]
+    found_type_keys: list[str] = []
+    seen_type_keys: set[str] = set()
+    for row in action_rows:
+        if row.get(dom_type_key) == "DIALOG":
+            if dom_type_key not in seen_type_keys:
+                seen_type_keys.add(dom_type_key)
+                found_type_keys.append(dom_type_key)
             for act_key, act_val in row.items():
-                if act_val == "DIALOG" and act_key in action_str_set:
-                    found_type_keys.add(act_key)
-    type_cands = [key for key in action_str_keys if key in found_type_keys]
-    raw_type = action_scope.resolve("group.type", type_cands, "InterAction DIALOG type")
+                if act_val == "DIALOG" and act_key not in seen_type_keys:
+                    seen_type_keys.add(act_key)
+                    found_type_keys.append(act_key)
+        elif "DIALOG" in row.values():
+            for act_key, act_val in row.items():
+                if act_val == "DIALOG" and act_key not in seen_type_keys:
+                    seen_type_keys.add(act_key)
+                    found_type_keys.append(act_key)
+    type_kind_ok = helpers.fields_match_kinds(action_rows, [(k, "str") for k in found_type_keys])
+    for k, ok in zip(found_type_keys, type_kind_ok, strict=True):
+        env.cache.record_field_kind(action_rows, k, "str", ok)
+    type_cands = [k for k, ok in zip(found_type_keys, type_kind_ok, strict=True) if ok]
+    raw_type = ia_scope.resolve("group.type", type_cands, "InterAction DIALOG type")
 
     dialog_rows: list[Mapping[str, object]] = []
     other_rows: list[Mapping[str, object]] = []
@@ -371,7 +412,7 @@ def _resolve_interaction_schema(
     add_bs = bs_rows.append
     add_select = select_rows.append
     add_cs = cs_rows.append
-    for row in action_scope.rows:
+    for row in action_rows:
         row_type = row.get(raw_type)
         if row_type == "DIALOG":
             add_dialog(row)
@@ -385,11 +426,20 @@ def _resolve_interaction_schema(
         elif row_type == "CUTSCENE":
             add_cs(row)
 
-    dialog_action_scope = action_scope.with_rows(dialog_rows)
+    action_kind_cache: dict[tuple[str, schema_models.FieldKind], bool] = {}
+
+    def _action_matches(key: str, kind: schema_models.FieldKind) -> bool:
+        ck = (key, kind)
+        if (cached := action_kind_cache.get(ck)) is None:
+            cached = action_kind_cache[ck] = helpers.field_matches_kind(action_rows, key, kind)
+            env.cache.record_field_kind(action_rows, key, kind, cached)
+        return cached
+
+    dialog_action_scope = ia_scope.with_rows(dialog_rows)
     id_cands = [
         key
         for key in dialog_action_scope.pos_int_cands(min_coverage=0.80)
-        if action_scope.profile.matches_kind(key, "int")
+        if _action_matches(key, "int")
     ]
     if len(id_cands) > 1 and dialog_node_ids:
         fk_scored = sorted(
@@ -416,23 +466,23 @@ def _resolve_interaction_schema(
             key=lambda item: (-item[1], item[0]),
         )
         id_cands = dominant_leader(uniq_scored, 2)
-    raw_dialog_id = action_scope.resolve("group.dialogID", id_cands, "InterAction DIALOG dialogID")
+    raw_dialog_id = ia_scope.resolve("group.dialogID", id_cands, "InterAction DIALOG dialogID")
     raw_dialog_other: str | None = None
     raw_dialog_list: str | None = None
     if dialog_node_ids:
         if other_rows:
-            other_scope = action_scope.with_rows(other_rows)
+            other_scope = ia_scope.with_rows(other_rows)
             other_scored = sorted(
                 (
                     (key, float(hits))
                     for key in other_scope.profile.keys_of_kind("int")
-                    if action_scope.profile.matches_kind(key, "int")
-                    and (
+                    if (
                         hits := helpers.int_hit_stats(
                             other_rows, key, dialog_node_ids, strict_int=True
                         )[1]
                     )
                     > 0
+                    and _action_matches(key, "int")
                 ),
                 key=lambda item: (-item[1], item[0]),
             )
@@ -441,7 +491,7 @@ def _resolve_interaction_schema(
                 and (other_leader := dominant_leader(other_scored, 2))
                 and other_leader != [raw_dialog_id]
             ):
-                raw_dialog_other = action_scope.resolve(
+                raw_dialog_other = ia_scope.resolve(
                     "group.dialogIDOther",
                     [key for key in other_leader if key != raw_dialog_id],
                     "InterAction BLACK_SCREEN dialogID",
@@ -450,13 +500,12 @@ def _resolve_interaction_schema(
             bs_exclude = {raw_dialog_id, *dialog_action_scope.profile.keys}
             if raw_dialog_other is not None:
                 bs_exclude.add(raw_dialog_other)
-            bs_scope = action_scope.with_rows(bs_rows)
+            bs_scope = ia_scope.with_rows(bs_rows)
             audio_scored = sorted(
                 (
                     (key, float(stats[1]))
                     for key in bs_scope.profile.keys_of_kind("int")
                     if key not in bs_exclude
-                    and action_scope.profile.matches_kind(key, "int")
                     and (
                         stats := helpers.int_hit_stats(
                             bs_rows, key, dialog_node_ids, strict_int=True
@@ -464,6 +513,7 @@ def _resolve_interaction_schema(
                     )[1]
                     > 0
                     and stats[2] >= 0.02
+                    and _action_matches(key, "int")
                 ),
                 key=lambda item: (-item[1], item[0]),
             )
@@ -474,7 +524,6 @@ def _resolve_interaction_schema(
                         (key, float(stats[1]))
                         for key in bs_scope.profile.keys_of_kind("int")
                         if key not in bs_exclude
-                        and action_scope.profile.matches_kind(key, "int")
                         and (
                             stats := helpers.int_hit_stats(
                                 bs_rows, key, talk_ids_ge100, divisor=100, strict_int=True
@@ -482,33 +531,34 @@ def _resolve_interaction_schema(
                         )[1]
                         > 0
                         and stats[2] >= 0.50
+                        and _action_matches(key, "int")
                     ),
                     key=lambda item: (-item[1], item[0]),
                 )
             if audio_scored:
-                action_scope.resolve(
+                ia_scope.resolve(
                     "group.audioDialogID",
                     dominant_leader(audio_scored, 2),
                     "InterAction BLACK_SCREEN audioDialogID",
                 )
         if select_rows:
-            select_scope = action_scope.with_rows(select_rows)
+            select_scope = ia_scope.with_rows(select_rows)
             select_scored = sorted(
                 (
                     (key, float(hits))
                     for key in select_scope.profile.keys_of_kind("int_list")
-                    if action_scope.profile.matches_kind(key, "int_list")
-                    and (
+                    if (
                         hits := helpers.int_list_fk_stats(
                             select_rows, key, dialog_node_ids, strict_int_list=True
                         )[1]
                     )
                     > 0
+                    and _action_matches(key, "int_list")
                 ),
                 key=lambda item: (-item[1], item[0]),
             )
             if select_scored:
-                raw_dialog_list = action_scope.resolve(
+                raw_dialog_list = ia_scope.resolve(
                     "group.dialogIDList",
                     dominant_leader(select_scored, 2),
                     "InterAction DIALOG_SELECT dialogIDList",
@@ -519,7 +569,6 @@ def _resolve_interaction_schema(
                         (key, float(stats[1]))
                         for key in select_scope.profile.keys_of_kind("int_list")
                         if key != raw_dialog_list
-                        and action_scope.profile.matches_kind(key, "int_list")
                         and (
                             stats := helpers.int_list_fk_stats(
                                 select_rows, key, grp_ids, strict_int_list=True
@@ -527,32 +576,33 @@ def _resolve_interaction_schema(
                         )[1]
                         > 0
                         and stats[2] >= 0.80
+                        and _action_matches(key, "int_list")
                     ),
                     key=lambda item: (-item[1], item[0]),
                 )
                 if grp_list_scored:
-                    action_scope.resolve(
+                    ia_scope.resolve(
                         "group.grpIDList",
                         dominant_leader(grp_list_scored, 2),
                         "InterAction DIALOG_SELECT grpIDList",
                     )
     if cutscene_stems and cs_rows:
-        cs_scope = action_scope.with_rows(cs_rows)
+        cs_scope = ia_scope.with_rows(cs_rows)
         cs_scored = sorted(
             (
                 (key, float(stats[1]))
                 for key in cs_scope.profile.keys_of_kind("int")
-                if action_scope.profile.matches_kind(key, "int")
-                and (stats := helpers.int_hit_stats(cs_rows, key, cutscene_stems, strict_int=True))[
+                if (stats := helpers.int_hit_stats(cs_rows, key, cutscene_stems, strict_int=True))[
                     1
                 ]
                 > 0
                 and stats[2] >= 0.50
+                and _action_matches(key, "int")
             ),
             key=lambda item: (-item[1], item[0]),
         )
         if cs_scored:
-            action_scope.resolve(
+            ia_scope.resolve(
                 "group.cutsceneIndex",
                 dominant_leader(cs_scored, 2),
                 "InterAction CUTSCENE cutsceneIndex",
@@ -740,7 +790,51 @@ def _resolve_voice_items_schema(env: ResolverEnv, *, voice_target_ids: set[int])
     clusters: dict[tuple[str, str], list[dict[str, object]]] = {}
     triggers = _VOICE_TRIGGERS
     _type, _str, _list, _dict, _int = type, str, list, dict, int
+    hint_trig: str | None = None
+    hint_sources: str | None = None
+    hint_wem: str | None = None
     for entry in raw_entries:
+        if (
+            hint_trig is not None
+            and hint_sources is not None
+            and (tv := entry.get(hint_trig)) is not None
+            and (_type(tv) is _str or isinstance(tv, _str))
+            and tv in triggers
+            and (sv := entry.get(hint_sources))
+            and _type(sv) is _list
+        ):
+            has_wem = False
+            valid_list = True
+            for item in sv:
+                if _type(item) is not _dict and not isinstance(item, _dict):
+                    valid_list = False
+                    break
+                if not has_wem:
+                    if (
+                        hint_wem is not None
+                        and (fv := item.get(hint_wem)) is not None
+                        and _type(fv) is _str
+                        and (fv.endswith(".wem") or (len(fv) >= 4 and fv[-4:].lower() == ".wem"))
+                    ):
+                        has_wem = True
+                    else:
+                        for fk, field_val in item.items():
+                            if _type(field_val) is _str:
+                                if field_val.endswith(".wem") or (
+                                    len(field_val) >= 4 and field_val[-4:].lower() == ".wem"
+                                ):
+                                    has_wem = True
+                                    if isinstance(fk, str):
+                                        hint_wem = fk
+                                    break
+                            elif isinstance(field_val, _str) and field_val.lower().endswith(".wem"):
+                                has_wem = True
+                                if isinstance(fk, str):
+                                    hint_wem = fk
+                                break
+            if valid_list and has_wem:
+                clusters[(hint_trig, hint_sources)].append(entry)
+                continue
         trig_key: str | None = None
         for key, val in entry.items():
             if (_type(val) is _str or isinstance(val, _str)) and val in triggers:
@@ -759,21 +853,26 @@ def _resolve_voice_items_schema(env: ResolverEnv, *, voice_target_ids: set[int])
                     valid_list = False
                     break
                 if not has_wem:
-                    for field_val in item.values():
+                    for fk, field_val in item.items():
                         if _type(field_val) is _str:
                             if field_val.endswith(".wem") or (
                                 len(field_val) >= 4 and field_val[-4:].lower() == ".wem"
                             ):
                                 has_wem = True
+                                if isinstance(fk, str):
+                                    hint_wem = fk
                                 break
                         elif isinstance(field_val, _str) and field_val.lower().endswith(".wem"):
                             has_wem = True
+                            if isinstance(fk, str):
+                                hint_wem = fk
                             break
             if valid_list and has_wem:
                 sources_key = key
                 break
         if sources_key is None:
             continue
+        hint_trig, hint_sources = trig_key, sources_key
         clusters.setdefault((trig_key, sources_key), []).append(entry)
     if not clusters:
         return
@@ -783,19 +882,9 @@ def _resolve_voice_items_schema(env: ResolverEnv, *, voice_target_ids: set[int])
     voice_scope = env.scope(schema_models.BINOUTPUT_VOICE_ITEMS_GROUP, voice_docs)
 
     voice_str_keys = voice_scope.profile.keys_of_kind("str")
-    rem_trig = list(voice_str_keys)
-    found_trig: set[str] = set()
-    for row in voice_scope.rows:
-        matched_any = False
-        for key in rem_trig:
-            if row.get(key) in triggers:
-                found_trig.add(key)
-                matched_any = True
-        if matched_any:
-            rem_trig = [key for key in rem_trig if key not in found_trig]
-            if not rem_trig:
-                break
-    trig_cands = [key for key in voice_str_keys if key in found_trig]
+    trig_cands = [
+        key for key in voice_str_keys if any(row.get(key) in triggers for row in voice_scope.rows)
+    ]
     voice_scope.resolve("gameTrigger", trig_cands, "Dialog/DungeonReminder trigger enum")
 
     sources_cands: list[str] = []
@@ -972,9 +1061,7 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
         _finish(scope)
         return helpers.collect_int_ids(scope.rows, raw_id)
 
-    env.cache.preload_excel_tables(
-        [table_path for table_path in schema_models.DIALOGUE_EXCEL_TABLES if "*" not in table_path]
-    )
+    env.cache.preload_excel_tables(schema_models.DIALOGUE_EXCEL_TABLES)
 
     npc_scope = env.excel(schema_models.NPC_TABLE)
     npc_tm_cands = npc_scope.tm_cands()
@@ -1346,6 +1433,8 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
                 talk_excel_scope.rows, key, kind_mask=talk_bc_masks.get(key, 0)
             )
         ):
+            continue
+        if not any(_ANECDOTE_COND_TYPE in row.values() for row in cond_rows):
             continue
         cond_profile = env.cache.source_profile(cond_rows)
         if any(
@@ -2174,6 +2263,10 @@ def resolve_dialogue_schemas(env: ResolverEnv) -> None:
                 speaker_rows := env.cache.nested_rows(
                     codex_item_scope.rows, key, kind_mask=codex_item_masks.get(key, 0)
                 )
+            ):
+                continue
+            if not any(
+                val in _CODEX_SPEAKER_TEXT_TYPES for row in speaker_rows for val in row.values()
             ):
                 continue
             speaker_profile = env.cache.source_profile(speaker_rows)

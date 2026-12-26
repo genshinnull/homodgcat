@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import fnmatch
+import itertools
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TypeGuard, override
+from typing import TypeGuard, cast, override
 
 import msgspec
 
@@ -19,6 +21,7 @@ from homodgcat.core.types import (
 )
 from homodgcat.schemas import models as schema_models
 from homodgcat.sources.base import SnapshotReader, read_bytes_batch
+from homodgcat.sources.git_reader import GitRepoSession
 from homodgcat.sources.timeline import Snapshot
 
 _ROWS_DECODER = msgspec.json.Decoder(list[dict[str, object]])
@@ -26,6 +29,32 @@ _DOC_DECODER = msgspec.json.Decoder(dict[str, object])
 _VOICE_ITEMS_DECODER = msgspec.json.Decoder(dict[str, dict[str, object]])
 _TEXTMAP_INT_STR_DECODER = msgspec.json.Decoder(dict[int, str])
 _PROFILE_SLOW = object()
+_PROFILE_LIST_INT = object()
+_PROFILE_LIST_STR = object()
+_PROFILE_LIST_DICT = object()
+_PROFILE_LIST_EMPTY = object()
+_REPEAT = itertools.repeat
+_CHAIN_FROM_ITERABLE = itertools.chain.from_iterable
+_DICT_GET = dict.get
+
+_worker_git_sessions: dict[str, GitRepoSession] = {}
+_worker_git_cleanup_flag: list[bool] = []
+
+
+def _close_worker_git_sessions() -> None:
+    for session in list(_worker_git_sessions.values()):
+        session.close()
+    _worker_git_sessions.clear()
+
+
+def get_worker_git_session(repo_path: str) -> GitRepoSession:
+    if not _worker_git_cleanup_flag:
+        _worker_git_cleanup_flag.append(True)
+        atexit.register(_close_worker_git_sessions)
+    if (session := _worker_git_sessions.get(repo_path)) is None:
+        session = _worker_git_sessions[repo_path] = GitRepoSession(repo_path)
+    return session
+
 
 _TEXTMAP_PRIMARY_RE: dict[Locale, re.Pattern[str]] = {
     "CHS": re.compile(r"^Text(?:Map)?CHS(?:_\d+)?\.json$"),
@@ -119,7 +148,25 @@ def is_strict_dict_list_list(val: object) -> TypeGuard[list[list[dict[str, objec
 def collect_int_ids(
     rows: Sequence[Mapping[str, object]], key: str, *, positive_only: bool = False
 ) -> set[int]:
+    if not rows:
+        return set()
     _type, _int = type, int
+    if _type(rows[0]) is dict:
+        dict_rows = cast("Sequence[dict[str, object]]", rows)
+        vals = set(map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))
+        vals.discard(None)
+        if positive_only:
+            return {
+                val
+                for val in vals
+                if (_type(val) is _int or (isinstance(val, _int) and not isinstance(val, bool)))
+                and val > 0
+            }
+        return {
+            val
+            for val in vals
+            if _type(val) is _int or (isinstance(val, _int) and not isinstance(val, bool))
+        }
     out: set[int] = set()
     add = out.add
     if positive_only:
@@ -139,7 +186,18 @@ def collect_int_ids(
 
 
 def has_prefix_values(rows: Sequence[Mapping[str, object]], key: str, prefix: str) -> bool:
+    if not rows:
+        return False
     _type, _str = type, str
+    if _type(rows[0]) is dict:
+        dict_rows = cast("Sequence[dict[str, object]]", rows)
+        for val in filter(None, map(_DICT_GET, dict_rows, _REPEAT(key), strict=False)):
+            if _type(val) is _str:
+                if val.startswith(prefix):
+                    return True
+            elif isinstance(val, _str) and val.startswith(prefix):
+                return True
+        return False
     for row in rows:
         val = row.get(key)
         if _type(val) is _str:
@@ -216,18 +274,38 @@ def readable_loc_ids(
 
 
 class TextMapLengths:
-    __slots__ = ("_maps",)
+    __slots__ = ("_en_loaded", "_en_loader", "_known_keys", "_maps")
 
-    def __init__(self, maps: tuple[dict[int, str], ...] = ()) -> None:
+    def __init__(
+        self,
+        maps: tuple[dict[int, str], ...] = (),
+        *,
+        en_loader: Callable[[], tuple[dict[int, str], ...]] | None = None,
+        known_keys: set[int] | None = None,
+    ) -> None:
         self._maps = maps
+        self._en_loader = en_loader
+        self._en_loaded = en_loader is None
+        self._known_keys = known_keys
 
     def __bool__(self) -> bool:
-        return bool(self._maps)
+        return bool(self._maps) or self._en_loader is not None
 
     def get(self, key: int) -> int | None:
         for textmap in self._maps:
             if (val := textmap.get(key)) is not None:
                 return len(val)
+        if not self._en_loaded:
+            if self._known_keys is not None and key not in self._known_keys:
+                return None
+            self._en_loaded = True
+            loader = self._en_loader
+            self._en_loader = None
+            if loader is not None and (extra := loader()):
+                self._maps = self._maps + extra
+                for textmap in extra:
+                    if (val := textmap.get(key)) is not None:
+                        return len(val)
         return None
 
 
@@ -269,7 +347,20 @@ def list_binoutput_group_files(reader: SnapshotReader, source_group: str) -> tup
 def extract_nested_rows_for_kind(
     rows: Sequence[Mapping[str, object]], raw_key: str, kind_mask: int
 ) -> list[dict[str, object]]:
+    if not rows or kind_mask == 300:
+        return []
+    is_dict_rows = type(rows[0]) is dict
     if kind_mask == 32:
+        if is_dict_rows:
+            dict_rows = cast("Sequence[dict[str, object]]", rows)
+            return list(
+                _CHAIN_FROM_ITERABLE(
+                    cast(
+                        "Sequence[list[dict[str, object]]]",
+                        filter(None, map(_DICT_GET, dict_rows, _REPEAT(raw_key), strict=False)),
+                    )
+                )
+            )
         out: list[dict[str, object]] = []
         extend = out.extend
         for row in rows:
@@ -278,6 +369,18 @@ def extract_nested_rows_for_kind(
                 extend(val)
         return out
     if kind_mask == 256:
+        if is_dict_rows:
+            dict_rows = cast("Sequence[dict[str, object]]", rows)
+            return list(
+                _CHAIN_FROM_ITERABLE(
+                    _CHAIN_FROM_ITERABLE(
+                        cast(
+                            "Sequence[list[list[dict[str, object]]]]",
+                            filter(None, map(_DICT_GET, dict_rows, _REPEAT(raw_key), strict=False)),
+                        )
+                    )
+                )
+            )
         out = []
         extend = out.extend
         for row in rows:
@@ -288,9 +391,14 @@ def extract_nested_rows_for_kind(
                         extend(sub)
         return out
     if kind_mask == 16:
+        if is_dict_rows:
+            dict_rows = cast("Sequence[dict[str, object]]", rows)
+            return [
+                cast("dict[str, object]", val)
+                for val in map(_DICT_GET, dict_rows, _REPEAT(raw_key), strict=False)
+                if val is not None
+            ]
         return [val for row in rows if isinstance(val := row.get(raw_key), dict)]
-    if kind_mask == 300:
-        return []
     return extract_nested_rows(rows, (raw_key,))
 
 
@@ -584,9 +692,26 @@ def int_hit_stats(
     positive_only: bool = True,
     strict_int: bool = False,
 ) -> tuple[int, int, float]:
+    if not rows:
+        return 0, 0, 0.0
     non_zero = matched = 0
     _type, _int = type, int
     if strict_int and divisor == 1:
+        if _type(rows[0]) is dict:
+            dict_rows = cast("Sequence[dict[str, object]]", rows)
+            nz = cast(
+                "list[int]",
+                list(filter(None, map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))),
+            )
+            if not nz:
+                return 0, 0, 0.0
+            if positive_only and min(nz) <= 0:
+                nz = [val for val in nz if val > 0]
+                if not nz:
+                    return 0, 0, 0.0
+            non_zero = len(nz)
+            matched = sum(map(target_ids.__contains__, nz))
+            return non_zero, matched, matched / non_zero
         if positive_only:
             for row in rows:
                 if (val := row.get(key)) and _type(val) is _int and val > 0:
@@ -649,9 +774,22 @@ def int_list_fk_stats(
     *,
     strict_int_list: bool = False,
 ) -> tuple[int, int, float]:
+    if not rows:
+        return 0, 0, 0.0
     non_empty = hits = 0
     _type, _list, _int = type, list, int
     if strict_int_list:
+        if _type(rows[0]) is dict:
+            dict_rows = cast("Sequence[dict[str, object]]", rows)
+            lists = cast(
+                "list[list[int]]",
+                list(filter(None, map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))),
+            )
+            if not lists:
+                return 0, 0, 0.0
+            non_empty = len(lists)
+            hits = non_empty - sum(map(target_ids.isdisjoint, lists))
+            return non_empty, hits, hits / non_empty
         for row in rows:
             if (val := row.get(key)) and isinstance(val, _list):
                 non_empty += 1
@@ -803,6 +941,10 @@ class SourceProfile:
         fast: dict[str, object] = {}
         _type, _int, _str, _dict, _list, _bool, _float = type, int, str, dict, list, bool, float
         _slow = _PROFILE_SLOW
+        _list_int = _PROFILE_LIST_INT
+        _list_str = _PROFILE_LIST_STR
+        _list_dict = _PROFILE_LIST_DICT
+        _list_empty = _PROFILE_LIST_EMPTY
         for row in rows:
             for key, val in row.items():
                 try:
@@ -831,16 +973,85 @@ class SourceProfile:
                     elif isinstance(val, _list):
                         mask = _list_kind_mask(val)
                         masks[key] = mask
-                        fast[key] = None if mask == 0 else _slow
+                        if mask == 0:
+                            fast[key] = None
+                        elif mask == 4:
+                            fast[key] = _list_int
+                        elif mask == 8:
+                            fast[key] = _list_str
+                        elif mask == 32:
+                            fast[key] = _list_dict
+                        elif mask == 300:
+                            fast[key] = _list_empty
+                        else:
+                            fast[key] = _slow
                     else:
                         mask = _value_kind_mask(val)
                         masks[key] = mask
                         fast[key] = None if mask == 0 else _slow
                     continue
-                if exp is None or _type(val) is exp or val is None:
+                t = _type(val)
+                if t is exp or exp is None or val is None:
+                    continue
+                if exp is _list_int:
+                    if isinstance(val, _list):
+                        if not val:
+                            continue
+                        for item in val:
+                            if _type(item) is not _int and not is_strict_int(item):
+                                masks[key] = 0
+                                fast[key] = None
+                                break
+                    else:
+                        masks[key] = 0
+                        fast[key] = None
+                    continue
+                if exp is _list_str:
+                    if isinstance(val, _list):
+                        if not val:
+                            continue
+                        for item in val:
+                            if _type(item) is not _str and not isinstance(item, _str):
+                                masks[key] = 0
+                                fast[key] = None
+                                break
+                    else:
+                        masks[key] = 0
+                        fast[key] = None
+                    continue
+                if exp is _list_dict:
+                    if isinstance(val, _list):
+                        if not val:
+                            continue
+                        for item in val:
+                            if _type(item) is not _dict and not isinstance(item, _dict):
+                                masks[key] = 0
+                                fast[key] = None
+                                break
+                    else:
+                        masks[key] = 0
+                        fast[key] = None
+                    continue
+                if exp is _list_empty:
+                    if isinstance(val, _list):
+                        if not val:
+                            continue
+                        mask = 300 & _list_kind_mask(val)
+                    else:
+                        mask = 300 & _value_kind_mask(val)
+                    masks[key] = mask
+                    if mask == 0:
+                        fast[key] = None
+                    elif mask == 4:
+                        fast[key] = _list_int
+                    elif mask == 8:
+                        fast[key] = _list_str
+                    elif mask == 32:
+                        fast[key] = _list_dict
+                    else:
+                        fast[key] = _slow
                     continue
                 cur = masks[key]
-                t = _type(val)
                 if cur == 66:
                     if t is _str or isinstance(val, _str):
                         masks[key] = 64
@@ -860,36 +1071,6 @@ class SourceProfile:
                     fast[key] = None
                 elif cur == 16:
                     if not isinstance(val, _dict):
-                        masks[key] = 0
-                        fast[key] = None
-                elif cur == 4:
-                    if isinstance(val, _list):
-                        for item in val:
-                            if _type(item) is not _int and not is_strict_int(item):
-                                masks[key] = 0
-                                fast[key] = None
-                                break
-                    else:
-                        masks[key] = 0
-                        fast[key] = None
-                elif cur == 8:
-                    if isinstance(val, _list):
-                        for item in val:
-                            if _type(item) is not _str and not isinstance(item, _str):
-                                masks[key] = 0
-                                fast[key] = None
-                                break
-                    else:
-                        masks[key] = 0
-                        fast[key] = None
-                elif cur == 32:
-                    if isinstance(val, _list):
-                        for item in val:
-                            if _type(item) is not _dict and not isinstance(item, _dict):
-                                masks[key] = 0
-                                fast[key] = None
-                                break
-                    else:
                         masks[key] = 0
                         fast[key] = None
                 elif cur == 64:
@@ -917,6 +1098,14 @@ class SourceProfile:
                         fast[key] = _bool
                     elif mask == 0:
                         fast[key] = None
+                    elif mask == 4:
+                        fast[key] = _list_int
+                    elif mask == 8:
+                        fast[key] = _list_str
+                    elif mask == 32:
+                        fast[key] = _list_dict
+                    elif mask == 300:
+                        fast[key] = _list_empty
                     else:
                         fast[key] = _slow
                 elif not (t is _list and not val):
@@ -943,8 +1132,76 @@ class SourceProfile:
 def field_matches_kind(
     rows: Sequence[Mapping[str, object]], key: str, kind: schema_models.FieldKind
 ) -> bool:
-    seen = False
+    if not rows:
+        return False
     _type = type
+    if _type(rows[0]) is dict:
+        dict_rows = cast("Sequence[dict[str, object]]", rows)
+        vals = map(_DICT_GET, dict_rows, _REPEAT(key), strict=False)
+        seen = False
+        if kind == "int":
+            _int = int
+            for val in vals:
+                if val is None:
+                    continue
+                seen = True
+                if _type(val) is not _int and not is_strict_int(val):
+                    return False
+            return seen
+        if kind == "str":
+            _str = str
+            for val in vals:
+                if val is None:
+                    continue
+                seen = True
+                if _type(val) is not _str and not isinstance(val, _str):
+                    return False
+            return seen
+        if kind == "dict":
+            _dict = dict
+            for val in vals:
+                if val is None:
+                    continue
+                seen = True
+                if _type(val) is not _dict and not isinstance(val, _dict):
+                    return False
+            return seen
+        if kind == "bool":
+            _bool = bool
+            for val in vals:
+                if val is None:
+                    continue
+                seen = True
+                if _type(val) is not _bool:
+                    return False
+            return seen
+        if kind == "int_list":
+            _list, _int = list, int
+            for val in vals:
+                if val is None:
+                    continue
+                seen = True
+                if _type(val) is _list:
+                    for item in val:
+                        if _type(item) is not _int and not is_strict_int(item):
+                            return False
+                elif not isinstance(val, _list) or (val and not _all_of(val, _int)):
+                    return False
+            return seen
+        if kind == "str_list":
+            _list, _str = list, str
+            for val in vals:
+                if val is None:
+                    continue
+                seen = True
+                if _type(val) is _list:
+                    for item in val:
+                        if _type(item) is not _str and not isinstance(item, _str):
+                            return False
+                elif not isinstance(val, _list) or (val and not _all_of(val, _str)):
+                    return False
+            return seen
+    seen = False
     if kind == "int":
         for row in rows:
             if (val := row.get(key)) is None:
@@ -1032,6 +1289,10 @@ def fields_match_kinds(
     if count == 1:
         raw_key, expected_kind = checks[0]
         return [field_matches_kind(rows, raw_key, expected_kind)]
+    if rows and type(rows[0]) is dict and len(rows) >= 5000 and count <= 16:
+        return [
+            field_matches_kind(rows, raw_key, expected_kind) for raw_key, expected_kind in checks
+        ]
     seen = [False] * count
     ok = [True] * count
     active: list[tuple[int, str, schema_models.FieldKind]] = [
@@ -1092,9 +1353,11 @@ def _nonzero_int(val: object) -> int | None:
 
 
 class SnapshotDataCache(CloseableMixin):
-    def __init__(self, snapshot: Snapshot) -> None:
+    def __init__(
+        self, snapshot: Snapshot, *, preloaded_textmap_keys: set[int] | None = None
+    ) -> None:
         self.snapshot = snapshot
-        self._textmap_keys: set[int] | None = None
+        self._textmap_keys: set[int] | None = preloaded_textmap_keys
         self._textmap_lengths: TextMapLengths | None = None
         self._locale_textmaps: dict[Locale, tuple[dict[int, str], ...]] | None = None
         self._excel_rows: dict[str, list[dict[str, object]]] = {}
@@ -1113,6 +1376,10 @@ class SnapshotDataCache(CloseableMixin):
         self._superset_rows: dict[
             int, tuple[Sequence[Mapping[str, object]], Sequence[Mapping[str, object]]]
         ] = {}
+        self._field_kinds: dict[
+            tuple[int, str, schema_models.FieldKind],
+            tuple[Sequence[Mapping[str, object]], bool],
+        ] = {}
 
     @override
     def close(self) -> None:
@@ -1123,20 +1390,90 @@ class SnapshotDataCache(CloseableMixin):
         self._source_rows.clear()
         self._source_row_ids.clear()
         self._superset_rows.clear()
+        self._field_kinds.clear()
         self._excel_rows.clear()
         self._locale_textmaps = None
         self._textmap_lengths = None
+
+    def record_field_kind(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        key: str,
+        kind: schema_models.FieldKind,
+        matched: bool,
+    ) -> None:
+        self._field_kinds[(id(rows), key, kind)] = (rows, matched)
+
+    def cached_field_kind(
+        self,
+        rows: Sequence[Mapping[str, object]],
+        key: str,
+        kind: schema_models.FieldKind,
+    ) -> bool | None:
+        if (entry := self._field_kinds.get((id(rows), key, kind))) is not None and entry[0] is rows:
+            return entry[1]
+        return None
+
+    def _decode_textmap_blobs(self, paths: Sequence[str]) -> list[dict[int, str]]:
+        maps: list[dict[int, str]] = []
+        decode_int = _TEXTMAP_INT_STR_DECODER.decode
+        decode_doc = _DOC_DECODER.decode
+        bom = UTF8_BOM_BYTES
+        for blob in read_bytes_batch(self.snapshot.primary_reader, paths):
+            raw = blob[3:] if blob.startswith(bom) else blob
+            try:
+                decoded = decode_int(raw)
+            except msgspec.ValidationError:
+                try:
+                    fallback = decode_doc(raw)
+                except msgspec.DecodeError:
+                    continue
+                decoded = {
+                    int(key): val
+                    for key, val in fallback.items()
+                    if isinstance(val, str) and is_ascii_int(key, allow_negative=True)
+                }
+            except msgspec.DecodeError:
+                continue
+            if decoded:
+                maps.append(decoded)
+        return maps
 
     def textmap_keys_and_lengths(
         self, *, include_lengths: bool = True, retain_locale_maps: bool = False
     ) -> tuple[set[int], TextMapLengths]:
         need_locale_maps = retain_locale_maps and self._locale_textmaps is None
         if (
+            self._textmap_keys is not None
+            and include_lengths
+            and self._textmap_lengths is None
+            and not need_locale_maps
+        ):
+            textmap_files = [
+                file_path
+                for file_path in self.snapshot.list_files("TextMap")
+                if TEXTMAP_FILE_RE.match(file_path)
+            ]
+            chs_paths = [file_path for file_path in textmap_files if "CHS" in file_path]
+            en_paths = [file_path for file_path in textmap_files if "CHS" not in file_path]
+            chs_maps = self._decode_textmap_blobs(chs_paths)
+            en_loader = (
+                (lambda paths=tuple(en_paths): tuple(self._decode_textmap_blobs(paths)))
+                if en_paths
+                else None
+            )
+            self._textmap_lengths = TextMapLengths(
+                tuple(reversed(chs_maps)),
+                en_loader=en_loader,
+                known_keys=self._textmap_keys,
+            )
+            return self._textmap_keys, self._textmap_lengths
+        if (
             self._textmap_keys is None
             or (include_lengths and self._textmap_lengths is None)
             or need_locale_maps
         ):
-            keys: set[int] = set()
+            keys: set[int] | None = None
             textmap_files = [
                 file_path
                 for file_path in self.snapshot.list_files("TextMap")
@@ -1172,7 +1509,10 @@ class SnapshotDataCache(CloseableMixin):
                     }
                 except msgspec.DecodeError:
                     continue
-                keys.update(decoded)
+                if keys is None:
+                    keys = set(decoded)
+                else:
+                    keys.update(decoded)
                 is_chs = idx < len(chs_paths)
                 if include_lengths and decoded:
                     (chs_maps if is_chs else en_maps).append(decoded)
@@ -1187,7 +1527,7 @@ class SnapshotDataCache(CloseableMixin):
                         en_primary.append(decoded)
                     elif _TEXTMAP_MEDIUM_RE["EN"].match(filename):
                         en_medium.append(decoded)
-            self._textmap_keys = keys
+            self._textmap_keys = keys if keys is not None else set()
             if include_lengths:
                 self._textmap_lengths = TextMapLengths(tuple(reversed(chs_maps)) + tuple(en_maps))
             if retain_locale_maps:
@@ -1277,21 +1617,50 @@ class SnapshotDataCache(CloseableMixin):
             ) from exc
 
     def preload_excel_tables(self, table_paths: Sequence[str]) -> None:
-        to_load = [
-            table_path
-            for table_path in table_paths
-            if "*" not in table_path
-            and table_path not in self._excel_rows
-            and self.snapshot.has_file(table_path)
-        ]
-        for path, blob in zip(
-            to_load, read_bytes_batch(self.snapshot.primary_reader, to_load), strict=True
-        ):
+        exact_paths: list[str] = []
+        glob_groups: list[tuple[str, list[str]]] = []
+        excel_files: tuple[str, ...] | None = None
+        for table_path in table_paths:
+            if table_path in self._excel_rows:
+                continue
+            if "*" in table_path:
+                if excel_files is None:
+                    excel_files = self.snapshot.list_files("ExcelBinOutput")
+                matched = [
+                    file_path
+                    for file_path in excel_files
+                    if fnmatch.fnmatchcase(file_path, table_path)
+                ]
+                if matched:
+                    glob_groups.append((table_path, matched))
+            elif self.snapshot.has_file(table_path):
+                exact_paths.append(table_path)
+        all_paths = [*exact_paths, *(p for _, matched in glob_groups for p in matched)]
+        if not all_paths:
+            return
+        blobs = read_bytes_batch(self.snapshot.primary_reader, all_paths)
+        idx = 0
+        for path in exact_paths:
+            blob = blobs[idx]
+            idx += 1
             try:
                 if rows := _ROWS_DECODER.decode(blob.removeprefix(UTF8_BOM_BYTES)):
                     self._excel_rows[path] = rows
             except msgspec.DecodeError:
                 continue
+        for table_path, matched in glob_groups:
+            merged_rows: list[dict[str, object]] = []
+            ok = True
+            for _ in matched:
+                blob = blobs[idx]
+                idx += 1
+                try:
+                    merged_rows.extend(_ROWS_DECODER.decode(blob.removeprefix(UTF8_BOM_BYTES)))
+                except msgspec.DecodeError:
+                    ok = False
+                    break
+            if ok and merged_rows:
+                self._excel_rows[table_path] = merged_rows
 
     def has_excel_table(self, table_path: str) -> bool:
         return table_path in self._excel_rows or snapshot_has_excel_table(self.snapshot, table_path)
@@ -1456,8 +1825,12 @@ class SnapshotDataCache(CloseableMixin):
         bom = UTF8_BOM_BYTES
         if source_group == schema_models.BINOUTPUT_VOICE_ITEMS_GROUP:
             decode_voice = _VOICE_ITEMS_DECODER.decode
-            _type, _dict = type, dict
-            for raw in raw_blobs:
+            _dict = dict
+            filtered_voice = [
+                raw for raw in raw_blobs if b'"Dialog"' in raw or b'"DungeonReminder"' in raw
+            ]
+            target_voice = filtered_voice or raw_blobs
+            for raw in target_voice:
                 payload = raw[3:] if raw.startswith(bom) else raw
                 try:
                     extend(decode_voice(payload).values())
@@ -1469,6 +1842,14 @@ class SnapshotDataCache(CloseableMixin):
                     for entry in fallback.values():
                         if isinstance(entry, _dict):
                             append(entry)
+                except msgspec.DecodeError:
+                    continue
+        elif source_group == schema_models.BINOUTPUT_INTERACTION_GROUP:
+            filtered_ia = [raw for raw in raw_blobs if b'"DIALOG"' in raw]
+            target_ia = filtered_ia or raw_blobs
+            for raw in target_ia:
+                try:
+                    append(decode_doc(raw[3:] if raw.startswith(bom) else raw))
                 except msgspec.DecodeError:
                     continue
         else:

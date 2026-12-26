@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import itertools
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import cast
 
 from homodgcat.core.types import Channel
 from homodgcat.schemas import helpers
@@ -10,6 +12,8 @@ from homodgcat.schemas import models as schema_models
 
 _CAMEL_1 = re.compile(r"(.)([A-Z][a-z]+)")
 _CAMEL_2 = re.compile(r"([a-z0-9])([A-Z])")
+_DICT_GET = dict.get
+_REPEAT = itertools.repeat
 
 
 def tier3_disambiguate(
@@ -208,7 +212,24 @@ class SourceScope:
             return []
         min_cov = self.cfg.min_id_coverage
         _type, _int = type, int
+        is_dict_rows = _type(self.rows[0]) is dict
         matches: list[str] = []
+        if is_dict_rows:
+            dict_rows = cast("Sequence[dict[str, object]]", self.rows)
+            for key in self.profile.keys_of_kind("int"):
+                if exclude and key in exclude:
+                    continue
+                vals = list(map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))
+                missing = vals.count(None)
+                present = total - missing
+                if present == 0 or (present / total) < min_cov:
+                    continue
+                uniq: set[object] = set(vals)
+                if missing:
+                    uniq.discard(None)
+                if len(uniq) == present and min(cast("Iterable[int]", uniq)) > 0:
+                    matches.append(key)
+            return matches
         for key in self.profile.keys_of_kind("int"):
             if exclude and key in exclude:
                 continue
@@ -251,6 +272,31 @@ class SourceScope:
         _type, _int = type, int
         rows = self.rows
         matches: list[str] = []
+        if _type(rows[0]) is dict:
+            dict_rows = cast("Sequence[dict[str, object]]", rows)
+            if min_coverage <= 0.0:
+                for key in self.profile.keys_of_kind("int"):
+                    if exclude and key in exclude:
+                        continue
+                    nz = cast(
+                        "list[int]",
+                        list(filter(None, map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))),
+                    )
+                    if nz and max(nz) > 0:
+                        matches.append(key)
+                return matches
+            for key in self.profile.keys_of_kind("int"):
+                if exclude and key in exclude:
+                    continue
+                nz = cast(
+                    "list[int]",
+                    list(filter(None, map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))),
+                )
+                if not nz or (len(nz) / total) < min_coverage:
+                    continue
+                if min(nz) > 0 or (sum(1 for val in nz if val > 0) / total) >= min_coverage:
+                    matches.append(key)
+            return matches
         if min_coverage <= 0.0:
             for key in self.profile.keys_of_kind("int"):
                 if exclude and key in exclude:
@@ -368,13 +414,22 @@ class SourceScope:
         self, kind: schema_models.FieldKind, prefix: str
     ) -> tuple[list[str], dict[str, list[dict[str, object]]]]:
         kind_masks = self.profile.kind_masks
-        rows_by_key = {
-            key: nested_rows
-            for key in self.profile.keys_of_kind(kind)
-            if self.with_rows(
-                nested_rows := self.env.cache.nested_rows(
-                    self.rows, key, kind_mask=kind_masks.get(key, 0)
-                )
-            ).str_prefix_cands(prefix)
-        }
+        rows_by_key: dict[str, list[dict[str, object]]] = {}
+        _type, _str = type, str
+        for key in self.profile.keys_of_kind(kind):
+            nested_rows = self.env.cache.nested_rows(
+                self.rows, key, kind_mask=kind_masks.get(key, 0)
+            )
+            if not nested_rows:
+                continue
+            has_any = False
+            for row in nested_rows:
+                for val in row.values():
+                    if (_type(val) is _str or isinstance(val, _str)) and val.startswith(prefix):
+                        has_any = True
+                        break
+                if has_any:
+                    break
+            if has_any and self.with_rows(nested_rows).str_prefix_cands(prefix):
+                rows_by_key[key] = nested_rows
         return list(rows_by_key), rows_by_key

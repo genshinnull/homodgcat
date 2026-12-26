@@ -139,12 +139,25 @@ def validate_source_fields(
                 for (event_idx, _, _), matched in zip(fallback_checks, results, strict=True):
                     check_results[event_idx] = matched
         else:
-            results = helpers.fields_match_kinds(
-                target_rows,
-                [(raw_key, expected_kind) for _, raw_key, expected_kind in group_checks],
-            )
-            for (event_idx, _, _), matched in zip(group_checks, results, strict=True):
-                check_results[event_idx] = matched
+            uncached_checks: list[tuple[int, str, schema_models.FieldKind]] = []
+            for event_idx, raw_key, expected_kind in group_checks:
+                if (
+                    cache is not None
+                    and (
+                        cached_match := cache.cached_field_kind(target_rows, raw_key, expected_kind)
+                    )
+                    is not None
+                ):
+                    check_results[event_idx] = cached_match
+                else:
+                    uncached_checks.append((event_idx, raw_key, expected_kind))
+            if uncached_checks:
+                results = helpers.fields_match_kinds(
+                    target_rows,
+                    [(raw_key, expected_kind) for _, raw_key, expected_kind in uncached_checks],
+                )
+                for (event_idx, _, _), matched in zip(uncached_checks, results, strict=True):
+                    check_results[event_idx] = matched
 
     for event_idx, (ev_type, canon_or_msg, raw_key, expected_kind) in enumerate(pending_events):
         if ev_type == "err":
@@ -1166,6 +1179,7 @@ def validate_snapshot_schema(
     config: schema_models.ResolverConfig | None = None,
     include_dialogue: bool | None = None,
     cache: helpers.SnapshotDataCache | None = None,
+    skip_core_validation: bool = False,
 ) -> schema_models.ValidationReport:
     cfg = config if config is not None else schema_models.ResolverConfig()
     data_cache = cache if cache is not None else helpers.SnapshotDataCache(snapshot)
@@ -1183,56 +1197,62 @@ def validate_snapshot_schema(
     validator = _Validator(data_cache, mapping, textmap_keys, cfg)
     if not textmap_keys:
         validator.errors.append(f"Snapshot {snapshot.version.label}: no numeric TextMap keys found")
-    if cache is None:
-        data_cache.preload_excel_tables(tuple(schema_models.CORE_TEXT_TABLES))
-
-    validator.load_batch(tuple(schema_models.CORE_TEXT_TABLES), validator.errors)
-    validator.raise_if_errors(snapshot)
-
-    validator.tm(schema_models.MANUAL_TEXTMAP_TABLE, "textMapContentTextMapHash")
-    loc_rows = validator.loaded[schema_models.LOCALIZATION_TABLE]
-    loc_fields = mapping.get_fields(schema_models.LOCALIZATION_TABLE)
-    sc_key, en_key = loc_fields["scPath"], loc_fields["enPath"]
-    for column_name, key, predicate, tag in (
-        ("scPath", sc_key, helpers.is_readable_chs_path, "CHS"),
-        ("enPath", en_key, helpers.is_readable_en_path, "EN"),
-    ):
-        count = sum(
-            1 for row in loc_rows if isinstance(val := row.get(key), str) and predicate(val)
-        )
-        if count < cfg.min_readable_rows:
-            validator.errors.append(
-                f"{schema_models.LOCALIZATION_TABLE}.{column_name} -> {key!r}: "
-                f"only {count} {tag} Readable paths (required >= {cfg.min_readable_rows})"
+    if skip_core_validation:
+        if should_validate_dialogue:
+            validator.loaded[schema_models.LOCALIZATION_TABLE] = data_cache.excel_rows(
+                schema_models.LOCALIZATION_TABLE
             )
+    else:
+        if cache is None:
+            data_cache.preload_excel_tables(tuple(schema_models.CORE_TEXT_TABLES))
 
-    readable_lids = helpers.readable_loc_ids(
-        loc_rows, id_key=loc_fields["id"], sc_key=sc_key, en_key=en_key
-    )
-    validator.fk(
-        schema_models.DOCUMENT_TABLE,
-        "contentLocalizedIds",
-        readable_lids,
-        min_rate=0.50,
-        min_matches=cfg.min_readable_rows,
-        is_list=True,
-    )
-    validator.tm(schema_models.DOCUMENT_TABLE, "titleTextMapHash")
-    doc_ids = validator.ids(schema_models.DOCUMENT_TABLE)
-    for table_path, fk_field in (
-        (schema_models.WEAPON_TABLE, "storyId"),
-        (schema_models.RELIQUARY_TABLE, "storyId"),
-        (schema_models.AVATAR_COSTUME_TABLE, "itemId"),
-        (schema_models.AVATAR_FLYCLOAK_TABLE, "materialId"),
-    ):
-        validator.fk(
-            table_path,
-            fk_field,
-            doc_ids,
-            min_rate=cfg.min_doc_join_rate,
-            min_matches=cfg.min_doc_join_matches,
+        validator.load_batch(tuple(schema_models.CORE_TEXT_TABLES), validator.errors)
+        validator.raise_if_errors(snapshot)
+
+        validator.tm(schema_models.MANUAL_TEXTMAP_TABLE, "textMapContentTextMapHash")
+        loc_rows = validator.loaded[schema_models.LOCALIZATION_TABLE]
+        loc_fields = mapping.get_fields(schema_models.LOCALIZATION_TABLE)
+        sc_key, en_key = loc_fields["scPath"], loc_fields["enPath"]
+        for column_name, key, predicate, tag in (
+            ("scPath", sc_key, helpers.is_readable_chs_path, "CHS"),
+            ("enPath", en_key, helpers.is_readable_en_path, "EN"),
+        ):
+            count = sum(
+                1 for row in loc_rows if isinstance(val := row.get(key), str) and predicate(val)
+            )
+            if count < cfg.min_readable_rows:
+                validator.errors.append(
+                    f"{schema_models.LOCALIZATION_TABLE}.{column_name} -> {key!r}: "
+                    f"only {count} {tag} Readable paths (required >= {cfg.min_readable_rows})"
+                )
+
+        readable_lids = helpers.readable_loc_ids(
+            loc_rows, id_key=loc_fields["id"], sc_key=sc_key, en_key=en_key
         )
-        validator.tm(table_path, "nameTextMapHash")
+        validator.fk(
+            schema_models.DOCUMENT_TABLE,
+            "contentLocalizedIds",
+            readable_lids,
+            min_rate=0.50,
+            min_matches=cfg.min_readable_rows,
+            is_list=True,
+        )
+        validator.tm(schema_models.DOCUMENT_TABLE, "titleTextMapHash")
+        doc_ids = validator.ids(schema_models.DOCUMENT_TABLE)
+        for table_path, fk_field in (
+            (schema_models.WEAPON_TABLE, "storyId"),
+            (schema_models.RELIQUARY_TABLE, "storyId"),
+            (schema_models.AVATAR_COSTUME_TABLE, "itemId"),
+            (schema_models.AVATAR_FLYCLOAK_TABLE, "materialId"),
+        ):
+            validator.fk(
+                table_path,
+                fk_field,
+                doc_ids,
+                min_rate=cfg.min_doc_join_rate,
+                min_matches=cfg.min_doc_join_matches,
+            )
+            validator.tm(table_path, "nameTextMapHash")
 
     if should_validate_dialogue:
         _validate_dialogue_sources(validator, textmap_lengths)
