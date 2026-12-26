@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Mapping
 
@@ -34,14 +35,12 @@ def _load_tables(reader: FileReader, paths: tuple[str, ...]) -> dict[str, list[d
         }
     out: dict[str, list[dict[str, object]]] = {}
     for p in paths:
-        try:
+        with contextlib.suppress(FileNotFoundError, KeyError):
             out[p] = decode_json_rows(reader.read_bytes(p), context=p)
-        except FileNotFoundError, KeyError:
-            out[p] = []
     return out
 
 
-def _nonzero_int(val: object) -> int | None:
+def _nz_int(val: object) -> int | None:
     return val if type(val) is int and val != 0 else None
 
 
@@ -51,16 +50,17 @@ def extract_manual_textmap_for_snapshot(
     raw_textmaps: Mapping[Locale, Mapping[str, str]],
 ) -> dict[Locale, dict[str, str]]:
     res: dict[Locale, dict[str, str]] = {"CHS": {}, "EN": {}}
-    if not (rows := _load_tables(reader, (sm.MANUAL_TEXTMAP_TABLE,)).get(sm.MANUAL_TEXTMAP_TABLE)):
-        return res
-    id_k = field_mapping.raw_key(sm.MANUAL_TEXTMAP_TABLE, "textMapId")
-    h_k = field_mapping.raw_key(sm.MANUAL_TEXTMAP_TABLE, "textMapContentTextMapHash")
-    for row in rows:
-        if isinstance(mid := row.get(id_k), str) and mid and (hv := _nonzero_int(row.get(h_k))):
-            hs = str(hv)
-            for loc in LOCALES:
-                if val := raw_textmaps.get(loc, {}).get(hs):
-                    res[loc][mid] = val
+    if rows := _load_tables(reader, (sm.MANUAL_TEXTMAP_TABLE,)).get(sm.MANUAL_TEXTMAP_TABLE):
+        id_k, h_k = (
+            field_mapping.raw_key(sm.MANUAL_TEXTMAP_TABLE, f)
+            for f in ("textMapId", "textMapContentTextMapHash")
+        )
+        for row in rows:
+            if isinstance(mid := row.get(id_k), str) and mid and (hv := _nz_int(row.get(h_k))):
+                hs = str(hv)
+                for loc in LOCALES:
+                    if val := raw_textmaps.get(loc, {}).get(hs):
+                        res[loc][mid] = val
     return res
 
 
@@ -71,35 +71,28 @@ def merge_manual_textmaps(
     return {loc: {**b.get(loc, {}), **rel_map.get(loc, {})} for loc in LOCALES}
 
 
-def _norm_loc_path(asset_path: object, *, is_subtitle: bool) -> str | None:
-    if not isinstance(asset_path, str):
-        return None
-    norm = asset_path.replace("\\", "/").strip()
-    low = norm.lower()
-    if is_subtitle:
-        if not low.endswith(".mihoyobin"):
-            return None
-        stem = norm.rsplit("/", 1)[-1][:-10]
-    elif "readable/" not in low:
-        return None
-    else:
-        base = norm.rsplit("/", 1)[-1]
-        stem = base[:-4] if base.lower().endswith(".txt") else base
-    return _LOCALE_SUFFIX_RE.sub("", stem).strip() or None
-
-
 def _extract_loc_path_map(
     loc_rows: list[dict[str, object]], fmap: sm.FieldMapping, *, is_subtitle: bool
 ) -> dict[int, str]:
     id_k, sc_k, en_k = (fmap.raw_key(sm.LOCALIZATION_TABLE, f) for f in ("id", "scPath", "enPath"))
+
+    def _norm(val: object) -> str | None:
+        if not isinstance(val, str):
+            return None
+        norm = val.replace("\\", "/").strip()
+        low, base = norm.lower(), norm.rsplit("/", 1)[-1]
+        if is_subtitle:
+            stem = base[:-10] if low.endswith(".mihoyobin") else ""
+        elif "readable/" in low:
+            stem = base[:-4] if base.lower().endswith(".txt") else base
+        else:
+            return None
+        return _LOCALE_SUFFIX_RE.sub("", stem).strip() or None
+
     return {
         lid: key
         for row in loc_rows
-        if (lid := _nonzero_int(row.get(id_k)))
-        and (
-            key := _norm_loc_path(row.get(sc_k), is_subtitle=is_subtitle)
-            or _norm_loc_path(row.get(en_k), is_subtitle=is_subtitle)
-        )
+        if (lid := _nz_int(row.get(id_k))) and (key := _norm(row.get(sc_k)) or _norm(row.get(en_k)))
     }
 
 
@@ -118,7 +111,7 @@ def _equip_story_titles(
         if rows := tables.get(tpath):
             lk, nk = fmap.raw_key(tpath, lfield), fmap.raw_key(tpath, "nameTextMapHash")
             for row in rows:
-                if (did := _nonzero_int(row.get(lk))) and (nh := _nonzero_int(row.get(nk))):
+                if (did := _nz_int(row.get(lk))) and (nh := _nz_int(row.get(nk))):
                     out.setdefault(did, (kind, nh))
     return out
 
@@ -127,11 +120,11 @@ def collect_readable_title_hash_keys(
     reader: FileReader, field_mapping: sm.FieldMapping
 ) -> set[str]:
     tables = _load_tables(reader, _TITLE_TABLES)
-    if not tables.get(sm.LOCALIZATION_TABLE) or not (doc_rows := tables.get(sm.DOCUMENT_TABLE)):
+    if not (tables.get(sm.LOCALIZATION_TABLE) and (doc_rows := tables.get(sm.DOCUMENT_TABLE))):
         return set()
     tk = field_mapping.raw_key(sm.DOCUMENT_TABLE, "titleTextMapHash")
     return {str(h) for _, h in _equip_story_titles(tables, field_mapping).values()} | {
-        str(h) for r in doc_rows if (h := _nonzero_int(r.get(tk)))
+        str(h) for r in doc_rows if (h := _nz_int(r.get(tk)))
     }
 
 
@@ -145,9 +138,9 @@ def extract_readable_titles_for_snapshot(
 ) -> dict[tuple[str, Locale], tuple[str, str]]:
     tables = _load_tables(reader, _TITLE_TABLES)
     loc_rows, doc_rows = tables.get(sm.LOCALIZATION_TABLE), tables.get(sm.DOCUMENT_TABLE)
-    if not loc_rows or not doc_rows:
-        return {}
-    if not (readable_by_loc := _extract_loc_path_map(loc_rows, field_mapping, is_subtitle=False)):
+    if not (loc_rows and doc_rows) or not (
+        readable_by_loc := _extract_loc_path_map(loc_rows, field_mapping, is_subtitle=False)
+    ):
         return {}
     equip_titles = _equip_story_titles(tables, field_mapping)
     did_k, cid_k, th_k = (
@@ -156,23 +149,21 @@ def extract_readable_titles_for_snapshot(
     )
     best: dict[tuple[str, Locale], tuple[tuple[bool, bool, int], str, str]] = {}
     for row in doc_rows:
-        if not (did := _nonzero_int(row.get(did_k))):
-            continue
         raw_ids = row.get(cid_k)
         lids = (
             [v for v in raw_ids if type(v) is int and v != 0] if isinstance(raw_ids, list) else []
         )
-        if not (resolved := [readable_by_loc[i] for i in lids if i in readable_by_loc]):
+        if not (did := _nz_int(row.get(did_k))) or not (
+            resolved := [readable_by_loc[i] for i in lids if i in readable_by_loc]
+        ):
             continue
         ukeys = list(dict.fromkeys(resolved))
         is_excl = len(resolved) == len(lids) and len(ukeys) == 1
         srcs = [
             *([(True, eq[0], eq[1])] if (eq := equip_titles.get(did)) else []),
-            *([(False, "document", th)] if (th := _nonzero_int(row.get(th_k))) else []),
+            *([(False, "document", th)] if (th := _nz_int(row.get(th_k))) else []),
         ]
-        if not srcs:
-            continue
-        for loc in LOCALES:
+        for loc in LOCALES if srcs else ():
             ltm = raw_textmaps.get(loc, {})
             lman = manual_textmaps.get(loc) if manual_textmaps else None
             for is_eq, kind, hv in srcs:

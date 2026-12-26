@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping
-from typing import Literal
+from typing import Literal, cast
 
 from homodgcat.config.models import SubstitutionTable
 from homodgcat.core.ruby import RubyAnnotation, encode_ruby_annotations
@@ -51,41 +51,6 @@ def _resolve_layout(match: re.Match[str]) -> str:
     return first if pc is None else pc
 
 
-def _sub_offsets(
-    text: str, pattern: re.Pattern[str], repl: str, offsets: list[int]
-) -> tuple[str, list[int]]:
-    if not (matches := list(pattern.finditer(text))):
-        return text, offsets
-    rlen, out, shift, idx, cnt = len(repl), list[int](), 0, 0, len(matches)
-    for pos in offsets:
-        while idx < cnt and matches[idx].end() <= pos:
-            shift += rlen - (matches[idx].end() - matches[idx].start())
-            idx += 1
-        out.append(
-            start + shift + min(pos - start, rlen)
-            if idx < cnt and (start := matches[idx].start()) < pos
-            else pos + shift
-        )
-    return pattern.sub(repl, text), out
-
-
-def _normalize_whitespace(text: str, offsets: list[int]) -> tuple[str, list[int]]:
-    if not offsets:
-        if "\t" in text or "  " in text:
-            text = _WS_RULES[0][0].sub(" ", text)
-        if " \n" in text:
-            text = _WS_RULES[1][0].sub("", text)
-        if "\n\n\n" in text:
-            text = _WS_RULES[2][0].sub("\n\n", text)
-        return text.strip(), []
-    for pattern, repl in _WS_RULES:
-        text, offsets = _sub_offsets(text, pattern, repl, offsets)
-    ls = text.lstrip()
-    lead, final = len(text) - len(ls), ls.rstrip()
-    ml = len(final)
-    return final, [max(0, min(p - lead, ml)) for p in offsets]
-
-
 def _replace_gender_pair(m: re.Match[str]) -> str:
     male, female = (m.group(1), m.group(2)) if m.group(1) is not None else (m.group(4), m.group(3))
     return f"{male}/{female}" if male and female else f"({s})" if (s := male or female) else ""
@@ -94,14 +59,16 @@ def _replace_gender_pair(m: re.Match[str]) -> str:
 def find_unmapped_realname_ids(
     raw_text: str, *, locale: Locale, substitutions: SubstitutionTable
 ) -> tuple[str, ...]:
-    if "{REALNAME[" not in raw_text:
-        return ()
-    return tuple(
-        dict.fromkeys(
-            rid
-            for m in _REALNAME_TAG_RE.finditer(raw_text)
-            if substitutions.realname(rid := m.group(1), locale) is None
+    return (
+        tuple(
+            dict.fromkeys(
+                rid
+                for m in _REALNAME_TAG_RE.finditer(raw_text)
+                if substitutions.realname(rid := m.group(1), locale) is None
+            )
         )
+        if "{REALNAME[" in raw_text
+        else ()
     )
 
 
@@ -109,7 +76,6 @@ def _build_replacers(
     locale: Locale,
     manual_textmap: Mapping[str, str] | None,
     substitutions: SubstitutionTable | None,
-    *,
     on_unmapped: Callable[[str], None] | None = None,
 ) -> _Replacers:
     mget = (manual_textmap or {}).get
@@ -161,10 +127,9 @@ def _normalize_slow(
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
     if "{" in text:
-        if "{NON_BREAK_SPACE}" in text:
-            text = text.replace("{NON_BREAK_SPACE}", " ")
-        if "{SPACE}" in text:
-            text = text.replace("{SPACE}", " ")
+        for tok in ("{NON_BREAK_SPACE}", "{SPACE}"):
+            if tok in text:
+                text = text.replace(tok, " ")
         if "#SEXPRO[" in text:
             text = _SEXPRO_TAG_RE.sub(sexpro_repl, text)
         if "{M#" in text or "{F#" in text:
@@ -186,23 +151,41 @@ def _normalize_slow(
         for m in _RUBY_TAG_RE.finditer(text):
             parts.append(chunk := text[last_end : m.start()])
             base_len += len(chunk)
-            rk = m.group(1)
-            raw_rubies.append(
-                (base_len, m.group(2), "S" if rk == "S" else "D" if rk == "D" else None)
-            )
+            raw_rubies.append((base_len, m.group(2), cast('Literal["S", "D"] | None', m.group(1))))
             last_end = m.end()
         parts.append(text[last_end:])
         text = "".join(parts)
-    final_text, final_offs = _normalize_whitespace(text, [o for o, _, _ in raw_rubies])
-    if not final_text:
-        return None
     if not raw_rubies:
-        return final_text, (), ""
+        if "\t" in text or "  " in text:
+            text = _WS_RULES[0][0].sub(" ", text)
+        if " \n" in text:
+            text = _WS_RULES[1][0].sub("", text)
+        if "\n\n\n" in text:
+            text = _WS_RULES[2][0].sub("\n\n", text)
+        return (final, (), "") if (final := text.strip()) else None
+    offs = [o for o, _, _ in raw_rubies]
+    for pat, repl in _WS_RULES:
+        if matches := list(pat.finditer(text)):
+            rlen, nxt, shift, idx, cnt = len(repl), list[int](), 0, 0, len(matches)
+            for pos in offs:
+                while idx < cnt and matches[idx].end() <= pos:
+                    shift += rlen - (matches[idx].end() - matches[idx].start())
+                    idx += 1
+                nxt.append(
+                    start + shift + min(pos - start, rlen)
+                    if idx < cnt and (start := matches[idx].start()) < pos
+                    else pos + shift
+                )
+            text, offs = pat.sub(repl, text), nxt
+    ls = text.lstrip()
+    if not (final := ls.rstrip()):
+        return None
+    lead, flen = len(text) - len(ls), len(final)
     rubies = tuple(
-        RubyAnnotation(offset=off, text=rt, kind=rk)
-        for off, (_, rt, rk) in zip(final_offs, raw_rubies, strict=True)
+        RubyAnnotation(offset=max(0, min(off - lead, flen)), text=rt, kind=rk)
+        for off, (_, rt, rk) in zip(offs, raw_rubies, strict=True)
     )
-    return final_text, rubies, encode_ruby_annotations(rubies)
+    return final, rubies, encode_ruby_annotations(rubies)
 
 
 def normalize_text(
@@ -215,7 +198,7 @@ def normalize_text(
     if not raw_text:
         return None
     if not _needs_normalize(raw_text):
-        return NormalizedText(text=raw_text, rubies=(), ruby_json="")
+        return NormalizedText(text=raw_text)
     norm = _normalize_slow(raw_text, _build_replacers(locale, manual_textmap, substitutions))
     return NormalizedText(text=norm[0], rubies=norm[1], ruby_json=norm[2]) if norm else None
 
@@ -230,12 +213,9 @@ def normalize_raw_textmap(
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
     if not raw_textmap:
         return [], {}
-    unmapped: set[str] | None = set() if (strict_realnames and substitutions is not None) else None
+    unmapped: set[str] | None = set() if strict_realnames and substitutions is not None else None
     repls = _build_replacers(
-        locale,
-        manual_textmap,
-        substitutions,
-        on_unmapped=unmapped.add if unmapped is not None else None,
+        locale, manual_textmap, substitutions, unmapped.add if unmapped is not None else None
     )
     items, rubies = list[tuple[str, str]](), dict[str, str]()
     app, needs, slow = items.append, _needs_normalize, _normalize_slow
@@ -249,9 +229,9 @@ def normalize_raw_textmap(
             if norm[2]:
                 rubies[tk] = norm[2]
     if unmapped:
-        ids = ", ".join(sorted(unmapped, key=int))
         raise ValueError(
-            f"Unmapped REALNAME placeholder ID(s) missing from config/substitutions.json: {ids}"
+            "Unmapped REALNAME placeholder ID(s) missing from config/substitutions.json: "
+            + ", ".join(sorted(unmapped, key=int))
         )
     items.sort()
     return items, rubies
