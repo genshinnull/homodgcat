@@ -1,126 +1,67 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 from homodgcat.bundle.models import ChangelogEntryRow
 from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
 from homodgcat.core.types import CHANNELS, LOCALES, TEXT_SOURCES, Channel, Locale, TextSource
 from homodgcat.core.version import version_channel
 
-type SnapshotDocMap = Mapping[tuple[Locale, TextSource], Mapping[str, int]]
-
-
-def build_channel_changelog(
-    *,
-    channel: Channel,
-    base_snapshot: SnapshotDocMap,
-    target_snapshot: SnapshotDocMap,
-    distinct_text_by_doc_id: Mapping[int, str] | None = None,
-    locales: tuple[Locale, ...] = LOCALES,
-) -> list[ChangelogEntryRow]:
-    entries: list[ChangelogEntryRow] = []
-    append_entry = entries.append
-    row_cls = ChangelogEntryRow
-    for locale in locales:
-        diff_cache: dict[tuple[int, int], str] = {}
-        for text_source in TEXT_SOURCES:
-            base_keys = base_snapshot.get((locale, text_source))
-            target_keys = target_snapshot.get((locale, text_source))
-            if not target_keys:
-                continue
-            if not base_keys:
-                for text_key in sorted(target_keys):
-                    append_entry(
-                        row_cls(
-                            channel=channel,
-                            locale=locale,
-                            text_source=text_source,
-                            text_key=text_key,
-                            change_kind="added",
-                            old_doc_id=None,
-                            new_doc_id=target_keys[text_key],
-                            diff_json="",
-                        )
-                    )
-                continue
-            base_get = base_keys.get
-            changed = [
-                (key, doc_id, prev_id)
-                for key, doc_id in target_keys.items()
-                if (prev_id := base_get(key)) != doc_id
-            ]
-            if not changed:
-                continue
-            changed.sort()
-            for text_key, new_doc_id, old_doc_id in changed:
-                diff_json = ""
-                if old_doc_id is not None and distinct_text_by_doc_id is not None:
-                    pair_key = (old_doc_id, new_doc_id)
-                    if (cached := diff_cache.get(pair_key)) is None:
-                        old_text = distinct_text_by_doc_id.get(old_doc_id)
-                        new_text = distinct_text_by_doc_id.get(new_doc_id)
-                        cached = diff_cache[pair_key] = (
-                            encode_diff_json(compute_diff_blocks(old_text, new_text, locale=locale))
-                            if old_text is not None and new_text is not None
-                            else ""
-                        )
-                    diff_json = cached
-                append_entry(
-                    row_cls(
-                        channel=channel,
-                        locale=locale,
-                        text_source=text_source,
-                        text_key=text_key,
-                        change_kind="added" if old_doc_id is None else "modified",
-                        old_doc_id=old_doc_id,
-                        new_doc_id=new_doc_id,
-                        diff_json=diff_json,
-                    )
-                )
-    return entries
+type _SnapshotDocMap = Mapping[tuple[Locale, TextSource], Mapping[str, int]]
 
 
 def _effective_base_snapshot(
-    captured_snapshots: Mapping[int, SnapshotDocMap],
+    captured: Mapping[int, _SnapshotDocMap],
     channel: Channel,
     base_code: int,
-    locales: tuple[Locale, ...] = LOCALES,
-) -> SnapshotDocMap:
-    base_snapshot = captured_snapshots[base_code]
-    earlier_codes = sorted(
+    locales: tuple[Locale, ...],
+) -> _SnapshotDocMap:
+    base_snap = captured[base_code]
+    earlier = sorted(
         (
-            code
-            for code in captured_snapshots
-            if code < base_code and (channel == "BETA" or version_channel(code) == "REL")
+            c
+            for c in captured
+            if c < base_code and (channel == "BETA" or version_channel(c) == "REL")
         ),
         reverse=True,
     )
-    if not earlier_codes:
-        return base_snapshot
-    resolved: dict[tuple[Locale, TextSource], Mapping[str, int]] = dict(base_snapshot)
-    for locale in locales:
-        for text_source in TEXT_SOURCES:
-            pair = (locale, text_source)
-            if resolved.get(pair):
-                continue
-            for fallback_code in earlier_codes:
-                if fallback_map := captured_snapshots[fallback_code].get(pair):
-                    resolved[pair] = fallback_map
-                    break
-    return resolved
+    if not earlier:
+        return base_snap
+    return {
+        **base_snap,
+        **{
+            pair: fb
+            for loc in locales
+            for src in TEXT_SOURCES
+            if not base_snap.get(pair := (loc, src))
+            and (fb := next((v for c in earlier if (v := captured[c].get(pair))), None)) is not None
+        },
+    }
 
 
 def build_changelogs(
     *,
-    captured_snapshots: Mapping[int, SnapshotDocMap],
+    captured_snapshots: Mapping[int, _SnapshotDocMap],
     latest_rel_code: int | None,
     previous_rel_code: int | None,
     latest_beta_code: int | None,
     previous_beta_base_code: int | None,
-    distinct_text_by_doc_id: Mapping[int, str] | None = None,
+    distinct_text_by_doc_id: Mapping[int, str] | Sequence[str] | None = None,
     locales: tuple[Locale, ...] = LOCALES,
 ) -> list[ChangelogEntryRow]:
+    get_text: Callable[[int], str | None] | None = None
+    if isinstance(distinct_text_by_doc_id, Sequence):
+        seq, seq_len = distinct_text_by_doc_id, len(distinct_text_by_doc_id)
+
+        def _seq_get(i: int) -> str | None:
+            return seq[i] if 1 <= i < seq_len else None
+
+        get_text = _seq_get
+    elif isinstance(distinct_text_by_doc_id, Mapping):
+        get_text = distinct_text_by_doc_id.get
+
     entries: list[ChangelogEntryRow] = []
+    append_entry, row_cls = entries.append, ChangelogEntryRow
     for channel, base_code, target_code in zip(
         CHANNELS,
         (previous_rel_code, previous_beta_base_code),
@@ -128,21 +69,42 @@ def build_changelogs(
         strict=True,
     ):
         if (
-            base_code is not None
-            and target_code is not None
-            and base_code in captured_snapshots
-            and (target_snapshot := captured_snapshots.get(target_code)) is not None
+            base_code is None
+            or target_code is None
+            or base_code not in captured_snapshots
+            or (target_snap := captured_snapshots.get(target_code)) is None
         ):
-            base_snapshot = _effective_base_snapshot(
-                captured_snapshots, channel, base_code, locales=locales
-            )
-            entries.extend(
-                build_channel_changelog(
-                    channel=channel,
-                    base_snapshot=base_snapshot,
-                    target_snapshot=target_snapshot,
-                    distinct_text_by_doc_id=distinct_text_by_doc_id,
-                    locales=locales,
-                )
-            )
+            continue
+        base_snap = _effective_base_snapshot(captured_snapshots, channel, base_code, locales)
+        for loc in locales:
+            diff_cache: dict[tuple[int, int], str] = {}
+            for src in TEXT_SOURCES:
+                if not (target_keys := target_snap.get((loc, src))):
+                    continue
+                bget = (base_snap.get((loc, src)) or {}).get
+                for text_key, new_id, old_id in sorted(
+                    (k, d, p) for k, d in target_keys.items() if (p := bget(k)) != d
+                ):
+                    diff_json = ""
+                    if old_id is not None and get_text is not None:
+                        if (cached := diff_cache.get(pk := (old_id, new_id))) is None:
+                            ot, nt = get_text(old_id), get_text(new_id)
+                            cached = diff_cache[pk] = (
+                                encode_diff_json(compute_diff_blocks(ot, nt, locale=loc))
+                                if ot is not None and nt is not None
+                                else ""
+                            )
+                        diff_json = cached
+                    append_entry(
+                        row_cls(
+                            channel=channel,
+                            locale=loc,
+                            text_source=src,
+                            text_key=text_key,
+                            change_kind="added" if old_id is None else "modified",
+                            old_doc_id=old_id,
+                            new_doc_id=new_id,
+                            diff_json=diff_json,
+                        )
+                    )
     return entries

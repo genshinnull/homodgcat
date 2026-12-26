@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import codecs
+import itertools
 import logging
 import re
 from collections.abc import Callable, Sequence
-from itertools import compress, filterfalse, repeat
+from dataclasses import dataclass, field
+from itertools import compress, repeat
 from typing import Protocol, cast
 
 import msgspec
@@ -16,7 +18,6 @@ from homodgcat.sources.git_reader import GitSnapshotReader
 
 logger = logging.getLogger(__name__)
 _TEXTMAP_STR_DECODER = msgspec.json.Decoder(dict[str, str])
-
 _TEXTMAP_PRIMARY_RE: dict[Locale, re.Pattern[str]] = {
     "CHS": re.compile(r"^Text(?:Map)?CHS(?:_\d+)?\.json$"),
     "EN": re.compile(r"^Text(?:Map)?EN(?:_\d+)?\.json$"),
@@ -37,6 +38,9 @@ _UTF8_MULTIBYTE_RE = re.compile(
     rb"|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}"
     rb"|\xf4[\x80-\x8f][\x80-\xbf]{2})"
 )
+_CHUNK_DIFF_MIN_BYTES = 4_000_000
+_CHUNK_ANCHOR_BY_LOCALE: dict[Locale, bytes] = {"CHS": b'\xe3\x80\x82",', "EN": b'.",'}
+type _ChunkPathEntry = tuple[bytes, bytes, bytes, int, dict[bytes, int], bytes]
 
 
 class FileReader(Protocol):
@@ -62,18 +66,16 @@ def _decode_text(
             fallbacks.append(("gb18030", locale == "EN"))
             if locale != "CHS" and _UTF8_MULTIBYTE_RE.search(raw) is None:
                 fallbacks.append(("cp1252", False))
-        for encoding, reject_cjk in fallbacks:
+        for enc, reject_cjk in fallbacks:
             try:
-                decoded = raw.decode(encoding)
+                decoded = raw.decode(enc)
             except UnicodeDecodeError:
                 continue
-            has_control_chars = any(
-                (ord(char) < 0x20 and char not in "\t\n\r") or 0x7F <= ord(char) <= 0x9F
-                for char in decoded
-            )
-            if not has_control_chars and (not reject_cjk or cjk_ratio(decoded) == 0.0):
+            if not any(
+                (ord(c) < 0x20 and c not in "\t\n\r") or 0x7F <= ord(c) <= 0x9F for c in decoded
+            ) and (not reject_cjk or cjk_ratio(decoded) == 0.0):
                 logger.debug(
-                    "%sDecoded non-UTF-8 %s using fallback encoding %s", prefix, context, encoding
+                    "%sDecoded non-UTF-8 %s using fallback encoding %s", prefix, context, enc
                 )
                 return decoded.removeprefix("\ufeff")
         logger.warning(
@@ -83,40 +85,39 @@ def _decode_text(
 
 
 def cjk_ratio(text: str) -> float:
-    total_chars = cjk_chars = 0
-    for char in text:
-        if not char.isspace():
-            total_chars += 1
-            code_point = ord(char)
-            cjk_chars += (
-                0x4E00 <= code_point <= 0x9FFF
-                or 0x3400 <= code_point <= 0x4DBF
-                or 0xF900 <= code_point <= 0xFAFF
-                or 0x20000 <= code_point <= 0x2A6DF
+    total = cjk = 0
+    for ch in text:
+        if not ch.isspace():
+            total += 1
+            cp = ord(ch)
+            cjk += (
+                0x4E00 <= cp <= 0x9FFF
+                or 0x3400 <= cp <= 0x4DBF
+                or 0xF900 <= cp <= 0xFAFF
+                or 0x20000 <= cp <= 0x2A6DF
             )
-    return (cjk_chars / total_chars) if total_chars else 0.0
+    return cjk / total if total else 0.0
 
 
 def _best_candidate(candidates: Sequence[tuple[str, str]], locale: Locale) -> tuple[str, str, bool]:
     scored = [
         (
-            2
-            if not text.strip()
-            else (0 if (ratio == 0.0 if locale == "EN" else ratio > 0.0) else 1),
-            ratio if locale == "EN" else -ratio,
-            path,
-            text,
+            2 if not t.strip() else (0 if (r == 0.0 if locale == "EN" else r > 0.0) else 1),
+            r if locale == "EN" else -r,
+            p,
+            t,
         )
-        for path, text in candidates
-        for ratio in (cjk_ratio(text),)
+        for p, t in candidates
+        for r in (cjk_ratio(t),)
     ]
-    best_tier = min(entry[0] for entry in scored)
-    top_candidates = [entry for entry in scored if entry[0] == best_tier]
-    _, _, chosen_path, chosen_text = min(top_candidates, key=lambda entry: (entry[1], entry[2]))
-    normalized_texts = {
-        entry[3].replace("\r\n", "\n").replace("\r", "\n").strip() for entry in top_candidates
-    }
-    return chosen_path, chosen_text, len(normalized_texts) > 1
+    best = min(e[0] for e in scored)
+    top = [e for e in scored if e[0] == best]
+    _, _, path, text = min(top, key=lambda e: (e[1], e[2]))
+    return (
+        path,
+        text,
+        len({e[3].replace("\r\n", "\n").replace("\r", "\n").strip() for e in top}) > 1,
+    )
 
 
 def _strip_locale_suffix(stem: str, locale: Locale) -> str:
@@ -129,24 +130,20 @@ def _decode_cached(
     cache: dict[str, str] | None,
     decoder: Callable[[bytes, str], str],
 ) -> list[str]:
-    git_reader = reader if (cache is not None and isinstance(reader, GitSnapshotReader)) else None
-    blob_oids = [git_reader.blob_oid(path) if git_reader is not None else None for path in paths]
-    misses = [
-        idx for idx, oid in enumerate(blob_oids) if cache is None or oid is None or oid not in cache
-    ]
-    decoded_by_idx: dict[int, str] = {}
+    git_rd = reader if (cache is not None and isinstance(reader, GitSnapshotReader)) else None
+    oids = [git_rd.blob_oid(p) if git_rd is not None else None for p in paths]
+    misses = [i for i, oid in enumerate(oids) if cache is None or oid is None or oid not in cache]
+    decoded: dict[int, str] = {}
     if misses:
-        for idx, raw in zip(
-            misses, read_bytes_batch(reader, [paths[idx] for idx in misses]), strict=True
+        for i, raw in zip(
+            misses, read_bytes_batch(reader, [paths[i] for i in misses]), strict=True
         ):
-            text = decoded_by_idx[idx] = decoder(raw, paths[idx])
-            if cache is not None and (oid := blob_oids[idx]) is not None:
+            decoded[i] = text = decoder(raw, paths[i])
+            if cache is not None and (oid := oids[i]) is not None:
                 cache[oid] = text
-    if cache is None:
-        return [decoded_by_idx[idx] for idx in range(len(paths))]
     return [
-        decoded_by_idx[idx] if idx in decoded_by_idx or oid is None else cache[oid]
-        for idx, oid in enumerate(blob_oids)
+        decoded[i] if (cache is None or i in decoded or oid is None) else cache[oid]
+        for i, oid in enumerate(oids)
     ]
 
 
@@ -157,9 +154,7 @@ def _decode_textmap(raw: bytes, path: str, version_label: str) -> dict[str, str]
         parsed = decode_json_bytes(raw, context=path, version_label=version_label)
         if isinstance(parsed, dict):
             return {
-                key: value
-                for key, value in cast("dict[str, object]", parsed).items()
-                if isinstance(value, str)
+                k: v for k, v in cast("dict[str, object]", parsed).items() if isinstance(v, str)
             }
         if parsed is not None:
             logger.warning(
@@ -172,208 +167,158 @@ def _decode_textmap(raw: bytes, path: str, version_label: str) -> dict[str, str]
 
 
 def _list_textmap_paths(reader: FileReader, locale: Locale) -> tuple[list[str], list[str]]:
-    primary_re, medium_re = _TEXTMAP_PRIMARY_RE[locale], _TEXTMAP_MEDIUM_RE[locale]
-    primary_paths: list[str] = []
-    medium_paths: list[str] = []
-    for path in sorted(reader.list_files("TextMap")):
-        parts = path.split("/")
-        if len(parts) < 2 or parts[0] != "TextMap":
-            continue
-        if primary_re.match(parts[-1]):
-            primary_paths.append(path)
-        elif medium_re.match(parts[-1]):
-            medium_paths.append(path)
-    return primary_paths, medium_paths
+    pre, mre = _TEXTMAP_PRIMARY_RE[locale], _TEXTMAP_MEDIUM_RE[locale]
+    primary, medium = list[str](), list[str]()
+    for p in sorted(reader.list_files("TextMap")):
+        parts = p.split("/")
+        if len(parts) >= 2 and parts[0] == "TextMap":
+            if pre.match(parts[-1]):
+                primary.append(p)
+            elif mre.match(parts[-1]):
+                medium.append(p)
+    return primary, medium
 
 
 def _merge_textmap_blobs(
-    primary_paths: Sequence[str],
-    medium_paths: Sequence[str],
-    blobs_by_path: dict[str, bytes],
+    primary: Sequence[str],
+    medium: Sequence[str],
+    blobs: dict[str, bytes],
     locale: Locale,
-    version_label: str,
+    vlabel: str,
 ) -> dict[str, str]:
-    result: dict[str, str] = {}
-    for paths, warn_fmt in (
-        (
-            primary_paths,
-            "[%s] Duplicate primary TextMap key %s (%s) differs in %s; keeping earlier",
-        ),
-        (
-            medium_paths,
-            "[%s] TextMap key %s (%s) differs in medium file %s; keeping primary",
-        ),
+    res: dict[str, str] = {}
+    for paths, fmt in (
+        (primary, "[%s] Duplicate primary TextMap key %s (%s) differs in %s; keeping earlier"),
+        (medium, "[%s] TextMap key %s (%s) differs in medium file %s; keeping primary"),
     ):
-        for path in paths:
-            decoded = _decode_textmap(blobs_by_path[path], path, version_label)
-            if not result:
-                result = decoded
-            elif decoded.keys().isdisjoint(result):
-                if len(decoded) > len(result):
-                    decoded.update(result)
-                    result = decoded
+        for p in paths:
+            dec = _decode_textmap(blobs[p], p, vlabel)
+            if not res:
+                res = dec
+            elif dec.keys().isdisjoint(res):
+                if len(dec) > len(res):
+                    dec.update(res)
+                    res = dec
                 else:
-                    result.update(decoded)
+                    res.update(dec)
             else:
-                for key, value in decoded.items():
-                    if key in result:
-                        if result[key] != value:
-                            logger.warning(warn_fmt, version_label, key, locale, path)
-                    else:
-                        result[key] = value
-    return result
+                for k, v in dec.items():
+                    if k not in res:
+                        res[k] = v
+                    elif res[k] != v:
+                        logger.warning(fmt, vlabel, k, locale, p)
+    return res
 
 
 def extract_textmap(reader: FileReader, locale: Locale, *, version_label: str) -> dict[str, str]:
-    primary_paths, medium_paths = _list_textmap_paths(reader, locale)
-    if not (all_paths := [*primary_paths, *medium_paths]):
+    primary, medium = _list_textmap_paths(reader, locale)
+    if not (all_paths := [*primary, *medium]):
         return {}
-    blobs = read_bytes_batch(reader, all_paths)
-    blobs_by_path = dict(zip(all_paths, blobs, strict=True))
-    return _merge_textmap_blobs(primary_paths, medium_paths, blobs_by_path, locale, version_label)
-
-
-def _detect_textmap_line_format(blob: bytes) -> tuple[bytes, bytes] | None:
-    raw = blob.removeprefix(UTF8_BOM_BYTES)
-    if raw.startswith(b"{\r\n"):
-        nl, start = b"\r\n", 3
-    elif raw.startswith(b"{\n"):
-        nl, start = b"\n", 2
-    else:
-        return None
-    end_nl = raw.find(nl, start)
-    if end_nl == -1:
-        return None
-    first_line = raw[start:end_nl]
-    quote_pos = first_line.find(b'"')
-    if quote_pos <= 0 or first_line[:quote_pos].strip(b" \t"):
-        return None
-    return nl, first_line[:quote_pos]
-
-
-_CHUNK_DIFF_MIN_BYTES = 4_000_000
-_CHUNK_ANCHOR_BY_LOCALE: dict[Locale, bytes] = {
-    "CHS": b'\xe3\x80\x82",',
-    "EN": b'.",',
-}
-type _ChunkPathEntry = tuple[bytes, bytes, bytes, int, dict[bytes, int], bytes]
-
-
-def _extract_textmap_entry_lines(blob: bytes, nl: bytes, indent: bytes) -> list[bytes] | None:
-    sep = nl + indent
-    lines = blob.split(sep)
-    count = len(lines)
-    if count < 2:
-        return None
-    head = lines[0]
-    if head != b"{" and head != UTF8_BOM_BYTES + b"{":
-        return None
-    tail = lines[-1].rstrip(b" \t\r\n")
-    suffix = nl + b"}"
-    if not tail.endswith(suffix):
-        return None
-    last_entry = tail[: -len(suffix)]
-    if not last_entry:
-        return None
-    if not last_entry.endswith(b","):
-        last_entry = last_entry + b","
-    if count == 2:
-        return [last_entry]
-    lines[0] = last_entry
-    lines.pop()
-    return lines
-
-
-def _detect_textmap_order(blob: bytes, sep: bytes) -> int:
-    pos = blob.find(sep)
-    if pos == -1:
-        return 0
-    seplen = len(sep)
-    keys: list[bytes] = []
-    end_limit = min(len(blob), pos + 16384)
-    for _ in range(16):
-        start = pos + seplen
-        if start >= end_limit or blob[start] != 34:
-            break
-        q_end = blob.find(b'":', start + 1, start + 32)
-        if q_end == -1:
-            break
-        keys.append(blob[start + 1 : q_end])
-        pos = blob.find(sep, q_end + 2, end_limit)
-        if pos == -1:
-            break
-    key_count = len(keys)
-    if key_count < 8:
-        return 0
-    if all(keys[idx] < keys[idx + 1] for idx in range(key_count - 1)):
-        return 1
-    if all(key.isdigit() for key in keys):
-        int_keys = [int(key) for key in keys]
-        if all(int_keys[idx] < int_keys[idx + 1] for idx in range(key_count - 1)):
-            return 2
-    return 0
-
-
-def _split_textmap_chunks(
-    blob: bytes, nl: bytes, indent: bytes, tail_tok: bytes
-) -> tuple[list[bytes], bytes] | None:
-    sep = nl + indent
-    start = 3 if blob.startswith(UTF8_BOM_BYTES) else 0
-    prefix = b"{" + sep
-    if not blob.startswith(prefix, start):
-        return None
-    chunks = blob.split(tail_tok + sep)
-    if len(chunks) < 256:
-        return None
-    body_start = start + len(prefix)
-    if len(chunks[0]) < body_start:
-        return None
-    chunks[0] = chunks[0][body_start:]
-    tail = chunks[-1].rstrip(b" \t\r\n")
-    suffix = nl + b"}"
-    if not tail.endswith(suffix):
-        return None
-    last_chunk = tail[: -len(suffix)]
-    if not last_chunk:
-        return None
-    if not last_chunk.endswith(b","):
-        last_chunk = last_chunk + b","
-    chunks.pop()
-    return chunks, last_chunk
-
-
-def _has_exact_single_line_entries(blob: bytes, nl: bytes, indent: bytes, expected: int) -> bool:
-    start = 3 if blob.startswith(UTF8_BOM_BYTES) else 0
-    end = len(blob)
-    while end > start and blob[end - 1] in (32, 9, 13, 10):
-        end -= 1
-    sep = nl + indent
-    prefix = b"{" + sep
-    suffix = nl + b"}"
-    if not blob.startswith(prefix, start) or not blob.endswith(suffix, start, end):
-        return False
-    body_start = start + len(prefix)
-    body_end = end - len(suffix)
-    if body_end <= body_start or blob[body_start] != 34:
-        return False
-    if blob[body_end - 1] != 34 and not (
-        body_end - 2 >= body_start and blob[body_end - 2 : body_end] == b'",'
-    ):
-        return False
-    n_sep = blob.count(sep, body_start, body_end)
-    return (
-        n_sep + 1 == expected
-        and blob.count(b"\n", body_start, body_end) == n_sep
-        and blob.count(b'",' + sep + b'"', body_start, body_end) == n_sep
+    return _merge_textmap_blobs(
+        primary,
+        medium,
+        dict(zip(all_paths, read_bytes_batch(reader, all_paths), strict=True)),
+        locale,
+        version_label,
     )
 
 
-def _expand_chunk_entry_to_lines(entry: _ChunkPathEntry) -> dict[bytes, int]:
-    nl, indent, tail_tok, _, chunk_dict, last_chunk = entry
+def _detect_line_format(blob: bytes) -> tuple[bytes, bytes] | None:
+    raw = blob.removeprefix(UTF8_BOM_BYTES)
+    nl, start = (
+        (b"\r\n", 3)
+        if raw.startswith(b"{\r\n")
+        else (b"\n", 2)
+        if raw.startswith(b"{\n")
+        else (b"", 0)
+    )
+    if not nl or (end_nl := raw.find(nl, start)) == -1:
+        return None
+    first = raw[start:end_nl]
+    q = first.find(b'"')
+    return (nl, first[:q]) if q > 0 and not first[:q].strip(b" \t") else None
+
+
+def _strip_json_frame(blob: bytes, nl: bytes, indent: bytes) -> tuple[int, int] | None:
+    start, end = 3 if blob.startswith(UTF8_BOM_BYTES) else 0, len(blob)
+    while end > start and blob[end - 1] in (32, 9, 13, 10):
+        end -= 1
+    pre, suf = b"{" + nl + indent, nl + b"}"
+    if not blob.startswith(pre, start) or not blob.endswith(suf, start, end):
+        return None
+    bs, be = start + len(pre), end - len(suf)
+    return (bs, be) if be > bs else None
+
+
+def _split_framed(
+    blob: bytes, nl: bytes, indent: bytes, delim: bytes, min_parts: int, *, strip_head: bool
+) -> tuple[list[bytes], bytes] | None:
+    if (bounds := _strip_json_frame(blob, nl, indent)) is None:
+        return None
+    parts, trim = blob.split(delim), len(blob) - bounds[1]
+    if (
+        len(parts) < min_parts
+        or len(parts[-1]) <= trim
+        or (strip_head and len(parts[0]) < bounds[0])
+    ):
+        return None
+    if strip_head:
+        parts[0] = parts[0][bounds[0] :]
+    last = parts.pop()[:-trim]
+    return parts, last if last.endswith(b",") else last + b","
+
+
+def _blob_entry_lines(blob: bytes) -> list[bytes] | None:
+    if (fmt := _detect_line_format(blob)) is None or (
+        res := _split_framed(blob, fmt[0], fmt[1], fmt[0] + fmt[1], 2, strip_head=False)
+    ) is None:
+        return None
+    parts, last = res
+    parts[0] = last
+    return parts
+
+
+def _detect_order(blob: bytes, sep: bytes) -> int:
+    pos, slen, keys = blob.find(sep), len(sep), list[bytes]()
+    end = min(len(blob), pos + 16384) if pos != -1 else 0
+    while pos != -1 and len(keys) < 16:
+        s = pos + slen
+        if s >= end or blob[s] != 34 or (q := blob.find(b'":', s + 1, s + 32)) == -1:
+            break
+        keys.append(blob[s + 1 : q])
+        pos = blob.find(sep, q + 2, end)
+    if len(keys) < 8:
+        return 0
+    if all(a < b for a, b in itertools.pairwise(keys)):
+        return 1
+    return (
+        2
+        if all(k.isdigit() for k in keys)
+        and all(int(a) < int(b) for a, b in itertools.pairwise(keys))
+        else 0
+    )
+
+
+def _has_exact_single_line_entries(blob: bytes, nl: bytes, indent: bytes, expected: int) -> bool:
+    if (bounds := _strip_json_frame(blob, nl, indent)) is None:
+        return False
+    bs, be = bounds
+    if blob[bs] != 34 or (blob[be - 1] != 34 and not (be - 2 >= bs and blob[be - 2 : be] == b'",')):
+        return False
     sep = nl + indent
-    anchor = tail_tok + sep
-    lines = (anchor.join(chunk_dict) + tail_tok).split(sep) if chunk_dict else []
-    lines.extend(last_chunk.split(sep))
+    n_sep = blob.count(sep, bs, be)
+    return (
+        n_sep + 1 == expected
+        and blob.count(b"\n", bs, be) == n_sep
+        and blob.count(b'",' + sep + b'"', bs, be) == n_sep
+    )
+
+
+def _expand_chunks(entry: _ChunkPathEntry) -> dict[bytes, int]:
+    nl, indent, tail_tok, _, cd, last = entry
+    sep = nl + indent
+    lines = ((tail_tok + sep).join(cd) + tail_tok).split(sep) if cd else []
+    lines.extend(last.split(sep))
     return dict.fromkeys(lines, 0)
 
 
@@ -386,162 +331,72 @@ def _decode_json_lines(lines: Sequence[bytes] | set[bytes]) -> dict[str, str] | 
         return None
 
 
+def _try_build_chunk_entry(
+    blob: bytes, locale: Locale, *, expected_entries: int | None = None
+) -> _ChunkPathEntry | None:
+    if (
+        len(blob) < _CHUNK_DIFF_MIN_BYTES
+        or (fmt := _detect_line_format(blob)) is None
+        or (order := _detect_order(blob, fmt[0] + fmt[1])) == 0
+        or (
+            expected_entries is not None
+            and not _has_exact_single_line_entries(blob, fmt[0], fmt[1], expected_entries)
+        )
+    ):
+        return None
+    tok = _CHUNK_ANCHOR_BY_LOCALE[locale]
+    if (
+        res := _split_framed(blob, fmt[0], fmt[1], tok + fmt[0] + fmt[1], 256, strip_head=True)
+    ) is None:
+        return None
+    cd = dict.fromkeys(res[0], 0)
+    return (fmt[0], fmt[1], tok, order, cd, res[1]) if len(cd) == len(res[0]) else None
+
+
+def _diff_bytes(
+    cur: list[bytes], prev: dict[bytes, int], max_num: int, max_den: int
+) -> tuple[list[bytes], dict[bytes, int]] | None:
+    rem = prev.copy()
+    add = list(compress(cur, map(rem.pop, cur, repeat(1))))
+    if (
+        len(add) > (len(cur) * max_num) // max_den
+        or (len(add) > 1 and len(set(add)) != len(add))
+        or (add and not prev.keys().isdisjoint(add))
+    ):
+        return None
+    return add, rem
+
+
+@dataclass(slots=True)
 class TextMapDeltaState:
-    __slots__ = (
-        "all_keys",
-        "chunks_by_path",
-        "has_lines",
-        "lines_by_path",
-        "oid_by_path",
-        "prev_raw",
-    )
+    has_lines: bool = False
+    lines_by_path: dict[str, dict[bytes, int]] = field(default_factory=dict)
+    chunks_by_path: dict[str, _ChunkPathEntry] = field(default_factory=dict)
+    oid_by_path: dict[str, str] = field(default_factory=dict)
+    all_keys: set[str] | None = None
+    prev_raw: dict[str, str] | None = None
 
-    def __init__(self) -> None:
-        self.has_lines: bool = False
-        self.lines_by_path: dict[str, dict[bytes, int]] = {}
-        self.chunks_by_path: dict[str, _ChunkPathEntry] = {}
-        self.oid_by_path: dict[str, str] = {}
-        self.all_keys: set[str] | None = None
-        self.prev_raw: dict[str, str] | None = None
+    def reset(
+        self,
+        all_keys: set[str],
+        oid_by_path: dict[str, str],
+        prev_raw: dict[str, str] | None = None,
+    ) -> None:
+        self.has_lines, self.lines_by_path, self.chunks_by_path = False, {}, {}
+        self.all_keys, self.oid_by_path, self.prev_raw = all_keys, oid_by_path, prev_raw
 
 
-def _seed_delta_state(
+def _apply_decoded_delta(
     state: TextMapDeltaState,
-    locale: Locale,
-    all_paths: Sequence[str],
-    blobs_by_path: dict[str, bytes],
-    raw_dict: dict[str, str],
+    add_set: set[bytes],
+    rem_set: set[bytes],
     cur_oids: dict[str, str],
-) -> None:
-    state.all_keys = set(raw_dict)
-    state.oid_by_path = cur_oids if len(cur_oids) == len(all_paths) else {}
-    if len(all_paths) == 1:
-        path = all_paths[0]
-        blob = blobs_by_path[path]
-        if (
-            len(blob) >= _CHUNK_DIFF_MIN_BYTES
-            and (fmt := _detect_textmap_line_format(blob)) is not None
-            and (order := _detect_textmap_order(blob, fmt[0] + fmt[1])) != 0
-            and _has_exact_single_line_entries(blob, fmt[0], fmt[1], len(raw_dict))
-        ):
-            nl, indent = fmt
-            tail_tok = _CHUNK_ANCHOR_BY_LOCALE[locale]
-            if (split_res := _split_textmap_chunks(blob, nl, indent, tail_tok)) is not None:
-                chunk_list, last_chunk = split_res
-                chunk_dict = dict.fromkeys(chunk_list, 0)
-                if len(chunk_dict) == len(chunk_list):
-                    state.has_lines = True
-                    state.lines_by_path = {}
-                    state.chunks_by_path = {
-                        path: (nl, indent, tail_tok, order, chunk_dict, last_chunk)
-                    }
-                    state.prev_raw = None
-                    return
-
-    per_path: dict[str, dict[bytes, int]] = {}
-    total_lines = 0
-    ok = bool(all_paths)
-    for path in all_paths:
-        blob = blobs_by_path[path]
-        if (fmt := _detect_textmap_line_format(blob)) is None:
-            ok = False
-            break
-        nl, indent = fmt
-        lines = _extract_textmap_entry_lines(blob, nl, indent)
-        if lines is None or not all(ln and ln[0] == 34 and ln[-1] == 44 for ln in lines):
-            ok = False
-            break
-        line_dict = dict.fromkeys(lines, 0)
-        if len(line_dict) != len(lines):
-            ok = False
-            break
-        per_path[path] = line_dict
-        total_lines += len(line_dict)
-    if ok:
-        if total_lines == len(raw_dict):
-            union_ok = True
-        elif total_lines > len(raw_dict) and len(per_path) > 1:
-            merged_keys: set[bytes] = set()
-            for ld in per_path.values():
-                merged_keys.update(ld)
-            union_ok = len(merged_keys) == len(raw_dict)
-        else:
-            union_ok = False
-        if union_ok:
-            state.has_lines = True
-            state.lines_by_path = per_path
-            state.chunks_by_path = {}
-            state.prev_raw = None
-            return
-    state.has_lines = False
-    state.lines_by_path = {}
-    state.chunks_by_path = {}
-    state.prev_raw = raw_dict
-
-
-def _reconstruct_prev_raw(state: TextMapDeltaState) -> dict[str, str]:
-    if state.prev_raw is not None:
-        return state.prev_raw
-    line_dicts: list[dict[bytes, int]] = list(state.lines_by_path.values())
-    for chunk_entry in state.chunks_by_path.values():
-        line_dicts.append(_expand_chunk_entry_to_lines(chunk_entry))
-    if not line_dicts:
-        return {}
-    if len(line_dicts) == 1:
-        unique_lines: Sequence[bytes] | set[bytes] = list(line_dicts[0])
-    else:
-        merged: set[bytes] = set()
-        for ld in line_dicts:
-            merged.update(ld)
-        unique_lines = merged
-    decoded = _decode_json_lines(unique_lines)
-    return decoded if decoded is not None else {}
-
-
-def _try_chunk_delta(
-    state: TextMapDeltaState,
-    path: str,
-    blob: bytes,
-    cur_oids: dict[str, str],
-) -> tuple[bool, set[str], dict[str, str]] | None:
+    n_paths: int,
+) -> tuple[set[str], dict[str, str]] | None:
     assert state.all_keys is not None
-    prev_nl, prev_indent, tail_tok, prev_order, prev_cd, prev_last = state.chunks_by_path[path]
-    if (fmt := _detect_textmap_line_format(blob)) is None or fmt != (prev_nl, prev_indent):
-        return None
-    sep = prev_nl + prev_indent
-    if _detect_textmap_order(blob, sep) != prev_order:
-        return None
-    if (split_res := _split_textmap_chunks(blob, prev_nl, prev_indent, tail_tok)) is None:
-        return None
-    cur_main, cur_last = split_res
-    rem_cd = prev_cd.copy()
-    add_c = list(compress(cur_main, map(rem_cd.pop, cur_main, repeat(1))))
-    if len(add_c) > len(cur_main) // 3:
-        return None
-    if len(add_c) > 1 and len(set(add_c)) != len(add_c):
-        return None
-    if add_c and not prev_cd.keys().isdisjoint(add_c):
-        return None
-    anchor = tail_tok + sep
-    add_lines = (anchor.join(add_c) + tail_tok).split(sep) if add_c else []
-    rem_lines = (anchor.join(rem_cd) + tail_tok).split(sep) if rem_cd else []
-    if cur_last != prev_last:
-        add_lines.extend(cur_last.split(sep))
-        rem_lines.extend(prev_last.split(sep))
-    if rem_lines and add_lines:
-        rld = dict.fromkeys(rem_lines, 0)
-        add_l = list(compress(add_lines, map(rld.pop, add_lines, repeat(1))))
-        rem_set = set(rld)
-    else:
-        add_l = add_lines
-        rem_set = set(rem_lines)
-    add_set = set(add_l)
-    if len(add_set) != len(add_l):
-        return None
     if not all(ln and ln[0] == 34 and ln[-1] == 44 for ln in add_set):
         return None
-    add_d = _decode_json_lines(add_set)
-    rem_d = _decode_json_lines(rem_set)
+    add_d, rem_d = _decode_json_lines(add_set), _decode_json_lines(rem_set)
     if (
         add_d is None
         or rem_d is None
@@ -554,259 +409,238 @@ def _try_chunk_delta(
         )
     ):
         return None
-    removed_keys = rem_d.keys() - add_d.keys()
-    rem_get = rem_d.get
-    changed_raw = {key: val for key, val in add_d.items() if rem_get(key) != val}
-    if rem_cd:
-        for chunk in rem_cd:
-            del prev_cd[chunk]
+    removed, rget = rem_d.keys() - add_d.keys(), rem_d.get
+    changed = {k: v for k, v in add_d.items() if rget(k) != v}
+    state.all_keys -= removed
+    state.all_keys.update(add_d)
+    state.oid_by_path = cur_oids if len(cur_oids) == n_paths else {}
+    state.prev_raw = None
+    return removed, changed
+
+
+def _seed_delta_state(
+    state: TextMapDeltaState,
+    locale: Locale,
+    all_paths: Sequence[str],
+    blobs: dict[str, bytes],
+    raw_dict: dict[str, str],
+    cur_oids: dict[str, str],
+) -> None:
+    state.reset(set(raw_dict), cur_oids if len(cur_oids) == len(all_paths) else {})
+    if len(all_paths) == 1 and (
+        entry := _try_build_chunk_entry(blobs[all_paths[0]], locale, expected_entries=len(raw_dict))
+    ):
+        state.has_lines, state.chunks_by_path = True, {all_paths[0]: entry}
+        return
+    per_path, total = dict[str, dict[bytes, int]](), 0
+    for p in all_paths:
+        if (
+            (lines := _blob_entry_lines(blobs[p])) is None
+            or not all(ln and ln[0] == 34 and ln[-1] == 44 for ln in lines)
+            or len(ld := dict.fromkeys(lines, 0)) != len(lines)
+        ):
+            break
+        per_path[p] = ld
+        total += len(ld)
+    if (
+        len(per_path) == len(all_paths)
+        and per_path
+        and (
+            total == len(raw_dict)
+            or (
+                total > len(raw_dict)
+                and len(per_path) > 1
+                and len(set[bytes]().union(*per_path.values())) == len(raw_dict)
+            )
+        )
+    ):
+        state.has_lines, state.lines_by_path = True, per_path
+    else:
+        state.prev_raw = raw_dict
+
+
+def _try_chunk_delta(
+    state: TextMapDeltaState, path: str, blob: bytes, cur_oids: dict[str, str]
+) -> tuple[bool, set[str], dict[str, str]] | None:
+    nl, indent, tok, order, prev_cd, prev_last = state.chunks_by_path[path]
+    sep = nl + indent
+    if (
+        _detect_line_format(blob) != (nl, indent)
+        or _detect_order(blob, sep) != order
+        or (split := _split_framed(blob, nl, indent, tok + sep, 256, strip_head=True)) is None
+        or (cdiff := _diff_bytes(split[0], prev_cd, 1, 3)) is None
+    ):
+        return None
+    add_c, rem_cd = cdiff
+    anchor = tok + sep
+    add_lines = (anchor.join(add_c) + tok).split(sep) if add_c else []
+    rem_lines = (anchor.join(rem_cd) + tok).split(sep) if rem_cd else []
+    if split[1] != prev_last:
+        add_lines.extend(split[1].split(sep))
+        rem_lines.extend(prev_last.split(sep))
+    if rem_lines and add_lines:
+        rld = dict.fromkeys(rem_lines, 0)
+        add_l, rem_set = list(compress(add_lines, map(rld.pop, add_lines, repeat(1)))), set(rld)
+    else:
+        add_l, rem_set = add_lines, set(rem_lines)
+    add_set = set(add_l)
+    if (
+        len(add_set) != len(add_l)
+        or (delta := _apply_decoded_delta(state, add_set, rem_set, cur_oids, 1)) is None
+    ):
+        return None
+    for c in rem_cd:
+        del prev_cd[c]
     if add_c:
         prev_cd.update(dict.fromkeys(add_c, 0))
-    state.chunks_by_path[path] = (prev_nl, prev_indent, tail_tok, prev_order, prev_cd, cur_last)
-    if removed_keys:
-        state.all_keys -= removed_keys
-    if add_d:
-        state.all_keys.update(add_d)
-    state.oid_by_path = cur_oids if len(cur_oids) == 1 else {}
-    state.prev_raw = None
-    return True, removed_keys, changed_raw
+    state.chunks_by_path[path] = (nl, indent, tok, order, prev_cd, split[1])
+    return True, delta[0], delta[1]
+
+
+def _try_line_delta(
+    state: TextMapDeltaState,
+    locale: Locale,
+    reader: FileReader,
+    all_paths: Sequence[str],
+    cur_oids: dict[str, str],
+    blobs: dict[str, bytes],
+) -> tuple[bool, set[str], dict[str, str]] | None:
+    for p, ce in state.chunks_by_path.items():
+        state.lines_by_path[p] = _expand_chunks(ce)
+    state.chunks_by_path.clear()
+    unchanged = {
+        p
+        for p in all_paths
+        if p in state.lines_by_path and (o := cur_oids.get(p)) and o == state.oid_by_path.get(p)
+    }
+    if to_read := [p for p in all_paths if p not in unchanged and p not in blobs]:
+        blobs.update(zip(to_read, read_bytes_batch(reader, to_read), strict=True))
+    per_path: dict[str, tuple[list[bytes], dict[bytes, int], dict[bytes, int] | None]] = {}
+    all_add, all_rem = set[bytes](), set[bytes]()
+    for p in (p for p in all_paths if p not in unchanged):
+        if (cur_lines := _blob_entry_lines(blobs[p])) is None:
+            return None
+        if (prev_d := state.lines_by_path.get(p)) is None:
+            if len(nd := dict.fromkeys(cur_lines, 0)) != len(cur_lines):
+                return None
+            add_l, rem_d, new_opt = cur_lines, dict[bytes, int](), nd
+        elif (diff := _diff_bytes(cur_lines, prev_d, 9, 10)) is None:
+            return None
+        else:
+            add_l, rem_d, new_opt = diff[0], diff[1], None
+        per_path[p] = (add_l, rem_d, new_opt)
+        all_add.update(add_l)
+        all_rem.update(rem_d)
+    dropped = [p for p in state.lines_by_path if p not in set(all_paths)]
+    for p in dropped:
+        all_rem.update(state.lines_by_path[p])
+    if len(state.lines_by_path) > 1 or len(all_paths) > 1:
+        raw_add = all_add
+        if all_add:
+            prev_dicts = tuple(state.lines_by_path.values())
+            all_add = {ln for ln in all_add if all(ln not in d for d in prev_dicts)}
+        if all_rem:
+            all_rem -= raw_add
+            for p in unchanged:
+                all_rem = {ln for ln in all_rem if ln not in state.lines_by_path[p]}
+            for p, (_, rem_d, nd) in per_path.items():
+                if not all_rem:
+                    break
+                if nd is not None:
+                    all_rem = {ln for ln in all_rem if ln not in nd}
+                else:
+                    pd = state.lines_by_path[p]
+                    all_rem = {ln for ln in all_rem if ln not in pd or ln in rem_d}
+    elif moved := (all_add & all_rem):
+        all_add -= moved
+        all_rem -= moved
+    if (delta := _apply_decoded_delta(state, all_add, all_rem, cur_oids, len(all_paths))) is None:
+        return None
+    for p in dropped:
+        del state.lines_by_path[p]
+    for p, (add_l, rem_d, nd) in per_path.items():
+        if nd is not None:
+            state.lines_by_path[p] = nd
+        else:
+            ld = state.lines_by_path[p]
+            for ln in rem_d:
+                del ld[ln]
+            if add_l:
+                ld.update(dict.fromkeys(add_l, 0))
+    if (
+        len(all_paths) == 1
+        and len(state.lines_by_path) == 1
+        and (sp := all_paths[0]) in blobs
+        and (entry := _try_build_chunk_entry(blobs[sp], locale)) is not None
+    ):
+        state.chunks_by_path[sp] = entry
+        state.lines_by_path.clear()
+    return True, delta[0], delta[1]
 
 
 def extract_textmap_delta(
-    reader: FileReader,
-    locale: Locale,
-    *,
-    version_label: str,
-    state: TextMapDeltaState,
+    reader: FileReader, locale: Locale, *, version_label: str, state: TextMapDeltaState
 ) -> tuple[bool, set[str], dict[str, str]]:
-    primary_paths, medium_paths = _list_textmap_paths(reader, locale)
-    all_paths = [*primary_paths, *medium_paths]
+    primary, medium = _list_textmap_paths(reader, locale)
+    all_paths = [*primary, *medium]
     if not all_paths:
-        if state.all_keys is not None:
-            removed = state.all_keys
-            state.has_lines = False
-            state.lines_by_path = {}
-            state.chunks_by_path = {}
-            state.oid_by_path = {}
-            state.all_keys = set()
-            state.prev_raw = {}
-            return True, removed, {}
-        state.all_keys = set()
-        state.prev_raw = {}
-        return False, set(), {}
-
-    git_reader = reader if isinstance(reader, GitSnapshotReader) else None
-    cur_oids = (
-        {p: oid for p in all_paths if (oid := git_reader.blob_oid(p)) is not None}
-        if git_reader is not None
-        else {}
-    )
+        had, removed = (
+            state.all_keys is not None,
+            state.all_keys if state.all_keys is not None else set[str](),
+        )
+        state.reset(set(), {}, {})
+        return had, removed, {}
+    git_rd = reader if isinstance(reader, GitSnapshotReader) else None
+    cur_oids = {p: o for p in all_paths if (o := git_rd.blob_oid(p)) is not None} if git_rd else {}
     if (
         state.all_keys is not None
         and len(cur_oids) == len(all_paths)
         and cur_oids == state.oid_by_path
     ):
         return True, set(), {}
-
-    blobs_by_path: dict[str, bytes] = {}
-    if (
-        state.has_lines
-        and state.all_keys is not None
-        and len(all_paths) == 1
-        and len(state.chunks_by_path) == 1
-        and not state.lines_by_path
-        and (single_path := all_paths[0]) in state.chunks_by_path
-    ):
-        single_blob = read_bytes_batch(reader, [single_path])[0]
-        blobs_by_path[single_path] = single_blob
-        if (chunk_res := _try_chunk_delta(state, single_path, single_blob, cur_oids)) is not None:
-            return chunk_res
-
-    if (
-        state.has_lines
-        and state.all_keys is not None
-        and (state.lines_by_path or state.chunks_by_path)
-    ):
-        if state.chunks_by_path:
-            for c_path, c_entry in state.chunks_by_path.items():
-                state.lines_by_path[c_path] = _expand_chunk_entry_to_lines(c_entry)
-            state.chunks_by_path.clear()
-        unchanged_paths = {
-            p
-            for p in all_paths
-            if p in state.lines_by_path
-            and (oid := cur_oids.get(p)) is not None
-            and oid == state.oid_by_path.get(p)
-        }
-        paths_to_read = [
-            p for p in all_paths if p not in unchanged_paths and p not in blobs_by_path
-        ]
-        if paths_to_read:
-            blobs_by_path.update(
-                zip(paths_to_read, read_bytes_batch(reader, paths_to_read), strict=True)
-            )
-        paths_to_process = [p for p in all_paths if p not in unchanged_paths]
-        per_path_updates: dict[
-            str, tuple[list[bytes], dict[bytes, int], dict[bytes, int] | None]
-        ] = {}
-        all_add_set: set[bytes] = set()
-        all_rem_set: set[bytes] = set()
-        ok = True
-        for path in paths_to_process:
-            blob = blobs_by_path[path]
-            if (fmt := _detect_textmap_line_format(blob)) is None:
-                ok = False
-                break
-            nl, indent = fmt
-            cur_lines = _extract_textmap_entry_lines(blob, nl, indent)
-            if cur_lines is None:
-                ok = False
-                break
-            prev_dict = state.lines_by_path.get(path)
-            if prev_dict is None:
-                new_dict = dict.fromkeys(cur_lines, 0)
-                if len(new_dict) != len(cur_lines):
-                    ok = False
-                    break
-                add_l = cur_lines
-                rem_d: dict[bytes, int] = {}
-                per_path_updates[path] = (add_l, rem_d, new_dict)
-            else:
-                rem_d = prev_dict.copy()
-                add_l = list(compress(cur_lines, map(rem_d.pop, cur_lines, repeat(1))))
-                if len(add_l) > (len(cur_lines) * 9) // 10:
-                    ok = False
-                    break
-                if len(add_l) > 1 and len(set(add_l)) != len(add_l):
-                    ok = False
-                    break
-                if add_l and not prev_dict.keys().isdisjoint(add_l):
-                    ok = False
-                    break
-                per_path_updates[path] = (add_l, rem_d, None)
-            all_add_set.update(add_l)
-            all_rem_set.update(rem_d)
-        if ok:
-            cur_path_set = set(all_paths)
-            dropped_paths = [p for p in state.lines_by_path if p not in cur_path_set]
-            for path in dropped_paths:
-                all_rem_set.update(state.lines_by_path[path])
-            if len(state.lines_by_path) > 1 or len(all_paths) > 1:
-                raw_add_set = all_add_set
-                if all_add_set:
-                    filtered_add = all_add_set
-                    for prev_d in state.lines_by_path.values():
-                        if not filtered_add:
-                            break
-                        filtered_add = set(filterfalse(prev_d.__contains__, filtered_add))
-                    all_add_set = filtered_add
-                if all_rem_set:
-                    all_rem_set -= raw_add_set
-                    for path in unchanged_paths:
-                        if not all_rem_set:
-                            break
-                        all_rem_set = set(
-                            filterfalse(state.lines_by_path[path].__contains__, all_rem_set)
-                        )
-                    for path, (_, rem_d, new_dict) in per_path_updates.items():
-                        if not all_rem_set:
-                            break
-                        if new_dict is not None:
-                            all_rem_set = set(filterfalse(new_dict.__contains__, all_rem_set))
-                        else:
-                            prev_d = state.lines_by_path[path]
-                            surviving = all_rem_set.intersection(prev_d)
-                            if surviving and rem_d:
-                                surviving = set(filterfalse(rem_d.__contains__, surviving))
-                            if surviving:
-                                all_rem_set.difference_update(surviving)
-            elif moved := (all_add_set & all_rem_set):
-                all_add_set -= moved
-                all_rem_set -= moved
-            if all(ln and ln[0] == 34 and ln[-1] == 44 for ln in all_add_set):
-                add_d = _decode_json_lines(all_add_set)
-                rem_d_dec = _decode_json_lines(all_rem_set)
-                if (
-                    add_d is not None
-                    and rem_d_dec is not None
-                    and len(add_d) == len(all_add_set)
-                    and len(rem_d_dec) == len(all_rem_set)
-                    and (
-                        add_d.keys().isdisjoint(state.all_keys)
-                        if not rem_d_dec
-                        else (add_d.keys() - rem_d_dec.keys()).isdisjoint(state.all_keys)
-                    )
-                ):
-                    removed_keys = rem_d_dec.keys() - add_d.keys()
-                    rem_get = rem_d_dec.get
-                    changed_raw = {k: v for k, v in add_d.items() if rem_get(k) != v}
-                    for path in dropped_paths:
-                        del state.lines_by_path[path]
-                    for path, (add_l, rem_d, new_dict) in per_path_updates.items():
-                        if new_dict is not None:
-                            state.lines_by_path[path] = new_dict
-                        else:
-                            line_dict = state.lines_by_path[path]
-                            if rem_d:
-                                for ln in rem_d:
-                                    del line_dict[ln]
-                            if add_l:
-                                line_dict.update(dict.fromkeys(add_l, 0))
-                    if removed_keys:
-                        state.all_keys -= removed_keys
-                    if add_d:
-                        state.all_keys.update(add_d)
-                    state.oid_by_path = cur_oids if len(cur_oids) == len(all_paths) else {}
-                    state.prev_raw = None
-                    if (
-                        len(all_paths) == 1
-                        and len(state.lines_by_path) == 1
-                        and (s_path := all_paths[0]) in blobs_by_path
-                        and len(s_blob := blobs_by_path[s_path]) >= _CHUNK_DIFF_MIN_BYTES
-                        and (s_fmt := _detect_textmap_line_format(s_blob)) is not None
-                        and (s_ord := _detect_textmap_order(s_blob, s_fmt[0] + s_fmt[1])) != 0
-                        and (
-                            s_split := _split_textmap_chunks(
-                                s_blob, s_fmt[0], s_fmt[1], _CHUNK_ANCHOR_BY_LOCALE[locale]
-                            )
-                        )
-                        is not None
-                    ):
-                        s_chunks, s_last = s_split
-                        s_cd = dict.fromkeys(s_chunks, 0)
-                        if len(s_cd) == len(s_chunks):
-                            state.chunks_by_path[s_path] = (
-                                s_fmt[0],
-                                s_fmt[1],
-                                _CHUNK_ANCHOR_BY_LOCALE[locale],
-                                s_ord,
-                                s_cd,
-                                s_last,
-                            )
-                            state.lines_by_path.clear()
-                    return True, removed_keys, changed_raw
-
-    missing_paths = [p for p in all_paths if p not in blobs_by_path]
-    if missing_paths:
-        blobs_by_path.update(
-            zip(missing_paths, read_bytes_batch(reader, missing_paths), strict=True)
-        )
-    raw_dict = _merge_textmap_blobs(
-        primary_paths, medium_paths, blobs_by_path, locale, version_label
-    )
+    blobs: dict[str, bytes] = {}
+    if state.has_lines and state.all_keys is not None:
+        if (
+            len(all_paths) == 1
+            and len(state.chunks_by_path) == 1
+            and not state.lines_by_path
+            and (sp := all_paths[0]) in state.chunks_by_path
+        ):
+            blobs[sp] = read_bytes_batch(reader, [sp])[0]
+            if (res := _try_chunk_delta(state, sp, blobs[sp], cur_oids)) is not None:
+                return res
+        if (state.lines_by_path or state.chunks_by_path) and (
+            res := _try_line_delta(state, locale, reader, all_paths, cur_oids, blobs)
+        ) is not None:
+            return res
+    if missing := [p for p in all_paths if p not in blobs]:
+        blobs.update(zip(missing, read_bytes_batch(reader, missing), strict=True))
+    raw_dict = _merge_textmap_blobs(primary, medium, blobs, locale, version_label)
     if state.all_keys is not None:
-        prev_raw = _reconstruct_prev_raw(state)
-        prev_get = prev_raw.get
-        changed_raw = {key: value for key, value in raw_dict.items() if prev_get(key) != value}
-        n_new = sum(1 for key in changed_raw if key not in prev_raw)
-        if len(prev_raw) - len(raw_dict) + n_new > 0:
-            removed_keys = prev_raw.keys() - raw_dict.keys()
+        if state.prev_raw is not None:
+            prev_raw = state.prev_raw
         else:
-            removed_keys = set()
-        _seed_delta_state(state, locale, all_paths, blobs_by_path, raw_dict, cur_oids)
-        return True, removed_keys, changed_raw
-    _seed_delta_state(state, locale, all_paths, blobs_by_path, raw_dict, cur_oids)
-    return False, set(), raw_dict
+            dicts = [
+                *state.lines_by_path.values(),
+                *(_expand_chunks(e) for e in state.chunks_by_path.values()),
+            ]
+            lines: Sequence[bytes] | set[bytes] = (
+                list(dicts[0]) if len(dicts) == 1 else set[bytes]().union(*dicts) if dicts else ()
+            )
+            prev_raw = dec if (dec := _decode_json_lines(lines)) is not None else {}
+        pget = prev_raw.get
+        changed = {k: v for k, v in raw_dict.items() if pget(k) != v}
+        n_new = sum(1 for k in changed if k not in prev_raw)
+        removed_keys: set[str] = (
+            prev_raw.keys() - raw_dict.keys()
+            if len(prev_raw) - len(raw_dict) + n_new > 0
+            else set()
+        )
+        out = (True, removed_keys, changed)
+    else:
+        out = (False, set[str](), raw_dict)
+    _seed_delta_state(state, locale, all_paths, blobs, raw_dict, cur_oids)
+    return out
 
 
 def parse_supplementary_readable_key(filename: str, locale: Locale) -> str | None:
@@ -814,8 +648,12 @@ def parse_supplementary_readable_key(filename: str, locale: Locale) -> str | Non
         matches := _BRACKETED_ID_RE.findall(filename[:-4])
     ):
         return None
-    stripped = _DUPLICATE_NUMBER_RE.sub("", matches[-1].strip()).strip()
-    return _strip_locale_suffix(stripped, locale).strip() or None
+    return (
+        _strip_locale_suffix(
+            _DUPLICATE_NUMBER_RE.sub("", matches[-1].strip()).strip(), locale
+        ).strip()
+        or None
+    )
 
 
 def strip_anime_book_header(text: str) -> str:
@@ -823,59 +661,50 @@ def strip_anime_book_header(text: str) -> str:
 
 
 def _extract_readable(
-    reader: FileReader,
-    locale: Locale,
-    version_label: str,
-    cache: dict[str, str] | None,
-    is_supplementary: bool,
+    reader: FileReader, locale: Locale, vlabel: str, cache: dict[str, str] | None, is_supp: bool
 ) -> dict[str, str]:
-    prefixes = (
-        (f"{locale}/", f"Readable/{locale}/") if is_supplementary else (f"Readable/{locale}/",)
-    )
-    raw_paths = reader.list_files() if is_supplementary else reader.list_files(f"Readable/{locale}")
+    prefixes = (f"{locale}/", f"Readable/{locale}/") if is_supp else (f"Readable/{locale}/",)
     entries: list[tuple[str, str]] = []
-    for path in sorted(raw_paths):
-        if not path.startswith(prefixes) or not path.lower().endswith(".txt"):
+    for p in sorted(reader.list_files() if is_supp else reader.list_files(f"Readable/{locale}")):
+        if not p.startswith(prefixes) or not p.lower().endswith(".txt"):
             continue
-        filename = path.rsplit("/", 1)[-1]
-        if is_supplementary:
-            if (text_key := parse_supplementary_readable_key(filename, locale)) is None:
+        fname = p.rsplit("/", 1)[-1]
+        if is_supp:
+            if (tk := parse_supplementary_readable_key(fname, locale)) is None:
                 logger.warning(
-                    "[%s] Skipping supplementary Readable without bracketed ID: %s",
-                    version_label,
-                    path,
+                    "[%s] Skipping supplementary Readable without bracketed ID: %s", vlabel, p
                 )
                 continue
-        elif not (text_key := _strip_locale_suffix(filename[:-4], locale)):
+        elif not (tk := _strip_locale_suffix(fname[:-4], locale)):
             continue
-        entries.append((text_key, path))
+        entries.append((tk, p))
 
-    def _decode_entry(raw: bytes, path: str) -> str:
-        text = _decode_text(raw, context=path, locale=locale, version_label=version_label)
-        return strip_anime_book_header(text) if is_supplementary else text
+    def _dec(raw: bytes, p: str) -> str:
+        t = _decode_text(raw, context=p, locale=locale, version_label=vlabel)
+        return strip_anime_book_header(t) if is_supp else t
 
-    contents = _decode_cached(reader, [path for _, path in entries], cache, _decode_entry)
+    contents = _decode_cached(reader, [p for _, p in entries], cache, _dec)
     by_key: dict[str, list[tuple[str, str]]] = {}
-    for (text_key, path), content in zip(entries, contents, strict=True):
-        by_key.setdefault(text_key, []).append((path, content))
-    label = "Supplementary" if is_supplementary else "Official"
-    result: dict[str, str] = {}
-    for text_key, candidates in by_key.items():
-        if len(candidates) == 1:
-            result[text_key] = candidates[0][1]
+    for (tk, p), content in zip(entries, contents, strict=True):
+        by_key.setdefault(tk, []).append((p, content))
+    label = "Supplementary" if is_supp else "Official"
+    out: dict[str, str] = {}
+    for tk, cands in by_key.items():
+        if len(cands) == 1:
+            out[tk] = cands[0][1]
         else:
-            chosen_path, chosen_text, is_ambiguous = _best_candidate(candidates, locale)
-            (logger.warning if is_ambiguous else logger.debug)(
+            cp, ct, amb = _best_candidate(cands, locale)
+            (logger.warning if amb else logger.debug)(
                 "[%s] %s Readable collision for (%s, %s) among %s; selected %s",
-                version_label,
+                vlabel,
                 label,
                 locale,
-                text_key,
-                [path for path, _ in candidates],
-                chosen_path,
+                tk,
+                [p for p, _ in cands],
+                cp,
             )
-            result[text_key] = chosen_text
-    return result
+            out[tk] = ct
+    return out
 
 
 def extract_readable_official(
@@ -918,9 +747,7 @@ def parse_subtitle_srt(
             exc,
         )
         return ""
-    return "\n".join(
-        line for event in subs for line in event.plaintext.splitlines() if line.strip()
-    )
+    return "\n".join(ln for ev in subs for ln in ev.plaintext.splitlines() if ln.strip())
 
 
 def extract_subtitle(
@@ -932,44 +759,38 @@ def extract_subtitle(
 ) -> dict[str, str]:
     prefix = f"Subtitle/{locale}/"
     by_stem: dict[str, tuple[int, str]] = {}
-    for path in sorted(reader.list_files(f"Subtitle/{locale}")):
-        if not path.startswith(prefix):
+    for p in sorted(reader.list_files(f"Subtitle/{locale}")):
+        if not p.startswith(prefix):
             continue
-        filename = path.rsplit("/", 1)[-1]
-        lower_name = filename.lower()
-        priority = 0 if lower_name.endswith(".srt") else 1 if lower_name.endswith(".txt") else -1
-        if priority >= 0 and (
-            (existing := by_stem.get(stem := filename[:-4])) is None or priority < existing[0]
-        ):
-            by_stem[stem] = (priority, path)
+        name = p.rsplit("/", 1)[-1]
+        low = name.lower()
+        prio = 0 if low.endswith(".srt") else 1 if low.endswith(".txt") else -1
+        if prio >= 0 and ((cur := by_stem.get(stem := name[:-4])) is None or prio < cur[0]):
+            by_stem[stem] = (prio, p)
     by_key: dict[str, tuple[int, str]] = {}
-    for stem, (priority, path) in sorted(by_stem.items()):
-        if not (text_key := _strip_locale_suffix(stem, locale)):
+    for stem, cand in sorted(by_stem.items()):
+        if not (tk := _strip_locale_suffix(stem, locale)):
             continue
-        if (existing := by_key.get(text_key)) is None:
-            by_key[text_key] = (priority, path)
+        if (ex := by_key.get(tk)) is None:
+            by_key[tk] = cand
         else:
-            winner, loser = (
-                (path, existing[1]) if (priority, path) < existing else (existing[1], path)
-            )
-            by_key[text_key] = min((priority, path), existing)
+            win, lose = (cand, ex) if cand < ex else (ex, cand)
+            by_key[tk] = win
             logger.warning(
                 "[%s] Subtitle key collision for (%s, %s): preferring %s over %s",
                 version_label,
                 locale,
-                text_key,
-                winner,
-                loser,
+                tk,
+                win[1],
+                lose[1],
             )
-    sorted_items = sorted(by_key.items())
+    items = sorted(by_key.items())
     contents = _decode_cached(
         reader,
-        [path for _, (_, path) in sorted_items],
+        [p for _, (_, p) in items],
         blob_cache,
-        lambda raw, path: parse_subtitle_srt(
-            raw, context=path, locale=locale, version_label=version_label
+        lambda raw, p: parse_subtitle_srt(
+            raw, context=p, locale=locale, version_label=version_label
         ),
     )
-    return {
-        text_key: content for (text_key, _), content in zip(sorted_items, contents, strict=True)
-    }
+    return {tk: content for (tk, _), content in zip(items, contents, strict=True) if content}
