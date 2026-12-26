@@ -34,22 +34,16 @@
   >
     <span class="shrink-0 font-medium">{i18n.t.search.results.rubyChangesLabel}</span>
     {#each changes as change, idx (`${change.kind}-${idx}`)}
-      {#if idx > 0}
-        <span class="text-border" aria-hidden="true">·</span>
-      {/if}
+      {#if idx > 0}<span class="text-border" aria-hidden="true">·</span>{/if}
       {#if change.kind === "added"}
         {@render insChip(change.text)}
       {:else if change.kind === "deleted"}
         {@render delChip(change.text)}
       {:else if change.kind === "modified"}
         <span class="inline-flex flex-wrap items-center gap-1">
-          {#each change.oldTexts as oldText, oldIdx (oldIdx)}
-            {@render delChip(oldText)}
-          {/each}
+          {#each change.oldTexts as t, i (i)}{@render delChip(t)}{/each}
           <span aria-hidden="true">→</span>
-          {#each change.newTexts as newText, newIdx (newIdx)}
-            {@render insChip(newText)}
-          {/each}
+          {#each change.newTexts as t, i (i)}{@render insChip(t)}{/each}
         </span>
       {:else}
         <span class="inline-flex flex-wrap items-center gap-1">
@@ -59,9 +53,7 @@
             <span aria-hidden="true">→</span>
             {@render insChip(change.newAnchor)}
           {:else}
-            <span lang="en" class="font-mono text-[11px]">
-              @{change.oldOffset} → @{change.newOffset}
-            </span>
+            <span lang="en" class="ui-meta-xs">@{change.oldOffset} → @{change.newOffset}</span>
           {/if}
         </span>
       {/if}

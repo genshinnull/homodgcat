@@ -20,25 +20,20 @@
     class?: string;
   }
 
-  let { items, ariaLabel, class: className }: Props = $props();
+  let p: Props = $props();
 </script>
 
 <nav
-  aria-label={ariaLabel ?? i18n.t.dialogue.breadcrumbAriaLabel}
-  class={cn("flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground", className)}
+  aria-label={p.ariaLabel ?? i18n.t.dialogue.breadcrumbAriaLabel}
+  class={cn("flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground", p.class)}
 >
-  {#each items as item, idx (`${idx}:${item.label}`)}
-    {#if idx > 0}
-      <ChevronRight class="size-3.5 shrink-0" aria-hidden="true" />
-    {/if}
+  {#each p.items as item, idx (`${idx}:${item.label}`)}
+    {#if idx > 0}<ChevronRight class="size-3.5 shrink-0" aria-hidden="true" />{/if}
     {#if item.href !== undefined}
       <AppLink
         href={item.href}
         lang={item.lang}
-        class={cn(
-          "hover:text-primary hover:underline focus-visible:rounded-sm",
-          item.mono && "font-mono",
-        )}
+        class={cn("ui-link text-muted-foreground", item.mono && "font-mono")}
       >
         {item.label}
       </AppLink>
@@ -46,7 +41,7 @@
       <span
         lang={item.lang}
         class={cn("text-foreground", item.mono && "font-mono")}
-        aria-current={idx === items.length - 1 ? "page" : undefined}
+        aria-current={idx === p.items.length - 1 ? "page" : undefined}
       >
         {item.label}
       </span>

@@ -1,12 +1,13 @@
 <script lang="ts">
-  import ChevronsUpDown from "@lucide/svelte/icons/chevrons-up-down";
-
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
-  import BilingualText from "@/components/search/BilingualText.svelte";
+  import BilingualText, {
+    bilingualPair,
+    localeHeader,
+    type BilingualCopyOpts,
+  } from "@/components/search/BilingualText.svelte";
   import DiffBlockLine from "@/components/search/DiffBlockLine.svelte";
-  import DiffView from "@/components/search/DiffView.svelte";
+  import DiffView, { expandDiffBtn } from "@/components/search/DiffView.svelte";
   import RubyChangesNotice from "@/components/search/RubyChangesNotice.svelte";
-  import { CopyButton, StatusBadge } from "@/components/shared";
   import type {
     HighlightSpan,
     RubyAnnotation,
@@ -23,7 +24,6 @@
     type BilingualDiffRow,
     type DiffBlock,
   } from "@/lib/text-render.ts";
-  import { cn } from "@/lib/utils.ts";
 
   interface Props {
     primaryLocale: Locale;
@@ -45,139 +45,92 @@
     onCopyText?: (slot: "primary" | "secondary", text: string) => void;
   }
 
-  let {
-    primaryLocale,
-    primaryText,
-    primaryRubies = [],
-    primaryOldRubies,
-    primaryOldText,
-    primaryHighlights = [],
-    primaryRubyHighlights = [],
-    primaryOldHighlights = [],
-    primaryDiff,
-    secondaryLocale,
-    secondary,
-    secondaryDiffOverride,
-    secondaryOldRubies,
-    secondaryOldText,
-    showLocaleHeaders = true,
-    copiedSlot = null,
-    onCopyText,
-  }: Props = $props();
+  let p: Props = $props();
+  const showHdr = $derived(p.showLocaleHeaders ?? true);
+  const pRubies = $derived(p.primaryRubies ?? []);
+  const pHl = $derived(p.primaryHighlights ?? []);
+  const pRubyHl = $derived(p.primaryRubyHighlights ?? []);
+  const pOldHl = $derived(p.primaryOldHighlights ?? []);
+  const priLang = $derived(p.primaryLocale === "CHS" ? "zh-Hans" : "en");
+  const secLang = $derived(p.secondaryLocale === "CHS" ? "zh-Hans" : "en");
+  const secMod = $derived(p.secondary?.change?.kind === "modified" ? p.secondary.change : null);
+  const secDiff = $derived<readonly DiffBlock[]>(p.secondaryDiffOverride ?? secMod?.diff ?? []);
+  const secOldRubies = $derived(p.secondaryOldRubies ?? secMod?.old_rubies);
+  const secOldHl = $derived(secMod?.old_text_highlights ?? []);
+  const secAdded = $derived(
+    p.secondary?.change?.kind === "added" ? i18n.t.search.results.changeAdded : null,
+  );
+  const copy = $derived<BilingualCopyOpts>({ slot: p.copiedSlot ?? null, fn: p.onCopyText });
 
-  const r = $derived(i18n.t.search.results);
-  const primaryLang = $derived(primaryLocale === "CHS" ? "zh-Hans" : "en");
-  const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
-  const secMod = $derived(secondary?.change?.kind === "modified" ? secondary.change : null);
-  const secDiff = $derived<readonly DiffBlock[]>(secondaryDiffOverride ?? secMod?.diff ?? []);
-  const secOldRubies = $derived(secondaryOldRubies ?? secMod?.old_rubies);
-  const secOldHighlights = $derived(secMod?.old_text_highlights ?? []);
-  const secondaryAddedBadge = $derived(secondary?.change?.kind === "added" ? r.changeAdded : null);
-
-  const rubyChangesFor = (
-    oldRubies: readonly RubyAnnotation[] | undefined,
+  const rubyDiff = (
+    oldR: readonly RubyAnnotation[] | undefined,
     rubies: readonly RubyAnnotation[],
     oldText: string | undefined,
     newText: string,
     diff: readonly DiffBlock[],
   ) =>
-    oldRubies !== undefined
-      ? buildRubyChanges(oldRubies, rubies, {
+    oldR !== undefined
+      ? buildRubyChanges(oldR, rubies, {
           oldText,
           newText,
           baseTextChanged: diff.some((b) => b.kind !== "equal"),
         })
       : [];
 
-  const primaryRubyChanges = $derived(
-    rubyChangesFor(primaryOldRubies, primaryRubies, primaryOldText, primaryText, primaryDiff),
+  const priRubyChanges = $derived(
+    rubyDiff(p.primaryOldRubies, pRubies, p.primaryOldText, p.primaryText, p.primaryDiff),
   );
-  const secondaryRubyChanges = $derived(
-    secondary !== null
-      ? rubyChangesFor(secOldRubies, secondary.rubies, secondaryOldText, secondary.text, secDiff)
+  const secRubyChanges = $derived(
+    p.secondary !== null
+      ? rubyDiff(secOldRubies, p.secondary.rubies, p.secondaryOldText, p.secondary.text, secDiff)
       : [],
   );
   const alignment = $derived(
-    secondary === null
+    p.secondary === null
       ? null
-      : buildBilingualDiffAlignment(primaryDiff, secondary.text, secondary.rubies, secDiff, {
-          text: primaryText,
-          rubies: primaryRubies,
-          highlights: primaryHighlights,
-          rubyHighlights: primaryRubyHighlights,
-          oldHighlights: primaryOldHighlights,
-          secondaryOldHighlights: secOldHighlights,
+      : buildBilingualDiffAlignment(p.primaryDiff, p.secondary.text, p.secondary.rubies, secDiff, {
+          text: p.primaryText,
+          rubies: pRubies,
+          highlights: pHl,
+          rubyHighlights: pRubyHl,
+          oldHighlights: pOldHl,
+          secondaryOldHighlights: secOldHl,
         }),
   );
   const entries = $derived(alignment?.aligned ? collapseBilingualDiffRows(alignment.rows) : []);
 
-  let expandedChunks = $derived.by<Record<string, boolean>>(() => (void alignment, {}));
+  let expanded = $derived.by<Record<string, boolean>>(() => (void alignment, {}));
   let hoveredRow = $derived.by<number | null>(() => (void alignment, null));
   let pinnedRow = $derived.by<number | null>(() => (void alignment, null));
-
-  const attachAlignedGrid = createBilingualGridAttachment({
+  const attachGrid = createBilingualGridAttachment({
     onHover: (row) => (hoveredRow = row),
     onTogglePin: (row) => (pinnedRow = pinnedRow === row ? null : row),
   });
 </script>
 
-{#snippet localeHeader(
-  locale: Locale,
-  slot: "primary" | "secondary",
-  textToCopy: string | null,
-  badgeText: string | null = null,
-)}
-  <div class="flex items-center gap-1.5">
-    <span lang="en" class="font-mono text-xs font-medium text-muted-foreground">{locale}</span>
-    {#if badgeText !== null}<StatusBadge tone="add" class="px-1.5">{badgeText}</StatusBadge>{/if}
-    {#if textToCopy !== null && onCopyText !== undefined}
-      {const copyFn = $derived(onCopyText)}
-      {const copyVal = $derived(textToCopy)}
-      <CopyButton
-        copied={copiedSlot === slot}
-        onclick={() => copyFn(slot, copyVal)}
-        label={i18n.fmt(r.copyLocaleText, { locale })}
-        copiedLabel={r.copiedText}
-        variant="ghost"
-        class="rounded-sm"
-      />
-    {/if}
-  </div>
-{/snippet}
-
 {#snippet alignedRow(row: BilingualDiffRow)}
   {const isPinned = $derived(!row.isBlank && pinnedRow === row.index)}
   {const isHovered = $derived(!row.isBlank && !isPinned && hoveredRow === row.index)}
-  {const hl = $derived(isPinned ? "bg-accent/65" : isHovered ? "bg-accent/35" : "")}
-  {#each [true, false] as isPrimary (isPrimary)}
-    {const cell = $derived(isPrimary ? row.primary : row.secondary)}
+  {#each [true, false] as isPri (isPri)}
+    {const cell = $derived(isPri ? row.primary : row.secondary)}
     <div
-      lang={isPrimary ? primaryLang : secondaryLang}
+      lang={isPri ? priLang : secLang}
+      data-side={isPri ? "primary" : "secondary"}
       data-bilingual-row={row.isBlank ? undefined : row.index}
+      data-hovered={isHovered ? "" : undefined}
       data-pinned={isPinned ? "true" : undefined}
-      class={cn(
-        "flex min-w-0 flex-col gap-1 py-1 transition-colors",
-        isPrimary
-          ? cn(
-              "rounded-l-md border-l-2 pr-4 pl-2",
-              isPinned ? "border-l-primary" : "border-l-transparent",
-            )
-          : "rounded-r-md border-l border-border-subtle pr-2 pl-4",
-        hl,
-      )}
+      class="ui-bilingual-cell"
     >
       {#if cell.kind === "diff"}
-        {#each cell.blocks as block, idx (`${isPrimary ? "p" : "s"}-${row.index}-${idx}`)}
+        {#each cell.blocks as block, idx (`${isPri ? "p" : "s"}-${row.index}-${idx}`)}
           <DiffBlockLine {block} />
         {/each}
       {:else if cell.text.length > 0}
         <AnnotatedText
           text={cell.text}
           rubies={cell.rubies}
-          highlights={isPrimary && row.primary.kind === "plain" ? row.primary.highlights : []}
-          rubyHighlights={isPrimary && row.primary.kind === "plain"
-            ? row.primary.rubyHighlights
-            : []}
+          highlights={isPri && row.primary.kind === "plain" ? row.primary.highlights : []}
+          rubyHighlights={isPri && row.primary.kind === "plain" ? row.primary.rubyHighlights : []}
         />
       {:else}
         <span class="block min-h-4" aria-hidden="true">&nbsp;</span>
@@ -186,125 +139,120 @@
   {/each}
 {/snippet}
 
-{#snippet unalignedPair(mobileOnly: boolean)}
-  <div class={mobileOnly ? "flex flex-col gap-3 md:hidden" : "grid gap-3 md:grid-cols-2 md:gap-0"}>
-    <div class={cn("flex min-w-0 flex-col gap-1.5", !mobileOnly && "md:pr-4 md:pl-2")}>
-      {#if showLocaleHeaders}{@render localeHeader(primaryLocale, "primary", primaryText)}{/if}
-      {#if primaryDiff.length > 0}
-        <DiffView
-          blocks={primaryDiff}
-          text={primaryText}
-          rubies={primaryRubies}
-          oldRubies={primaryOldRubies}
-          oldText={primaryOldText}
-          highlights={primaryHighlights}
-          rubyHighlights={primaryRubyHighlights}
-          oldHighlights={primaryOldHighlights}
-          lang={primaryLang}
-        />
-      {:else}
-        <div class="flex flex-col">
-          <BilingualText
-            {primaryLocale}
-            {primaryText}
-            {primaryRubies}
-            {primaryHighlights}
-            {primaryRubyHighlights}
-            secondaryLocale={null}
-            secondary={null}
-          />
-          <RubyChangesNotice changes={primaryRubyChanges} lang={primaryLang} />
-        </div>
-      {/if}
+{#snippet primarySide()}
+  {#if p.primaryDiff.length > 0}
+    <DiffView
+      blocks={p.primaryDiff}
+      text={p.primaryText}
+      rubies={pRubies}
+      oldRubies={p.primaryOldRubies}
+      oldText={p.primaryOldText}
+      highlights={pHl}
+      rubyHighlights={pRubyHl}
+      oldHighlights={pOldHl}
+      lang={priLang}
+    />
+  {:else}
+    <div class="flex flex-col">
+      <BilingualText
+        primaryLocale={p.primaryLocale}
+        primaryText={p.primaryText}
+        primaryRubies={pRubies}
+        primaryHighlights={pHl}
+        primaryRubyHighlights={pRubyHl}
+        secondaryLocale={null}
+        secondary={null}
+      />
+      <RubyChangesNotice changes={priRubyChanges} lang={priLang} />
     </div>
-    <div
-      class={cn(
-        "flex min-w-0 flex-col gap-1.5 rounded-lg border border-border-subtle bg-card/80 p-3",
-        !mobileOnly &&
-          "md:rounded-none md:border-0 md:border-l md:bg-transparent md:p-0 md:pr-2 md:pl-4",
-      )}
-    >
-      {#if showLocaleHeaders}
-        {@render localeHeader(
-          secondaryLocale,
-          "secondary",
-          secondary?.text ?? null,
-          secondaryAddedBadge,
-        )}
-      {/if}
-      {#if secondary === null}
-        <p class="text-xs text-muted-foreground italic">
-          {i18n.fmt(r.noSecondary, { locale: secondaryLocale })}
-        </p>
-      {:else if secDiff.length > 0}
-        <DiffView
-          blocks={secDiff}
-          text={secondary.text}
-          rubies={secondary.rubies}
-          oldRubies={secOldRubies}
-          oldText={secondaryOldText}
-          oldHighlights={secOldHighlights}
-          lang={secondaryLang}
-        />
-      {:else}
-        <div class="flex flex-col">
-          <BilingualText
-            primaryLocale={secondaryLocale}
-            primaryText={secondary.text}
-            primaryRubies={secondary.rubies}
-            secondaryLocale={null}
-            secondary={null}
-          />
-          <RubyChangesNotice changes={secondaryRubyChanges} lang={secondaryLang} />
-        </div>
-      {/if}
-    </div>
-  </div>
+  {/if}
 {/snippet}
 
-{#if alignment?.aligned && secondary !== null}
-  <div
-    {@attach attachAlignedGrid}
-    class="hidden text-sm leading-relaxed text-foreground md:grid md:grid-cols-2 md:gap-x-0 md:gap-y-0.5"
-  >
-    {#if showLocaleHeaders}
-      <div class="pr-4 pb-1 pl-2">
-        {@render localeHeader(primaryLocale, "primary", primaryText)}
-      </div>
-      <div class="border-l border-border-subtle pb-1 pl-4">
-        {@render localeHeader(secondaryLocale, "secondary", secondary.text, secondaryAddedBadge)}
+{#snippet secondarySide()}
+  {#if p.secondary !== null}
+    {#if secDiff.length > 0}
+      <DiffView
+        blocks={secDiff}
+        text={p.secondary.text}
+        rubies={p.secondary.rubies}
+        oldRubies={secOldRubies}
+        oldText={p.secondaryOldText}
+        oldHighlights={secOldHl}
+        lang={secLang}
+      />
+    {:else}
+      <div class="flex flex-col">
+        <BilingualText
+          primaryLocale={p.secondaryLocale}
+          primaryText={p.secondary.text}
+          primaryRubies={p.secondary.rubies}
+          secondaryLocale={null}
+          secondary={null}
+        />
+        <RubyChangesNotice changes={secRubyChanges} lang={secLang} />
       </div>
     {/if}
+  {/if}
+{/snippet}
 
+{#if alignment?.aligned && p.secondary !== null}
+  <div
+    {@attach attachGrid}
+    class="hidden text-sm leading-relaxed text-foreground md:grid md:grid-cols-2 md:gap-x-0 md:gap-y-0.5"
+  >
+    {#if showHdr}
+      <div class="pr-4 pb-1 pl-2">
+        {@render localeHeader(p.primaryLocale, "primary", p.primaryText, copy)}
+      </div>
+      <div class="border-l border-border-subtle pb-1 pl-4">
+        {@render localeHeader(p.secondaryLocale, "secondary", p.secondary.text, copy, secAdded)}
+      </div>
+    {/if}
     {#each entries as entry (entry.kind === "collapsed" ? entry.id : `row-${entry.row.index}`)}
       {#if entry.kind === "collapsed"}
-        {#if expandedChunks[entry.id]}
+        {#if expanded[entry.id]}
           {#each entry.rows as row (row.index)}{@render alignedRow(row)}{/each}
         {:else}
-          <button
-            type="button"
-            onclick={() => (expandedChunks = { ...expandedChunks, [entry.id]: true })}
-            class="col-span-2 my-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border bg-card/70 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:-outline-offset-2"
-          >
-            <ChevronsUpDown class="size-3.5" aria-hidden="true" />
-            <span>{i18n.count(r.expandUnchangedDiff, entry.count)}</span>
-          </button>
+          {@render expandDiffBtn(
+            entry.count,
+            () => (expanded = { ...expanded, [entry.id]: true }),
+            "col-span-2",
+          )}
         {/if}
       {:else}
         {@render alignedRow(entry.row)}
       {/if}
     {/each}
-
-    {#if primaryRubyChanges.length > 0 || secondaryRubyChanges.length > 0}
-      <div class="pr-4 pl-2">
-        <RubyChangesNotice changes={primaryRubyChanges} lang={primaryLang} />
-      </div>
+    {#if priRubyChanges.length > 0 || secRubyChanges.length > 0}
+      <div class="pr-4 pl-2"><RubyChangesNotice changes={priRubyChanges} lang={priLang} /></div>
       <div class="border-l border-border-subtle pr-2 pl-4">
-        <RubyChangesNotice changes={secondaryRubyChanges} lang={secondaryLang} />
+        <RubyChangesNotice changes={secRubyChanges} lang={secLang} />
       </div>
     {/if}
   </div>
-  {@render unalignedPair(true)}
+  {@render bilingualPair(
+    true,
+    showHdr,
+    p.primaryLocale,
+    p.primaryText,
+    p.secondaryLocale,
+    p.secondary.text,
+    secAdded,
+    copy,
+    primarySide,
+    secondarySide,
+  )}
 {:else}
-  {@render unalignedPair(false)}
+  {@render bilingualPair(
+    false,
+    showHdr,
+    p.primaryLocale,
+    p.primaryText,
+    p.secondaryLocale,
+    p.secondary?.text ?? null,
+    secAdded,
+    copy,
+    primarySide,
+    secondarySide,
+  )}
 {/if}

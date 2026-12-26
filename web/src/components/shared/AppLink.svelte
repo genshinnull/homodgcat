@@ -30,18 +30,12 @@
   let inFlightCount = $state(0);
   let hoverTimeout: ReturnType<typeof setTimeout> | undefined;
 
-  const clearHoverTimeout = (): void => {
-    if (hoverTimeout !== undefined) {
-      clearTimeout(hoverTimeout);
-      hoverTimeout = undefined;
-    }
+  const clearHover = (): void => {
+    if (hoverTimeout !== undefined) clearTimeout(hoverTimeout);
+    hoverTimeout = undefined;
   };
 
-  $effect(() => {
-    void href;
-    void prefetch;
-    return clearHoverTimeout;
-  });
+  $effect(() => (void href, void prefetch, clearHover));
 </script>
 
 <a
@@ -50,7 +44,7 @@
   onmouseenter={(event) => {
     onmouseenter?.(event);
     if (!prefetch) return;
-    clearHoverTimeout();
+    clearHover();
     hoverTimeout = setTimeout(() => {
       hoverTimeout = undefined;
       router.prefetch(
@@ -61,11 +55,11 @@
     }, config.get("prefetch.hoverDelay"));
   }}
   onmouseleave={(event) => {
-    clearHoverTimeout();
+    clearHover();
     onmouseleave?.(event);
   }}
   onclick={(event) => {
-    clearHoverTimeout();
+    clearHover();
     onclick?.(event);
     if (!shouldInterceptLinkClick(event)) return;
     event.preventDefault();
@@ -74,12 +68,8 @@
       replace,
       preserveScroll,
       preserveState,
-      onStart: () => {
-        inFlightCount += 1;
-      },
-      onFinish: () => {
-        inFlightCount = Math.max(0, inFlightCount - 1);
-      },
+      onStart: () => (inFlightCount += 1),
+      onFinish: () => (inFlightCount = Math.max(0, inFlightCount - 1)),
     });
   }}
   {...rest}

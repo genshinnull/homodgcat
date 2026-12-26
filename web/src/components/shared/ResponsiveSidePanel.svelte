@@ -16,23 +16,14 @@
     children: Snippet<[isDrawer: boolean]>;
   }
 
-  let {
-    desktopOpen,
-    mobileOpen,
-    ariaLabel,
-    onCloseMobile,
-    isWide = $bindable(false),
-    asideClass,
-    drawerClass,
-    children,
-  }: Props = $props();
+  let { isWide = $bindable(false), ...p }: Props = $props();
 
   const syncWide: Attachment = () => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mq = window.matchMedia("(min-width: 1280px)");
+    const mq = typeof window !== "undefined" ? window.matchMedia?.("(min-width: 1280px)") : null;
+    if (!mq) return;
     isWide = mq.matches;
-    const onChange = (event: MediaQueryListEvent): void => {
-      isWide = event.matches;
+    const onChange = (e: MediaQueryListEvent): void => {
+      isWide = e.matches;
     };
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
@@ -40,25 +31,24 @@
 </script>
 
 <div {@attach syncWide} class="contents">
-  {#if desktopOpen}
+  {#if p.desktopOpen}
     <aside
-      aria-label={ariaLabel}
+      aria-label={p.ariaLabel}
       class={cn(
         "sticky top-[calc(var(--sticky-header-offset)+0.75rem)] hidden max-h-[calc(100dvh-var(--sticky-header-offset)-1.5rem)] w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs xl:flex",
-        asideClass,
+        p.asideClass,
       )}
     >
-      {@render children(false)}
+      {@render p.children(false)}
     </aside>
   {/if}
-
   <DrawerDialog
-    open={mobileOpen}
-    onClose={onCloseMobile}
-    {ariaLabel}
+    open={p.mobileOpen}
+    onClose={p.onCloseMobile}
+    ariaLabel={p.ariaLabel}
     closeAboveMedia="(min-width: 1280px)"
-    class={cn("max-w-sm xl:hidden", drawerClass)}
+    class={cn("max-w-sm xl:hidden", p.drawerClass)}
   >
-    {@render children(true)}
+    {@render p.children(true)}
   </DrawerDialog>
 </div>

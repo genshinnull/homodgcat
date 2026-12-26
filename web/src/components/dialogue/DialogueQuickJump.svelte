@@ -15,6 +15,7 @@
   import type { Attachment } from "svelte/attachments";
 
   import { localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
+  import { DebouncedAbort, handleComboboxKeydown } from "@/components/shared/combobox.svelte.ts";
   import type {
     CollectionAutocompleteResponse,
     SpeakerAutocompleteResponse,
@@ -72,17 +73,8 @@
   const GROUP_KEYS: readonly GroupKey[] = ["collection", "tag", "pool", "speaker"];
   const LISTBOX_ID = "dialogue-quick-jump-listbox";
 
-  let {
-    channel,
-    locale,
-    shortSha,
-    compact = false,
-    enableSlashShortcut = false,
-    questTags = [],
-    class: className,
-  }: Props = $props();
-
-  const scopeKey = $derived(`${channel}:${locale}`);
+  let p: Props = $props();
+  const scopeKey = $derived(`${p.channel}:${p.locale}`);
   let query = $derived.by(() => (void scopeKey, ""));
   let open = $derived.by(() => (void scopeKey, false));
   let loading = $derived.by(() => (void scopeKey, false));
@@ -90,18 +82,16 @@
   let activeIndex = $derived.by(() => (void scopeKey, -1));
   let focused = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
-
-  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
-  let activeController: AbortController | null = null;
   let composing = false;
+  const pending = new DebouncedAbort();
 
-  const dataLang = $derived(localeToHtmlLang(locale));
+  const dataLang = $derived(localeToHtmlLang(p.locale));
   const activeOptionId = $derived(
     open && activeIndex >= 0 && activeIndex < options.length
       ? `dialogue-quick-jump-opt-${activeIndex}`
       : undefined,
   );
-  const showSlashHint = $derived(enableSlashShortcut && query.length === 0 && !focused);
+  const showSlashHint = $derived(Boolean(p.enableSlashShortcut) && query.length === 0 && !focused);
   const visibleGroups = $derived.by(() => {
     const dt = i18n.t.dialogue;
     const headings: Readonly<Record<GroupKey, string>> = {
@@ -117,57 +107,40 @@
     })).filter((g) => g.items.length > 0);
   });
 
-  function cancelPending(): void {
-    if (pendingTimer !== null) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
-    }
-    activeController?.abort();
-    activeController = null;
-  }
-
-  function closeMenu(): void {
-    cancelPending();
+  const closeMenu = (): void => {
+    pending.cancel();
     open = false;
     loading = false;
     activeIndex = -1;
-  }
-
-  const cleanupAttachment: Attachment = () => (
-    void scopeKey,
-    () => {
-      cancelPending();
-      composing = false;
-    }
-  );
-
-  const isEditableTarget = (target: EventTarget | null): boolean =>
+  };
+  const cleanup: Attachment = () => (void scopeKey, () => (pending.cancel(), (composing = false)));
+  const isEditable = (target: EventTarget | null): boolean =>
     target instanceof HTMLElement &&
     (target.isContentEditable ||
       target.closest("[contenteditable=''], [contenteditable='true']") !== null ||
       /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
-  function handleWindowKeydown(event: KeyboardEvent): void {
+  function handleWindowKeydown(e: KeyboardEvent): void {
     if (
-      !enableSlashShortcut ||
-      event.key !== "/" ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.altKey ||
-      event.isComposing ||
-      inputEl === null ||
-      isEditableTarget(event.target) ||
-      isEditableTarget(typeof document !== "undefined" ? document.activeElement : null) ||
+      !p.enableSlashShortcut ||
+      e.key !== "/" ||
+      e.ctrlKey ||
+      e.metaKey ||
+      e.altKey ||
+      e.isComposing ||
+      !inputEl ||
+      isEditable(e.target) ||
+      isEditable(typeof document !== "undefined" ? document.activeElement : null) ||
       (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null)
     ) {
       return;
     }
-    event.preventDefault();
+    e.preventDefault();
     inputEl.focus();
     inputEl.select();
   }
 
-  const makePoolOption = (id: string, label: string, href: string): JumpOption => ({
+  const makePool = (id: string, label: string, href: string): JumpOption => ({
     id: `pool-${id}`,
     group: "pool",
     icon: Globe,
@@ -176,20 +149,20 @@
     href,
   });
 
-  const buildLocalOptions = (cleaned: string, excludedPools: ReadonlySet<string>) => ({
-    tags: matchQuickJumpTags(cleaned, i18n.t, questTags).map((m): JumpOption => ({
+  const localOpts = (cleaned: string, excluded: ReadonlySet<string>) => ({
+    tags: matchQuickJumpTags(cleaned, i18n.t, p.questTags ?? []).map((m): JumpOption => ({
       id: `tag-${m.tag}`,
       group: "tag",
       icon: Tag,
       label: m.label,
       metaCode: m.tag,
-      href: buildDialogueTagUrl(m.tag, locale, channel),
+      href: buildDialogueTagUrl(m.tag, p.locale, p.channel),
     })),
-    pools: matchQuickJumpPools(cleaned, i18n.t, excludedPools).map((m) =>
-      makePoolOption(
+    pools: matchQuickJumpPools(cleaned, i18n.t, excluded).map((m) =>
+      makePool(
         m.collectionId,
         m.label,
-        buildDialogueCollectionUrl(m.collectionId, { channel, locale }),
+        buildDialogueCollectionUrl(m.collectionId, { channel: p.channel, locale: p.locale }),
       ),
     ),
   });
@@ -201,9 +174,9 @@
   };
 
   function scheduleFetch(raw: string, delayMs = 180): void {
-    cancelPending();
+    pending.cancel();
     const cleaned = raw.trim().slice(0, MAX_AUTOCOMPLETE_QUERY_CHARS);
-    if (cleaned.length === 0) {
+    if (!cleaned) {
       closeMenu();
       options = [];
       return;
@@ -211,47 +184,44 @@
     open = true;
     loading = true;
     activeIndex = -1;
-    pendingTimer = setTimeout(() => {
-      pendingTimer = null;
-      const controller = new AbortController();
-      activeController = controller;
-      const fetchJson = <T>(path: string, limit: number): Promise<T> =>
-        fetch(buildHelperUrl(path, { q: cleaned, channel, locale, limit }, shortSha), {
-          signal: controller.signal,
-        }).then((r) => (r.ok ? (r.json() as Promise<T>) : ({ items: [] } as T)));
+    pending.schedule((signal) => {
+      const get = <T>(path: string, limit: number): Promise<T> =>
+        fetch(
+          buildHelperUrl(
+            path,
+            { q: cleaned, channel: p.channel, locale: p.locale, limit },
+            p.shortSha,
+          ),
+          { signal },
+        ).then((r) => (r.ok ? (r.json() as Promise<T>) : ({ items: [] } as T)));
 
       void Promise.all([
-        fetchJson<CollectionAutocompleteResponse>("/_internal/autocomplete/collections", 8),
-        fetchJson<SpeakerAutocompleteResponse>("/_internal/autocomplete/speakers", 5),
+        get<CollectionAutocompleteResponse>("/_internal/autocomplete/collections", 8),
+        get<SpeakerAutocompleteResponse>("/_internal/autocomplete/speakers", 5),
       ])
         .then(([collData, spData]) => {
-          if (controller.signal.aborted) return;
-          const collections: JumpOption[] = [];
+          if (signal.aborted) return;
+          const colls: JumpOption[] = [];
           const pools: JumpOption[] = [];
-          const seenPoolIds: string[] = [];
+          const seenPools: string[] = [];
           collData.items.forEach((hit, i) => {
-            const mapped = mapCollectionHit(hit, i18n.t, { channel, locale });
-            if (mapped === null) return;
-            if (mapped.kind === "pool") {
-              if (!seenPoolIds.includes(mapped.targetId)) {
-                seenPoolIds.push(mapped.targetId);
-                pools.push(makePoolOption(mapped.targetId, mapped.label, mapped.href));
+            const m = mapCollectionHit(hit, i18n.t, { channel: p.channel, locale: p.locale });
+            if (!m) return;
+            if (m.kind === "pool") {
+              if (!seenPools.includes(m.targetId)) {
+                seenPools.push(m.targetId);
+                pools.push(makePool(m.targetId, m.label, m.href));
               }
             } else {
-              collections.push({
-                id: `${mapped.kind}-${mapped.targetId}-${i}`,
+              colls.push({
+                ...m,
+                id: `${m.kind}-${m.targetId}-${i}`,
                 group: "collection",
-                icon: COLLECTION_ICONS[mapped.kind] ?? MessagesSquare,
-                label: mapped.label,
-                labelIsData: mapped.labelIsData,
-                metaPrefix: mapped.metaPrefix,
-                metaDataTitle: mapped.metaDataTitle,
-                metaCode: mapped.metaCode,
-                href: mapped.href,
+                icon: COLLECTION_ICONS[m.kind] ?? MessagesSquare,
               });
             }
           });
-          const local = buildLocalOptions(cleaned, new Set(seenPoolIds));
+          const local = localOpts(cleaned, new Set(seenPools));
           const speakers: JumpOption[] = spData.items.map((sp, i) => ({
             id: `sp-${sp.name}-${i}`,
             group: "speaker",
@@ -262,57 +232,55 @@
             metaCode: formatSpeakerCountMeta(sp, i18n.t, i18n.num, true),
             showArrow: true,
             href: buildTextSearchUrl(
-              createDefaultSearchState({ channel, locale, speaker_name: sp.name }),
+              createDefaultSearchState({
+                channel: p.channel,
+                locale: p.locale,
+                speaker_name: sp.name,
+              }),
             ),
           }));
-          applyOptions([...collections, ...local.tags, ...pools, ...local.pools, ...speakers]);
+          applyOptions([...colls, ...local.tags, ...pools, ...local.pools, ...speakers]);
         })
         .catch(() => {
-          if (controller.signal.aborted) return;
-          const local = buildLocalOptions(cleaned, new Set());
+          if (signal.aborted) return;
+          const local = localOpts(cleaned, new Set());
           applyOptions([...local.tags, ...local.pools]);
         });
     }, delayMs);
   }
 
-  function navigateToOption(opt: JumpOption): void {
+  const navigateOption = (opt: JumpOption): void => (closeMenu(), router.get(opt.href));
+  const onInput = (e: Event & { currentTarget: HTMLInputElement }): void => {
+    query = e.currentTarget.value;
+    if (!composing && !(e instanceof InputEvent && e.isComposing)) scheduleFetch(query);
+  };
+  const onKeydown = (event: KeyboardEvent): void =>
+    handleComboboxKeydown(event, {
+      composing,
+      open,
+      loading,
+      count: options.length,
+      activeIndex,
+      canOpen: query.trim().length > 0,
+      onOpen: () => scheduleFetch(query, 0),
+      onIndex: (idx) => (activeIndex = idx),
+      onPick: (idx) => options[idx] && navigateOption(options[idx]),
+      onClose: closeMenu,
+    });
+  const clearQuery = (): void => {
     closeMenu();
-    router.get(opt.href);
-  }
-
-  function handleKeydown(event: KeyboardEvent): void {
-    if (composing || event.isComposing || event.keyCode === 229 || event.key === "Process") return;
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      if (!open && query.trim().length > 0) scheduleFetch(query, 0);
-      else if (options.length > 0) activeIndex = (activeIndex + 1) % options.length;
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      if (open && options.length > 0) {
-        activeIndex = activeIndex > 0 ? activeIndex - 1 : options.length - 1;
-      }
-    } else if (event.key === "Enter" && open && !loading && activeIndex >= 0) {
-      const picked = options[activeIndex];
-      if (picked !== undefined) {
-        event.preventDefault();
-        navigateToOption(picked);
-      }
-    } else if (event.key === "Escape" && open) {
-      event.preventDefault();
-      closeMenu();
-    }
-  }
+    query = "";
+    options = [];
+    inputEl?.focus();
+  };
 </script>
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
-<div {@attach cleanupAttachment} class={cn("relative w-full", className)}>
+<div {@attach cleanup} class={cn("relative w-full", p.class)}>
   <div class="relative flex items-center">
     <Search
-      class={cn(
-        "pointer-events-none absolute text-muted-foreground",
-        compact ? "left-2.5 size-3.5" : "left-3 size-4",
-      )}
+      class={cn("ui-input-icon", p.compact ? "left-2.5" : "left-3 size-4")}
       aria-hidden="true"
     />
     <input
@@ -329,44 +297,24 @@
       autocorrect="off"
       autocapitalize="none"
       spellcheck={false}
-      placeholder={compact
+      placeholder={p.compact
         ? i18n.t.dialogue.omniboxShortPlaceholder
         : i18n.t.dialogue.omniboxPlaceholder}
       value={query}
-      oninput={(event) => {
-        query = event.currentTarget.value;
-        if (!composing && !(event instanceof InputEvent && event.isComposing)) {
-          scheduleFetch(query);
-        }
-      }}
-      oncompositionstart={() => {
-        composing = true;
-      }}
-      oncompositionend={(event) => {
+      oninput={onInput}
+      oncompositionstart={() => (composing = true)}
+      oncompositionend={(e) => {
         composing = false;
-        query = event.currentTarget.value;
+        query = e.currentTarget.value;
         scheduleFetch(query);
       }}
-      onfocus={() => {
-        focused = true;
-        if (query.trim().length > 0) scheduleFetch(query, 0);
-      }}
-      onblur={() => {
-        focused = false;
-        composing = false;
-        closeMenu();
-      }}
-      onkeydown={handleKeydown}
+      onfocus={() => ((focused = true), query.trim() && scheduleFetch(query, 0))}
+      onblur={() => ((focused = false), (composing = false), closeMenu())}
+      onkeydown={onKeydown}
       class={cn(
-        "w-full min-w-0 rounded-lg border border-input bg-card text-base text-foreground transition-colors outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm md:placeholder:text-sm",
-        compact ? "h-8 pl-8" : "h-10 pl-9",
-        query.length > 0
-          ? compact
-            ? "pr-8"
-            : "pr-9"
-          : showSlashHint
-            ? "pr-2.5 sm:pr-8"
-            : "pr-2.5",
+        "ui-input",
+        p.compact ? "pl-8" : "h-10 pl-9",
+        query.length > 0 ? (p.compact ? "pr-8" : "pr-9") : showSlashHint && "sm:pr-8",
       )}
     />
     {#if query.length > 0}
@@ -375,16 +323,8 @@
         aria-label={i18n.t.dialogue.omniboxClear}
         title={i18n.t.dialogue.omniboxClear}
         onpointerdown={(e) => e.preventDefault()}
-        onclick={() => {
-          closeMenu();
-          query = "";
-          options = [];
-          inputEl?.focus();
-        }}
-        class={cn(
-          "absolute inline-flex items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-          compact ? "right-1.5 size-5" : "right-2 size-6",
-        )}
+        onclick={clearQuery}
+        class={cn("ui-clear-btn", !p.compact && "right-2 size-6")}
       >
         <X class="size-3.5" aria-hidden="true" />
       </button>
@@ -399,16 +339,15 @@
   </div>
 
   {#if open}
-    <div
-      class="absolute top-full right-0 left-0 z-40 mt-1.5 max-h-80 overflow-y-auto rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
-    >
+    <div class="ui-popover-list mt-1.5 max-h-80 rounded-xl p-1.5 shadow-lg">
       {#if loading}
         <div
           role="status"
           class="flex items-center gap-2 px-3 py-2.5 text-xs text-muted-foreground"
         >
-          <LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" />
-          <span>{i18n.t.search.filters.loadingSuggestions}</span>
+          <LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" /><span>
+            {i18n.t.search.filters.loadingSuggestions}
+          </span>
         </div>
       {:else if options.length === 0}
         <div role="status" class="px-3 py-2.5 text-xs text-muted-foreground">
@@ -416,11 +355,11 @@
         </div>
       {:else}
         <div id={LISTBOX_ID} role="listbox" aria-label={i18n.t.dialogue.omniboxLabel}>
-          {#each visibleGroups as group, groupIdx (group.key)}
+          {#each visibleGroups as group, gIdx (group.key)}
             <div
               class={cn(
                 "px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
-                groupIdx > 0 && "mt-1 border-t border-border-subtle pt-2",
+                gIdx > 0 && "mt-1 border-t border-border-subtle pt-2",
               )}
             >
               {group.heading}
@@ -432,18 +371,12 @@
                 id={`dialogue-quick-jump-opt-${idx}`}
                 role="option"
                 aria-selected={idx === activeIndex}
+                data-active={idx === activeIndex ? "" : undefined}
                 tabindex={-1}
                 onpointerdown={(e) => e.preventDefault()}
-                onclick={() => navigateToOption(opt)}
-                onpointerenter={() => {
-                  activeIndex = idx;
-                }}
-                class={cn(
-                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                  idx === activeIndex
-                    ? "bg-accent text-accent-foreground"
-                    : "text-popover-foreground hover:bg-muted",
-                )}
+                onclick={() => navigateOption(opt)}
+                onpointerenter={() => (activeIndex = idx)}
+                class="ui-option rounded-lg py-2"
               >
                 <span class="flex min-w-0 items-center gap-2">
                   <Icon
@@ -465,14 +398,15 @@
                 >
                   {#if opt.metaPrefix}<span class="shrink-0">{opt.metaPrefix}</span>{/if}
                   {#if opt.metaPrefix && opt.metaDataTitle}<span aria-hidden="true">·</span>{/if}
-                  {#if opt.metaDataTitle}
-                    <span lang={dataLang} class="min-w-0 truncate">{opt.metaDataTitle}</span>
-                  {/if}
-                  {#if opt.metaCode}
-                    <span lang={opt.showArrow ? undefined : "en"} class="truncate font-mono">
+                  {#if opt.metaDataTitle}<span lang={dataLang} class="min-w-0 truncate">
+                      {opt.metaDataTitle}
+                    </span>{/if}
+                  {#if opt.metaCode}<span
+                      lang={opt.showArrow ? undefined : "en"}
+                      class="truncate font-mono"
+                    >
                       {opt.metaCode}
-                    </span>
-                  {/if}
+                    </span>{/if}
                   {#if opt.showArrow}<ArrowUpRight
                       class="size-3 shrink-0"
                       aria-hidden="true"

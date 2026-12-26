@@ -32,99 +32,69 @@
     renderLabel?: Snippet<[SegmentedOption<T>, boolean]>;
   }
 
-  const WRAP_SIZES = {
-    xs: "rounded-md",
-    sm: "h-7 rounded-lg",
-    md: "h-8 rounded-lg",
-    responsive: "rounded-lg",
-  } as const;
-  const ITEM_SIZES = {
+  const WRAP_SZ = { xs: "rounded-md", sm: "h-7", md: "h-8", responsive: "" } as const;
+  const ITEM_SZ = {
     xs: "h-5 rounded px-1.5 text-[11px]",
-    sm: "h-full rounded-md px-2 text-xs",
-    md: "h-full rounded-md px-2.5 text-xs",
-    responsive: "min-h-10 rounded-md px-2.5 text-xs sm:min-h-7 sm:px-2",
+    sm: "h-full px-2",
+    md: "h-full px-2.5",
+    responsive: "h-auto min-h-10 px-2.5 sm:min-h-7 sm:px-2",
   } as const;
 
-  let {
-    options,
-    value,
-    onSelect,
-    ariaLabel,
-    size = "sm",
-    mono = false,
-    role = "group",
-    idPrefix,
-    allowReselect = false,
-    class: className,
-    buttonClass,
-    renderLabel,
-  }: Props = $props();
-
-  const isTablist = $derived(role === "tablist");
+  let p: Props = $props();
+  const isTablist = $derived(p.role === "tablist");
+  const size = $derived(p.size ?? "sm");
   const selectOpt = (opt: SegmentedOption<T>): void => {
-    if (!opt.disabled && (allowReselect || opt.value !== value)) onSelect(opt.value);
+    if (!opt.disabled && (p.allowReselect || opt.value !== p.value)) p.onSelect(opt.value);
   };
 
   function handleKeydown(event: KeyboardEvent, idx: number): void {
-    const enabled = options.filter((o) => !o.disabled);
-    const cur = enabled.findIndex((o) => o.value === options[idx]?.value);
+    const enabled = p.options.filter((o) => !o.disabled);
+    const cur = enabled.findIndex((o) => o.value === p.options[idx]?.value);
     if (enabled.length < 2 || cur < 0) return;
-    const nextIdx =
-      event.key === "ArrowRight"
-        ? (cur + 1) % enabled.length
-        : event.key === "ArrowLeft"
-          ? (cur - 1 + enabled.length) % enabled.length
-          : event.key === "Home"
-            ? 0
-            : event.key === "End"
-              ? enabled.length - 1
-              : -1;
-    if (nextIdx < 0) return;
+    const nextIdx: Record<string, number> = {
+      ArrowRight: (cur + 1) % enabled.length,
+      ArrowLeft: (cur - 1 + enabled.length) % enabled.length,
+      Home: 0,
+      End: enabled.length - 1,
+    };
+    const next = enabled[nextIdx[event.key] ?? -1];
+    if (!next) return;
     event.preventDefault();
-    const next = enabled[nextIdx]!;
     selectOpt(next);
-    if (idPrefix && typeof document !== "undefined") {
-      void tick().then(() => document.getElementById(`${idPrefix}-tab-${next.value}`)?.focus());
+    if (p.idPrefix && typeof document !== "undefined") {
+      void tick().then(() => document.getElementById(`${p.idPrefix}-tab-${next.value}`)?.focus());
     }
   }
 </script>
 
-<div
-  {role}
-  aria-label={ariaLabel}
-  class={cn(
-    "inline-flex shrink-0 items-center gap-0.5 border border-border bg-surface-subtle p-0.5",
-    WRAP_SIZES[size],
-    className,
-  )}
->
-  {#each options as opt, idx (opt.value)}
-    {const active = $derived(value === opt.value)}
+<div role={p.role ?? "group"} aria-label={p.ariaLabel} class={cn("ui-seg", WRAP_SZ[size], p.class)}>
+  {#each p.options as opt, idx (opt.value)}
+    {const active = $derived(p.value === opt.value)}
     {const Icon = $derived(opt.icon)}
     <button
-      id={isTablist && idPrefix ? `${idPrefix}-tab-${opt.value}` : undefined}
+      id={isTablist && p.idPrefix ? `${p.idPrefix}-tab-${opt.value}` : undefined}
       type="button"
       role={isTablist ? "tab" : undefined}
       tabindex={isTablist ? (active ? 0 : -1) : undefined}
       aria-pressed={isTablist ? undefined : active}
       aria-selected={isTablist ? active : undefined}
-      aria-controls={isTablist && idPrefix ? `${idPrefix}-panel-${opt.value}` : undefined}
+      aria-controls={isTablist && p.idPrefix ? `${p.idPrefix}-panel-${opt.value}` : undefined}
       disabled={opt.disabled}
       title={opt.title}
       onclick={() => selectOpt(opt)}
       onkeydown={isTablist ? (e) => handleKeydown(e, idx) : undefined}
       class={cn(
-        "inline-flex items-center gap-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-40",
-        ITEM_SIZES[size],
-        mono && "font-mono",
+        "inline-flex items-center gap-1.5 rounded-md text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+        ITEM_SZ[size],
+        p.mono && "font-mono",
         active
           ? "bg-primary font-semibold text-primary-foreground"
           : "text-muted-foreground hover:bg-muted hover:text-foreground",
-        buttonClass,
+        p.buttonClass,
       )}
     >
-      {#if renderLabel}
-        {@render renderLabel(opt, active)}
+      {#if p.renderLabel}
+        {@render p.renderLabel(opt, active)}
       {:else}
         {#if Icon}<Icon class="size-3.5 shrink-0" aria-hidden="true" />{/if}
         <span lang={opt.lang}>{opt.label}</span>

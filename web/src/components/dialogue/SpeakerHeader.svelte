@@ -20,26 +20,14 @@
     onOpenSpeakerMenu?: (trigger: HTMLElement, target: SpeakerMenuTarget) => void;
   }
 
-  let {
-    channel,
-    speakerName,
-    spotlightSpeakerName,
-    overrideSpeakerName,
-    titleSpeakerName,
-    locale,
-    secondaryLocale = null,
-    accentColor = null,
-    showMutedDot = false,
-    hideNarratorFallback = false,
-    onOpenSpeakerMenu,
-  }: Props = $props();
-
-  const textLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
+  let p: Props = $props();
+  const textLang = $derived(p.locale === "CHS" ? "zh-Hans" : "en");
+  const hasDot = $derived((p.accentColor ?? null) !== null || Boolean(p.showMutedDot));
   const signals = $derived<FormattedSpeakerSignals | null>(
     formatDialogueSpeaker({
-      speaker_name: speakerName,
-      override_speaker_name: overrideSpeakerName,
-      title_speaker_name: titleSpeakerName,
+      speaker_name: p.speakerName,
+      override_speaker_name: p.overrideSpeakerName,
+      title_speaker_name: p.titleSpeakerName,
     }),
   );
   const tooltip = $derived(buildSpeakerTooltip(signals, i18n.lang, i18n.t));
@@ -47,13 +35,13 @@
 
 {#snippet speakerContent(sig: FormattedSpeakerSignals, interactive: boolean)}
   <div class="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-    {#if accentColor !== null || showMutedDot}
+    {#if hasDot}
       <span
         class={cn(
           "mt-1 inline-block size-2 shrink-0 self-start rounded-full",
-          accentColor !== null ? "bg-[var(--dot-color)]" : "bg-muted-foreground/35",
+          (p.accentColor ?? null) !== null ? "bg-[var(--dot-color)]" : "bg-muted-foreground/35",
         )}
-        style:--dot-color={accentColor ?? undefined}
+        style:--dot-color={p.accentColor ?? undefined}
         aria-hidden="true"
       ></span>
     {/if}
@@ -77,10 +65,7 @@
   {#if sig.title !== null}
     <span
       lang={textLang}
-      class={cn(
-        "text-xs break-words text-muted-foreground",
-        (accentColor !== null || showMutedDot) && "pl-3.5",
-      )}
+      class={cn("text-xs break-words text-muted-foreground", hasDot && "pl-3.5")}
     >
       {sig.title}
     </span>
@@ -88,7 +73,7 @@
 {/snippet}
 
 {#if signals !== null}
-  {#if onOpenSpeakerMenu !== undefined}
+  {#if p.onOpenSpeakerMenu !== undefined}
     <div class="flex min-w-0 flex-col items-start">
       <button
         type="button"
@@ -98,16 +83,16 @@
         aria-label={i18n.fmt(i18n.t.dialogue.reader.speakerMenu.ariaLabel, {
           name: signals.displayName,
         })}
-        onclick={(event) =>
-          onOpenSpeakerMenu(event.currentTarget, {
-            channel,
-            speakerName,
-            spotlightSpeakerName,
-            overrideSpeakerName,
-            titleSpeakerName,
+        onclick={(e) =>
+          p.onOpenSpeakerMenu?.(e.currentTarget, {
+            channel: p.channel,
+            speakerName: p.speakerName,
+            spotlightSpeakerName: p.spotlightSpeakerName,
+            overrideSpeakerName: p.overrideSpeakerName,
+            titleSpeakerName: p.titleSpeakerName,
             displayName: signals.displayName,
-            locale,
-            secondaryLocale,
+            locale: p.locale,
+            secondaryLocale: p.secondaryLocale ?? null,
           })}
         class="group/spk inline-flex max-w-full cursor-pointer flex-col items-start rounded-md text-left leading-snug focus-visible:outline-offset-2"
       >
@@ -119,6 +104,6 @@
       {@render speakerContent(signals, false)}
     </div>
   {/if}
-{:else if !hideNarratorFallback}
+{:else if !p.hideNarratorFallback}
   <div class="text-xs text-muted-foreground italic">{i18n.t.dialogue.reader.narratorLabel}</div>
 {/if}

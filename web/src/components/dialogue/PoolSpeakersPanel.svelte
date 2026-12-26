@@ -37,50 +37,36 @@
 
   const INITIAL_VISIBLE_LIMIT = 120;
 
-  let {
-    channel,
-    collectionId,
-    locale,
-    shortSha,
-    totalSpeakerCount,
-    desktopOpen,
-    mobileOpen,
-    onCloseDesktop,
-    onCloseMobile,
-  }: Props = $props();
-
+  let p: Props = $props();
   const rt = $derived(i18n.t.dialogue.reader);
-  const cacheKey = $derived(`${channel}:${collectionId}:${locale}`);
+  const cacheKey = $derived(`${p.channel}:${p.collectionId}:${p.locale}`);
   let filterQuery = $derived.by(() => (void cacheKey, ""));
-  let showAllSpeakers = $derived.by(() => (void cacheKey, void filterQuery, false));
-  let isWideDesktop = $state(false);
+  let showAll = $derived.by(() => (void cacheKey, void filterQuery, false));
+  let isWide = $state(false);
 
   const resource = new AsyncResource<readonly CollectionSpeakerBreakdown[]>();
   onDestroy(() => resource.dispose());
 
-  const primaryLang = $derived(localeToHtmlLang(locale));
-  const shouldLoad = $derived(mobileOpen || (desktopOpen && isWideDesktop));
+  const primaryLang = $derived(localeToHtmlLang(p.locale));
+  const shouldLoad = $derived(p.mobileOpen || (p.desktopOpen && isWide));
   const isLoaded = $derived(resource.isLoaded(cacheKey));
   const isError = $derived(resource.isError(cacheKey));
   const isLoading = $derived(shouldLoad && !isLoaded && !isError);
   const loadedItems = $derived(isLoaded ? (resource.data ?? []) : []);
-
-  const filteredSpeakers = $derived(
+  const filtered = $derived(
     isLoaded ? loadedItems.filter((sp) => matchesSpeakerQuery(sp, filterQuery)) : [],
   );
-  const visibleSpeakers = $derived(
-    showAllSpeakers || filterQuery.trim().length > 0
-      ? filteredSpeakers
-      : filteredSpeakers.slice(0, INITIAL_VISIBLE_LIMIT),
+  const visible = $derived(
+    showAll || filterQuery.trim() ? filtered : filtered.slice(0, INITIAL_VISIBLE_LIMIT),
   );
-  const remainingCount = $derived(Math.max(0, filteredSpeakers.length - visibleSpeakers.length));
+  const remaining = $derived(Math.max(0, filtered.length - visible.length));
 
   const syncFetch = resource.attach(() => {
     if (!shouldLoad) return null;
     const url = buildHelperUrl(
       "/_internal/dialogue/collection-speakers",
-      { collection: collectionId, channel, locale },
-      shortSha,
+      { collection: p.collectionId, channel: p.channel, locale: p.locale },
+      p.shortSha,
     );
     return {
       key: cacheKey,
@@ -92,12 +78,12 @@
     };
   });
 
-  const buildSpeakerSearchHref = (speakerName: string): string =>
+  const speakerHref = (speakerName: string): string =>
     buildTextSearchUrl(
       createDefaultSearchState({
-        channel,
-        locale,
-        collection_id: collectionId,
+        channel: p.channel,
+        locale: p.locale,
+        collection_id: p.collectionId,
         speaker_name: speakerName,
       }),
     );
@@ -105,35 +91,32 @@
 
 <div {@attach syncFetch} class="contents">
   <ResponsiveSidePanel
-    {desktopOpen}
-    {mobileOpen}
-    bind:isWide={isWideDesktop}
+    desktopOpen={p.desktopOpen}
+    mobileOpen={p.mobileOpen}
+    bind:isWide
     ariaLabel={rt.navPanelAriaLabel}
-    {onCloseMobile}
+    onCloseMobile={p.onCloseMobile}
   >
     {#snippet children(isDrawer)}
-      <div class="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+      <div class="ui-subhdr">
         <div class="flex items-center gap-1.5 text-xs font-semibold text-foreground">
           <Users class="size-3.5 text-primary" aria-hidden="true" />
           <span>
-            {i18n.count(rt.navTabCast, isLoaded ? loadedItems.length : totalSpeakerCount)}
+            {i18n.count(rt.navTabCast, isLoaded ? loadedItems.length : p.totalSpeakerCount)}
           </span>
         </div>
         <button
           type="button"
-          onclick={isDrawer ? onCloseMobile : onCloseDesktop}
+          onclick={isDrawer ? p.onCloseMobile : p.onCloseDesktop}
           aria-label={rt.navPanelClose}
           title={rt.navPanelClose}
-          class={cn(
-            "inline-flex items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
-            isDrawer ? "size-11" : "size-7",
-          )}
+          data-variant="ghost"
+          class={cn("ui-icon-btn", isDrawer ? "size-11" : "size-7")}
         >
-          {#if isDrawer}
-            <X class="size-4" aria-hidden="true" />
-          {:else}
-            <PanelRightClose class="size-4" aria-hidden="true" />
-          {/if}
+          {#if isDrawer}<X class="size-4" aria-hidden="true" />{:else}<PanelRightClose
+              class="size-4"
+              aria-hidden="true"
+            />{/if}
         </button>
       </div>
 
@@ -155,21 +138,21 @@
           <div class="px-1 py-4">
             <ErrorAlert compact message={rt.poolSpeakersError} onRetry={resource.retry} />
           </div>
-        {:else if visibleSpeakers.length === 0}
+        {:else if visible.length === 0}
           <p class="px-2 py-6 text-center text-xs text-muted-foreground">
             {i18n.t.dialogue.browse.emptyResults}
           </p>
         {:else}
           <ul class="flex flex-col gap-1">
-            {#each visibleSpeakers as sp, idx (sp.name)}
+            {#each visible as sp, idx (sp.name)}
               <li
                 class={cn(idx >= 24 && "deferred-row")}
                 style:--deferred-h={idx >= 24 ? "52px" : undefined}
               >
                 <AppLink
-                  href={buildSpeakerSearchHref(sp.name)}
+                  href={speakerHref(sp.name)}
                   title={rt.poolSpeakersOpenSearch}
-                  class="group flex flex-col gap-0.5 rounded-lg border border-transparent px-2.5 py-2 text-left transition-colors hover:border-border-subtle hover:bg-surface-subtle focus-visible:-outline-offset-2"
+                  class="ui-row-btn group flex-col items-stretch gap-0.5 py-2 hover:border-border-subtle focus-visible:-outline-offset-2"
                 >
                   <div class="flex items-center justify-between gap-2">
                     <span
@@ -178,18 +161,16 @@
                     >
                       {sp.name}
                     </span>
-                    <span
-                      class="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground"
-                    >
+                    <span class="ui-meta-xs inline-flex shrink-0 items-center gap-1">
                       <span>{i18n.num(sp.line_count)}</span>
                       <ArrowUpRight
-                        class="size-3 opacity-60 transition-colors group-hover:text-primary group-hover:opacity-100"
+                        class="size-3 opacity-60 group-hover:text-primary group-hover:opacity-100"
                         aria-hidden="true"
                       />
                     </span>
                   </div>
                   <SpeakerVariants
-                    {locale}
+                    locale={p.locale}
                     overrides={sp.override_variants}
                     titles={sp.title_variants}
                   />
@@ -197,18 +178,15 @@
               </li>
             {/each}
           </ul>
-
-          {#if remainingCount > 0}
+          {#if remaining > 0}
             <div class="pt-2">
               <Button
                 variant="outline"
                 size="sm"
                 class="min-h-11 w-full sm:min-h-9"
-                onclick={() => {
-                  showAllSpeakers = true;
-                }}
+                onclick={() => (showAll = true)}
               >
-                {i18n.count(rt.poolSpeakersShowMore, remainingCount)}
+                {i18n.count(rt.poolSpeakersShowMore, remaining)}
               </Button>
             </div>
           {/if}

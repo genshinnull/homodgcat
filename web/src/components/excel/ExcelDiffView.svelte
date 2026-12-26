@@ -2,11 +2,15 @@
   import { router } from "@inertiajs/svelte";
   import ArrowRight from "@lucide/svelte/icons/arrow-right";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
-  import Clock from "@lucide/svelte/icons/clock";
   import LayoutList from "@lucide/svelte/icons/layout-list";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
 
+  import {
+    diffCountRow,
+    historyBtn,
+    recordHeading,
+  } from "@/components/excel/ExcelFileHeader.svelte";
   import BilingualDiff from "@/components/search/BilingualDiff.svelte";
   import BilingualText from "@/components/search/BilingualText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
@@ -24,7 +28,6 @@
     type FilterPillOption,
     type StatusTone,
   } from "@/components/shared";
-  import { Button } from "@/components/ui/button";
   import type {
     AddedExcelField,
     BundleInfo,
@@ -49,11 +52,8 @@
   import type { DiffBlock } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
 
-  type AnyDiffField =
-    | UnchangedExcelField
-    | AddedExcelField
-    | RemovedExcelField
-    | ModifiedExcelField;
+  type AnyField = UnchangedExcelField | AddedExcelField | RemovedExcelField | ModifiedExcelField;
+  type ChangedField = AddedExcelField | RemovedExcelField | ModifiedExcelField;
 
   interface Props {
     bundle: BundleInfo;
@@ -71,74 +71,58 @@
     removed: "del",
   };
 
-  let {
-    bundle,
-    filename,
-    state: queryState,
-    diff,
-    counterpartDiff,
-    error,
-    onOpenHistory,
-  }: Props = $props();
-
-  let searchInput = $derived(queryState.q);
+  let p: Props = $props();
+  const qs = $derived(p.state);
+  let searchInput = $derived(qs.q);
   let viewMode = $state<DiffViewMode>("diff");
 
   const d = $derived(i18n.t.excel.diff);
   const f = $derived(i18n.t.excel.file);
-  const primaryLang = $derived(queryState.locale === "CHS" ? "zh-Hans" : "en");
-  const secondaryLocale = $derived<Locale | null>(
-    diff?.secondary_locale ?? queryState.secondary_locale,
-  );
-  const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
-  const counterpartLocale = $derived<Locale>(queryState.locale === "CHS" ? "EN" : "CHS");
+  const priLang = $derived(qs.locale === "CHS" ? "zh-Hans" : "en");
+  const secLocale = $derived<Locale | null>(p.diff?.secondary_locale ?? qs.secondary_locale);
+  const secLang = $derived(secLocale === "CHS" ? "zh-Hans" : "en");
+  const counterpartLocale = $derived<Locale>(qs.locale === "CHS" ? "EN" : "CHS");
   const fromVersion = $derived(
-    resolveExcelDiffFromVersion(queryState.channel, diff?.from_version, bundle),
+    resolveExcelDiffFromVersion(qs.channel, p.diff?.from_version, p.bundle),
   );
   const toVersion = $derived(
-    diff?.to_version ?? (queryState.channel === "BETA" ? bundle.latest_beta : bundle.latest_rel),
+    p.diff?.to_version ?? (qs.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel),
   );
-  const records = $derived(diff?.records ?? []);
-  const fieldSummaries = $derived(diff?.field_summaries ?? []);
-  const totalRecords = $derived(diff?.total_records ?? records.length);
-  const idFieldLabel = $derived(diff?.id_field ?? "id");
-  const hasAnyModified = $derived(
+  const records = $derived(p.diff?.records ?? []);
+  const fieldSummaries = $derived(p.diff?.field_summaries ?? []);
+  const totalRecords = $derived(p.diff?.total_records ?? records.length);
+  const idField = $derived(p.diff?.id_field ?? "id");
+  const hasAnyMod = $derived(
     records.some((rec) =>
       (rec.fields ?? []).some((fl) => fl.kind === "modified" || fl.secondary?.kind === "modified"),
     ),
   );
-  const hasActiveFilters = $derived(
-    queryState.kind !== null || queryState.field !== null || queryState.q.trim().length > 0,
-  );
-  const isOutOfRangePage = $derived(
-    records.length === 0 && totalRecords > 0 && queryState.page > 1,
-  );
-  const rangeStart = $derived(
-    records.length > 0 ? (queryState.page - 1) * queryState.limit + 1 : 0,
-  );
+  const hasFilters = $derived(qs.kind !== null || qs.field !== null || qs.q.trim().length > 0);
+  const isOutOfRange = $derived(records.length === 0 && totalRecords > 0 && qs.page > 1);
+  const rangeStart = $derived(records.length > 0 ? (qs.page - 1) * qs.limit + 1 : 0);
   const rangeEnd = $derived(records.length > 0 ? rangeStart + records.length - 1 : 0);
 
   const kindOptions = $derived<readonly FilterPillOption<ExcelChangeKind | null>[]>(
-    diff === null
+    p.diff === null
       ? []
       : [
           {
             value: null,
             label: i18n.count(
               d.kindAll,
-              diff.counts.added_records +
-                diff.counts.modified_records +
-                diff.counts.removed_records,
+              p.diff.counts.added_records +
+                p.diff.counts.modified_records +
+                p.diff.counts.removed_records,
             ),
           },
           ...(
             [
-              ["modified", d.kindModified, diff.counts.modified_records, "mod"],
-              ["added", d.kindAdded, diff.counts.added_records, "add"],
-              ["removed", d.kindRemoved, diff.counts.removed_records, "del"],
+              ["modified", d.kindModified, p.diff.counts.modified_records, "mod"],
+              ["added", d.kindAdded, p.diff.counts.added_records, "add"],
+              ["removed", d.kindRemoved, p.diff.counts.removed_records, "del"],
             ] as const
           )
-            .filter(([k, , n]) => n > 0 || queryState.kind === k)
+            .filter(([k, , n]) => n > 0 || qs.kind === k)
             .map(([value, tpl, n, tone]) => ({ value, label: i18n.count(tpl, n), tone })),
         ],
   );
@@ -147,58 +131,47 @@
   );
 
   const buildDiffHref = (overrides: Partial<ExcelDiffQueryState> = {}): string => {
-    const { secondary_locale: secondaryLocale, ...rest } = { ...queryState, ...overrides };
-    return buildExcelDiffUrl(filename, { ...rest, secondaryLocale });
+    const { secondary_locale: secondaryLocale, ...rest } = { ...qs, ...overrides };
+    return buildExcelDiffUrl(p.filename, { ...rest, secondaryLocale });
   };
-  const navigateDiff = (overrides: Partial<ExcelDiffQueryState>): void =>
+  const navigateDiff = (overrides: Partial<ExcelDiffQueryState>) =>
     void router.get(buildDiffHref(overrides));
-  const buildFileHref = (view: "records" | "json", line?: number): string =>
-    buildExcelFileUrl(filename, {
-      channel: queryState.channel,
-      locale: queryState.locale,
-      secondaryLocale: queryState.secondary_locale,
+  const buildFileHref = (view: "records" | "json", line?: number) =>
+    buildExcelFileUrl(p.filename, {
+      channel: qs.channel,
+      locale: qs.locale,
+      secondaryLocale: qs.secondary_locale,
       view,
       line,
     });
-  const clearAllFilters = (): void => {
+  const clearFilters = () => {
     searchInput = "";
     navigateDiff({ kind: null, field: null, q: "", page: 1 });
   };
-  const kindLabel = (kind: ExcelChangeKind): string =>
-    kind === "added" ? f.statusAdded : kind === "removed" ? f.statusRemoved : f.statusModified;
+  const kindLabel = (k: ExcelChangeKind) =>
+    k === "added" ? f.statusAdded : k === "removed" ? f.statusRemoved : f.statusModified;
 
-  const splitRecordFields = (rec: ExcelDiffRecord) => {
-    const fields = rec.fields ?? [];
-    return {
-      contextFields: fields.filter((fl): fl is UnchangedExcelField => fl.kind === "unchanged"),
-      changedFields: fields.filter(
-        (fl): fl is AddedExcelField | RemovedExcelField | ModifiedExcelField =>
-          fl.kind !== "unchanged",
-      ),
-    };
-  };
-
-  function extractSecondaryPayload(fld: AnyDiffField): {
-    readonly secondaryText: SecondaryText | null;
-    readonly secondaryDiff: readonly DiffBlock[];
-    readonly secondaryRemoved: boolean;
+  function extractSecondary(fld: AnyField): {
+    readonly text: SecondaryText | null;
+    readonly diff: readonly DiffBlock[];
+    readonly removed: boolean;
   } {
     const sec = fld.secondary;
-    if (!sec) return { secondaryText: null, secondaryDiff: [], secondaryRemoved: false };
+    if (!sec) return { text: null, diff: [], removed: false };
     const text =
       sec.kind === "modified"
         ? reconstructTextFromDiffBlocks(sec.diff, "new")
         : sec.kind === "removed"
           ? ""
           : sec.text;
-    const secondaryDiff: readonly DiffBlock[] =
+    const diff: readonly DiffBlock[] =
       sec.kind === "modified"
         ? sec.diff
         : sec.kind === "removed"
           ? [{ kind: "delete", text: sec.text }]
           : [];
     return {
-      secondaryText: {
+      text: {
         doc_id: 0,
         text,
         rubies: [],
@@ -206,54 +179,203 @@
         pair_first_seen: "",
         ...(sec.kind === "added" ? { change: { kind: "added" } } : {}),
       },
-      secondaryDiff,
-      secondaryRemoved: sec.kind === "removed",
+      diff,
+      removed: sec.kind === "removed",
     };
   }
 </script>
 
-{#snippet plainText(text: string, lang: string)}
-  <div {lang} class="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground">
-    {text}
-  </div>
-{/snippet}
-
 {#snippet twoColText(
   primaryText: string,
-  secLocale: Locale,
-  secInfo: ReturnType<typeof extractSecondaryPayload>,
+  secLoc: Locale,
+  secInfo: ReturnType<typeof extractSecondary>,
   showSecDiff: boolean,
 )}
   <div class="grid gap-3 md:grid-cols-2 md:gap-0">
     <div class="flex min-w-0 flex-col gap-1 md:pr-4">
-      <span lang="en" class="font-mono text-xs font-medium text-muted-foreground">
-        {queryState.locale}
-      </span>
-      {@render plainText(primaryText, primaryLang)}
+      <span lang="en" class="ui-meta font-medium">{qs.locale}</span>
+      <div lang={priLang} class="ui-prose">{primaryText}</div>
     </div>
     <div
       class="flex min-w-0 flex-col gap-1 border-t border-border-subtle pt-2 md:border-t-0 md:border-l md:pt-0 md:pl-4"
     >
-      <span lang="en" class="font-mono text-xs font-medium text-muted-foreground">{secLocale}</span>
+      <span lang="en" class="ui-meta font-medium">{secLoc}</span>
       {#if showSecDiff}
-        <DiffView
-          blocks={secInfo.secondaryDiff}
-          text={secInfo.secondaryText?.text}
-          lang={secondaryLang}
-        />
-      {:else if secInfo.secondaryRemoved}
+        <DiffView blocks={secInfo.diff} text={secInfo.text?.text} lang={secLang} />
+      {:else if secInfo.removed}
         <p class="text-xs text-muted-foreground italic">
-          {i18n.fmt(d.removedSecondaryNotice, { locale: secLocale })}
+          {i18n.fmt(d.removedSecondaryNotice, { locale: secLoc })}
         </p>
-      {:else if secInfo.secondaryText !== null}
-        {@render plainText(secInfo.secondaryText.text, secondaryLang)}
+      {:else if secInfo.text !== null}
+        <div lang={secLang} class="ui-prose">{secInfo.text.text}</div>
       {:else}
         <p class="text-xs text-muted-foreground italic">
-          {i18n.fmt(i18n.t.search.results.noSecondary, { locale: secLocale })}
+          {i18n.fmt(i18n.t.search.results.noSecondary, { locale: secLoc })}
         </p>
       {/if}
     </div>
   </div>
+{/snippet}
+
+{#snippet changedFieldRow(rec: ExcelDiffRecord, fld: ChangedField)}
+  {const historyKey = $derived(fld.kind === "modified" ? fld.new_text_key : fld.text_key)}
+  {const secInfo = $derived(extractSecondary(fld))}
+  <div class="flex flex-col gap-2 px-4 py-3">
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+        <code
+          lang="en"
+          class="archival-code rounded-md py-0.5 text-xs font-medium break-all text-code-key"
+        >
+          {fld.field}
+        </code>
+        {#if rec.change_kind === "modified"}
+          <StatusBadge tone={KIND_TONES[fld.kind]} class="px-1.5">
+            {kindLabel(fld.kind)}
+          </StatusBadge>
+        {/if}
+        <span lang="en" class="ui-meta break-all">
+          {fld.kind === "modified" && fld.old_text_key !== fld.new_text_key
+            ? `#${fld.old_text_key} → #${fld.new_text_key}`
+            : `#${historyKey}`}
+        </span>
+      </div>
+      {@render historyBtn(() => p.onOpenHistory(historyKey))}
+    </div>
+
+    {#if fld.kind === "modified"}
+      {const latest = $derived(reconstructTextFromDiffBlocks(fld.diff, "new"))}
+      {#if viewMode === "latest"}
+        {#if secLocale !== null}
+          {#if secInfo.removed}
+            {@render twoColText(latest, secLocale, secInfo, false)}
+          {:else}
+            <BilingualText
+              primaryLocale={qs.locale}
+              primaryText={latest}
+              primaryRubies={[]}
+              secondaryLocale={secLocale}
+              secondary={secInfo.text}
+              showLocaleHeaders
+              collapsible={false}
+            />
+          {/if}
+        {:else}
+          <div lang={priLang} class="ui-prose">{latest}</div>
+        {/if}
+      {:else if secLocale !== null}
+        <BilingualDiff
+          primaryLocale={qs.locale}
+          primaryText={latest}
+          primaryDiff={fld.diff}
+          secondaryLocale={secLocale}
+          secondary={secInfo.text}
+          secondaryDiffOverride={secInfo.diff}
+          showLocaleHeaders
+        />
+      {:else}
+        <DiffView blocks={fld.diff} text={latest} lang={priLang} />
+      {/if}
+    {:else}
+      <div
+        class={cn(
+          "rounded-lg border px-3 py-2",
+          fld.kind === "added"
+            ? "border-diff-add-border/70 bg-diff-add/35"
+            : "border-diff-del-border/70 bg-diff-del/35",
+        )}
+      >
+        {#if secLocale !== null}
+          {@render twoColText(
+            fld.text,
+            secLocale,
+            secInfo,
+            secInfo.diff.length > 0 &&
+              (viewMode === "diff" || (fld.kind === "removed" && secInfo.removed)),
+          )}
+        {:else}
+          <div lang={priLang} class="ui-prose">{fld.text}</div>
+        {/if}
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet diffCard(rec: ExcelDiffRecord, idx: number)}
+  {const fields = $derived(rec.fields ?? [])}
+  {const contextFields = $derived(
+    fields.filter((fl): fl is UnchangedExcelField => fl.kind === "unchanged"),
+  )}
+  {const changedFields = $derived(
+    fields.filter((fl): fl is ChangedField => fl.kind !== "unchanged"),
+  )}
+  <article class={cn("ui-card", idx >= 8 && "deferred-card")}>
+    <div class="ui-card-hdr">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <StatusBadge tone={KIND_TONES[rec.change_kind]} class="py-0.5 text-xs">
+          {kindLabel(rec.change_kind)}
+        </StatusBadge>
+        {@render recordHeading(rec.record_id, idField, rangeStart + idx)}
+      </div>
+      {#if rec.new_line != null}
+        <div class="flex flex-wrap items-center gap-1.5">
+          <AppLink
+            href={buildFileHref("records", rec.new_line)}
+            prefetch
+            class="archival-action border-border-subtle"
+          >
+            <LayoutList class="size-3.5" aria-hidden="true" /><span>{d.openRecord}</span>
+          </AppLink>
+          <AppLink
+            href={buildFileHref("json", rec.new_line)}
+            prefetch
+            class="archival-action border-border-subtle font-mono font-normal text-muted-foreground"
+          >
+            <span>{i18n.fmt(f.openSingleLineInJson, { line: i18n.num(rec.new_line) })}</span>
+            <ArrowUpRight class="size-3" aria-hidden="true" />
+          </AppLink>
+        </div>
+      {/if}
+    </div>
+
+    {#if contextFields.length > 0}
+      <div
+        class="flex flex-col gap-1.5 border-b border-border-subtle bg-surface-subtle/50 px-4 py-2 text-xs"
+      >
+        <span class="ui-kicker">{d.contextStripLabel}</span>
+        <div class="flex flex-col gap-1">
+          {#each contextFields as ctx (`ctx-${idx}-${ctx.field}-${ctx.text_key}`)}
+            {const secInfo = $derived(extractSecondary(ctx))}
+            {const label = $derived(i18n.fmt(f.jsonOpenHashHistory, { hash: ctx.text_key }))}
+            <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <code lang="en" class="ui-meta-xs">{ctx.field}</code>
+              <span lang={priLang} class="font-medium text-foreground">{ctx.text}</span>
+              {#if secLocale !== null && secInfo.text !== null}
+                <span class="text-border" aria-hidden="true">|</span>
+                <span lang={secLang} class="text-muted-foreground">{secInfo.text.text}</span>
+              {/if}
+              <button
+                type="button"
+                onclick={() => p.onOpenHistory(ctx.text_key)}
+                aria-label={label}
+                title={label}
+                class="ui-link ui-meta-xs"
+              >
+                <span lang="en">#{ctx.text_key}</span>
+              </button>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
+
+    <div class="flex flex-col divide-y divide-border-subtle">
+      {#each changedFields as fld, fIdx (`ch-${idx}-${fIdx}-${fld.field}`)}{@render changedFieldRow(
+          rec,
+          fld,
+        )}{/each}
+    </div>
+  </article>
 {/snippet}
 
 <div class="flex flex-col gap-4">
@@ -263,43 +385,36 @@
         ? i18n.fmt(d.subtitle, { from: fromVersion, to: toVersion })
         : d.subtitleNoWindow}
     </p>
-    {#if hasAnyModified}
-      <DiffViewToggle value={viewMode} onchange={(next) => (viewMode = next)} />
-    {/if}
+    {#if hasAnyMod}<DiffViewToggle value={viewMode} onchange={(next) => (viewMode = next)} />{/if}
   </div>
 
-  {#if error !== null}
-    <ErrorAlert message={error} />
-  {/if}
+  {#if p.error !== null}<ErrorAlert message={p.error} />{/if}
 
-  {#if diff === null}
+  {#if p.diff === null}
     <EmptyState
       title={fromVersion !== null && toVersion !== null
-        ? i18n.fmt(d.emptyNoChangesTitle, {
-            locale: queryState.locale,
-            from: fromVersion,
-            to: toVersion,
-          })
-        : i18n.fmt(d.emptyNoChangesNoWindow, { locale: queryState.locale })}
+        ? i18n.fmt(d.emptyNoChangesTitle, { locale: qs.locale, from: fromVersion, to: toVersion })
+        : i18n.fmt(d.emptyNoChangesNoWindow, { locale: qs.locale })}
       message={d.emptyNoChangesBody}
     >
       <div class="flex flex-wrap items-center justify-center gap-2 pt-1">
-        {#if counterpartDiff !== null}
+        {#if p.counterpartDiff !== null}
           <AppLink
-            href={buildExcelDiffUrl(filename, {
-              channel: queryState.channel,
+            href={buildExcelDiffUrl(p.filename, {
+              channel: qs.channel,
               locale: counterpartLocale,
-              secondaryLocale: queryState.secondary_locale !== null ? queryState.locale : null,
+              secondaryLocale: qs.secondary_locale !== null ? qs.locale : null,
             })}
             prefetch
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary px-3 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 focus-visible:outline-offset-2"
+            data-variant="primary"
+            class="ui-btn px-3"
           >
             <span>
               {i18n.fmt(d.switchCounterpart, {
                 locale: counterpartLocale,
-                added: i18n.num(counterpartDiff.added_records),
-                modified: i18n.num(counterpartDiff.modified_records),
-                removed: i18n.num(counterpartDiff.removed_records),
+                added: i18n.num(p.counterpartDiff.added_records),
+                modified: i18n.num(p.counterpartDiff.modified_records),
+                removed: i18n.num(p.counterpartDiff.removed_records),
               })}
             </span>
             <ArrowRight class="size-3.5" aria-hidden="true" />
@@ -308,23 +423,22 @@
         <AppLink
           href={buildFileHref("records")}
           prefetch
-          class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-offset-2"
+          data-variant="subtle"
+          class="ui-btn border-border px-3"
         >
-          <LayoutList class="size-3.5" aria-hidden="true" />
-          <span>{d.browseRecordsCta}</span>
+          <LayoutList class="size-3.5" aria-hidden="true" /><span>{d.browseRecordsCta}</span>
         </AppLink>
       </div>
     </EmptyState>
   {:else}
-    <div class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
+    <div class="ui-panel">
       <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
         <FilterPillBar
           options={kindOptions}
-          value={queryState.kind}
+          value={qs.kind}
           onSelect={(kind) => navigateDiff({ kind, page: 1 })}
           ariaLabel={d.kindGroupLabel}
         />
-
         <search class="w-full lg:w-80">
           <form
             onsubmit={(e) => {
@@ -337,27 +451,24 @@
               bind:value={searchInput}
               ariaLabel={d.filterLabel}
               placeholder={i18n.fmt(d.filterPlaceholder, {
-                locale:
-                  secondaryLocale !== null
-                    ? `${queryState.locale}/${secondaryLocale}`
-                    : queryState.locale,
+                locale: secLocale !== null ? `${qs.locale}/${secLocale}` : qs.locale,
               })}
               class="min-w-0 flex-1"
             />
-            <Button type="submit">
+            <button type="submit" data-variant="primary" class="ui-btn">
               <Search class="size-3.5" aria-hidden="true" /><span>{f.filterSubmit}</span>
-            </Button>
-            {#if hasActiveFilters}
-              <Button
+            </button>
+            {#if hasFilters}
+              <button
                 type="button"
-                variant="outline"
-                size="icon"
-                onclick={clearAllFilters}
+                onclick={clearFilters}
                 aria-label={d.clearDiffFilters}
                 title={d.clearDiffFilters}
+                data-variant="outline"
+                class="ui-icon-btn size-8 rounded-lg"
               >
                 <X class="size-3.5" aria-hidden="true" />
-              </Button>
+              </button>
             {/if}
           </form>
         </search>
@@ -367,39 +478,35 @@
         <div
           class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5 text-xs"
         >
-          <span class="font-medium text-muted-foreground">{d.fieldsLabel}</span>
+          <span class="ui-kicker">{d.fieldsLabel}</span>
           <button
             type="button"
-            aria-pressed={queryState.field === null}
+            aria-pressed={qs.field === null}
+            data-active={qs.field === null ? "accent" : undefined}
             onclick={() => navigateDiff({ field: null, page: 1 })}
-            class={cn(
-              "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors",
-              queryState.field === null
-                ? "border-primary bg-accent font-semibold text-accent-foreground"
-                : "border-border-subtle bg-surface-subtle text-muted-foreground hover:bg-muted hover:text-foreground",
-            )}
+            class="ui-toggle-chip h-6 border-border-subtle bg-surface-subtle px-2 text-muted-foreground hover:text-foreground"
           >
             {d.allFields}
           </button>
           {#each fieldSummaries as fs (fs.field)}
-            {const isSelected = $derived(queryState.field === fs.field)}
+            {const selected = $derived(qs.field === fs.field)}
             <button
               type="button"
-              aria-pressed={isSelected}
-              onclick={() => navigateDiff({ field: isSelected ? null : fs.field, page: 1 })}
-              class={cn(
-                "inline-flex h-6 items-center gap-1.5 rounded-md border px-2 font-mono text-xs transition-colors",
-                isSelected
-                  ? "border-primary bg-accent font-semibold text-accent-foreground"
-                  : "border-border-subtle bg-surface-subtle text-foreground hover:bg-muted",
-              )}
+              aria-pressed={selected}
+              data-active={selected ? "accent" : undefined}
+              onclick={() => navigateDiff({ field: selected ? null : fs.field, page: 1 })}
+              class="ui-toggle-chip h-6 border-border-subtle bg-surface-subtle px-2 font-mono"
             >
               <span lang="en">{fs.field}</span>
-              <span class="inline-flex items-center gap-1 text-[11px] tabular-nums">
-                {#each [["~", fs.modified ?? 0, "text-diff-mod-foreground"], ["+", fs.added ?? 0, "text-diff-add-foreground"], ["-", fs.removed ?? 0, "text-diff-del-foreground"]] as const as [pfx, n, cls] (pfx)}
-                  {#if n > 0}<span class={cls}>{pfx}{n}</span>{/if}
-                {/each}
-              </span>
+              {@render diffCountRow(
+                [
+                  ["~", fs.modified ?? 0, "text-diff-mod-foreground"],
+                  ["+", fs.added ?? 0, "text-diff-add-foreground"],
+                  ["-", fs.removed ?? 0, "text-diff-del-foreground"],
+                ],
+                "text-[11px]",
+                false,
+              )}
             </button>
           {/each}
         </div>
@@ -418,7 +525,7 @@
           </span>
           <SegmentedToggle
             options={pageSizeOptions}
-            value={queryState.limit}
+            value={qs.limit}
             onSelect={(limit) => navigateDiff({ limit, page: 1 })}
             ariaLabel={f.pageSizeLabel}
             size="responsive"
@@ -430,212 +537,29 @@
 
     {#if records.length === 0}
       <EmptyState
-        title={isOutOfRangePage
-          ? i18n.fmt(f.pageOutOfRangeTitle, { page: i18n.num(queryState.page) })
+        title={isOutOfRange
+          ? i18n.fmt(f.pageOutOfRangeTitle, { page: i18n.num(qs.page) })
           : d.emptyFilteredTitle}
-        message={isOutOfRangePage
+        message={isOutOfRange
           ? i18n.fmt(f.pageOutOfRangeBody, { total: i18n.num(totalRecords) })
           : undefined}
-        actionLabel={isOutOfRangePage ? f.backToFirstPage : d.clearDiffFilters}
-        actionHref={isOutOfRangePage ? buildDiffHref({ page: 1 }) : undefined}
-        onAction={isOutOfRangePage ? undefined : clearAllFilters}
+        actionLabel={isOutOfRange ? f.backToFirstPage : d.clearDiffFilters}
+        actionHref={isOutOfRange ? buildDiffHref({ page: 1 }) : undefined}
+        onAction={isOutOfRange ? undefined : clearFilters}
       />
     {:else}
       <div class="flex flex-col gap-3">
         {#each records as rec, idx (`diff-rec-${idx}-${rec.record_id ?? "none"}-${rec.new_line ?? "none"}`)}
-          {const { contextFields, changedFields } = $derived(splitRecordFields(rec))}
-          <article
-            class={cn(
-              "flex flex-col overflow-hidden rounded-xl border border-border bg-card",
-              idx >= 8 && "deferred-card",
-            )}
-          >
-            <div
-              class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle bg-surface-subtle px-4 py-2.5"
-            >
-              <div class="flex min-w-0 flex-wrap items-center gap-2">
-                <StatusBadge tone={KIND_TONES[rec.change_kind]} class="py-0.5 text-xs">
-                  {kindLabel(rec.change_kind)}
-                </StatusBadge>
-                {#if rec.record_id != null}
-                  <span
-                    class="inline-flex min-w-0 flex-wrap items-baseline gap-1 font-mono text-sm"
-                  >
-                    <span lang="en" class="shrink-0 text-xs text-muted-foreground">
-                      {i18n.fmt(f.recordIdPrefix, { field: idFieldLabel })}
-                    </span>
-                    <span lang="en" class="font-semibold break-all text-foreground">
-                      {rec.record_id}
-                    </span>
-                  </span>
-                {:else}
-                  <span class="font-mono text-sm font-semibold text-foreground">
-                    {i18n.fmt(f.recordFallbackTitle, { index: i18n.num(rangeStart + idx) })}
-                  </span>
-                {/if}
-              </div>
-
-              {#if rec.new_line != null}
-                <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                  <AppLink
-                    href={buildFileHref("records", rec.new_line)}
-                    prefetch
-                    class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-medium text-foreground transition-colors hover:border-primary/50 hover:text-primary"
-                  >
-                    <LayoutList class="size-3.5" aria-hidden="true" /><span>{d.openRecord}</span>
-                  </AppLink>
-                  <AppLink
-                    href={buildFileHref("json", rec.new_line)}
-                    prefetch
-                    class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
-                  >
-                    <span>
-                      {i18n.fmt(f.openSingleLineInJson, { line: i18n.num(rec.new_line) })}
-                    </span>
-                    <ArrowUpRight class="size-3" aria-hidden="true" />
-                  </AppLink>
-                </div>
-              {/if}
-            </div>
-
-            {#if contextFields.length > 0}
-              <div
-                class="flex flex-col gap-1.5 border-b border-border-subtle bg-surface-subtle/50 px-4 py-2 text-xs"
-              >
-                <span class="font-medium text-muted-foreground">{d.contextStripLabel}</span>
-                <div class="flex flex-col gap-1">
-                  {#each contextFields as ctx (`ctx-${idx}-${ctx.field}-${ctx.text_key}`)}
-                    {const secInfo = $derived(extractSecondaryPayload(ctx))}
-                    {const historyLabel = $derived(
-                      i18n.fmt(f.jsonOpenHashHistory, { hash: ctx.text_key }),
-                    )}
-                    <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                      <code lang="en" class="font-mono text-[11px] text-muted-foreground">
-                        {ctx.field}
-                      </code>
-                      <span lang={primaryLang} class="font-medium text-foreground">{ctx.text}</span>
-                      {#if secondaryLocale !== null && secInfo.secondaryText !== null}
-                        <span class="text-border" aria-hidden="true">|</span>
-                        <span lang={secondaryLang} class="text-muted-foreground">
-                          {secInfo.secondaryText.text}
-                        </span>
-                      {/if}
-                      <button
-                        type="button"
-                        onclick={() => onOpenHistory(ctx.text_key)}
-                        aria-label={historyLabel}
-                        title={historyLabel}
-                        class="font-mono text-[11px] text-muted-foreground hover:text-primary hover:underline focus-visible:rounded-sm"
-                      >
-                        <span lang="en">#{ctx.text_key}</span>
-                      </button>
-                    </div>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <div class="flex flex-col divide-y divide-border-subtle">
-              {#each changedFields as fld, fIdx (`ch-${idx}-${fIdx}-${fld.field}`)}
-                {const historyKey = $derived(
-                  fld.kind === "modified" ? fld.new_text_key : fld.text_key,
-                )}
-                {const secInfo = $derived(extractSecondaryPayload(fld))}
-                <div class="flex flex-col gap-2 px-4 py-3">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-                      <code
-                        lang="en"
-                        class="rounded-md border border-border-subtle bg-surface-subtle px-1.5 py-0.5 font-mono text-xs font-medium break-all text-code-key"
-                      >
-                        {fld.field}
-                      </code>
-                      {#if rec.change_kind === "modified"}
-                        <StatusBadge tone={KIND_TONES[fld.kind]} class="px-1.5">
-                          {kindLabel(fld.kind)}
-                        </StatusBadge>
-                      {/if}
-                      <span lang="en" class="font-mono text-xs break-all text-muted-foreground">
-                        {fld.kind === "modified" && fld.old_text_key !== fld.new_text_key
-                          ? `#${fld.old_text_key} → #${fld.new_text_key}`
-                          : `#${historyKey}`}
-                      </span>
-                    </div>
-                    <Button variant="outline" size="xs" onclick={() => onOpenHistory(historyKey)}>
-                      <Clock class="size-3" aria-hidden="true" />
-                      <span>{i18n.t.search.results.historyButton}</span>
-                    </Button>
-                  </div>
-
-                  {#if fld.kind === "modified"}
-                    {const latestPrimary = $derived(reconstructTextFromDiffBlocks(fld.diff, "new"))}
-                    {#if viewMode === "latest"}
-                      {#if secondaryLocale !== null}
-                        {#if secInfo.secondaryRemoved}
-                          {@render twoColText(latestPrimary, secondaryLocale, secInfo, false)}
-                        {:else}
-                          <BilingualText
-                            primaryLocale={queryState.locale}
-                            primaryText={latestPrimary}
-                            primaryRubies={[]}
-                            {secondaryLocale}
-                            secondary={secInfo.secondaryText}
-                            showLocaleHeaders
-                            collapsible={false}
-                          />
-                        {/if}
-                      {:else}
-                        {@render plainText(latestPrimary, primaryLang)}
-                      {/if}
-                    {:else if secondaryLocale !== null}
-                      <BilingualDiff
-                        primaryLocale={queryState.locale}
-                        primaryText={latestPrimary}
-                        primaryDiff={fld.diff}
-                        {secondaryLocale}
-                        secondary={secInfo.secondaryText}
-                        secondaryDiffOverride={secInfo.secondaryDiff}
-                        showLocaleHeaders
-                      />
-                    {:else}
-                      <DiffView blocks={fld.diff} text={latestPrimary} lang={primaryLang} />
-                    {/if}
-                  {:else}
-                    <div
-                      class={cn(
-                        "rounded-lg border px-3 py-2",
-                        fld.kind === "added"
-                          ? "border-diff-add-border/70 bg-diff-add/35"
-                          : "border-diff-del-border/70 bg-diff-del/35",
-                      )}
-                    >
-                      {#if secondaryLocale !== null}
-                        {@render twoColText(
-                          fld.text,
-                          secondaryLocale,
-                          secInfo,
-                          secInfo.secondaryDiff.length > 0 &&
-                            (viewMode === "diff" ||
-                              (fld.kind === "removed" && secInfo.secondaryRemoved)),
-                        )}
-                      {:else}
-                        {@render plainText(fld.text, primaryLang)}
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
-              {/each}
-            </div>
-          </article>
+          {@render diffCard(rec, idx)}
         {/each}
       </div>
     {/if}
 
-    {#if totalRecords > queryState.limit}
+    {#if totalRecords > qs.limit}
       <PaginationBar
-        page={queryState.page}
+        page={qs.page}
         total={totalRecords}
-        limit={queryState.limit}
+        limit={qs.limit}
         buildPageUrl={(page) => buildDiffHref({ page })}
       />
     {/if}

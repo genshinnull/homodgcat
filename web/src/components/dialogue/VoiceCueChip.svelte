@@ -14,22 +14,18 @@
     compact?: boolean;
   }
 
-  let { href, label, count, title, showIcon = true, compact = false }: Props = $props();
+  let p: Props = $props();
 </script>
 
 <AppLink
-  {href}
-  {title}
-  class={cn(
-    "inline-flex items-center gap-1 rounded border border-primary/25 bg-primary/8 px-1.5 py-px font-mono text-foreground transition-colors hover:border-primary/60 hover:bg-primary/15 hover:text-primary",
-    compact ? "text-[10px]" : "text-[11px]",
-  )}
+  href={p.href}
+  title={p.title}
+  data-tone="primary"
+  class={cn("ui-chip", p.compact && "text-[10px]")}
 >
-  {#if showIcon}
-    <Volume2 class="size-2.5 shrink-0 text-primary" aria-hidden="true" />
-  {/if}
-  <span lang="en">{label}</span>
-  <span class={cn("text-muted-foreground tabular-nums", !compact && "text-[10px]")}>
-    {i18n.num(count)}
+  {#if p.showIcon ?? true}<Volume2 class="size-2.5 shrink-0 text-primary" aria-hidden="true" />{/if}
+  <span lang="en">{p.label}</span>
+  <span class={cn("text-muted-foreground tabular-nums", !p.compact && "text-[10px]")}>
+    {i18n.num(p.count)}
   </span>
 </AppLink>

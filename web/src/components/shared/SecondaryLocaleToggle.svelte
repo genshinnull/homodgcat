@@ -15,33 +15,18 @@
     class?: string;
   }
 
-  let {
-    counterpartLocale,
-    active,
-    onclick,
-    size = "md",
-    loading = false,
-    disabled = false,
-    class: className,
-  }: Props = $props();
+  let p: Props = $props();
 </script>
 
 <button
   type="button"
-  aria-pressed={active}
-  {disabled}
-  {onclick}
-  class={cn(
-    "inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
-    size === "sm" ? "h-7" : "h-8",
-    active
-      ? "border-primary bg-primary text-primary-foreground hover:bg-primary/90"
-      : "border-border bg-card text-foreground hover:bg-muted",
-    className,
-  )}
+  aria-pressed={p.active}
+  disabled={p.disabled}
+  onclick={p.onclick}
+  data-size={p.size ?? "md"}
+  data-active={p.active ? "" : undefined}
+  class={cn("ui-btn", p.class)}
 >
-  {#if loading}
-    <LoaderCircle class="size-3 shrink-0 animate-spin" aria-hidden="true" />
-  {/if}
-  <span>{i18n.fmt(i18n.t.search.secondaryToggle, { locale: counterpartLocale })}</span>
+  {#if p.loading}<LoaderCircle class="size-3 shrink-0 animate-spin" aria-hidden="true" />{/if}
+  <span>{i18n.fmt(i18n.t.search.secondaryToggle, { locale: p.counterpartLocale })}</span>
 </button>

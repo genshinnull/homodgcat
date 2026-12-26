@@ -11,22 +11,14 @@
     class?: string;
   }
 
-  let {
-    count,
-    title,
-    iconClass = "size-3 shrink-0 opacity-80",
-    class: className,
-  }: Props = $props();
+  let p: Props = $props();
 </script>
 
 <span
-  title={title ?? i18n.t.dialogue.voice.scriptedTooltip}
-  class={cn(
-    "inline-flex items-center gap-1 font-mono text-xs text-muted-foreground tabular-nums",
-    className,
-  )}
+  title={p.title ?? i18n.t.dialogue.voice.scriptedTooltip}
+  class={cn("ui-meta inline-flex items-center gap-1", p.class)}
 >
-  <Volume2 class={iconClass} aria-hidden="true" />
-  <span>{i18n.num(count)}</span>
+  <Volume2 class={p.iconClass ?? "size-3 shrink-0 opacity-80"} aria-hidden="true" />
+  <span>{i18n.num(p.count)}</span>
   <span class="sr-only">{i18n.t.dialogue.voice.voicedLinesSr}</span>
 </span>

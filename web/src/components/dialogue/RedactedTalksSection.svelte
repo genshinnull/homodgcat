@@ -27,7 +27,7 @@
   import type { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
   import type { VoiceAudioMap } from "@/lib/voice-audio.ts";
 
-  const MAX_SUMMARY_VOICE_CUES = 4;
+  const MAX_SUMMARY_CUES = 4;
 
   interface Props {
     talks: readonly RedactedTalkView[];
@@ -51,157 +51,140 @@
     voicePlayer?: VoiceAudioController;
   }
 
-  let {
-    talks,
-    locale,
-    secondaryLocale = null,
-    showTechIds,
-    copiedId,
-    onCopyText,
-    heading,
-    framed = false,
-    autoExpandLimit = DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
-    openTalkIds: controlledOpenTalkIds,
-    onToggleTalk,
-    hideHeaderExpandButton = false,
-    selectedVoiceCues = new Set<string>(),
-    voiceCueColors = new Map<string, string>(),
-    highlightedRedactedKey = null,
-    onToggleVoiceCue,
-    voiceConfig = null,
-    voiceAudio = {},
-    voicePlayer,
-  }: Props = $props();
-
+  let p: Props = $props();
   let containerEl = $state<HTMLElement | null>(null);
   let highlightedKey = $state<string | null>(null);
 
   const rt = $derived(i18n.t.dialogue.redacted);
-  const primaryLang = $derived(localeToHtmlLang(locale));
-  const secondaryLang = $derived(secondaryLocale ? localeToHtmlLang(secondaryLocale) : "en");
-  const totalRedactedLines = $derived(
-    talks.reduce((acc, talk) => acc + (talk.line_count ?? talk.lines?.length ?? 0), 0),
+  const selectedCues = $derived(p.selectedVoiceCues ?? new Set<string>());
+  const cueColors = $derived(p.voiceCueColors ?? new Map<string, string>());
+  const primaryLang = $derived(localeToHtmlLang(p.locale));
+  const secondaryLang = $derived(p.secondaryLocale ? localeToHtmlLang(p.secondaryLocale) : "en");
+  const totalLines = $derived(
+    p.talks.reduce((a, t) => a + (t.line_count ?? t.lines?.length ?? 0), 0),
   );
-  const talksSignature = $derived(talks.map((talk) => talk.redacted_talk_id).join(","));
+  const talksSig = $derived(p.talks.map((t) => t.redacted_talk_id).join(","));
+  const autoLimit = $derived(p.autoExpandLimit ?? DEFAULT_REDACTED_AUTO_EXPAND_LIMIT);
 
-  let localOpenTalkIds = $derived.by<readonly number[]>(() => {
-    void talksSignature;
-    void autoExpandLimit;
+  let localOpenIds = $derived.by<readonly number[]>(() => {
+    void talksSig;
+    void autoLimit;
     return untrack(() =>
-      talks
-        .filter((talk) => shouldInitiallyExpandRedactedTalk(talk, talks.length, autoExpandLimit))
-        .map((talk) => talk.redacted_talk_id),
+      p.talks
+        .filter((t) => shouldInitiallyExpandRedactedTalk(t, p.talks.length, autoLimit))
+        .map((t) => t.redacted_talk_id),
     );
   });
 
-  const openIds = $derived(controlledOpenTalkIds ?? new Set(localOpenTalkIds));
+  const openIds = $derived(p.openTalkIds ?? new Set(localOpenIds));
   const allExpanded = $derived(
-    talks.length > 0 && talks.every((talk) => openIds.has(talk.redacted_talk_id)),
+    p.talks.length > 0 && p.talks.every((t) => openIds.has(t.redacted_talk_id)),
   );
-  const talksSummaryText = $derived(
-    i18n.fmt(rt.talksSummary, {
-      talks: i18n.num(talks.length),
-      lines: i18n.num(totalRedactedLines),
-    }),
+  const summaryText = $derived(
+    i18n.fmt(rt.talksSummary, { talks: i18n.num(p.talks.length), lines: i18n.num(totalLines) }),
   );
 
   function handleTalkToggle(talkId: number, isOpen: boolean): void {
-    if (onToggleTalk !== undefined) {
-      onToggleTalk(talkId, isOpen);
-      return;
+    if (p.onToggleTalk) return p.onToggleTalk(talkId, isOpen);
+    if (openIds.has(talkId) !== isOpen) {
+      localOpenIds = isOpen
+        ? [...localOpenIds, talkId]
+        : localOpenIds.filter((id) => id !== talkId);
     }
-    if (openIds.has(talkId) === isOpen) return;
-    localOpenTalkIds = isOpen
-      ? [...localOpenTalkIds, talkId]
-      : localOpenTalkIds.filter((id) => id !== talkId);
   }
 
   function toggleExpandAll(): void {
-    if (onToggleTalk !== undefined) {
-      const nextOpen = !allExpanded;
-      for (const talk of talks) onToggleTalk(talk.redacted_talk_id, nextOpen);
+    if (p.onToggleTalk) {
+      const next = !allExpanded;
+      for (const talk of p.talks) p.onToggleTalk(talk.redacted_talk_id, next);
       return;
     }
-    localOpenTalkIds = allExpanded ? [] : talks.map((talk) => talk.redacted_talk_id);
+    localOpenIds = allExpanded ? [] : p.talks.map((t) => t.redacted_talk_id);
   }
 
-  function formatTalkLabel(talk: RedactedTalkView): string {
+  function talkLabel(talk: RedactedTalkView): string {
     if (talk.talk_id != null) return `talk:${talk.talk_id}`;
-    const lines = talk.lines ?? [];
-    if (lines.length === 1) return `${talk.source_kind} #${lines[0]!.dialog_node_id}`;
-    if (lines.length > 1) {
-      return `${talk.source_kind} #${lines[0]!.dialog_node_id}–#${lines.at(-1)!.dialog_node_id}`;
-    }
+    const ls = talk.lines ?? [];
+    if (ls.length === 1) return `${talk.source_kind} #${ls[0]!.dialog_node_id}`;
+    if (ls.length > 1)
+      return `${talk.source_kind} #${ls[0]!.dialog_node_id}–#${ls.at(-1)!.dialog_node_id}`;
     return `${talk.source_kind} #${talk.redacted_talk_id}`;
   }
 
-  function resolveBranchTargets(
+  function lineInfo(
+    talk: RedactedTalkView,
     lines: readonly RedactedLineView[],
-    index: number,
-  ): readonly number[] {
-    const line = lines[index]!;
-    const backSet = new Set(line.back_edge_ids ?? []);
-    const forward = (line.next_dialog_ids ?? []).filter((id) => !backSet.has(id));
-    if (forward.length > 1) return forward;
-    if (forward.length === 1 && forward[0] !== lines[index + 1]?.dialog_node_id) return forward;
-    return [];
+    line: RedactedLineView,
+    idx: number,
+  ) {
+    const depth = Math.min(line.branch_depth ?? 0, 4);
+    const voices = orderVoiceRefs(line.voices);
+    const lineCues = extractNodeVoiceCues(line.voices);
+    const backEdges = line.back_edge_ids ?? [];
+    const backSet = new Set(backEdges);
+    const fwd = (line.next_dialog_ids ?? []).filter((id) => !backSet.has(id));
+    const branches =
+      fwd.length > 1 || (fwd.length === 1 && fwd[0] !== lines[idx + 1]?.dialog_node_id) ? fwd : [];
+    const domKey = `redacted-${talk.redacted_talk_id}-${line.dialog_node_id}-${line.seq_idx}`;
+    const matchesCue = selectedCues.size > 0 && lineCues.some((c) => selectedCues.has(c.key));
+    const cueColor0 = lineCues[0] ? (cueColors.get(lineCues[0].key) ?? null) : null;
+    const isHl =
+      highlightedKey === `${talk.redacted_talk_id}:${line.dialog_node_id}` ||
+      p.highlightedRedactedKey === domKey;
+    return { depth, voices, lineCues, backEdges, branches, domKey, matchesCue, cueColor0, isHl };
   }
 
-  async function jumpToRedactedNode(talkId: number, nodeId: number): Promise<void> {
+  async function jumpToNode(talkId: number, nodeId: number): Promise<void> {
     if (typeof document === "undefined") return;
-    const target = (containerEl ?? document).querySelector<HTMLElement>(
+    const el = (containerEl ?? document).querySelector<HTMLElement>(
       `[data-redacted-talk-id="${talkId}"][data-redacted-node-id="${nodeId}"]`,
     );
-    if (target === null) return;
+    if (!el) return;
     highlightedKey = `${talkId}:${nodeId}`;
-    await scrollElementIntoViewAsync(target, { behavior: "smooth", block: "center" });
-    target.focus({ preventScroll: true });
+    await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "center" });
+    el.focus({ preventScroll: true });
   }
 </script>
 
 {#snippet cueLabelChip(label: string, color: string | null)}
-  {#if color !== null}
-    <span
+  {#if color !== null}<span
       class="size-1.5 shrink-0 rounded-full bg-[var(--dot-color)]"
       style:--dot-color={color}
       aria-hidden="true"
-    ></span>
-  {/if}
+    ></span>{/if}
   <code lang="en">{label}</code>
 {/snippet}
 
-{#if talks.length > 0}
+{#if p.talks.length > 0}
   <div
     bind:this={containerEl}
     class={cn(
       "flex flex-col gap-2.5",
-      framed && "rounded-xl border border-dashed border-warning-border/75 bg-warning/15 p-3",
+      p.framed && "rounded-xl border border-dashed border-warning-border/75 bg-warning/15 p-3",
     )}
   >
     <div
       class={cn(
         "flex flex-wrap items-center justify-between gap-2",
-        !framed && "border-b border-border-subtle pb-1.5",
+        !p.framed && "border-b border-border-subtle pb-1.5",
       )}
     >
-      {#if framed}
+      {#if p.framed}
         <div class="flex min-w-0 flex-wrap items-center gap-1.5">
           <EyeOff class="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
           <h3 class="text-xs font-semibold text-warning-foreground">
-            {heading ?? rt.sectionHeading}
+            {p.heading ?? rt.sectionHeading}
           </h3>
           <StatusBadge tone="warn" mono class="border-warning-border/80 bg-warning/60">
-            {talksSummaryText}
+            {summaryText}
           </StatusBadge>
         </div>
-      {:else if heading !== undefined}
-        <h2 class="text-sm font-semibold text-foreground">{heading}</h2>
+      {:else if p.heading !== undefined}
+        <h2 class="text-sm font-semibold text-foreground">{p.heading}</h2>
       {:else}
-        <span class="text-xs font-medium text-muted-foreground tabular-nums">
-          {talksSummaryText}
-        </span>
+        <span class="ui-kicker tabular-nums">{summaryText}</span>
       {/if}
-      {#if !hideHeaderExpandButton}
+      {#if !p.hideHeaderExpandButton}
         <Button variant="outline" size="xs" aria-expanded={allExpanded} onclick={toggleExpandAll}>
           {allExpanded ? rt.collapseAll : rt.expandAll}
         </Button>
@@ -209,16 +192,11 @@
     </div>
 
     <div class="flex flex-col gap-2.5">
-      {#each talks as talk (talk.redacted_talk_id)}
-        {const hasHelpfulMeta = $derived(shouldAutoExpandRedactedTalk(talk))}
-        {const talkLines = $derived(talk.lines ?? [])}
-        {const talkLineCount = $derived(talk.line_count ?? talkLines.length)}
-        {const talkVoicedCount = $derived(talk.voiced_line_count ?? 0)}
-        {const talkVoiceCues = $derived(getRedactedTalkVoiceCues(talk))}
-        {const visibleSummaryCues = $derived(talkVoiceCues.slice(0, MAX_SUMMARY_VOICE_CUES))}
-        {const overflowSummaryCues = $derived(
-          Math.max(0, talkVoiceCues.length - MAX_SUMMARY_VOICE_CUES),
-        )}
+      {#each p.talks as talk (talk.redacted_talk_id)}
+        {const helpful = $derived(shouldAutoExpandRedactedTalk(talk))}
+        {const lines = $derived(talk.lines ?? [])}
+        {const cues = $derived(getRedactedTalkVoiceCues(talk))}
+        {const overflow = $derived(Math.max(0, cues.length - MAX_SUMMARY_CUES))}
         <details
           open={openIds.has(talk.redacted_talk_id)}
           data-redacted-talk-details={String(talk.redacted_talk_id)}
@@ -235,154 +213,129 @@
               />
               <EyeOff class="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" />
               <code lang="en" class="font-mono text-xs font-semibold text-foreground">
-                {formatTalkLabel(talk)}
+                {talkLabel(talk)}
               </code>
               <StatusBadge tone="warn" class="bg-warning/70">
-                {i18n.count(i18n.t.dialogue.reader.redactedBadge, talkLineCount)}
+                {i18n.count(i18n.t.dialogue.reader.redactedBadge, talk.line_count ?? lines.length)}
               </StatusBadge>
-              {#if talkVoicedCount > 0}
+              {#if (talk.voiced_line_count ?? 0) > 0}
                 <VoicedCount
-                  count={talkVoicedCount}
+                  count={talk.voiced_line_count!}
                   title={i18n.t.dialogue.voice.voicedBadgeTooltip}
                   iconClass="size-3 shrink-0"
                   class="rounded-full border border-border-subtle bg-card px-2 py-px text-[11px]"
                 />
               {/if}
-              {#if visibleSummaryCues.length > 0}
-                {#each visibleSummaryCues as cue (`sum-${talk.redacted_talk_id}-${cue.key}`)}
+              {#if cues.length > 0}
+                {#each cues.slice(0, MAX_SUMMARY_CUES) as cue (`s-${talk.redacted_talk_id}-${cue.key}`)}
                   <span
                     class={cn(
-                      "inline-flex items-center gap-1 rounded-full border px-2 py-px font-mono text-[10px] tabular-nums",
-                      selectedVoiceCues.has(cue.key)
+                      "archival-pill font-mono text-[10px] tabular-nums",
+                      selectedCues.has(cue.key)
                         ? "border-primary/60 bg-accent font-semibold text-accent-foreground"
-                        : "border-border-subtle bg-card/90 text-foreground",
+                        : "bg-card/90 text-foreground",
                     )}
                   >
-                    {@render cueLabelChip(cue.label, voiceCueColors.get(cue.key) ?? null)}
+                    {@render cueLabelChip(cue.label, cueColors.get(cue.key) ?? null)}
                     <span class="text-muted-foreground">×{i18n.num(cue.count)}</span>
                   </span>
                 {/each}
-                {#if overflowSummaryCues > 0}
-                  <StatusBadge tone="neutral" size="xs" mono class="bg-card/80">
-                    +{i18n.num(overflowSummaryCues)}
-                  </StatusBadge>
-                {/if}
+                {#if overflow > 0}<StatusBadge tone="neutral" size="xs" mono class="bg-card/80">
+                    +{i18n.num(overflow)}
+                  </StatusBadge>{/if}
               {:else if talk.has_unredacted_speakers}
                 <StatusBadge tone="neutral" size="xs" class="border-border text-foreground">
                   {rt.speakersRecoveredBadge}
                 </StatusBadge>
               {:else}
-                {const metadataCast = $derived(getRedactedMetadataCast(talk))}
-                {#if metadataCast !== null}
+                {const metaCast = $derived(getRedactedMetadataCast(talk))}
+                {#if metaCast !== null}
                   <span
                     title={rt.metadataParticipantsTooltip}
                     class="inline-flex flex-wrap items-center gap-1 rounded-full border border-warning-border/80 bg-warning/40 px-2 py-px text-[10px] text-warning-foreground"
                   >
                     <span class="font-medium">{rt.metadataParticipantsLabel}</span>
-                    {#each metadataCast.visible as speakerName (`meta-${talk.redacted_talk_id}-${speakerName}`)}
+                    {#each metaCast.visible as spName (`m-${talk.redacted_talk_id}-${spName}`)}
                       <span
                         lang={primaryLang}
                         class="rounded border border-warning-border/60 bg-card/85 px-1.5 py-px font-medium text-foreground"
                       >
-                        {speakerName}
+                        {spName}
                       </span>
                     {/each}
-                    {#if metadataCast.overflowCount > 0}
-                      <span class="font-mono font-semibold text-warning-foreground">
-                        {i18n.count(rt.metadataParticipantsOverflow, metadataCast.overflowCount)}
-                      </span>
-                    {/if}
+                    {#if metaCast.overflowCount > 0}<span
+                        class="font-mono font-semibold text-warning-foreground"
+                      >
+                        {i18n.count(rt.metadataParticipantsOverflow, metaCast.overflowCount)}
+                      </span>{/if}
                   </span>
                 {/if}
               {/if}
             </span>
           </summary>
 
-          {#if talkLines.length > 0}
+          {#if lines.length > 0}
             <ol class="flex flex-col gap-1 border-t border-warning-border/40 px-3 py-2.5">
-              {#each talkLines as line, idx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${line.seq_idx}`)}
-                {const clampedDepth = $derived(Math.min(line.branch_depth ?? 0, 4))}
-                {const voices = $derived(orderVoiceRefs(line.voices))}
-                {const lineCues = $derived(extractNodeVoiceCues(line.voices))}
-                {const branchTargets = $derived(resolveBranchTargets(talkLines, idx))}
-                {const backEdges = $derived(line.back_edge_ids ?? [])}
-                {const domKey = $derived(
-                  `redacted-${talk.redacted_talk_id}-${line.dialog_node_id}-${line.seq_idx}`,
-                )}
-                {const matchesSelectedCue = $derived(
-                  selectedVoiceCues.size > 0 &&
-                    lineCues.some((cue) => selectedVoiceCues.has(cue.key)),
-                )}
-                {const primaryCueColor = $derived(
-                  lineCues.length > 0 ? (voiceCueColors.get(lineCues[0]!.key) ?? null) : null,
-                )}
-                {const isHighlighted = $derived(
-                  highlightedKey === `${talk.redacted_talk_id}:${line.dialog_node_id}` ||
-                    highlightedRedactedKey === domKey,
-                )}
+              {#each lines as line, idx (`${talk.redacted_talk_id}:${line.dialog_node_id}:${line.seq_idx}`)}
+                {const info = $derived(lineInfo(talk, lines, line, idx))}
                 <li
                   tabindex="-1"
                   data-redacted-talk-id={String(talk.redacted_talk_id)}
                   data-redacted-node-id={String(line.dialog_node_id)}
-                  data-redacted-dom-key={domKey}
-                  style:--cue-accent={matchesSelectedCue
-                    ? (primaryCueColor ?? "var(--primary)")
+                  data-redacted-dom-key={info.domKey}
+                  style:--cue-accent={info.matchesCue
+                    ? (info.cueColor0 ?? "var(--primary)")
                     : undefined}
                   class={cn(
-                    "flex scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] flex-col gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors outline-none",
-                    clampedDepth > 0 && "border-l-2 border-warning-border/65 pl-3",
-                    matchesSelectedCue &&
-                      clampedDepth === 0 &&
+                    "ui-scroll-target flex flex-col gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors",
+                    info.depth > 0 && "border-l-2 border-warning-border/65 pl-3",
+                    info.matchesCue &&
+                      info.depth === 0 &&
                       "border-l-2 border-[var(--cue-accent)] bg-accent/25 pl-2.5",
-                    DEPTH_MARGIN[clampedDepth],
-                    selectedVoiceCues.size > 0 && !matchesSelectedCue && "opacity-45",
-                    isHighlighted
+                    DEPTH_MARGIN[info.depth],
+                    selectedCues.size > 0 && !info.matchesCue && "opacity-45",
+                    info.isHl
                       ? "bg-accent/45 ring-2 ring-primary/60"
                       : "hover:bg-surface-subtle/65",
                   )}
                 >
                   <div class="flex flex-wrap items-center gap-1.5">
-                    <code lang="en" class="archival-code tabular-nums">
-                      #{line.dialog_node_id}
-                    </code>
-                    {#each lineCues as cue (`line-${domKey}-${cue.key}`)}
-                      {const cueColor = $derived(voiceCueColors.get(cue.key) ?? null)}
-                      {const isSelected = $derived(selectedVoiceCues.has(cue.key))}
-                      {#if onToggleVoiceCue !== undefined}
+                    <code lang="en" class="archival-code tabular-nums">#{line.dialog_node_id}</code>
+                    {#each info.lineCues as cue (`l-${info.domKey}-${cue.key}`)}
+                      {const color = $derived(cueColors.get(cue.key) ?? null)}
+                      {const sel = $derived(selectedCues.has(cue.key))}
+                      {#if p.onToggleVoiceCue !== undefined}
                         <button
                           type="button"
-                          aria-pressed={isSelected}
-                          onclick={() => onToggleVoiceCue(cue.key, domKey)}
-                          class={cn(
-                            "inline-flex items-center gap-1 rounded-md border px-1.5 py-px font-mono text-[11px] font-medium transition-colors",
-                            isSelected
-                              ? "border-primary bg-accent text-accent-foreground"
-                              : "border-border bg-surface-subtle text-foreground hover:border-primary/50 hover:bg-muted",
-                          )}
+                          aria-pressed={sel}
+                          data-active={sel ? "accent" : undefined}
+                          onclick={() => p.onToggleVoiceCue?.(cue.key, info.domKey)}
+                          class="ui-toggle-chip h-auto bg-surface-subtle px-1.5 py-px font-mono text-[11px] font-medium"
                         >
-                          {@render cueLabelChip(cue.label, cueColor)}
+                          {@render cueLabelChip(cue.label, color)}
                         </button>
                       {:else}
                         <span
-                          class="inline-flex items-center gap-1 rounded-md border border-border bg-surface-subtle px-1.5 py-px font-mono text-[11px] font-medium text-foreground"
+                          class="ui-chip rounded-md border-border font-mono font-medium text-foreground"
                         >
-                          {@render cueLabelChip(cue.label, cueColor)}
+                          {@render cueLabelChip(cue.label, color)}
                         </span>
                       {/if}
                     {/each}
-                    {#if talk.has_unredacted_speakers && (line.speaker_name || (secondaryLocale !== null && line.secondary_speaker_name))}
+                    {#if talk.has_unredacted_speakers && (line.speaker_name || (p.secondaryLocale != null && line.secondary_speaker_name))}
                       <span
-                        class="inline-flex flex-wrap items-center gap-1 rounded-md border border-border bg-surface-subtle px-1.5 py-px text-[11px] font-semibold text-foreground"
+                        class="ui-chip flex-wrap rounded-md border-border font-semibold text-foreground"
                       >
-                        {#if line.speaker_name}
-                          <span lang={primaryLang}>{line.speaker_name}</span>
-                        {/if}
-                        {#if secondaryLocale !== null && line.secondary_speaker_name && line.secondary_speaker_name !== line.speaker_name}
-                          {#if line.speaker_name}
-                            <span class="font-normal text-muted-foreground" aria-hidden="true">
+                        {#if line.speaker_name}<span lang={primaryLang}>
+                            {line.speaker_name}
+                          </span>{/if}
+                        {#if p.secondaryLocale != null && line.secondary_speaker_name && line.secondary_speaker_name !== line.speaker_name}
+                          {#if line.speaker_name}<span
+                              class="font-normal text-muted-foreground"
+                              aria-hidden="true"
+                            >
                               /
-                            </span>
-                          {/if}
+                            </span>{/if}
                           <span lang={secondaryLang} class="font-medium text-muted-foreground">
                             {line.secondary_speaker_name}
                           </span>
@@ -390,51 +343,47 @@
                       </span>
                     {/if}
                     <span class="text-xs text-muted-foreground italic">{rt.linePlaceholder}</span>
-                    {#if showTechIds || !hasHelpfulMeta}
-                      <code
+                    {#if p.showTechIds || !helpful}<code
                         lang="en"
-                        class="rounded border border-border-subtle bg-card px-1.5 py-px font-mono text-[10px] text-muted-foreground"
+                        class="archival-code bg-card text-[10px]"
                       >
                         {line.text_key}
-                      </code>
-                    {/if}
+                      </code>{/if}
                   </div>
 
-                  {#if voices.length > 0}
+                  {#if info.voices.length > 0}
                     <div class="pl-1">
                       <VoiceRefsList
-                        lineKey={domKey}
-                        {voices}
-                        {voiceConfig}
-                        {voiceAudio}
-                        {voicePlayer}
-                        {copiedId}
-                        copyIdPrefix={`redacted-voice:${domKey}`}
-                        onCopyPath={onCopyText}
+                        lineKey={info.domKey}
+                        voices={info.voices}
+                        voiceConfig={p.voiceConfig}
+                        voiceAudio={p.voiceAudio}
+                        voicePlayer={p.voicePlayer}
+                        copiedId={p.copiedId}
+                        copyIdPrefix={`redacted-voice:${info.domKey}`}
+                        onCopyPath={p.onCopyText}
                         variant="inline"
                       />
                     </div>
                   {/if}
 
-                  {#if branchTargets.length > 0 || backEdges.length > 0}
+                  {#if info.branches.length > 0 || info.backEdges.length > 0}
                     <div class="flex flex-wrap items-center gap-1.5 pl-1">
-                      {#if branchTargets.length > 0}
-                        <span
-                          class="inline-flex items-center gap-1 rounded border border-border-subtle bg-surface-subtle px-1.5 py-px font-mono text-[10px] text-muted-foreground"
-                        >
+                      {#if info.branches.length > 0}
+                        <span class="ui-chip font-mono text-[10px] text-muted-foreground">
                           <CornerDownRight class="size-2.5 shrink-0" aria-hidden="true" />
                           <span>
                             {i18n.fmt(rt.branchTargetsLabel, {
-                              targets: branchTargets.map((id) => `#${id}`).join(", "),
+                              targets: info.branches.map((id) => `#${id}`).join(", "),
                             })}
                           </span>
                         </span>
                       {/if}
-                      {#each backEdges as targetId (`back:${talk.redacted_talk_id}:${line.dialog_node_id}:${targetId}`)}
+                      {#each info.backEdges as targetId (`b:${talk.redacted_talk_id}:${line.dialog_node_id}:${targetId}`)}
                         <button
                           type="button"
-                          onclick={() => void jumpToRedactedNode(talk.redacted_talk_id, targetId)}
-                          class="inline-flex items-center gap-1 rounded border border-border bg-surface-subtle px-1.5 py-px font-mono text-[10px] font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent"
+                          onclick={() => void jumpToNode(talk.redacted_talk_id, targetId)}
+                          class="ui-chip border-border font-mono text-[10px] font-medium text-primary hover:border-primary/50 hover:bg-accent"
                         >
                           <Undo2 class="size-2.5 shrink-0" aria-hidden="true" />
                           <span>

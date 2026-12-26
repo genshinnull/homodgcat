@@ -29,28 +29,14 @@
     voicePlayer?: VoiceAudioController;
   }
 
-  let { copiedId, onCopyPath, voiceConfig = null, voiceAudio = {}, voicePlayer }: Props = $props();
-
+  let p: Props = $props();
   let popoverRef: AnchoredPopover<VoiceMenuTarget> | undefined;
 
-  export function preview(triggerEl: HTMLElement, nextTarget: VoiceMenuTarget): void {
-    popoverRef?.preview(triggerEl, nextTarget);
-  }
-
-  export function scheduleClose(
-    triggerEl: HTMLElement,
-    relatedTarget: EventTarget | null = null,
-  ): void {
-    popoverRef?.scheduleClose(triggerEl, relatedTarget);
-  }
-
-  export function open(
-    triggerEl: HTMLElement,
-    nextTarget: VoiceMenuTarget,
-    isKeyboard = false,
-  ): void {
-    popoverRef?.open(triggerEl, nextTarget, isKeyboard);
-  }
+  export const preview = (el: HTMLElement, t: VoiceMenuTarget): void => popoverRef?.preview(el, t);
+  export const scheduleClose = (el: HTMLElement, rel: EventTarget | null = null): void =>
+    popoverRef?.scheduleClose(el, rel);
+  export const open = (el: HTMLElement, t: VoiceMenuTarget, kb = false): void =>
+    popoverRef?.open(el, t, kb);
 </script>
 
 <AnchoredPopover
@@ -60,20 +46,20 @@
   fallbackWidth={340}
   fallbackHeight={96}
   ariaLabel={i18n.t.dialogue.voice.popoverTitle}
-  preventHoverClose={(target: VoiceMenuTarget | null) =>
-    target !== null && (voicePlayer?.isLinePlayingOrLoading(target.lineKey) ?? false)}
+  preventHoverClose={(t: VoiceMenuTarget | null) =>
+    t !== null && (p.voicePlayer?.isLinePlayingOrLoading(t.lineKey) ?? false)}
   class="w-max max-w-[min(36rem,calc(100vw-1rem))] p-2"
 >
   {#snippet children(target: VoiceMenuTarget, { pin })}
     <VoiceRefsList
       lineKey={target.lineKey}
       voices={target.voices}
-      {voiceConfig}
-      {voiceAudio}
-      {voicePlayer}
-      {copiedId}
+      voiceConfig={p.voiceConfig ?? null}
+      voiceAudio={p.voiceAudio ?? {}}
+      voicePlayer={p.voicePlayer}
+      copiedId={p.copiedId}
       copyIdPrefix={`voice-pop:${target.lineKey}`}
-      {onCopyPath}
+      onCopyPath={p.onCopyPath}
       onInteract={pin}
       variant="popover"
     />

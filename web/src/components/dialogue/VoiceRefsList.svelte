@@ -64,36 +64,37 @@
     variant?: "popover" | "inline";
   }
 
-  let {
-    lineKey,
-    voices,
-    voiceConfig = null,
-    voiceAudio = {},
-    voicePlayer,
-    copiedId,
-    copyIdPrefix,
-    onCopyPath,
-    onInteract,
-    hideLanguageSwitcher = false,
-    variant = "popover",
-  }: Props = $props();
-
+  let p: Props = $props();
   const vt = $derived(i18n.t.dialogue.voice);
-  const orderedVoices = $derived(orderVoiceRefs(voices));
-  const hasTravelerLabels = $derived(orderedVoices.some((v) => v.gender === 1 || v.gender === 2));
+  const voiceAudio = $derived(p.voiceAudio ?? {});
+  const orderedVoices = $derived(orderVoiceRefs(p.voices));
+  const hasTraveler = $derived(orderedVoices.some((v) => v.gender === 1 || v.gender === 2));
   const travelerMinW = $derived(i18n.lang === "zh-Hans" ? "min-w-9" : "min-w-13");
-  const audioEnabled = $derived(voiceConfig != null);
-  const langOptions = $derived(buildVoiceLangOptions(voiceConfig, voiceAudio, orderedVoices));
-  const hasAudio = $derived(audioEnabled && voicePlayer !== undefined && langOptions.length > 0);
+  const audioOn = $derived(p.voiceConfig != null);
+  const langOptions = $derived(buildVoiceLangOptions(p.voiceConfig, voiceAudio, orderedVoices));
+  const hasAudio = $derived(audioOn && p.voicePlayer !== undefined && langOptions.length > 0);
   const effectiveLang = $derived(
-    hasAudio && voicePlayer !== undefined
-      ? voicePlayer.resolveLineLang(lineKey, orderedVoices)
-      : null,
+    hasAudio && p.voicePlayer ? p.voicePlayer.resolveLineLang(p.lineKey, orderedVoices) : null,
   );
-  const isPopover = $derived(variant === "popover");
+  const isPop = $derived((p.variant ?? "popover") === "popover");
 
-  const playLabelFor = (status: string, playable: boolean): string =>
-    !playable
+  function voiceRow(voice: DialogueVoiceRefView, idx: number) {
+    const copyId = `${p.copyIdPrefix}:${idx}`;
+    const takeKey = voiceTakeKey(p.lineKey, voice.source_file);
+    const label =
+      voice.gender === 2 ? vt.travelerAether : voice.gender === 1 ? vt.travelerLumine : null;
+    const parts = splitVoicePath(voice.source_file);
+    const takeOk =
+      hasAudio &&
+      effectiveLang !== null &&
+      getVoiceAudioRev(voiceAudio, voice.source_file, effectiveLang) !== null;
+    const status = takeOk && p.voicePlayer ? p.voicePlayer.getTakeStatus(takeKey) : "idle";
+    const active = takeOk && Boolean(p.voicePlayer?.isTakeActive(takeKey));
+    const dlStatus =
+      takeOk && effectiveLang !== null && p.voicePlayer
+        ? p.voicePlayer.getDownloadStatus(takeKey, effectiveLang)
+        : "idle";
+    const playLabel = !takeOk
       ? vt.audioUnavailable
       : status === "playing"
         ? vt.pauseAudio
@@ -102,69 +103,66 @@
           : status === "error"
             ? vt.playError
             : vt.playAudio;
-
-  const dlLabelFor = (status: string): string =>
-    status === "loading"
-      ? vt.downloadingAudio
-      : status === "error"
-        ? vt.downloadError
-        : vt.downloadAudio;
+    const dlLabel =
+      dlStatus === "loading"
+        ? vt.downloadingAudio
+        : dlStatus === "error"
+          ? vt.downloadError
+          : vt.downloadAudio;
+    const playCls = takeOk
+      ? status === "playing" || status === "loading"
+        ? "border-primary bg-primary text-primary-foreground hover:bg-primary"
+        : status === "error"
+          ? "border-destructive/50 text-destructive"
+          : "border-primary/35 bg-primary/10 text-primary hover:border-primary hover:bg-primary hover:text-primary-foreground"
+      : undefined;
+    return {
+      copyId,
+      takeKey,
+      label,
+      parts,
+      takeOk,
+      status,
+      active,
+      dlStatus,
+      playLabel,
+      dlLabel,
+      playCls,
+    };
+  }
 </script>
 
 <div class="flex flex-col gap-1.5">
-  {#if hasAudio && !hideLanguageSwitcher && voicePlayer !== undefined}
+  {#if hasAudio && !p.hideLanguageSwitcher && p.voicePlayer !== undefined}
     <div class="flex flex-wrap items-center justify-between gap-2">
       <SegmentedToggle
         options={langOptions}
         value={effectiveLang ?? ""}
         onSelect={(lang) => {
-          onInteract?.();
-          voicePlayer.selectLanguage(lang, lineKey);
+          p.onInteract?.();
+          p.voicePlayer?.selectLanguage(lang, p.lineKey);
         }}
         ariaLabel={vt.languageGroupLabel}
         size="xs"
         allowReselect
       />
     </div>
-  {:else if isPopover && audioEnabled && !hasAudio}
+  {:else if isPop && audioOn && !hasAudio}
     <p class="px-0.5 text-[11px] text-muted-foreground">{vt.lineAudioUnavailable}</p>
   {/if}
 
   <ul class="flex flex-col gap-1">
-    {#each orderedVoices as voice, idx (`${lineKey}:${idx}:${voice.source_file}`)}
-      {const copyId = $derived(`${copyIdPrefix}:${idx}`)}
-      {const takeKey = $derived(voiceTakeKey(lineKey, voice.source_file))}
-      {const label = $derived(
-        voice.gender === 2 ? vt.travelerAether : voice.gender === 1 ? vt.travelerLumine : null,
-      )}
-      {const pathParts = $derived(splitVoicePath(voice.source_file))}
-      {const takeHasAudio = $derived(
-        hasAudio &&
-          effectiveLang !== null &&
-          getVoiceAudioRev(voiceAudio, voice.source_file, effectiveLang) !== null,
-      )}
-      {const takeStatus = $derived(
-        takeHasAudio && voicePlayer !== undefined ? voicePlayer.getTakeStatus(takeKey) : "idle",
-      )}
-      {const isTakeActive = $derived(
-        takeHasAudio && voicePlayer !== undefined && voicePlayer.isTakeActive(takeKey),
-      )}
-      {const dlStatus = $derived(
-        takeHasAudio && effectiveLang !== null && voicePlayer !== undefined
-          ? voicePlayer.getDownloadStatus(takeKey, effectiveLang)
-          : "idle",
-      )}
-      {const playLabel = $derived(playLabelFor(takeStatus, takeHasAudio))}
-      {const dlLabel = $derived(dlLabelFor(dlStatus))}
+    {#each orderedVoices as voice, idx (`${p.lineKey}:${idx}:${voice.source_file}`)}
+      {const r = $derived(voiceRow(voice, idx))}
       <li
         class={cn(
           "flex flex-col gap-1.5",
-          (isPopover || hasAudio) && [
+          (isPop || hasAudio) && [
             "border",
-            isPopover ? "rounded-lg px-2 py-1.5" : "rounded-md px-2 py-1",
-            isTakeActive
+            isPop ? "rounded-lg px-2 py-1.5" : "rounded-md px-2 py-1",
+            r.active
               ? "border-primary/45 bg-accent/25"
-              : isPopover
+              : isPop
                 ? "border-border-subtle bg-surface-subtle/75"
                 : "border-border-subtle/80 bg-surface-subtle/50",
           ],
@@ -175,59 +173,53 @@
             {#if hasAudio}
               <button
                 type="button"
-                data-popover-action={isPopover && takeHasAudio ? "" : undefined}
-                disabled={!takeHasAudio}
+                data-popover-action={isPop && r.takeOk ? "" : undefined}
+                data-size={isPop ? "sm" : "xs"}
+                disabled={!r.takeOk}
                 onclick={() => {
-                  onInteract?.();
-                  if (takeHasAudio && effectiveLang !== null) {
-                    voicePlayer?.togglePlay(
-                      { lineKey, takeKey, sourceFile: voice.source_file },
+                  p.onInteract?.();
+                  if (r.takeOk && effectiveLang !== null) {
+                    p.voicePlayer?.togglePlay(
+                      { lineKey: p.lineKey, takeKey: r.takeKey, sourceFile: voice.source_file },
                       effectiveLang,
                     );
                   }
                 }}
-                aria-label={playLabel}
-                title={playLabel}
-                class={cn(
-                  "inline-flex shrink-0 items-center justify-center rounded-md border transition-colors disabled:cursor-not-allowed disabled:opacity-40",
-                  isPopover ? "size-6" : "size-5",
-                  !takeHasAudio
-                    ? "border-border-subtle bg-card text-muted-foreground"
-                    : takeStatus === "playing" || takeStatus === "loading"
-                      ? "border-primary bg-primary text-primary-foreground"
-                      : takeStatus === "error"
-                        ? "border-destructive/50 bg-card text-destructive hover:bg-muted"
-                        : "border-primary/35 bg-primary/10 text-primary hover:border-primary hover:bg-primary hover:text-primary-foreground",
-                )}
+                aria-label={r.playLabel}
+                title={r.playLabel}
+                class={cn("ui-icon-btn disabled:cursor-not-allowed", r.playCls)}
               >
-                {#if takeStatus === "loading"}
-                  <LoaderCircle class="size-3 animate-spin" aria-hidden="true" />
-                {:else if takeStatus === "playing"}
-                  <Pause class="size-3" aria-hidden="true" />
-                {:else if takeStatus === "error"}
-                  <CircleAlert class="size-3" aria-hidden="true" />
-                {:else}
-                  <Play class="size-3" aria-hidden="true" />
-                {/if}
+                {#if r.status === "loading"}<LoaderCircle
+                    class="size-3 animate-spin"
+                    aria-hidden="true"
+                  />{:else if r.status === "playing"}<Pause
+                    class="size-3"
+                    aria-hidden="true"
+                  />{:else if r.status === "error"}<CircleAlert
+                    class="size-3"
+                    aria-hidden="true"
+                  />{:else}<Play class="size-3" aria-hidden="true" />{/if}
               </button>
-            {:else if !isPopover}
-              {#if audioEnabled}
-                <VolumeOff class="size-3 shrink-0 text-muted-foreground/45" aria-hidden="true" />
-              {:else}
-                <Volume2 class="size-3 shrink-0 text-muted-foreground/80" aria-hidden="true" />
-              {/if}
+            {:else if !isPop}
+              {#if audioOn}<VolumeOff
+                  class="size-3 shrink-0 text-muted-foreground/45"
+                  aria-hidden="true"
+                />{:else}<Volume2
+                  class="size-3 shrink-0 text-muted-foreground/80"
+                  aria-hidden="true"
+                />{/if}
             {/if}
 
-            {#if hasTravelerLabels}
-              {#if label !== null}
+            {#if hasTraveler}
+              {#if r.label !== null}
                 <span
                   class={cn(
-                    "inline-flex shrink-0 items-center justify-center rounded border px-1.5 py-px font-sans text-[10px] font-medium text-foreground",
-                    isPopover ? "border-border bg-card" : "border-border-subtle bg-surface-subtle",
+                    "ui-chip shrink-0 justify-center font-sans text-[10px] font-medium text-foreground",
+                    isPop && "border-border bg-card",
                     travelerMinW,
                   )}
                 >
-                  {label}
+                  {r.label}
                 </span>
               {:else}
                 <span class={cn("inline-block shrink-0", travelerMinW)} aria-hidden="true"></span>
@@ -235,91 +227,87 @@
             {/if}
 
             <code lang="en" class="min-w-0 flex-1 font-mono text-[11px] break-all select-all">
-              {#if pathParts.dir}<span class="text-muted-foreground">
-                  {pathParts.dir}
-                </span>{/if}<span class="font-medium text-foreground">{pathParts.filename}</span>
+              {#if r.parts.dir}<span class="text-muted-foreground">{r.parts.dir}</span>{/if}<span
+                class="font-medium text-foreground"
+              >
+                {r.parts.filename}
+              </span>
             </code>
           </div>
 
           <div class="flex shrink-0 items-center gap-1">
-            {#if takeHasAudio}
+            {#if r.takeOk}
               <button
                 type="button"
-                disabled={dlStatus === "loading"}
+                data-size={isPop ? "sm" : "xs"}
+                disabled={r.dlStatus === "loading"}
                 onclick={() => {
-                  onInteract?.();
-                  if (effectiveLang !== null) {
-                    void voicePlayer?.download(takeKey, voice.source_file, effectiveLang);
-                  }
+                  p.onInteract?.();
+                  if (effectiveLang !== null)
+                    void p.voicePlayer?.download(r.takeKey, voice.source_file, effectiveLang);
                 }}
-                aria-label={dlLabel}
-                title={dlLabel}
+                aria-label={r.dlLabel}
+                title={r.dlLabel}
                 class={cn(
-                  "inline-flex shrink-0 items-center justify-center rounded-md border border-border-subtle bg-card transition-colors disabled:cursor-wait disabled:opacity-60",
-                  isPopover ? "size-6" : "size-5",
-                  dlStatus === "error"
-                    ? "border-destructive/50 text-destructive hover:bg-muted"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                  "ui-icon-btn disabled:cursor-wait disabled:opacity-60",
+                  r.dlStatus === "error" && "border-destructive/50 text-destructive",
                 )}
               >
-                {#if dlStatus === "loading"}
-                  <LoaderCircle class="size-3 animate-spin" aria-hidden="true" />
-                {:else if dlStatus === "error"}
-                  <CircleAlert class="size-3" aria-hidden="true" />
-                {:else}
-                  <Download class="size-3" aria-hidden="true" />
-                {/if}
+                {#if r.dlStatus === "loading"}<LoaderCircle
+                    class="size-3 animate-spin"
+                    aria-hidden="true"
+                  />{:else if r.dlStatus === "error"}<CircleAlert
+                    class="size-3"
+                    aria-hidden="true"
+                  />{:else}<Download class="size-3" aria-hidden="true" />{/if}
               </button>
             {/if}
-
             <CopyButton
-              copied={copiedId === copyId}
+              copied={p.copiedId === r.copyId}
               onclick={() => {
-                onInteract?.();
-                onCopyPath(copyId, voice.source_file);
+                p.onInteract?.();
+                p.onCopyPath(r.copyId, voice.source_file);
               }}
               label={vt.copyVoicePath}
               copiedLabel={vt.copiedVoicePath}
-              size={isPopover ? "sm" : "xs"}
-              variant={isPopover || hasAudio ? "subtle" : "ghost"}
-              dataPopoverAction={isPopover && !hasAudio}
+              size={isPop ? "sm" : "xs"}
+              variant={isPop || hasAudio ? "subtle" : "ghost"}
+              dataPopoverAction={isPop && !hasAudio}
             />
           </div>
         </div>
 
-        {#if isTakeActive && voicePlayer !== undefined}
-          {#if takeStatus === "error"}
+        {#if r.active && p.voicePlayer !== undefined}
+          {const vp = $derived(p.voicePlayer)}
+          {#if r.status === "error"}
             <p role="status" class="text-[11px] text-destructive">{vt.playError}</p>
           {:else}
             <div class="flex items-center gap-2 pt-0.5">
               <input
                 type="range"
                 min="0"
-                max={voicePlayer.duration > 0 ? voicePlayer.duration : 1}
+                max={vp.duration > 0 ? vp.duration : 1}
                 step="0.05"
-                value={voicePlayer.currentTime}
-                disabled={voicePlayer.duration <= 0}
+                value={vp.currentTime}
+                disabled={vp.duration <= 0}
                 aria-label={vt.seekLabel}
-                aria-valuetext={`${formatVoiceTime(voicePlayer.currentTime)} / ${formatVoiceDuration(voicePlayer.duration)}`}
+                aria-valuetext={`${formatVoiceTime(vp.currentTime)} / ${formatVoiceDuration(vp.duration)}`}
                 oninput={(e) => {
-                  onInteract?.();
-                  const nextTime = Number.parseFloat(e.currentTarget.value);
-                  if (Number.isFinite(nextTime)) voicePlayer.seek(nextTime);
+                  p.onInteract?.();
+                  const next = Number.parseFloat(e.currentTarget.value);
+                  if (Number.isFinite(next)) vp.seek(next);
                 }}
                 class="h-1.5 min-w-24 flex-1 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50"
               />
-              <span class="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
-                {formatVoiceTime(voicePlayer.currentTime)} / {formatVoiceDuration(
-                  voicePlayer.duration,
-                )}
+              <span class="ui-meta-xs shrink-0 text-[10px]">
+                {formatVoiceTime(vp.currentTime)} / {formatVoiceDuration(vp.duration)}
               </span>
             </div>
           {/if}
         {/if}
-
-        {#if dlStatus === "error"}
-          <p role="status" class="text-[11px] text-destructive">{vt.downloadError}</p>
-        {/if}
+        {#if r.dlStatus === "error"}<p role="status" class="text-[11px] text-destructive">
+            {vt.downloadError}
+          </p>{/if}
       </li>
     {/each}
   </ul>

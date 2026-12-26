@@ -6,7 +6,7 @@
   import { i18n } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
-  interface BaseProps {
+  type Props = {
     value?: string;
     placeholder: string;
     name?: string;
@@ -21,57 +21,33 @@
     onclear?: () => void;
     onkeydown?: (event: KeyboardEvent & { currentTarget: HTMLInputElement }) => void;
     class?: string;
-  }
+  } & ({ ariaLabel: string; id?: string } | { id: string; ariaLabel?: string });
 
-  type Props = BaseProps &
-    ({ ariaLabel: string; id?: string } | { id: string; ariaLabel?: string });
-
-  let {
-    value = $bindable(""),
-    placeholder,
-    ariaLabel,
-    id,
-    name,
-    maxlength,
-    enterkeyhint = "search",
-    autocomplete = "off",
-    disabled = false,
-    surface = "background",
-    clearLabel,
-    ref = $bindable(null),
-    oninput,
-    onclear,
-    onkeydown,
-    class: className,
-  }: Props = $props();
-
-  const resolvedClearLabel = $derived(clearLabel ?? i18n.t.controls.clearInput);
-  const showClear = $derived(value.length > 0 && !disabled);
+  let { value = $bindable(""), ref = $bindable(null), ...p }: Props = $props();
+  const clearLabel = $derived(p.clearLabel ?? i18n.t.controls.clearInput);
+  const showClear = $derived(value.length > 0 && !p.disabled);
 </script>
 
-<div class={cn("relative flex min-w-0 items-center", className)}>
-  <Search
-    class="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-    aria-hidden="true"
-  />
+<div class={cn("relative flex min-w-0 items-center", p.class)}>
+  <Search class="ui-input-icon left-2.5" aria-hidden="true" />
   <input
     bind:this={ref}
     type="search"
-    {id}
-    {name}
+    id={p.id}
+    name={p.name}
     bind:value
-    {maxlength}
-    {enterkeyhint}
-    {autocomplete}
-    {disabled}
-    aria-label={ariaLabel}
-    {placeholder}
-    {oninput}
-    {onkeydown}
+    maxlength={p.maxlength}
+    enterkeyhint={p.enterkeyhint ?? "search"}
+    autocomplete={p.autocomplete ?? "off"}
+    disabled={p.disabled}
+    aria-label={p.ariaLabel}
+    placeholder={p.placeholder}
+    oninput={p.oninput}
+    onkeydown={p.onkeydown}
     class={cn(
-      "h-8 w-full min-w-0 rounded-lg border border-input py-1 pl-8 text-base text-foreground transition-colors outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:pointer-events-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm md:placeholder:text-sm",
-      surface === "card" ? "bg-card" : "bg-background",
-      showClear ? "pr-8" : "pr-2.5",
+      "ui-input pl-8",
+      p.surface === "card" ? "bg-card" : "bg-background",
+      showClear && "pr-8",
     )}
   />
   {#if showClear}
@@ -79,12 +55,12 @@
       type="button"
       onclick={() => {
         value = "";
-        onclear?.();
+        p.onclear?.();
         ref?.focus();
       }}
-      aria-label={resolvedClearLabel}
-      title={resolvedClearLabel}
-      class="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+      aria-label={clearLabel}
+      title={clearLabel}
+      class="ui-clear-btn"
     >
       <X class="size-3.5" aria-hidden="true" />
     </button>

@@ -9,15 +9,18 @@
 
 <script lang="ts">
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
-  import X from "@lucide/svelte/icons/x";
   import { onDestroy, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
-  import { channelBadge, type HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
+  import {
+    changeBadge,
+    drawerCloseBtn,
+    sourceBadges,
+    type HistoryTarget,
+  } from "@/components/search/KeyHistoryDrawer.svelte";
   import KeyRow from "@/components/search/KeyRow.svelte";
-  import { DrawerDialog, ErrorAlert, StatusBadge } from "@/components/shared";
+  import { DrawerDialog, ErrorAlert } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
-  import { Button } from "@/components/ui/button";
   import type { DocKeysResponse, HydratedKey } from "@/generated/types";
   import { buildDuplicateNodeRefKeys } from "@/lib/dialogue-url.ts";
   import { computeDocKeysWindow, DOC_KEYS_DEFER_AFTER_INDEX } from "@/lib/doc-keys.ts";
@@ -34,134 +37,113 @@
     onOpenHistory: (target: HistoryTarget) => void;
   }
 
-  interface LoadedKeysState {
+  interface LoadedState {
     readonly key: string;
     readonly extra: readonly HydratedKey[];
     readonly total: number | null;
     readonly exhausted: boolean;
-    readonly loading: boolean;
-    readonly error: boolean;
+    readonly status: "idle" | "loading" | "error";
   }
 
-  let {
-    target,
-    shortSha,
-    hasChannelDialogue = true,
-    maxDocKeysOffset,
-    onClose,
-    onOpenHistory,
-  }: Props = $props();
-
-  let loadedState = $state.raw<LoadedKeysState | null>(null);
-  let activeController: AbortController | null = null;
+  let p: Props = $props();
+  let loaded = $state.raw<LoadedState | null>(null);
+  let controller: AbortController | null = null;
   let destroyed = false;
   const clipboard = new ClipboardCopy();
 
   const d = $derived(i18n.t.search.keysDrawer);
   const r = $derived(i18n.t.search.results);
+  const hasDlg = $derived(p.hasChannelDialogue ?? true);
   const targetKey = $derived(
-    target === null
+    p.target === null
       ? null
-      : buildDocKeysHelperUrl(target.hit, target.state, shortSha, 0, 1, hasChannelDialogue),
+      : buildDocKeysHelperUrl(p.target.hit, p.target.state, p.shortSha, 0, 1, hasDlg),
   );
-  const activeLoaded = $derived(
-    targetKey !== null && loadedState?.key === targetKey ? loadedState : null,
-  );
+  const active = $derived(targetKey !== null && loaded?.key === targetKey ? loaded : null);
   const allKeys = $derived<readonly HydratedKey[]>(
-    target === null ? [] : [...target.hit.keys, ...(activeLoaded?.extra ?? [])],
+    p.target === null ? [] : [...p.target.hit.keys, ...(active?.extra ?? [])],
   );
-  const allDuplicateNodeKeys = $derived(
+  const duplicateNodeKeys = $derived(
     buildDuplicateNodeRefKeys(allKeys.flatMap((k) => k.dialogue_refs ?? [])),
   );
   const totalKeys = $derived(
-    target === null ? 0 : (activeLoaded?.total ?? target.hit.total_key_count),
+    p.target === null ? 0 : (active?.total ?? p.target.hit.total_key_count),
   );
-  const getWindow = (shown: number, total: number) =>
-    target === null
+  const getWin = (shown: number, total: number) =>
+    p.target === null
       ? null
-      : computeDocKeysWindow(shown, target.hit.keys.length, total, maxDocKeysOffset);
-  const initialWindow = $derived(
-    target === null ? null : getWindow(target.hit.keys.length, target.hit.total_key_count),
+      : computeDocKeysWindow(shown, p.target.hit.keys.length, total, p.maxDocKeysOffset);
+  const initWin = $derived(
+    p.target === null ? null : getWin(p.target.hit.keys.length, p.target.hit.total_key_count),
   );
-  const windowSummary = $derived(getWindow(allKeys.length, totalKeys));
-  const isInitialLoading = $derived(
-    target !== null && activeLoaded === null && (initialWindow?.nextBatchSize ?? 0) > 0,
+  const win = $derived(getWin(allKeys.length, totalKeys));
+  const isInitLoading = $derived(
+    p.target !== null && active === null && (initWin?.nextBatchSize ?? 0) > 0,
   );
-  const isLoading = $derived(isInitialLoading || (activeLoaded?.loading ?? false));
-  const isError = $derived(activeLoaded?.error ?? false);
+  const isLoading = $derived(isInitLoading || active?.status === "loading");
+  const isError = $derived(active?.status === "error");
   const canLoadMore = $derived(
-    windowSummary !== null &&
-      windowSummary.nextBatchSize > 0 &&
-      !(activeLoaded?.exhausted ?? false),
+    win !== null && win.nextBatchSize > 0 && !(active?.exhausted ?? false),
   );
-  const primaryLang = $derived<"zh-Hans" | "en">(target?.hit.locale === "CHS" ? "zh-Hans" : "en");
-  const readableTitle = $derived(target?.hit.keys[0]?.readable_title ?? null);
+  const primaryLang = $derived<"zh-Hans" | "en">(p.target?.hit.locale === "CHS" ? "zh-Hans" : "en");
+  const readableTitle = $derived(p.target?.hit.keys[0]?.readable_title ?? null);
   const textPreview = $derived(
-    target === null ? "" : target.hit.text.slice(0, 320).replace(/\s+/g, " ").trim(),
+    p.target === null ? "" : p.target.hit.text.slice(0, 320).replace(/\s+/g, " ").trim(),
   );
+
   const loadMoreLabel = $derived.by(() => {
-    if (windowSummary === null || windowSummary.nextBatchSize <= 0) return "";
-    const count = i18n.num(windowSummary.nextBatchSize);
-    const remaining = i18n.num(windowSummary.browsableRemaining);
-    const isFinal = windowSummary.nextBatchSize >= windowSummary.browsableRemaining;
-    if (windowSummary.isTruncatedByCap) {
-      return i18n.fmt(isFinal ? d.loadMoreFinalCapped : d.loadMoreCapped, {
-        count,
-        remaining,
-        cap: i18n.num(windowSummary.browsableTotal),
-      });
-    }
-    return isFinal
-      ? windowSummary.nextBatchSize === 1
-        ? d.loadMoreFinalSingle
-        : i18n.fmt(d.loadMoreFinal, { count })
-      : i18n.fmt(d.loadMore, { count, remaining });
+    if (win === null || win.nextBatchSize <= 0) return "";
+    const vars = {
+      count: i18n.num(win.nextBatchSize),
+      remaining: i18n.num(win.browsableRemaining),
+      cap: i18n.num(win.browsableTotal),
+    };
+    const isFinal = win.nextBatchSize >= win.browsableRemaining;
+    if (win.isTruncatedByCap)
+      return i18n.fmt(isFinal ? d.loadMoreFinalCapped : d.loadMoreCapped, vars);
+    if (!isFinal) return i18n.fmt(d.loadMore, vars);
+    return win.nextBatchSize === 1 ? d.loadMoreFinalSingle : i18n.fmt(d.loadMoreFinal, vars);
   });
 
-  function abortActiveFetch(): void {
-    activeController?.abort();
-    activeController = null;
-  }
-
+  const abortFetch = () => {
+    controller?.abort();
+    controller = null;
+  };
   onDestroy(() => {
     destroyed = true;
     clipboard.dispose();
-    abortActiveFetch();
+    abortFetch();
   });
 
   async function fetchBatch(isInitial: boolean): Promise<void> {
-    const cur = target;
+    const cur = p.target;
     const key = targetKey;
-    const win = isInitial ? initialWindow : windowSummary;
-    if (cur === null || key === null || win === null || win.nextBatchSize <= 0) return;
-    if (!isInitial && (isLoading || (activeLoaded?.exhausted ?? false))) return;
-    const baseExtra = isInitial ? [] : (activeLoaded?.extra ?? []);
-    const baseTotal = isInitial ? null : (activeLoaded?.total ?? null);
-    const set = (patch: Partial<LoadedKeysState>) => {
-      loadedState = {
+    const w = isInitial ? initWin : win;
+    if (cur === null || key === null || w === null || w.nextBatchSize <= 0) return;
+    if (!isInitial && (isLoading || (active?.exhausted ?? false))) return;
+    const baseExtra = isInitial ? [] : (active?.extra ?? []);
+    const baseTotal = isInitial ? null : (active?.total ?? null);
+    const set = (patch: Partial<LoadedState>) => {
+      loaded = {
         key,
         extra: baseExtra,
         total: baseTotal,
         exhausted: false,
-        loading: false,
-        error: false,
+        status: "idle",
         ...patch,
       };
     };
-
-    abortActiveFetch();
-    const ac = new AbortController();
-    activeController = ac;
-    if (!isInitial) set({ loading: true });
-
+    abortFetch();
+    const ac = (controller = new AbortController());
+    if (!isInitial) set({ status: "loading" });
     try {
       const url = buildDocKeysHelperUrl(
         cur.hit,
         cur.state,
-        shortSha,
+        p.shortSha,
         cur.hit.keys.length + baseExtra.length,
-        win.nextBatchSize,
-        hasChannelDialogue,
+        w.nextBatchSize,
+        hasDlg,
       );
       const res = await fetch(url, { headers: { Accept: "application/json" }, signal: ac.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -175,30 +157,29 @@
         exhausted: data.keys.length === 0 || fresh.length === 0,
       });
     } catch {
-      if (!ac.signal.aborted && !destroyed && targetKey === key) set({ error: true });
+      if (!ac.signal.aborted && !destroyed && targetKey === key) set({ status: "error" });
     } finally {
-      if (activeController === ac) activeController = null;
+      if (controller === ac) controller = null;
     }
   }
 
   const syncInitialFetch: Attachment<HTMLDivElement> = (el) => {
-    if (target !== null) el.scrollTop = 0;
-    if (targetKey !== null && (initialWindow?.nextBatchSize ?? 0) > 0) {
+    if (p.target !== null) el.scrollTop = 0;
+    if (targetKey !== null && (initWin?.nextBatchSize ?? 0) > 0)
       void untrack(() => fetchBatch(true));
-    }
-    return abortActiveFetch;
+    return abortFetch;
   };
 
   function handleClose(): void {
-    abortActiveFetch();
-    loadedState = null;
+    abortFetch();
+    loaded = null;
     clipboard.reset();
-    if (target !== null) onClose();
+    if (p.target !== null) p.onClose();
   }
 </script>
 
 <DrawerDialog
-  open={target !== null}
+  open={p.target !== null}
   onClose={handleClose}
   ariaLabelledBy="doc-keys-drawer-title"
   class="max-w-2xl"
@@ -207,32 +188,23 @@
     {clipboard.copiedId !== null ? r.copiedKey : ""}
   </span>
 
-  <div
-    class="flex flex-wrap items-start justify-between gap-2 border-b border-border px-4 py-3 sm:gap-3 sm:px-5 sm:py-4"
-  >
+  <div class="ui-drawer-hdr gap-2 px-4 py-3 sm:gap-3 sm:px-5 sm:py-4">
     <div class="flex min-w-0 flex-1 flex-col gap-1 sm:gap-1.5">
       <h2 id="doc-keys-drawer-title" class="text-sm font-semibold tracking-tight sm:text-base">
         {d.title}
       </h2>
-
-      {#if target !== null}
+      {#if p.target !== null}
         <div class="flex flex-wrap items-center gap-1 sm:gap-1.5">
-          <Badge variant="secondary" class="font-mono" lang="en">{target.hit.text_source}</Badge>
-          <Badge variant="outline" class="font-mono" lang="en">{target.hit.locale}</Badge>
-          {@render channelBadge(target.state.channel)}
-          {#if target.hit.change?.kind === "added" || target.hit.change?.kind === "modified"}
-            <StatusBadge
-              tone={target.hit.change.kind === "added" ? "add" : "mod"}
-              class="py-0.5 text-xs"
-            >
-              {target.hit.change.kind === "added" ? r.changeAdded : r.changeModified}
-            </StatusBadge>
-          {/if}
+          {@render sourceBadges(
+            p.target.hit.text_source,
+            p.target.hit.locale,
+            p.target.state.channel,
+          )}
+          {@render changeBadge(p.target.hit.change?.kind)}
           <Badge variant="outline" class="font-mono" title={r.firstSeenTooltip}>
-            {i18n.fmt(r.firstSeen, { version: target.hit.value_first_seen })}
+            {i18n.fmt(r.firstSeen, { version: p.target.hit.value_first_seen })}
           </Badge>
         </div>
-
         {#if readableTitle}
           <p
             lang={primaryLang}
@@ -242,7 +214,6 @@
             {readableTitle}
           </p>
         {/if}
-
         {#if textPreview}
           <p
             lang={primaryLang}
@@ -251,61 +222,44 @@
             {textPreview}
           </p>
         {/if}
-
-        <span class="pt-0.5 font-mono text-xs text-muted-foreground">
+        <span class="ui-meta pt-0.5">
           {i18n.fmt(
-            windowSummary?.isTruncatedByCap && !windowSummary.isCapReached
-              ? d.countSummaryCapped
-              : d.countSummary,
+            win?.isTruncatedByCap && !win.isCapReached ? d.countSummaryCapped : d.countSummary,
             {
               shown: i18n.num(allKeys.length),
               total: i18n.num(totalKeys),
-              cap: i18n.num(windowSummary?.browsableTotal ?? totalKeys),
+              cap: i18n.num(win?.browsableTotal ?? totalKeys),
             },
           )}
         </span>
       {/if}
     </div>
-
-    <form method="dialog" class="shrink-0">
-      <Button
-        type="submit"
-        variant="ghost"
-        size="icon"
-        class="size-11 sm:size-8"
-        aria-label={d.close}
-        title={d.close}
-      >
-        <X class="size-4" aria-hidden="true" />
-      </Button>
-    </form>
+    {@render drawerCloseBtn(d.close, "size-11 sm:size-8")}
   </div>
 
-  <div
-    {@attach syncInitialFetch}
-    class="min-h-0 flex-1 [scrollbar-gutter:stable] overflow-y-auto px-5 py-4"
-  >
-    {#if target !== null}
+  <div {@attach syncInitialFetch} class="ui-drawer-body">
+    {#if p.target !== null}
+      {const tgt = $derived(p.target)}
       <div class="flex flex-col gap-3">
         <ul class="flex flex-col gap-2">
           {#each allKeys as keyItem, idx (keyItem.text_key)}
             <KeyRow
               {keyItem}
-              channel={target.state.channel}
-              locale={target.hit.locale}
-              valueFirstSeen={target.hit.value_first_seen}
+              channel={tgt.state.channel}
+              locale={tgt.hit.locale}
+              valueFirstSeen={tgt.hit.value_first_seen}
               {primaryLang}
-              duplicateNodeKeys={allDuplicateNodeKeys}
-              secondaryLocale={target.state.secondary_locale}
+              {duplicateNodeKeys}
+              secondaryLocale={tgt.state.secondary_locale}
               copiedId={clipboard.copiedId}
               onCopy={(id, value) => void clipboard.copy(id, value)}
               onOpenHistory={(textKey) =>
-                onOpenHistory({
+                p.onOpenHistory({
                   textKey,
-                  textSource: target.hit.text_source,
-                  locale: target.hit.locale,
-                  secondaryLocale: target.state.secondary_locale,
-                  channel: target.state.channel,
+                  textSource: tgt.hit.text_source,
+                  locale: tgt.hit.locale,
+                  secondaryLocale: tgt.state.secondary_locale,
+                  channel: tgt.state.channel,
                 })}
               deferred={idx >= DOC_KEYS_DEFER_AFTER_INDEX}
             />
@@ -314,34 +268,29 @@
 
         {#if isError}
           <ErrorAlert compact message={d.error} onRetry={() => void fetchBatch(false)} />
-        {:else if isInitialLoading}
+        {:else if isInitLoading}
           <div class="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-            <LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" />
-            <span>{d.loading}</span>
+            <LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" /><span>
+              {d.loading}
+            </span>
           </div>
         {:else if canLoadMore}
           <div>
-            <Button
-              variant="outline"
-              size="sm"
-              class="min-h-11 w-full sm:min-h-9 sm:w-auto"
+            <button
+              type="button"
               disabled={isLoading}
               onclick={() => void fetchBatch(false)}
+              class="ui-btn h-auto min-h-11 w-full sm:min-h-9 sm:w-auto"
             >
-              {#if isLoading}
-                <LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" />
-                <span>{d.loading}</span>
-              {:else}
-                <span>{loadMoreLabel}</span>
-              {/if}
-            </Button>
+              {#if isLoading}<LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" /><span>
+                  {d.loading}
+                </span>{:else}<span>{loadMoreLabel}</span>{/if}
+            </button>
           </div>
-        {:else if windowSummary?.isCapReached}
-          <p
-            class="rounded-lg border border-border-subtle bg-surface-subtle px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground"
-          >
+        {:else if win?.isCapReached}
+          <p class="ui-panel-subtle px-3.5 py-2.5 text-xs leading-relaxed text-muted-foreground">
             {i18n.fmt(d.capReachedNotice, {
-              cap: i18n.num(windowSummary.browsableTotal),
+              cap: i18n.num(win.browsableTotal),
               total: i18n.num(totalKeys),
             })}
           </p>

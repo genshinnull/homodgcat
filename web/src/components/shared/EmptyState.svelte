@@ -18,46 +18,32 @@
     children?: Snippet;
   }
 
-  let {
-    message,
-    title,
-    actionLabel,
-    actionHref,
-    onAction,
-    compact = false,
-    role,
-    class: className,
-    children,
-  }: Props = $props();
+  let p: Props = $props();
 </script>
 
 <div
-  {role}
+  role={p.role}
   class={cn(
     "flex flex-col items-center justify-center border border-dashed border-border text-center text-muted-foreground",
-    compact
+    p.compact
       ? "gap-2 rounded-lg bg-surface-subtle/40 px-4 py-6 text-xs"
       : "gap-2.5 rounded-xl bg-card/50 px-6 py-10 text-sm",
-    className,
+    p.class,
   )}
 >
-  {#if title}
-    <p class="font-medium text-foreground">{title}</p>
-  {/if}
-  {#if message}
-    <p>{message}</p>
-  {/if}
-  {@render children?.()}
-  {#if actionLabel && actionHref}
+  {#if p.title}<p class="font-medium text-foreground">{p.title}</p>{/if}
+  {#if p.message}<p>{p.message}</p>{/if}
+  {@render p.children?.()}
+  {#if p.actionLabel && p.actionHref}
     <AppLink
-      href={actionHref}
-      class={buttonVariants({ variant: "outline", size: compact ? "xs" : "sm" })}
+      href={p.actionHref}
+      class={buttonVariants({ variant: "outline", size: p.compact ? "xs" : "sm" })}
     >
-      {actionLabel}
+      {p.actionLabel}
     </AppLink>
-  {:else if actionLabel && onAction}
-    <Button variant="outline" size={compact ? "xs" : "sm"} onclick={onAction}>
-      {actionLabel}
+  {:else if p.actionLabel && p.onAction}
+    <Button variant="outline" size={p.compact ? "xs" : "sm"} onclick={p.onAction}>
+      {p.actionLabel}
     </Button>
   {/if}
 </div>

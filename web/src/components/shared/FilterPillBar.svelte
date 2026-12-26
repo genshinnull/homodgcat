@@ -23,48 +23,42 @@
     class?: string;
   }
 
-  let { options, value, onSelect, ariaLabel, size = "sm", class: className }: Props = $props();
-
-  const ACTIVE_TONES: Readonly<Record<NonNullable<FilterPillOption["tone"]>, string>> = {
-    default: "border-primary bg-primary text-primary-foreground",
+  const ACTIVE_TONES = {
+    default:
+      "border-primary bg-primary text-primary-foreground hover:border-primary hover:bg-primary",
     add: "border-diff-add-border bg-diff-add text-diff-add-foreground",
     mod: "border-diff-mod-border bg-diff-mod text-diff-mod-foreground",
     del: "border-diff-del-border bg-diff-del text-diff-del-foreground",
     warn: "border-warning-border bg-warning text-warning-foreground",
-  };
+  } as const;
 
-  const pillClass = (opt: FilterPillOption<T>, active: boolean): string =>
-    cn(
-      "inline-flex items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45",
-      size === "md" ? "h-8" : "h-7",
-      active
-        ? ACTIVE_TONES[opt.tone ?? "default"]
-        : "border-border bg-surface-subtle text-foreground hover:border-primary/40 hover:bg-muted",
-    );
+  let p: Props = $props();
+  const pillCls = (opt: FilterPillOption<T>, active: boolean): string =>
+    cn("ui-pill", p.size === "md" && "h-8", active && ACTIVE_TONES[opt.tone ?? "default"]);
 </script>
 
 {#snippet pillContent(opt: FilterPillOption<string | number | null>)}
   <span>{opt.label}</span>
-  {#if opt.code !== undefined}
-    <span lang="en" class="font-mono text-[10px] opacity-75">{opt.code}</span>
-  {/if}
-  {#if opt.count !== undefined}
-    <span class="font-mono text-[10px] tabular-nums opacity-80">{opt.count}</span>
-  {/if}
+  {#if opt.code !== undefined}<span lang="en" class="font-mono text-[10px] opacity-75">
+      {opt.code}
+    </span>{/if}
+  {#if opt.count !== undefined}<span class="font-mono text-[10px] tabular-nums opacity-80">
+      {opt.count}
+    </span>{/if}
 {/snippet}
 
 <div
   role="group"
-  aria-label={ariaLabel}
-  class={cn("flex flex-wrap items-center gap-1.5", className)}
+  aria-label={p.ariaLabel}
+  class={cn("flex flex-wrap items-center gap-1.5", p.class)}
 >
-  {#each options as opt (opt.value ?? "__all__")}
-    {const active = $derived(value === opt.value)}
+  {#each p.options as opt (opt.value ?? "__all__")}
+    {const active = $derived(p.value === opt.value)}
     {#if opt.href !== undefined}
       <AppLink
         href={opt.href}
         aria-current={active ? "page" : undefined}
-        class={pillClass(opt, active)}
+        class={pillCls(opt, active)}
       >
         {@render pillContent(opt)}
       </AppLink>
@@ -73,10 +67,8 @@
         type="button"
         disabled={opt.disabled}
         aria-pressed={active}
-        onclick={() => {
-          if (!opt.disabled && opt.value !== value) onSelect?.(opt.value);
-        }}
-        class={pillClass(opt, active)}
+        onclick={() => !opt.disabled && opt.value !== p.value && p.onSelect?.(opt.value)}
+        class={pillCls(opt, active)}
       >
         {@render pillContent(opt)}
       </button>

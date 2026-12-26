@@ -16,27 +16,18 @@
     class?: string;
   }
 
-  let {
-    value,
-    onchange,
-    diffLabel,
-    latestLabel,
-    ariaLabel,
-    size = "sm",
-    class: className,
-  }: Props = $props();
-
+  let p: Props = $props();
   const options = $derived([
-    { value: "diff" as const, label: diffLabel ?? i18n.t.search.results.diffViewInline },
-    { value: "latest" as const, label: latestLabel ?? i18n.t.search.results.diffViewLatest },
+    { value: "diff" as const, label: p.diffLabel ?? i18n.t.search.results.diffViewInline },
+    { value: "latest" as const, label: p.latestLabel ?? i18n.t.search.results.diffViewLatest },
   ]);
 </script>
 
 <SegmentedToggle
   {options}
-  {value}
-  onSelect={onchange}
-  ariaLabel={ariaLabel ?? i18n.t.search.results.diffViewLabel}
-  {size}
-  class={className}
+  value={p.value}
+  onSelect={p.onchange}
+  ariaLabel={p.ariaLabel ?? i18n.t.search.results.diffViewLabel}
+  size={p.size ?? "sm"}
+  class={p.class}
 />

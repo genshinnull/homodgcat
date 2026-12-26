@@ -58,127 +58,122 @@
     onJumpToUnattached?: () => void;
   }
 
-  let {
-    locale,
-    speakers,
-    voiceCues = [],
-    outline,
-    unattachedSummary = null,
-    sparklines,
-    speakerColors,
-    selectedSpeakers,
-    voiceCueSparklines = new Map<string, readonly number[]>(),
-    voiceCueColors = new Map<string, string>(),
-    selectedVoiceCues = [],
-    desktopOpen,
-    mobileOpen,
-    onCloseDesktop,
-    onCloseMobile,
-    onToggleSpeaker,
-    onClearSpeakers,
-    onHoverSpeaker,
-    onToggleVoiceCue,
-    onClearVoiceCues,
-    onHoverVoiceCue,
-    onJumpToSubquest,
-    onJumpToUnattached,
-  }: Props = $props();
+  interface CastRow {
+    readonly key: string;
+    readonly label: string;
+    readonly mono?: boolean;
+    readonly title?: string;
+    readonly isMeta?: boolean;
+    readonly selected: boolean;
+    readonly color: string | null;
+    readonly count: number;
+    readonly voiced?: number;
+    readonly bins: readonly number[];
+    readonly overrides?: readonly SpeakerLineCount[];
+    readonly titles?: readonly SpeakerLineCount[];
+  }
 
+  let p: Props = $props();
   let activeTab = $state<"cast" | "outline">("cast");
-  let filterQuery = $derived.by(() => (void locale, ""));
+  let filterQuery = $derived.by(() => (void p.locale, ""));
 
   const rt = $derived(i18n.t.dialogue.reader);
-  const primaryLang = $derived(localeToHtmlLang(locale));
-  const isVoiceCueMode = $derived(voiceCues.length > 0 && onToggleVoiceCue !== undefined);
-  const selectedSet = $derived(new Set(selectedSpeakers));
-  const selectedCueSet = $derived(new Set(selectedVoiceCues));
-  const hasOutline = $derived(outline.length > 0 || unattachedSummary !== null);
-  const hasCastEntries = $derived(isVoiceCueMode ? voiceCues.length > 0 : speakers.length > 0);
+  const cues = $derived(p.voiceCues ?? []);
+  const selectedCues = $derived(p.selectedVoiceCues ?? []);
+  const primaryLang = $derived(localeToHtmlLang(p.locale));
+  const isCueMode = $derived(cues.length > 0 && p.onToggleVoiceCue !== undefined);
+  const selectedSet = $derived(new Set(isCueMode ? selectedCues : p.selectedSpeakers));
+  const hasOutline = $derived(p.outline.length > 0 || p.unattachedSummary != null);
+  const hasCast = $derived(isCueMode ? cues.length > 0 : p.speakers.length > 0);
   const effectiveTab = $derived<"cast" | "outline">(
-    !hasCastEntries && hasOutline
+    !hasCast && hasOutline
       ? "outline"
       : activeTab === "outline" && !hasOutline
         ? "cast"
         : activeTab,
   );
-  const metadataFallbackSpeakers = $derived(
-    speakers.filter((sp) => Boolean(sp.is_metadata_fallback)),
-  );
-  const castRows = $derived.by(() =>
-    isVoiceCueMode
-      ? voiceCues
-          .filter((c) => matchesVoiceCueQuery(c, filterQuery))
-          .map((c) => {
-            const key = voiceCueKey(c);
-            return {
+  const fallbackSpeakers = $derived(p.speakers.filter((sp) => Boolean(sp.is_metadata_fallback)));
+
+  const castRows = $derived.by<readonly CastRow[]>(() =>
+    isCueMode
+      ? cues.flatMap((c) => {
+          if (!matchesVoiceCueQuery(c, filterQuery)) return [];
+          const key = voiceCueKey(c);
+          return [
+            {
               key,
               label: formatVoiceCueLabel(c),
               mono: true,
-              title: c.sample_file as string | undefined,
-              isMetadataFallback: false,
-              isSelected: selectedCueSet.has(key),
-              color: voiceCueColors.get(key) ?? null,
+              title: c.sample_file,
+              selected: selectedSet.has(key),
+              color: p.voiceCueColors?.get(key) ?? null,
               count: c.voiced_line_count,
-              voicedCount: 0,
-              bins: voiceCueSparklines.get(key) ?? [],
-              overrides: [] as readonly SpeakerLineCount[],
-              titles: [] as readonly SpeakerLineCount[],
-            };
-          })
-      : speakers
-          .filter((sp) => matchesSpeakerQuery(sp, filterQuery))
-          .map((sp) => ({
-            key: sp.name,
-            label: sp.name,
-            mono: false,
-            title: undefined as string | undefined,
-            isMetadataFallback: Boolean(sp.is_metadata_fallback),
-            isSelected: selectedSet.has(sp.name),
-            color: speakerColors.get(sp.name) ?? null,
-            count: sp.line_count,
-            voicedCount: sp.voiced_line_count ?? 0,
-            bins: sparklines.get(sp.name) ?? [],
-            overrides: sp.override_variants ?? [],
-            titles: sp.title_variants ?? [],
-          })),
+              bins: p.voiceCueSparklines?.get(key) ?? [],
+            },
+          ];
+        })
+      : p.speakers.flatMap((sp) =>
+          matchesSpeakerQuery(sp, filterQuery)
+            ? [
+                {
+                  key: sp.name,
+                  label: sp.name,
+                  isMeta: Boolean(sp.is_metadata_fallback),
+                  selected: selectedSet.has(sp.name),
+                  color: p.speakerColors.get(sp.name) ?? null,
+                  count: sp.line_count,
+                  voiced: sp.voiced_line_count,
+                  bins: p.sparklines.get(sp.name) ?? [],
+                  overrides: sp.override_variants,
+                  titles: sp.title_variants,
+                },
+              ]
+            : [],
+        ),
   );
 
-  const selectedCount = $derived(
-    isVoiceCueMode ? selectedVoiceCues.length : selectedSpeakers.length,
-  );
-  const selectedLineTotal = $derived(
-    isVoiceCueMode
-      ? voiceCues
-          .filter((c) => selectedCueSet.has(voiceCueKey(c)))
-          .reduce((a, c) => a + c.voiced_line_count, 0)
-      : speakers.filter((sp) => selectedSet.has(sp.name)).reduce((a, sp) => a + sp.line_count, 0),
+  const selectedCount = $derived(isCueMode ? selectedCues.length : p.selectedSpeakers.length);
+  const selectedTotal = $derived(
+    isCueMode
+      ? cues.reduce((a, c) => a + (selectedSet.has(voiceCueKey(c)) ? c.voiced_line_count : 0), 0)
+      : p.speakers.reduce((a, sp) => a + (selectedSet.has(sp.name) ? sp.line_count : 0), 0),
   );
   const tabOptions = $derived.by<readonly SegmentedOption<"cast" | "outline">[]>(() => {
-    const opts: SegmentedOption<"cast" | "outline">[] = [];
-    if (hasCastEntries || !hasOutline) {
-      opts.push({
+    const out: SegmentedOption<"cast" | "outline">[] = [];
+    if (hasCast || !hasOutline) {
+      out.push({
         value: "cast",
-        label: isVoiceCueMode
-          ? i18n.count(rt.navTabVoiceCues, voiceCues.length)
-          : i18n.count(rt.navTabCast, speakers.length),
-        icon: isVoiceCueMode ? Volume2 : Users,
+        label: isCueMode
+          ? i18n.count(rt.navTabVoiceCues, cues.length)
+          : i18n.count(rt.navTabCast, p.speakers.length),
+        icon: isCueMode ? Volume2 : Users,
       });
     }
-    if (hasOutline) opts.push({ value: "outline", label: rt.navTabOutline, icon: ListTree });
-    return opts;
+    if (hasOutline) out.push({ value: "outline", label: rt.navTabOutline, icon: ListTree });
+    return out;
   });
 
   const clearHover = (): void => {
-    onHoverSpeaker(null);
-    onHoverVoiceCue?.(null);
+    p.onHoverSpeaker(null);
+    p.onHoverVoiceCue?.(null);
   };
+  const onCastHover = (key: string | null): void => {
+    if (isCueMode) p.onHoverVoiceCue?.(key);
+    else p.onHoverSpeaker(key);
+  };
+  const onCastToggle = (key: string, isDrawer: boolean): void => {
+    if (isCueMode) p.onToggleVoiceCue?.(key, isDrawer);
+    else p.onToggleSpeaker(key, isDrawer);
+  };
+  const barOpacity = (lv: number, item: CastRow): string =>
+    lv <= 0 ? "0" : item.selected ? "0.95" : item.color ? "0.75" : "0.42";
 </script>
 
 {#snippet outlineRow(
   label: string,
   lineCount: number,
   subtitleCount: number,
-  redactedLineCount: number,
+  redactedCount: number,
   onclick: () => void,
   opts: { idx?: number; muted?: boolean; bold?: boolean; isData?: boolean } = {},
 )}
@@ -186,7 +181,7 @@
     type="button"
     {onclick}
     class={cn(
-      "flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-surface-subtle",
+      "ui-row-btn items-start",
       opts.muted ? "text-muted-foreground/75" : "text-foreground",
     )}
   >
@@ -209,66 +204,61 @@
       </span>
     </span>
     {#if lineCount > 0}
-      <span class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-        {i18n.num(lineCount)}
-      </span>
+      <span class="ui-meta-xs shrink-0">{i18n.num(lineCount)}</span>
     {:else if subtitleCount > 0}
-      <span class="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+      <span class="ui-meta-xs shrink-0">
         {i18n.fmt(i18n.t.dialogue.browse.subtitlesCount, { count: subtitleCount })}
       </span>
-    {:else if redactedLineCount > 0}
+    {:else if redactedCount > 0}
       <span
         class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-warning-foreground tabular-nums"
       >
-        <EyeOff class="size-3 shrink-0" aria-hidden="true" />
-        <span>{i18n.num(redactedLineCount)}</span>
+        <EyeOff class="size-3 shrink-0" aria-hidden="true" /><span>{i18n.num(redactedCount)}</span>
       </span>
     {/if}
   </button>
 {/snippet}
 
 <ResponsiveSidePanel
-  {desktopOpen}
-  {mobileOpen}
+  desktopOpen={p.desktopOpen}
+  mobileOpen={p.mobileOpen}
   ariaLabel={rt.navPanelAriaLabel}
   onCloseMobile={() => {
     clearHover();
-    onCloseMobile();
+    p.onCloseMobile();
   }}
 >
   {#snippet children(isDrawer)}
     {const idPrefix = $derived(isDrawer ? "bounded-drawer" : "bounded-aside")}
-    {const filterPlaceholder = $derived(
-      isVoiceCueMode ? rt.filterVoiceCuesPlaceholder : rt.filterSpeakersPlaceholder,
+    {const placeholder = $derived(
+      isCueMode ? rt.filterVoiceCuesPlaceholder : rt.filterSpeakersPlaceholder,
     )}
-    <div class="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+    <div class="ui-subhdr">
       <SegmentedToggle
         role="tablist"
         {idPrefix}
         options={tabOptions}
         value={effectiveTab}
-        onSelect={(tab) => {
-          activeTab = tab;
-        }}
+        onSelect={(tab) => (activeTab = tab)}
         ariaLabel={rt.navPanelAriaLabel}
-        size="sm"
       />
       <button
         type="button"
         onclick={() => {
           clearHover();
-          if (isDrawer) onCloseMobile();
-          else onCloseDesktop();
+          if (isDrawer) p.onCloseMobile();
+          else p.onCloseDesktop();
         }}
         aria-label={rt.navPanelClose}
         title={rt.navPanelClose}
-        class="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        data-size="md"
+        data-variant="ghost"
+        class="ui-icon-btn"
       >
-        {#if isDrawer}
-          <X class="size-4" aria-hidden="true" />
-        {:else}
-          <PanelRightClose class="size-4" aria-hidden="true" />
-        {/if}
+        {#if isDrawer}<X class="size-4" aria-hidden="true" />{:else}<PanelRightClose
+            class="size-4"
+            aria-hidden="true"
+          />{/if}
       </button>
     </div>
 
@@ -280,24 +270,20 @@
         class="flex min-h-0 flex-1 flex-col"
       >
         <div class="flex flex-col gap-2 border-b border-border-subtle px-3 py-2.5">
-          <SearchInput
-            bind:value={filterQuery}
-            ariaLabel={filterPlaceholder}
-            placeholder={filterPlaceholder}
-          />
+          <SearchInput bind:value={filterQuery} ariaLabel={placeholder} {placeholder} />
           {#if selectedCount > 0}
             <div
               class="flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/35 px-2.5 py-1.5 text-xs"
             >
               <span class="font-medium text-foreground">
-                {i18n.fmt(isVoiceCueMode ? rt.selectedVoiceCuesCount : rt.selectedSpeakersCount, {
+                {i18n.fmt(isCueMode ? rt.selectedVoiceCuesCount : rt.selectedSpeakersCount, {
                   count: selectedCount,
-                  lines: i18n.num(selectedLineTotal),
+                  lines: i18n.num(selectedTotal),
                 })}
               </span>
               <button
                 type="button"
-                onclick={() => (isVoiceCueMode ? onClearVoiceCues?.() : onClearSpeakers())}
+                onclick={() => (isCueMode ? p.onClearVoiceCues?.() : p.onClearSpeakers())}
                 class="shrink-0 text-[11px] font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-offset-2"
               >
                 {i18n.fmt(rt.clearSpeakerSelection, { count: selectedCount })}
@@ -314,10 +300,10 @@
           {:else}
             <ul class="flex flex-col gap-1">
               {#each castRows as item (item.key)}
-                {#if item.isMetadataFallback}
+                {#if item.isMeta}
                   <li
                     title={rt.metadataFallbackTooltip}
-                    class="flex items-center justify-between gap-2 rounded-lg border border-transparent px-2.5 py-2 text-left"
+                    class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"
                   >
                     <span class="flex min-w-0 items-center gap-1.5">
                       <span
@@ -340,25 +326,13 @@
                   <li>
                     <button
                       type="button"
-                      aria-pressed={item.isSelected}
+                      aria-pressed={item.selected}
                       title={item.title}
-                      onclick={() =>
-                        isVoiceCueMode
-                          ? onToggleVoiceCue?.(item.key, isDrawer)
-                          : onToggleSpeaker(item.key, isDrawer)}
-                      onpointerenter={(e) => {
-                        if (e.pointerType !== "mouse") return;
-                        if (isVoiceCueMode) onHoverVoiceCue?.(item.key);
-                        else onHoverSpeaker(item.key);
-                      }}
-                      onpointerleave={() =>
-                        isVoiceCueMode ? onHoverVoiceCue?.(null) : onHoverSpeaker(null)}
-                      class={cn(
-                        "flex w-full flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors",
-                        item.isSelected
-                          ? "border-primary/50 bg-accent/60"
-                          : "border-transparent hover:border-border-subtle hover:bg-surface-subtle",
-                      )}
+                      data-active={item.selected ? "" : undefined}
+                      onclick={() => onCastToggle(item.key, isDrawer)}
+                      onpointerenter={(e) => e.pointerType === "mouse" && onCastHover(item.key)}
+                      onpointerleave={() => onCastHover(null)}
+                      class="ui-row-btn flex-col items-stretch gap-1 py-2 hover:border-border-subtle"
                     >
                       <div class="flex items-center justify-between gap-2">
                         <span class="flex min-w-0 items-center gap-1.5">
@@ -379,16 +353,15 @@
                             {item.label}
                           </svelte:element>
                         </span>
-                        <span
-                          class="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums"
-                        >
-                          {#if item.mono}
-                            <Volume2 class="size-2.5 shrink-0 opacity-80" aria-hidden="true" />
-                          {/if}
+                        <span class="ui-meta-xs flex shrink-0 items-center gap-1.5">
+                          {#if item.mono}<Volume2
+                              class="size-2.5 shrink-0 opacity-80"
+                              aria-hidden="true"
+                            />{/if}
                           <span>{i18n.num(item.count)}</span>
-                          {#if item.voicedCount > 0}
+                          {#if (item.voiced ?? 0) > 0}
                             <VoicedCount
-                              count={item.voicedCount}
+                              count={item.voiced!}
                               title={i18n.t.dialogue.voice.voicedBadgeTooltip}
                               iconClass="size-2.5 shrink-0"
                               class="gap-0.5 text-[10px] text-muted-foreground/80"
@@ -396,31 +369,23 @@
                           {/if}
                         </span>
                       </div>
-
                       <SpeakerVariants
-                        {locale}
+                        locale={p.locale}
                         overrides={item.overrides}
                         titles={item.titles}
                         class="pl-3.5"
                       />
-
                       {#if item.bins.length > 0}
                         <div
                           class="mt-0.5 flex h-2.5 w-full items-end gap-px overflow-hidden rounded-xs bg-surface-subtle/90 px-0.5 pt-0.5"
                           aria-hidden="true"
                         >
-                          {#each item.bins as level, binIdx (`${item.key}-${binIdx}`)}
+                          {#each item.bins as lv, bIdx (`${item.key}-${bIdx}`)}
                             <span
                               class="h-[var(--bar-h)] flex-1 rounded-t-[1px] bg-[var(--bar-bg)] opacity-[var(--bar-op)]"
-                              style:--bar-h={level > 0 ? `${Math.round(level * 100)}%` : "0%"}
+                              style:--bar-h={lv > 0 ? `${Math.round(lv * 100)}%` : "0%"}
                               style:--bar-bg={item.color ?? "var(--muted-foreground)"}
-                              style:--bar-op={level > 0
-                                ? item.isSelected
-                                  ? "0.95"
-                                  : item.color
-                                    ? "0.75"
-                                    : "0.42"
-                                : "0"}
+                              style:--bar-op={barOpacity(lv, item)}
                             ></span>
                           {/each}
                         </div>
@@ -432,18 +397,16 @@
             </ul>
           {/if}
 
-          {#if isVoiceCueMode && metadataFallbackSpeakers.length > 0}
+          {#if isCueMode && fallbackSpeakers.length > 0}
             <div class="mt-3 border-t border-border-subtle px-1 pt-2.5">
               <div class="mb-1.5 flex items-center justify-between gap-2 px-1">
                 <span class="text-[11px] font-medium text-muted-foreground">
                   {rt.metadataFallbackSection}
                 </span>
-                <span class="font-mono text-[10px] text-muted-foreground tabular-nums">
-                  {i18n.num(metadataFallbackSpeakers.length)}
-                </span>
+                <span class="ui-meta-xs text-[10px]">{i18n.num(fallbackSpeakers.length)}</span>
               </div>
               <div class="flex flex-wrap gap-1 px-1">
-                {#each metadataFallbackSpeakers as sp (sp.name)}
+                {#each fallbackSpeakers as sp (sp.name)}
                   <StatusBadge
                     tone="warn"
                     lang={primaryLang}
@@ -465,9 +428,9 @@
         aria-labelledby={`${idPrefix}-tab-outline`}
         class="min-h-0 flex-1 overflow-y-auto px-2 py-2"
       >
-        {#if outline.length > 0}
+        {#if p.outline.length > 0}
           <ol class="flex flex-col gap-1">
-            {#each outline as step, idx (step.subquestId)}
+            {#each p.outline as step, idx (step.subquestId)}
               <li>
                 {@render outlineRow(
                   step.label,
@@ -475,8 +438,8 @@
                   step.subtitleCount,
                   step.redactedLineCount,
                   () => {
-                    if (isDrawer) onCloseMobile();
-                    onJumpToSubquest(step.subquestId);
+                    if (isDrawer) p.onCloseMobile();
+                    p.onJumpToSubquest(step.subquestId);
                   },
                   { idx: idx + 1, muted: !step.hasDialogue, isData: true },
                 )}
@@ -484,16 +447,16 @@
             {/each}
           </ol>
         {/if}
-        {#if unattachedSummary !== null && onJumpToUnattached !== undefined}
-          <div class={cn(outline.length > 0 && "mt-1.5 border-t border-border-subtle pt-1.5")}>
+        {#if p.unattachedSummary != null && p.onJumpToUnattached !== undefined}
+          <div class={cn(p.outline.length > 0 && "mt-1.5 border-t border-border-subtle pt-1.5")}>
             {@render outlineRow(
               rt.unattachedConversations,
-              unattachedSummary.lineCount,
-              unattachedSummary.subtitleCount,
-              unattachedSummary.redactedLineCount,
+              p.unattachedSummary.lineCount,
+              p.unattachedSummary.subtitleCount,
+              p.unattachedSummary.redactedLineCount,
               () => {
-                if (isDrawer) onCloseMobile();
-                onJumpToUnattached();
+                if (isDrawer) p.onCloseMobile();
+                p.onJumpToUnattached?.();
               },
               { bold: true },
             )}

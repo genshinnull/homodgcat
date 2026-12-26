@@ -14,24 +14,18 @@
     class?: string;
   }
 
-  let {
-    locales = DEFAULT_LOCALES,
-    value,
-    onSelect,
-    size = "md",
-    ariaLabel,
-    class: className,
-  }: Props = $props();
-
-  const options = $derived(locales.map((loc) => ({ value: loc, label: loc, lang: "en" })));
+  let p: Props = $props();
+  const options = $derived(
+    (p.locales ?? DEFAULT_LOCALES).map((loc) => ({ value: loc, label: loc, lang: "en" })),
+  );
 </script>
 
 <SegmentedToggle
   {options}
-  {value}
-  {onSelect}
-  ariaLabel={ariaLabel ?? i18n.t.search.dataLocaleLabel}
-  {size}
+  value={p.value}
+  onSelect={p.onSelect}
+  ariaLabel={p.ariaLabel ?? i18n.t.search.dataLocaleLabel}
+  size={p.size ?? "md"}
   mono
-  class={className}
+  class={p.class}
 />

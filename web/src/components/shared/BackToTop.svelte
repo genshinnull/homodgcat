@@ -8,17 +8,17 @@
   let visible = $state(false);
   let buttonEl: HTMLButtonElement | null = null;
 
-  const observeTopSentinel: Attachment<HTMLDivElement> = (sentinel) => {
+  const observeTop: Attachment<HTMLDivElement> = (sentinel) => {
     if (typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
       (entries) => {
         const entry = entries.at(-1);
         if (!entry) return;
-        const nextVisible = !entry.isIntersecting;
-        if (!nextVisible && buttonEl !== null && document.activeElement === buttonEl) {
+        const next = !entry.isIntersecting;
+        if (!next && buttonEl !== null && document.activeElement === buttonEl) {
           document.getElementById("main-content")?.focus({ preventScroll: true });
         }
-        visible = nextVisible;
+        visible = next;
       },
       { threshold: 0 },
     );
@@ -28,15 +28,13 @@
 
   function scrollToTop(): void {
     if (typeof window === "undefined") return;
-    const reduced =
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
   }
 </script>
 
 <div
-  {@attach observeTopSentinel}
+  {@attach observeTop}
   aria-hidden="true"
   class="pointer-events-none absolute top-0 left-0 h-[min(640px,100%)] w-px"
 ></div>

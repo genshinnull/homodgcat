@@ -1,9 +1,24 @@
+<script lang="ts" module>
+  import type { Snippet } from "svelte";
+
+  import { CopyButton, StatusBadge } from "@/components/shared";
+  import { i18n } from "@/lib/i18n.svelte.ts";
+  import type { Locale } from "@/lib/search-url.ts";
+  import { cn } from "@/lib/utils.ts";
+
+  export interface BilingualCopyOpts {
+    readonly slot: "primary" | "secondary" | null;
+    readonly fn?: (slot: "primary" | "secondary", text: string) => void;
+  }
+
+  export { bilingualPair, localeHeader };
+</script>
+
 <script lang="ts">
   import ChevronDown from "@lucide/svelte/icons/chevron-down";
   import ChevronUp from "@lucide/svelte/icons/chevron-up";
 
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
-  import { CopyButton, StatusBadge } from "@/components/shared";
   import type {
     HighlightSpan,
     RubyAnnotation,
@@ -11,15 +26,12 @@
     SecondaryText,
   } from "@/generated/types";
   import { createBilingualGridAttachment } from "@/lib/bilingual-grid.ts";
-  import { i18n } from "@/lib/i18n.svelte.ts";
-  import type { Locale } from "@/lib/search-url.ts";
   import {
     buildBilingualAlignment,
     buildExcerptWindow,
     buildMatchedLineExcerpt,
     type ExcerptWindow,
   } from "@/lib/text-render.ts";
-  import { cn } from "@/lib/utils.ts";
 
   interface Props {
     primaryLocale: Locale;
@@ -35,60 +47,49 @@
     onCopyText?: (slot: "primary" | "secondary", text: string) => void;
   }
 
-  let {
-    primaryLocale,
-    primaryText,
-    primaryRubies,
-    primaryHighlights = [],
-    primaryRubyHighlights = [],
-    secondaryLocale,
-    secondary,
-    showLocaleHeaders = true,
-    collapsible = true,
-    copiedSlot = null,
-    onCopyText,
-  }: Props = $props();
-
+  let p: Props = $props();
   let expanded = $state(false);
+
   const r = $derived(i18n.t.search.results);
-  const primaryLang = $derived(primaryLocale === "CHS" ? "zh-Hans" : "en");
-  const secondaryLang = $derived(secondaryLocale === "CHS" ? "zh-Hans" : "en");
-  const secondaryAddedBadge = $derived(secondary?.change?.kind === "added" ? r.changeAdded : null);
-  const primaryExcerpt = $derived(
-    buildExcerptWindow(primaryText, primaryRubies, primaryHighlights, primaryRubyHighlights),
-  );
-  const secondaryExcerpt = $derived.by(() => {
-    if (secondary === null) return null;
-    const base = buildExcerptWindow(secondary.text, secondary.rubies);
-    return primaryExcerpt.mode === "lines" && base.fullLineCount === primaryExcerpt.fullLineCount
+  const showHdr = $derived(p.showLocaleHeaders ?? true);
+  const canCollapse = $derived(p.collapsible ?? true);
+  const priLang = $derived(p.primaryLocale === "CHS" ? "zh-Hans" : "en");
+  const secLang = $derived(p.secondaryLocale === "CHS" ? "zh-Hans" : "en");
+  const secAdded = $derived(p.secondary?.change?.kind === "added" ? r.changeAdded : null);
+  const copy = $derived<BilingualCopyOpts>({ slot: p.copiedSlot ?? null, fn: p.onCopyText });
+  const pHl = $derived(p.primaryHighlights ?? []);
+  const pRubyHl = $derived(p.primaryRubyHighlights ?? []);
+  const priEx = $derived(buildExcerptWindow(p.primaryText, p.primaryRubies, pHl, pRubyHl));
+  const secEx = $derived.by(() => {
+    if (p.secondary === null) return null;
+    const base = buildExcerptWindow(p.secondary.text, p.secondary.rubies);
+    return priEx.mode === "lines" && base.fullLineCount === priEx.fullLineCount
       ? buildMatchedLineExcerpt(
-          secondary.text,
-          secondary.rubies,
-          primaryExcerpt.startLine,
-          primaryExcerpt.endLine,
+          p.secondary.text,
+          p.secondary.rubies,
+          priEx.startLine,
+          priEx.endLine,
         )
       : base;
   });
-  const showCollapsed = $derived(collapsible && !expanded && primaryExcerpt.isCollapsible);
+  const collapsed = $derived(canCollapse && !expanded && priEx.isCollapsible);
   const alignment = $derived.by(() => {
-    if (secondaryLocale === null || secondary === null) return null;
-    if (showCollapsed && (primaryExcerpt.mode !== "lines" || secondaryExcerpt?.mode !== "lines")) {
-      return null;
-    }
-    const useEx = showCollapsed && secondaryExcerpt !== null;
+    if (p.secondaryLocale === null || p.secondary === null) return null;
+    if (collapsed && (priEx.mode !== "lines" || secEx?.mode !== "lines")) return null;
+    const ex = collapsed && secEx !== null;
     return buildBilingualAlignment(
-      useEx ? primaryExcerpt.excerptText : primaryText,
-      useEx ? primaryExcerpt.excerptRubies : primaryRubies,
-      useEx ? primaryExcerpt.excerptHighlights : primaryHighlights,
-      useEx ? primaryExcerpt.excerptRubyHighlights : primaryRubyHighlights,
-      useEx ? secondaryExcerpt.excerptText : secondary.text,
-      useEx ? secondaryExcerpt.excerptRubies : secondary.rubies,
+      ex ? priEx.excerptText : p.primaryText,
+      ex ? priEx.excerptRubies : p.primaryRubies,
+      ex ? priEx.excerptHighlights : pHl,
+      ex ? priEx.excerptRubyHighlights : pRubyHl,
+      ex ? secEx.excerptText : p.secondary.text,
+      ex ? secEx.excerptRubies : p.secondary.rubies,
     );
   });
 
   let hoveredRow = $derived.by<number | null>(() => (void alignment, null));
   let pinnedRow = $derived.by<number | null>(() => (void alignment, null));
-  const attachAlignedGrid = createBilingualGridAttachment({
+  const attachGrid = createBilingualGridAttachment({
     onHover: (row) => (hoveredRow = row),
     onTogglePin: (row) => (pinnedRow = pinnedRow === row ? null : row),
   });
@@ -97,20 +98,19 @@
 {#snippet localeHeader(
   locale: Locale,
   slot: "primary" | "secondary",
-  textToCopy: string | null,
-  badgeText: string | null = null,
+  text: string | null,
+  copyOpts: BilingualCopyOpts,
+  badge: string | null = null,
 )}
   <div class="flex items-center gap-1.5">
-    <span lang="en" class="font-mono text-xs font-medium text-muted-foreground">{locale}</span>
-    {#if badgeText !== null}<StatusBadge tone="add" class="px-1.5">{badgeText}</StatusBadge>{/if}
-    {#if textToCopy !== null && onCopyText !== undefined}
-      {const copyFn = $derived(onCopyText)}
-      {const copyVal = $derived(textToCopy)}
+    <span lang="en" class="ui-meta font-medium">{locale}</span>
+    {#if badge !== null}<StatusBadge tone="add" class="px-1.5">{badge}</StatusBadge>{/if}
+    {#if text !== null && copyOpts.fn !== undefined}
       <CopyButton
-        copied={copiedSlot === slot}
-        onclick={() => copyFn(slot, copyVal)}
-        label={i18n.fmt(r.copyLocaleText, { locale })}
-        copiedLabel={r.copiedText}
+        copied={copyOpts.slot === slot}
+        onclick={() => copyOpts.fn?.(slot, text)}
+        label={i18n.fmt(i18n.t.search.results.copyLocaleText, { locale })}
+        copiedLabel={i18n.t.search.results.copiedText}
         variant="ghost"
         class="rounded-sm"
       />
@@ -118,121 +118,120 @@
   </div>
 {/snippet}
 
-{#snippet clipped(kind: "before" | "after", excerpt: ExcerptWindow)}
-  {#if excerpt.mode === "lines"}
-    {const count = $derived(kind === "before" ? excerpt.clippedBefore : excerpt.clippedAfter)}
-    {#if count > 0}
-      <p class="font-mono text-xs text-muted-foreground">
-        {i18n.fmt(kind === "before" ? r.clippedBefore : r.clippedAfter, { count })}
-      </p>
-    {/if}
-  {/if}
-{/snippet}
-
-{#snippet clippedGridRow(kind: "before" | "after")}
-  {#if showCollapsed && secondaryExcerpt !== null && ((kind === "before" ? primaryExcerpt.clippedBefore : primaryExcerpt.clippedAfter) > 0 || (kind === "before" ? secondaryExcerpt.clippedBefore : secondaryExcerpt.clippedAfter) > 0)}
-    {const pad = $derived(kind === "before" ? "pb-0.5" : "pt-0.5")}
-    <div class={cn(pad, "pr-4 pl-2")}>{@render clipped(kind, primaryExcerpt)}</div>
-    <div class={cn(pad, "border-l border-border-subtle pl-4")}>
-      {@render clipped(kind, secondaryExcerpt)}
-    </div>
-  {/if}
-{/snippet}
-
-{#snippet primaryBody()}
-  {#if showCollapsed}{@render clipped("before", primaryExcerpt)}{/if}
-  <div lang={primaryLang}>
-    <AnnotatedText
-      text={showCollapsed ? primaryExcerpt.excerptText : primaryText}
-      rubies={showCollapsed ? primaryExcerpt.excerptRubies : primaryRubies}
-      highlights={showCollapsed ? primaryExcerpt.excerptHighlights : primaryHighlights}
-      rubyHighlights={showCollapsed ? primaryExcerpt.excerptRubyHighlights : primaryRubyHighlights}
-    />
-  </div>
-  {#if showCollapsed}{@render clipped("after", primaryExcerpt)}{/if}
-{/snippet}
-
-{#snippet unalignedPair(secLocale: Locale, mobileOnly: boolean)}
+{#snippet bilingualPair(
+  mobileOnly: boolean,
+  showHeaders: boolean,
+  priLoc: Locale,
+  priText: string,
+  secLoc: Locale,
+  secText: string | null,
+  secBadge: string | null,
+  copyOpts: BilingualCopyOpts,
+  priBody: Snippet,
+  secBody: Snippet,
+)}
   <div class={mobileOnly ? "flex flex-col gap-3 md:hidden" : "grid gap-3 md:grid-cols-2 md:gap-0"}>
     <div class={cn("flex min-w-0 flex-col gap-1.5", !mobileOnly && "md:pr-4 md:pl-2")}>
-      {#if showLocaleHeaders}{@render localeHeader(primaryLocale, "primary", primaryText)}{/if}
-      {@render primaryBody()}
+      {#if showHeaders}{@render localeHeader(priLoc, "primary", priText, copyOpts)}{/if}
+      {@render priBody()}
     </div>
     <div
       class={cn(
-        "flex min-w-0 flex-col gap-1.5 rounded-lg border border-border-subtle bg-card/80 p-3",
+        "ui-panel-subtle flex min-w-0 flex-col gap-1.5 bg-card/80 p-3",
         !mobileOnly &&
           "md:rounded-none md:border-0 md:border-l md:bg-transparent md:p-0 md:pr-2 md:pl-4",
       )}
     >
-      {#if showLocaleHeaders}
-        {@render localeHeader(secLocale, "secondary", secondary?.text ?? null, secondaryAddedBadge)}
-      {/if}
-      {#if secondary !== null}
-        {const useEx = $derived(showCollapsed && secondaryExcerpt !== null)}
-        {#if useEx && secondaryExcerpt !== null}{@render clipped("before", secondaryExcerpt)}{/if}
-        <div lang={secondaryLang}>
-          <AnnotatedText
-            text={useEx && secondaryExcerpt !== null
-              ? secondaryExcerpt.excerptText
-              : secondary.text}
-            rubies={useEx && secondaryExcerpt !== null
-              ? secondaryExcerpt.excerptRubies
-              : secondary.rubies}
-          />
-        </div>
-        {#if useEx && secondaryExcerpt !== null}{@render clipped("after", secondaryExcerpt)}{/if}
-      {:else}
+      {#if showHeaders}{@render localeHeader(secLoc, "secondary", secText, copyOpts, secBadge)}{/if}
+      {#if secText === null}
         <p class="text-xs text-muted-foreground italic">
-          {i18n.fmt(r.noSecondary, { locale: secLocale })}
+          {i18n.fmt(i18n.t.search.results.noSecondary, { locale: secLoc })}
         </p>
+      {:else}
+        {@render secBody()}
       {/if}
     </div>
   </div>
 {/snippet}
 
+{#snippet clipped(kind: "before" | "after", ex: ExcerptWindow)}
+  {#if ex.mode === "lines"}
+    {const count = $derived(kind === "before" ? ex.clippedBefore : ex.clippedAfter)}
+    {#if count > 0}<p class="ui-meta">
+        {i18n.fmt(kind === "before" ? r.clippedBefore : r.clippedAfter, { count })}
+      </p>{/if}
+  {/if}
+{/snippet}
+
+{#snippet clippedRow(kind: "before" | "after")}
+  {#if collapsed && secEx !== null && ((kind === "before" ? priEx.clippedBefore : priEx.clippedAfter) > 0 || (kind === "before" ? secEx.clippedBefore : secEx.clippedAfter) > 0)}
+    {const pad = $derived(kind === "before" ? "pb-0.5" : "pt-0.5")}
+    <div class={cn(pad, "pr-4 pl-2")}>{@render clipped(kind, priEx)}</div>
+    <div class={cn(pad, "border-l border-border-subtle pl-4")}>{@render clipped(kind, secEx)}</div>
+  {/if}
+{/snippet}
+
+{#snippet primaryBody()}
+  {#if collapsed}{@render clipped("before", priEx)}{/if}
+  <div lang={priLang}>
+    <AnnotatedText
+      text={collapsed ? priEx.excerptText : p.primaryText}
+      rubies={collapsed ? priEx.excerptRubies : p.primaryRubies}
+      highlights={collapsed ? priEx.excerptHighlights : pHl}
+      rubyHighlights={collapsed ? priEx.excerptRubyHighlights : pRubyHl}
+    />
+  </div>
+  {#if collapsed}{@render clipped("after", priEx)}{/if}
+{/snippet}
+
+{#snippet secondaryBody()}
+  {#if p.secondary !== null}
+    {const ex = $derived(collapsed ? secEx : null)}
+    {#if ex}{@render clipped("before", ex)}{/if}
+    <div lang={secLang}>
+      <AnnotatedText
+        text={ex ? ex.excerptText : p.secondary.text}
+        rubies={ex ? ex.excerptRubies : p.secondary.rubies}
+      />
+    </div>
+    {#if ex}{@render clipped("after", ex)}{/if}
+  {/if}
+{/snippet}
+
 <div class="flex flex-col gap-2 text-sm leading-relaxed text-foreground">
-  {#if secondaryLocale === null}
+  {#if p.secondaryLocale === null}
     {@render primaryBody()}
-  {:else if alignment?.aligned && secondary !== null}
-    <div {@attach attachAlignedGrid} class="hidden md:grid md:grid-cols-2 md:gap-x-0 md:gap-y-0.5">
-      {#if showLocaleHeaders}
+  {:else if alignment?.aligned && p.secondary !== null}
+    <div {@attach attachGrid} class="hidden md:grid md:grid-cols-2 md:gap-x-0 md:gap-y-0.5">
+      {#if showHdr}
         <div class="pr-4 pb-1 pl-2">
-          {@render localeHeader(primaryLocale, "primary", primaryText)}
+          {@render localeHeader(p.primaryLocale, "primary", p.primaryText, copy)}
         </div>
         <div class="border-l border-border-subtle pb-1 pl-4">
-          {@render localeHeader(secondaryLocale, "secondary", secondary.text, secondaryAddedBadge)}
+          {@render localeHeader(p.secondaryLocale, "secondary", p.secondary.text, copy, secAdded)}
         </div>
       {/if}
-      {@render clippedGridRow("before")}
+      {@render clippedRow("before")}
       {#each alignment.rows as row (row.index)}
         {const isBlank = $derived(!row.primaryText && !row.secondaryText)}
         {const isPinned = $derived(!isBlank && pinnedRow === row.index)}
         {const isHovered = $derived(!isBlank && !isPinned && hoveredRow === row.index)}
-        {const hl = $derived(isPinned ? "bg-accent/65" : isHovered ? "bg-accent/35" : "")}
-        {#each [true, false] as isPrimary (isPrimary)}
-          {const txt = $derived(isPrimary ? row.primaryText : row.secondaryText)}
+        {#each [true, false] as isPri (isPri)}
+          {const txt = $derived(isPri ? row.primaryText : row.secondaryText)}
           <div
-            lang={isPrimary ? primaryLang : secondaryLang}
+            lang={isPri ? priLang : secLang}
+            data-side={isPri ? "primary" : "secondary"}
             data-bilingual-row={isBlank ? undefined : row.index}
+            data-hovered={isHovered ? "" : undefined}
             data-pinned={isPinned ? "true" : undefined}
-            class={cn(
-              "min-w-0 py-1 transition-colors",
-              isPrimary
-                ? cn(
-                    "rounded-l-md border-l-2 pr-4 pl-2",
-                    isPinned ? "border-l-primary" : "border-l-transparent",
-                  )
-                : "rounded-r-md border-l border-border-subtle pr-2 pl-4",
-              hl,
-            )}
+            class="ui-bilingual-cell"
           >
             {#if txt.length > 0}
               <AnnotatedText
                 text={txt}
-                rubies={isPrimary ? row.primaryRubies : row.secondaryRubies}
-                highlights={isPrimary ? row.primaryHighlights : []}
-                rubyHighlights={isPrimary ? row.primaryRubyHighlights : []}
+                rubies={isPri ? row.primaryRubies : row.secondaryRubies}
+                highlights={isPri ? row.primaryHighlights : []}
+                rubyHighlights={isPri ? row.primaryRubyHighlights : []}
               />
             {:else}
               <span class="block min-h-4" aria-hidden="true">&nbsp;</span>
@@ -240,30 +239,51 @@
           </div>
         {/each}
       {/each}
-      {@render clippedGridRow("after")}
+      {@render clippedRow("after")}
     </div>
-    {@render unalignedPair(secondaryLocale, true)}
+    {@render bilingualPair(
+      true,
+      showHdr,
+      p.primaryLocale,
+      p.primaryText,
+      p.secondaryLocale,
+      p.secondary.text,
+      secAdded,
+      copy,
+      primaryBody,
+      secondaryBody,
+    )}
   {:else}
-    {@render unalignedPair(secondaryLocale, false)}
+    {@render bilingualPair(
+      false,
+      showHdr,
+      p.primaryLocale,
+      p.primaryText,
+      p.secondaryLocale,
+      p.secondary?.text ?? null,
+      secAdded,
+      copy,
+      primaryBody,
+      secondaryBody,
+    )}
   {/if}
 
-  {#if collapsible && primaryExcerpt.isCollapsible}
+  {#if canCollapse && priEx.isCollapsible}
     <div class="pt-1">
       <button
         type="button"
         aria-expanded={expanded}
+        data-size="sm"
+        data-variant="subtle"
         onclick={() => (expanded = !expanded)}
-        class="inline-flex items-center gap-1 rounded-md border border-border-subtle bg-surface-subtle px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-offset-2"
+        class="ui-btn px-2.5"
       >
         {#if expanded}
           <ChevronUp class="size-3.5" aria-hidden="true" /><span>{r.collapseText}</span>
         {:else}
           <ChevronDown class="size-3.5" aria-hidden="true" />
           <span>
-            {i18n.fmt(r.expandFullText, {
-              lines: primaryExcerpt.fullLineCount,
-              chars: primaryExcerpt.fullCharCount,
-            })}
+            {i18n.fmt(r.expandFullText, { lines: priEx.fullLineCount, chars: priEx.fullCharCount })}
           </span>
         {/if}
       </button>
