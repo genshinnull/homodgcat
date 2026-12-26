@@ -49,7 +49,6 @@ from homodgcat.schemas.models import (
     DIALOGUE_SOURCES,
     CoreSchemaBootData,
     FieldMapping,
-    ResolutionReport,
 )
 from homodgcat.schemas.resolver import (
     active_schema_snapshots,
@@ -164,7 +163,7 @@ def _resolve_schemas_and_extract_dialogue_worker(
     rel_latest_label: str,
     rel_previous_label: str | None,
     beta_latest_label: str | None,
-    core_results: dict[str, tuple[FieldMapping, ResolutionReport]],
+    core_boot: dict[str, CoreSchemaBootData],
     schemas_dir: str,
     schema_workers: int,
     extract_dialogue: bool,
@@ -174,93 +173,112 @@ def _resolve_schemas_and_extract_dialogue_worker(
 ) -> _BgSchemaDialogueResult:
     schemas_root = Path(schemas_dir)
     spec_by_label = {item.version_label: item for item in schema_specs}
-    with git_sessions() as sessions:
-        rel_snapshots: list[Snapshot] = []
-        beta_snapshots: list[Snapshot] = []
-        ordered_snaps: list[Snapshot] = []
-        for item in schema_specs:
-            reader = open_reader_from_spec(item.reader_spec, sessions)
-            snap = Snapshot(
-                item.version,
-                item.seq_idx,
-                reader,
-                reader,
-                False,
-                item.version,
+    schema_pool_workers = (
+        min(len(schema_specs) - 1, schema_workers - 1)
+        if len(schema_specs) >= 2 and schema_workers > 1
+        else 0
+    )
+    dlg_pool_workers = dialogue_workers if extract_dialogue and dialogue_workers > 1 else 0
+    shared_pool_size = max(schema_pool_workers, dlg_pool_workers)
+    shared_pool = spawn_executor(shared_pool_size) if shared_pool_size > 0 else None
+    failed = False
+    try:
+        with git_sessions() as sessions:
+            rel_snapshots: list[Snapshot] = []
+            beta_snapshots: list[Snapshot] = []
+            ordered_snaps: list[Snapshot] = []
+            for item in schema_specs:
+                reader = open_reader_from_spec(item.reader_spec, sessions)
+                snap = Snapshot(
+                    item.version,
+                    item.seq_idx,
+                    reader,
+                    reader,
+                    False,
+                    item.version,
+                )
+                ordered_snaps.append(snap)
+                if item.version.channel == "BETA":
+                    beta_snapshots.append(snap)
+                else:
+                    rel_snapshots.append(snap)
+            bg_timeline = SnapshotTimeline(
+                rel_snapshots=tuple(rel_snapshots),
+                beta_snapshots=tuple(beta_snapshots),
+                sessions=(),
             )
-            ordered_snaps.append(snap)
-            if item.version.channel == "BETA":
-                beta_snapshots.append(snap)
-            else:
-                rel_snapshots.append(snap)
-        bg_timeline = SnapshotTimeline(
-            rel_snapshots=tuple(rel_snapshots),
-            beta_snapshots=tuple(beta_snapshots),
-            sessions=(),
+            resolved = resolve_active_schemas(
+                bg_timeline,
+                out_dir=schemas_root,
+                max_workers=schema_workers,
+                snapshots=tuple(ordered_snaps),
+                core_boot=core_boot,
+                executor=shared_pool if schema_pool_workers > 0 else None,
+            )
+
+        resolved_mappings = {label: pair[0] for label, pair in resolved.items()}
+
+        def _mapping_has_dialogue(label: str | None) -> bool:
+            if label is None or (mapping := resolved_mappings.get(label)) is None:
+                return False
+            return any(src in mapping.sources for src in DIALOGUE_SOURCES)
+
+        def _to_dialogue_spec(label: str) -> DialogueSnapshotSpec:
+            item = spec_by_label[label]
+            return DialogueSnapshotSpec(
+                version_label=item.version.label,
+                reader_kind=item.reader_spec.kind,
+                path=item.reader_spec.path,
+                commit_sha=item.reader_spec.commit_sha,
+            )
+
+        rel_has_dlg = _mapping_has_dialogue(rel_latest_label)
+        beta_has_dlg = _mapping_has_dialogue(beta_latest_label)
+        rel_latest_spec = _to_dialogue_spec(rel_latest_label) if rel_has_dlg else None
+        rel_previous_spec = (
+            _to_dialogue_spec(rel_previous_label)
+            if rel_has_dlg
+            and rel_previous_label is not None
+            and _mapping_has_dialogue(rel_previous_label)
+            else None
         )
-        resolved = resolve_active_schemas(
-            bg_timeline,
-            out_dir=schemas_root,
-            max_workers=schema_workers,
-            snapshots=tuple(ordered_snaps),
-            core_results=core_results,
+        beta_latest_spec = (
+            _to_dialogue_spec(beta_latest_label)
+            if beta_has_dlg and beta_latest_label is not None
+            else None
+        )
+        filtered_specs = MultiChannelDialogueSpecs(
+            rel_latest=rel_latest_spec,
+            rel_previous=rel_previous_spec,
+            beta_latest=beta_latest_spec,
+        )
+        active_channels = tuple(
+            ch for ch, enabled in (("REL", rel_has_dlg), ("BETA", beta_has_dlg)) if enabled
         )
 
-    resolved_mappings = {label: pair[0] for label, pair in resolved.items()}
-
-    def _mapping_has_dialogue(label: str | None) -> bool:
-        if label is None or (mapping := resolved_mappings.get(label)) is None:
-            return False
-        return any(src in mapping.sources for src in DIALOGUE_SOURCES)
-
-    def _to_dialogue_spec(label: str) -> DialogueSnapshotSpec:
-        item = spec_by_label[label]
-        return DialogueSnapshotSpec(
-            version_label=item.version.label,
-            reader_kind=item.reader_spec.kind,
-            path=item.reader_spec.path,
-            commit_sha=item.reader_spec.commit_sha,
+        stage_path: str | None = None
+        if extract_dialogue and active_channels and out_path is not None:
+            stages = dp.extract_all_dialogue_stages_from_specs(
+                filtered_specs,
+                schemas=resolved_mappings,
+                substitutions=substitutions,
+                preassemble=True,
+                max_workers=dialogue_workers,
+                executor=shared_pool if dlg_pool_workers > 0 else None,
+                preloaded_boot=core_boot,
+            )
+            stage_path = _dump_preassembled_stages(stages, out_path)
+        return _BgSchemaDialogueResult(
+            active_channels=active_channels,
+            filtered_specs=filtered_specs,
+            stage_path=stage_path,
         )
-
-    rel_has_dlg = _mapping_has_dialogue(rel_latest_label)
-    beta_has_dlg = _mapping_has_dialogue(beta_latest_label)
-    rel_latest_spec = _to_dialogue_spec(rel_latest_label) if rel_has_dlg else None
-    rel_previous_spec = (
-        _to_dialogue_spec(rel_previous_label)
-        if rel_has_dlg
-        and rel_previous_label is not None
-        and _mapping_has_dialogue(rel_previous_label)
-        else None
-    )
-    beta_latest_spec = (
-        _to_dialogue_spec(beta_latest_label)
-        if beta_has_dlg and beta_latest_label is not None
-        else None
-    )
-    filtered_specs = MultiChannelDialogueSpecs(
-        rel_latest=rel_latest_spec,
-        rel_previous=rel_previous_spec,
-        beta_latest=beta_latest_spec,
-    )
-    active_channels = tuple(
-        ch for ch, enabled in (("REL", rel_has_dlg), ("BETA", beta_has_dlg)) if enabled
-    )
-
-    stage_path: str | None = None
-    if extract_dialogue and active_channels and out_path is not None:
-        stages = dp.extract_all_dialogue_stages_from_specs(
-            filtered_specs,
-            schemas=resolved_mappings,
-            substitutions=substitutions,
-            preassemble=True,
-            max_workers=dialogue_workers,
-        )
-        stage_path = _dump_preassembled_stages(stages, out_path)
-    return _BgSchemaDialogueResult(
-        active_channels=active_channels,
-        filtered_specs=filtered_specs,
-        stage_path=stage_path,
-    )
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if shared_pool is not None:
+            shared_pool.shutdown(wait=True, cancel_futures=failed)
 
 
 def _build_active_schema_specs(
@@ -313,6 +331,7 @@ def _patch_preassembled_payload(
             previous_baseline=ch_payload.previous_baseline,
             baseline_doc_id_by_key_chs=(baseline_tm["CHS"] if baseline_tm is not None else None),
             baseline_doc_id_by_key_en=(baseline_tm["EN"] if baseline_tm is not None else None),
+            in_place=True,
         )
         if patched is None:
             return None
@@ -864,9 +883,6 @@ def build_bundle(
                 )
                 for warmup_fut in warmup_futures:
                     warmup_fut.result()
-                core_results = {
-                    label: (boot.mapping, boot.report) for label, boot in core_boot_by_label.items()
-                }
                 text_schemas: dict[str, FieldMapping] = {
                     label: boot.mapping for label, boot in core_boot_by_label.items()
                 }
@@ -877,7 +893,6 @@ def build_bundle(
                     preloaded_boot["BETA"] = core_boot_by_label[
                         mapping_version_label(timeline.latest_beta.version)
                     ]
-                del core_boot_by_label
 
                 want_dialogue_overlap = async_dialogue_min_docs <= 1 or (
                     async_dialogue_min_docs <= 1_000_000
@@ -917,7 +932,7 @@ def build_bundle(
                         if timeline.latest_beta is not None
                         else None
                     ),
-                    core_results,
+                    core_boot_by_label,
                     str(schemas_root.resolve()),
                     concurrency.schema_workers,
                     want_dialogue_overlap,
@@ -925,7 +940,7 @@ def build_bundle(
                     stage_out_path,
                     concurrency.dialogue_workers,
                 )
-                del core_results
+                del core_boot_by_label
 
                 def _build_dialogue_from_bg(
                     doc_ids_by_channel: ChannelDocIds,

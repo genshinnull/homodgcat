@@ -1834,6 +1834,24 @@ def test_split_phase_build_bundle_schemas_out_no_dialogue_and_rollback(
     assert _schema_bytes(schemas_out) == expected_schemas
     assert inspect_bundle(out_split).checksums_ok is True
 
+    out_split_w6 = tmp_path / "split_w6"
+    build_bundle(
+        out_dir=out_split_w6,
+        sources_path=ws_dual.sources_path,
+        registry_path=ws_dual.registry_path,
+        substitutions_path=ws_dual.substitutions_path,
+        schemas_dir=None,
+        heap_size=15_000_000,
+        num_threads=1,
+        workers=6,
+        async_dialogue_min_docs=1,
+    )
+    assert _dump_sqlite_text(out_w1 / "data.sqlite") == _dump_sqlite_text(
+        out_split_w6 / "data.sqlite"
+    )
+    assert _schema_bytes(out_split_w6 / "schemas") == expected_schemas
+    assert inspect_bundle(out_split_w6).checksums_ok is True
+
     ws_nodlg = fx.build_synthetic_workspace(
         tmp_path / "split_nodlg_ws",
         pad_for_schema_cli=True,
