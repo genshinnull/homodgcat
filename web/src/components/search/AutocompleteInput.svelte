@@ -3,7 +3,7 @@
   import X from "@lucide/svelte/icons/x";
   import type { Attachment } from "svelte/attachments";
 
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
@@ -37,26 +37,15 @@
   }: Props = $props();
 
   let inputText = $derived(value);
-  let open = $derived.by(() => {
-    void disabled;
-    return false;
-  });
-  let loading = $derived.by(() => {
-    void disabled;
-    return false;
-  });
+  let open = $derived.by(() => (void disabled, false));
+  let loading = $derived.by(() => (void disabled, false));
+  let activeIndex = $derived.by(() => (void disabled, -1));
   let items = $state.raw<readonly T[]>([]);
-  let activeIndex = $derived.by(() => {
-    void disabled;
-    return -1;
-  });
-
   let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let activeController: AbortController | null = null;
   let composing = false;
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
+  const f = $derived(i18n.t.search.filters);
   const listboxId = $derived(`${id}-listbox`);
   const isOpen = $derived(open && !disabled);
   const activeOptionId = $derived(
@@ -67,14 +56,10 @@
   const showClearButton = $derived(!disabled && (value.length > 0 || inputText.length > 0));
 
   function cancelPending(): void {
-    if (pendingTimer !== null) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
-    }
-    if (activeController !== null) {
-      activeController.abort();
-      activeController = null;
-    }
+    if (pendingTimer !== null) clearTimeout(pendingTimer);
+    pendingTimer = null;
+    activeController?.abort();
+    activeController = null;
   }
 
   const managePendingFetch: Attachment = () => {
@@ -82,54 +67,44 @@
       composing = false;
       cancelPending();
     }
-    return () => {
-      cancelPending();
-    };
+    return cancelPending;
   };
 
-  function closeDropdown(): void {
+  function closeDropdown(resetLoading = false): void {
     open = false;
     activeIndex = -1;
+    if (resetLoading) loading = false;
   }
 
   function scheduleFetch(rawQuery: string, delayMs = 180): void {
     cancelPending();
-    if (disabled) {
-      return;
-    }
+    if (disabled) return;
     const query = rawQuery.trim();
-    if (query.length === 0) {
+    if (!query) {
       items = [];
-      loading = false;
-      activeIndex = -1;
-      open = false;
+      closeDropdown(true);
       return;
     }
     open = true;
     loading = true;
     items = [];
     activeIndex = -1;
-    pendingTimer = setTimeout(() => {
+    pendingTimer = setTimeout(async () => {
       pendingTimer = null;
-      const controller = new AbortController();
-      activeController = controller;
-      void fetchItems(query, controller.signal)
-        .then((results) => {
-          if (controller.signal.aborted) {
-            return;
-          }
-          items = results;
-          activeIndex = results.length > 0 ? 0 : -1;
-          loading = false;
-        })
-        .catch(() => {
-          if (controller.signal.aborted) {
-            return;
-          }
-          items = [];
-          activeIndex = -1;
-          loading = false;
-        });
+      const ac = new AbortController();
+      activeController = ac;
+      try {
+        const results = await fetchItems(query, ac.signal);
+        if (ac.signal.aborted) return;
+        items = results;
+        activeIndex = results.length > 0 ? 0 : -1;
+      } catch {
+        if (ac.signal.aborted) return;
+        items = [];
+        activeIndex = -1;
+      } finally {
+        if (!ac.signal.aborted) loading = false;
+      }
     }, delayMs);
   }
 
@@ -138,56 +113,6 @@
     inputText = getItemLabel(item);
     closeDropdown();
     onSelect(item);
-  }
-
-  function handleInput(event: Event): void {
-    const target = event.currentTarget;
-    if (!(target instanceof HTMLInputElement)) {
-      return;
-    }
-    inputText = target.value;
-    if (composing || (event instanceof InputEvent && event.isComposing)) {
-      return;
-    }
-    scheduleFetch(inputText);
-  }
-
-  function handleCompositionEnd(event: CompositionEvent): void {
-    composing = false;
-    const target = event.currentTarget;
-    if (target instanceof HTMLInputElement) {
-      inputText = target.value;
-      scheduleFetch(inputText);
-    }
-  }
-
-  function handleFocus(): void {
-    if (disabled) {
-      return;
-    }
-    if (inputText.trim().length > 0) {
-      scheduleFetch(inputText, 0);
-    }
-  }
-
-  function handleBlur(): void {
-    composing = false;
-    cancelPending();
-    loading = false;
-    closeDropdown();
-    if (inputText !== value) {
-      inputText = value;
-    }
-  }
-
-  function handleClear(): void {
-    composing = false;
-    cancelPending();
-    inputText = "";
-    items = [];
-    loading = false;
-    closeDropdown();
-    onClear();
   }
 
   function handleKeydown(event: KeyboardEvent): void {
@@ -200,35 +125,26 @@
     ) {
       return;
     }
-    if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      if (!isOpen && inputText.trim().length > 0) {
-        scheduleFetch(inputText, 0);
-        return;
+      if (event.key === "ArrowDown" && !isOpen && inputText.trim()) scheduleFetch(inputText, 0);
+      else if (isOpen && items.length > 0) {
+        activeIndex =
+          event.key === "ArrowDown"
+            ? activeIndex < items.length - 1
+              ? activeIndex + 1
+              : 0
+            : activeIndex > 0
+              ? activeIndex - 1
+              : items.length - 1;
       }
-      if (items.length > 0) {
-        activeIndex = activeIndex < items.length - 1 ? activeIndex + 1 : 0;
+    } else if (event.key === "Enter" && isOpen && !loading && activeIndex >= 0) {
+      const picked = items[activeIndex];
+      if (picked !== undefined) {
+        event.preventDefault();
+        selectItem(picked);
       }
-      return;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      if (isOpen && items.length > 0) {
-        activeIndex = activeIndex > 0 ? activeIndex - 1 : items.length - 1;
-      }
-      return;
-    }
-    if (event.key === "Enter") {
-      if (isOpen && !loading && activeIndex >= 0) {
-        const picked = items[activeIndex];
-        if (picked !== undefined) {
-          event.preventDefault();
-          selectItem(picked);
-        }
-      }
-      return;
-    }
-    if (event.key === "Escape" && isOpen) {
+    } else if (event.key === "Escape" && isOpen) {
       event.preventDefault();
       closeDropdown();
     }
@@ -253,26 +169,45 @@
       {placeholder}
       {disabled}
       value={inputText}
-      oninput={handleInput}
-      oncompositionstart={() => {
-        composing = true;
+      oninput={(e) => {
+        inputText = e.currentTarget.value;
+        if (!composing && !(e instanceof InputEvent && e.isComposing)) scheduleFetch(inputText);
       }}
-      oncompositionend={handleCompositionEnd}
-      onfocus={handleFocus}
-      onblur={handleBlur}
+      oncompositionstart={() => (composing = true)}
+      oncompositionend={(e) => {
+        composing = false;
+        inputText = e.currentTarget.value;
+        scheduleFetch(inputText);
+      }}
+      onfocus={() => {
+        if (!disabled && inputText.trim()) scheduleFetch(inputText, 0);
+      }}
+      onblur={() => {
+        composing = false;
+        cancelPending();
+        closeDropdown(true);
+        if (inputText !== value) inputText = value;
+      }}
       onkeydown={handleKeydown}
       class={cn(
         "h-8 w-full min-w-0 rounded-md border border-input bg-card px-2.5 text-base text-foreground outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground md:text-sm md:placeholder:text-sm",
-        showClearButton ? "pr-8" : "",
+        showClearButton && "pr-8",
       )}
     />
     {#if showClearButton}
       <button
         type="button"
-        aria-label={formatMessage(t.search.filters.chipRemove, { label })}
-        onpointerdown={(event) => event.preventDefault()}
-        onclick={handleClear}
-        class="absolute right-1 inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+        aria-label={i18n.fmt(f.chipRemove, { label })}
+        onpointerdown={(e) => e.preventDefault()}
+        onclick={() => {
+          composing = false;
+          cancelPending();
+          inputText = "";
+          items = [];
+          closeDropdown(true);
+          onClear();
+        }}
+        class="absolute right-1 inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
       >
         <X class="size-3.5" aria-hidden="true" />
       </button>
@@ -289,12 +224,10 @@
           class="flex items-center gap-2 px-2.5 py-2 text-xs text-muted-foreground"
         >
           <LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" />
-          <span>{t.search.filters.loadingSuggestions}</span>
+          <span>{f.loadingSuggestions}</span>
         </div>
       {:else if items.length === 0}
-        <div role="status" class="px-2.5 py-2 text-xs text-muted-foreground">
-          {t.search.filters.noSuggestions}
-        </div>
+        <div role="status" class="px-2.5 py-2 text-xs text-muted-foreground">{f.noSuggestions}</div>
       {:else}
         <ul id={listboxId} role="listbox" aria-label={label}>
           {#each items as item, index (getItemKey(item))}
@@ -306,11 +239,9 @@
                 role="option"
                 aria-selected={index === activeIndex}
                 tabindex={-1}
-                onpointerdown={(event) => event.preventDefault()}
+                onpointerdown={(e) => e.preventDefault()}
                 onclick={() => selectItem(item)}
-                onpointerenter={() => {
-                  activeIndex = index;
-                }}
+                onpointerenter={() => (activeIndex = index)}
                 class={cn(
                   "flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors",
                   index === activeIndex

@@ -11,30 +11,23 @@
   import Tag from "@lucide/svelte/icons/tag";
   import User from "@lucide/svelte/icons/user";
   import X from "@lucide/svelte/icons/x";
+  import type { Component } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
+  import { localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
   import type {
     CollectionAutocompleteResponse,
-    CollectionSearchHit,
     SpeakerAutocompleteResponse,
-    SpeakerSummary,
   } from "@/generated/types";
   import {
-    isPoolCollectionKind,
+    formatSpeakerCountMeta,
+    mapCollectionHit,
     matchQuickJumpPools,
     matchQuickJumpTags,
     MAX_AUTOCOMPLETE_QUERY_CHARS,
   } from "@/lib/dialogue-filter.ts";
-  import {
-    buildDialogueActivityUrl,
-    buildDialogueChapterUrl,
-    buildDialogueCollectionUrl,
-    buildDialogueSeriesUrl,
-    buildDialogueTagUrl,
-    getCollectionKindLabel,
-    getPoolLabel,
-  } from "@/lib/dialogue-url.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { buildDialogueCollectionUrl, buildDialogueTagUrl } from "@/lib/dialogue-url.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import {
     buildHelperUrl,
     buildTextSearchUrl,
@@ -54,39 +47,30 @@
     class?: string;
   }
 
-  type JumpOption =
-    | {
-        readonly id: string;
-        readonly group: "collection";
-        readonly label: string;
-        readonly labelIsData: boolean;
-        readonly metaPrefix: string | null;
-        readonly metaDataTitle: string | null;
-        readonly metaCode: string | null;
-        readonly href: string;
-        readonly matchKind: CollectionSearchHit["match_kind"];
-      }
-    | {
-        readonly id: string;
-        readonly group: "tag";
-        readonly label: string;
-        readonly tagCode: string;
-        readonly href: string;
-      }
-    | {
-        readonly id: string;
-        readonly group: "pool";
-        readonly label: string;
-        readonly poolId: string;
-        readonly href: string;
-      }
-    | {
-        readonly id: string;
-        readonly group: "speaker";
-        readonly label: string;
-        readonly meta: string;
-        readonly href: string;
-      };
+  type GroupKey = "collection" | "tag" | "pool" | "speaker";
+  type IconComp = Component<{ class?: string; "aria-hidden"?: "true" | boolean }>;
+
+  interface JumpOption {
+    readonly id: string;
+    readonly group: GroupKey;
+    readonly icon: IconComp;
+    readonly mutedIcon?: boolean;
+    readonly label: string;
+    readonly labelIsData?: boolean;
+    readonly metaPrefix?: string | null;
+    readonly metaDataTitle?: string | null;
+    readonly metaCode?: string | null;
+    readonly showArrow?: boolean;
+    readonly href: string;
+  }
+
+  const COLLECTION_ICONS: Readonly<Record<string, IconComp>> = {
+    chapter: BookOpen,
+    series: Layers,
+    activity: Calendar,
+  };
+  const GROUP_KEYS: readonly GroupKey[] = ["collection", "tag", "pool", "speaker"];
+  const LISTBOX_ID = "dialogue-quick-jump-listbox";
 
   let {
     channel,
@@ -98,31 +82,12 @@
     class: className,
   }: Props = $props();
 
-  let query = $derived.by(() => {
-    void channel;
-    void locale;
-    return "";
-  });
-  let open = $derived.by(() => {
-    void channel;
-    void locale;
-    return false;
-  });
-  let loading = $derived.by(() => {
-    void channel;
-    void locale;
-    return false;
-  });
-  let options = $derived.by<readonly JumpOption[]>(() => {
-    void channel;
-    void locale;
-    return [];
-  });
-  let activeIndex = $derived.by(() => {
-    void channel;
-    void locale;
-    return -1;
-  });
+  const scopeKey = $derived(`${channel}:${locale}`);
+  let query = $derived.by(() => (void scopeKey, ""));
+  let open = $derived.by(() => (void scopeKey, false));
+  let loading = $derived.by(() => (void scopeKey, false));
+  let options = $derived.by<readonly JumpOption[]>(() => (void scopeKey, []));
+  let activeIndex = $derived.by(() => (void scopeKey, -1));
   let focused = $state(false);
   let inputEl = $state<HTMLInputElement | null>(null);
 
@@ -130,72 +95,57 @@
   let activeController: AbortController | null = null;
   let composing = false;
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const dataLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
-  const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
-  const listboxId = "dialogue-quick-jump-listbox";
+  const dataLang = $derived(localeToHtmlLang(locale));
   const activeOptionId = $derived(
     open && activeIndex >= 0 && activeIndex < options.length
       ? `dialogue-quick-jump-opt-${activeIndex}`
       : undefined,
   );
-  const collectionOptions = $derived(
-    options.filter(
-      (opt): opt is Extract<JumpOption, { readonly group: "collection" }> =>
-        opt.group === "collection",
-    ),
-  );
-  const tagOptions = $derived(
-    options.filter(
-      (opt): opt is Extract<JumpOption, { readonly group: "tag" }> => opt.group === "tag",
-    ),
-  );
-  const poolOptions = $derived(
-    options.filter(
-      (opt): opt is Extract<JumpOption, { readonly group: "pool" }> => opt.group === "pool",
-    ),
-  );
-  const speakerOptions = $derived(
-    options.filter(
-      (opt): opt is Extract<JumpOption, { readonly group: "speaker" }> => opt.group === "speaker",
-    ),
-  );
   const showSlashHint = $derived(enableSlashShortcut && query.length === 0 && !focused);
+  const visibleGroups = $derived.by(() => {
+    const dt = i18n.t.dialogue;
+    const headings: Readonly<Record<GroupKey, string>> = {
+      collection: dt.omniboxCollectionsGroup,
+      tag: dt.omniboxTagsGroup,
+      pool: dt.omniboxPoolsGroup,
+      speaker: dt.omniboxSpeakersGroup,
+    };
+    return GROUP_KEYS.map((key) => ({
+      key,
+      heading: headings[key],
+      items: options.map((opt, idx) => ({ opt, idx })).filter((e) => e.opt.group === key),
+    })).filter((g) => g.items.length > 0);
+  });
 
   function cancelPending(): void {
     if (pendingTimer !== null) {
       clearTimeout(pendingTimer);
       pendingTimer = null;
     }
-    if (activeController !== null) {
-      activeController.abort();
-      activeController = null;
-    }
+    activeController?.abort();
+    activeController = null;
   }
 
-  const cleanupAttachment: Attachment = () => {
-    void channel;
-    void locale;
-    return () => {
+  function closeMenu(): void {
+    cancelPending();
+    open = false;
+    loading = false;
+    activeIndex = -1;
+  }
+
+  const cleanupAttachment: Attachment = () => (
+    void scopeKey,
+    () => {
       cancelPending();
       composing = false;
-    };
-  };
+    }
+  );
 
-  function isEditableTarget(target: EventTarget | null): boolean {
-    if (!(target instanceof HTMLElement)) {
-      return false;
-    }
-    if (
-      target.isContentEditable ||
-      target.closest("[contenteditable=''], [contenteditable='true']") !== null
-    ) {
-      return true;
-    }
-    const tag = target.tagName;
-    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-  }
+  const isEditableTarget = (target: EventTarget | null): boolean =>
+    target instanceof HTMLElement &&
+    (target.isContentEditable ||
+      target.closest("[contenteditable=''], [contenteditable='true']") !== null ||
+      /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
 
   function handleWindowKeydown(event: KeyboardEvent): void {
     if (
@@ -204,20 +154,12 @@
       event.ctrlKey ||
       event.metaKey ||
       event.altKey ||
-      event.isComposing
-    ) {
-      return;
-    }
-    if (
+      event.isComposing ||
+      inputEl === null ||
       isEditableTarget(event.target) ||
-      isEditableTarget(typeof document !== "undefined" ? document.activeElement : null)
+      isEditableTarget(typeof document !== "undefined" ? document.activeElement : null) ||
+      (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null)
     ) {
-      return;
-    }
-    if (typeof document !== "undefined" && document.querySelector("dialog[open]") !== null) {
-      return;
-    }
-    if (inputEl === null) {
       return;
     }
     event.preventDefault();
@@ -225,185 +167,45 @@
     inputEl.select();
   }
 
-  function mapCollectionHit(hit: CollectionSearchHit, idx: number): JumpOption | null {
-    if (hit.match_kind === "chapter" && hit.chapter_id !== null && hit.chapter_id !== undefined) {
-      const label = [hit.num, hit.title].filter((part) => part && part.trim().length > 0).join(" ");
-      const hasDataLabel = label.length > 0;
-      return {
-        id: `ch-${hit.chapter_id}-${idx}`,
-        group: "collection",
-        label: hasDataLabel
-          ? label
-          : formatMessage(t.dialogue.browse.untitledChapter, { id: hit.chapter_id }),
-        labelIsData: hasDataLabel,
-        metaPrefix: hit.quest_family
-          ? `${t.search.filters.matchKinds.chapter} · ${hit.quest_family}`
-          : t.search.filters.matchKinds.chapter,
-        metaDataTitle: null,
-        metaCode: null,
-        href: buildDialogueChapterUrl(hit.chapter_id, locale, channel),
-        matchKind: "chapter",
-      };
-    }
-    if (hit.match_kind === "series" && hit.series_id !== null && hit.series_id !== undefined) {
-      const rawTitle = hit.title?.trim() ?? "";
-      const hasDataLabel = rawTitle.length > 0;
-      return {
-        id: `series-${hit.series_id}-${idx}`,
-        group: "collection",
-        label: hasDataLabel
-          ? rawTitle
-          : formatMessage(t.dialogue.browse.untitledSeries, { id: hit.series_id }),
-        labelIsData: hasDataLabel,
-        metaPrefix: hit.quest_family
-          ? `${t.search.filters.matchKinds.series} · ${hit.quest_family}`
-          : t.search.filters.matchKinds.series,
-        metaDataTitle: null,
-        metaCode: `series:${hit.series_id}`,
-        href: buildDialogueSeriesUrl(hit.series_id, locale, channel),
-        matchKind: "series",
-      };
-    }
-    if (
-      hit.match_kind === "activity" &&
-      hit.activity_id !== null &&
-      hit.activity_id !== undefined
-    ) {
-      const rawTitle = hit.title?.trim() ?? "";
-      const hasDataLabel = rawTitle.length > 0;
-      return {
-        id: `act-${hit.activity_id}-${idx}`,
-        group: "collection",
-        label: hasDataLabel
-          ? rawTitle
-          : formatMessage(t.dialogue.browse.untitledActivity, { id: hit.activity_id }),
-        labelIsData: hasDataLabel,
-        metaPrefix: t.search.filters.matchKinds.activity,
-        metaDataTitle: null,
-        metaCode: null,
-        href: buildDialogueActivityUrl(hit.activity_id, locale, channel),
-        matchKind: "activity",
-      };
-    }
-    const targetId = hit.collection_id ?? hit.direct_collection_id ?? null;
-    if (targetId === null) {
-      return null;
-    }
-    if (isPoolCollectionKind(hit.collection_kind)) {
-      return {
-        id: `pool-${targetId}`,
-        group: "pool",
-        label: getPoolLabel(targetId, t),
-        poolId: targetId,
-        href: buildDialogueCollectionUrl(targetId, { channel, locale }),
-      };
-    }
-    const rawTitle = hit.title?.trim() ?? "";
-    const hasDataLabel = rawTitle.length > 0;
-    const label = hasDataLabel
-      ? rawTitle
-      : formatMessage(t.dialogue.browse.untitledCollection, { id: targetId });
-    let metaPrefix: string | null = null;
-    if (hit.quest_family) {
-      metaPrefix = hit.quest_family;
-    } else if (hit.collection_kind && !isPoolCollectionKind(hit.collection_kind)) {
-      metaPrefix = getCollectionKindLabel(hit.collection_kind, t);
-    }
-    const metaDataTitle =
-      hit.parent_title && hit.parent_title.trim().length > 0 ? hit.parent_title.trim() : null;
-    return {
-      id: `coll-${targetId}-${idx}`,
-      group: "collection",
-      label,
-      labelIsData: hasDataLabel,
-      metaPrefix,
-      metaDataTitle,
-      metaCode: metaPrefix === null && metaDataTitle === null ? targetId : null,
-      href: buildDialogueCollectionUrl(targetId, { channel, locale }),
-      matchKind: "collection",
-    };
-  }
+  const makePoolOption = (id: string, label: string, href: string): JumpOption => ({
+    id: `pool-${id}`,
+    group: "pool",
+    icon: Globe,
+    label,
+    metaCode: id,
+    href,
+  });
 
-  function formatSpeakerCountMeta(speaker: SpeakerSummary): string {
-    const primary = speaker.line_count ?? 0;
-    const override = speaker.override_line_count ?? 0;
-    const title = speaker.title_line_count ?? 0;
-    if (override === 0 && title === 0) {
-      return formatMessage(t.search.filters.speakerLines, {
-        count: numberFormatter.format(primary),
-      });
-    }
-    const parts: string[] = [];
-    if (primary > 0) {
-      parts.push(
-        formatMessage(t.search.filters.speakerSignalPrimary, {
-          count: numberFormatter.format(primary),
-        }),
-      );
-    }
-    if (override > 0) {
-      parts.push(
-        formatMessage(t.search.filters.speakerSignalOverride, {
-          count: numberFormatter.format(override),
-        }),
-      );
-    }
-    if (title > 0) {
-      parts.push(
-        formatMessage(t.search.filters.speakerSignalTitle, {
-          count: numberFormatter.format(title),
-        }),
-      );
-    }
-    return parts.length > 0
-      ? parts.join(" · ")
-      : formatMessage(t.search.filters.speakerLines, { count: "0" });
-  }
-
-  function mapSpeakerHit(speaker: SpeakerSummary, idx: number): JumpOption {
-    return {
-      id: `sp-${speaker.name}-${idx}`,
-      group: "speaker",
-      label: speaker.name,
-      meta: formatSpeakerCountMeta(speaker),
-      href: buildTextSearchUrl(
-        createDefaultSearchState({
-          channel,
-          locale,
-          speaker_name: speaker.name,
-        }),
-      ),
-    };
-  }
-
-  function buildLocalTagOptions(cleaned: string): JumpOption[] {
-    return matchQuickJumpTags(cleaned, t, questTags).map((match) => ({
-      id: `tag-${match.tag}`,
+  const buildLocalOptions = (cleaned: string, excludedPools: ReadonlySet<string>) => ({
+    tags: matchQuickJumpTags(cleaned, i18n.t, questTags).map((m): JumpOption => ({
+      id: `tag-${m.tag}`,
       group: "tag",
-      label: match.label,
-      tagCode: match.tag,
-      href: buildDialogueTagUrl(match.tag, locale, channel),
-    }));
-  }
+      icon: Tag,
+      label: m.label,
+      metaCode: m.tag,
+      href: buildDialogueTagUrl(m.tag, locale, channel),
+    })),
+    pools: matchQuickJumpPools(cleaned, i18n.t, excludedPools).map((m) =>
+      makePoolOption(
+        m.collectionId,
+        m.label,
+        buildDialogueCollectionUrl(m.collectionId, { channel, locale }),
+      ),
+    ),
+  });
 
-  function buildLocalPoolOptions(cleaned: string, excludedIds: ReadonlySet<string>): JumpOption[] {
-    return matchQuickJumpPools(cleaned, t, excludedIds).map((match) => ({
-      id: `pool-${match.collectionId}`,
-      group: "pool",
-      label: match.label,
-      poolId: match.collectionId,
-      href: buildDialogueCollectionUrl(match.collectionId, { channel, locale }),
-    }));
-  }
+  const applyOptions = (next: readonly JumpOption[]): void => {
+    options = next;
+    activeIndex = next.length > 0 ? 0 : -1;
+    loading = false;
+  };
 
   function scheduleFetch(raw: string, delayMs = 180): void {
     cancelPending();
     const cleaned = raw.trim().slice(0, MAX_AUTOCOMPLETE_QUERY_CHARS);
     if (cleaned.length === 0) {
-      open = false;
-      loading = false;
+      closeMenu();
       options = [];
-      activeIndex = -1;
       return;
     }
     open = true;
@@ -413,156 +215,92 @@
       pendingTimer = null;
       const controller = new AbortController();
       activeController = controller;
-      const collUrl = buildHelperUrl(
-        "/_internal/autocomplete/collections",
-        { q: cleaned, channel, locale, limit: 8 },
-        shortSha,
-      );
-      const spUrl = buildHelperUrl(
-        "/_internal/autocomplete/speakers",
-        { q: cleaned, channel, locale, limit: 5 },
-        shortSha,
-      );
+      const fetchJson = <T>(path: string, limit: number): Promise<T> =>
+        fetch(buildHelperUrl(path, { q: cleaned, channel, locale, limit }, shortSha), {
+          signal: controller.signal,
+        }).then((r) => (r.ok ? (r.json() as Promise<T>) : ({ items: [] } as T)));
+
       void Promise.all([
-        fetch(collUrl, { signal: controller.signal }).then((r) =>
-          r.ok ? (r.json() as Promise<CollectionAutocompleteResponse>) : { items: [] },
-        ),
-        fetch(spUrl, { signal: controller.signal }).then((r) =>
-          r.ok ? (r.json() as Promise<SpeakerAutocompleteResponse>) : { items: [] },
-        ),
+        fetchJson<CollectionAutocompleteResponse>("/_internal/autocomplete/collections", 8),
+        fetchJson<SpeakerAutocompleteResponse>("/_internal/autocomplete/speakers", 5),
       ])
         .then(([collData, spData]) => {
-          if (controller.signal.aborted) {
-            return;
-          }
+          if (controller.signal.aborted) return;
           const collections: JumpOption[] = [];
           const pools: JumpOption[] = [];
           const seenPoolIds: string[] = [];
-          for (let i = 0; i < collData.items.length; i += 1) {
-            const opt = mapCollectionHit(collData.items[i]!, i);
-            if (opt === null) {
-              continue;
-            }
-            if (opt.group === "pool") {
-              if (!seenPoolIds.includes(opt.poolId)) {
-                seenPoolIds.push(opt.poolId);
-                pools.push(opt);
+          collData.items.forEach((hit, i) => {
+            const mapped = mapCollectionHit(hit, i18n.t, { channel, locale });
+            if (mapped === null) return;
+            if (mapped.kind === "pool") {
+              if (!seenPoolIds.includes(mapped.targetId)) {
+                seenPoolIds.push(mapped.targetId);
+                pools.push(makePoolOption(mapped.targetId, mapped.label, mapped.href));
               }
             } else {
-              collections.push(opt);
+              collections.push({
+                id: `${mapped.kind}-${mapped.targetId}-${i}`,
+                group: "collection",
+                icon: COLLECTION_ICONS[mapped.kind] ?? MessagesSquare,
+                label: mapped.label,
+                labelIsData: mapped.labelIsData,
+                metaPrefix: mapped.metaPrefix,
+                metaDataTitle: mapped.metaDataTitle,
+                metaCode: mapped.metaCode,
+                href: mapped.href,
+              });
             }
-          }
-          const tags = buildLocalTagOptions(cleaned);
-          const localPools = buildLocalPoolOptions(cleaned, new Set(seenPoolIds));
-          const speakers: JumpOption[] = [];
-          for (let i = 0; i < spData.items.length; i += 1) {
-            speakers.push(mapSpeakerHit(spData.items[i]!, i));
-          }
-          const mapped: JumpOption[] = [
-            ...collections,
-            ...tags,
-            ...pools,
-            ...localPools,
-            ...speakers,
-          ];
-          options = mapped;
-          activeIndex = mapped.length > 0 ? 0 : -1;
-          loading = false;
+          });
+          const local = buildLocalOptions(cleaned, new Set(seenPoolIds));
+          const speakers: JumpOption[] = spData.items.map((sp, i) => ({
+            id: `sp-${sp.name}-${i}`,
+            group: "speaker",
+            icon: User,
+            mutedIcon: true,
+            label: sp.name,
+            labelIsData: true,
+            metaCode: formatSpeakerCountMeta(sp, i18n.t, i18n.num, true),
+            showArrow: true,
+            href: buildTextSearchUrl(
+              createDefaultSearchState({ channel, locale, speaker_name: sp.name }),
+            ),
+          }));
+          applyOptions([...collections, ...local.tags, ...pools, ...local.pools, ...speakers]);
         })
         .catch(() => {
-          if (controller.signal.aborted) {
-            return;
-          }
-          const fallback = [
-            ...buildLocalTagOptions(cleaned),
-            ...buildLocalPoolOptions(cleaned, new Set()),
-          ];
-          options = fallback;
-          activeIndex = fallback.length > 0 ? 0 : -1;
-          loading = false;
+          if (controller.signal.aborted) return;
+          const local = buildLocalOptions(cleaned, new Set());
+          applyOptions([...local.tags, ...local.pools]);
         });
     }, delayMs);
   }
 
   function navigateToOption(opt: JumpOption): void {
-    cancelPending();
-    open = false;
-    activeIndex = -1;
+    closeMenu();
     router.get(opt.href);
   }
 
-  function handleInput(event: Event): void {
-    const target = event.currentTarget;
-    if (!(target instanceof HTMLInputElement)) {
-      return;
-    }
-    query = target.value;
-    if (composing || (event instanceof InputEvent && event.isComposing)) {
-      return;
-    }
-    scheduleFetch(query);
-  }
-
-  function handleCompositionEnd(event: CompositionEvent): void {
-    composing = false;
-    const target = event.currentTarget;
-    if (target instanceof HTMLInputElement) {
-      query = target.value;
-      scheduleFetch(query);
-    }
-  }
-
   function handleKeydown(event: KeyboardEvent): void {
-    if (composing || event.isComposing || event.keyCode === 229 || event.key === "Process") {
-      return;
-    }
+    if (composing || event.isComposing || event.keyCode === 229 || event.key === "Process") return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      if (!open && query.trim().length > 0) {
-        scheduleFetch(query, 0);
-        return;
-      }
-      if (options.length > 0) {
-        activeIndex = activeIndex < options.length - 1 ? activeIndex + 1 : 0;
-      }
-      return;
-    }
-    if (event.key === "ArrowUp") {
+      if (!open && query.trim().length > 0) scheduleFetch(query, 0);
+      else if (options.length > 0) activeIndex = (activeIndex + 1) % options.length;
+    } else if (event.key === "ArrowUp") {
       event.preventDefault();
       if (open && options.length > 0) {
         activeIndex = activeIndex > 0 ? activeIndex - 1 : options.length - 1;
       }
-      return;
-    }
-    if (event.key === "Enter" && open && !loading && activeIndex >= 0) {
+    } else if (event.key === "Enter" && open && !loading && activeIndex >= 0) {
       const picked = options[activeIndex];
       if (picked !== undefined) {
         event.preventDefault();
         navigateToOption(picked);
       }
-      return;
-    }
-    if (event.key === "Escape" && open) {
+    } else if (event.key === "Escape" && open) {
       event.preventDefault();
-      cancelPending();
-      open = false;
-      loading = false;
-      activeIndex = -1;
+      closeMenu();
     }
-  }
-
-  function handleClear(): void {
-    cancelPending();
-    query = "";
-    options = [];
-    open = false;
-    loading = false;
-    activeIndex = -1;
-    inputEl?.focus();
-  }
-
-  function globalIndexOf(optId: string): number {
-    return options.findIndex((o) => o.id === optId);
   }
 </script>
 
@@ -582,35 +320,41 @@
       type="text"
       role="combobox"
       maxlength={MAX_AUTOCOMPLETE_QUERY_CHARS}
-      aria-label={t.dialogue.omniboxLabel}
+      aria-label={i18n.t.dialogue.omniboxLabel}
       aria-expanded={open}
-      aria-controls={open && !loading && options.length > 0 ? listboxId : undefined}
+      aria-controls={open && !loading && options.length > 0 ? LISTBOX_ID : undefined}
       aria-activedescendant={activeOptionId}
       aria-autocomplete="list"
       autocomplete="off"
       autocorrect="off"
       autocapitalize="none"
       spellcheck={false}
-      placeholder={compact ? t.dialogue.omniboxShortPlaceholder : t.dialogue.omniboxPlaceholder}
+      placeholder={compact
+        ? i18n.t.dialogue.omniboxShortPlaceholder
+        : i18n.t.dialogue.omniboxPlaceholder}
       value={query}
-      oninput={handleInput}
+      oninput={(event) => {
+        query = event.currentTarget.value;
+        if (!composing && !(event instanceof InputEvent && event.isComposing)) {
+          scheduleFetch(query);
+        }
+      }}
       oncompositionstart={() => {
         composing = true;
       }}
-      oncompositionend={handleCompositionEnd}
+      oncompositionend={(event) => {
+        composing = false;
+        query = event.currentTarget.value;
+        scheduleFetch(query);
+      }}
       onfocus={() => {
         focused = true;
-        if (query.trim().length > 0) {
-          scheduleFetch(query, 0);
-        }
+        if (query.trim().length > 0) scheduleFetch(query, 0);
       }}
       onblur={() => {
         focused = false;
         composing = false;
-        cancelPending();
-        open = false;
-        loading = false;
-        activeIndex = -1;
+        closeMenu();
       }}
       onkeydown={handleKeydown}
       class={cn(
@@ -628,12 +372,17 @@
     {#if query.length > 0}
       <button
         type="button"
-        aria-label={t.dialogue.omniboxClear}
-        title={t.dialogue.omniboxClear}
-        onpointerdown={(event) => event.preventDefault()}
-        onclick={handleClear}
+        aria-label={i18n.t.dialogue.omniboxClear}
+        title={i18n.t.dialogue.omniboxClear}
+        onpointerdown={(e) => e.preventDefault()}
+        onclick={() => {
+          closeMenu();
+          query = "";
+          options = [];
+          inputEl?.focus();
+        }}
         class={cn(
-          "absolute inline-flex items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+          "absolute inline-flex items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
           compact ? "right-1.5 size-5" : "right-2 size-6",
         )}
       >
@@ -659,27 +408,32 @@
           class="flex items-center gap-2 px-3 py-2.5 text-xs text-muted-foreground"
         >
           <LoaderCircle class="size-3.5 animate-spin" aria-hidden="true" />
-          <span>{t.search.filters.loadingSuggestions}</span>
+          <span>{i18n.t.search.filters.loadingSuggestions}</span>
         </div>
       {:else if options.length === 0}
         <div role="status" class="px-3 py-2.5 text-xs text-muted-foreground">
-          {t.search.filters.noSuggestions}
+          {i18n.t.search.filters.noSuggestions}
         </div>
       {:else}
-        <div id={listboxId} role="listbox" aria-label={t.dialogue.omniboxLabel}>
-          {#if collectionOptions.length > 0}
-            <div class="px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground">
-              {t.dialogue.omniboxCollectionsGroup}
+        <div id={LISTBOX_ID} role="listbox" aria-label={i18n.t.dialogue.omniboxLabel}>
+          {#each visibleGroups as group, groupIdx (group.key)}
+            <div
+              class={cn(
+                "px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
+                groupIdx > 0 && "mt-1 border-t border-border-subtle pt-2",
+              )}
+            >
+              {group.heading}
             </div>
-            {#each collectionOptions as opt (opt.id)}
-              {const idx = $derived(globalIndexOf(opt.id))}
+            {#each group.items as { opt, idx } (opt.id)}
+              {const Icon = $derived(opt.icon)}
               <button
                 type="button"
                 id={`dialogue-quick-jump-opt-${idx}`}
                 role="option"
                 aria-selected={idx === activeIndex}
                 tabindex={-1}
-                onpointerdown={(event) => event.preventDefault()}
+                onpointerdown={(e) => e.preventDefault()}
                 onclick={() => navigateToOption(opt)}
                 onpointerenter={() => {
                   activeIndex = idx;
@@ -692,15 +446,13 @@
                 )}
               >
                 <span class="flex min-w-0 items-center gap-2">
-                  {#if opt.matchKind === "chapter"}
-                    <BookOpen class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  {:else if opt.matchKind === "series"}
-                    <Layers class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  {:else if opt.matchKind === "activity"}
-                    <Calendar class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  {:else}
-                    <MessagesSquare class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  {/if}
+                  <Icon
+                    class={cn(
+                      "size-3.5 shrink-0",
+                      opt.mutedIcon ? "text-muted-foreground" : "text-primary",
+                    )}
+                    aria-hidden="true"
+                  />
                   <span
                     lang={opt.labelIsData ? dataLang : undefined}
                     class="min-w-0 truncate font-medium"
@@ -709,157 +461,26 @@
                   </span>
                 </span>
                 <span
-                  class="flex max-w-[45%] shrink-0 items-center gap-1 truncate text-[11px] text-muted-foreground"
+                  class="inline-flex max-w-[45%] shrink-0 items-center gap-1 truncate text-[11px] text-muted-foreground"
                 >
-                  {#if opt.metaPrefix !== null}
-                    <span class="shrink-0">{opt.metaPrefix}</span>
-                  {/if}
-                  {#if opt.metaPrefix !== null && opt.metaDataTitle !== null}
-                    <span aria-hidden="true">·</span>
-                  {/if}
-                  {#if opt.metaDataTitle !== null}
+                  {#if opt.metaPrefix}<span class="shrink-0">{opt.metaPrefix}</span>{/if}
+                  {#if opt.metaPrefix && opt.metaDataTitle}<span aria-hidden="true">·</span>{/if}
+                  {#if opt.metaDataTitle}
                     <span lang={dataLang} class="min-w-0 truncate">{opt.metaDataTitle}</span>
                   {/if}
-                  {#if opt.metaCode !== null}
-                    <span lang="en" class="truncate font-mono">{opt.metaCode}</span>
+                  {#if opt.metaCode}
+                    <span lang={opt.showArrow ? undefined : "en"} class="truncate font-mono">
+                      {opt.metaCode}
+                    </span>
                   {/if}
+                  {#if opt.showArrow}<ArrowUpRight
+                      class="size-3 shrink-0"
+                      aria-hidden="true"
+                    />{/if}
                 </span>
               </button>
             {/each}
-          {/if}
-
-          {#if tagOptions.length > 0}
-            <div
-              class={cn(
-                "px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
-                collectionOptions.length > 0 ? "mt-1 border-t border-border-subtle pt-2" : "",
-              )}
-            >
-              {t.dialogue.omniboxTagsGroup}
-            </div>
-            {#each tagOptions as opt (opt.id)}
-              {const idx = $derived(globalIndexOf(opt.id))}
-              <button
-                type="button"
-                id={`dialogue-quick-jump-opt-${idx}`}
-                role="option"
-                aria-selected={idx === activeIndex}
-                tabindex={-1}
-                onpointerdown={(event) => event.preventDefault()}
-                onclick={() => navigateToOption(opt)}
-                onpointerenter={() => {
-                  activeIndex = idx;
-                }}
-                class={cn(
-                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                  idx === activeIndex
-                    ? "bg-accent text-accent-foreground"
-                    : "text-popover-foreground hover:bg-muted",
-                )}
-              >
-                <span class="flex min-w-0 items-center gap-2">
-                  <Tag class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  <span class="min-w-0 truncate font-medium">{opt.label}</span>
-                </span>
-                <span
-                  lang="en"
-                  class="max-w-[45%] shrink-0 truncate font-mono text-[11px] text-muted-foreground"
-                >
-                  {opt.tagCode}
-                </span>
-              </button>
-            {/each}
-          {/if}
-
-          {#if poolOptions.length > 0}
-            <div
-              class={cn(
-                "px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
-                collectionOptions.length > 0 || tagOptions.length > 0
-                  ? "mt-1 border-t border-border-subtle pt-2"
-                  : "",
-              )}
-            >
-              {t.dialogue.omniboxPoolsGroup}
-            </div>
-            {#each poolOptions as opt (opt.id)}
-              {const idx = $derived(globalIndexOf(opt.id))}
-              <button
-                type="button"
-                id={`dialogue-quick-jump-opt-${idx}`}
-                role="option"
-                aria-selected={idx === activeIndex}
-                tabindex={-1}
-                onpointerdown={(event) => event.preventDefault()}
-                onclick={() => navigateToOption(opt)}
-                onpointerenter={() => {
-                  activeIndex = idx;
-                }}
-                class={cn(
-                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                  idx === activeIndex
-                    ? "bg-accent text-accent-foreground"
-                    : "text-popover-foreground hover:bg-muted",
-                )}
-              >
-                <span class="flex min-w-0 items-center gap-2">
-                  <Globe class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                  <span class="min-w-0 truncate font-medium">{opt.label}</span>
-                </span>
-                <span
-                  lang="en"
-                  class="shrink-0 truncate font-mono text-[11px] text-muted-foreground"
-                >
-                  {opt.poolId}
-                </span>
-              </button>
-            {/each}
-          {/if}
-
-          {#if speakerOptions.length > 0}
-            <div
-              class={cn(
-                "px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
-                collectionOptions.length > 0 || tagOptions.length > 0 || poolOptions.length > 0
-                  ? "mt-1 border-t border-border-subtle pt-2"
-                  : "",
-              )}
-            >
-              {t.dialogue.omniboxSpeakersGroup}
-            </div>
-            {#each speakerOptions as opt (opt.id)}
-              {const idx = $derived(globalIndexOf(opt.id))}
-              <button
-                type="button"
-                id={`dialogue-quick-jump-opt-${idx}`}
-                role="option"
-                aria-selected={idx === activeIndex}
-                tabindex={-1}
-                onpointerdown={(event) => event.preventDefault()}
-                onclick={() => navigateToOption(opt)}
-                onpointerenter={() => {
-                  activeIndex = idx;
-                }}
-                class={cn(
-                  "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors",
-                  idx === activeIndex
-                    ? "bg-accent text-accent-foreground"
-                    : "text-popover-foreground hover:bg-muted",
-                )}
-              >
-                <span class="flex min-w-0 items-center gap-2">
-                  <User class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-                  <span lang={dataLang} class="min-w-0 truncate font-medium">{opt.label}</span>
-                </span>
-                <span
-                  class="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-muted-foreground"
-                >
-                  <span>{opt.meta}</span>
-                  <ArrowUpRight class="size-3" aria-hidden="true" />
-                </span>
-              </button>
-            {/each}
-          {/if}
+          {/each}
         </div>
       {/if}
     </div>

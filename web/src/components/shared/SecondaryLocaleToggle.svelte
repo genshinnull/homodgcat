@@ -1,7 +1,7 @@
 <script lang="ts">
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
 
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -24,10 +24,6 @@
     disabled = false,
     class: className,
   }: Props = $props();
-
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const label = $derived(formatMessage(t.search.secondaryToggle, { locale: counterpartLocale }));
 </script>
 
 <button
@@ -36,7 +32,7 @@
   {disabled}
   {onclick}
   class={cn(
-    "inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-50",
+    "inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:pointer-events-none disabled:opacity-50",
     size === "sm" ? "h-7" : "h-8",
     active
       ? "border-primary bg-primary text-primary-foreground hover:bg-primary/90"
@@ -47,5 +43,5 @@
   {#if loading}
     <LoaderCircle class="size-3 shrink-0 animate-spin" aria-hidden="true" />
   {/if}
-  <span>{label}</span>
+  <span>{i18n.fmt(i18n.t.search.secondaryToggle, { locale: counterpartLocale })}</span>
 </button>

@@ -30,65 +30,44 @@
   let inFlightCount = $state(0);
   let hoverTimeout: ReturnType<typeof setTimeout> | undefined;
 
-  function clearHoverTimeout(): void {
+  const clearHoverTimeout = (): void => {
     if (hoverTimeout !== undefined) {
       clearTimeout(hoverTimeout);
       hoverTimeout = undefined;
     }
-  }
+  };
 
   $effect(() => {
     void href;
     void prefetch;
-    return () => {
-      clearHoverTimeout();
-    };
+    return clearHoverTimeout;
   });
+</script>
 
-  function triggerPrefetch(): void {
-    const targetHref = href;
-    router.prefetch(
-      targetHref,
-      {
-        method: "get",
-        replace,
-        preserveScroll,
-        preserveState,
-      },
-      { cacheFor: config.get("prefetch.cacheFor") },
-    );
-  }
-
-  function handleMouseEnter(
-    event: MouseEvent & { currentTarget: EventTarget & HTMLAnchorElement },
-  ): void {
+<a
+  {href}
+  data-loading={inFlightCount > 0 ? "" : undefined}
+  onmouseenter={(event) => {
     onmouseenter?.(event);
-    if (!prefetch) {
-      return;
-    }
+    if (!prefetch) return;
     clearHoverTimeout();
-    const delay = config.get("prefetch.hoverDelay");
     hoverTimeout = setTimeout(() => {
       hoverTimeout = undefined;
-      triggerPrefetch();
-    }, delay);
-  }
-
-  function handleMouseLeave(
-    event: MouseEvent & { currentTarget: EventTarget & HTMLAnchorElement },
-  ): void {
+      router.prefetch(
+        href,
+        { method: "get", replace, preserveScroll, preserveState },
+        { cacheFor: config.get("prefetch.cacheFor") },
+      );
+    }, config.get("prefetch.hoverDelay"));
+  }}
+  onmouseleave={(event) => {
     clearHoverTimeout();
     onmouseleave?.(event);
-  }
-
-  function handleClick(
-    event: MouseEvent & { currentTarget: EventTarget & HTMLAnchorElement },
-  ): void {
+  }}
+  onclick={(event) => {
     clearHoverTimeout();
     onclick?.(event);
-    if (!shouldInterceptLinkClick(event)) {
-      return;
-    }
+    if (!shouldInterceptLinkClick(event)) return;
     event.preventDefault();
     router.visit(href, {
       method: "get",
@@ -102,15 +81,7 @@
         inFlightCount = Math.max(0, inFlightCount - 1);
       },
     });
-  }
-</script>
-
-<a
-  {href}
-  data-loading={inFlightCount > 0 ? "" : undefined}
-  onmouseenter={handleMouseEnter}
-  onmouseleave={handleMouseLeave}
-  onclick={handleClick}
+  }}
   {...rest}
 >
   {@render children?.()}

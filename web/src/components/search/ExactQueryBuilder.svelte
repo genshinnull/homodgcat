@@ -1,11 +1,11 @@
 <script lang="ts">
-  import CircleX from "@lucide/svelte/icons/circle-x";
   import Info from "@lucide/svelte/icons/info";
   import Plus from "@lucide/svelte/icons/plus";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import Trash from "@lucide/svelte/icons/trash";
   import X from "@lucide/svelte/icons/x";
 
+  import { ErrorAlert, SegmentedToggle, StatusBadge } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import {
     countBuilderTerms,
@@ -15,7 +15,7 @@
     type ExactBuilderState,
     type ExactOuterOp,
   } from "@/lib/exact-query.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -42,115 +42,31 @@
   }: Props = $props();
 
   let composing = false;
-
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const innerJoinLabel = $derived(
-    builder.outerOp === "and" ? t.search.exact.joinOr : t.search.exact.joinAnd,
-  );
-  const addTermLabel = $derived(formatMessage(t.search.exact.addTerm, { op: innerJoinLabel }));
-  const addExcludeTermLabel = $derived(
-    formatMessage(t.search.exact.addTerm, { op: t.search.exact.notBadge }),
-  );
-  const termPlaceholder = $derived(formatMessage(t.search.exact.termPlaceholder, { locale }));
-  const excludePlaceholder = $derived(formatMessage(t.search.exact.excludePlaceholder, { locale }));
+  const e = $derived(i18n.t.search.exact);
+  const innerJoinLabel = $derived(builder.outerOp === "and" ? e.joinOr : e.joinAnd);
+  const termPlaceholder = $derived(i18n.fmt(e.termPlaceholder, { locale }));
+  const excludePlaceholder = $derived(i18n.fmt(e.excludePlaceholder, { locale }));
   const termCount = $derived(countBuilderTerms(builder));
-  const validationCode = $derived(
-    validateExactBuilder(builder, locale, caseSensitive, maxTerms, maxChars),
-  );
   const validationMessage = $derived.by(() => {
-    if (validationCode === null) {
-      return null;
-    }
-    if (validationCode === "too_many_terms") {
-      return formatMessage(t.search.exact.errors.too_many_terms, { max: maxTerms });
-    }
-    if (validationCode === "term_too_long") {
-      return formatMessage(t.search.exact.errors.term_too_long, { max: maxChars });
-    }
-    return t.search.exact.errors[validationCode];
+    const code = validateExactBuilder(builder, locale, caseSensitive, maxTerms, maxChars);
+    if (code === null) return null;
+    return code === "too_many_terms"
+      ? i18n.fmt(e.errors.too_many_terms, { max: maxTerms })
+      : code === "term_too_long"
+        ? i18n.fmt(e.errors.term_too_long, { max: maxChars })
+        : e.errors[code];
   });
+  const outerOptions = $derived([
+    { value: "and" as const, label: e.outerAnd },
+    { value: "or" as const, label: e.outerOr },
+  ]);
 
-  function setOuterOp(outerOp: ExactOuterOp): void {
-    if (builder.outerOp !== outerOp) {
-      onchange({ ...builder, outerOp });
-    }
-  }
-
-  function updateGroupTerm(groupId: string, termIndex: number, value: string): void {
-    onchange({
-      ...builder,
-      groups: builder.groups.map((group) =>
-        group.id === groupId
-          ? {
-              ...group,
-              terms: group.terms.map((existing, idx) => (idx === termIndex ? value : existing)),
-            }
-          : group,
-      ),
-    });
-  }
-
-  function addGroupTerm(groupId: string): void {
-    onchange({
-      ...builder,
-      groups: builder.groups.map((group) =>
-        group.id === groupId ? { ...group, terms: [...group.terms, ""] } : group,
-      ),
-    });
-  }
-
-  function removeGroupTerm(groupId: string, termIndex: number): void {
-    onchange({
-      ...builder,
-      groups: builder.groups.map((group) =>
-        group.id === groupId && group.terms.length > 1
-          ? {
-              ...group,
-              terms: group.terms.filter((_, idx) => idx !== termIndex),
-            }
-          : group,
-      ),
-    });
-  }
-
-  function addGroup(): void {
-    onchange({
-      ...builder,
-      groups: [...builder.groups, { id: createGroupId(), terms: [""] }],
-    });
-  }
-
-  function removeGroup(groupId: string): void {
-    if (builder.groups.length <= 1) {
-      return;
-    }
-    onchange({
-      ...builder,
-      groups: builder.groups.filter((group) => group.id !== groupId),
-    });
-  }
-
-  function updateExcludeTerm(termIndex: number, value: string): void {
-    onchange({
-      ...builder,
-      exclude: builder.exclude.map((existing, idx) => (idx === termIndex ? value : existing)),
-    });
-  }
-
-  function addExcludeTerm(): void {
-    onchange({
-      ...builder,
-      exclude: [...builder.exclude, ""],
-    });
-  }
-
-  function removeExcludeTerm(termIndex: number): void {
-    onchange({
-      ...builder,
-      exclude: builder.exclude.filter((_, idx) => idx !== termIndex),
-    });
-  }
+  const patchGroups = (fn: (groups: ExactBuilderState["groups"]) => ExactBuilderState["groups"]) =>
+    onchange({ ...builder, groups: fn(builder.groups) });
+  const patchExclude = (fn: (terms: readonly string[]) => readonly string[]) =>
+    onchange({ ...builder, exclude: [...fn(builder.exclude)] });
+  const mapGroupTerms = (groupId: string, fn: (terms: readonly string[]) => readonly string[]) =>
+    patchGroups((gs) => gs.map((g) => (g.id === groupId ? { ...g, terms: [...fn(g.terms)] } : g)));
 
   function handleTermKeydown(event: KeyboardEvent): void {
     if (event.key === "Enter" && !composing && !event.isComposing && event.keyCode !== 229) {
@@ -158,14 +74,54 @@
       onSubmit();
     }
   }
-
-  function handleCaseSensitiveInput(event: Event): void {
-    const input = event.currentTarget;
-    if (input instanceof HTMLInputElement) {
-      onCaseSensitiveChange(input.checked);
-    }
-  }
 </script>
+
+{#snippet termField(
+  value: string,
+  placeholder: string,
+  canRemove: boolean,
+  onUpdate: (next: string) => void,
+  onRemove: () => void,
+)}
+  <div class="inline-flex min-w-0 items-center gap-1">
+    <input
+      type="text"
+      {value}
+      {placeholder}
+      aria-label={placeholder}
+      oninput={(ev) => onUpdate(ev.currentTarget.value)}
+      oncompositionstart={() => (composing = true)}
+      oncompositionend={(ev) => {
+        composing = false;
+        onUpdate(ev.currentTarget.value);
+      }}
+      onblur={() => (composing = false)}
+      onkeydown={handleTermKeydown}
+      class="h-8 w-44 max-w-full rounded-md border border-input bg-card px-2.5 text-base text-foreground outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-52 md:text-sm md:placeholder:text-sm"
+    />
+    {#if canRemove}
+      <button
+        type="button"
+        aria-label={e.removeTerm}
+        title={e.removeTerm}
+        onclick={onRemove}
+        class="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+      >
+        <X class="size-3.5" aria-hidden="true" />
+      </button>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet addTermBtn(op: string, onclick: () => void)}
+  <button
+    type="button"
+    {onclick}
+    class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 font-mono text-xs font-medium text-foreground transition-colors hover:bg-muted"
+  >
+    <Plus class="size-3" aria-hidden="true" /><span>{i18n.fmt(e.addTerm, { op })}</span>
+  </button>
+{/snippet}
 
 {#if builder.unsupportedCustomExpr !== null}
   <div
@@ -173,7 +129,7 @@
   >
     <div class="flex min-w-0 items-start gap-2">
       <Info class="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
-      <p class="leading-relaxed text-foreground">{t.search.exact.customExprBanner}</p>
+      <p class="leading-relaxed text-foreground">{e.customExprBanner}</p>
     </div>
     <Button
       type="button"
@@ -183,44 +139,20 @@
       onclick={() => onchange(createEmptyExactBuilderState())}
     >
       <RotateCcw class="size-3.5" aria-hidden="true" />
-      <span>{t.search.exact.resetBuilder}</span>
+      <span>{e.resetBuilder}</span>
     </Button>
   </div>
 {:else}
   <div class="flex flex-col gap-2.5">
     {#if builder.groups.length >= 2 || builder.outerOp === "or"}
-      <div
-        role="group"
-        aria-label={t.search.exact.matchBadge}
-        class="inline-flex w-fit items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-      >
-        <button
-          type="button"
-          aria-pressed={builder.outerOp === "and"}
-          onclick={() => setOuterOp("and")}
-          class={cn(
-            "inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-            builder.outerOp === "and"
-              ? "bg-primary font-semibold text-primary-foreground"
-              : "font-medium text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          {t.search.exact.outerAnd}
-        </button>
-        <button
-          type="button"
-          aria-pressed={builder.outerOp === "or"}
-          onclick={() => setOuterOp("or")}
-          class={cn(
-            "inline-flex h-7 items-center rounded-md px-2.5 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
-            builder.outerOp === "or"
-              ? "bg-primary font-semibold text-primary-foreground"
-              : "font-medium text-muted-foreground hover:bg-muted hover:text-foreground",
-          )}
-        >
-          {t.search.exact.outerOr}
-        </button>
-      </div>
+      <SegmentedToggle
+        options={outerOptions}
+        value={builder.outerOp}
+        onSelect={(outerOp: ExactOuterOp) => onchange({ ...builder, outerOp })}
+        ariaLabel={e.matchBadge}
+        size="md"
+        class="w-fit"
+      />
     {/if}
 
     <div class="divide-y divide-border-subtle rounded-lg border border-border bg-surface-subtle">
@@ -229,68 +161,35 @@
           <span
             class="inline-flex shrink-0 items-center rounded-sm bg-accent px-2 py-0.5 font-mono text-xs font-semibold text-accent-foreground"
           >
-            {t.search.exact.matchBadge}
+            {e.matchBadge}
           </span>
-
           <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {#each group.terms as term, termIndex (termIndex)}
-              {#if termIndex > 0}
+            {#each group.terms as term, idx (idx)}
+              {#if idx > 0}
                 <span class="font-mono text-xs font-medium text-muted-foreground select-none">
                   {innerJoinLabel}
                 </span>
               {/if}
-              <div class="inline-flex min-w-0 items-center gap-1">
-                <input
-                  type="text"
-                  value={term}
-                  placeholder={termPlaceholder}
-                  aria-label={termPlaceholder}
-                  oninput={(event) =>
-                    updateGroupTerm(group.id, termIndex, event.currentTarget.value)}
-                  oncompositionstart={() => {
-                    composing = true;
-                  }}
-                  oncompositionend={(event) => {
-                    composing = false;
-                    updateGroupTerm(group.id, termIndex, event.currentTarget.value);
-                  }}
-                  onblur={() => {
-                    composing = false;
-                  }}
-                  onkeydown={handleTermKeydown}
-                  class="h-8 w-44 max-w-full rounded-md border border-input bg-card px-2.5 text-base text-foreground outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-52 md:text-sm md:placeholder:text-sm"
-                />
-                {#if group.terms.length > 1}
-                  <button
-                    type="button"
-                    aria-label={t.search.exact.removeTerm}
-                    title={t.search.exact.removeTerm}
-                    onclick={() => removeGroupTerm(group.id, termIndex)}
-                    class="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                  >
-                    <X class="size-3.5" aria-hidden="true" />
-                  </button>
-                {/if}
-              </div>
+              {@render termField(
+                term,
+                termPlaceholder,
+                group.terms.length > 1,
+                (val) => mapGroupTerms(group.id, (ts) => ts.map((t, i) => (i === idx ? val : t))),
+                () =>
+                  mapGroupTerms(group.id, (ts) =>
+                    ts.length > 1 ? ts.filter((_, i) => i !== idx) : ts,
+                  ),
+              )}
             {/each}
-
-            <button
-              type="button"
-              onclick={() => addGroupTerm(group.id)}
-              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 font-mono text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-            >
-              <Plus class="size-3" aria-hidden="true" />
-              <span>{addTermLabel}</span>
-            </button>
+            {@render addTermBtn(innerJoinLabel, () => mapGroupTerms(group.id, (ts) => [...ts, ""]))}
           </div>
-
           {#if builder.groups.length > 1}
             <button
               type="button"
-              aria-label={t.search.exact.removeGroup}
-              title={t.search.exact.removeGroup}
-              onclick={() => removeGroup(group.id)}
-              class="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+              aria-label={e.removeGroup}
+              title={e.removeGroup}
+              onclick={() => patchGroups((gs) => gs.filter((g) => g.id !== group.id))}
+              class="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
             >
               <Trash class="size-3.5" aria-hidden="true" />
             </button>
@@ -303,51 +202,19 @@
           <span
             class="inline-flex shrink-0 items-center rounded-sm border border-diff-del-border bg-diff-del px-2 py-0.5 font-mono text-xs font-semibold text-diff-del-foreground"
           >
-            {t.search.exact.notBadge}
+            {e.notBadge}
           </span>
-
           <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {#each builder.exclude as term, termIndex (termIndex)}
-              <div class="inline-flex min-w-0 items-center gap-1">
-                <input
-                  type="text"
-                  value={term}
-                  placeholder={excludePlaceholder}
-                  aria-label={excludePlaceholder}
-                  oninput={(event) => updateExcludeTerm(termIndex, event.currentTarget.value)}
-                  oncompositionstart={() => {
-                    composing = true;
-                  }}
-                  oncompositionend={(event) => {
-                    composing = false;
-                    updateExcludeTerm(termIndex, event.currentTarget.value);
-                  }}
-                  onblur={() => {
-                    composing = false;
-                  }}
-                  onkeydown={handleTermKeydown}
-                  class="h-8 w-44 max-w-full rounded-md border border-input bg-card px-2.5 text-base text-foreground outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 sm:w-52 md:text-sm md:placeholder:text-sm"
-                />
-                <button
-                  type="button"
-                  aria-label={t.search.exact.removeTerm}
-                  title={t.search.exact.removeTerm}
-                  onclick={() => removeExcludeTerm(termIndex)}
-                  class="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                >
-                  <X class="size-3.5" aria-hidden="true" />
-                </button>
-              </div>
+            {#each builder.exclude as term, idx (idx)}
+              {@render termField(
+                term,
+                excludePlaceholder,
+                true,
+                (val) => patchExclude((ts) => ts.map((t, i) => (i === idx ? val : t))),
+                () => patchExclude((ts) => ts.filter((_, i) => i !== idx)),
+              )}
             {/each}
-
-            <button
-              type="button"
-              onclick={addExcludeTerm}
-              class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-border bg-card px-2 font-mono text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-            >
-              <Plus class="size-3" aria-hidden="true" />
-              <span>{addExcludeTermLabel}</span>
-            </button>
+            {@render addTermBtn(e.notBadge, () => patchExclude((ts) => [...ts, ""]))}
           </div>
         </div>
       {/if}
@@ -355,26 +222,15 @@
 
     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
       <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onclick={addGroup}
-          class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-        >
-          <Plus class="size-3.5" aria-hidden="true" />
-          <span>{t.search.exact.addGroup}</span>
-        </button>
-
-        {#if builder.exclude.length === 0}
+        {#each [{ label: e.addGroup, onclick: () => patchGroups( (gs) => [...gs, { id: createGroupId(), terms: [""] }] ) }, ...(builder.exclude.length === 0 ? [{ label: e.addExclude, onclick: () => patchExclude( (ts) => [...ts, ""] ) }] : [])] as act (act.label)}
           <button
             type="button"
-            onclick={addExcludeTerm}
-            class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+            onclick={act.onclick}
+            class="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-card px-2.5 font-medium text-foreground transition-colors hover:bg-muted"
           >
-            <Plus class="size-3.5" aria-hidden="true" />
-            <span>{t.search.exact.addExclude}</span>
+            <Plus class="size-3.5" aria-hidden="true" /><span>{act.label}</span>
           </button>
-        {/if}
-
+        {/each}
         <label
           class={cn(
             "inline-flex items-center gap-1.5 select-none",
@@ -387,33 +243,19 @@
             type="checkbox"
             checked={caseSensitive && locale === "EN"}
             disabled={locale === "CHS"}
-            onchange={handleCaseSensitiveInput}
+            onchange={(ev) => onCaseSensitiveChange(ev.currentTarget.checked)}
             class="size-3.5 rounded-xs border border-input accent-primary disabled:cursor-not-allowed"
           />
-          <span>{t.search.exact.caseSensitive}</span>
+          <span>{e.caseSensitive}</span>
         </label>
       </div>
-
-      <span
-        class={cn(
-          "inline-flex items-center rounded-full border px-2 py-0.5 font-mono text-xs font-medium",
-          termCount > maxTerms
-            ? "border-diff-del-border bg-diff-del text-diff-del-foreground"
-            : "border-border-subtle bg-surface-subtle text-muted-foreground",
-        )}
-      >
-        {formatMessage(t.search.exact.termCount, { count: termCount, max: maxTerms })}
-      </span>
+      <StatusBadge tone={termCount > maxTerms ? "del" : "neutral"} mono class="py-0.5 text-xs">
+        {i18n.fmt(e.termCount, { count: termCount, max: maxTerms })}
+      </StatusBadge>
     </div>
 
     {#if validationMessage !== null}
-      <div
-        role="alert"
-        class="flex items-start gap-2 rounded-md border border-diff-del-border bg-diff-del px-3 py-2 text-xs font-medium text-diff-del-foreground"
-      >
-        <CircleX class="size-4 shrink-0" aria-hidden="true" />
-        <p class="min-w-0 flex-1">{validationMessage}</p>
-      </div>
+      <ErrorAlert compact message={validationMessage} />
     {/if}
   </div>
 {/if}

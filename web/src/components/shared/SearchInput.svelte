@@ -3,7 +3,7 @@
   import X from "@lucide/svelte/icons/x";
   import type { HTMLInputAttributes } from "svelte/elements";
 
-  import { getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface BaseProps {
@@ -23,11 +23,8 @@
     class?: string;
   }
 
-  type AccessibleNameProps =
-    | { ariaLabel: string; id?: string }
-    | { id: string; ariaLabel?: string };
-
-  type Props = BaseProps & AccessibleNameProps;
+  type Props = BaseProps &
+    ({ ariaLabel: string; id?: string } | { id: string; ariaLabel?: string });
 
   let {
     value = $bindable(""),
@@ -48,16 +45,8 @@
     class: className,
   }: Props = $props();
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const resolvedClearLabel = $derived(clearLabel ?? t.controls.clearInput);
+  const resolvedClearLabel = $derived(clearLabel ?? i18n.t.controls.clearInput);
   const showClear = $derived(value.length > 0 && !disabled);
-
-  function handleClear(): void {
-    value = "";
-    onclear?.();
-    ref?.focus();
-  }
 </script>
 
 <div class={cn("relative flex min-w-0 items-center", className)}>
@@ -88,10 +77,14 @@
   {#if showClear}
     <button
       type="button"
-      onclick={handleClear}
+      onclick={() => {
+        value = "";
+        onclear?.();
+        ref?.focus();
+      }}
       aria-label={resolvedClearLabel}
       title={resolvedClearLabel}
-      class="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+      class="absolute top-1/2 right-1.5 inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
     >
       <X class="size-3.5" aria-hidden="true" />
     </button>

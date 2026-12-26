@@ -1,6 +1,4 @@
 <script lang="ts">
-  import Check from "@lucide/svelte/icons/check";
-  import Copy from "@lucide/svelte/icons/copy";
   import { onDestroy } from "svelte";
 
   import BilingualDiff from "@/components/search/BilingualDiff.svelte";
@@ -9,13 +7,14 @@
   import type { DocKeysTarget } from "@/components/search/DocKeysDrawer.svelte";
   import type { HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
   import KeyRow from "@/components/search/KeyRow.svelte";
-  import { DiffViewToggle, type DiffViewMode } from "@/components/shared";
+  import { CopyButton, DiffViewToggle, StatusBadge, type DiffViewMode } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import { Button } from "@/components/ui/button";
   import type { SearchHit, TextSearchQueryState } from "@/generated/types";
   import { buildDuplicateNodeRefKeys } from "@/lib/dialogue-url.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import { collectSharedSecondary } from "@/lib/text-render.ts";
+  import { ClipboardCopy } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
@@ -29,182 +28,114 @@
   let { hit, state: queryState, deferred = false, onOpenHistory, onOpenKeys }: Props = $props();
 
   let diffViewMode = $state<DiffViewMode>("diff");
-  let copiedId = $state<string | null>(null);
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let destroyed = false;
+  const clipboard = new ClipboardCopy();
+  onDestroy(clipboard.dispose);
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
+  const r = $derived(i18n.t.search.results);
   const primaryLang = $derived<"zh-Hans" | "en">(hit.locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLang = $derived<"zh-Hans" | "en">(
     queryState.secondary_locale === "CHS" ? "zh-Hans" : "en",
   );
-  const copiedAnnouncement = $derived(
-    copiedId === null
-      ? ""
-      : copiedId.startsWith("key:")
-        ? t.search.results.copiedKey
-        : t.search.results.copiedText,
+  const sec = $derived(collectSharedSecondary(hit.keys));
+  const title = $derived(hit.keys[0]?.readable_title ?? null);
+  const secTitle = $derived(
+    queryState.secondary_locale !== null ? (sec.shared?.readable_title ?? null) : null,
   );
-
-  const secondarySummary = $derived(collectSharedSecondary(hit.keys));
-  const readableTitle = $derived(hit.keys[0]?.readable_title ?? null);
-  const secondaryReadableTitle = $derived(
-    queryState.secondary_locale !== null ? (secondarySummary.shared?.readable_title ?? null) : null,
+  const mod = $derived(hit.change?.kind === "modified" ? hit.change : null);
+  const primaryDiff = $derived(mod?.diff ?? []);
+  const hasMainDiff = $derived(
+    primaryDiff.length > 0 ||
+      (queryState.secondary_locale !== null &&
+        sec.shared?.change?.kind === "modified" &&
+        (sec.shared.change.diff?.length ?? 0) > 0),
   );
-  const primaryDiff = $derived(hit.change?.kind === "modified" ? (hit.change.diff ?? []) : []);
-  const primaryOldRubies = $derived(
-    hit.change?.kind === "modified" ? hit.change.old_rubies : undefined,
+  const hasAnyModifiedDiff = $derived(
+    hasMainDiff ||
+      (queryState.secondary_locale !== null &&
+        queryState.changelog !== null &&
+        [...sec.differingByKey.values()].some(
+          (alt) => alt.change?.kind === "modified" && (alt.change.diff?.length ?? 0) > 0,
+        )),
   );
-  const primaryOldHighlights = $derived(
-    hit.change?.kind === "modified" ? (hit.change.old_text_highlights ?? []) : [],
-  );
-  const hasSharedSecondaryDiff = $derived(
-    queryState.secondary_locale !== null &&
-      secondarySummary.shared?.change?.kind === "modified" &&
-      (secondarySummary.shared.change.diff?.length ?? 0) > 0,
-  );
-  const hasAltSecondaryDiff = $derived.by(() => {
-    if (queryState.secondary_locale === null || queryState.changelog === null) {
-      return false;
-    }
-    for (const alt of secondarySummary.differingByKey.values()) {
-      if (alt.change?.kind === "modified" && (alt.change.diff?.length ?? 0) > 0) {
-        return true;
-      }
-    }
-    return false;
-  });
-  const hasMainDiff = $derived(primaryDiff.length > 0 || hasSharedSecondaryDiff);
-  const hasAnyModifiedDiff = $derived(hasMainDiff || hasAltSecondaryDiff);
   const remainingKeys = $derived(Math.max(0, hit.total_key_count - hit.keys.length));
-
-  onDestroy(() => {
-    destroyed = true;
-    if (copyTimer !== null) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
-  });
-
-  const allDuplicateNodeKeys = $derived(
+  const duplicateNodeKeys = $derived(
     buildDuplicateNodeRefKeys(hit.keys.flatMap((k) => k.dialogue_refs ?? [])),
   );
-
-  async function copyToClipboard(id: string, value: string): Promise<void> {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(value);
-      if (destroyed) {
-        return;
-      }
-      copiedId = id;
-      if (copyTimer !== null) {
-        clearTimeout(copyTimer);
-      }
-      copyTimer = setTimeout(() => {
-        copiedId = null;
-        copyTimer = null;
-      }, 1800);
-    } catch {
-      return;
-    }
-  }
-
-  function handleOpenKeyHistory(textKey: string): void {
-    onOpenHistory({
-      textKey,
-      textSource: hit.text_source,
-      locale: hit.locale,
-      secondaryLocale: queryState.secondary_locale,
-      channel: queryState.channel,
-    });
-  }
+  const bilingualProps = $derived({
+    primaryLocale: hit.locale,
+    primaryText: hit.text,
+    primaryRubies: hit.rubies,
+    primaryHighlights: hit.text_highlights ?? [],
+    primaryRubyHighlights: hit.ruby_highlights ?? [],
+    secondary: sec.shared,
+    copiedSlot: (clipboard.isCopied("text:primary")
+      ? "primary"
+      : clipboard.isCopied("text:secondary")
+        ? "secondary"
+        : null) as "primary" | "secondary" | null,
+    onCopyText: (slot: "primary" | "secondary", text: string) =>
+      void clipboard.copy(`text:${slot}`, text),
+  });
 </script>
 
 <article
   class={cn(
     "flex flex-col gap-3 rounded-xl border border-border bg-card p-4",
-    deferred && "deferred-hit-card",
+    deferred && "deferred-card",
   )}
 >
-  <span class="sr-only" role="status" aria-live="polite">{copiedAnnouncement}</span>
+  <span class="sr-only" role="status" aria-live="polite">
+    {clipboard.copiedId === null
+      ? ""
+      : clipboard.copiedId.startsWith("key:")
+        ? r.copiedKey
+        : r.copiedText}
+  </span>
   <header class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex min-w-0 flex-wrap items-center gap-2">
       <Badge variant="secondary" class="font-mono" lang="en">{hit.text_source}</Badge>
-
-      {#if readableTitle}
+      {#if title}
         <span
           lang={primaryLang}
-          title={readableTitle}
+          {title}
           class="min-w-0 truncate text-sm font-semibold text-foreground"
         >
-          {readableTitle}
+          {title}
         </span>
       {/if}
-
-      {#if secondaryReadableTitle && secondaryReadableTitle !== readableTitle}
-        {#if readableTitle}
-          <span class="text-border" aria-hidden="true">/</span>
-        {/if}
+      {#if secTitle && secTitle !== title}
+        {#if title}<span class="text-border" aria-hidden="true">/</span>{/if}
         <span
           lang={secondaryLang}
-          title={secondaryReadableTitle}
+          title={secTitle}
           class="min-w-0 truncate text-sm text-muted-foreground"
         >
-          {secondaryReadableTitle}
+          {secTitle}
         </span>
       {/if}
-
-      {#if hit.change?.kind === "added"}
-        <span
-          class="inline-flex items-center rounded-full border border-diff-add-border bg-diff-add px-2 py-0.5 text-xs font-medium text-diff-add-foreground"
-        >
-          {t.search.results.changeAdded}
-        </span>
-      {:else if hit.change?.kind === "modified"}
-        <span
-          class="inline-flex items-center rounded-full border border-diff-mod-border bg-diff-mod px-2 py-0.5 text-xs font-medium text-diff-mod-foreground"
-        >
-          {t.search.results.changeModified}
-        </span>
+      {#if hit.change?.kind === "added" || hit.change?.kind === "modified"}
+        <StatusBadge tone={hit.change.kind === "added" ? "add" : "mod"} class="py-0.5 text-xs">
+          {hit.change.kind === "added" ? r.changeAdded : r.changeModified}
+        </StatusBadge>
       {/if}
-
-      <Badge variant="outline" class="font-mono" title={t.search.results.firstSeenTooltip}>
-        {formatMessage(t.search.results.firstSeen, { version: hit.value_first_seen })}
+      <Badge variant="outline" class="font-mono" title={r.firstSeenTooltip}>
+        {i18n.fmt(r.firstSeen, { version: hit.value_first_seen })}
       </Badge>
     </div>
 
     {#if hasAnyModifiedDiff || queryState.secondary_locale === null}
       <div class="flex shrink-0 items-center gap-1.5">
         {#if hasAnyModifiedDiff}
-          <DiffViewToggle
-            value={diffViewMode}
-            onchange={(next) => {
-              diffViewMode = next;
-            }}
-          />
+          <DiffViewToggle value={diffViewMode} onchange={(next) => (diffViewMode = next)} />
         {/if}
-
         {#if queryState.secondary_locale === null}
-          <button
-            type="button"
-            onclick={() => void copyToClipboard("text:primary", hit.text)}
-            aria-label={t.search.results.copyText}
-            title={copiedId === "text:primary"
-              ? t.search.results.copiedText
-              : t.search.results.copyText}
-            class="inline-flex size-7 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
-            {#if copiedId === "text:primary"}
-              <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-            {:else}
-              <Copy class="size-3" aria-hidden="true" />
-            {/if}
-          </button>
+          <CopyButton
+            copied={clipboard.isCopied("text:primary")}
+            onclick={() => void clipboard.copy("text:primary", hit.text)}
+            label={r.copyText}
+            copiedLabel={r.copiedText}
+            size="md"
+          />
         {/if}
       </div>
     {/if}
@@ -217,48 +148,23 @@
           blocks={primaryDiff}
           text={hit.text}
           rubies={hit.rubies}
-          oldRubies={primaryOldRubies}
+          oldRubies={mod?.old_rubies}
           highlights={hit.text_highlights ?? []}
           rubyHighlights={hit.ruby_highlights ?? []}
-          oldHighlights={primaryOldHighlights}
+          oldHighlights={mod?.old_text_highlights ?? []}
           lang={primaryLang}
         />
       {:else}
         <BilingualDiff
-          primaryLocale={hit.locale}
-          primaryText={hit.text}
-          primaryRubies={hit.rubies}
-          {primaryOldRubies}
-          primaryHighlights={hit.text_highlights ?? []}
-          primaryRubyHighlights={hit.ruby_highlights ?? []}
-          {primaryOldHighlights}
-          {primaryDiff}
+          {...bilingualProps}
           secondaryLocale={queryState.secondary_locale}
-          secondary={secondarySummary.shared}
-          copiedSlot={copiedId === "text:primary"
-            ? "primary"
-            : copiedId === "text:secondary"
-              ? "secondary"
-              : null}
-          onCopyText={(slot, text) => void copyToClipboard(`text:${slot}`, text)}
+          primaryOldRubies={mod?.old_rubies}
+          primaryOldHighlights={mod?.old_text_highlights ?? []}
+          {primaryDiff}
         />
       {/if}
     {:else}
-      <BilingualText
-        primaryLocale={hit.locale}
-        primaryText={hit.text}
-        primaryRubies={hit.rubies}
-        primaryHighlights={hit.text_highlights ?? []}
-        primaryRubyHighlights={hit.ruby_highlights ?? []}
-        secondaryLocale={queryState.secondary_locale}
-        secondary={secondarySummary.shared}
-        copiedSlot={copiedId === "text:primary"
-          ? "primary"
-          : copiedId === "text:secondary"
-            ? "secondary"
-            : null}
-        onCopyText={(slot, text) => void copyToClipboard(`text:${slot}`, text)}
-      />
+      <BilingualText {...bilingualProps} secondaryLocale={queryState.secondary_locale} />
     {/if}
   </div>
 
@@ -266,13 +172,12 @@
     <div class="flex flex-col gap-2 border-t border-border-subtle pt-3">
       {#if hit.total_key_count > 1}
         <div class="font-mono text-xs text-muted-foreground">
-          {formatMessage(t.search.results.keysCount, {
-            shown: numberFormatter.format(hit.keys.length),
-            total: numberFormatter.format(hit.total_key_count),
+          {i18n.fmt(r.keysCount, {
+            shown: i18n.num(hit.keys.length),
+            total: i18n.num(hit.total_key_count),
           })}
         </div>
       {/if}
-
       <ul class="flex flex-col gap-2">
         {#each hit.keys as keyItem (keyItem.text_key)}
           <KeyRow
@@ -281,19 +186,25 @@
             locale={hit.locale}
             valueFirstSeen={hit.value_first_seen}
             {primaryLang}
-            duplicateNodeKeys={allDuplicateNodeKeys}
-            {copiedId}
-            onCopy={(id, value) => void copyToClipboard(id, value)}
-            onOpenHistory={handleOpenKeyHistory}
+            {duplicateNodeKeys}
+            copiedId={clipboard.copiedId}
+            onCopy={(id, value) => void clipboard.copy(id, value)}
+            onOpenHistory={(textKey) =>
+              onOpenHistory({
+                textKey,
+                textSource: hit.text_source,
+                locale: hit.locale,
+                secondaryLocale: queryState.secondary_locale,
+                channel: queryState.channel,
+              })}
             secondaryLocale={queryState.secondary_locale}
             {secondaryLang}
-            altSecondary={secondarySummary.differingByKey.get(keyItem.text_key)}
+            altSecondary={sec.differingByKey.get(keyItem.text_key)}
             changelog={queryState.changelog}
             {diffViewMode}
           />
         {/each}
       </ul>
-
       {#if remainingKeys > 0}
         <div>
           <Button
@@ -302,15 +213,9 @@
             class="min-h-10 sm:min-h-8"
             onclick={() => onOpenKeys({ hit, state: queryState })}
           >
-            <span>
-              {#if remainingKeys === 1}
-                {t.search.results.browseKeysSingle}
-              {:else}
-                {formatMessage(t.search.results.browseKeys, {
-                  remaining: numberFormatter.format(remainingKeys),
-                })}
-              {/if}
-            </span>
+            {remainingKeys === 1
+              ? r.browseKeysSingle
+              : i18n.fmt(r.browseKeys, { remaining: i18n.num(remainingKeys) })}
           </Button>
         </div>
       {/if}

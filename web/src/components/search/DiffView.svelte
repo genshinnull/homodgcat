@@ -4,7 +4,7 @@
   import DiffBlockLine from "@/components/search/DiffBlockLine.svelte";
   import RubyChangesNotice from "@/components/search/RubyChangesNotice.svelte";
   import type { HighlightSpan, RubyAnnotation, RubyHighlight } from "@/generated/types";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import {
     annotateDiffBlocks,
     buildRubyChanges,
@@ -39,27 +39,21 @@
     textSize = "sm",
   }: Props = $props();
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const annotatedBlocks = $derived(
-    annotateDiffBlocks(blocks, text, rubies, highlights, rubyHighlights, oldHighlights),
+  const entries = $derived(
+    collapseDiffBlocks(
+      annotateDiffBlocks(blocks, text, rubies, highlights, rubyHighlights, oldHighlights),
+    ),
   );
-  const entries = $derived(collapseDiffBlocks(annotatedBlocks));
-  const baseTextChanged = $derived(blocks.some((block) => block.kind !== "equal"));
   const rubyChanges = $derived(
     oldRubies !== undefined
-      ? buildRubyChanges(oldRubies, rubies, { oldText, newText: text, baseTextChanged })
+      ? buildRubyChanges(oldRubies, rubies, {
+          oldText,
+          newText: text,
+          baseTextChanged: blocks.some((block) => block.kind !== "equal"),
+        })
       : [],
   );
-
-  let expandedChunks = $derived.by<Record<string, boolean>>(() => {
-    void blocks;
-    return {};
-  });
-
-  function expandChunk(id: string): void {
-    expandedChunks = { ...expandedChunks, [id]: true };
-  }
+  let expandedChunks = $derived.by<Record<string, boolean>>(() => (void blocks, {}));
 </script>
 
 <div
@@ -72,24 +66,22 @@
     {#if entry.kind === "collapsed"}
       {#if expandedChunks[entry.id]}
         {#each entry.blocks as eqBlock, offset (`${entry.id}-${offset}`)}
-          <div {lang}>
-            <DiffBlockLine block={eqBlock} />
-          </div>
+          <div {lang}><DiffBlockLine block={eqBlock} /></div>
         {/each}
       {:else}
         <button
           type="button"
-          onclick={() => expandChunk(entry.id)}
-          class="my-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border bg-card/70 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+          onclick={() => {
+            expandedChunks = { ...expandedChunks, [entry.id]: true };
+          }}
+          class="my-1 flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border bg-card/70 px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:-outline-offset-2"
         >
           <ChevronsUpDown class="size-3.5" aria-hidden="true" />
-          <span>{formatMessage(t.search.results.expandUnchangedDiff, { count: entry.count })}</span>
+          <span>{i18n.count(i18n.t.search.results.expandUnchangedDiff, entry.count)}</span>
         </button>
       {/if}
     {:else}
-      <div {lang}>
-        <DiffBlockLine block={entry.block} />
-      </div>
+      <div {lang}><DiffBlockLine block={entry.block} /></div>
     {/if}
   {/each}
 

@@ -1,5 +1,4 @@
 <script lang="ts" module>
-  import { AppLink } from "@/components/shared";
   import type { Channel, Locale } from "@/lib/search-url.ts";
 
   export interface SpeakerMenuTarget {
@@ -20,15 +19,10 @@
   import Funnel from "@lucide/svelte/icons/funnel";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
-  import { onDestroy, tick } from "svelte";
 
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { AnchoredPopover, AppLink } from "@/components/shared";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import { buildTextSearchUrl, createDefaultSearchState } from "@/lib/search-url.ts";
-
-  interface AnchorablePopoverElement extends HTMLElement {
-    showPopover(options?: { source?: HTMLElement }): void;
-    hidePopover(): void;
-  }
 
   interface Props {
     isBounded?: boolean;
@@ -42,64 +36,14 @@
     onToggleSpotlight,
   }: Props = $props();
 
-  let popoverEl = $state<HTMLElement | null>(null);
-  let target = $state<SpeakerMenuTarget | null>(null);
-  let activeTrigger = $state<HTMLElement | null>(null);
-  let isAnchored = $state(false);
-  let popTop = $state(0);
-  let popLeft = $state(0);
-  let switching = false;
-  let dismissedTrigger: HTMLElement | null = null;
-  let dismissedTimer: ReturnType<typeof setTimeout> | null = null;
+  let popoverRef: AnchoredPopover<SpeakerMenuTarget> | undefined;
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-
-  function clearDismissedTrigger(): void {
-    if (dismissedTimer !== null) {
-      clearTimeout(dismissedTimer);
-      dismissedTimer = null;
-    }
-    dismissedTrigger = null;
+  export function open(triggerEl: HTMLElement, nextTarget: SpeakerMenuTarget): void {
+    popoverRef?.open(triggerEl, nextTarget);
   }
 
-  function setTriggerExpanded(trigger: HTMLElement | null, expanded: boolean): void {
-    if (trigger !== null && trigger.isConnected) {
-      trigger.setAttribute("aria-expanded", expanded ? "true" : "false");
-    }
-  }
-
-  onDestroy(() => {
-    clearDismissedTrigger();
-    setTriggerExpanded(activeTrigger, false);
-  });
-
-  const targetLang = $derived(target?.locale === "CHS" ? "zh-Hans" : "en");
-  const primarySearchName = $derived(
-    target === null
-      ? null
-      : (target.speakerName ??
-          target.overrideSpeakerName ??
-          target.titleSpeakerName ??
-          target.displayName),
-  );
-  const spotlightName = $derived(
-    target === null
-      ? null
-      : target.spotlightSpeakerName !== undefined
-        ? target.spotlightSpeakerName
-        : target.speakerName,
-  );
-  const canSpotlight = $derived(
-    isBounded && onToggleSpotlight !== undefined && spotlightName !== null,
-  );
-  const isSpotlighted = $derived(spotlightName !== null && selectedSpeakers.has(spotlightName));
-
-  function buildSpeakerUrl(speakerName: string): string {
-    if (target === null) {
-      return "/text";
-    }
-    return buildTextSearchUrl(
+  const buildSpeakerUrl = (target: SpeakerMenuTarget, speakerName: string): string =>
+    buildTextSearchUrl(
       createDefaultSearchState({
         channel: target.channel,
         locale: target.locale,
@@ -107,244 +51,78 @@
         speaker_name: speakerName,
       }),
     );
-  }
 
-  const allTextHref = $derived(
-    primarySearchName !== null ? buildSpeakerUrl(primarySearchName) : "/text",
-  );
-  const extraOverrideName = $derived(
-    target?.overrideSpeakerName && target.overrideSpeakerName !== primarySearchName
-      ? target.overrideSpeakerName
-      : null,
-  );
-  const extraTitleName = $derived(
-    target?.titleSpeakerName &&
-      target.titleSpeakerName !== primarySearchName &&
-      target.titleSpeakerName !== target.overrideSpeakerName
-      ? target.titleSpeakerName
-      : null,
-  );
-
-  function supportsCssAnchorSource(): boolean {
-    return (
-      typeof CSS !== "undefined" &&
-      typeof CSS.supports === "function" &&
-      CSS.supports("position-area: block-end") &&
-      typeof ToggleEvent !== "undefined" &&
-      "source" in ToggleEvent.prototype
-    );
-  }
-
-  function positionFallback(triggerEl: HTMLElement, el: HTMLElement): void {
-    if (typeof window === "undefined") {
-      return;
-    }
-    const rect = triggerEl.getBoundingClientRect();
-    const width = el.offsetWidth || 256;
-    const height = el.offsetHeight || 168;
-    const margin = 8;
-    const maxLeft = Math.max(margin, window.innerWidth - width - margin);
-    popLeft = Math.max(margin, Math.min(rect.left, maxLeft));
-    const belowTop = rect.bottom + 6;
-    if (belowTop + height + margin > window.innerHeight && rect.top - height - 6 >= margin) {
-      popTop = Math.max(margin, rect.top - height - 6);
-    } else {
-      popTop = Math.max(
-        margin,
-        Math.min(belowTop, Math.max(margin, window.innerHeight - height - margin)),
-      );
-    }
-  }
-
-  function focusFirstAction(el: HTMLElement): void {
-    const first =
-      el.querySelector<HTMLElement>("[data-popover-action]") ??
-      el.querySelector<HTMLElement>("a[href], button:not([disabled])");
-    first?.focus({ preventScroll: true });
-  }
-
-  function close(restoreFocus = false): void {
-    clearDismissedTrigger();
-    const prevTrigger = activeTrigger;
-    const el = popoverEl as AnchorablePopoverElement | null;
-    activeTrigger = null;
-    setTriggerExpanded(prevTrigger, false);
-    if (el !== null && el.matches(":popover-open")) {
-      el.hidePopover();
-    }
-    if (restoreFocus && prevTrigger !== null && prevTrigger.isConnected) {
-      prevTrigger.focus({ preventScroll: true });
-    }
-  }
-
-  export function open(triggerEl: HTMLElement, nextTarget: SpeakerMenuTarget): void {
-    const el = popoverEl as AnchorablePopoverElement | null;
-    if (el === null) {
-      return;
-    }
-    const wasOpen = el.matches(":popover-open");
-    if (wasOpen && activeTrigger === triggerEl) {
-      close(true);
-      return;
-    }
-    if (!wasOpen && dismissedTrigger === triggerEl) {
-      clearDismissedTrigger();
-      return;
-    }
-    clearDismissedTrigger();
-    if (wasOpen) {
-      switching = true;
-      setTriggerExpanded(activeTrigger, false);
-      el.hidePopover();
-      switching = false;
-    }
-    target = nextTarget;
-    activeTrigger = triggerEl;
-    const useAnchor = supportsCssAnchorSource();
-    isAnchored = useAnchor;
-    void tick().then(() => {
-      if (activeTrigger !== triggerEl) {
-        return;
-      }
-      if (popoverEl === null || !triggerEl.isConnected) {
-        setTriggerExpanded(triggerEl, false);
-        activeTrigger = null;
-        return;
-      }
-      const current = popoverEl as AnchorablePopoverElement;
-      if (useAnchor) {
-        try {
-          current.showPopover({ source: triggerEl });
-          setTriggerExpanded(triggerEl, true);
-          focusFirstAction(current);
-          return;
-        } catch {
-          isAnchored = false;
-        }
-      }
-      positionFallback(triggerEl, current);
-      current.showPopover();
-      positionFallback(triggerEl, current);
-      setTriggerExpanded(triggerEl, true);
-      focusFirstAction(current);
-    });
-  }
-
-  function handleBeforeToggle(event: ToggleEvent): void {
-    if (event.newState === "closed" && !switching) {
-      if (activeTrigger !== null) {
-        const closedTrigger = activeTrigger;
-        setTriggerExpanded(closedTrigger, false);
-        activeTrigger = null;
-        clearDismissedTrigger();
-        dismissedTrigger = closedTrigger;
-        dismissedTimer = setTimeout(() => {
-          dismissedTimer = null;
-          dismissedTrigger = null;
-        }, 0);
-      }
-    }
-  }
-
-  function handlePopoverFocusOut(event: FocusEvent): void {
-    if (popoverEl === null || !popoverEl.matches(":popover-open")) {
-      return;
-    }
-    const related = event.relatedTarget;
-    if (related instanceof Node && (popoverEl.contains(related) || related === activeTrigger)) {
-      return;
-    }
-    if (related === null) {
-      queueMicrotask(() => {
-        if (
-          popoverEl !== null &&
-          popoverEl.matches(":popover-open") &&
-          !popoverEl.contains(document.activeElement) &&
-          document.activeElement !== activeTrigger
-        ) {
-          close(false);
-        }
+  function extraSearches(
+    target: SpeakerMenuTarget,
+    primary: string,
+  ): readonly { readonly name: string; readonly label: string }[] {
+    const out: { name: string; label: string }[] = [];
+    if (target.overrideSpeakerName && target.overrideSpeakerName !== primary) {
+      out.push({
+        name: target.overrideSpeakerName,
+        label: i18n.fmt(i18n.t.dialogue.reader.speakerMenu.searchOverride, {
+          name: target.overrideSpeakerName,
+        }),
       });
-      return;
     }
-    close(false);
-  }
-
-  function handleFallbackViewportChange(): void {
     if (
-      isAnchored ||
-      activeTrigger === null ||
-      popoverEl === null ||
-      !popoverEl.matches(":popover-open")
+      target.titleSpeakerName &&
+      target.titleSpeakerName !== primary &&
+      target.titleSpeakerName !== target.overrideSpeakerName
     ) {
-      return;
+      out.push({
+        name: target.titleSpeakerName,
+        label: i18n.fmt(i18n.t.dialogue.reader.speakerMenu.searchTitle, {
+          name: target.titleSpeakerName,
+        }),
+      });
     }
-    if (!activeTrigger.isConnected) {
-      close(false);
-      return;
-    }
-    const rect = activeTrigger.getBoundingClientRect();
-    if (
-      rect.bottom < 0 ||
-      rect.top > window.innerHeight ||
-      rect.right < 0 ||
-      rect.left > window.innerWidth
-    ) {
-      close(false);
-      return;
-    }
-    positionFallback(activeTrigger, popoverEl);
-  }
-
-  function handlePopoverKeydown(event: KeyboardEvent): void {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      close(true);
-    }
+    return out;
   }
 </script>
 
-<svelte:window onscroll={handleFallbackViewportChange} onresize={handleFallbackViewportChange} />
-
-<div
-  bind:this={popoverEl}
-  popover="auto"
-  role="dialog"
-  aria-label={target !== null
-    ? formatMessage(t.dialogue.reader.speakerMenu.ariaLabel, { name: target.displayName })
-    : undefined}
-  tabindex="-1"
-  data-anchored={isAnchored ? "true" : "false"}
-  onbeforetoggle={handleBeforeToggle}
-  onfocusout={handlePopoverFocusOut}
-  onkeydown={handlePopoverKeydown}
-  style:--pop-top={`${popTop}px`}
-  style:--pop-left={`${popLeft}px`}
-  class="speaker-action-popover w-64 max-w-[calc(100vw-1rem)] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg"
+<AnchoredPopover
+  bind:this={popoverRef}
+  align="start"
+  fallbackWidth={256}
+  fallbackHeight={168}
+  ariaLabel={(target: SpeakerMenuTarget) =>
+    i18n.fmt(i18n.t.dialogue.reader.speakerMenu.ariaLabel, { name: target.displayName })}
+  class="w-64 max-w-[calc(100vw-1rem)] p-1.5"
 >
-  {#if target !== null}
+  {#snippet children(target: SpeakerMenuTarget, { close })}
+    {const targetLang = $derived(target.locale === "CHS" ? "zh-Hans" : "en")}
+    {const primarySearchName = $derived(
+      target.speakerName ??
+        target.overrideSpeakerName ??
+        target.titleSpeakerName ??
+        target.displayName,
+    )}
+    {const spotlightName = $derived(
+      target.spotlightSpeakerName !== undefined ? target.spotlightSpeakerName : target.speakerName,
+    )}
+    {const canSpotlight = $derived(
+      isBounded && onToggleSpotlight !== undefined && spotlightName !== null,
+    )}
+    {const isSpotlighted = $derived(spotlightName !== null && selectedSpeakers.has(spotlightName))}
+
     <div class="flex items-start justify-between gap-2 border-b border-border-subtle px-2 py-1.5">
       <div class="flex min-w-0 flex-col">
         <span lang={targetLang} class="truncate text-xs font-semibold text-foreground">
           {target.displayName}
         </span>
-        {#if target.speakerName && target.speakerName !== target.displayName}
-          <span lang={targetLang} class="truncate text-[11px] text-muted-foreground">
-            {target.speakerName}
-          </span>
-        {/if}
-        {#if target.titleSpeakerName && target.titleSpeakerName !== target.displayName}
-          <span lang={targetLang} class="truncate text-[11px] text-muted-foreground">
-            {target.titleSpeakerName}
-          </span>
-        {/if}
+        {#each [target.speakerName, target.titleSpeakerName] as sub, i (i)}
+          {#if sub && sub !== target.displayName}
+            <span lang={targetLang} class="truncate text-[11px] text-muted-foreground">{sub}</span>
+          {/if}
+        {/each}
       </div>
       <button
         type="button"
         onclick={() => close(true)}
-        aria-label={t.dialogue.reader.speakerMenu.close}
-        title={t.dialogue.reader.speakerMenu.close}
-        class="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+        aria-label={i18n.t.dialogue.reader.speakerMenu.close}
+        title={i18n.t.dialogue.reader.speakerMenu.close}
+        class="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted hover:text-foreground"
       >
         <X class="size-3.5" aria-hidden="true" />
       </button>
@@ -352,71 +130,46 @@
 
     <div class="mt-1 flex flex-col gap-0.5 text-xs">
       {#if canSpotlight && spotlightName !== null}
-        {const spName = $derived(spotlightName)}
         <button
           type="button"
           data-popover-action=""
           onclick={() => {
-            const currentTarget = target;
             close(true);
-            if (currentTarget !== null) {
-              onToggleSpotlight?.(spName, currentTarget);
-            }
+            onToggleSpotlight?.(spotlightName, target);
           }}
-          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+          class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
         >
           <Funnel class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
           <span>
             {isSpotlighted
-              ? t.dialogue.reader.speakerMenu.unspotlightInCollection
-              : t.dialogue.reader.speakerMenu.spotlightInCollection}
+              ? i18n.t.dialogue.reader.speakerMenu.unspotlightInCollection
+              : i18n.t.dialogue.reader.speakerMenu.spotlightInCollection}
           </span>
         </button>
       {/if}
 
       <AppLink
-        href={allTextHref}
+        href={buildSpeakerUrl(target, primarySearchName)}
         data-popover-action=""
         onclick={() => close(false)}
-        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left font-medium text-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
       >
         <Search class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <span>{t.dialogue.reader.speakerMenu.searchAllText}</span>
+        <span>{i18n.t.dialogue.reader.speakerMenu.searchAllText}</span>
       </AppLink>
 
-      {#if extraOverrideName !== null}
+      {#each extraSearches(target, primarySearchName) as extra (extra.name)}
         <div class="mt-1 border-t border-border-subtle pt-1">
           <AppLink
-            href={buildSpeakerUrl(extraOverrideName)}
+            href={buildSpeakerUrl(target, extra.name)}
             onclick={() => close(false)}
-            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
           >
             <Search class="size-3 shrink-0" aria-hidden="true" />
-            <span lang={targetLang} class="truncate">
-              {formatMessage(t.dialogue.reader.speakerMenu.searchOverride, {
-                name: extraOverrideName,
-              })}
-            </span>
+            <span lang={targetLang} class="truncate">{extra.label}</span>
           </AppLink>
         </div>
-      {/if}
-
-      {#if extraTitleName !== null}
-        <div class="mt-1 border-t border-border-subtle pt-1">
-          <AppLink
-            href={buildSpeakerUrl(extraTitleName)}
-            onclick={() => close(false)}
-            class="flex w-full min-w-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
-            <Search class="size-3 shrink-0" aria-hidden="true" />
-            <span lang={targetLang} class="truncate">
-              {formatMessage(t.dialogue.reader.speakerMenu.searchTitle, {
-                name: extraTitleName,
-              })}
-            </span>
-          </AppLink>
-        </div>
-      {/if}
+      {/each}
     </div>
-  {/if}
-</div>
+  {/snippet}
+</AnchoredPopover>

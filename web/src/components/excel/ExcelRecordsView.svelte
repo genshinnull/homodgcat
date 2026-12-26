@@ -2,11 +2,8 @@
   import { router } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
   import Braces from "@lucide/svelte/icons/braces";
-  import Check from "@lucide/svelte/icons/check";
   import ChevronRight from "@lucide/svelte/icons/chevron-right";
-  import CircleX from "@lucide/svelte/icons/circle-x";
   import Clock from "@lucide/svelte/icons/clock";
-  import Copy from "@lucide/svelte/icons/copy";
   import Crosshair from "@lucide/svelte/icons/crosshair";
   import Search from "@lucide/svelte/icons/search";
   import X from "@lucide/svelte/icons/x";
@@ -15,19 +12,27 @@
 
   import BilingualText from "@/components/search/BilingualText.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import { AppLink, PageSizeSelector, SearchInput } from "@/components/shared";
+  import {
+    AppLink,
+    CopyButton,
+    EmptyState,
+    ErrorAlert,
+    SearchInput,
+    SegmentedToggle,
+    StatusBadge,
+  } from "@/components/shared";
   import { Button } from "@/components/ui/button";
-  import { Input } from "@/components/ui/input";
   import type {
     ExcelFileQueryState,
     ExcelRecordTextField,
-    ExcelRecordView,
     ExcelRecordsResponse,
     SecondaryText,
   } from "@/generated/types";
+  import { valueColorClass } from "@/lib/excel-format.ts";
   import { parseCanonicalJsonLine } from "@/lib/excel-json.ts";
   import { buildExcelFileUrl, parseJumpInput } from "@/lib/excel-url.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
+  import { ClipboardCopy } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
@@ -40,6 +45,11 @@
 
   let { filename, state: queryState, data, error, onOpenHistory }: Props = $props();
 
+  const clipboard = new ClipboardCopy();
+  onDestroy(clipboard.dispose);
+
+  const f = $derived(i18n.t.excel.file);
+  const r = $derived(i18n.t.search.results);
   let filterInput = $derived(queryState.q);
   let jumpInput = $derived(
     queryState.record !== null
@@ -48,23 +58,12 @@
         ? `L${queryState.line}`
         : "",
   );
-  let copiedId = $state<string | null>(null);
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let expandedRawJson = $derived.by<Record<string, boolean>>(() => {
-    void filename;
-    void data.page;
-    void data.query;
-    return {};
-  });
+  let expandedRawJson = $derived.by<Record<string, boolean>>(
+    () => (void filename, void data.page, void data.query, {}),
+  );
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
   const primaryLang = $derived(data.locale === "CHS" ? "zh-Hans" : "en");
   const secondaryLocale = $derived(data.secondary_locale ?? null);
-  const searchLocaleLabel = $derived(
-    secondaryLocale !== null ? `${data.locale}/${secondaryLocale}` : data.locale,
-  );
   const records = $derived(data.records ?? []);
   const idFieldLabel = $derived(data.id_field ?? "id");
   const currentPage = $derived(data.page ?? queryState.page);
@@ -75,226 +74,135 @@
   );
   const isSingleTextlessJump = $derived(
     !isFiltered &&
-      data.highlight_record_index !== null &&
-      data.highlight_record_index !== undefined &&
+      data.highlight_record_index != null &&
       data.matched_total === 1 &&
       records.length === 1 &&
       (records[0]?.text_fields?.length ?? 0) === 0,
   );
   const targetRecordIdx = $derived(
-    data.highlight_record_index !== null && data.highlight_record_index !== undefined
+    data.highlight_record_index != null
       ? records.findIndex((rec) => rec.record_index === data.highlight_record_index)
       : -1,
   );
-  const rangeStart = $derived(records.length > 0 ? (currentPage - 1) * currentLimit + 1 : 0);
-  const rangeEnd = $derived(records.length > 0 ? rangeStart + records.length - 1 : 0);
-
-  onDestroy(() => {
-    if (copyTimer !== null) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
+  const summaryText = $derived.by(() => {
+    const start = records.length > 0 ? (currentPage - 1) * currentLimit + 1 : 0;
+    const range = {
+      start: i18n.num(start),
+      end: i18n.num(records.length > 0 ? start + records.length - 1 : 0),
+    };
+    const matched = i18n.num(data.matched_total);
+    if (isFiltered) {
+      return data.matched_capped
+        ? i18n.fmt(f.matchedCappedSummary, { matched })
+        : i18n.fmt(f.matchedSummary, { ...range, matched });
     }
+    if (records.length === 0) return "";
+    return !isSingleTextlessJump && data.matched_total < data.total_records
+      ? i18n.fmt(f.resultsSummaryLocalized, {
+          ...range,
+          localized: matched,
+          total: i18n.num(data.total_records),
+        })
+      : i18n.fmt(f.resultsSummary, { ...range, total: matched });
   });
+  const pageSizeOptions = $derived(
+    [25, 50].map((value) => ({ value, label: i18n.fmt(f.pageSizeOption, { count: value }) })),
+  );
 
-  function formatCount(value: number): string {
-    return numberFormatter.format(value);
-  }
+  const buildUrl = (overrides: Parameters<typeof buildExcelFileUrl>[1] = {}): string =>
+    buildExcelFileUrl(filename, {
+      channel: queryState.channel,
+      locale: queryState.locale,
+      secondaryLocale: queryState.secondary_locale,
+      view: "records",
+      limit: queryState.limit,
+      ...overrides,
+    });
+  const buildPageUrl = (page: number): string => buildUrl({ q: queryState.q, page });
+  const buildJsonLineHref = (line: number): string =>
+    buildUrl({ view: "json", line, limit: undefined });
 
-  async function copyValue(id: string, value: string): Promise<void> {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(value);
-      copiedId = id;
-      if (copyTimer !== null) {
-        clearTimeout(copyTimer);
-      }
-      copyTimer = setTimeout(() => {
-        copiedId = null;
-        copyTimer = null;
-      }, 1600);
-    } catch {
-      return;
-    }
-  }
-
-  function submitFilter(event: SubmitEvent): void {
-    event.preventDefault();
-    const cleaned = filterInput.trim();
-    router.get(
-      buildExcelFileUrl(filename, {
-        channel: queryState.channel,
-        locale: queryState.locale,
-        secondaryLocale: queryState.secondary_locale,
-        view: "records",
-        q: cleaned,
-        page: 1,
-        limit: queryState.limit,
-      }),
-    );
-  }
+  const toSecondaryText = (field: ExcelRecordTextField): SecondaryText | null =>
+    field.secondary_text == null
+      ? null
+      : {
+          doc_id: field.secondary_doc_id ?? 0,
+          text: field.secondary_text,
+          rubies: [],
+          version_spans: "",
+          pair_first_seen: "",
+        };
 
   function handleClearFilter(): void {
     filterInput = "";
-    router.get(
-      buildExcelFileUrl(filename, {
-        channel: queryState.channel,
-        locale: queryState.locale,
-        secondaryLocale: queryState.secondary_locale,
-        view: "records",
-        limit: queryState.limit,
-      }),
-    );
+    router.get(buildUrl());
   }
 
   function submitJump(event: SubmitEvent): void {
     event.preventDefault();
     const target = parseJumpInput(jumpInput, { defaultBare: "record" });
-    if (target === null) {
-      return;
-    }
+    if (target === null) return;
     router.get(
-      buildExcelFileUrl(filename, {
-        channel: queryState.channel,
-        locale: queryState.locale,
-        secondaryLocale: queryState.secondary_locale,
-        view: "records",
+      buildUrl({
         line: target.kind === "line" ? target.line : null,
         record: target.kind === "record" ? target.recordId : null,
-        limit: queryState.limit,
       }),
     );
-  }
-
-  function handleLimitChange(nextLimit: number): void {
-    router.get(
-      buildExcelFileUrl(filename, {
-        channel: queryState.channel,
-        locale: queryState.locale,
-        secondaryLocale: queryState.secondary_locale,
-        view: "records",
-        q: queryState.q,
-        line: queryState.line,
-        record: queryState.record,
-        page: 1,
-        limit: nextLimit,
-      }),
-    );
-  }
-
-  function buildPageUrl(targetPage: number): string {
-    return buildExcelFileUrl(filename, {
-      channel: queryState.channel,
-      locale: queryState.locale,
-      secondaryLocale: queryState.secondary_locale,
-      view: "records",
-      q: queryState.q,
-      page: targetPage,
-      limit: queryState.limit,
-    });
-  }
-
-  function buildJsonLineHref(line: number): string {
-    return buildExcelFileUrl(filename, {
-      channel: queryState.channel,
-      locale: queryState.locale,
-      secondaryLocale: queryState.secondary_locale,
-      view: "json",
-      line,
-    });
-  }
-
-  function buildFullTableRecordHref(line: number): string {
-    return buildExcelFileUrl(filename, {
-      channel: queryState.channel,
-      locale: queryState.locale,
-      secondaryLocale: queryState.secondary_locale,
-      view: "records",
-      line,
-      limit: queryState.limit,
-    });
-  }
-
-  function toSecondaryText(field: ExcelRecordTextField): SecondaryText | null {
-    if (field.secondary_text === null || field.secondary_text === undefined) {
-      return null;
-    }
-    return {
-      doc_id: field.secondary_doc_id ?? 0,
-      text: field.secondary_text,
-      rubies: [],
-      version_spans: "",
-      pair_first_seen: "",
-    };
-  }
-
-  function valueColorClass(kind: "string" | "number" | "keyword" | "punct"): string {
-    if (kind === "string") {
-      return "text-code-string";
-    }
-    if (kind === "number") {
-      return "text-code-number";
-    }
-    if (kind === "keyword") {
-      return "text-code-keyword";
-    }
-    return "text-muted-foreground";
   }
 
   const scrollTargetIntoView: Attachment<HTMLElement> = (node) => {
     void data.highlight_line;
     void data.highlight_record_index;
-    if (typeof window === "undefined") {
-      return;
-    }
-    let frame1 = 0;
-    let frame2 = 0;
-    frame1 = window.requestAnimationFrame(() => {
-      frame2 = window.requestAnimationFrame(() => {
-        node.scrollIntoView({ block: "center", behavior: "auto" });
-      });
+    if (typeof window === "undefined") return;
+    let f2 = 0;
+    const f1 = window.requestAnimationFrame(() => {
+      f2 = window.requestAnimationFrame(() =>
+        node.scrollIntoView({ block: "center", behavior: "auto" }),
+      );
     });
     return () => {
-      window.cancelAnimationFrame(frame1);
-      window.cancelAnimationFrame(frame2);
+      window.cancelAnimationFrame(f1);
+      window.cancelAnimationFrame(f2);
     };
   };
-
-  function statusBadgeLabel(kind: ExcelRecordView["change_kind"]): string | null {
-    if (kind === "added") {
-      return t.excel.file.statusAdded;
-    }
-    if (kind === "modified") {
-      return t.excel.file.statusModified;
-    }
-    return null;
-  }
 </script>
+
+{#snippet textOrUnresolved(text: string | null | undefined, lang: string, locale: string)}
+  {#if text != null}
+    <div {lang} class="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground">
+      {text}
+    </div>
+  {:else}
+    <p class="text-xs text-muted-foreground italic">{i18n.fmt(f.unresolvedHash, { locale })}</p>
+  {/if}
+{/snippet}
 
 <div class="flex flex-col gap-4">
   <div class="flex flex-col gap-3 rounded-xl border border-border bg-card p-3.5">
     <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
       <search class="min-w-0 flex-1">
-        <form onsubmit={submitFilter} class="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <form
+          onsubmit={(e) => {
+            e.preventDefault();
+            router.get(buildUrl({ q: filterInput.trim(), page: 1 }));
+          }}
+          class="flex flex-col gap-2 sm:flex-row sm:items-center"
+        >
           <SearchInput
             bind:value={filterInput}
-            ariaLabel={t.excel.file.filterLabel}
-            placeholder={formatMessage(t.excel.file.filterPlaceholderText, {
-              locale: searchLocaleLabel,
+            ariaLabel={f.filterLabel}
+            placeholder={i18n.fmt(f.filterPlaceholderText, {
+              locale: secondaryLocale !== null ? `${data.locale}/${secondaryLocale}` : data.locale,
             })}
             class="min-w-0 flex-1"
           />
-
           <div class="flex shrink-0 items-center gap-1.5">
             <Button type="submit">
-              <Search class="size-3.5" aria-hidden="true" />
-              <span>{t.excel.file.filterSubmit}</span>
+              <Search class="size-3.5" aria-hidden="true" /><span>{f.filterSubmit}</span>
             </Button>
             {#if isFiltered}
               <Button type="button" variant="outline" onclick={handleClearFilter}>
-                <X class="size-3.5" aria-hidden="true" />
-                <span>{t.excel.file.filterClear}</span>
+                <X class="size-3.5" aria-hidden="true" /><span>{f.filterClear}</span>
               </Button>
             {/if}
           </div>
@@ -304,16 +212,15 @@
       <div class="hidden h-6 w-px shrink-0 bg-border lg:block" aria-hidden="true"></div>
 
       <form onsubmit={submitJump} class="flex shrink-0 items-center gap-1.5">
-        <Input
+        <input
           type="text"
           bind:value={jumpInput}
-          aria-label={t.excel.file.jumpLabel}
-          placeholder={t.excel.file.jumpPlaceholderRecords}
-          class="w-40"
+          aria-label={f.jumpLabel}
+          placeholder={f.jumpPlaceholderRecords}
+          class="h-8 w-40 min-w-0 rounded-lg border border-input bg-transparent px-2.5 py-1 text-base transition-colors outline-none placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-sm md:placeholder:text-sm dark:bg-input/30"
         />
         <Button type="submit" variant="outline">
-          <Crosshair class="size-3.5" aria-hidden="true" />
-          <span>{t.excel.file.jumpSubmit}</span>
+          <Crosshair class="size-3.5" aria-hidden="true" /><span>{f.jumpSubmit}</span>
         </Button>
       </form>
     </div>
@@ -322,116 +229,65 @@
       class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2.5 text-xs"
     >
       <div class="flex flex-wrap items-center gap-2 text-muted-foreground">
-        {#if isFiltered}
-          {#if data.matched_capped}
-            <span class="font-medium text-foreground">
-              {formatMessage(t.excel.file.matchedCappedSummary, {
-                matched: formatCount(data.matched_total),
-              })}
-            </span>
-          {:else}
-            <span class="font-medium text-foreground">
-              {formatMessage(t.excel.file.matchedSummary, {
-                matched: formatCount(data.matched_total),
-                start: formatCount(rangeStart),
-                end: formatCount(rangeEnd),
-              })}
-            </span>
-          {/if}
-        {:else if records.length > 0}
-          <span>
-            {#if !isSingleTextlessJump && data.matched_total < data.total_records}
-              {formatMessage(t.excel.file.resultsSummaryLocalized, {
-                start: formatCount(rangeStart),
-                end: formatCount(rangeEnd),
-                localized: formatCount(data.matched_total),
-                total: formatCount(data.total_records),
-              })}
-            {:else}
-              {formatMessage(t.excel.file.resultsSummary, {
-                start: formatCount(rangeStart),
-                end: formatCount(rangeEnd),
-                total: formatCount(data.matched_total),
-              })}
-            {/if}
-          </span>
+        {#if summaryText}
+          <span class={isFiltered ? "font-medium text-foreground" : undefined}>{summaryText}</span>
         {/if}
-
-        {#if data.highlight_record_index !== null && data.highlight_record_index !== undefined && data.highlight_line !== null && data.highlight_line !== undefined}
+        {#if data.highlight_record_index != null && data.highlight_line != null}
           <span
             class="inline-flex items-center gap-1 rounded-full border border-primary/35 bg-accent px-2 py-0.5 font-mono text-accent-foreground"
           >
-            {formatMessage(t.excel.file.jumpedToRecord, {
-              index: formatCount(data.highlight_record_index),
-              line: formatCount(data.highlight_line),
+            {i18n.fmt(f.jumpedToRecord, {
+              index: i18n.num(data.highlight_record_index),
+              line: i18n.num(data.highlight_line),
             })}
           </span>
         {/if}
       </div>
 
-      <PageSizeSelector
+      <SegmentedToggle
+        options={pageSizeOptions}
         value={queryState.limit}
-        options={[25, 50]}
-        ariaLabel={t.excel.file.pageSizeLabel}
-        formatOption={(count) => formatMessage(t.excel.file.pageSizeOption, { count })}
-        onSelect={handleLimitChange}
+        onSelect={(limit) =>
+          router.get(
+            buildUrl({
+              q: queryState.q,
+              line: queryState.line,
+              record: queryState.record,
+              page: 1,
+              limit,
+            }),
+          )}
+        ariaLabel={f.pageSizeLabel}
+        size="responsive"
+        mono
       />
     </div>
   </div>
 
   {#if error !== null}
-    <div
-      role="alert"
-      class="flex items-start gap-2 rounded-lg border border-diff-del-border bg-diff-del px-3.5 py-2.5 text-sm text-diff-del-foreground"
-    >
-      <CircleX class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-      <span>{error}</span>
-    </div>
+    <ErrorAlert message={error} />
   {/if}
 
   {#if records.length === 0}
-    <div
-      class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card px-6 py-10 text-center"
-    >
-      {#if isOutOfRangePage}
-        <h2 class="text-base font-semibold text-foreground">
-          {formatMessage(t.excel.file.pageOutOfRangeTitle, { page: formatCount(currentPage) })}
-        </h2>
-        <p class="max-w-md text-sm text-muted-foreground">
-          {formatMessage(t.excel.file.pageOutOfRangeBody, {
-            total: formatCount(data.matched_total),
-          })}
-        </p>
-        <AppLink
-          href={buildPageUrl(1)}
-          prefetch
-          class="inline-flex h-8 items-center rounded-md border border-border bg-surface-subtle px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-        >
-          {t.excel.file.backToFirstPage}
-        </AppLink>
-      {:else}
-        <h2 class="text-base font-semibold text-foreground">{t.excel.file.emptyRecordsTitle}</h2>
-        <p class="max-w-md text-sm text-muted-foreground">
-          {#if isFiltered}
-            {t.excel.file.emptyRecordsBody}
-          {:else if data.total_records > 0}
-            {t.excel.file.emptyLocalizedTableBody}
-          {:else}
-            {t.excel.file.emptyTableBody}
-          {/if}
-        </p>
-        {#if isFiltered}
-          <Button variant="outline" size="sm" onclick={handleClearFilter}>
-            {t.excel.file.filterClear}
-          </Button>
-        {/if}
-      {/if}
-    </div>
+    <EmptyState
+      title={isOutOfRangePage
+        ? i18n.fmt(f.pageOutOfRangeTitle, { page: i18n.num(currentPage) })
+        : f.emptyRecordsTitle}
+      message={isOutOfRangePage
+        ? i18n.fmt(f.pageOutOfRangeBody, { total: i18n.num(data.matched_total) })
+        : isFiltered
+          ? f.emptyRecordsBody
+          : data.total_records > 0
+            ? f.emptyLocalizedTableBody
+            : f.emptyTableBody}
+      actionLabel={isOutOfRangePage ? f.backToFirstPage : isFiltered ? f.filterClear : undefined}
+      actionHref={isOutOfRangePage ? buildPageUrl(1) : undefined}
+      onAction={!isOutOfRangePage && isFiltered ? handleClearFilter : undefined}
+    />
   {:else}
     <div class="flex flex-col gap-3">
       {#each records as rec, idx (`rec-${filename}-${rec.record_index}-${rec.start_line}`)}
         {const isTargetRecord = $derived(data.highlight_record_index === rec.record_index)}
-        {const statusLabel = $derived(statusBadgeLabel(rec.change_kind))}
         {const textFields = $derived(rec.text_fields ?? [])}
         {const hasTargetField = $derived(
           isTargetRecord && textFields.some((fld) => data.highlight_line === fld.line),
@@ -444,7 +300,7 @@
           class={cn(
             "flex flex-col overflow-hidden rounded-xl border bg-card",
             isTargetRecord ? "border-primary ring-2 ring-ring/35" : "border-border",
-            idx >= 8 && (targetRecordIdx < 0 || idx > targetRecordIdx) && "deferred-excel-card",
+            idx >= 8 && (targetRecordIdx < 0 || idx > targetRecordIdx) && "deferred-card",
           )}
         >
           <div
@@ -454,62 +310,51 @@
             )}
           >
             <div class="flex flex-wrap items-center gap-2">
-              {#if rec.record_id !== null && rec.record_id !== undefined}
+              {#if rec.record_id != null}
                 <span class="inline-flex items-baseline gap-1 font-mono text-sm">
                   <span lang="en" class="text-xs text-muted-foreground">
-                    {formatMessage(t.excel.file.recordIdPrefix, { field: idFieldLabel })}
+                    {i18n.fmt(f.recordIdPrefix, { field: idFieldLabel })}
                   </span>
                   <span lang="en" class="font-semibold text-foreground">{rec.record_id}</span>
                 </span>
                 <span lang="en" class="font-mono text-xs text-muted-foreground">
-                  #{formatCount(rec.record_index)}
+                  #{i18n.num(rec.record_index)}
                 </span>
               {:else}
                 <span class="font-mono text-sm font-semibold text-foreground">
-                  {formatMessage(t.excel.file.recordFallbackTitle, {
-                    index: formatCount(rec.record_index),
-                  })}
+                  {i18n.fmt(f.recordFallbackTitle, { index: i18n.num(rec.record_index) })}
                 </span>
               {/if}
 
-              {#if statusLabel !== null}
-                <span
-                  class={cn(
-                    "inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium",
-                    rec.change_kind === "added"
-                      ? "border-diff-add-border bg-diff-add text-diff-add-foreground"
-                      : "border-diff-mod-border bg-diff-mod text-diff-mod-foreground",
-                  )}
+              {#if rec.change_kind === "added" || rec.change_kind === "modified"}
+                <StatusBadge
+                  tone={rec.change_kind === "added" ? "add" : "mod"}
+                  class="py-0.5 text-xs"
                 >
-                  {statusLabel}
-                </span>
+                  {rec.change_kind === "added" ? f.statusAdded : f.statusModified}
+                </StatusBadge>
               {/if}
             </div>
 
             <div class="flex flex-wrap items-center gap-1.5 text-xs">
               {#if isFiltered}
                 <AppLink
-                  href={buildFullTableRecordHref(rec.start_line)}
+                  href={buildUrl({ line: rec.start_line })}
                   prefetch
-                  class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                  class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
                 >
-                  <span>
-                    {formatMessage(t.excel.file.inFullTableLink, {
-                      line: formatCount(rec.start_line),
-                    })}
-                  </span>
+                  {i18n.fmt(f.inFullTableLink, { line: i18n.num(rec.start_line) })}
                 </AppLink>
               {/if}
-
               <AppLink
                 href={buildJsonLineHref(rec.start_line)}
                 prefetch
-                class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                class="inline-flex h-7 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 font-mono text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
               >
                 <span>
-                  {formatMessage(t.excel.file.openLineInJson, {
-                    start: formatCount(rec.start_line),
-                    end: formatCount(rec.end_line),
+                  {i18n.fmt(f.openLineInJson, {
+                    start: i18n.num(rec.start_line),
+                    end: i18n.num(rec.end_line),
                   })}
                 </span>
                 <ArrowUpRight class="size-3" aria-hidden="true" />
@@ -519,19 +364,11 @@
 
           <div class="flex flex-col divide-y divide-border-subtle">
             {#if textFields.length === 0}
-              <p class="px-4 py-3 text-xs text-muted-foreground italic">
-                {t.excel.file.noLocalizedFields}
-              </p>
+              <p class="px-4 py-3 text-xs text-muted-foreground italic">{f.noLocalizedFields}</p>
             {:else}
               {#each textFields as fld (`fld-${rec.record_index}-${fld.line}-${fld.text_key}`)}
                 {const isTargetField = $derived(data.highlight_line === fld.line)}
-                {const hashCopyKey = $derived(
-                  `hash:${rec.record_index}:${fld.line}:${fld.text_key}`,
-                )}
-                {const textCopyKey = $derived(
-                  `txt:${rec.record_index}:${fld.line}:${fld.text_key}`,
-                )}
-                {const secObj = $derived(toSecondaryText(fld))}
+                {const fieldScope = $derived(`${rec.record_index}:${fld.line}:${fld.text_key}`)}
                 <div
                   {@attach isTargetField ? scrollTargetIntoView : undefined}
                   class={cn(
@@ -550,139 +387,91 @@
                       <button
                         type="button"
                         onclick={() => onOpenHistory(fld.text_key)}
-                        title={formatMessage(t.excel.file.jsonOpenHashHistory, {
-                          hash: fld.text_key,
-                        })}
-                        class="inline-flex items-center rounded-md border border-border-subtle bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                        title={i18n.fmt(f.jsonOpenHashHistory, { hash: fld.text_key })}
+                        class="inline-flex items-center rounded-md border border-border-subtle bg-card px-1.5 py-0.5 font-mono text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
                       >
                         <span lang="en">#{fld.text_key}</span>
                       </button>
-                      <button
-                        type="button"
-                        onclick={() => void copyValue(hashCopyKey, fld.text_key)}
-                        aria-label={t.search.results.copyKey}
-                        title={copiedId === hashCopyKey
-                          ? t.search.results.copiedKey
-                          : t.search.results.copyKey}
-                        class="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                      >
-                        {#if copiedId === hashCopyKey}
-                          <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-                        {:else}
-                          <Copy class="size-3" aria-hidden="true" />
-                        {/if}
-                      </button>
+                      <CopyButton
+                        copied={clipboard.isCopied(`hash:${fieldScope}`)}
+                        onclick={() =>
+                          void clipboard.copy(`hash:${fieldScope}`, fld.text_key, 1600)}
+                        label={r.copyKey}
+                        copiedLabel={r.copiedKey}
+                        variant="ghost"
+                        class="rounded-sm"
+                      />
                       <AppLink
                         href={buildJsonLineHref(fld.line)}
                         prefetch
-                        aria-label={`L${fld.line} — ${t.excel.file.tabJson}`}
-                        title={`L${fld.line} — ${t.excel.file.tabJson}`}
-                        class="font-mono text-xs text-muted-foreground transition-colors hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+                        aria-label={`L${fld.line} — ${f.tabJson}`}
+                        title={`L${fld.line} — ${f.tabJson}`}
+                        class="font-mono text-xs text-muted-foreground transition-colors hover:text-primary hover:underline focus-visible:rounded-sm"
                       >
                         L{fld.line}
                       </AppLink>
                     </div>
 
                     <div class="flex shrink-0 items-center gap-1.5">
-                      {#if secondaryLocale === null && fld.text !== null && fld.text !== undefined}
-                        <button
-                          type="button"
-                          onclick={() => void copyValue(textCopyKey, fld.text ?? "")}
-                          aria-label={formatMessage(t.search.results.copyLocaleText, {
-                            locale: data.locale,
-                          })}
-                          title={copiedId === textCopyKey
-                            ? t.search.results.copiedText
-                            : formatMessage(t.search.results.copyLocaleText, {
-                                locale: data.locale,
-                              })}
-                          class="inline-flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                        >
-                          {#if copiedId === textCopyKey}
-                            <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-                          {:else}
-                            <Copy class="size-3" aria-hidden="true" />
-                          {/if}
-                        </button>
+                      {#if secondaryLocale === null && fld.text != null}
+                        <CopyButton
+                          copied={clipboard.isCopied(`txt:${fieldScope}`)}
+                          onclick={() =>
+                            void clipboard.copy(`txt:${fieldScope}`, fld.text ?? "", 1600)}
+                          label={i18n.fmt(r.copyLocaleText, { locale: data.locale })}
+                          copiedLabel={r.copiedText}
+                          variant="ghost"
+                          class="rounded-sm"
+                        />
                       {/if}
                       <Button
                         variant="outline"
                         size="xs"
                         onclick={() => onOpenHistory(fld.text_key)}
                       >
-                        <Clock class="size-3" aria-hidden="true" />
-                        <span>{t.search.results.historyButton}</span>
+                        <Clock class="size-3" aria-hidden="true" /><span>{r.historyButton}</span>
                       </Button>
                     </div>
                   </div>
 
-                  {#if secondaryLocale !== null}
-                    {#if fld.text !== null && fld.text !== undefined}
-                      <BilingualText
-                        primaryLocale={data.locale}
-                        primaryText={fld.text}
-                        primaryRubies={[]}
-                        {secondaryLocale}
-                        secondary={secObj}
-                        showLocaleHeaders={true}
-                        collapsible={true}
-                        copiedSlot={copiedId === `${textCopyKey}:primary`
-                          ? "primary"
-                          : copiedId === `${textCopyKey}:secondary`
-                            ? "secondary"
-                            : null}
-                        onCopyText={(slot, txt) => void copyValue(`${textCopyKey}:${slot}`, txt)}
-                      />
-                    {:else}
-                      <div class="grid gap-3 md:grid-cols-2">
-                        <div class="flex min-w-0 flex-col gap-1">
-                          <span
-                            lang="en"
-                            class="font-mono text-xs font-medium text-muted-foreground"
-                          >
-                            {data.locale}
-                          </span>
-                          <p class="text-xs text-muted-foreground italic">
-                            {formatMessage(t.excel.file.unresolvedHash, { locale: data.locale })}
-                          </p>
-                        </div>
+                  {#if secondaryLocale !== null && fld.text != null}
+                    <BilingualText
+                      primaryLocale={data.locale}
+                      primaryText={fld.text}
+                      primaryRubies={[]}
+                      {secondaryLocale}
+                      secondary={toSecondaryText(fld)}
+                      showLocaleHeaders
+                      collapsible
+                      copiedSlot={clipboard.isCopied(`txt:${fieldScope}:primary`)
+                        ? "primary"
+                        : clipboard.isCopied(`txt:${fieldScope}:secondary`)
+                          ? "secondary"
+                          : null}
+                      onCopyText={(slot, txt) =>
+                        void clipboard.copy(`txt:${fieldScope}:${slot}`, txt, 1600)}
+                    />
+                  {:else if secondaryLocale !== null}
+                    <div class="grid gap-3 md:grid-cols-2">
+                      {#each [[data.locale, primaryLang, null, false], [secondaryLocale, secondaryLocale === "CHS" ? "zh-Hans" : "en", fld.secondary_text, true]] as const as [loc, lang, txt, isSec] (loc)}
                         <div
-                          class="flex min-w-0 flex-col gap-1 md:border-l md:border-border-subtle md:pl-4"
+                          class={cn(
+                            "flex min-w-0 flex-col gap-1",
+                            isSec && "md:border-l md:border-border-subtle md:pl-4",
+                          )}
                         >
                           <span
                             lang="en"
                             class="font-mono text-xs font-medium text-muted-foreground"
                           >
-                            {secondaryLocale}
+                            {loc}
                           </span>
-                          {#if fld.secondary_text !== null && fld.secondary_text !== undefined}
-                            <div
-                              lang={secondaryLocale === "CHS" ? "zh-Hans" : "en"}
-                              class="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground"
-                            >
-                              {fld.secondary_text}
-                            </div>
-                          {:else}
-                            <p class="text-xs text-muted-foreground italic">
-                              {formatMessage(t.excel.file.unresolvedHash, {
-                                locale: secondaryLocale,
-                              })}
-                            </p>
-                          {/if}
+                          {@render textOrUnresolved(txt, lang, loc)}
                         </div>
-                      </div>
-                    {/if}
-                  {:else if fld.text !== null && fld.text !== undefined}
-                    <div
-                      lang={primaryLang}
-                      class="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground"
-                    >
-                      {fld.text}
+                      {/each}
                     </div>
                   {:else}
-                    <p class="text-xs text-muted-foreground italic">
-                      {formatMessage(t.excel.file.unresolvedHash, { locale: data.locale })}
-                    </p>
+                    {@render textOrUnresolved(fld.text, primaryLang, data.locale)}
                   {/if}
                 </div>
               {/each}
@@ -700,7 +489,7 @@
             class="details-disclosure border-t border-border-subtle bg-surface-subtle/60"
           >
             <summary
-              class="flex cursor-pointer items-center justify-between gap-2 px-4 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+              class="flex cursor-pointer items-center justify-between gap-2 px-4 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:-outline-offset-2"
             >
               <span class="inline-flex items-center gap-1.5">
                 <ChevronRight
@@ -709,13 +498,9 @@
                 />
                 <Braces class="size-3.5 shrink-0" aria-hidden="true" />
                 <span>
-                  {#if (rec.other_field_count ?? 0) > 0}
-                    {formatMessage(t.excel.file.rawJsonToggle, {
-                      count: formatCount(rec.other_field_count ?? 0),
-                    })}
-                  {:else}
-                    {t.excel.file.rawJsonTogglePlain}
-                  {/if}
+                  {(rec.other_field_count ?? 0) > 0
+                    ? i18n.count(f.rawJsonToggle, rec.other_field_count ?? 0)
+                    : f.rawJsonTogglePlain}
                 </span>
               </span>
             </summary>
@@ -726,19 +511,16 @@
                 <div
                   class="flex justify-end border-b border-border-subtle bg-surface-subtle/50 px-3 py-1.5"
                 >
-                  <button
-                    type="button"
-                    onclick={() => void copyValue(jsonCopyKey, rec.raw_json ?? "")}
-                    class="inline-flex h-6 items-center gap-1 rounded-md border border-border-subtle bg-card px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-                  >
-                    {#if copiedId === jsonCopyKey}
-                      <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-                      <span>{t.excel.file.copiedJson}</span>
-                    {:else}
-                      <Copy class="size-3" aria-hidden="true" />
-                      <span>{t.excel.file.copyJson}</span>
-                    {/if}
-                  </button>
+                  <CopyButton
+                    copied={clipboard.isCopied(jsonCopyKey)}
+                    onclick={() => void clipboard.copy(jsonCopyKey, rec.raw_json ?? "", 1600)}
+                    label={f.copyJson}
+                    copiedLabel={f.copiedJson}
+                    displayText={f.copyJson}
+                    copiedDisplayText={f.copiedJson}
+                    size="xs"
+                    class="px-2 text-xs font-medium"
+                  />
                 </div>
                 <div class="overflow-x-auto px-3 py-2.5">
                   <pre

@@ -2,7 +2,7 @@
   import type { Attachment } from "svelte/attachments";
 
   import type { MinimapLineEntry, MinimapModel } from "@/lib/dialogue-script.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import { formatDialogueSpeaker } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -15,6 +15,8 @@
     stickyMobile?: boolean;
     onScrubToLine: (line: MinimapLineEntry, options?: { readonly dragging: boolean }) => void;
   }
+
+  const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
 
   let {
     model,
@@ -33,78 +35,38 @@
   let rafId: number | null = null;
   let lastScrubbedLine: MinimapLineEntry | null = null;
 
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-
+  const rt = $derived(i18n.t.dialogue.reader);
   const targetFrac = $derived(
     targetLineIndex !== null && visibleLines.length > 0
       ? (targetLineIndex + 0.5) / visibleLines.length
       : null,
   );
-
-  const hoverLine = $derived.by(() => {
-    if (hoverFrac === null || visibleLines.length === 0) {
-      return null;
-    }
-    const idx = Math.max(
-      0,
-      Math.min(visibleLines.length - 1, Math.floor(hoverFrac * visibleLines.length)),
-    );
-    return { index: idx, item: visibleLines[idx]! };
-  });
-
-  const hoverTooltipText = $derived.by(() => {
-    if (hoverLine === null) {
-      return "";
-    }
-    const speaker =
-      "line" in hoverLine.item
-        ? (formatDialogueSpeaker(hoverLine.item.line)?.displayName ??
-          t.dialogue.reader.narratorLabel)
-        : (hoverLine.item.primaryCueLabel ?? t.dialogue.reader.unvoicedLineLabel);
-    const stepLabel = hoverLine.item.subquestLabel
-      ? hoverLine.item.subquestLabel
-      : hoverLine.item.isUnattached
-        ? t.dialogue.reader.unattachedConversations
-        : null;
-    if (stepLabel !== null) {
-      return formatMessage(t.dialogue.reader.minimapTooltipWithStep, {
-        index: hoverLine.index + 1,
-        speaker,
-        step: stepLabel,
-      });
-    }
-    return formatMessage(t.dialogue.reader.minimapTooltip, {
-      index: hoverLine.index + 1,
-      speaker,
-    });
-  });
-
   const currentLineNow = $derived(
-    Math.max(
-      1,
-      Math.min(model.totalVisibleLines, Math.round(lensTopFrac * model.totalVisibleLines) + 1),
-    ),
+    clamp(Math.round(lensTopFrac * model.totalVisibleLines) + 1, 1, model.totalVisibleLines),
   );
+  const hoverTooltipText = $derived.by(() => {
+    if (hoverFrac === null || visibleLines.length === 0) return "";
+    const idx = clamp(Math.floor(hoverFrac * visibleLines.length), 0, visibleLines.length - 1);
+    const item = visibleLines[idx]!;
+    const speaker =
+      "line" in item
+        ? (formatDialogueSpeaker(item.line)?.displayName ?? rt.narratorLabel)
+        : (item.primaryCueLabel ?? rt.unvoicedLineLabel);
+    const step = item.subquestLabel || (item.isUnattached ? rt.unattachedConversations : null);
+    return step !== null
+      ? i18n.fmt(rt.minimapTooltipWithStep, { index: idx + 1, speaker, step })
+      : i18n.fmt(rt.minimapTooltip, { index: idx + 1, speaker });
+  });
 
   function resolveStickyHeaderOffset(): number {
-    if (typeof window === "undefined" || window.innerWidth < 1024) {
-      return 0;
-    }
+    if (typeof window === "undefined" || window.innerWidth < 1024) return 0;
     if (typeof document !== "undefined") {
-      const rootStyle = window.getComputedStyle(document.documentElement);
-      const raw = rootStyle.getPropertyValue("--sticky-header-offset").trim();
-      if (raw.endsWith("rem")) {
-        const rem = Number.parseFloat(raw);
-        const rootPx = Number.parseFloat(rootStyle.fontSize) || 16;
-        if (!Number.isNaN(rem)) {
-          return rem * rootPx;
-        }
-      } else if (raw.endsWith("px")) {
-        const px = Number.parseFloat(raw);
-        if (!Number.isNaN(px)) {
-          return px;
-        }
+      const style = window.getComputedStyle(document.documentElement);
+      const raw = style.getPropertyValue("--sticky-header-offset").trim();
+      const val = Number.parseFloat(raw);
+      if (!Number.isNaN(val)) {
+        if (raw.endsWith("rem")) return val * (Number.parseFloat(style.fontSize) || 16);
+        if (raw.endsWith("px")) return val;
       }
     }
     return 53;
@@ -112,44 +74,40 @@
 
   function syncViewportLens(): void {
     rafId = null;
-    if (typeof window === "undefined" || scriptContainer === null) {
-      return;
-    }
+    if (typeof window === "undefined" || scriptContainer === null) return;
     const rect = scriptContainer.getBoundingClientRect();
     const totalHeight = Math.max(1, rect.height);
     const headerOffset = resolveStickyHeaderOffset();
-    const viewportHeight = Math.max(80, window.innerHeight - headerOffset);
-    const heightFrac = Math.max(0.04, Math.min(1, viewportHeight / totalHeight));
-    const scrolledInto = Math.max(0, headerOffset - rect.top);
-    const maxTopFrac = Math.max(0, 1 - heightFrac);
-    const topFrac = Math.max(0, Math.min(maxTopFrac, scrolledInto / totalHeight));
-    lensTopFrac = topFrac;
+    const heightFrac = clamp(
+      Math.max(80, window.innerHeight - headerOffset) / totalHeight,
+      0.04,
+      1,
+    );
     lensHeightFrac = heightFrac;
+    lensTopFrac = clamp(
+      Math.max(0, headerOffset - rect.top) / totalHeight,
+      0,
+      Math.max(0, 1 - heightFrac),
+    );
   }
 
-  function scheduleLensSync(): void {
-    if (typeof window === "undefined" || rafId !== null) {
-      return;
+  const scheduleLensSync = (): void => {
+    if (typeof window !== "undefined" && rafId === null) {
+      rafId = window.requestAnimationFrame(syncViewportLens);
     }
-    rafId = window.requestAnimationFrame(syncViewportLens);
-  }
+  };
 
   const bindLensSync: Attachment = () => {
     void visibleLines.length;
     const targetEl = scriptContainer;
     scheduleLensSync();
-    let observer: ResizeObserver | null = null;
-    if (targetEl !== null && typeof ResizeObserver !== "undefined") {
-      observer = new ResizeObserver(() => {
-        scheduleLensSync();
-      });
-      observer.observe(targetEl);
-    }
+    const observer =
+      targetEl !== null && typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(scheduleLensSync)
+        : null;
+    if (observer && targetEl) observer.observe(targetEl);
     return () => {
-      if (observer !== null) {
-        observer.disconnect();
-        observer = null;
-      }
+      observer?.disconnect();
       if (rafId !== null && typeof window !== "undefined") {
         window.cancelAnimationFrame(rafId);
         rafId = null;
@@ -158,197 +116,225 @@
   };
 
   function scrubAtFraction(frac: number, isDragging: boolean): void {
-    if (visibleLines.length === 0) {
-      return;
-    }
-    const clamped = Math.max(0, Math.min(0.9999, frac));
-    const idx = Math.floor(clamped * visibleLines.length);
-    const target = visibleLines[idx];
+    const target = visibleLines[Math.floor(clamp(frac, 0, 0.9999) * visibleLines.length)];
     if (target !== undefined) {
       lastScrubbedLine = target;
       onScrubToLine(target, { dragging: isDragging });
     }
   }
 
-  function fractionFromVerticalEvent(event: PointerEvent, el: HTMLElement): number {
+  function fractionFromEvent(event: PointerEvent, el: HTMLElement, isVert: boolean): number {
     const rect = el.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (event.clientY - rect.top) / Math.max(1, rect.height)));
+    const pos = isVert ? event.clientY - rect.top : event.clientX - rect.left;
+    return clamp(pos / Math.max(1, isVert ? rect.height : rect.width), 0, 1);
   }
 
-  function fractionFromHorizontalEvent(event: PointerEvent, el: HTMLElement): number {
-    const rect = el.getBoundingClientRect();
-    return Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
-  }
-
-  function handleVerticalPointerDown(event: PointerEvent & { currentTarget: HTMLElement }): void {
+  function handlePointerDown(
+    event: PointerEvent & { currentTarget: HTMLElement },
+    isVert: boolean,
+  ): void {
     dragging = true;
     lastScrubbedLine = null;
     event.currentTarget.setPointerCapture(event.pointerId);
-    const frac = fractionFromVerticalEvent(event, event.currentTarget);
-    hoverFrac = frac;
+    const frac = fractionFromEvent(event, event.currentTarget, isVert);
+    if (isVert) hoverFrac = frac;
     scrubAtFraction(frac, true);
   }
 
-  function handleVerticalPointerMove(event: PointerEvent & { currentTarget: HTMLElement }): void {
-    const frac = fractionFromVerticalEvent(event, event.currentTarget);
-    hoverFrac = frac;
-    if (dragging) {
-      scrubAtFraction(frac, true);
+  function handlePointerMove(
+    event: PointerEvent & { currentTarget: HTMLElement },
+    isVert: boolean,
+  ): void {
+    if (!isVert && !dragging) return;
+    const frac = fractionFromEvent(event, event.currentTarget, isVert);
+    if (isVert) hoverFrac = frac;
+    if (dragging) scrubAtFraction(frac, true);
+  }
+
+  function handlePointerUp(event: PointerEvent & { currentTarget: HTMLElement }): void {
+    if (!dragging) return;
+    dragging = false;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (lastScrubbedLine !== null) {
+      const finalTarget = lastScrubbedLine;
+      lastScrubbedLine = null;
+      onScrubToLine(finalTarget, { dragging: false });
     }
   }
 
-  function handleVerticalPointerUp(event: PointerEvent & { currentTarget: HTMLElement }): void {
-    if (dragging) {
-      dragging = false;
-      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-      if (lastScrubbedLine !== null) {
-        const finalTarget = lastScrubbedLine;
-        lastScrubbedLine = null;
-        onScrubToLine(finalTarget, { dragging: false });
-      }
-    }
-  }
-
-  function handleHorizontalPointerDown(event: PointerEvent & { currentTarget: HTMLElement }): void {
-    dragging = true;
-    lastScrubbedLine = null;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    scrubAtFraction(fractionFromHorizontalEvent(event, event.currentTarget), true);
-  }
-
-  function handleHorizontalPointerMove(event: PointerEvent & { currentTarget: HTMLElement }): void {
-    if (dragging) {
-      scrubAtFraction(fractionFromHorizontalEvent(event, event.currentTarget), true);
-    }
+  function handleKeydown(event: KeyboardEvent, isVert: boolean): void {
+    const forward =
+      event.key === "ArrowDown" ||
+      event.key === "PageDown" ||
+      (!isVert && event.key === "ArrowRight");
+    const backward =
+      event.key === "ArrowUp" || event.key === "PageUp" || (!isVert && event.key === "ArrowLeft");
+    if (!forward && !backward) return;
+    event.preventDefault();
+    const currentIdx = Math.round(lensTopFrac * Math.max(0, model.totalVisibleLines - 1));
+    const step = Math.max(1, Math.round(model.totalVisibleLines * 0.05));
+    const idx = clamp(currentIdx + (forward ? step : -step), 0, model.totalVisibleLines - 1);
+    const next = visibleLines[idx];
+    if (next) onScrubToLine(next, { dragging: false });
   }
 </script>
+
+{#snippet minimapTrack(isVert: boolean)}
+  <div
+    role="slider"
+    tabindex="0"
+    aria-label={rt.minimapAriaLabel}
+    aria-orientation={isVert ? "vertical" : "horizontal"}
+    aria-valuemin={1}
+    aria-valuemax={model.totalVisibleLines}
+    aria-valuenow={currentLineNow}
+    onpointerdown={(e) => handlePointerDown(e, isVert)}
+    onpointermove={(e) => handlePointerMove(e, isVert)}
+    onpointerup={handlePointerUp}
+    onpointercancel={handlePointerUp}
+    onpointerleave={isVert
+      ? () => {
+          if (!dragging) hoverFrac = null;
+        }
+      : undefined}
+    onkeydown={(e) => handleKeydown(e, isVert)}
+    class={cn(
+      "relative flex cursor-pointer overflow-hidden rounded-full border border-border p-0.5 focus-visible:outline-offset-2",
+      isVert
+        ? cn("h-full bg-card/90 shadow-sm backdrop-blur-xs", changesMode ? "w-8" : "w-7")
+        : "flex-col gap-0.5 bg-card",
+    )}
+  >
+    {#if changesMode && (isVert || model.changeTicks.length > 0)}
+      <div
+        class={cn(
+          "relative",
+          isVert ? "h-full w-2 shrink-0 border-r border-border-subtle/70" : "h-1.5 w-full",
+        )}
+      >
+        {#each model.changeTicks as tick (`${isVert ? "v" : "h"}-${tick.convKey}-${tick.nodeId}-${tick.visibleIndex}`)}
+          <span
+            style:--pos={`${tick.posFrac * 100}%`}
+            class={cn(
+              "absolute rounded-xs",
+              isVert
+                ? "top-[var(--pos)] right-px left-px min-h-[5px] -translate-y-1/2"
+                : "top-0 bottom-0 left-[var(--pos)] min-w-[4px] -translate-x-1/2",
+              tick.kind === "modified" ? "bg-diff-mod-foreground" : "bg-diff-add-foreground",
+            )}
+            aria-hidden="true"
+          ></span>
+        {/each}
+      </div>
+    {/if}
+
+    <div
+      class={cn("relative overflow-hidden rounded-full", isVert ? "h-full flex-1" : "h-2.5 w-full")}
+    >
+      {#each model.bands as band, bandIdx (`${isVert ? "v" : "h"}b-${bandIdx}`)}
+        <span
+          style:--b-start={`${band.startFrac * 100}%`}
+          style:--b-size={`${Math.max(0.5, (band.endFrac - band.startFrac) * 100)}%`}
+          style:--b-bg={band.color}
+          style:--b-op={band.isMuted ? "0.18" : "0.78"}
+          class={cn(
+            "absolute bg-[var(--b-bg)] opacity-[var(--b-op)]",
+            isVert
+              ? "top-[var(--b-start)] right-0 left-0 h-[var(--b-size)]"
+              : "top-0 bottom-0 left-[var(--b-start)] w-[var(--b-size)]",
+          )}
+          aria-hidden="true"
+        ></span>
+      {/each}
+
+      {#each model.dividers as divider (`${isVert ? "v" : "h"}d-${divider.subquestId}`)}
+        <span
+          style:--pos={`${divider.posFrac * 100}%`}
+          class={cn(
+            "pointer-events-none absolute bg-background/80",
+            isVert
+              ? "top-[var(--pos)] right-0 left-0 h-px"
+              : "top-0 bottom-0 left-[var(--pos)] w-px",
+          )}
+          aria-hidden="true"
+        ></span>
+      {/each}
+
+      {#if model.unattachedStartFrac !== null}
+        <span
+          style:--a-start={`${model.unattachedStartFrac * 100}%`}
+          class={cn(
+            "minimap-appendix-overlay pointer-events-none absolute right-0 bottom-0",
+            isVert ? "top-[var(--a-start)] left-0" : "top-0 left-[var(--a-start)]",
+          )}
+          aria-hidden="true"
+        ></span>
+        {#if model.unattachedStartFrac > 0}
+          <span
+            style:--pos={`${model.unattachedStartFrac * 100}%`}
+            class={cn(
+              "pointer-events-none absolute border-dashed border-foreground/75",
+              isVert
+                ? "top-[var(--pos)] right-0 left-0 border-t-2"
+                : "top-0 bottom-0 left-[var(--pos)] border-l-2",
+            )}
+            aria-hidden="true"
+          ></span>
+        {/if}
+      {/if}
+
+      {#if targetFrac !== null}
+        <span
+          style:--pos={`${targetFrac * 100}%`}
+          class={cn(
+            "pointer-events-none absolute bg-primary shadow-xs",
+            isVert
+              ? "top-[var(--pos)] right-0 left-0 h-1 -translate-y-1/2"
+              : "top-0 bottom-0 left-[var(--pos)] w-1 -translate-x-1/2",
+          )}
+          aria-hidden="true"
+        ></span>
+      {/if}
+
+      <div
+        style:--l-start={`${lensTopFrac * 100}%`}
+        style:--l-size={`${lensHeightFrac * 100}%`}
+        class={cn(
+          "pointer-events-none absolute border border-foreground/70 bg-background/35",
+          isVert
+            ? "top-[var(--l-start)] right-0 left-0 h-[var(--l-size)] rounded-sm shadow-xs"
+            : "top-0 bottom-0 left-[var(--l-start)] w-[var(--l-size)] rounded-xs",
+        )}
+        aria-hidden="true"
+      ></div>
+    </div>
+  </div>
+{/snippet}
 
 <svelte:window onscroll={scheduleLensSync} onresize={scheduleLensSync} />
 
 {#if model.totalVisibleLines > 0}
   <aside
     {@attach bindLensSync}
-    aria-label={t.dialogue.reader.minimapAriaLabel}
+    aria-label={rt.minimapAriaLabel}
     class="fixed top-[calc(var(--sticky-header-offset)+1rem)] right-2.5 bottom-20 z-20 hidden select-none lg:flex lg:items-stretch"
   >
     {#if hoverFrac !== null && hoverTooltipText.length > 0}
       <div
         role="tooltip"
-        style:--pos={`${Math.max(4, Math.min(92, hoverFrac * 100))}%`}
+        style:--pos={`${clamp(hoverFrac * 100, 4, 92)}%`}
         class="pointer-events-none absolute top-[var(--pos)] right-full mr-2.5 max-w-60 -translate-y-1/2 truncate rounded-md border border-border bg-popover px-2.5 py-1 text-xs font-medium text-popover-foreground shadow-md"
       >
         {hoverTooltipText}
       </div>
     {/if}
-
-    <div
-      role="slider"
-      tabindex="0"
-      aria-label={t.dialogue.reader.minimapAriaLabel}
-      aria-orientation="vertical"
-      aria-valuemin={1}
-      aria-valuemax={model.totalVisibleLines}
-      aria-valuenow={currentLineNow}
-      onpointerdown={handleVerticalPointerDown}
-      onpointermove={handleVerticalPointerMove}
-      onpointerup={handleVerticalPointerUp}
-      onpointercancel={handleVerticalPointerUp}
-      onpointerleave={() => {
-        if (!dragging) {
-          hoverFrac = null;
-        }
-      }}
-      onkeydown={(event) => {
-        const currentIdx = Math.round(lensTopFrac * Math.max(0, model.totalVisibleLines - 1));
-        const step = Math.max(1, Math.round(model.totalVisibleLines * 0.05));
-        if (event.key === "ArrowDown" || event.key === "PageDown") {
-          event.preventDefault();
-          const next = visibleLines[Math.min(model.totalVisibleLines - 1, currentIdx + step)];
-          if (next) onScrubToLine(next, { dragging: false });
-        } else if (event.key === "ArrowUp" || event.key === "PageUp") {
-          event.preventDefault();
-          const prev = visibleLines[Math.max(0, currentIdx - step)];
-          if (prev) onScrubToLine(prev, { dragging: false });
-        }
-      }}
-      class={cn(
-        "relative flex h-full cursor-pointer overflow-hidden rounded-full border border-border bg-card/90 p-0.5 shadow-sm backdrop-blur-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-        changesMode ? "w-8" : "w-7",
-      )}
-    >
-      {#if changesMode}
-        <div class="relative h-full w-2 shrink-0 border-r border-border-subtle/70">
-          {#each model.changeTicks as tick (`ct-${tick.convKey}-${tick.nodeId}-${tick.visibleIndex}`)}
-            <span
-              style:--pos={`${tick.posFrac * 100}%`}
-              class={cn(
-                "absolute top-[var(--pos)] right-px left-px min-h-[5px] -translate-y-1/2 rounded-xs",
-                tick.kind === "modified" ? "bg-diff-mod-foreground" : "bg-diff-add-foreground",
-              )}
-              aria-hidden="true"
-            ></span>
-          {/each}
-        </div>
-      {/if}
-
-      <div class="relative h-full flex-1 overflow-hidden rounded-full">
-        {#each model.bands as band, bandIdx (`b-${bandIdx}`)}
-          <span
-            style:--band-top={`${band.startFrac * 100}%`}
-            style:--band-h={`${Math.max(0.5, (band.endFrac - band.startFrac) * 100)}%`}
-            style:--band-bg={band.color}
-            style:--band-op={band.isMuted ? "0.18" : "0.78"}
-            class="absolute top-[var(--band-top)] right-0 left-0 h-[var(--band-h)] bg-[var(--band-bg)] opacity-[var(--band-op)]"
-            aria-hidden="true"
-          ></span>
-        {/each}
-
-        {#each model.dividers as divider (`d-${divider.subquestId}`)}
-          <span
-            style:--pos={`${divider.posFrac * 100}%`}
-            class="pointer-events-none absolute top-[var(--pos)] right-0 left-0 h-px bg-background/80"
-            aria-hidden="true"
-          ></span>
-        {/each}
-
-        {#if model.unattachedStartFrac !== null}
-          <span
-            style:--appendix-top={`${model.unattachedStartFrac * 100}%`}
-            class="minimap-appendix-overlay pointer-events-none absolute top-[var(--appendix-top)] right-0 bottom-0 left-0"
-            aria-hidden="true"
-          ></span>
-        {/if}
-
-        {#if model.unattachedStartFrac !== null && model.unattachedStartFrac > 0}
-          <span
-            style:--pos={`${model.unattachedStartFrac * 100}%`}
-            class="pointer-events-none absolute top-[var(--pos)] right-0 left-0 border-t-2 border-dashed border-foreground/75"
-            aria-hidden="true"
-          ></span>
-        {/if}
-
-        {#if targetFrac !== null}
-          <span
-            style:--pos={`${targetFrac * 100}%`}
-            class="pointer-events-none absolute top-[var(--pos)] right-0 left-0 h-1 -translate-y-1/2 bg-primary shadow-xs"
-            aria-hidden="true"
-          ></span>
-        {/if}
-
-        <div
-          style:--lens-top={`${lensTopFrac * 100}%`}
-          style:--lens-h={`${lensHeightFrac * 100}%`}
-          class="pointer-events-none absolute top-[var(--lens-top)] right-0 left-0 h-[var(--lens-h)] rounded-sm border border-foreground/70 bg-background/35 shadow-xs"
-          aria-hidden="true"
-        ></div>
-      </div>
-    </div>
+    {@render minimapTrack(true)}
   </aside>
 
   <div
-    aria-label={t.dialogue.reader.minimapAriaLabel}
+    aria-label={rt.minimapAriaLabel}
     class={cn(
       "select-none lg:hidden",
       stickyMobile
@@ -356,94 +342,7 @@
         : "rounded-xl border border-border bg-background/95 px-2.5 py-1.5 shadow-xs backdrop-blur-xs",
     )}
   >
-    <div
-      role="slider"
-      tabindex="0"
-      aria-label={t.dialogue.reader.minimapAriaLabel}
-      aria-orientation="horizontal"
-      aria-valuemin={1}
-      aria-valuemax={model.totalVisibleLines}
-      aria-valuenow={currentLineNow}
-      onpointerdown={handleHorizontalPointerDown}
-      onpointermove={handleHorizontalPointerMove}
-      onpointerup={handleVerticalPointerUp}
-      onpointercancel={handleVerticalPointerUp}
-      onkeydown={(event) => {
-        const currentIdx = Math.round(lensTopFrac * Math.max(0, model.totalVisibleLines - 1));
-        const step = Math.max(1, Math.round(model.totalVisibleLines * 0.05));
-        if (event.key === "ArrowRight" || event.key === "ArrowDown" || event.key === "PageDown") {
-          event.preventDefault();
-          const next = visibleLines[Math.min(model.totalVisibleLines - 1, currentIdx + step)];
-          if (next) onScrubToLine(next, { dragging: false });
-        } else if (event.key === "ArrowLeft" || event.key === "ArrowUp" || event.key === "PageUp") {
-          event.preventDefault();
-          const prev = visibleLines[Math.max(0, currentIdx - step)];
-          if (prev) onScrubToLine(prev, { dragging: false });
-        }
-      }}
-      class="relative flex cursor-pointer flex-col gap-0.5 overflow-hidden rounded-full border border-border bg-card p-0.5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-    >
-      {#if changesMode && model.changeTicks.length > 0}
-        <div class="relative h-1.5 w-full">
-          {#each model.changeTicks as tick (`mct-${tick.convKey}-${tick.nodeId}-${tick.visibleIndex}`)}
-            <span
-              style:--pos={`${tick.posFrac * 100}%`}
-              class={cn(
-                "absolute top-0 bottom-0 left-[var(--pos)] min-w-[4px] -translate-x-1/2 rounded-xs",
-                tick.kind === "modified" ? "bg-diff-mod-foreground" : "bg-diff-add-foreground",
-              )}
-              aria-hidden="true"
-            ></span>
-          {/each}
-        </div>
-      {/if}
-      <div class="relative h-2.5 w-full overflow-hidden rounded-full">
-        {#each model.bands as band, bandIdx (`mb-${bandIdx}`)}
-          <span
-            style:--band-left={`${band.startFrac * 100}%`}
-            style:--band-w={`${Math.max(0.5, (band.endFrac - band.startFrac) * 100)}%`}
-            style:--band-bg={band.color}
-            style:--band-op={band.isMuted ? "0.18" : "0.78"}
-            class="absolute top-0 bottom-0 left-[var(--band-left)] w-[var(--band-w)] bg-[var(--band-bg)] opacity-[var(--band-op)]"
-            aria-hidden="true"
-          ></span>
-        {/each}
-        {#each model.dividers as divider (`md-${divider.subquestId}`)}
-          <span
-            style:--pos={`${divider.posFrac * 100}%`}
-            class="pointer-events-none absolute top-0 bottom-0 left-[var(--pos)] w-px bg-background/80"
-            aria-hidden="true"
-          ></span>
-        {/each}
-        {#if model.unattachedStartFrac !== null}
-          <span
-            style:--appendix-left={`${model.unattachedStartFrac * 100}%`}
-            class="minimap-appendix-overlay pointer-events-none absolute top-0 right-0 bottom-0 left-[var(--appendix-left)]"
-            aria-hidden="true"
-          ></span>
-        {/if}
-        {#if model.unattachedStartFrac !== null && model.unattachedStartFrac > 0}
-          <span
-            style:--pos={`${model.unattachedStartFrac * 100}%`}
-            class="pointer-events-none absolute top-0 bottom-0 left-[var(--pos)] border-l-2 border-dashed border-foreground/75"
-            aria-hidden="true"
-          ></span>
-        {/if}
-        {#if targetFrac !== null}
-          <span
-            style:--pos={`${targetFrac * 100}%`}
-            class="pointer-events-none absolute top-0 bottom-0 left-[var(--pos)] w-1 -translate-x-1/2 bg-primary shadow-xs"
-            aria-hidden="true"
-          ></span>
-        {/if}
-        <div
-          style:--lens-left={`${lensTopFrac * 100}%`}
-          style:--lens-w={`${lensHeightFrac * 100}%`}
-          class="pointer-events-none absolute top-0 bottom-0 left-[var(--lens-left)] w-[var(--lens-w)] rounded-xs border border-foreground/70 bg-background/35"
-          aria-hidden="true"
-        ></div>
-      </div>
-    </div>
+    {@render minimapTrack(false)}
   </div>
 {/if}
 

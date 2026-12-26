@@ -1,5 +1,6 @@
 <script lang="ts">
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
+  import type { HighlightSpan, RubyAnnotation, RubyHighlight } from "@/generated/types";
   import type { AnnotatedDiffBlock } from "@/lib/text-render.ts";
 
   interface Props {
@@ -9,43 +10,38 @@
   let { block }: Props = $props();
 </script>
 
-{#if block.kind === "equal"}
-  {#if block.text.length > 0}
-    <AnnotatedText
-      text={block.text}
-      rubies={block.rubies}
-      highlights={block.highlights}
-      rubyHighlights={block.rubyHighlights}
-    />
+{#snippet blockText(
+  text: string,
+  rubies: readonly RubyAnnotation[],
+  highlights: readonly HighlightSpan[],
+  rubyHighlights: readonly RubyHighlight[] = [],
+)}
+  {#if text.length > 0}
+    <AnnotatedText {text} {rubies} {highlights} {rubyHighlights} />
   {:else}
     <span class="block min-h-4" aria-hidden="true">&nbsp;</span>
   {/if}
+{/snippet}
+
+{#if block.kind === "equal"}
+  {@render blockText(block.text, block.rubies, block.highlights, block.rubyHighlights)}
 {:else if block.kind === "insert"}
   <ins
     class="block rounded-md border border-diff-add-border bg-diff-add px-2 py-0.5 text-diff-add-foreground no-underline"
   >
-    {#if block.text.length > 0}
-      <AnnotatedText
-        text={block.text}
-        rubies={block.rubies}
-        highlights={block.highlights}
-        rubyHighlights={block.rubyHighlights}
-      />
-    {:else}
-      <span class="block min-h-4" aria-hidden="true">&nbsp;</span>
-    {/if}
+    {@render blockText(block.text, block.rubies, block.highlights, block.rubyHighlights)}
   </ins>
 {:else if block.kind === "delete"}
   <del
     class="block rounded-md border border-diff-del-border bg-diff-del px-2 py-0.5 break-words whitespace-pre-wrap text-diff-del-foreground line-through"
   >
-    {#if block.text.length > 0}{#if block.highlights.length > 0}<AnnotatedText
-          text={block.text}
-          rubies={[]}
-          highlights={block.highlights}
-        />{:else}{block.text}{/if}{:else}<span class="block min-h-4" aria-hidden="true">
+    {#if block.text.length === 0}<span class="block min-h-4" aria-hidden="true">
         &nbsp;
-      </span>{/if}
+      </span>{:else if block.highlights.length > 0}<AnnotatedText
+        text={block.text}
+        rubies={[]}
+        highlights={block.highlights}
+      />{:else}{block.text}{/if}
   </del>
 {:else}
   <span class="break-words whitespace-pre-wrap">

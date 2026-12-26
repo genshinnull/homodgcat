@@ -1,14 +1,12 @@
 <script lang="ts">
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
-  import Check from "@lucide/svelte/icons/check";
   import Clock from "@lucide/svelte/icons/clock";
-  import Copy from "@lucide/svelte/icons/copy";
   import MessagesSquare from "@lucide/svelte/icons/messages-square";
   import Table2 from "@lucide/svelte/icons/table-2";
 
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
-  import { AppLink } from "@/components/shared";
+  import { AppLink, CopyButton, StatusBadge } from "@/components/shared";
   import { Button } from "@/components/ui/button";
   import type {
     DialogueLineRef,
@@ -16,15 +14,13 @@
     SecondaryText,
     TextSearchQueryState,
   } from "@/generated/types";
+  import { isPoolCollectionKind } from "@/lib/dialogue-filter.ts";
+  import { buildSpeakerTooltip } from "@/lib/dialogue-script.ts";
   import { buildDialogueRefUrl, getCollectionKindLabel, getPoolLabel } from "@/lib/dialogue-url.ts";
   import { buildExcelRefUrl } from "@/lib/excel-url.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
-  import {
-    formatDialogueSpeaker,
-    shouldShowKeyVersionSpan,
-    type FormattedSpeakerSignals,
-  } from "@/lib/text-render.ts";
+  import { formatDialogueSpeaker, shouldShowKeyVersionSpan } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
@@ -45,26 +41,6 @@
     deferred?: boolean;
   }
 
-  interface ExcelRefChip {
-    readonly id: string;
-    readonly kind: "excel";
-    readonly href: string;
-    readonly label: string;
-    readonly matchCount: number;
-  }
-
-  interface DialogueRefChip {
-    readonly id: string;
-    readonly kind: "dialogue";
-    readonly href: string;
-    readonly speaker: FormattedSpeakerSignals | null;
-    readonly speakerTooltip: string | undefined;
-    readonly container: string;
-    readonly containerIsUiLabel: boolean;
-  }
-
-  type RefChip = ExcelRefChip | DialogueRefChip;
-
   let {
     keyItem,
     channel,
@@ -84,105 +60,42 @@
   }: Props = $props();
 
   let expandedRefs = $state(false);
-
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
+  const r = $derived(i18n.t.search.results);
   const keyCopyId = $derived(`key:${keyItem.text_key}`);
   const altCopyId = $derived(`alt:${keyItem.text_key}`);
 
-  function isPoolCollectionKind(kind: DialogueLineRef["collection_kind"]): boolean {
-    return kind === "talk_type" || kind === "global_dialog" || kind === "reminder";
-  }
-
   function formatDialogueContainer(ref: DialogueLineRef): string {
-    if (isPoolCollectionKind(ref.collection_kind)) {
-      return getPoolLabel(ref.collection_id, t);
-    }
+    if (isPoolCollectionKind(ref.collection_kind)) return getPoolLabel(ref.collection_id, i18n.t);
     const title = ref.collection_title?.trim() ?? "";
     if (
       ref.collection_kind === "homeworld" ||
       ref.collection_kind === "gcg" ||
       ref.collection_kind === "role_combat"
     ) {
-      const kindLabel = getCollectionKindLabel(ref.collection_kind, t);
-      return title.length > 0 ? `${kindLabel} · ${title}` : `${kindLabel} · ${ref.collection_id}`;
+      return `${getCollectionKindLabel(ref.collection_kind, i18n.t)} · ${title || ref.collection_id}`;
     }
-    const chapterParts: string[] = [];
-    if (ref.chapter_num && ref.chapter_num.trim().length > 0) {
-      chapterParts.push(ref.chapter_num.trim());
+    const ch = [ref.chapter_num?.trim(), ref.chapter_title?.trim()].filter(Boolean).join(" ");
+    if (ch && title && title !== ch && title !== (ref.chapter_title?.trim() ?? "")) {
+      return `${title} · ${ch}`;
     }
-    if (ref.chapter_title && ref.chapter_title.trim().length > 0) {
-      chapterParts.push(ref.chapter_title.trim());
-    }
-    const chapterLabel = chapterParts.join(" ");
-    if (
-      chapterLabel.length > 0 &&
-      title.length > 0 &&
-      title !== chapterLabel &&
-      title !== (ref.chapter_title?.trim() ?? "")
-    ) {
-      return `${title} · ${chapterLabel}`;
-    }
-    return chapterLabel || title || ref.activity_title || ref.collection_id;
+    return ch || title || ref.activity_title || ref.collection_id;
   }
 
-  function buildSpeakerTooltip(speaker: FormattedSpeakerSignals | null): string | undefined {
-    if (speaker === null) {
-      return undefined;
-    }
-    const sep = uiLang === "zh-Hans" ? "：" : ": ";
-    const parts: string[] = [];
-    if (speaker.primary !== null) {
-      parts.push(`${t.search.results.speakerRoleLabel}${sep}${speaker.primary}`);
-    }
-    if (speaker.override !== null) {
-      parts.push(`${t.search.results.speakerOverrideLabel}${sep}${speaker.override}`);
-    }
-    if (speaker.title !== null) {
-      parts.push(`${t.search.results.speakerTitleLabel}${sep}${speaker.title}`);
-    } else if (speaker.primary === null && speaker.override === null) {
-      parts.push(`${t.search.results.speakerTitleLabel}${sep}${speaker.displayName}`);
-    }
-    return parts.length > 0 ? parts.join(" · ") : undefined;
-  }
-
-  const refChips = $derived.by<readonly RefChip[]>(() => {
-    const chips: RefChip[] = [];
-    const excelRefs = keyItem.excel_refs ?? [];
-    for (let i = 0; i < excelRefs.length; i += 1) {
-      const ref = excelRefs[i];
-      if (!ref) {
-        continue;
-      }
-      chips.push({
-        id: `excel-${i}-${ref.filename}-${ref.first_line}`,
-        kind: "excel",
-        href: buildExcelRefUrl(ref, {
-          channel,
-          locale,
-          secondaryLocale,
-        }),
-        label: formatMessage(t.search.results.excelRefBadge, {
-          filename: ref.filename,
-          line: ref.first_line,
-        }),
-        matchCount: ref.match_count ?? 1,
-      });
-    }
-    const dialogueRefs = keyItem.dialogue_refs ?? [];
-    for (let i = 0; i < dialogueRefs.length; i += 1) {
-      const ref = dialogueRefs[i];
-      if (!ref) {
-        continue;
-      }
+  const refChips = $derived([
+    ...(keyItem.excel_refs ?? []).map((ref, i) => ({
+      id: `excel-${i}-${ref.filename}-${ref.first_line}`,
+      kind: "excel" as const,
+      href: buildExcelRefUrl(ref, { channel, locale, secondaryLocale }),
+      label: i18n.fmt(r.excelRefBadge, { filename: ref.filename, line: ref.first_line }),
+      matchCount: ref.match_count ?? 1,
+    })),
+    ...(keyItem.dialogue_refs ?? []).map((ref, i) => {
       const speaker = formatDialogueSpeaker(ref);
       const dupKey =
-        ref.dialog_node_id !== null && ref.dialog_node_id !== undefined
-          ? `${ref.collection_id}#${ref.dialog_node_id}`
-          : null;
-      chips.push({
+        ref.dialog_node_id != null ? `${ref.collection_id}#${ref.dialog_node_id}` : null;
+      return {
         id: `dlg-${i}-${ref.collection_id}-${ref.dialog_node_id ?? ref.conversation_key ?? i}`,
-        kind: "dialogue",
+        kind: "dialogue" as const,
         href: buildDialogueRefUrl(ref, {
           channel,
           locale,
@@ -191,31 +104,23 @@
           disambiguateConv: dupKey !== null && duplicateNodeKeys.has(dupKey),
         }),
         speaker,
-        speakerTooltip: buildSpeakerTooltip(speaker),
+        speakerTooltip: buildSpeakerTooltip(speaker, i18n.lang, i18n.t),
         container: formatDialogueContainer(ref),
         containerIsUiLabel: isPoolCollectionKind(ref.collection_kind),
-      });
-    }
-    return chips;
-  });
+      };
+    }),
+  ]);
 
   const visibleChips = $derived(expandedRefs ? refChips : refChips.slice(0, 3));
-  const hiddenCount = $derived(refChips.length - visibleChips.length);
-  const altDiff = $derived(
-    altSecondary?.change?.kind === "modified" ? (altSecondary.change.diff ?? []) : [],
-  );
+  const altMod = $derived(altSecondary?.change?.kind === "modified" ? altSecondary.change : null);
+  const altDiff = $derived(altMod?.diff ?? []);
   const showAltDiff = $derived(changelog !== null && diffViewMode === "diff" && altDiff.length > 0);
-  const altCopyLabel = $derived(
-    secondaryLocale !== null
-      ? formatMessage(t.search.results.copyLocaleText, { locale: secondaryLocale })
-      : "",
-  );
 </script>
 
 <li
   class={cn(
     "flex flex-col gap-1.5 rounded-lg border border-border-subtle bg-surface-subtle px-3 py-2",
-    deferred && "deferred-key-row",
+    deferred && "deferred-row",
   )}
 >
   <div class="flex flex-wrap items-center justify-between gap-2">
@@ -223,36 +128,25 @@
       <code lang="en" class="font-mono text-xs font-semibold break-all text-foreground">
         {keyItem.text_key}
       </code>
-
-      <button
-        type="button"
+      <CopyButton
+        copied={copiedId === keyCopyId}
         onclick={() => onCopy(keyCopyId, keyItem.text_key)}
-        aria-label={t.search.results.copyKey}
-        title={copiedId === keyCopyId ? t.search.results.copiedKey : t.search.results.copyKey}
-        class="inline-flex size-6 items-center justify-center rounded-md border border-border-subtle bg-card text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-      >
-        {#if copiedId === keyCopyId}
-          <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-        {:else}
-          <Copy class="size-3" aria-hidden="true" />
-        {/if}
-      </button>
-
+        label={r.copyKey}
+        copiedLabel={r.copiedKey}
+      />
       {#if shouldShowKeyVersionSpan(keyItem, valueFirstSeen, channel)}
         <span
           class="font-mono text-xs text-muted-foreground"
-          title={formatMessage(t.search.results.keySpanTooltip, {
-            version: keyItem.pair_first_seen,
-          })}
+          title={i18n.fmt(r.keySpanTooltip, { version: keyItem.pair_first_seen })}
         >
-          {formatMessage(t.search.results.keySpan, { spans: keyItem.version_spans })}
+          {i18n.fmt(r.keySpan, { spans: keyItem.version_spans })}
         </span>
       {/if}
     </div>
 
     <Button variant="outline" size="xs" onclick={() => onOpenHistory(keyItem.text_key)}>
       <Clock class="size-3" aria-hidden="true" />
-      <span>{t.search.results.historyButton}</span>
+      <span>{r.historyButton}</span>
     </Button>
   </div>
 
@@ -265,23 +159,14 @@
           <span
             class="mr-1.5 inline-flex items-center gap-1.5 font-mono font-medium text-muted-foreground"
           >
-            <span>
-              {formatMessage(t.search.results.altSecondaryLabel, {
-                locale: secondaryLocale,
-              })}
-            </span>
-            {#if altSecondary.change?.kind === "added"}
-              <span
-                class="inline-flex items-center rounded-full border border-diff-add-border bg-diff-add px-1.5 py-px font-sans text-[11px] font-medium text-diff-add-foreground"
+            <span>{i18n.fmt(r.altSecondaryLabel, { locale: secondaryLocale })}</span>
+            {#if altSecondary.change?.kind === "added" || altSecondary.change?.kind === "modified"}
+              <StatusBadge
+                tone={altSecondary.change.kind === "added" ? "add" : "mod"}
+                class="px-1.5 font-sans"
               >
-                {t.search.results.changeAdded}
-              </span>
-            {:else if altSecondary.change?.kind === "modified"}
-              <span
-                class="inline-flex items-center rounded-full border border-diff-mod-border bg-diff-mod px-1.5 py-px font-sans text-[11px] font-medium text-diff-mod-foreground"
-              >
-                {t.search.results.changeModified}
-              </span>
+                {altSecondary.change.kind === "added" ? r.changeAdded : r.changeModified}
+              </StatusBadge>
             {/if}
           </span>
           {#if !showAltDiff}
@@ -294,31 +179,22 @@
             </span>
           {/if}
         </div>
-        <button
-          type="button"
+        <CopyButton
+          copied={copiedId === altCopyId}
           onclick={() => onCopy(altCopyId, altSecondary.text)}
-          aria-label={altCopyLabel}
-          title={copiedId === altCopyId ? t.search.results.copiedText : altCopyLabel}
-          class="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-        >
-          {#if copiedId === altCopyId}
-            <Check class="size-3 text-diff-add-foreground" aria-hidden="true" />
-          {:else}
-            <Copy class="size-3" aria-hidden="true" />
-          {/if}
-        </button>
+          label={i18n.fmt(r.copyLocaleText, { locale: secondaryLocale })}
+          copiedLabel={r.copiedText}
+          variant="ghost"
+          class="rounded-sm"
+        />
       </div>
       {#if showAltDiff}
         <DiffView
           blocks={altDiff}
           text={altSecondary.text}
           rubies={altSecondary.rubies}
-          oldRubies={altSecondary.change?.kind === "modified"
-            ? altSecondary.change.old_rubies
-            : undefined}
-          oldHighlights={altSecondary.change?.kind === "modified"
-            ? (altSecondary.change.old_text_highlights ?? [])
-            : []}
+          oldRubies={altMod?.old_rubies}
+          oldHighlights={altMod?.old_text_highlights ?? []}
           lang={secondaryLang}
           textSize="xs"
         />
@@ -329,12 +205,12 @@
   {#if refChips.length > 0}
     <div class="flex flex-wrap items-center gap-1.5">
       {#each visibleChips as chip (chip.id)}
-        {#if chip.kind === "excel"}
-          <AppLink
-            href={chip.href}
-            prefetch
-            class="group inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md border border-border-subtle bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent/40 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
+        <AppLink
+          href={chip.href}
+          prefetch={chip.kind === "excel"}
+          class="group inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md border border-border-subtle bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent/40 hover:text-foreground"
+        >
+          {#if chip.kind === "excel"}
             <Table2
               class="size-3 shrink-0 text-muted-foreground transition-colors group-hover:text-primary"
               aria-hidden="true"
@@ -350,16 +226,7 @@
                 ×{chip.matchCount}
               </span>
             {/if}
-            <ArrowUpRight
-              class="size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary"
-              aria-hidden="true"
-            />
-          </AppLink>
-        {:else}
-          <AppLink
-            href={chip.href}
-            class="group inline-flex max-w-full flex-wrap items-center gap-x-1 gap-y-0.5 rounded-md border border-border-subtle bg-card px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:bg-accent/40 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
-          >
+          {:else}
             <MessagesSquare
               class="size-3 shrink-0 text-muted-foreground transition-colors group-hover:text-primary"
               aria-hidden="true"
@@ -395,28 +262,22 @@
             >
               {chip.container}
             </span>
-            <ArrowUpRight
-              class="size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary"
-              aria-hidden="true"
-            />
-          </AppLink>
-        {/if}
+          {/if}
+          <ArrowUpRight
+            class="size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary"
+            aria-hidden="true"
+          />
+        </AppLink>
       {/each}
 
       {#if refChips.length > 3}
         <button
           type="button"
           aria-expanded={expandedRefs}
-          onclick={() => {
-            expandedRefs = !expandedRefs;
-          }}
-          class="inline-flex items-center rounded-md border border-border-subtle bg-card px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+          onclick={() => (expandedRefs = !expandedRefs)}
+          class="inline-flex items-center rounded-md border border-border-subtle bg-card px-2 py-0.5 text-xs font-medium text-primary transition-colors hover:bg-accent hover:text-accent-foreground"
         >
-          {#if expandedRefs}
-            {t.search.results.lessRefs}
-          {:else}
-            {formatMessage(t.search.results.moreRefs, { count: hiddenCount })}
-          {/if}
+          {expandedRefs ? r.lessRefs : i18n.fmt(r.moreRefs, { count: refChips.length - 3 })}
         </button>
       {/if}
     </div>
