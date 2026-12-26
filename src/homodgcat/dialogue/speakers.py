@@ -179,7 +179,8 @@ def unify_speakers(
     *,
     unique_signals: Iterable[ResolvedLineSignals] | None = None,
 ) -> tuple[list[dm.SpeakerRecord], list[UnifiedLineSpeakers]]:
-    source = unique_signals if unique_signals is not None else line_signals
+    unique_list = list(unique_signals) if unique_signals is not None else None
+    source: Iterable[ResolvedLineSignals] = unique_list if unique_list is not None else line_signals
     observed = {
         pair
         for signal in source
@@ -217,38 +218,49 @@ def unify_speakers(
     role_types_by_id: dict[int, set[str]] = defaultdict(set)
     role_ids_by_id: dict[int, set[int]] = defaultdict(set)
 
-    cache: dict[int, tuple[int | None, int | None, int | None, UnifiedLineSpeakers]] = {}
-    unified: list[UnifiedLineSpeakers] = []
-    for signal in line_signals:
-        if (cached := cache.get(id(signal))) is None:
-            primary_id = raw_to_id[signal.primary] if signal.primary is not None else None
-            override_id = raw_to_id[signal.override] if signal.override is not None else None
-            title_id = raw_to_id[signal.title] if signal.title is not None else None
-            if override_id == primary_id:
-                override_id = None
-            if title_id in (primary_id, override_id):
-                title_id = None
-            if primary_id is not None:
-                if signal.talk_role_type:
-                    role_types_by_id[primary_id].add(signal.talk_role_type)
-                if signal.resolved_talk_role_id is not None:
-                    role_ids_by_id[primary_id].add(signal.resolved_talk_role_id)
-            unified_entry = UnifiedLineSpeakers(
-                speaker_id=primary_id,
-                override_speaker_id=override_id,
-                title_speaker_id=title_id,
-                talk_role_type=signal.talk_role_type,
-                talk_role_id=signal.talk_role_id,
-            )
-            cached = cache[id(signal)] = (primary_id, override_id, title_id, unified_entry)
-        primary_id, override_id, title_id, unified_entry = cached
+    def build_entry(signal: ResolvedLineSignals, count: int) -> UnifiedLineSpeakers:
+        primary_id = raw_to_id[signal.primary] if signal.primary is not None else None
+        override_id = raw_to_id[signal.override] if signal.override is not None else None
+        title_id = raw_to_id[signal.title] if signal.title is not None else None
+        if override_id == primary_id:
+            override_id = None
+        if title_id in (primary_id, override_id):
+            title_id = None
         if primary_id is not None:
-            line_counts[primary_id] += 1
+            line_counts[primary_id] += count
+            if signal.talk_role_type:
+                role_types_by_id[primary_id].add(signal.talk_role_type)
+            if signal.resolved_talk_role_id is not None:
+                role_ids_by_id[primary_id].add(signal.resolved_talk_role_id)
         if override_id is not None:
-            override_counts[override_id] += 1
+            override_counts[override_id] += count
         if title_id is not None:
-            title_counts[title_id] += 1
-        unified.append(unified_entry)
+            title_counts[title_id] += count
+        return UnifiedLineSpeakers(
+            speaker_id=primary_id,
+            override_speaker_id=override_id,
+            title_speaker_id=title_id,
+            talk_role_type=signal.talk_role_type,
+            talk_role_id=signal.talk_role_id,
+        )
+
+    if unique_list is not None:
+        by_id = {id(signal): signal for signal in unique_list}
+        sig_ids = list(map(id, line_signals))
+        id_counts = Counter(sig_ids)
+        if id_counts.keys() <= by_id.keys():
+            id_to_unified = {sid: build_entry(by_id[sid], cnt) for sid, cnt in id_counts.items()}
+            unified = list(map(id_to_unified.__getitem__, sig_ids))
+        else:
+            sig_counts = Counter(line_signals)
+            sig_to_unified = {
+                signal: build_entry(signal, cnt) for signal, cnt in sig_counts.items()
+            }
+            unified = list(map(sig_to_unified.__getitem__, line_signals))
+    else:
+        sig_counts = Counter(line_signals)
+        sig_to_unified = {signal: build_entry(signal, cnt) for signal, cnt in sig_counts.items()}
+        unified = list(map(sig_to_unified.__getitem__, line_signals))
 
     speakers = [
         dm.SpeakerRecord(
@@ -280,26 +292,49 @@ def _accumulate_counts(
     *,
     voiced_line_ids: AbstractSet[int] | None = None,
 ) -> tuple[
-    dict[str, Counter[int]],
-    dict[str, Counter[int]],
-    dict[tuple[str, int], Counter[int]],
-    dict[tuple[str, int], Counter[int]],
+    dict[str, dict[int, int]],
+    dict[str, dict[int, int]],
+    dict[tuple[str, int], dict[int, int]],
+    dict[tuple[str, int], dict[int, int]],
 ]:
-    primary_counts: dict[str, Counter[int]] = defaultdict(Counter)
-    voiced_counts: dict[str, Counter[int]] = defaultdict(Counter)
-    override_counts: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
-    title_counts: dict[tuple[str, int], Counter[int]] = defaultdict(Counter)
+    primary_counts: dict[str, dict[int, int]] = {}
+    voiced_counts: dict[str, dict[int, int]] = {}
+    override_counts: dict[tuple[str, int], dict[int, int]] = {}
+    title_counts: dict[tuple[str, int], dict[int, int]] = {}
+    has_voiced = voiced_line_ids is not None
+    cur_bucket: str | None = None
+    cur_primary: dict[int, int] = {}
+    cur_voiced: dict[int, int] = {}
     for line in lines:
         if (speaker_id := line.speaker_id) is None:
             continue
         bucket = line.collection_id
-        primary_counts[bucket][speaker_id] += 1
-        if voiced_line_ids is not None and line.line_id in voiced_line_ids:
-            voiced_counts[bucket][speaker_id] += 1
-        if line.override_speaker_id is not None:
-            override_counts[(bucket, speaker_id)][line.override_speaker_id] += 1
-        if line.title_speaker_id is not None:
-            title_counts[(bucket, speaker_id)][line.title_speaker_id] += 1
+        if bucket != cur_bucket:
+            cur_bucket = bucket
+            if (p_dict := primary_counts.get(bucket)) is None:
+                p_dict = dict[int, int]()
+                v_dict = dict[int, int]()
+                primary_counts[bucket] = p_dict
+                voiced_counts[bucket] = v_dict
+            else:
+                v_dict = voiced_counts[bucket]
+            cur_primary = p_dict
+            cur_voiced = v_dict
+        cur_primary[speaker_id] = cur_primary.get(speaker_id, 0) + 1
+        if has_voiced and line.line_id in voiced_line_ids:
+            cur_voiced[speaker_id] = cur_voiced.get(speaker_id, 0) + 1
+        if (ov_id := line.override_speaker_id) is not None:
+            ov_key = (bucket, speaker_id)
+            if (ov_d := override_counts.get(ov_key)) is None:
+                override_counts[ov_key] = {ov_id: 1}
+            else:
+                ov_d[ov_id] = ov_d.get(ov_id, 0) + 1
+        if (ti_id := line.title_speaker_id) is not None:
+            ti_key = (bucket, speaker_id)
+            if (ti_d := title_counts.get(ti_key)) is None:
+                title_counts[ti_key] = {ti_id: 1}
+            else:
+                ti_d[ti_id] = ti_d.get(ti_id, 0) + 1
     return primary_counts, voiced_counts, override_counts, title_counts
 
 
@@ -406,7 +441,7 @@ def build_collection_speaker_counts(
             collection_id=collection_id,
             speaker_id=speaker_id,
             line_count=count,
-            voiced_line_count=voiced_counts[collection_id][speaker_id],
+            voiced_line_count=voiced_counts[collection_id].get(speaker_id, 0),
             override_variants=_to_variants(override_counts.get((collection_id, speaker_id))),
             title_variants=_to_variants(title_counts.get((collection_id, speaker_id))),
         )

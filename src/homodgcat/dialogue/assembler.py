@@ -4,9 +4,11 @@ import contextlib
 import gc
 import itertools
 import logging
+import operator
 from collections import Counter, defaultdict
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from typing import cast
 
 import msgspec
 
@@ -59,6 +61,8 @@ _PLACEHOLDER_PAIMON_ROLE_ID = "1005"
 _MISSING_SORT_ID = 1 << 62
 _HOMEWORLD_FURNITURE_SORT_OFFSET = 1_000_000
 _HOMEWORLD_NPC_SORT_OFFSET = 100
+_GET_LINE_TEXT_KEY = operator.attrgetter("text_key")
+_GET_LINE_NODE_ID = operator.attrgetter("dialog_node_id")
 
 
 @contextlib.contextmanager
@@ -91,6 +95,20 @@ def _build_conv_voice_sig(
     return ordering.build_voice_signature(source_files) if source_files else None
 
 
+def _build_conv_voice_sig_from_files(
+    source_kind: ct.ConversationSourceKind,
+    node_ids: Iterable[int],
+    voice_file_dialog: Mapping[int, str],
+    voice_file_reminder: Mapping[int, str],
+) -> ordering.VoiceSignature | None:
+    file_map = voice_file_reminder if source_kind == "reminder" else voice_file_dialog
+    if not file_map:
+        return None
+    get_file = file_map.get
+    source_files = [sf for nid in node_ids if (sf := get_file(nid))]
+    return ordering.build_voice_signature(source_files) if source_files else None
+
+
 def _compute_voiced_line_ids(
     conversations: Sequence[dm.ConversationRecord],
     dialogue_lines: Sequence[dm.DialogueLineRecord],
@@ -98,11 +116,26 @@ def _compute_voiced_line_ids(
 ) -> set[int]:
     if not voice_refs_by_key:
         return set()
-    conv_ns = {conv.conversation_id: _source_ns_of(conv.source_kind) for conv in conversations}
+    voiced_dialog_ids: set[int] = set()
+    voiced_reminder_ids: set[int] = set()
+    for source_ns, node_id in voice_refs_by_key:
+        if source_ns == VOICE_NS_REMINDER:
+            voiced_reminder_ids.add(node_id)
+        else:
+            voiced_dialog_ids.add(node_id)
+    reminder_conv_ids = {
+        conv.conversation_id for conv in conversations if conv.source_kind == "reminder"
+    }
+    if not reminder_conv_ids:
+        return {line.line_id for line in dialogue_lines if line.dialog_node_id in voiced_dialog_ids}
     return {
         line.line_id
         for line in dialogue_lines
-        if (conv_ns[line.conversation_id], line.dialog_node_id) in voice_refs_by_key
+        if (
+            line.dialog_node_id in voiced_reminder_ids
+            if line.conversation_id in reminder_conv_ids
+            else line.dialog_node_id in voiced_dialog_ids
+        )
     }
 
 
@@ -306,6 +339,79 @@ def _extract_condition_badges_json(
     return bm.encode_condition_badges(ordered)
 
 
+def _extra_baseline_line_ids(
+    baseline: dm.DialogueBaselineSnapshot,
+) -> tuple[set[int], set[int]]:
+    extra_dialog_ids: set[int] = set()
+    extra_reminder_ids: set[int] = set()
+    if baseline.line_keys:
+        dialog_keys = baseline.dialog_text_keys
+        reminder_keys = baseline.reminder_text_keys
+        for source_kind, node_id in baseline.line_keys:
+            if source_kind == "reminder":
+                if node_id not in reminder_keys:
+                    extra_reminder_ids.add(node_id)
+            elif node_id not in dialog_keys:
+                extra_dialog_ids.add(node_id)
+    return extra_dialog_ids, extra_reminder_ids
+
+
+def _finalize_changelog_records(
+    *,
+    collections: Sequence[dm.DialogueCollectionRecord],
+    baseline: dm.DialogueBaselineSnapshot,
+    counts_by_coll: Mapping[str, list[int]],
+    changelog_lines: list[dm.DialogueChangelogLineRecord],
+    changed_pairs: Sequence[tuple[dm.DialogueLineRecord, dm.DialogueChangelogLineRecord]],
+    voiced_line_ids: AbstractSet[int] | None,
+    fallback_speaker_ids_by_collection: Mapping[str, Sequence[int]] | None,
+) -> tuple[
+    list[dm.DialogueChangelogLineRecord],
+    list[dm.DialogueChangelogCollectionRecord],
+    list[dm.DialogueChangelogSpeakerRecord],
+]:
+    fallback_map = fallback_speaker_ids_by_collection or {}
+    bounded_ids = baseline.bounded_collection_ids
+    bounded_kinds = ct.BOUNDED_COLLECTION_KINDS
+    changelog_collections: list[dm.DialogueChangelogCollectionRecord] = []
+    changelog_fallback_speakers: dict[str, list[int]] = {}
+    for coll in collections:
+        cid = coll.collection_id
+        counts = counts_by_coll.get(cid)
+        redacted_count = coll.redacted_line_count
+        if counts is None:
+            if not redacted_count:
+                continue
+            new_chs = new_en = mod_chs = mod_en = 0
+        else:
+            new_chs, new_en, mod_chs, mod_en = counts
+        is_new_collection = coll.kind in bounded_kinds and cid not in bounded_ids
+        changelog_collections.append(
+            dm.DialogueChangelogCollectionRecord(
+                collection_id=cid,
+                is_new_collection=is_new_collection,
+                new_line_count_chs=new_chs,
+                new_line_count_en=new_en,
+                modified_line_count_chs=mod_chs,
+                modified_line_count_en=mod_en,
+                redacted_line_count=redacted_count,
+            )
+        )
+        if redacted_count > 0 and (fallback_ids := fallback_map.get(cid)):
+            changelog_fallback_speakers[cid] = list(fallback_ids)
+    changelog_lines.sort(key=operator.attrgetter("line_id"))
+    changelog_collections.sort(key=operator.attrgetter("collection_id"))
+    return (
+        changelog_lines,
+        changelog_collections,
+        spk.build_changelog_speaker_counts(
+            changed_pairs,
+            voiced_line_ids=voiced_line_ids,
+            fallback_speaker_ids_by_collection=changelog_fallback_speakers,
+        ),
+    )
+
+
 def compute_dialogue_changelog(
     *,
     collections: Sequence[dm.DialogueCollectionRecord],
@@ -323,114 +429,95 @@ def compute_dialogue_changelog(
 ]:
     if baseline is None:
         return [], [], []
-    base_dialog_ids: set[int] = set(baseline.dialog_text_keys)
-    base_reminder_ids: set[int] = set(baseline.reminder_text_keys)
-    for source_kind, node_id in baseline.line_keys:
-        if source_kind == "reminder":
-            base_reminder_ids.add(node_id)
-        else:
-            base_dialog_ids.add(node_id)
+    extra_dialog_ids, extra_reminder_ids = _extra_baseline_line_ids(baseline)
+    has_extra_line_keys = bool(extra_dialog_ids or extra_reminder_ids)
+    base_dialog_get = baseline.dialog_text_keys.get
+    base_reminder_get = baseline.reminder_text_keys.get
+    base_chs_get = (
+        baseline_doc_id_by_key_chs.get if baseline_doc_id_by_key_chs is not None else None
+    )
+    base_en_get = baseline_doc_id_by_key_en.get if baseline_doc_id_by_key_en is not None else None
 
-    convs_by_collection: dict[str, list[dm.ConversationRecord]] = defaultdict(list)
+    coll_ids = {coll.collection_id for coll in collections}
+    conv_coll_by_id: dict[int, str] = {}
+    reminder_conv_ids: set[int] = set()
     for conv in conversations:
-        convs_by_collection[conv.collection_id].append(conv)
-    lines_by_conv: dict[int, list[dm.DialogueLineRecord]] = defaultdict(list)
-    for line in dialogue_lines:
-        lines_by_conv[line.conversation_id].append(line)
+        conv_coll_by_id[conv.conversation_id] = conv.collection_id
+        if conv.source_kind == "reminder":
+            reminder_conv_ids.add(conv.conversation_id)
+    has_reminders = bool(reminder_conv_ids)
+    conv_coll_get = conv_coll_by_id.get
 
-    fallback_map = fallback_speaker_ids_by_collection or {}
+    cl_line_cls = dm.DialogueChangelogLineRecord
     changelog_lines: list[dm.DialogueChangelogLineRecord] = []
-    changelog_collections: list[dm.DialogueChangelogCollectionRecord] = []
-    changelog_fallback_speakers: dict[str, list[int]] = {}
     changed_pairs: list[tuple[dm.DialogueLineRecord, dm.DialogueChangelogLineRecord]] = []
+    counts_by_coll: dict[str, list[int]] = {}
+    append_cl = changelog_lines.append
+    append_pair = changed_pairs.append
 
-    for coll in collections:
-        coll_convs = convs_by_collection.get(coll.collection_id, ())
-        new_chs = 0
-        new_en = 0
-        mod_chs = 0
-        mod_en = 0
-        for conv in coll_convs:
-            is_reminder = conv.source_kind == "reminder"
-            base_ids = base_reminder_ids if is_reminder else base_dialog_ids
-            base_keys = baseline.reminder_text_keys if is_reminder else baseline.dialog_text_keys
-            for line in lines_by_conv.get(conv.conversation_id, ()):
-                node_id = line.dialog_node_id
-                kind_chs: ct.ChangeKind | None = None
-                kind_en: ct.ChangeKind | None = None
-                old_chs: int | None = None
-                old_en: int | None = None
-                if node_id not in base_ids:
-                    if line.doc_id_chs is not None:
-                        kind_chs = "added"
-                    if line.doc_id_en is not None:
-                        kind_en = "added"
-                elif (base_text_key := base_keys.get(node_id)) is not None:
-                    if baseline_doc_id_by_key_chs is not None and line.doc_id_chs is not None:
-                        base_doc_chs = baseline_doc_id_by_key_chs.get(base_text_key)
-                        if base_doc_chs is None:
-                            kind_chs = "added"
-                        elif base_doc_chs != line.doc_id_chs:
-                            kind_chs = "modified"
-                            old_chs = base_doc_chs
-                    if baseline_doc_id_by_key_en is not None and line.doc_id_en is not None:
-                        base_doc_en = baseline_doc_id_by_key_en.get(base_text_key)
-                        if base_doc_en is None:
-                            kind_en = "added"
-                        elif base_doc_en != line.doc_id_en:
-                            kind_en = "modified"
-                            old_en = base_doc_en
-                if kind_chs is None and kind_en is None:
-                    continue
-                if kind_chs == "added":
-                    new_chs += 1
-                elif kind_chs == "modified":
-                    mod_chs += 1
-                if kind_en == "added":
-                    new_en += 1
-                elif kind_en == "modified":
-                    mod_en += 1
-                cl_line = dm.DialogueChangelogLineRecord(
-                    line_id=line.line_id,
-                    change_kind_chs=kind_chs,
-                    change_kind_en=kind_en,
-                    old_doc_id_chs=old_chs,
-                    old_doc_id_en=old_en,
-                )
-                changelog_lines.append(cl_line)
-                changed_pairs.append((line, cl_line))
-
-        redacted_count = coll.redacted_line_count
-        if not (new_chs or new_en or mod_chs or mod_en or redacted_count):
+    for line in dialogue_lines:
+        conv_id = line.conversation_id
+        cid = conv_coll_get(conv_id)
+        if cid is None or cid not in coll_ids:
             continue
-        is_new_collection = (
-            coll.kind in ct.BOUNDED_COLLECTION_KINDS
-            and coll.collection_id not in baseline.bounded_collection_ids
-        )
-        changelog_collections.append(
-            dm.DialogueChangelogCollectionRecord(
-                collection_id=coll.collection_id,
-                is_new_collection=is_new_collection,
-                new_line_count_chs=new_chs,
-                new_line_count_en=new_en,
-                modified_line_count_chs=mod_chs,
-                modified_line_count_en=mod_en,
-                redacted_line_count=redacted_count,
-            )
-        )
-        if redacted_count > 0 and (fallback_ids := fallback_map.get(coll.collection_id)):
-            changelog_fallback_speakers[coll.collection_id] = list(fallback_ids)
+        node_id = line.dialog_node_id
+        doc_chs = line.doc_id_chs
+        doc_en = line.doc_id_en
+        is_rem = has_reminders and conv_id in reminder_conv_ids
+        base_text_key = base_reminder_get(node_id) if is_rem else base_dialog_get(node_id)
+        kind_chs: ct.ChangeKind | None = None
+        kind_en: ct.ChangeKind | None = None
+        old_chs: int | None = None
+        old_en: int | None = None
+        if base_text_key is not None:
+            if base_chs_get is not None and doc_chs is not None:
+                base_doc_chs = base_chs_get(base_text_key)
+                if base_doc_chs != doc_chs:
+                    if base_doc_chs is None:
+                        kind_chs = "added"
+                    else:
+                        kind_chs = "modified"
+                        old_chs = base_doc_chs
+            if base_en_get is not None and doc_en is not None:
+                base_doc_en = base_en_get(base_text_key)
+                if base_doc_en != doc_en:
+                    if base_doc_en is None:
+                        kind_en = "added"
+                    else:
+                        kind_en = "modified"
+                        old_en = base_doc_en
+        elif not has_extra_line_keys or node_id not in (
+            extra_reminder_ids if is_rem else extra_dialog_ids
+        ):
+            if doc_chs is not None:
+                kind_chs = "added"
+            if doc_en is not None:
+                kind_en = "added"
+        if kind_chs is None and kind_en is None:
+            continue
+        counts = counts_by_coll.get(cid)
+        if counts is None:
+            counts = counts_by_coll[cid] = [0, 0, 0, 0]
+        if kind_chs == "added":
+            counts[0] += 1
+        elif kind_chs == "modified":
+            counts[2] += 1
+        if kind_en == "added":
+            counts[1] += 1
+        elif kind_en == "modified":
+            counts[3] += 1
+        cl_line = cl_line_cls(line.line_id, kind_chs, kind_en, old_chs, old_en)
+        append_cl(cl_line)
+        append_pair((line, cl_line))
 
-    changelog_lines.sort(key=lambda record: record.line_id)
-    changelog_collections.sort(key=lambda record: record.collection_id)
-    return (
-        changelog_lines,
-        changelog_collections,
-        spk.build_changelog_speaker_counts(
-            changed_pairs,
-            voiced_line_ids=voiced_line_ids,
-            fallback_speaker_ids_by_collection=changelog_fallback_speakers,
-        ),
+    return _finalize_changelog_records(
+        collections=collections,
+        baseline=baseline,
+        counts_by_coll=counts_by_coll,
+        changelog_lines=changelog_lines,
+        changed_pairs=changed_pairs,
+        voiced_line_ids=voiced_line_ids,
+        fallback_speaker_ids_by_collection=fallback_speaker_ids_by_collection,
     )
 
 
@@ -740,7 +827,8 @@ def build_dialogue_snapshot(
             subtitle_resolved[key] = (sub_chs.get(key), sub_en.get(key))
         return _build_snapshot_from_resolved(
             raw,
-            resolved,
+            resolved.keys(),
+            resolved_by_hash=resolved,
             subtitle_resolved=subtitle_resolved,
             raw_textmap_chs=raw_textmap_chs,
             raw_textmap_en=raw_textmap_en,
@@ -777,7 +865,8 @@ def build_preassembled_dialogue_snapshot(
         )
         return _build_snapshot_from_resolved(
             raw,
-            {content_hash: (str(content_hash), None, None) for content_hash in valid_text_hashes},
+            valid_text_hashes,
+            resolved_by_hash=None,
             subtitle_resolved=subtitle_resolved,
             raw_textmap_chs=raw_textmap_chs,
             raw_textmap_en=raw_textmap_en,
@@ -793,6 +882,69 @@ def build_preassembled_dialogue_snapshot(
         )
 
 
+def build_preassembled_dialogue_snapshot_with_baseline(
+    raw: dm.RawDialogueSnapshot,
+    *,
+    valid_text_hashes: AbstractSet[int],
+    valid_subtitle_keys: AbstractSet[str] | None = None,
+    raw_textmap_chs: Mapping[str, str],
+    raw_textmap_en: Mapping[str, str],
+    manual_textmap_chs: Mapping[str, str] | None = None,
+    manual_textmap_en: Mapping[str, str] | None = None,
+    substitutions: SubstitutionTable | None = None,
+    previous_baseline: dm.DialogueBaselineSnapshot | None = None,
+    beta_provenance: dm.BetaProvenance | None = None,
+    voice_entries: Sequence[dm.DialogueVoiceEntry] = (),
+) -> tuple[dm.DialogueBuildResult, dm.DialogueBaselineSnapshot]:
+    with _suspend_gc():
+        subtitle_resolved = (
+            dict.fromkeys(valid_subtitle_keys, (None, None))
+            if valid_subtitle_keys is not None
+            else {}
+        )
+        derived_baselines: list[dm.DialogueBaselineSnapshot] = []
+        result = _build_snapshot_from_resolved(
+            raw,
+            valid_text_hashes,
+            resolved_by_hash=None,
+            subtitle_resolved=subtitle_resolved,
+            raw_textmap_chs=raw_textmap_chs,
+            raw_textmap_en=raw_textmap_en,
+            manual_textmap_chs=manual_textmap_chs,
+            manual_textmap_en=manual_textmap_en,
+            substitutions=substitutions,
+            previous_baseline=previous_baseline,
+            baseline_doc_id_by_key_chs=None,
+            baseline_doc_id_by_key_en=None,
+            beta_provenance=beta_provenance,
+            voice_entries=voice_entries,
+            skip_changelog=True,
+            out_baseline=derived_baselines,
+        )
+        return result, derived_baselines[0]
+
+
+def patch_preassembled_baseline_flags(
+    prebuilt: dm.DialogueBuildResult,
+    previous_baseline: dm.DialogueBaselineSnapshot,
+) -> dm.DialogueBuildResult:
+    base_chapter_ids = previous_baseline.chapter_ids
+    base_activity_ids = previous_baseline.activity_ids
+    chapters = [
+        chapter
+        if chapter.is_new == (want_new := chapter.chapter_id not in base_chapter_ids)
+        else msgspec.structs.replace(chapter, is_new=want_new)
+        for chapter in prebuilt.chapters
+    ]
+    activities = [
+        act
+        if act.is_new == (want_new := act.activity_id not in base_activity_ids)
+        else msgspec.structs.replace(act, is_new=want_new)
+        for act in prebuilt.activities
+    ]
+    return msgspec.structs.replace(prebuilt, chapters=chapters, activities=activities)
+
+
 def patch_preassembled_dialogue_result(
     prebuilt: dm.DialogueBuildResult,
     *,
@@ -805,20 +957,299 @@ def patch_preassembled_dialogue_result(
     baseline_doc_id_by_key_chs: Mapping[str, int] | None = None,
     baseline_doc_id_by_key_en: Mapping[str, int] | None = None,
 ) -> dm.DialogueBuildResult | None:
-    if any(key in doc_id_by_key_chs or key in doc_id_by_key_en for key in missing_keys):
-        return None
+    if missing_keys:
+        if isinstance(doc_id_by_key_chs, dict) and isinstance(doc_id_by_key_en, dict):
+            if not (
+                doc_id_by_key_chs.keys().isdisjoint(missing_keys)
+                and doc_id_by_key_en.keys().isdisjoint(missing_keys)
+            ):
+                return None
+        elif any(key in doc_id_by_key_chs or key in doc_id_by_key_en for key in missing_keys):
+            return None
     sub_chs = subtitle_doc_id_by_key_chs or {}
     sub_en = subtitle_doc_id_by_key_en or {}
+    get_chs = doc_id_by_key_chs.get
+    get_en = doc_id_by_key_en.get
+    replace_struct = msgspec.structs.replace
+    lines = prebuilt.dialogue_lines
     with _suspend_gc():
+        text_keys = list(map(_GET_LINE_TEXT_KEY, lines))
+        doc_chs_iter = map(get_chs, text_keys)
+        doc_en_iter = map(get_en, text_keys)
         patched_lines: list[dm.DialogueLineRecord] = []
-        for line in prebuilt.dialogue_lines:
-            doc_chs = doc_id_by_key_chs.get(line.text_key)
-            doc_en = doc_id_by_key_en.get(line.text_key)
-            if doc_chs is None and doc_en is None:
-                return None
-            patched_lines.append(
-                msgspec.structs.replace(line, doc_id_chs=doc_chs, doc_id_en=doc_en)
+        append_line = patched_lines.append
+        changelog_lines = prebuilt.changelog_lines
+        changelog_collections = prebuilt.changelog_collections
+        changelog_speakers = prebuilt.changelog_speakers
+        chapters = prebuilt.chapters
+        activities = prebuilt.activities
+        previous_version = prebuilt.previous_version
+
+        if previous_baseline is None:
+            for line, doc_chs, doc_en in zip(lines, doc_chs_iter, doc_en_iter, strict=True):
+                if doc_chs is None and doc_en is None:
+                    return None
+                append_line(replace_struct(line, doc_id_chs=doc_chs, doc_id_en=doc_en))
+        else:
+            extra_dialog_ids, extra_reminder_ids = _extra_baseline_line_ids(previous_baseline)
+            has_extra_line_keys = bool(extra_dialog_ids or extra_reminder_ids)
+            base_dialog_get = previous_baseline.dialog_text_keys.get
+            base_reminder_get = previous_baseline.reminder_text_keys.get
+            has_base_chs = baseline_doc_id_by_key_chs is not None
+            has_base_en = baseline_doc_id_by_key_en is not None
+            base_chs_get = (
+                baseline_doc_id_by_key_chs.get if baseline_doc_id_by_key_chs is not None else None
             )
+            base_en_get = (
+                baseline_doc_id_by_key_en.get if baseline_doc_id_by_key_en is not None else None
+            )
+            reminder_conv_ids = {
+                conv.conversation_id
+                for conv in prebuilt.conversations
+                if conv.source_kind == "reminder"
+            }
+            has_reminders = bool(reminder_conv_ids)
+            cl_line_cls = dm.DialogueChangelogLineRecord
+            cl_lines_out: list[dm.DialogueChangelogLineRecord] = []
+            changed_pairs: list[tuple[dm.DialogueLineRecord, dm.DialogueChangelogLineRecord]] = []
+            counts_by_coll: dict[str, list[int]] = {}
+            append_cl = cl_lines_out.append
+            append_pair = changed_pairs.append
+
+            can_fast_base_map = (
+                baseline_doc_id_by_key_chs is None or isinstance(baseline_doc_id_by_key_chs, dict)
+            ) and (baseline_doc_id_by_key_en is None or isinstance(baseline_doc_id_by_key_en, dict))
+            if can_fast_base_map:
+                base_dialog_tks = list(map(base_dialog_get, map(_GET_LINE_NODE_ID, lines)))
+                base_chs_iter: Iterator[int | None] = (
+                    map(
+                        cast("Callable[[str | None], int | None]", baseline_doc_id_by_key_chs.get),
+                        base_dialog_tks,
+                    )
+                    if isinstance(baseline_doc_id_by_key_chs, dict)
+                    else itertools.repeat(None, len(lines))
+                )
+                base_en_iter: Iterator[int | None] = (
+                    map(
+                        cast("Callable[[str | None], int | None]", baseline_doc_id_by_key_en.get),
+                        base_dialog_tks,
+                    )
+                    if isinstance(baseline_doc_id_by_key_en, dict)
+                    else itertools.repeat(None, len(lines))
+                )
+                for line, doc_chs, doc_en, b_tk, b_chs, b_en in zip(
+                    lines,
+                    doc_chs_iter,
+                    doc_en_iter,
+                    base_dialog_tks,
+                    base_chs_iter,
+                    base_en_iter,
+                    strict=True,
+                ):
+                    if doc_chs is None and doc_en is None:
+                        return None
+                    patched_line = replace_struct(line, doc_id_chs=doc_chs, doc_id_en=doc_en)
+                    append_line(patched_line)
+                    conv_id = line.conversation_id
+                    is_rem = has_reminders and conv_id in reminder_conv_ids
+                    if (
+                        not is_rem
+                        and b_tk is not None
+                        and (not has_base_chs or doc_chs is None or b_chs == doc_chs)
+                        and (not has_base_en or doc_en is None or b_en == doc_en)
+                    ):
+                        continue
+                    node_id = line.dialog_node_id
+                    kind_chs: ct.ChangeKind | None = None
+                    kind_en: ct.ChangeKind | None = None
+                    old_chs: int | None = None
+                    old_en: int | None = None
+                    if not is_rem:
+                        if b_tk is not None:
+                            if has_base_chs and doc_chs is not None and b_chs != doc_chs:
+                                if b_chs is None:
+                                    kind_chs = "added"
+                                else:
+                                    assert isinstance(b_chs, int)
+                                    kind_chs = "modified"
+                                    old_chs = b_chs
+                            if has_base_en and doc_en is not None and b_en != doc_en:
+                                if b_en is None:
+                                    kind_en = "added"
+                                else:
+                                    assert isinstance(b_en, int)
+                                    kind_en = "modified"
+                                    old_en = b_en
+                        elif not has_extra_line_keys or node_id not in extra_dialog_ids:
+                            if doc_chs is not None:
+                                kind_chs = "added"
+                            if doc_en is not None:
+                                kind_en = "added"
+                    else:
+                        rem_base_tk = base_reminder_get(node_id)
+                        if rem_base_tk is not None:
+                            if base_chs_get is not None and doc_chs is not None:
+                                base_doc_chs = base_chs_get(rem_base_tk)
+                                if base_doc_chs != doc_chs:
+                                    if base_doc_chs is None:
+                                        kind_chs = "added"
+                                    else:
+                                        kind_chs = "modified"
+                                        old_chs = base_doc_chs
+                            if base_en_get is not None and doc_en is not None:
+                                base_doc_en = base_en_get(rem_base_tk)
+                                if base_doc_en != doc_en:
+                                    if base_doc_en is None:
+                                        kind_en = "added"
+                                    else:
+                                        kind_en = "modified"
+                                        old_en = base_doc_en
+                        elif not has_extra_line_keys or node_id not in extra_reminder_ids:
+                            if doc_chs is not None:
+                                kind_chs = "added"
+                            if doc_en is not None:
+                                kind_en = "added"
+                    if kind_chs is None and kind_en is None:
+                        continue
+                    cid = line.collection_id
+                    counts = counts_by_coll.get(cid)
+                    if counts is None:
+                        counts = counts_by_coll[cid] = [0, 0, 0, 0]
+                    if kind_chs == "added":
+                        counts[0] += 1
+                    elif kind_chs == "modified":
+                        counts[2] += 1
+                    if kind_en == "added":
+                        counts[1] += 1
+                    elif kind_en == "modified":
+                        counts[3] += 1
+                    cl_line = cl_line_cls(line.line_id, kind_chs, kind_en, old_chs, old_en)
+                    append_cl(cl_line)
+                    append_pair((patched_line, cl_line))
+            else:
+                for line, doc_chs, doc_en in zip(lines, doc_chs_iter, doc_en_iter, strict=True):
+                    if doc_chs is None and doc_en is None:
+                        return None
+                    patched_line = replace_struct(line, doc_id_chs=doc_chs, doc_id_en=doc_en)
+                    append_line(patched_line)
+                    conv_id = line.conversation_id
+                    node_id = line.dialog_node_id
+                    is_rem = has_reminders and conv_id in reminder_conv_ids
+                    base_text_key = (
+                        base_reminder_get(node_id) if is_rem else base_dialog_get(node_id)
+                    )
+                    kind_chs = None
+                    kind_en = None
+                    old_chs = None
+                    old_en = None
+                    if base_text_key is not None:
+                        if base_chs_get is not None and doc_chs is not None:
+                            base_doc_chs = base_chs_get(base_text_key)
+                            if base_doc_chs != doc_chs:
+                                if base_doc_chs is None:
+                                    kind_chs = "added"
+                                else:
+                                    kind_chs = "modified"
+                                    old_chs = base_doc_chs
+                        if base_en_get is not None and doc_en is not None:
+                            base_doc_en = base_en_get(base_text_key)
+                            if base_doc_en != doc_en:
+                                if base_doc_en is None:
+                                    kind_en = "added"
+                                else:
+                                    kind_en = "modified"
+                                    old_en = base_doc_en
+                    elif not has_extra_line_keys or node_id not in (
+                        extra_reminder_ids if is_rem else extra_dialog_ids
+                    ):
+                        if doc_chs is not None:
+                            kind_chs = "added"
+                        if doc_en is not None:
+                            kind_en = "added"
+                    if kind_chs is None and kind_en is None:
+                        continue
+                    cid = line.collection_id
+                    counts = counts_by_coll.get(cid)
+                    if counts is None:
+                        counts = counts_by_coll[cid] = [0, 0, 0, 0]
+                    if kind_chs == "added":
+                        counts[0] += 1
+                    elif kind_chs == "modified":
+                        counts[2] += 1
+                    if kind_en == "added":
+                        counts[1] += 1
+                    elif kind_en == "modified":
+                        counts[3] += 1
+                    cl_line = cl_line_cls(line.line_id, kind_chs, kind_en, old_chs, old_en)
+                    append_cl(cl_line)
+                    append_pair((patched_line, cl_line))
+
+            base_chapter_ids = previous_baseline.chapter_ids
+            base_activity_ids = previous_baseline.activity_ids
+            chapters = [
+                chapter
+                if chapter.is_new == (want_new := chapter.chapter_id not in base_chapter_ids)
+                else replace_struct(chapter, is_new=want_new)
+                for chapter in chapters
+            ]
+            activities = [
+                act
+                if act.is_new == (want_new := act.activity_id not in base_activity_ids)
+                else replace_struct(act, is_new=want_new)
+                for act in activities
+            ]
+            voiced_line_ids: set[int] = set()
+            if changed_pairs and prebuilt.voice_entries:
+                changed_dialog_nids: set[int] = set()
+                changed_rem_nids: set[int] = set()
+                for ch_line, _ in changed_pairs:
+                    if has_reminders and ch_line.conversation_id in reminder_conv_ids:
+                        changed_rem_nids.add(ch_line.dialog_node_id)
+                    else:
+                        changed_dialog_nids.add(ch_line.dialog_node_id)
+                voiced_dialog_hits: set[int] = set()
+                voiced_rem_hits: set[int] = set()
+                if changed_rem_nids:
+                    for entry in prebuilt.voice_entries:
+                        nid = entry.dialog_node_id
+                        if entry.source_ns == VOICE_NS_REMINDER:
+                            if nid in changed_rem_nids:
+                                voiced_rem_hits.add(nid)
+                        elif nid in changed_dialog_nids:
+                            voiced_dialog_hits.add(nid)
+                else:
+                    for entry in prebuilt.voice_entries:
+                        if (
+                            entry.source_ns != VOICE_NS_REMINDER
+                            and entry.dialog_node_id in changed_dialog_nids
+                        ):
+                            voiced_dialog_hits.add(entry.dialog_node_id)
+                voiced_line_ids = {
+                    ch_line.line_id
+                    for ch_line, _ in changed_pairs
+                    if (
+                        ch_line.dialog_node_id in voiced_rem_hits
+                        if (has_reminders and ch_line.conversation_id in reminder_conv_ids)
+                        else ch_line.dialog_node_id in voiced_dialog_hits
+                    )
+                }
+            fallback_map: dict[str, list[int]] = defaultdict(list)
+            for rec in prebuilt.collection_speaker_counts:
+                if rec.is_metadata_fallback:
+                    fallback_map[rec.collection_id].append(rec.speaker_id)
+            changelog_lines, changelog_collections, changelog_speakers = (
+                _finalize_changelog_records(
+                    collections=prebuilt.collections,
+                    baseline=previous_baseline,
+                    counts_by_coll=counts_by_coll,
+                    changelog_lines=cl_lines_out,
+                    changed_pairs=changed_pairs,
+                    voiced_line_ids=voiced_line_ids,
+                    fallback_speaker_ids_by_collection=fallback_map,
+                )
+            )
+            previous_version = previous_baseline.version
+
         patched_subtitles: list[dm.QuestSubtitleRecord] = []
         seq_by_quest: dict[int, int] = defaultdict(int)
         for sub_rec in prebuilt.quest_subtitles:
@@ -831,47 +1262,6 @@ def patch_preassembled_dialogue_result(
             patched_subtitles.append(
                 msgspec.structs.replace(sub_rec, seq_idx=new_seq, doc_id_chs=s_chs, doc_id_en=s_en)
             )
-        chapters = prebuilt.chapters
-        activities = prebuilt.activities
-        changelog_lines = prebuilt.changelog_lines
-        changelog_collections = prebuilt.changelog_collections
-        changelog_speakers = prebuilt.changelog_speakers
-        previous_version = prebuilt.previous_version
-        if previous_baseline is not None:
-            chapters = [
-                msgspec.structs.replace(
-                    chapter, is_new=chapter.chapter_id not in previous_baseline.chapter_ids
-                )
-                for chapter in chapters
-            ]
-            activities = [
-                msgspec.structs.replace(
-                    act, is_new=act.activity_id not in previous_baseline.activity_ids
-                )
-                for act in activities
-            ]
-            voice_refs_by_key = {
-                (entry.source_ns, entry.dialog_node_id): entry.refs
-                for entry in prebuilt.voice_entries
-            }
-            voiced_line_ids = _compute_voiced_line_ids(
-                prebuilt.conversations, patched_lines, voice_refs_by_key
-            )
-            fallback_map: dict[str, list[int]] = defaultdict(list)
-            for rec in prebuilt.collection_speaker_counts:
-                if rec.is_metadata_fallback:
-                    fallback_map[rec.collection_id].append(rec.speaker_id)
-            changelog_lines, changelog_collections, changelog_speakers = compute_dialogue_changelog(
-                collections=prebuilt.collections,
-                conversations=prebuilt.conversations,
-                dialogue_lines=patched_lines,
-                baseline=previous_baseline,
-                baseline_doc_id_by_key_chs=baseline_doc_id_by_key_chs,
-                baseline_doc_id_by_key_en=baseline_doc_id_by_key_en,
-                voiced_line_ids=voiced_line_ids,
-                fallback_speaker_ids_by_collection=fallback_map,
-            )
-            previous_version = previous_baseline.version
         return msgspec.structs.replace(
             prebuilt,
             previous_version=previous_version,
@@ -1215,7 +1605,7 @@ def _materialize_redacted_talks(
 def _attach_redacted_metadata(
     *,
     raw: dm.RawDialogueSnapshot,
-    resolved_by_hash: Mapping[int, _ResolvedTextHash],
+    valid_text_hashes: AbstractSet[int],
     beta_provenance: dm.BetaProvenance,
     normalizer: spk.SpeakerNormalizer,
     counts_by_collection: Mapping[str, tuple[int, int]],
@@ -1260,7 +1650,7 @@ def _attach_redacted_metadata(
 
     analysis = dl.analyze_redacted_beta_dialogue(
         raw,
-        is_valid=lambda text_hash: bool(text_hash) and text_hash in resolved_by_hash,
+        is_valid=lambda text_hash: bool(text_hash) and text_hash in valid_text_hashes,
         beta_provenance=beta_provenance,
         valid_collections_with_lines=valid_collections_with_lines,
         normalizer=normalizer,
@@ -1503,8 +1893,9 @@ def _attach_redacted_metadata(
 
 def _build_snapshot_from_resolved(
     raw: dm.RawDialogueSnapshot,
-    resolved_by_hash: Mapping[int, _ResolvedTextHash],
+    valid_text_hashes: AbstractSet[int],
     *,
+    resolved_by_hash: Mapping[int, _ResolvedTextHash] | None,
     subtitle_resolved: Mapping[str, tuple[int | None, int | None]],
     raw_textmap_chs: Mapping[str, str] | None,
     raw_textmap_en: Mapping[str, str] | None,
@@ -1517,14 +1908,28 @@ def _build_snapshot_from_resolved(
     beta_provenance: dm.BetaProvenance | None,
     voice_entries: Sequence[dm.DialogueVoiceEntry] = (),
     skip_changelog: bool = False,
+    out_baseline: list[dm.DialogueBaselineSnapshot] | None = None,
 ) -> dm.DialogueBuildResult:
     assert raw_textmap_chs is not None and raw_textmap_en is not None
-    voice_refs_by_key = {
-        (entry.source_ns, entry.dialog_node_id): entry.refs for entry in voice_entries
-    }
+    voice_file_dialog: dict[int, str] = {}
+    voice_file_reminder: dict[int, str] = {}
+    for entry in voice_entries:
+        first_sf = entry.refs[0].source_file if entry.refs else ""
+        if entry.source_ns == VOICE_NS_REMINDER:
+            voice_file_reminder[entry.dialog_node_id] = first_sf
+        else:
+            voice_file_dialog[entry.dialog_node_id] = first_sf
     all_convs, conv_by_key = dl.deduplicate_and_link_conversations(
-        raw, valid_text_hashes=resolved_by_hash.keys()
+        raw, valid_text_hashes=valid_text_hashes
     )
+    if out_baseline is not None:
+        out_baseline.append(
+            dl.build_dialogue_baseline_from_convs(
+                raw,
+                all_convs,
+                valid_text_hashes=valid_text_hashes,
+            )
+        )
     claimed_gd, claimed_rem = dl.collect_claimed_pool_ids(all_convs)
 
     ordered_lines_by_conv: dict[str, list[ordering.OrderedDialogLine]] = {}
@@ -1556,10 +1961,10 @@ def _build_snapshot_from_resolved(
             active_convs.append(conv)
 
     nonempty_gd = frozenset(
-        node.id for node in raw.global_dialog_nodes if node.content_hash in resolved_by_hash
+        node.id for node in raw.global_dialog_nodes if node.content_hash in valid_text_hashes
     )
     nonempty_rem = frozenset(
-        reminder.id for reminder in raw.reminders if reminder.content_hash in resolved_by_hash
+        reminder.id for reminder in raw.reminders if reminder.content_hash in valid_text_hashes
     )
     global_dialog_components = ordering.split_global_dialog_components(
         raw.global_dialog_nodes, nonempty_gd - claimed_gd
@@ -1742,7 +2147,9 @@ def _build_snapshot_from_resolved(
                     codex_order=conv.codex_pos_by_quest.get(quest_id),
                     next_talk_ids=conv.owner_next_talks,
                     node_ids=node_ids,
-                    voice_sig=_build_conv_voice_sig(conv.source_kind, node_ids, voice_refs_by_key),
+                    voice_sig=_build_conv_voice_sig_from_files(
+                        conv.source_kind, node_ids, voice_file_dialog, voice_file_reminder
+                    ),
                     ia_qbin_dialog_ids=(
                         ia_info.qbin_dialog_ids if ia_info is not None else frozenset()
                     ),
@@ -1834,14 +2241,15 @@ def _build_snapshot_from_resolved(
                 seen_keys.add(conv.conv_key)
                 unique_convs.append(conv)
         vo_sigs: dict[str, ordering.VoiceSignature | None] | None = None
-        if use_vo and voice_refs_by_key:
+        if use_vo and (voice_file_dialog or voice_file_reminder):
             vo_sigs = {
-                conv.conv_key: _build_conv_voice_sig(
+                conv.conv_key: _build_conv_voice_sig_from_files(
                     conv.source_kind,
                     (rem.id for rem in conv.reminders)
                     if conv.source_kind == "reminder"
                     else (line.node.id for line in ordered_lines_by_conv[conv.conv_key]),
-                    voice_refs_by_key,
+                    voice_file_dialog,
+                    voice_file_reminder,
                 )
                 for conv in unique_convs
             }
@@ -1966,6 +2374,9 @@ def _build_snapshot_from_resolved(
         collection_id: str,
         ordered_lines: Sequence[ordering.OrderedDialogLine],
     ) -> None:
+        get_sig = signal_cache.get
+        append_sig = staged_signals.append
+        append_line = staged_lines.append
         for ordered_line in ordered_lines:
             node = ordered_line.node
             assert node.content_hash is not None
@@ -1975,7 +2386,7 @@ def _build_snapshot_from_resolved(
                 node.role_name_hash,
                 node.title_hash,
             )
-            if (signal := signal_cache.get(key)) is None:
+            if (signal := get_sig(key)) is None:
                 signal = signal_cache[key] = spk.resolve_line_signals(
                     normalizer=normalizer,
                     npcs=raw.npcs,
@@ -1985,9 +2396,15 @@ def _build_snapshot_from_resolved(
                     role_name_hash=node.role_name_hash,
                     title_hash=node.title_hash,
                 )
-            staged_signals.append(signal)
-            next_json = ordering.encode_dialog_id_list(ordered_line.next_dialog_ids)
-            staged_lines.append(
+            append_sig(signal)
+            nxt_ids = ordered_line.next_dialog_ids
+            if not nxt_ids:
+                next_json = ""
+            elif len(nxt_ids) == 1:
+                next_json = f"[{nxt_ids[0]}]"
+            else:
+                next_json = f"[{','.join(map(str, nxt_ids))}]"
+            append_line(
                 (
                     conversation_id,
                     collection_id,
@@ -2155,38 +2572,98 @@ def _build_snapshot_from_resolved(
         staged_signals,
         unique_signals=itertools.chain(signal_cache.values(), reminder_signal_cache.values()),
     )
-    dialogue_line_records = [
-        dm.DialogueLineRecord(
-            line_id=line_id,
-            conversation_id=conversation_id,
-            collection_id=collection_id,
-            seq_idx=seq_idx,
-            dialog_node_id=node_id,
-            text_key=resolved_by_hash[content_hash][0],
-            doc_id_chs=resolved_by_hash[content_hash][1],
-            doc_id_en=resolved_by_hash[content_hash][2],
-            speaker_id=unified.speaker_id,
-            override_speaker_id=unified.override_speaker_id,
-            title_speaker_id=unified.title_speaker_id,
-            talk_role_type=unified.talk_role_type,
-            talk_role_id=unified.talk_role_id,
-            is_choice=is_choice,
-            next_dialog_ids_json=next_json,
-        )
-        for line_id, (
-            (conversation_id, collection_id, seq_idx, node_id, content_hash, next_json, is_choice),
-            unified,
-        ) in enumerate(zip(staged_lines, unified_speakers, strict=True), start=1)
-    ]
+    line_cls = dm.DialogueLineRecord
+    if resolved_by_hash is None:
+        dialogue_line_records = [
+            line_cls(
+                line_id,
+                conversation_id,
+                collection_id,
+                seq_idx,
+                node_id,
+                str(content_hash),
+                None,
+                None,
+                unified.speaker_id,
+                unified.override_speaker_id,
+                unified.title_speaker_id,
+                unified.talk_role_type,
+                unified.talk_role_id,
+                is_choice,
+                next_json,
+            )
+            for line_id, (
+                (
+                    conversation_id,
+                    collection_id,
+                    seq_idx,
+                    node_id,
+                    content_hash,
+                    next_json,
+                    is_choice,
+                ),
+                unified,
+            ) in enumerate(zip(staged_lines, unified_speakers, strict=True), start=1)
+        ]
+    else:
+        get_res = resolved_by_hash.__getitem__
+        dialogue_line_records = [
+            line_cls(
+                line_id,
+                conversation_id,
+                collection_id,
+                seq_idx,
+                node_id,
+                res[0],
+                res[1],
+                res[2],
+                unified.speaker_id,
+                unified.override_speaker_id,
+                unified.title_speaker_id,
+                unified.talk_role_type,
+                unified.talk_role_id,
+                is_choice,
+                next_json,
+            )
+            for line_id, (
+                (
+                    conversation_id,
+                    collection_id,
+                    seq_idx,
+                    node_id,
+                    content_hash,
+                    next_json,
+                    is_choice,
+                ),
+                unified,
+            ) in enumerate(zip(staged_lines, unified_speakers, strict=True), start=1)
+            for res in (get_res(content_hash),)
+        ]
 
-    voiced_line_ids = _compute_voiced_line_ids(
-        conversation_records, dialogue_line_records, voice_refs_by_key
-    )
-    voiced_count_by_collection: Counter[str] = Counter()
-    if voiced_line_ids:
-        for line in dialogue_line_records:
-            if line.line_id in voiced_line_ids:
-                voiced_count_by_collection[line.collection_id] += 1
+    voiced_line_ids: set[int] = set()
+    voiced_count_by_collection: dict[str, int] = {}
+    if voice_file_dialog or voice_file_reminder:
+        reminder_conv_ids = {
+            conv.conversation_id for conv in conversation_records if conv.source_kind == "reminder"
+        }
+        add_voiced = voiced_line_ids.add
+        get_vc = voiced_count_by_collection.get
+        if not reminder_conv_ids:
+            for line in dialogue_line_records:
+                if line.dialog_node_id in voice_file_dialog:
+                    add_voiced(line.line_id)
+                    cid = line.collection_id
+                    voiced_count_by_collection[cid] = get_vc(cid, 0) + 1
+        else:
+            for line in dialogue_line_records:
+                if (
+                    line.dialog_node_id in voice_file_reminder
+                    if line.conversation_id in reminder_conv_ids
+                    else line.dialog_node_id in voice_file_dialog
+                ):
+                    add_voiced(line.line_id)
+                    cid = line.collection_id
+                    voiced_count_by_collection[cid] = get_vc(cid, 0) + 1
 
     chapter_records: list[dm.ChapterRecord] = []
     for chapter_id in sorted(ordered_chapter_quests):
@@ -2307,6 +2784,9 @@ def _build_snapshot_from_resolved(
     redacted_talks: list[dm.RedactedTalkRecord] = []
     redacted_lines: list[dm.RedactedLineRecord] = []
     if beta_provenance is not None:
+        voice_refs_by_key = {
+            (entry.source_ns, entry.dialog_node_id): entry.refs for entry in voice_entries
+        }
         (
             speaker_records,
             collection_records,
@@ -2319,7 +2799,7 @@ def _build_snapshot_from_resolved(
             redacted_lines,
         ) = _attach_redacted_metadata(
             raw=raw,
-            resolved_by_hash=resolved_by_hash,
+            valid_text_hashes=valid_text_hashes,
             beta_provenance=beta_provenance,
             normalizer=normalizer,
             counts_by_collection=counts_by_collection,

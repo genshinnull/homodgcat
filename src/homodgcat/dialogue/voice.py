@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import functools
+import operator
 import re
+import types
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
-from typing import Final
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from typing import Final, Protocol, cast
 
 import msgspec
 
@@ -34,6 +37,63 @@ _MAX_PLAUSIBLE_TRIGGER_ARG: Final[int] = 3_000_000_000
 _BINOUTPUT_CHUNK_SIZE: Final[int] = 512
 _DOC_DECODER = msgspec.json.Decoder(dict[str, object])
 _TAKE_SUFFIX_RE = re.compile(r"^(?:\d+[a-z]?|[a-z])$", re.IGNORECASE)
+_GET_VOICE_ENTRY = operator.attrgetter("trig", "arg", "sources")
+_GET_VOICE_SRC = operator.attrgetter("source_file", "gender", "avatar")
+
+
+class _TypedDecoder[T](Protocol):
+    def decode(self, buf: bytes) -> T: ...
+
+
+@functools.lru_cache(maxsize=64)
+def _voice_doc_decoder(
+    active_keys: _VoiceSchemaKeys,
+) -> tuple[_TypedDecoder[dict[str, msgspec.Struct]], bytes] | None:
+    trig_key, arg_key, sources_key, file_key, gender_key, avatar_key = active_keys
+    if len({trig_key, arg_key, sources_key}) != 3:
+        return None
+    src_fields: list[tuple[str, object, object]] = [
+        ("source_file", str | None, msgspec.field(name=file_key, default=None))
+    ]
+    src_ns: dict[str, object] = {}
+    seen_src = {file_key}
+    if gender_key is not None:
+        if gender_key in seen_src:
+            return None
+        seen_src.add(gender_key)
+        src_fields.append(("gender", int | None, msgspec.field(name=gender_key, default=None)))
+    else:
+        src_ns["gender"] = None
+    if avatar_key is not None:
+        if avatar_key in seen_src:
+            return None
+        seen_src.add(avatar_key)
+        src_fields.append(("avatar", str | None, msgspec.field(name=avatar_key, default=None)))
+    else:
+        src_ns["avatar"] = None
+    src_struct = msgspec.defstruct(
+        "_DecodedVoiceSource", src_fields, namespace=src_ns or None, frozen=True, gc=False
+    )
+    entry_struct = msgspec.defstruct(
+        "_DecodedVoiceEntry",
+        [
+            ("trig", str | None, msgspec.field(name=trig_key, default=None)),
+            ("arg", int | None, msgspec.field(name=arg_key, default=None)),
+            (
+                "sources",
+                operator.or_(types.GenericAlias(list, (src_struct,)), None),
+                msgspec.field(name=sources_key, default=None),
+            ),
+        ],
+        frozen=True,
+        gc=False,
+    )
+    decoder_factory = cast(
+        "Callable[[object], _TypedDecoder[dict[str, msgspec.Struct]]]",
+        msgspec.json.Decoder,
+    )
+    decoder = decoder_factory(types.GenericAlias(dict, (str, entry_struct)))
+    return decoder, f'"{trig_key}"'.encode()
 
 
 class VoiceRef(msgspec.Struct, frozen=True, gc=False):
@@ -58,7 +118,7 @@ type _ParsedVoiceItems = tuple[tuple[VoiceKey, tuple[VoiceRef, ...]], ...]
 
 
 def _is_wem_str(value: object) -> bool:
-    return isinstance(value, str) and value.lower().endswith(".wem")
+    return isinstance(value, str) and (value.endswith(".wem") or value.lower().endswith(".wem"))
 
 
 def _has_wem_dict_list(value: object) -> bool:
@@ -108,7 +168,9 @@ def _extract_refs(
             if file_key is not None
             else next((val for val in item.values() if _is_wem_str(val)), None)
         )
-        if not isinstance(raw_file, str) or not raw_file.lower().endswith(".wem"):
+        if not isinstance(raw_file, str) or not (
+            raw_file.endswith(".wem") or raw_file.lower().endswith(".wem")
+        ):
             continue
         source_file = raw_file[:-4].replace("\\", "/")
         if not source_file:
@@ -127,6 +189,8 @@ def _extract_refs(
         refs.append(VoiceRef(source_file, gender))
     if not refs:
         return ()
+    if len(refs) == 1:
+        return (refs[0],)
     return tuple(dict.fromkeys(refs))
 
 
@@ -224,8 +288,65 @@ def _infer_source_item_keys(
 
 
 def _parse_voice_file_blob(raw: bytes, active_keys: _VoiceSchemaKeys | None) -> _ParsedVoiceItems:
+    body = raw.removeprefix(UTF8_BOM_BYTES)
+    if active_keys is not None and (typed := _voice_doc_decoder(active_keys)) is not None:
+        decoder, trig_token = typed
+        if trig_token in body:
+            try:
+                typed_doc = decoder.decode(body)
+            except msgspec.ValidationError:
+                pass
+            except msgspec.DecodeError:
+                return ()
+            else:
+                out_typed: dict[VoiceKey, tuple[VoiceRef, ...]] = {}
+                need_fallback = False
+                get_entry = _GET_VOICE_ENTRY
+                get_src = _GET_VOICE_SRC
+                trig_get = _TRIGGER_TO_NS.get
+                valid_genders = _VALID_GENDERS
+                voice_ref_cls = VoiceRef
+                for entry in typed_doc.values():
+                    trig_val, arg_val, raw_sources = get_entry(entry)
+                    if trig_val is None:
+                        need_fallback = True
+                        break
+                    if (ns := trig_get(trig_val)) is None:
+                        continue
+                    if type(arg_val) is not int or arg_val <= 0 or not raw_sources:
+                        continue
+                    typed_refs: list[VoiceRef] = []
+                    for src_item in raw_sources:
+                        raw_file, raw_gender, avatar_val = get_src(src_item)
+                        if raw_file is None or not (
+                            raw_file.endswith(".wem") or raw_file.lower().endswith(".wem")
+                        ):
+                            continue
+                        source_file = raw_file[:-4].replace("\\", "/")
+                        if not source_file:
+                            continue
+                        if type(raw_gender) is int and raw_gender in valid_genders:
+                            gender = raw_gender
+                        elif avatar_val == "Switch_hero":
+                            gender = VOICE_GENDER_MALE
+                        elif avatar_val == "Switch_heroine":
+                            gender = VOICE_GENDER_FEMALE
+                        else:
+                            gender = VOICE_GENDER_ANY
+                        typed_refs.append(voice_ref_cls(source_file, gender))
+                    if typed_refs:
+                        key = (ns, arg_val)
+                        if key not in out_typed:
+                            out_typed[key] = (
+                                (typed_refs[0],)
+                                if len(typed_refs) == 1
+                                else tuple(dict.fromkeys(typed_refs))
+                            )
+                if not need_fallback:
+                    return tuple(out_typed.items())
+
     try:
-        decoded = _DOC_DECODER.decode(raw.removeprefix(UTF8_BOM_BYTES))
+        decoded = _DOC_DECODER.decode(body)
     except msgspec.DecodeError:
         return ()
 

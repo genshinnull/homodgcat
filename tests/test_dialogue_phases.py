@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator, Mapping
 from contextlib import closing
 from pathlib import Path
+from typing import override
 
 import anyio
 from litestar import Litestar
@@ -16,6 +18,8 @@ from homodgcat.dialogue import assembler as asm
 from homodgcat.dialogue import dedup_link as dl
 from homodgcat.dialogue import extractors as ex
 from homodgcat.dialogue import models as dm
+from homodgcat.dialogue import ordering
+from homodgcat.dialogue import speakers as spk
 from homodgcat.dialogue import voice as dv
 from homodgcat.pipeline.builder import build_bundle, build_bundle_from_pipeline_result
 from homodgcat.query import (
@@ -1462,3 +1466,258 @@ def test_other_channel_has_changelog_matches_readable_updates(tmp_path: Path) ->
         assert quest_beta.is_new_in_changelog is False
         assert quest_beta.changelog_modified_line_count == 1
         assert quest_beta.other_channel_has_changelog is False
+
+
+class _ReadOnlyMap[K, V](Mapping[K, V]):
+    def __init__(self, inner: dict[K, V]) -> None:
+        self._inner = inner
+
+    @override
+    def __getitem__(self, key: K) -> V:
+        return self._inner[key]
+
+    @override
+    def __iter__(self) -> Iterator[K]:
+        return iter(self._inner)
+
+    @override
+    def __len__(self) -> int:
+        return len(self._inner)
+
+
+def test_ordering_fast_paths_linear_scc_and_vo_parsing() -> None:
+    assert ordering.parse_vo_source_file("VO_AQ/VO_paimon/vo_AQ7001_3_paimon_05") == (
+        "AQ7001",
+        3,
+        "paimon",
+        5,
+    )
+    assert ordering.parse_vo_source_file("VO_LQ/VO_Hero/VO_LQ12_10_Hero_02a_alt.wem") == (
+        "LQ12",
+        10,
+        "hero",
+        2,
+    )
+    assert ordering.parse_vo_source_file("VO_AQ/vo_dialog_1001_paimon_01") is None
+    assert ordering.parse_vo_source_file("short") is None
+    assert ordering.parse_vo_source_file("vo_AQ_1_paimon_2\n") is None
+
+    single_sig = ordering.build_voice_signature(["VO_AQ/vo_AQ1_2_paimon_04"])
+    assert single_sig == ordering.VoiceSignature(
+        code="AQ1", dom_scene=2, speaker_min_lines={"paimon": 4}
+    )
+    same_scene_sig = ordering.build_voice_signature(
+        ["VO_AQ/vo_AQ1_2_paimon_04", "VO_AQ/vo_AQ1_2_paimon_01", "VO_AQ/vo_AQ1_2_hero_03"]
+    )
+    assert same_scene_sig == ordering.VoiceSignature(
+        code="AQ1", dom_scene=2, speaker_min_lines={"paimon": 1, "hero": 3}
+    )
+    multi_sig = ordering.build_voice_signature(
+        [
+            "VO_AQ/vo_AQ1_2_paimon_05",
+            "VO_AQ/vo_AQ1_5_paimon_02",
+            "VO_AQ/vo_AQ1_5_hero_01",
+            "VO_AQ/vo_AQ2_1_paimon_01",
+        ]
+    )
+    assert multi_sig == ordering.VoiceSignature(
+        code="AQ1", dom_scene=5, speaker_min_lines={"paimon": 2, "hero": 1}
+    )
+
+    assert ordering.scc_kahn_order([1, 2], {1: {2}}, {1: 10, 2: 1}) == [1, 2]
+    assert ordering.scc_kahn_order([1, 2], {2: {1}}, {1: 1, 2: 10}) == [2, 1]
+    assert ordering.scc_kahn_order([1, 2], {1: {2}, 2: {1}}, {1: 5, 2: 3}) == [2, 1]
+    assert ordering.scc_kahn_order([1, 2], {}, {1: 5, 2: 3}) == [2, 1]
+    assert ordering.scc_kahn_order([1, 2, 3], {}, {1: 30, 2: 10, 3: 20}) == [2, 3, 1]
+
+    assert ordering.encode_dialog_id_list(()) == ""
+    assert ordering.encode_dialog_id_list((42,)) == "[42]"
+    assert ordering.encode_dialog_id_list((42, 43)) == "[42,43]"
+
+    n1 = _node(101, 1, next_dialogs=(102,))
+    n2 = _node(102, 2, next_dialogs=(103,))
+    n3 = _node(103, 3)
+    linear = ordering.order_dialog_nodes((n3, n1, n2), frozenset({101, 102, 103}))
+    assert [line.node.id for line in linear] == [101, 102, 103]
+    assert [line.next_dialog_ids for line in linear] == [(102,), (103,), ()]
+
+    ia_info = dm.RawInterActionInfo(
+        groups=(((103, True), (101, False)), ((102, False),)),
+        has_branch=False,
+    )
+    ia_ordered = ordering.order_dialog_nodes(
+        (n1, n2, n3), frozenset({101, 102, 103}), interaction_info=ia_info
+    )
+    assert [line.node.id for line in ia_ordered] == [101, 103, 102]
+
+
+def test_preassembled_with_baseline_and_patch_edge_cases() -> None:
+    npcs = {1001: dm.RawNpc(id=1001, name_hash=50)}
+    chapters = {10: dm.RawChapter(id=10, title_hash=60)}
+    activities = {20: dm.RawActivity(activity_id=20, name_hash=70)}
+    raw_prev = dm.RawDialogueSnapshot(
+        version="7.2",
+        npcs=npcs,
+        chapters=chapters,
+        activities=activities,
+        quests={
+            100: dm.RawQuest(id=100, chapter_id=10, quest_type="WQ", activity_id=20, title_hash=80)
+        },
+        quest_binoutputs={
+            100: dm.RawQuestBinOutput(id=100, talks=(dm.RawQuestTalkLink(talk_id=1001),))
+        },
+        ordinary_talks=(
+            dm.RawTalk(
+                talk_id=1001,
+                source_path="BinOutput/Talk/Quest/1001.json",
+                dialog_list=(_node(100101, 5001),),
+            ),
+        ),
+        reminders=(dm.RawReminder(id=9001, content_hash=6001, speaker_hash=50),),
+    )
+    raw_latest = dm.RawDialogueSnapshot(
+        version="7.3",
+        npcs=npcs,
+        chapters={10: chapters[10], 11: dm.RawChapter(id=11, title_hash=61)},
+        activities={20: activities[20], 21: dm.RawActivity(activity_id=21, name_hash=71)},
+        quests={
+            100: raw_prev.quests[100],
+            101: dm.RawQuest(id=101, chapter_id=11, quest_type="WQ", activity_id=21, title_hash=81),
+        },
+        quest_binoutputs={
+            100: raw_prev.quest_binoutputs[100],
+            101: dm.RawQuestBinOutput(id=101, talks=(dm.RawQuestTalkLink(talk_id=1002),)),
+        },
+        ordinary_talks=(
+            dm.RawTalk(
+                talk_id=1001,
+                source_path="BinOutput/Talk/Quest/1001.json",
+                dialog_list=(_node(100101, 5001),),
+            ),
+            dm.RawTalk(
+                talk_id=1002,
+                source_path="BinOutput/Talk/Quest/1002.json",
+                dialog_list=(_node(100201, 5002),),
+            ),
+        ),
+        reminders=(
+            dm.RawReminder(id=9001, content_hash=6001, speaker_hash=50),
+            dm.RawReminder(id=9002, content_hash=6002, speaker_hash=50),
+        ),
+    )
+    meta_chs = {
+        "50": "派蒙",
+        "60": "第一章",
+        "61": "第二章",
+        "70": "旧活动",
+        "71": "新活动",
+        "80": "旧任务",
+        "81": "新任务",
+    }
+    meta_en = {
+        "50": "Paimon",
+        "60": "Ch1",
+        "61": "Ch2",
+        "70": "OldAct",
+        "71": "NewAct",
+        "80": "OldQ",
+        "81": "NewQ",
+    }
+    voice_entries = (
+        dm.DialogueVoiceEntry(
+            bm.VOICE_NS_DIALOG, 100201, (dm.DialogueVoiceRefRecord("VO_WQ/vo_WQ_1_paimon_01"),)
+        ),
+        dm.DialogueVoiceEntry(
+            bm.VOICE_NS_REMINDER, 9002, (dm.DialogueVoiceRefRecord("VO_WQ/vo_WQ_1_paimon_02"),)
+        ),
+    )
+    prev_doc_chs = {"5001": 1, "6001": 2}
+    prev_doc_en = {"5001": 11, "6001": 12}
+    latest_doc_chs = {"5001": 1, "5002": 3, "6001": 4, "6002": 5}
+    latest_doc_en = {"5001": 11, "5002": 13, "6001": 12, "6002": 15}
+
+    prev_base = dl.build_dialogue_baseline(raw_prev, valid_text_hashes=frozenset({5001, 6001}))
+    direct = asm.build_dialogue_snapshot(
+        raw_latest,
+        doc_id_by_key_chs=latest_doc_chs,
+        doc_id_by_key_en=latest_doc_en,
+        raw_textmap_chs=meta_chs,
+        raw_textmap_en=meta_en,
+        previous_baseline=prev_base,
+        baseline_doc_id_by_key_chs=prev_doc_chs,
+        baseline_doc_id_by_key_en=prev_doc_en,
+        voice_entries=voice_entries,
+    )
+    prebuilt, derived_base = asm.build_preassembled_dialogue_snapshot_with_baseline(
+        raw_latest,
+        valid_text_hashes=frozenset({5001, 5002, 6001, 6002}),
+        raw_textmap_chs=meta_chs,
+        raw_textmap_en=meta_en,
+        previous_baseline=None,
+        voice_entries=voice_entries,
+    )
+    assert derived_base == dl.build_dialogue_baseline(
+        raw_latest, valid_text_hashes=frozenset({5001, 5002, 6001, 6002})
+    )
+    flagged = asm.patch_preassembled_baseline_flags(prebuilt, prev_base)
+    assert [(c.chapter_id, c.is_new) for c in flagged.chapters] == [(10, False), (11, True)]
+    assert [(a.activity_id, a.is_new) for a in flagged.activities] == [(20, False), (21, True)]
+
+    patched_dict = asm.patch_preassembled_dialogue_result(
+        prebuilt,
+        missing_keys=("99999",),
+        doc_id_by_key_chs=latest_doc_chs,
+        doc_id_by_key_en=latest_doc_en,
+        previous_baseline=prev_base,
+        baseline_doc_id_by_key_chs=prev_doc_chs,
+        baseline_doc_id_by_key_en=prev_doc_en,
+    )
+    assert patched_dict == direct
+
+    patched_mapping = asm.patch_preassembled_dialogue_result(
+        prebuilt,
+        missing_keys=("99999",),
+        doc_id_by_key_chs=_ReadOnlyMap(latest_doc_chs),
+        doc_id_by_key_en=_ReadOnlyMap(latest_doc_en),
+        previous_baseline=prev_base,
+        baseline_doc_id_by_key_chs=_ReadOnlyMap(prev_doc_chs),
+        baseline_doc_id_by_key_en=_ReadOnlyMap(prev_doc_en),
+    )
+    assert patched_mapping == direct
+
+    assert (
+        asm.patch_preassembled_dialogue_result(
+            prebuilt,
+            missing_keys=("5001",),
+            doc_id_by_key_chs=latest_doc_chs,
+            doc_id_by_key_en=latest_doc_en,
+        )
+        is None
+    )
+
+    patched_none_base_docs = asm.patch_preassembled_dialogue_result(
+        prebuilt,
+        missing_keys=(),
+        doc_id_by_key_chs=latest_doc_chs,
+        doc_id_by_key_en=latest_doc_en,
+        previous_baseline=prev_base,
+        baseline_doc_id_by_key_chs=None,
+        baseline_doc_id_by_key_en=None,
+    )
+    assert patched_none_base_docs is not None
+    assert len(patched_none_base_docs.changelog_lines) == 2
+
+    sig_a = spk.ResolvedLineSignals(primary=("派蒙", "Paimon"), talk_role_type="TALK_ROLE_NPC")
+    sig_a_dup = spk.ResolvedLineSignals(primary=("派蒙", "Paimon"), talk_role_type="TALK_ROLE_NPC")
+    sig_b = spk.ResolvedLineSignals(
+        primary=("派蒙", ""), override=("向导", "Guide"), talk_role_type="TALK_ROLE_NPC"
+    )
+    spks_u, unified_u = spk.unify_speakers([sig_a, sig_b, sig_a], unique_signals=[sig_a, sig_b])
+    spks_plain, unified_plain = spk.unify_speakers([sig_a, sig_b, sig_a])
+    assert spks_u == spks_plain
+    assert unified_u == unified_plain
+    spks_dup, unified_dup = spk.unify_speakers(
+        [sig_a, sig_b, sig_a_dup], unique_signals=[sig_a, sig_b]
+    )
+    assert spks_dup == spks_plain
+    assert unified_dup == unified_plain

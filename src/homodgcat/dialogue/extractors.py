@@ -112,20 +112,73 @@ _GET_DECODED_NODE = operator.attrgetter(
 )
 _GET_DECODED_ROLE = operator.attrgetter("role_type", "role_id")
 _GET_DECODED_TALK = operator.attrgetter("talk_id", "fallback_talk_id", "talk_type", "dialog_list")
-_GET_DECODED_IA_ACTION = operator.attrgetter(
-    "act_type",
-    "dialog_id",
-    "dialog_id_other",
-    "dialog_id_list",
-    "grp_id_list",
-    "audio_dialog_id",
-    "cutscene_index",
+_GET_IA_ACT_TYPE = operator.attrgetter("act_type")
+_GET_IA_DIALOG_ID = operator.attrgetter("dialog_id")
+_GET_IA_OTHER_DIALOG = operator.attrgetter("dialog_id", "dialog_id_other", "audio_dialog_id")
+_GET_IA_SELECT = operator.attrgetter("dialog_id_list", "grp_id_list")
+_GET_IA_CUTSCENE = operator.attrgetter("cutscene_index")
+_GET_QUEST_DOC = operator.attrgetter(
+    "quest_id", "subquests", "talks", "dialog_list", "freestyle_dic"
 )
+_GET_QUEST_SUB = operator.attrgetter(
+    "sub_id",
+    "order",
+    "desc_hash",
+    "step_desc_hash",
+    "show_type",
+    "finish_conds",
+    "exclusive_npc_ids",
+)
+_GET_FINISH_COND = operator.attrgetter("cond_type", "param")
+_GET_BEGIN_COND = operator.attrgetter("cond_type", "param")
+_GET_QUEST_TALK = operator.attrgetter(
+    "talk_id",
+    "init_dialog",
+    "next_talks",
+    "begin_conds",
+    "begin_cond_comb",
+    "npc_ids",
+    "perform_cfg",
+)
+_GET_GROUP_DOC = operator.attrgetter("doc_target", "group_id", "config_id", "talks")
+_GET_GROUP_TALK = operator.attrgetter(
+    "talk_id",
+    "init_dialog",
+    "item_target",
+    "npc_ids",
+    "next_talks",
+    "begin_conds",
+    "begin_cond_comb",
+    "perform_cfg",
+)
+_GET_CODEX_DOC = operator.attrgetter("quest_id", "subquests")
+_GET_CODEX_SUB = operator.attrgetter("title_dict", "items")
+_GET_CODEX_ITEM = operator.attrgetter(
+    "item_id",
+    "next_item_id",
+    "next_item_ids",
+    "cutscene_index",
+    "item_type",
+    "speaker_text",
+    "dialogs",
+)
+_GET_CODEX_DLG = operator.attrgetter("sound_id", "sound_type", "next_item_id")
+_GET_CUTSCENE_VC = operator.attrgetter("sub_id", "sub_other", "video_name", "video_other")
 _STORY_NARRATOR_NPC = "STORY_NARRATOR_TYPE_NPC"
 _STORY_BOUNDARY_EFFECTOR_TYPES: frozenset[str] = frozenset(
     {"ACT_BOUNDARY_EFFECTOR_CANCEL", "ACT_BOUNDARY_EFFECTOR_END"}
 )
 _IA_BRANCH_ACTION_TYPES: frozenset[str] = frozenset({"CONDITION_JUMP_GROUP", "RANDOM_JUMP_GROUP"})
+_INTERACTION_DIALOG_TYPES: frozenset[str] = frozenset({"DIALOG", "DIALOG_CLEAR"})
+_INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
+    {"BLACK_SCREEN", "SIMPLE_BLACK_SCREEN", "SPEECH_BUBBLE"}
+)
+_RELEVANT_IA_ACTION_TYPES: frozenset[str] = (
+    _IA_BRANCH_ACTION_TYPES
+    | _INTERACTION_DIALOG_TYPES
+    | _INTERACTION_OTHER_DIALOG_TYPES
+    | frozenset({"DIALOG_SELECT", "CUTSCENE"})
+)
 _DIALOG_NODE_SPECS: tuple[tuple[str, object, str], ...] = (
     ("node_id", _OPT_INT_TYPE, "id"),
     ("next_dialogs", _OPT_INT_TUPLE_TYPE, "nextDialogs"),
@@ -171,15 +224,11 @@ def _define_dynamic_struct(
     )
 
 
-@functools.lru_cache(maxsize=64)
-def _talk_doc_decoder(
-    source_key: _SourceMappingKey,
-    talk_id_key: str,
-    talk_type_key: str | None,
-    dialog_list_key: str,
-) -> _TypedDecoder[msgspec.Struct] | None:
-    field_map_items, required_element_keys = source_key
-    get_raw_key = dict(field_map_items).get
+def _build_dialog_node_struct(
+    get_raw_key: Callable[[str], str | None],
+    *,
+    required_keys: frozenset[str] = frozenset(),
+) -> type[msgspec.Struct] | None:
     role_key = get_raw_key("dialogList.talkRole")
     role_struct = (
         _define_dynamic_struct(
@@ -192,6 +241,8 @@ def _talk_doc_decoder(
         if role_key
         else None
     )
+    if role_key and not role_struct:
+        return None
     node_specs = [
         *(
             (attr_name, field_type, get_raw_key(f"dialogList.{field_key}"))
@@ -199,9 +250,21 @@ def _talk_doc_decoder(
         ),
         ("talk_role", operator.or_(role_struct, None) if role_struct else None, role_key),
     ]
-    if (role_key and not role_struct) or (
-        node_struct := _define_dynamic_struct(
-            "_DecodedDialogNode", node_specs, required_keys=frozenset(required_element_keys)
+    return _define_dynamic_struct("_DecodedDialogNode", node_specs, required_keys=required_keys)
+
+
+@functools.lru_cache(maxsize=64)
+def _talk_doc_decoder(
+    source_key: _SourceMappingKey,
+    talk_id_key: str,
+    talk_type_key: str | None,
+    dialog_list_key: str,
+) -> _TypedDecoder[msgspec.Struct] | None:
+    field_map_items, required_element_keys = source_key
+    get_raw_key = dict(field_map_items).get
+    if (
+        node_struct := _build_dialog_node_struct(
+            get_raw_key, required_keys=frozenset(required_element_keys)
         )
     ) is None:
         return None
@@ -219,6 +282,283 @@ def _talk_doc_decoder(
             ("talk_type", _OPT_STR_TYPE, talk_type_key),
             ("dialog_list", dialog_list_type, dialog_list_key),
         ),
+    )
+    return (
+        cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
+        if doc_struct
+        else None
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _quest_doc_decoder(source_key: _SourceMappingKey) -> _TypedDecoder[msgspec.Struct] | None:
+    field_map_items, required_element_keys = source_key
+    fields = dict(field_map_items)
+    get_key = fields.get
+    fc_struct = _define_dynamic_struct(
+        "_DecodedFinishCond",
+        (
+            ("cond_type", _OPT_STR_TYPE, fields["subQuests.finishCond.type"]),
+            ("param", _OPT_INT_TUPLE_TYPE, fields["subQuests.finishCond.param"]),
+        ),
+    )
+    if fc_struct is None:
+        return None
+    sub_struct = _define_dynamic_struct(
+        "_DecodedQuestSub",
+        (
+            ("sub_id", _OPT_INT_TYPE, fields["subQuests.subId"]),
+            ("order", _OPT_INT_TYPE, fields["subQuests.order"]),
+            ("desc_hash", _OPT_INT_TYPE, fields["subQuests.descTextMapHash"]),
+            ("step_desc_hash", _OPT_INT_TYPE, fields["subQuests.stepDescTextMapHash"]),
+            ("show_type", _OPT_STR_TYPE, get_key("subQuests.showType")),
+            (
+                "finish_conds",
+                operator.or_(types.GenericAlias(list, (fc_struct,)), None),
+                fields["subQuests.finishCond"],
+            ),
+            ("exclusive_npc_ids", _OPT_INT_TUPLE_TYPE, get_key("subQuests.exclusiveNpcList")),
+        ),
+        required_keys=frozenset(required_element_keys),
+    )
+    bc_struct = _define_dynamic_struct(
+        "_DecodedBeginCond",
+        (
+            ("cond_type", _OPT_STR_TYPE, fields["talks.beginCond.type"]),
+            ("param", list[str | int] | None, fields["talks.beginCond.param"]),
+        ),
+    )
+    if sub_struct is None or bc_struct is None:
+        return None
+    talk_struct = _define_dynamic_struct(
+        "_DecodedQuestTalk",
+        (
+            ("talk_id", _OPT_INT_TYPE, fields["talks.id"]),
+            ("init_dialog", _OPT_INT_TYPE, fields["talks.initDialog"]),
+            ("next_talks", _OPT_INT_TUPLE_TYPE, fields["talks.nextTalks"]),
+            (
+                "begin_conds",
+                operator.or_(types.GenericAlias(list, (bc_struct,)), None),
+                fields["talks.beginCond"],
+            ),
+            ("begin_cond_comb", _OPT_STR_TYPE, fields["talks.beginCondComb"]),
+            ("npc_ids", _OPT_INT_TUPLE_TYPE, get_key("talks.npcId")),
+            ("perform_cfg", _OPT_STR_TYPE, get_key("talks.performCfg")),
+        ),
+    )
+    node_struct = _build_dialog_node_struct(get_key)
+    if talk_struct is None or node_struct is None:
+        return None
+    doc_struct = _define_dynamic_struct(
+        "_DecodedQuestDoc",
+        (
+            ("quest_id", _OPT_INT_TYPE, fields["id"]),
+            (
+                "subquests",
+                operator.or_(types.GenericAlias(list, (sub_struct,)), None),
+                fields["subQuests"],
+            ),
+            (
+                "talks",
+                operator.or_(types.GenericAlias(list, (talk_struct,)), None),
+                fields["talks"],
+            ),
+            (
+                "dialog_list",
+                operator.or_(types.GenericAlias(list, (node_struct,)), None),
+                fields["dialogList"],
+            ),
+            ("freestyle_dic", dict[str, object] | None, get_key("freeStyleDic")),
+        ),
+    )
+    return (
+        cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
+        if doc_struct
+        else None
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _group_links_doc_decoder(
+    source_key: _SourceMappingKey,
+    doc_target_field: str | None,
+    item_target_field: str | None,
+) -> _TypedDecoder[msgspec.Struct] | None:
+    field_map_items, required_element_keys = source_key
+    fields = dict(field_map_items)
+    get_key = fields.get
+    bc_key = get_key("talks.beginCond")
+    bc_type_key = get_key("talks.beginCond.type")
+    bc_param_key = get_key("talks.beginCond.param")
+    bc_struct = (
+        _define_dynamic_struct(
+            "_DecodedGroupBeginCond",
+            (
+                ("cond_type", _OPT_STR_TYPE, bc_type_key),
+                ("param", list[str | int] | None, bc_param_key),
+            ),
+        )
+        if bc_key and bc_type_key and bc_param_key
+        else None
+    )
+    if bc_key and bc_type_key and bc_param_key and bc_struct is None:
+        return None
+    talk_struct = _define_dynamic_struct(
+        "_DecodedGroupTalk",
+        (
+            ("talk_id", _OPT_INT_TYPE, fields["talks.id"]),
+            ("init_dialog", _OPT_INT_TYPE, fields["talks.initDialog"]),
+            (
+                "item_target",
+                _OPT_INT_TYPE,
+                fields[item_target_field] if item_target_field else None,
+            ),
+            ("npc_ids", _OPT_INT_TUPLE_TYPE, get_key("talks.npcId")),
+            ("next_talks", _OPT_INT_TUPLE_TYPE, get_key("talks.nextTalks")),
+            (
+                "begin_conds",
+                operator.or_(types.GenericAlias(list, (bc_struct,)), None) if bc_struct else None,
+                bc_key if bc_struct else None,
+            ),
+            ("begin_cond_comb", _OPT_STR_TYPE, get_key("talks.beginCondComb")),
+            ("perform_cfg", _OPT_STR_TYPE, get_key("talks.performCfg")),
+        ),
+        required_keys=frozenset(required_element_keys),
+    )
+    if talk_struct is None:
+        return None
+    doc_struct = _define_dynamic_struct(
+        "_DecodedGroupDoc",
+        (
+            ("doc_target", _OPT_INT_TYPE, fields[doc_target_field] if doc_target_field else None),
+            ("group_id", _OPT_INT_TYPE, get_key("groupId")),
+            ("config_id", _OPT_INT_TYPE, get_key("configId")),
+            (
+                "talks",
+                operator.or_(types.GenericAlias(list, (talk_struct,)), None),
+                fields["talks"],
+            ),
+        ),
+    )
+    return (
+        cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
+        if doc_struct
+        else None
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _codex_quest_doc_decoder(source_key: _SourceMappingKey) -> _TypedDecoder[msgspec.Struct] | None:
+    field_map_items, required_element_keys = source_key
+    fields = dict(field_map_items)
+    get_key = fields.get
+    title_struct = _define_dynamic_struct(
+        "_DecodedCodexTitle",
+        (("text_id", _OPT_INT_TYPE, fields["subQuests.subQuestTitle.textId"]),),
+    )
+    spk_key = get_key("subQuests.items.speakerText")
+    spk_type_key = get_key("subQuests.items.speakerText.textType")
+    spk_struct = (
+        _define_dynamic_struct(
+            "_DecodedCodexSpeakerText",
+            (("text_type", _OPT_STR_TYPE, spk_type_key),),
+        )
+        if spk_key and spk_type_key
+        else None
+    )
+    dlg_struct = _define_dynamic_struct(
+        "_DecodedCodexDialog",
+        (
+            ("sound_id", _OPT_INT_TYPE, fields["subQuests.items.dialogs.soundId"]),
+            ("sound_type", _OPT_STR_TYPE, get_key("subQuests.items.dialogs.soundType")),
+            ("next_item_id", _OPT_INT_TYPE, get_key("subQuests.items.dialogs.nextItemId")),
+        ),
+    )
+    if (
+        title_struct is None
+        or dlg_struct is None
+        or (spk_key and spk_type_key and spk_struct is None)
+    ):
+        return None
+    item_struct = _define_dynamic_struct(
+        "_DecodedCodexItem",
+        (
+            ("item_id", _OPT_INT_TYPE, fields["subQuests.items.itemId"]),
+            ("next_item_id", _OPT_INT_TYPE, fields["subQuests.items.nextItemId"]),
+            ("next_item_ids", _OPT_INT_TUPLE_TYPE, get_key("subQuests.items.nextItemIdList")),
+            ("cutscene_index", _OPT_INT_TYPE, get_key("subQuests.items.cutsceneIndex")),
+            ("item_type", _OPT_STR_TYPE, get_key("subQuests.items.itemType")),
+            (
+                "speaker_text",
+                operator.or_(spk_struct, None) if spk_struct else None,
+                spk_key if spk_struct else None,
+            ),
+            (
+                "dialogs",
+                operator.or_(types.GenericAlias(list, (dlg_struct,)), None),
+                fields["subQuests.items.dialogs"],
+            ),
+        ),
+    )
+    if item_struct is None:
+        return None
+    sub_struct = _define_dynamic_struct(
+        "_DecodedCodexSub",
+        (
+            ("title_dict", operator.or_(title_struct, None), fields["subQuests.subQuestTitle"]),
+            (
+                "items",
+                operator.or_(types.GenericAlias(list, (item_struct,)), None),
+                fields["subQuests.items"],
+            ),
+        ),
+        required_keys=frozenset(required_element_keys),
+    )
+    if sub_struct is None:
+        return None
+    doc_struct = _define_dynamic_struct(
+        "_DecodedCodexDoc",
+        (
+            ("quest_id", _OPT_INT_TYPE, fields["mainQuestId"]),
+            (
+                "subquests",
+                operator.or_(types.GenericAlias(list, (sub_struct,)), None),
+                fields["subQuests"],
+            ),
+        ),
+    )
+    return (
+        cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
+        if doc_struct
+        else None
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _cutscene_doc_decoder(source_key: _SourceMappingKey) -> _TypedDecoder[msgspec.Struct] | None:
+    field_map_items, _ = source_key
+    fields = dict(field_map_items)
+    get_key = fields.get
+    vc_struct = _define_dynamic_struct(
+        "_DecodedCutsceneVC",
+        (
+            ("sub_id", _OPT_INT_TYPE, fields["normal.videoConfig.subtitleId"]),
+            ("sub_other", _OPT_INT_TYPE, get_key("normal.videoConfig.subtitleIdOther")),
+            ("video_name", _OPT_STR_TYPE, fields["normal.videoConfig.videoName"]),
+            ("video_other", _OPT_STR_TYPE, get_key("normal.videoConfig.videoNameOther")),
+        ),
+    )
+    if vc_struct is None:
+        return None
+    normal_struct = _define_dynamic_struct(
+        "_DecodedCutsceneNormal",
+        (("video_config", operator.or_(vc_struct, None), fields["normal.videoConfig"]),),
+    )
+    if normal_struct is None:
+        return None
+    doc_struct = _define_dynamic_struct(
+        "_DecodedCutsceneDoc",
+        (("normal", operator.or_(normal_struct, None), fields["normal"]),),
     )
     return (
         cast("_TypedDecoder[msgspec.Struct]", msgspec.json.Decoder(doc_struct))
@@ -346,10 +686,24 @@ def _as_ints(value: object) -> tuple[int, ...]:
     )
 
 
+@functools.lru_cache(maxsize=64)
+def _begin_cond_struct(type_key: str, param_key: str) -> type[msgspec.Struct] | None:
+    return _define_dynamic_struct(
+        "_DecodedExcelBeginCond",
+        (
+            ("cond_type", _OPT_STR_TYPE, type_key),
+            ("param", list[str | int] | None, param_key),
+        ),
+    )
+
+
 def _positive_unique_ints(value: object) -> tuple[int, ...]:
     raw_ints = _as_ints(value)
     if not raw_ints:
         return ()
+    if len(raw_ints) == 1:
+        item = raw_ints[0]
+        return (item,) if item > 0 else ()
     return tuple(dict.fromkeys(item for item in raw_ints if item > 0))
 
 
@@ -370,8 +724,17 @@ def _extract_freestyle_npc_ids(value: object) -> tuple[int, ...]:
 def _extract_begin_conds(
     raw_conds: object, type_key: str | None, param_key: str | None
 ) -> tuple[dm.RawBeginCond, ...]:
-    if not isinstance(raw_conds, list) or not type_key or not param_key:
+    if not isinstance(raw_conds, list) or not raw_conds or not type_key or not param_key:
         return ()
+    first = raw_conds[0]
+    if isinstance(first, msgspec.Struct):
+        get_bc = _GET_BEGIN_COND
+        return tuple(
+            dm.RawBeginCond(type=cond_type, param=_as_strs(bc_param))
+            for cond in raw_conds
+            for cond_type, bc_param in (get_bc(cond),)
+            if isinstance(cond_type, str) and cond_type
+        )
     return tuple(
         dm.RawBeginCond(type=cond_type, param=_as_strs(cond.get(param_key)))
         for cond in raw_conds
@@ -489,29 +852,19 @@ def _extract_dialog_nodes(
             )
             append(
                 node_cls(
-                    id=node_id,
-                    next_dialogs=(
-                        cast("tuple[int, ...]", next_dialogs) if type(next_dialogs) is tuple else ()
-                    ),
-                    talk_role_type=role_type if isinstance(role_type, str) and role_type else None,
-                    talk_role_id=(
-                        role_id
-                        if isinstance(role_id, str)
-                        else str(role_id)
-                        if type(role_id) is int
-                        else None
-                    ),
-                    content_hash=content_hash
-                    if type(content_hash) is int and content_hash
+                    node_id,
+                    cast("tuple[int, ...]", next_dialogs) if type(next_dialogs) is tuple else (),
+                    role_type if isinstance(role_type, str) and role_type else None,
+                    role_id
+                    if isinstance(role_id, str)
+                    else str(role_id)
+                    if type(role_id) is int
                     else None,
-                    role_name_hash=(
-                        role_name_hash if type(role_name_hash) is int and role_name_hash else None
-                    ),
-                    title_hash=title_hash if type(title_hash) is int and title_hash else None,
-                    talk_show_type=show_type if isinstance(show_type, str) and show_type else None,
-                    option_icon=option_icon
-                    if isinstance(option_icon, str) and option_icon
-                    else None,
+                    content_hash if type(content_hash) is int and content_hash else None,
+                    role_name_hash if type(role_name_hash) is int and role_name_hash else None,
+                    title_hash if type(title_hash) is int and title_hash else None,
+                    show_type if isinstance(show_type, str) and show_type else None,
+                    option_icon if isinstance(option_icon, str) and option_icon else None,
                 )
             )
         return tuple(nodes)
@@ -586,7 +939,12 @@ def _extract_talk_excel_links(
     if bc_key is not None and bc_type_key is not None and bc_param_key is not None:
         bc_idx = len(key_list)
         key_list.append(bc_key)
-        type_list.append(object)
+        bc_struct = _begin_cond_struct(bc_type_key, bc_param_key)
+        type_list.append(
+            operator.or_(types.GenericAlias(list, (bc_struct,)), None)
+            if bc_struct is not None
+            else object
+        )
     next_talks_key = fields.get("nextTalks")
     next_idx: int | None = None
     if next_talks_key is not None:
@@ -852,8 +1210,116 @@ def _extract_quest_binoutputs(
     talk_npc_key = fields.get("talks.npcId")
     talk_perf_key = fields.get("talks.performCfg")
     freestyle_key = fields.get("freeStyleDic")
+    sm_key = _source_mapping_key(source_entry)
+    decoder = _quest_doc_decoder(sm_key)
+    get_doc = _GET_QUEST_DOC
+    get_sub = _GET_QUEST_SUB
+    get_fc = _GET_FINISH_COND
+    get_bc = _GET_BEGIN_COND
+    get_qtalk = _GET_QUEST_TALK
 
     def parse_blob(path: str, raw: bytes) -> tuple[dm.RawQuestBinOutput | None, bool]:
+        if decoder is not None:
+            try:
+                quest_id, raw_subquests, raw_talks, raw_dialogs, raw_freestyle = get_doc(
+                    decoder.decode(raw.removeprefix(UTF8_BOM_BYTES))
+                )
+                if type(quest_id) is not int or not isinstance(raw_subquests, list):
+                    return None, True
+                dialog_nodes = (
+                    _extract_dialog_nodes(raw_dialogs, fields, typed=True)
+                    if isinstance(raw_dialogs, list) and raw_dialogs
+                    else ()
+                )
+                subquests: list[dm.RawSubquest] = []
+                seen_subs: set[int] = set()
+                had_duplicate = False
+                for raw_sub in raw_subquests:
+                    sub_id, sub_order, desc_h, step_h, show_t, raw_fcs, excl_npcs = get_sub(raw_sub)
+                    if type(sub_id) is not int:
+                        continue
+                    if sub_id in seen_subs:
+                        had_duplicate = True
+                        logger.warning(
+                            "[%s] Duplicate subId %d in quest %d (%s); keeping first",
+                            version_label,
+                            sub_id,
+                            quest_id,
+                            path,
+                        )
+                        continue
+                    seen_subs.add(sub_id)
+                    finish_conds = (
+                        tuple(
+                            dm.RawFinishCond(
+                                type=cond_type,
+                                param=cast("tuple[int, ...]", fc_param)
+                                if type(fc_param) is tuple
+                                else (),
+                            )
+                            for cond in raw_fcs
+                            for cond_type, fc_param in (get_fc(cond),)
+                            if isinstance(cond_type, str) and cond_type
+                        )
+                        if isinstance(raw_fcs, list) and raw_fcs
+                        else ()
+                    )
+                    subquests.append(
+                        dm.RawSubquest(
+                            sub_id=sub_id,
+                            order=sub_order if type(sub_order) is int else 0,
+                            desc_hash=desc_h if type(desc_h) is int and desc_h else None,
+                            step_desc_hash=step_h if type(step_h) is int and step_h else None,
+                            show_type=show_t if isinstance(show_t, str) and show_t else None,
+                            finish_conds=finish_conds,
+                            exclusive_npc_ids=_positive_unique_ints(excl_npcs) if excl_npcs else (),
+                        )
+                    )
+                typed_talks: list[dm.RawQuestTalkLink] = []
+                for raw_talk in raw_talks if isinstance(raw_talks, list) else ():
+                    t_id, t_init, t_next, raw_bcs, t_comb, t_npcs, t_perf = get_qtalk(raw_talk)
+                    if type(t_id) is not int:
+                        continue
+                    begin_conds = (
+                        tuple(
+                            dm.RawBeginCond(type=cond_type, param=_as_strs(bc_param))
+                            for cond in raw_bcs
+                            for cond_type, bc_param in (get_bc(cond),)
+                            if isinstance(cond_type, str) and cond_type
+                        )
+                        if isinstance(raw_bcs, list) and raw_bcs
+                        else ()
+                    )
+                    typed_talks.append(
+                        dm.RawQuestTalkLink(
+                            talk_id=t_id,
+                            init_dialog=t_init if type(t_init) is int and t_init else None,
+                            next_talks=cast("tuple[int, ...]", t_next)
+                            if type(t_next) is tuple
+                            else (),
+                            begin_conds=begin_conds,
+                            begin_cond_comb=t_comb if isinstance(t_comb, str) and t_comb else None,
+                            npc_ids=_positive_unique_ints(t_npcs) if t_npcs else (),
+                            perform_cfg=t_perf if isinstance(t_perf, str) and t_perf else None,
+                        )
+                    )
+                return (
+                    dm.RawQuestBinOutput(
+                        id=quest_id,
+                        subquests=tuple(subquests),
+                        talks=tuple(typed_talks),
+                        dialog_list=dialog_nodes,
+                        freestyle_npc_ids=_extract_freestyle_npc_ids(raw_freestyle)
+                        if raw_freestyle
+                        else (),
+                    ),
+                    not had_duplicate,
+                )
+            except msgspec.ValidationError:
+                pass
+            except msgspec.DecodeError:
+                decode_json_bytes(raw, context=path, version_label=version_label)
+                return None, False
         if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
             return None, False
         if (
@@ -1005,8 +1471,102 @@ def _extract_group_links(
     bc_type_key = fields.get("talks.beginCond.type")
     bc_param_key = fields.get("talks.beginCond.param")
     perf_key = fields.get("talks.performCfg")
+    sm_key = _source_mapping_key(source_entry)
+    decoder = _group_links_doc_decoder(sm_key, doc_target_field, item_target_field)
+    get_doc = _GET_GROUP_DOC
+    get_talk = _GET_GROUP_TALK
+    get_bc = _GET_BEGIN_COND
 
     def parse_blob(path: str, raw: bytes) -> tuple[tuple[dm.RawTalkLink, ...], bool]:
+        if decoder is not None:
+            try:
+                raw_doc_target, raw_group_id, raw_config_id, raw_talks = get_doc(
+                    decoder.decode(raw.removeprefix(UTF8_BOM_BYTES))
+                )
+                doc_target_id = (
+                    raw_doc_target
+                    if (doc_target_key and type(raw_doc_target) is int and raw_doc_target != 0)
+                    else None
+                )
+                if (
+                    (doc_target_key and doc_target_id is None)
+                    or not isinstance(raw_talks, list)
+                    or not raw_talks
+                ):
+                    return (), True
+                doc_group_id = (
+                    raw_group_id if type(raw_group_id) is int and raw_group_id != 0 else None
+                )
+                doc_config_id = (
+                    raw_config_id if type(raw_config_id) is int and raw_config_id != 0 else None
+                )
+                out: list[dm.RawTalkLink] = []
+                for raw_talk in raw_talks:
+                    (
+                        talk_id,
+                        raw_init,
+                        raw_item_target,
+                        raw_npcs,
+                        raw_next,
+                        raw_bcs,
+                        raw_comb,
+                        raw_perf,
+                    ) = get_talk(raw_talk)
+                    if type(talk_id) is not int:
+                        continue
+                    target_id = (
+                        doc_target_id
+                        if doc_target_key
+                        else (
+                            raw_item_target
+                            if (
+                                item_target_key
+                                and type(raw_item_target) is int
+                                and raw_item_target != 0
+                            )
+                            else None
+                        )
+                    )
+                    if require_target and target_id is None:
+                        continue
+                    begin_conds = (
+                        tuple(
+                            dm.RawBeginCond(type=cond_type, param=_as_strs(bc_param))
+                            for cond in raw_bcs
+                            for cond_type, bc_param in (get_bc(cond),)
+                            if isinstance(cond_type, str) and cond_type
+                        )
+                        if isinstance(raw_bcs, list) and raw_bcs
+                        else ()
+                    )
+                    out.append(
+                        dm.RawTalkLink(
+                            talk_id=talk_id,
+                            init_dialog=raw_init
+                            if type(raw_init) is int and raw_init != 0
+                            else None,
+                            target_id=target_id,
+                            npc_ids=_positive_unique_ints(raw_npcs) if raw_npcs else (),
+                            next_talks=cast("tuple[int, ...]", raw_next)
+                            if type(raw_next) is tuple
+                            else (),
+                            begin_conds=begin_conds,
+                            begin_cond_comb=raw_comb
+                            if isinstance(raw_comb, str) and raw_comb
+                            else None,
+                            perform_cfg=raw_perf
+                            if isinstance(raw_perf, str) and raw_perf
+                            else None,
+                            group_id=doc_group_id,
+                            config_id=doc_config_id,
+                        )
+                    )
+                return tuple(out), True
+            except msgspec.ValidationError:
+                pass
+            except msgspec.DecodeError:
+                decode_json_bytes(raw, context=path, version_label=version_label)
+                return (), False
         if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
             return (), False
         if not isinstance(parsed, dict) or not is_active_binoutput_doc(
@@ -1145,8 +1705,92 @@ def _extract_codex_quests(
     sound_id_key = fields["subQuests.items.dialogs.soundId"]
     sound_type_key = fields.get("subQuests.items.dialogs.soundType")
     dialog_next_key = fields.get("subQuests.items.dialogs.nextItemId")
+    sm_key = _source_mapping_key(source_entry)
+    decoder = _codex_quest_doc_decoder(sm_key)
+    get_doc = _GET_CODEX_DOC
+    get_sub = _GET_CODEX_SUB
+    get_item = _GET_CODEX_ITEM
+    get_dlg = _GET_CODEX_DLG
+    get_title_id = operator.attrgetter("text_id")
+    get_spk_type = operator.attrgetter("text_type")
 
     def parse_blob(path: str, raw: bytes) -> tuple[dm.RawCodexQuest | None, bool]:
+        if decoder is not None:
+            try:
+                quest_id, raw_subquests = get_doc(decoder.decode(raw.removeprefix(UTF8_BOM_BYTES)))
+                if type(quest_id) is not int or not isinstance(raw_subquests, list):
+                    return None, True
+                subquests: list[dm.RawCodexSubquest] = []
+                has_player = False
+                has_mate = False
+                for raw_sub in raw_subquests:
+                    title_dict, raw_items = get_sub(raw_sub)
+                    title_raw = get_title_id(title_dict) if title_dict is not None else None
+                    title_hash = title_raw if type(title_raw) is int and title_raw != 0 else None
+                    items: list[dm.RawCodexItem] = []
+                    for raw_item in raw_items if isinstance(raw_items, list) else ():
+                        (
+                            item_id,
+                            single_next,
+                            next_list,
+                            cs_idx,
+                            item_type,
+                            speaker_text,
+                            raw_dlgs,
+                        ) = get_item(raw_item)
+                        if type(item_id) is not int:
+                            continue
+                        if item_type == _CODEX_GENDER_ITEM_TYPE:
+                            has_mate = True
+                        if (
+                            speaker_text is not None
+                            and get_spk_type(speaker_text) == _CODEX_PLAYER_TEXT_TYPE
+                        ):
+                            has_player = True
+                        next_ids: list[int] = []
+                        if type(single_next) is int and single_next != 0:
+                            next_ids.append(single_next)
+                        if type(next_list) is tuple:
+                            for nxt in next_list:
+                                if nxt != 0 and nxt not in next_ids:
+                                    next_ids.append(nxt)
+                        dialogs: list[dm.RawCodexDialog] = []
+                        for raw_dlg in raw_dlgs if isinstance(raw_dlgs, list) else ():
+                            sound_id, sound_type, dlg_next = get_dlg(raw_dlg)
+                            if type(sound_id) is not int or sound_id == 0:
+                                continue
+                            if type(dlg_next) is int and dlg_next != 0 and dlg_next not in next_ids:
+                                next_ids.append(dlg_next)
+                            dialogs.append(
+                                dm.RawCodexDialog(
+                                    sound_id=sound_id, is_reminder=sound_type == "Reminder"
+                                )
+                            )
+                        items.append(
+                            dm.RawCodexItem(
+                                item_id=item_id,
+                                next_item_ids=tuple(next_ids),
+                                cutscene_index=cs_idx
+                                if type(cs_idx) is int and cs_idx != 0
+                                else None,
+                                dialogs=tuple(dialogs),
+                            )
+                        )
+                    subquests.append(dm.RawCodexSubquest(title_hash=title_hash, items=tuple(items)))
+                return (
+                    dm.RawCodexQuest(
+                        quest_id=quest_id,
+                        subquests=tuple(subquests),
+                        has_player=has_player,
+                        has_mate=has_mate,
+                    ),
+                    True,
+                )
+            except msgspec.ValidationError:
+                pass
+            except msgspec.DecodeError:
+                decode_json_bytes(raw, context=path, version_label=version_label)
+                return None, False
         if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
             return None, False
         if (
@@ -1267,11 +1911,49 @@ def _extract_cutscenes(
     )
     sub_other_key = fields.get("normal.videoConfig.subtitleIdOther")
     video_other_key = fields.get("normal.videoConfig.videoNameOther")
+    sm_key = _source_mapping_key(source_entry)
+    decoder = _cutscene_doc_decoder(sm_key)
+    get_normal = operator.attrgetter("normal")
+    get_vc_attr = operator.attrgetter("video_config")
+    get_vc = _GET_CUTSCENE_VC
 
     def parse_blob(path: str, raw: bytes) -> tuple[dm.RawCutsceneConfig | None, bool]:
         stem = path.rsplit("/", 1)[-1].removesuffix(".json")
         if not is_ascii_int(stem):
             return None, True
+        if decoder is not None:
+            try:
+                normal_obj = get_normal(decoder.decode(raw.removeprefix(UTF8_BOM_BYTES)))
+                if normal_obj is None or (vc_obj := get_vc_attr(normal_obj)) is None:
+                    return None, True
+                raw_sub_id, raw_sub_other, raw_vname, raw_vother = get_vc(vc_obj)
+                sub_ids: list[int] = []
+                for sid in (raw_sub_id, raw_sub_other):
+                    if type(sid) is int and sid != 0 and sid not in sub_ids:
+                        sub_ids.append(sid)
+                stems: list[str] = []
+                for raw_name in (raw_vname, raw_vother):
+                    if isinstance(raw_name, str) and raw_name:
+                        vstem = raw_name.rsplit("/", 1)[-1]
+                        if vstem.lower().endswith(".usm"):
+                            vstem = vstem[:-4]
+                        if vstem and vstem not in stems:
+                            stems.append(vstem)
+                if not sub_ids and not stems:
+                    return None, True
+                return (
+                    dm.RawCutsceneConfig(
+                        cutscene_id=int(stem),
+                        subtitle_ids=tuple(sub_ids),
+                        video_stems=tuple(stems),
+                    ),
+                    True,
+                )
+            except msgspec.ValidationError:
+                pass
+            except msgspec.DecodeError:
+                decode_json_bytes(raw, context=path, version_label=version_label)
+                return None, False
         if (parsed := decode_json_bytes(raw, context=path, version_label=version_label)) is None:
             return None, False
         if not isinstance(parsed, dict) or not is_active_binoutput_doc(
@@ -2188,6 +2870,7 @@ def extract_non_ordinary_binoutput(
     *,
     version_label: str,
     blob_cache: DialogueBlobCache | None = None,
+    for_baseline: bool = False,
 ) -> RawNonOrdinaryBinOutput:
     cache = blob_cache if blob_cache is not None else DialogueBlobCache()
 
@@ -2225,10 +2908,14 @@ def extract_non_ordinary_binoutput(
         codex_quests=_extract_codex_quests(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
-        story_quest_data=_extract_story_quest_data(
+        story_quest_data={}
+        if for_baseline
+        else _extract_story_quest_data(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
-        cutscenes=_extract_cutscenes(
+        cutscenes={}
+        if for_baseline
+        else _extract_cutscenes(
             dialogue_reader, field_mapping, version_label=version_label, blob_cache=cache
         ),
         global_dialog_nodes=_extract_global_dialog_nodes(
@@ -2259,36 +2946,28 @@ def _perform_cfg_to_interaction_path(perform_cfg: str) -> str | None:
     return f"BinOutput/InterAction/{norm}"
 
 
-_INTERACTION_DIALOG_TYPES: frozenset[str] = frozenset({"DIALOG", "DIALOG_CLEAR"})
-_INTERACTION_OTHER_DIALOG_TYPES: frozenset[str] = frozenset(
-    {"BLACK_SCREEN", "SIMPLE_BLACK_SCREEN", "SPEECH_BUBBLE"}
-)
-
-
-def extract_interaction_infos(
+def collect_interaction_paths(
     dialogue_reader: SnapshotReader,
     field_mapping: sm.FieldMapping,
     raw: dm.RawDialogueSnapshot,
-    *,
-    version_label: str,
-    blob_cache: DialogueBlobCache | None = None,
-) -> dict[str, dm.RawInterActionInfo]:
-    if (source_entry := field_mapping.sources.get(sm.BINOUTPUT_INTERACTION_GROUP)) is None:
+) -> dict[str, list[str]]:
+    if sm.BINOUTPUT_INTERACTION_GROUP not in field_mapping.sources:
         return {}
     referenced_talk_ids = {talk.talk_id for talk in raw.ordinary_talks} | {
         qtalk.talk_id for qbin in raw.quest_binoutputs.values() for qtalk in qbin.talks
     }
     path_to_cfgs: dict[str, list[str]] = {}
+    seen_cfgs: set[str] = set()
+    has_file = dialogue_reader.has_file
 
     def register_cfg(perform_cfg: str | None) -> None:
-        if not perform_cfg:
+        if not perform_cfg or perform_cfg in seen_cfgs:
             return
+        seen_cfgs.add(perform_cfg)
         if (ia_path := _perform_cfg_to_interaction_path(perform_cfg)) is None:
             return
-        if dialogue_reader.has_file(ia_path):
-            cfgs = path_to_cfgs.setdefault(ia_path, [])
-            if perform_cfg not in cfgs:
-                cfgs.append(perform_cfg)
+        if has_file(ia_path):
+            path_to_cfgs.setdefault(ia_path, []).append(perform_cfg)
 
     for qbin in raw.quest_binoutputs.values():
         for qtalk in qbin.talks:
@@ -2307,10 +2986,22 @@ def extract_interaction_infos(
     for talk_link in raw.talk_excel_links:
         if talk_link.perform_cfg and talk_link.talk_id in referenced_talk_ids:
             register_cfg(talk_link.perform_cfg)
+    return path_to_cfgs
 
-    if not path_to_cfgs:
+
+def extract_interaction_infos_for_paths(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    paths: Sequence[str],
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache | None = None,
+) -> dict[str, dm.RawInterActionInfo]:
+    if (
+        not paths
+        or (source_entry := field_mapping.sources.get(sm.BINOUTPUT_INTERACTION_GROUP)) is None
+    ):
         return {}
-
     fields = source_entry.fields
     group_key, type_key, dialog_key = _field_keys(fields, "group group.type group.dialogID")
     dialog_other_key = fields.get("group.dialogIDOther") or dialog_key
@@ -2330,7 +3021,15 @@ def extract_interaction_infos(
         cutscene_key,
     )
     cache = blob_cache if blob_cache is not None else DialogueBlobCache()
-    get_act = _GET_DECODED_IA_ACTION
+    get_type = _GET_IA_ACT_TYPE
+    get_did = _GET_IA_DIALOG_ID
+    get_other = _GET_IA_OTHER_DIALOG
+    get_select = _GET_IA_SELECT
+    get_cs = _GET_IA_CUTSCENE
+    relevant_types = _RELEVANT_IA_ACTION_TYPES
+    dialog_types = _INTERACTION_DIALOG_TYPES
+    other_dialog_types = _INTERACTION_OTHER_DIALOG_TYPES
+    branch_types = _IA_BRANCH_ACTION_TYPES
 
     def build_info_from_typed(
         raw_groups: Sequence[Sequence[object]],
@@ -2343,14 +3042,16 @@ def extract_interaction_infos(
         for grp in raw_groups:
             entries: list[tuple[int, bool]] = []
             for action in grp:
-                at, did, did_other, did_list, gid_list, aid, cs_id = get_act(action)
-                if at in _IA_BRANCH_ACTION_TYPES:
-                    has_branch = True
-                elif at in _INTERACTION_DIALOG_TYPES:
+                at = get_type(action)
+                if at not in relevant_types:
+                    continue
+                if at in dialog_types:
+                    did = get_did(action)
                     if type(did) is int and did > 0:
                         entries.append((did, False))
                         qbin_ids.add(did)
-                elif at in _INTERACTION_OTHER_DIALOG_TYPES:
+                elif at in other_dialog_types:
+                    did, did_other, aid = get_other(action)
                     eff_did = (
                         did_other
                         if (has_distinct_other and type(did_other) is int and did_other > 0)
@@ -2362,7 +3063,10 @@ def extract_interaction_infos(
                     if type(aid) is int and aid > 0 and aid != eff_did:
                         entries.append((aid, False))
                         qbin_ids.add(aid)
+                elif at in branch_types:
+                    has_branch = True
                 elif at == "DIALOG_SELECT":
+                    did_list, gid_list = get_select(action)
                     dids = [
                         x
                         for x in (did_list if type(did_list) is tuple else ())
@@ -2373,9 +3077,11 @@ def extract_interaction_infos(
                     for item_did in dids:
                         entries.append((item_did, True))
                         qbin_ids.add(item_did)
-                elif at == "CUTSCENE" and type(cs_id) is int and cs_id > 0 and cs_id not in seen_cs:
-                    seen_cs.add(cs_id)
-                    cutscene_ids.append(cs_id)
+                elif at == "CUTSCENE":
+                    cs_id = get_cs(action)
+                    if type(cs_id) is int and cs_id > 0 and cs_id not in seen_cs:
+                        seen_cs.add(cs_id)
+                        cutscene_ids.append(cs_id)
             if entries:
                 groups.append(tuple(entries))
         if not groups and not cutscene_ids:
@@ -2400,14 +3106,14 @@ def extract_interaction_infos(
             entries: list[tuple[int, bool]] = []
             for action in grp:
                 at = action.get(type_key)
-                if at in _IA_BRANCH_ACTION_TYPES:
+                if at in branch_types:
                     has_branch = True
-                elif at in _INTERACTION_DIALOG_TYPES:
+                elif at in dialog_types:
                     did = action.get(dialog_key)
                     if is_strict_int(did) and did > 0:
                         entries.append((did, False))
                         qbin_ids.add(did)
-                elif at in _INTERACTION_OTHER_DIALOG_TYPES:
+                elif at in other_dialog_types:
                     did = action.get(dialog_other_key)
                     if not (is_strict_int(did) and did > 0) and has_distinct_other:
                         did = action.get(dialog_key)
@@ -2472,16 +3178,40 @@ def extract_interaction_infos(
             return None, True
         return build_info_from_dict(parsed), True
 
-    infos: dict[str, dm.RawInterActionInfo] = {}
-    for path, ia_info in cache.iter_blobs(
+    return {
+        path: ia_info
+        for path, ia_info in cache.iter_blobs(
+            dialogue_reader,
+            paths,
+            ("interaction_v2", _source_mapping_key(source_entry)),
+            parse_blob,
+        )
+        if ia_info is not None
+    }
+
+
+def extract_interaction_infos(
+    dialogue_reader: SnapshotReader,
+    field_mapping: sm.FieldMapping,
+    raw: dm.RawDialogueSnapshot,
+    *,
+    version_label: str,
+    blob_cache: DialogueBlobCache | None = None,
+) -> dict[str, dm.RawInterActionInfo]:
+    path_to_cfgs = collect_interaction_paths(dialogue_reader, field_mapping, raw)
+    if not path_to_cfgs:
+        return {}
+    by_path = extract_interaction_infos_for_paths(
         dialogue_reader,
+        field_mapping,
         sorted(path_to_cfgs),
-        ("interaction_v2", _source_mapping_key(source_entry)),
-        parse_blob,
-    ):
-        if ia_info is not None:
-            for perform_cfg in path_to_cfgs[path]:
-                infos[perform_cfg] = ia_info
+        version_label=version_label,
+        blob_cache=blob_cache,
+    )
+    infos: dict[str, dm.RawInterActionInfo] = {}
+    for path, ia_info in by_path.items():
+        for perform_cfg in path_to_cfgs[path]:
+            infos[perform_cfg] = ia_info
     return infos
 
 

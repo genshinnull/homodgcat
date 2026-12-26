@@ -974,26 +974,78 @@ def _apply_codex_links(
     is_valid: Callable[[int | None], bool],
     *,
     for_baseline: bool,
+    valid_set: AbstractSet[int] | None = None,
 ) -> None:
     if not raw.codex_quests:
         return
+    codex_sound_ids: set[int] = set()
+    codex_rem_ids: set[int] = set()
+    add_sound = codex_sound_ids.add
+    add_rem = codex_rem_ids.add
+    for quest_id, codex_quest in raw.codex_quests.items():
+        if quest_id not in raw.quests:
+            continue
+        for codex_sub in codex_quest.subquests:
+            for item in codex_sub.items:
+                for dlg in item.dialogs:
+                    if dlg.is_reminder:
+                        add_rem(dlg.sound_id)
+                    else:
+                        add_sound(dlg.sound_id)
     convs_by_node_id: dict[int, list[CanonicalConversation]] = defaultdict(list)
-    for conv in conv_by_key.values():
-        if conv.source_kind == "quest_dialog" or (
-            conv.source_kind == "talk"
-            and (
-                conv.talk_lane == "standard"
+    if codex_sound_ids:
+        is_disjoint = codex_sound_ids.isdisjoint
+        for conv in conv_by_key.values():
+            if (
+                conv.source_kind == "quest_dialog"
                 or (
-                    conv.talk_lane == "free_group"
-                    and conv.talk_id is not None
-                    and conv.talk_id >= 1000
+                    conv.source_kind == "talk"
+                    and (
+                        conv.talk_lane == "standard"
+                        or (
+                            conv.talk_lane == "free_group"
+                            and conv.talk_id is not None
+                            and conv.talk_id >= 1000
+                        )
+                    )
                 )
-            )
-        ):
-            for node_id in conv.nonempty_node_ids:
-                convs_by_node_id[node_id].append(conv)
-    gd_by_id = {node.id: node for node in raw.global_dialog_nodes if is_valid(node.content_hash)}
-    rem_by_id = {rem.id: rem for rem in raw.reminders if is_valid(rem.content_hash)}
+            ) and not is_disjoint(conv.nonempty_node_ids):
+                for node_id in conv.nonempty_node_ids & codex_sound_ids:
+                    convs_by_node_id[node_id].append(conv)
+    gd_by_id = (
+        (
+            {
+                node.id: node
+                for node in raw.global_dialog_nodes
+                if node.id in codex_sound_ids and node.content_hash in valid_set
+            }
+            if valid_set is not None
+            else {
+                node.id: node
+                for node in raw.global_dialog_nodes
+                if node.id in codex_sound_ids and is_valid(node.content_hash)
+            }
+        )
+        if codex_sound_ids
+        else {}
+    )
+    rem_by_id = (
+        (
+            {
+                rem.id: rem
+                for rem in raw.reminders
+                if rem.id in codex_rem_ids and rem.content_hash in valid_set
+            }
+            if valid_set is not None
+            else {
+                rem.id: rem
+                for rem in raw.reminders
+                if rem.id in codex_rem_ids and is_valid(rem.content_hash)
+            }
+        )
+        if codex_rem_ids
+        else {}
+    )
     claimed_gd: set[int] = set()
     claimed_rem: set[int] = set()
 
@@ -1623,15 +1675,26 @@ def _deduplicate_collection_conversations(
 
         unique_convs.sort(key=lambda conv: (-len(conv.nonempty_node_ids), conv.conv_key))
         kept: list[CanonicalConversation] = []
-        kept_by_node: dict[int, list[int]] = defaultdict(list)
+        kept_by_node: dict[int, list[int]] = {}
+        get_kept = kept_by_node.get
         for conv in unique_convs:
             node_ids = conv.nonempty_node_ids
-            pivot = min(node_ids, key=lambda nid: len(kept_by_node.get(nid, ())))
-            supersets = [
-                kept[idx]
-                for idx in kept_by_node.get(pivot, ())
-                if node_ids < kept[idx].nonempty_node_ids
-            ]
+            best_cands: list[int] | None = None
+            best_len = 1 << 62
+            for nid in node_ids:
+                if (cands := get_kept(nid)) is None:
+                    best_cands = None
+                    break
+                if (clen := len(cands)) < best_len:
+                    best_len = clen
+                    best_cands = cands
+                    if clen == 1:
+                        break
+            supersets = (
+                [kept[idx] for idx in best_cands if node_ids < kept[idx].nonempty_node_ids]
+                if best_cands is not None
+                else []
+            )
             if supersets:
                 sup = min(supersets, key=lambda item: (len(item.nonempty_node_ids), item.conv_key))
                 sup.alias_talk_ids = _merge_alias_talk_ids(
@@ -1657,7 +1720,10 @@ def _deduplicate_collection_conversations(
             new_idx = len(kept)
             kept.append(conv)
             for nid in node_ids:
-                kept_by_node[nid].append(new_idx)
+                if (bucket_idxs := get_kept(nid)) is None:
+                    kept_by_node[nid] = [new_idx]
+                else:
+                    bucket_idxs.append(new_idx)
         surviving.extend(kept)
 
     surviving_keys = {conv.conv_key for conv in surviving}
@@ -1666,12 +1732,19 @@ def _deduplicate_collection_conversations(
 
 
 def _nonempty_and_raw(
-    nodes: Sequence[dm.RawDialogNode], is_valid: Callable[[int | None], bool]
+    nodes: Sequence[dm.RawDialogNode],
+    is_valid: Callable[[int | None], bool],
+    valid_set: AbstractSet[int] | None = None,
 ) -> tuple[frozenset[int], frozenset[int]] | None:
-    nonempty = frozenset(node.id for node in nodes if is_valid(node.content_hash))
-    if not nonempty:
+    nonempty_ids = (
+        [node.id for node in nodes if node.content_hash in valid_set]
+        if valid_set is not None
+        else [node.id for node in nodes if is_valid(node.content_hash)]
+    )
+    if not nonempty_ids:
         return None
-    raw_ids = nonempty if len(nonempty) == len(nodes) else frozenset(node.id for node in nodes)
+    nonempty = frozenset(nonempty_ids)
+    raw_ids = nonempty if len(nonempty) == len(nodes) else frozenset([node.id for node in nodes])
     return nonempty, raw_ids
 
 
@@ -1683,6 +1756,11 @@ def deduplicate_and_link_conversations(
     for_baseline: bool = False,
 ) -> tuple[list[CanonicalConversation], dict[str, CanonicalConversation]]:
     is_valid = _make_hash_checker(has_text_key, valid_text_hashes)
+    valid_set: AbstractSet[int] | None = (
+        (valid_text_hashes - {0} if 0 in valid_text_hashes else valid_text_hashes)
+        if valid_text_hashes is not None
+        else None
+    )
 
     conv_by_key: dict[str, CanonicalConversation] = {}
     standard_convs_by_talk_id: dict[int, list[CanonicalConversation]] = defaultdict(list)
@@ -1703,7 +1781,7 @@ def deduplicate_and_link_conversations(
             continue
         if (
             not talk.dialog_list
-            or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid)) is None
+            or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid, valid_set)) is None
         ):
             continue
         nonempty, raw_node_ids = extracted
@@ -1735,7 +1813,7 @@ def deduplicate_and_link_conversations(
     for talk, lane in deferred_isolated:
         if (
             not talk.dialog_list
-            or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid)) is None
+            or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid, valid_set)) is None
         ):
             continue
         nonempty, raw_node_ids = extracted
@@ -1793,7 +1871,7 @@ def deduplicate_and_link_conversations(
         if (
             not talk.dialog_list
             or talk.coop_sub_id is None
-            or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid)) is None
+            or (extracted := _nonempty_and_raw(talk.dialog_list, is_valid, valid_set)) is None
         ):
             continue
         nonempty, raw_node_ids = extracted
@@ -1970,8 +2048,16 @@ def deduplicate_and_link_conversations(
             continue
         quest_binoutput = raw.quest_binoutputs[quest_id]
         if not quest_binoutput.dialog_list or not (
-            nonempty := frozenset(
-                node.id for node in quest_binoutput.dialog_list if is_valid(node.content_hash)
+            nonempty := (
+                frozenset(
+                    node.id
+                    for node in quest_binoutput.dialog_list
+                    if node.content_hash in valid_set
+                )
+                if valid_set is not None
+                else frozenset(
+                    node.id for node in quest_binoutput.dialog_list if is_valid(node.content_hash)
+                )
             )
         ):
             continue
@@ -2057,7 +2143,7 @@ def deduplicate_and_link_conversations(
                 links=[_LinkRef(_PRIO_QUEST_DIALOG, "quest_dialog", "quest", quest_id)],
             )
 
-    _apply_codex_links(raw, conv_by_key, is_valid, for_baseline=for_baseline)
+    _apply_codex_links(raw, conv_by_key, is_valid, for_baseline=for_baseline, valid_set=valid_set)
     _finalize_p12_links(list(conv_by_key.values()))
 
     for talk_link in raw.furniture_group_links:
@@ -2192,22 +2278,30 @@ def deduplicate_and_link_conversations(
         _apply_talk_link_meta(conv, talk_link)
 
     codex_sound_to_quests = _build_codex_sound_to_quests(raw)
+    cutscene_convs = [
+        conv
+        for conv in conv_by_key.values()
+        if not conv.owner_collection_id
+        and conv.talk_lane == "standard"
+        and _is_cutscene_talk(conv.source_paths)
+    ]
+    cutscene_node_ids: AbstractSet[int] = (
+        {nid for conv in cutscene_convs for nid in conv.nonempty_node_ids}
+        if cutscene_convs
+        else frozenset()
+    )
     quest_node_to_quests: dict[int, set[int]] = defaultdict(set)
     quest_existing_nodes: dict[int, set[int]] = defaultdict(set)
     for conv in conv_by_key.values():
         if conv.talk_lane != "free_group" and conv.owner_collection_id.startswith("quest:"):
             qid = int(conv.owner_collection_id.split(":", 1)[1])
             quest_existing_nodes[qid].update(conv.nonempty_node_ids)
-            for nid in conv.nonempty_node_ids:
-                quest_node_to_quests[nid].add(qid)
+            if cutscene_node_ids:
+                for nid in conv.nonempty_node_ids:
+                    if nid in cutscene_node_ids:
+                        quest_node_to_quests[nid].add(qid)
 
-    for conv in conv_by_key.values():
-        if (
-            conv.owner_collection_id
-            or conv.talk_lane != "standard"
-            or not _is_cutscene_talk(conv.source_paths)
-        ):
-            continue
+    for conv in cutscene_convs:
         target_qid, explicit_sub_id = _resolve_cutscene_quest(
             conv.talk_id,
             conv.nonempty_node_ids,
@@ -2291,59 +2385,114 @@ def deduplicate_and_link_conversations(
     )
 
 
-def build_dialogue_baseline(
+def build_dialogue_baseline_from_convs(
     raw: dm.RawDialogueSnapshot,
+    all_convs: Sequence[CanonicalConversation],
     *,
     has_text_key: Callable[[str], bool] | None = None,
     valid_text_hashes: AbstractSet[int] | None = None,
+    text_keys_by_hash: Mapping[int, str] | None = None,
 ) -> dm.DialogueBaselineSnapshot:
     is_valid = _make_hash_checker(has_text_key, valid_text_hashes)
-    all_convs, _ = deduplicate_and_link_conversations(
-        raw, has_text_key=has_text_key, valid_text_hashes=valid_text_hashes, for_baseline=True
+    valid_set: AbstractSet[int] | None = (
+        (valid_text_hashes - {0} if 0 in valid_text_hashes else valid_text_hashes)
+        if valid_text_hashes is not None
+        else None
     )
     bounded: set[str] = set()
-    line_keys: set[dm.BaselineLineKey] = set()
     dialog_text_keys: dict[int, str] = {}
     reminder_text_keys: dict[int, str] = {}
     activity_ids: set[int] = set()
+    get_text_key = text_keys_by_hash.get if text_keys_by_hash is not None else None
+    bounded_kinds = ct.BOUNDED_COLLECTION_KINDS
+    raw_activities = raw.activities
 
     for conv in all_convs:
         prefix, _, rest = conv.owner_collection_id.partition(":")
-        if prefix in ct.BOUNDED_COLLECTION_KINDS:
+        if prefix in bounded_kinds:
             bounded.add(conv.owner_collection_id)
             if prefix == "activity_talk" and rest.isascii() and rest.isdigit():
                 act_id = int(rest)
-                if act_id in raw.activities:
+                if act_id in raw_activities:
                     activity_ids.add(act_id)
         for sec_act_id in conv.secondary_activity_ids:
-            if sec_act_id in raw.activities:
+            if sec_act_id in raw_activities:
                 activity_ids.add(sec_act_id)
-        line_keys.update((conv.source_kind, node_id) for node_id in conv.nonempty_node_ids)
         if conv.source_kind == "reminder":
             for rem in conv.reminders:
-                if rem.content_hash is not None and is_valid(rem.content_hash):
-                    reminder_text_keys.setdefault(rem.id, str(rem.content_hash))
+                if (
+                    rem.id not in reminder_text_keys
+                    and (ch := rem.content_hash) is not None
+                    and (ch in valid_set if valid_set is not None else is_valid(ch))
+                ):
+                    reminder_text_keys[rem.id] = (
+                        get_text_key(ch) or str(ch) if get_text_key is not None else str(ch)
+                    )
         else:
-            for node in conv.nodes:
-                if node.content_hash is not None and node.id in conv.nonempty_node_ids:
-                    dialog_text_keys.setdefault(node.id, str(node.content_hash))
+            nonempty = conv.nonempty_node_ids
+            if get_text_key is None:
+                for node in conv.nodes:
+                    nid = node.id
+                    if (
+                        nid not in dialog_text_keys
+                        and nid in nonempty
+                        and (ch := node.content_hash) is not None
+                    ):
+                        dialog_text_keys[nid] = str(ch)
+            else:
+                for node in conv.nodes:
+                    nid = node.id
+                    if (
+                        nid not in dialog_text_keys
+                        and nid in nonempty
+                        and (ch := node.content_hash) is not None
+                    ):
+                        dialog_text_keys[nid] = get_text_key(ch) or str(ch)
 
     for quest_id, qbin in raw.quest_binoutputs.items():
         if quest_id not in raw.quests:
             continue
         for node in qbin.dialog_list:
-            if node.content_hash is not None and is_valid(node.content_hash):
-                dialog_text_keys.setdefault(node.id, str(node.content_hash))
+            nid = node.id
+            if (
+                nid not in dialog_text_keys
+                and (ch := node.content_hash) is not None
+                and (ch in valid_set if valid_set is not None else is_valid(ch))
+            ):
+                dialog_text_keys[nid] = (
+                    get_text_key(ch) or str(ch) if get_text_key is not None else str(ch)
+                )
 
     for node in raw.global_dialog_nodes:
-        if node.content_hash is not None and is_valid(node.content_hash):
-            line_keys.add(("global_dialog", node.id))
-            dialog_text_keys.setdefault(node.id, str(node.content_hash))
+        nid = node.id
+        if (
+            nid not in dialog_text_keys
+            and (ch := node.content_hash) is not None
+            and (ch in valid_set if valid_set is not None else is_valid(ch))
+        ):
+            dialog_text_keys[nid] = (
+                get_text_key(ch) or str(ch) if get_text_key is not None else str(ch)
+            )
 
     for reminder in raw.reminders:
-        if reminder.content_hash is not None and is_valid(reminder.content_hash):
-            line_keys.add(("reminder", reminder.id))
-            reminder_text_keys.setdefault(reminder.id, str(reminder.content_hash))
+        rid = reminder.id
+        if (
+            rid not in reminder_text_keys
+            and (ch := reminder.content_hash) is not None
+            and (ch in valid_set if valid_set is not None else is_valid(ch))
+        ):
+            reminder_text_keys[rid] = (
+                get_text_key(ch) or str(ch) if get_text_key is not None else str(ch)
+            )
+
+    extra_line_keys: set[dm.BaselineLineKey] = set()
+    dialog_key_view = dialog_text_keys.keys()
+    reminder_key_view = reminder_text_keys.keys()
+    for conv in all_convs:
+        covered = reminder_key_view if conv.source_kind == "reminder" else dialog_key_view
+        if not (conv.nonempty_node_ids <= covered):
+            for node_id in conv.nonempty_node_ids - covered:
+                extra_line_keys.add((conv.source_kind, node_id))
 
     codex_chapter_by_quest, _ = build_codex_chapter_maps(raw.quest_codex)
     chapter_ids: set[int] = set()
@@ -2363,11 +2512,28 @@ def build_dialogue_baseline(
     return dm.DialogueBaselineSnapshot(
         version=raw.version,
         bounded_collection_ids=frozenset(bounded),
-        line_keys=frozenset(line_keys),
+        line_keys=frozenset(extra_line_keys),
         dialog_text_keys=dialog_text_keys,
         reminder_text_keys=reminder_text_keys,
         chapter_ids=frozenset(chapter_ids),
         activity_ids=frozenset(activity_ids),
+    )
+
+
+def build_dialogue_baseline(
+    raw: dm.RawDialogueSnapshot,
+    *,
+    has_text_key: Callable[[str], bool] | None = None,
+    valid_text_hashes: AbstractSet[int] | None = None,
+) -> dm.DialogueBaselineSnapshot:
+    all_convs, _ = deduplicate_and_link_conversations(
+        raw, has_text_key=has_text_key, valid_text_hashes=valid_text_hashes, for_baseline=True
+    )
+    return build_dialogue_baseline_from_convs(
+        raw,
+        all_convs,
+        has_text_key=has_text_key,
+        valid_text_hashes=valid_text_hashes,
     )
 
 
@@ -2408,6 +2574,8 @@ def _merge_talks(
         if (idx := rel_by_id_path.get((beta_talk.talk_id, beta_talk.source_path))) is None:
             continue
         existing = merged[idx]
+        if beta_talk is existing or beta_talk.dialog_list is existing.dialog_list:
+            continue
         existing_node_ids = {node.id for node in existing.dialog_list}
         appended: list[dm.RawDialogNode] = []
         for node in beta_talk.dialog_list:
@@ -2514,6 +2682,8 @@ def merge_rel_and_beta_raw_dialogue(
                 if qtalk.talk_id not in rel_all_talk_ids:
                     beta_only_talk_ids.add(qtalk.talk_id)
             beta_only_node_ids.update(node.id for node in beta_qbin.dialog_list)
+            continue
+        if beta_qbin is rel_qbin:
             continue
         rel_sub_ids = {sub.sub_id for sub in rel_qbin.subquests}
         new_subs = [sub for sub in beta_qbin.subquests if sub.sub_id not in rel_sub_ids]

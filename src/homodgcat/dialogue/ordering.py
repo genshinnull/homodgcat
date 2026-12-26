@@ -53,28 +53,79 @@ class VoiceSignature(msgspec.Struct, kw_only=True, frozen=True, gc=False):
 
 def parse_vo_source_file(source_file: str) -> tuple[str, int, str, int] | None:
     stem = source_file.rsplit(".", 1)[0] if "." in source_file else source_file
+    slash_idx = stem.rfind("/")
+    name = stem[slash_idx + 1 :] if slash_idx != -1 else stem
+    if len(name) < 10 or name[:3].lower() != "vo_" or "\n" in name:
+        return None
+    parts = name.split("_")
+    if len(parts) < 5:
+        return None
+    code = parts[1]
+    if code.lower() == "dialog":
+        return None
+    scene_s = parts[2]
+    speaker = parts[3]
+    line_s = parts[4]
+    if (
+        code
+        and code.isascii()
+        and code.isalnum()
+        and scene_s
+        and scene_s.isascii()
+        and scene_s.isdigit()
+        and speaker
+        and speaker.isascii()
+        and speaker.isalnum()
+        and line_s
+        and line_s.isascii()
+        and line_s.isdigit()
+        and (len(parts) == 5 or all(p and p.isascii() and p.isalnum() for p in parts[5:]))
+    ):
+        return (code, int(scene_s), speaker.lower(), int(line_s))
     match = _VO_SCENE_RE.search(stem)
     if match is None:
         return None
-    code = str(match.group(1))
-    scene_s = str(match.group(2))
-    speaker = str(match.group(3))
-    line_s = str(match.group(4))
-    if code.lower() == "dialog":
-        return None
-    return (code, int(scene_s), speaker.lower(), int(line_s))
+    return (
+        str(match.group(1)),
+        int(match.group(2)),
+        str(match.group(3)).lower(),
+        int(match.group(4)),
+    )
 
 
 def build_voice_signature(source_files: Iterable[str]) -> VoiceSignature | None:
     parsed = [info for sf in source_files if sf and (info := parse_vo_source_file(sf)) is not None]
     if not parsed:
         return None
-    code_counts = Counter(item[0] for item in parsed)
-    dom_code = min(code_counts, key=lambda code: (-code_counts[code], code))
-    filtered = [item for item in parsed if item[0] == dom_code]
+    if len(parsed) == 1:
+        code, sc, speaker, line_num = parsed[0]
+        return VoiceSignature(code=code, dom_scene=sc, speaker_min_lines={speaker: line_num})
+    first_code, first_sc, _, _ = parsed[0]
+    same_code = True
+    same_scene = True
+    for code, sc, _, _ in parsed:
+        if code != first_code:
+            same_code = False
+            same_scene = False
+            break
+        if sc != first_sc:
+            same_scene = False
+    if same_scene:
+        speaker_min: dict[str, int] = {}
+        for _, _, speaker, line_num in parsed:
+            if speaker not in speaker_min or line_num < speaker_min[speaker]:
+                speaker_min[speaker] = line_num
+        return VoiceSignature(code=first_code, dom_scene=first_sc, speaker_min_lines=speaker_min)
+    if same_code:
+        dom_code = first_code
+        filtered = parsed
+    else:
+        code_counts = Counter(item[0] for item in parsed)
+        dom_code = min(code_counts, key=lambda code: (-code_counts[code], code))
+        filtered = [item for item in parsed if item[0] == dom_code]
     scene_counts = Counter(item[1] for item in filtered)
     dom_scene = min(scene_counts, key=lambda sc: (-scene_counts[sc], sc))
-    speaker_min: dict[str, int] = {}
+    speaker_min = {}
     for _, sc, speaker, line_num in filtered:
         if sc == dom_scene and (speaker not in speaker_min or line_num < speaker_min[speaker]):
             speaker_min[speaker] = line_num
@@ -192,8 +243,22 @@ def scc_kahn_order[T: (int, str), K: _Comparable](
     adj: Mapping[T, AbstractSet[T]],
     sort_keys: Mapping[T, K],
 ) -> list[T]:
-    if len(nodes) <= 1:
+    n = len(nodes)
+    if n <= 1:
         return list(nodes)
+    if n == 2:
+        a, b = nodes[0], nodes[1]
+        a_to_b = b in adj.get(a, ())
+        b_to_a = a in adj.get(b, ())
+        if a_to_b and not b_to_a:
+            return [a, b]
+        if b_to_a and not a_to_b:
+            return [b, a]
+        if a_to_b and b_to_a:
+            return [a, b] if sort_keys[a] < sort_keys[b] else [b, a]
+        return [b, a] if sort_keys[b] < sort_keys[a] else [a, b]
+    if not any(adj.get(node) for node in nodes):
+        return sorted(nodes, key=sort_keys.__getitem__)
     sccs = _tarjan_scc(nodes, adj)
     node_to_scc: dict[T, int] = {}
     scc_members: dict[int, list[T]] = {}
@@ -231,10 +296,14 @@ def scc_kahn_order[T: (int, str), K: _Comparable](
 
 
 def encode_dialog_id_list(ids: Sequence[int]) -> str:
-    return f"[{','.join(map(str, ids))}]" if ids else ""
+    if not ids:
+        return ""
+    if len(ids) == 1:
+        return f"[{ids[0]}]"
+    return f"[{','.join(map(str, ids))}]"
 
 
-class OrderedDialogLine(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class OrderedDialogLine(msgspec.Struct, frozen=True, gc=False):
     node: dm.RawDialogNode
     seq_idx: int
     next_dialog_ids: tuple[int, ...] = ()
@@ -359,14 +428,30 @@ def _bridge_empty_graph(
                         bridged_choices.update(choice_ids)
 
     adjacency: dict[int, tuple[int, ...]] = {}
+    if not has_empty:
+        for node_id, node in node_map.items():
+            nxt_list = node.next_dialogs
+            if not nxt_list:
+                adjacency[node_id] = ()
+            elif len(nxt_list) == 1:
+                nxt = nxt_list[0]
+                adjacency[node_id] = (nxt,) if (nxt in node_map and nxt != node_id) else ()
+            else:
+                outgoing_fast: dict[int, None] = {}
+                for next_id in nxt_list:
+                    if next_id in node_map and next_id != node_id:
+                        outgoing_fast[next_id] = None
+                adjacency[node_id] = tuple(outgoing_fast)
+        return adjacency, empty_targets, empty_choice_targets, bridged_choices
+
     for node_id, node in node_map.items():
-        if has_empty and node_id not in nonempty_ids:
+        if node_id not in nonempty_ids:
             continue
         outgoing: dict[int, None] = {}
         for next_id in node.next_dialogs:
             if next_id not in node_map or next_id == node_id:
                 continue
-            if not has_empty or next_id in nonempty_ids:
+            if next_id in nonempty_ids:
                 outgoing[next_id] = None
             else:
                 target_ids, choice_ids = resolve_empty(next_id)
@@ -482,12 +567,24 @@ def _materialize_lines(
     bridged_choices: AbstractSet[int],
     multi_targets: AbstractSet[int],
 ) -> list[OrderedDialogLine]:
+    line_cls = OrderedDialogLine
+    adj_get = adjacency.get
+    if not bridged_choices and not multi_targets:
+        return [
+            line_cls(
+                (node := node_map[node_id]),
+                seq_idx,
+                adj_get(node_id, ()),
+                _is_explicit_choice(node),
+            )
+            for seq_idx, node_id in enumerate(ordered_ids)
+        ]
     return [
-        OrderedDialogLine(
-            node=(node := node_map[node_id]),
-            seq_idx=seq_idx,
-            next_dialog_ids=adjacency.get(node_id, ()),
-            is_choice=(
+        line_cls(
+            (node := node_map[node_id]),
+            seq_idx,
+            adj_get(node_id, ()),
+            (
                 _is_explicit_choice(node)
                 or node_id in bridged_choices
                 or (node.talk_role_type == TALK_ROLE_PLAYER and node_id in multi_targets)
@@ -522,8 +619,16 @@ def _flatten_interaction_order(
 ) -> list[int]:
     ordered: list[int] = []
     seen: set[int] = set()
+    add_seen = seen.add
+    append_ord = ordered.append
     for grp in interaction_info.groups:
         if not grp:
+            continue
+        if len(grp) == 1:
+            did = grp[0][0]
+            if did not in seen:
+                add_seen(did)
+                append_ord(did)
             continue
         grp_ids: list[int] = []
         is_sel: dict[int, bool] = {}
@@ -533,22 +638,73 @@ def _flatten_interaction_order(
                 is_sel[did] = sel
         if len(grp_ids) > 1:
             gset = set(grp_ids)
-            g_adj: dict[int, set[int]] = {did: set() for did in grp_ids}
+            has_edge = False
+            g_adj: dict[int, set[int]] = {}
             for did in grp_ids:
+                edges: set[int] | None = None
                 for nxt in adjacency.get(did, ()):
                     if nxt in gset and nxt != did:
-                        g_adj[did].add(nxt)
+                        if edges is None:
+                            edges = set()
+                        edges.add(nxt)
                 if (raw_node := node_map.get(did)) is not None:
                     for nxt in raw_node.next_dialogs:
                         if nxt in gset and nxt != did:
-                            g_adj[did].add(nxt)
-            g_keys = {did: (1 if is_sel[did] else 0, idx) for idx, did in enumerate(grp_ids)}
-            grp_ids = scc_kahn_order(grp_ids, g_adj, g_keys)
+                            if edges is None:
+                                edges = set()
+                            edges.add(nxt)
+                if edges is not None:
+                    g_adj[did] = edges
+                    has_edge = True
+            if has_edge:
+                g_keys = {did: (1 if is_sel[did] else 0, idx) for idx, did in enumerate(grp_ids)}
+                grp_ids = scc_kahn_order(grp_ids, g_adj, g_keys)
+            elif any(is_sel.values()):
+                grp_ids.sort(key=is_sel.__getitem__)
         for did in grp_ids:
             if did not in seen:
-                seen.add(did)
-                ordered.append(did)
+                add_seen(did)
+                append_ord(did)
     return ordered
+
+
+def _try_linear_chain_order(
+    node_map: Mapping[int, dm.RawDialogNode],
+    adjacency: Mapping[int, tuple[int, ...]],
+) -> list[OrderedDialogLine] | None:
+    node_count = len(node_map)
+    has_incoming: set[int] = set()
+    for children in adjacency.values():
+        if len(children) > 1:
+            return None
+        if children:
+            dst = children[0]
+            if dst in has_incoming:
+                return None
+            has_incoming.add(dst)
+    if len(has_incoming) != node_count - 1:
+        return None
+    root: int | None = None
+    for nid in node_map:
+        if nid not in has_incoming:
+            root = nid
+            break
+    if root is None:
+        return None
+    line_cls = OrderedDialogLine
+    out: list[OrderedDialogLine] = []
+    append_out = out.append
+    cur: int | None = root
+    seq_idx = 0
+    while cur is not None and seq_idx < node_count:
+        node = node_map[cur]
+        nxt_tup = adjacency[cur]
+        append_out(line_cls(node, seq_idx, nxt_tup, _is_explicit_choice(node)))
+        cur = nxt_tup[0] if nxt_tup else None
+        seq_idx += 1
+    if seq_idx != node_count or cur is not None:
+        return None
+    return out
 
 
 def order_dialog_nodes(
@@ -561,14 +717,56 @@ def order_dialog_nodes(
 ) -> list[OrderedDialogLine]:
     if not nodes:
         return []
-    node_map = _index_first(nodes, lambda node: node.id)
+    if len(nodes) == 1:
+        only = nodes[0]
+        if only.id not in nonempty_node_ids:
+            return []
+        return [OrderedDialogLine(only, 0, (), _is_explicit_choice(only))]
+    node_map: dict[int, dm.RawDialogNode] = {}
+    for node in nodes:
+        if node.id not in node_map:
+            node_map[node.id] = node
     present = {node_id for node_id in node_map if node_id in nonempty_node_ids}
     if not present:
         return []
 
-    adjacency, empty_targets, empty_choices, bridged_choices = _bridge_empty_graph(
-        node_map, present
-    )
+    has_empty = len(present) < len(node_map)
+    if (
+        not has_empty
+        and not preferred_order
+        and (interaction_info is None or not interaction_info.groups)
+    ):
+        if len(present) == 1:
+            only_node = next(iter(node_map.values()))
+            return [OrderedDialogLine(only_node, 0, (), _is_explicit_choice(only_node))]
+        fast_adj: dict[int, tuple[int, ...]] = {}
+        is_linear = True
+        for nid, node in node_map.items():
+            nxt_list = node.next_dialogs
+            if not nxt_list:
+                fast_adj[nid] = ()
+            elif len(nxt_list) == 1:
+                nxt = nxt_list[0]
+                fast_adj[nid] = (nxt,) if (nxt in node_map and nxt != nid) else ()
+            else:
+                outgoing_fast: dict[int, None] = {}
+                for next_id in nxt_list:
+                    if next_id in node_map and next_id != nid:
+                        outgoing_fast[next_id] = None
+                out_tup = tuple(outgoing_fast)
+                fast_adj[nid] = out_tup
+                if len(out_tup) > 1:
+                    is_linear = False
+        if is_linear and (linear_lines := _try_linear_chain_order(node_map, fast_adj)) is not None:
+            return linear_lines
+        adjacency = fast_adj
+        empty_targets: dict[int, tuple[int, ...]] = {}
+        empty_choices: dict[int, frozenset[int]] = {}
+        bridged_choices: set[int] = set()
+    else:
+        adjacency, empty_targets, empty_choices, bridged_choices = _bridge_empty_graph(
+            node_map, present
+        )
     preferred: list[int] = []
     if init_dialog_id is not None:
         if init_dialog_id in present:
@@ -581,20 +779,18 @@ def order_dialog_nodes(
     effective_preferred: Sequence[int] = preferred_order
     if interaction_info is not None and interaction_info.groups:
         ia_order = _flatten_interaction_order(interaction_info, adjacency, node_map)
-        ia_in_present = [did for did in ia_order if did in present]
-        has_next_branch = any(len(adjacency.get(nid, ())) > 1 for nid in present)
-        has_choice = any(
-            _is_explicit_choice(node_map[nid]) or nid in bridged_choices for nid in present
-        )
-        if (
-            not interaction_info.has_branch
-            and not has_next_branch
-            and not has_choice
-            and len(ia_in_present) == len(present)
-        ):
-            return _materialize_lines(
-                ia_in_present, node_map, adjacency, bridged_choices, _EMPTY_INT_SET
-            )
+        if not interaction_info.has_branch:
+            ia_in_present = [did for did in ia_order if did in present]
+            if (
+                len(ia_in_present) == len(present)
+                and not any(len(adjacency.get(nid, ())) > 1 for nid in present)
+                and not any(
+                    _is_explicit_choice(node_map[nid]) or nid in bridged_choices for nid in present
+                )
+            ):
+                return _materialize_lines(
+                    ia_in_present, node_map, adjacency, bridged_choices, _EMPTY_INT_SET
+                )
         effective_preferred = ia_order
 
     input_rank: dict[int, int] = {}
@@ -687,6 +883,9 @@ def _weakly_connected_components(
     node_ids: AbstractSet[int],
     adjacency: Mapping[int, Sequence[int]],
 ) -> list[list[int]]:
+    node_count = len(node_ids)
+    if node_count <= 1:
+        return [list(node_ids)] if node_count == 1 else []
     undirected: dict[int, list[int]] = {node_id: [] for node_id in node_ids}
     for src_id in node_ids:
         for dst_id in adjacency.get(src_id, ()):
@@ -709,7 +908,10 @@ def _weakly_connected_components(
                 if neighbor_id not in visited:
                     visited.add(neighbor_id)
                     stack.append(neighbor_id)
-        components.append(sorted(component))
+        component.sort()
+        if len(visited) == node_count and not components:
+            return [component]
+        components.append(component)
     components.sort(key=lambda component: component[0])
     return components
 

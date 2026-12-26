@@ -126,7 +126,7 @@ class RawReminder(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     content_hash: int | None = None
 
 
-class RawDialogNode(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class RawDialogNode(msgspec.Struct, frozen=True, gc=False):
     id: int
     next_dialogs: tuple[int, ...] = ()
     talk_role_type: str | None = None
@@ -401,7 +401,7 @@ class ConversationRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
     conds_json: str = ""
 
 
-class DialogueLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class DialogueLineRecord(msgspec.Struct, frozen=True, gc=False):
     line_id: int
     conversation_id: int
     collection_id: str
@@ -429,7 +429,7 @@ class CollectionSpeakerCountRecord(msgspec.Struct, kw_only=True, frozen=True, gc
     title_variants: tuple[SpeakerVariantCount, ...] = ()
 
 
-class DialogueChangelogLineRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class DialogueChangelogLineRecord(msgspec.Struct, frozen=True, gc=False):
     line_id: int
     change_kind_chs: ct.ChangeKind | None = None
     change_kind_en: ct.ChangeKind | None = None
@@ -461,12 +461,12 @@ class DialogueChangelogSpeakerRecord(msgspec.Struct, kw_only=True, frozen=True, 
     title_variants: tuple[SpeakerVariantCount, ...] = ()
 
 
-class DialogueVoiceRefRecord(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class DialogueVoiceRefRecord(msgspec.Struct, frozen=True, gc=False):
     source_file: str
     gender: int = 0
 
 
-class DialogueVoiceEntry(msgspec.Struct, kw_only=True, frozen=True, gc=False):
+class DialogueVoiceEntry(msgspec.Struct, frozen=True, gc=False):
     source_ns: int
     dialog_node_id: int
     refs: tuple[DialogueVoiceRefRecord, ...]
