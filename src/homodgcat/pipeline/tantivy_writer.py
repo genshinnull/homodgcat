@@ -30,6 +30,8 @@ _PARALLEL_SQLITE_MIN_BYTES: Final = 1_000_000
 _DEFAULT_HEAP_SIZE: Final = 512_000_000
 _DENSE_ALPHA_MAX_SPAN_RATIO: Final = 4
 _DENSE_ALPHA_MIN_SPAN_LIMIT: Final = 1_000_000
+_JSONL_FLUSH_BYTES: Final = 262_144
+_STREAM_POLL_SECONDS: Final = 0.002
 type _AlphaSource = tuple[Path | None, int, Mapping[int, int] | None]
 
 
@@ -106,37 +108,30 @@ def create_schema(locale: Locale) -> tantivy.Schema:
     return builder.build()
 
 
-def _tokenize_fields(text: str, *, is_chs: bool) -> tuple[str, str, str, str, str]:
+def _populate_ruby_tokens(doc: dict[str, object], ruby_json: str, *, is_chs: bool) -> None:
+    if not (rubies := decode_ruby_annotations(ruby_json)):
+        return
     if is_chs:
-        return "", tok.tokenize_literal_unigrams(text), "", "", ""
-    bigrams, unigrams, bigrams_cs, unigrams_cs = tok.tokenize_literal_pair(text)
-    return bigrams, unigrams, bigrams_cs, unigrams_cs, tok.tokenize_stem_input(text)
-
-
-def _populate_text_tokens(
-    doc: dict[str, object], text: str, ruby_json: str, *, is_chs: bool
-) -> dict[str, object]:
-    bigrams, unigrams, bigrams_cs, unigrams_cs, stem = _tokenize_fields(text, is_chs=is_chs)
-    if bigrams:
-        doc["lit_bi"] = bigrams
-    if unigrams:
-        doc["lit_uni"] = unigrams
-    if bigrams_cs:
-        doc["lit_bi_cs"] = bigrams_cs
-    if unigrams_cs:
-        doc["lit_uni_cs"] = unigrams_cs
-    if stem:
-        doc["value_stem"] = stem
-    if not ruby_json or not (rubies := decode_ruby_annotations(ruby_json)):
-        return doc
+        uni_parts: list[str] = []
+        for annotation in rubies:
+            if not annotation.text.strip():
+                continue
+            if uni := tok.tokenize_literal_unigrams(annotation.text):
+                if uni_parts:
+                    uni_parts.append(_RUBY_GAP_SENTINEL)
+                uni_parts.append(uni)
+        if uni_parts:
+            doc["ruby_lit_uni"] = uni_parts
+        return
     ruby_strs: dict[str, list[str]] = defaultdict(list)
     for annotation in rubies:
         if not annotation.text.strip():
             continue
-        t_bi, t_uni, t_bi_cs, t_uni_cs, t_stem = _tokenize_fields(annotation.text, is_chs=is_chs)
+        t_bi, t_uni, t_bi_cs, t_uni_cs = tok.tokenize_literal_pair(annotation.text)
+        t_stem = tok.tokenize_stem_input(annotation.text)
         for key, value, needs_gap in (
             ("ruby_lit_bi", t_bi, True),
-            ("ruby_lit_uni", t_uni, is_chs),
+            ("ruby_lit_uni", t_uni, False),
             ("ruby_lit_bi_cs", t_bi_cs, True),
             ("ruby_lit_uni_cs", t_uni_cs, False),
             ("ruby_stem", t_stem, False),
@@ -146,7 +141,30 @@ def _populate_text_tokens(
                 if needs_gap and bucket:
                     bucket.append(_RUBY_GAP_SENTINEL)
                 bucket.append(value)
-    doc.update(ruby_strs)
+    if ruby_strs:
+        doc.update(ruby_strs)
+
+
+def _populate_text_tokens(
+    doc: dict[str, object], text: str, ruby_json: str, *, is_chs: bool
+) -> dict[str, object]:
+    if is_chs:
+        if unigrams := tok.tokenize_literal_unigrams(text):
+            doc["lit_uni"] = unigrams
+    else:
+        bigrams, unigrams, bigrams_cs, unigrams_cs = tok.tokenize_literal_pair(text)
+        if bigrams:
+            doc["lit_bi"] = bigrams
+        if unigrams:
+            doc["lit_uni"] = unigrams
+        if bigrams_cs:
+            doc["lit_bi_cs"] = bigrams_cs
+        if unigrams_cs:
+            doc["lit_uni_cs"] = unigrams_cs
+        if stem := tok.tokenize_stem_input(text):
+            doc["value_stem"] = stem
+    if ruby_json:
+        _populate_ruby_tokens(doc, ruby_json, is_chs=is_chs)
     return doc
 
 
@@ -182,16 +200,33 @@ def _tokenize_shard_to_jsonl(
     out_path: Path,
     alpha: _AlphaSource,
     atomic: bool = False,
+    shared_meta_path: Path | None = None,
+    dialogue_bucket_path: Path | None = None,
 ) -> Path:
     is_chs = locale == "CHS"
-    encode = msgspec.json.Encoder().encode
+    encode_into = msgspec.json.Encoder().encode_into
+    buf = bytearray()
+    append_byte = buf.append
+    flush_threshold = _JSONL_FLUSH_BYTES
     write_path = out_path.with_suffix(".jsonl.tmp") if atomic else out_path
     with write_path.open("wb", buffering=1 << 20) as fh:
         write = fh.write
         for text, ruby_json, doc in index_stream.iter_doc_payloads(
-            sqlite_path, locale, doc_id_range=doc_range, alpha_source=alpha
+            sqlite_path,
+            locale,
+            doc_id_range=doc_range,
+            alpha_source=alpha,
+            shared_meta_path=shared_meta_path,
+            dialogue_bucket_path=dialogue_bucket_path,
+            dialogue_preloaded=shared_meta_path is not None,
         ):
-            write(encode(_populate_text_tokens(doc, text, ruby_json, is_chs=is_chs)) + b"\n")
+            encode_into(_populate_text_tokens(doc, text, ruby_json, is_chs=is_chs), buf, -1)
+            append_byte(10)
+            if len(buf) >= flush_threshold:
+                write(buf)
+                buf.clear()
+        if buf:
+            write(buf)
     if atomic:
         write_path.replace(out_path)
     return out_path
@@ -230,7 +265,7 @@ def _write_locale_index_streaming(
                     else:
                         pending.append(shard_path)
                 if len(pending) == len(remaining):
-                    time.sleep(0.005)
+                    time.sleep(_STREAM_POLL_SECONDS)
                 remaining = pending
             return count
     except _StreamAbortedError:
@@ -287,14 +322,15 @@ def _build_tantivy_indexes_parallel(
     *,
     heap_size: int,
     workers: int,
-    threads: int,
+    en_threads: int,
+    chs_threads: int,
 ) -> dict[Locale, int]:
     decode_alpha = msgspec.msgpack.Decoder(list[tuple[str, str, int]]).decode
     with (
         tempfile.TemporaryDirectory(
             prefix="homodgcat_tantivy_", ignore_cleanup_errors=True
         ) as tmp_str,
-        spawn_executor(workers) as pool,
+        spawn_executor(workers + 1) as pool,
     ):
         tmp_dir = Path(tmp_str)
         abort_marker = tmp_dir / ".abort"
@@ -302,6 +338,9 @@ def _build_tantivy_indexes_parallel(
             pool.submit(index_stream.compute_alpha_key_shard, sqlite_path, lo, hi)
             for lo, hi in _split_ranges(bounds[0], bounds[1], max(workers * 3, 24))
         ]
+        shared_meta_path, dlg_rows_by_locale = index_stream.prepare_parallel_stream_data(
+            sqlite_path, tmp_dir
+        )
         items: dict[Locale, list[tuple[str, str, int]]] = {locale: [] for locale in LOCALES}
         ranges: dict[Locale, tuple[int, int, int] | None] = {"CHS": None, "EN": None}
         for future in alpha_futures:
@@ -314,6 +353,7 @@ def _build_tantivy_indexes_parallel(
                     items[locale].extend(decode_alpha(raw))
 
         alphas: dict[Locale, _AlphaSource] = {}
+        dlg_buckets: dict[Locale, list[Path | None]] = {"CHS": [], "EN": []}
 
         def _prepare_shards(
             locale: Locale, shards: int, *, starters: bool = False
@@ -323,11 +363,20 @@ def _build_tantivy_indexes_parallel(
                 items[locale], loc_range, tmp_dir / f"alpha_{locale.lower()}.bin"
             )
             items[locale].clear()
-            return (
+            shard_ranges = (
                 _split_ranges(loc_range[0], loc_range[1], shards, starters=starters)
                 if loc_range is not None
                 else []
             )
+            if dlg_rows_by_locale is not None:
+                loc_dlg_rows = dlg_rows_by_locale[locale]
+                dlg_buckets[locale] = index_stream.write_dialogue_buckets(
+                    loc_dlg_rows, shard_ranges, tmp_dir, locale
+                )
+                loc_dlg_rows.clear()
+            else:
+                dlg_buckets[locale] = [None] * len(shard_ranges)
+            return shard_ranges
 
         def _submit_shard(
             locale: Locale, shard_idx: int, doc_range: tuple[int, int], atomic: bool = False
@@ -341,13 +390,15 @@ def _build_tantivy_indexes_parallel(
                 out_path,
                 alphas[locale],
                 atomic,
+                shared_meta_path,
+                dlg_buckets[locale][shard_idx],
             )
 
         en_ranges = _prepare_shards("EN", max(workers + 8, 16), starters=True)
-        lead = min(max(1, workers - 2), len(en_ranges))
+        lead = min(max(1, workers // 2), len(en_ranges))
         en_futures = [_submit_shard("EN", idx, en_ranges[idx]) for idx in range(lead)]
 
-        chs_ranges = _prepare_shards("CHS", max(workers + 4, 12))
+        chs_ranges = _prepare_shards("CHS", max(workers + 4, 12), starters=True)
         chs_paths = [tmp_dir / f"chs_{idx}.jsonl" for idx in range(len(chs_ranges))]
         chs_writer_future = pool.submit(
             _write_locale_index_streaming,
@@ -356,7 +407,7 @@ def _build_tantivy_indexes_parallel(
             chs_paths,
             abort_marker,
             heap_size,
-            threads,
+            chs_threads,
         )
 
         def _abort_on_error(future: Future[Path] | None = None) -> None:
@@ -377,7 +428,7 @@ def _build_tantivy_indexes_parallel(
                     chs_futures.append(chs_future)
 
             en_count = 0
-            with _staged_writer(en_dir, "EN", heap_size=heap_size, threads=threads) as (
+            with _staged_writer(en_dir, "EN", heap_size=heap_size, threads=en_threads) as (
                 _,
                 en_writer,
             ):
@@ -406,6 +457,7 @@ def build_tantivy_indexes(
     chs_dir, en_dir = bundle_dir / TANTIVY_DIRNAME / "chs", bundle_dir / TANTIVY_DIRNAME / "en"
     resolved = resolve_build_concurrency(max_workers)
     threads = num_threads if num_threads > 0 else resolved.tantivy_threads
+    chs_threads = threads if num_threads > 0 else min(threads, 2)
     if (
         resolved.tantivy_workers > 1
         and sqlite_path.stat().st_size >= _PARALLEL_SQLITE_MIN_BYTES
@@ -418,7 +470,8 @@ def build_tantivy_indexes(
             bounds,
             heap_size=heap_size,
             workers=resolved.tantivy_workers,
-            threads=threads,
+            en_threads=threads,
+            chs_threads=chs_threads,
         )
     from_dict = tantivy.Document.from_dict
     counts: dict[Locale, int] = {}

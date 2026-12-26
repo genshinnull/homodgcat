@@ -20,6 +20,8 @@ from homodgcat.core.types import CHANNELS, Channel
 _MANIFEST_ENCODER = msgspec.json.Encoder(order="deterministic")
 _MANIFEST_DECODER = msgspec.json.Decoder(bundle_models.Manifest)
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_STATS_SQLITE_CACHE_KB = -65_536
+_STATS_SQLITE_MMAP_BYTES = 536_870_912
 _BASE_COUNT_SQL = (
     "SELECT (SELECT COUNT(*) FROM readable_titles), "
     "(SELECT COUNT(*) FROM excel_files), "
@@ -244,9 +246,11 @@ def _locale_group_counts(conn: sqlite3.Connection, table: str) -> dict[str, int]
 
 
 def _read_dialogue_channel_counts(
-    conn: sqlite3.Connection, channel: Channel
+    conn: sqlite3.Connection,
+    channel: Channel,
+    shared_counts: tuple[int, int, int],
 ) -> bundle_models.DialogueCounts | None:
-    flag_col = "in_beta" if channel == "BETA" else "in_rel"
+    conversation_count, line_count, speaker_count = shared_counts
     collections_by_kind = {
         str(key): int(count)
         for key, count in conn.execute(
@@ -256,20 +260,17 @@ def _read_dialogue_channel_counts(
         )
     }
     row = conn.execute(
-        f"SELECT (SELECT COUNT(*) FROM chapters WHERE channel = :channel), "
-        f"(SELECT COUNT(*) FROM quests WHERE channel = :channel), "
-        f"(SELECT COUNT(*) FROM subquests WHERE channel = :channel), "
-        f"(SELECT COUNT(*) FROM quest_subtitles WHERE channel = :channel), "
-        f"(SELECT COUNT(*) FROM conversations WHERE {flag_col} = 1), "
-        f"(SELECT COUNT(*) FROM dialogue_lines WHERE {flag_col} = 1), "
-        f"(SELECT COUNT(*) FROM speakers WHERE {flag_col} = 1), "
-        f"(SELECT COUNT(*) FROM activities WHERE channel = :channel), "
-        f"(SELECT COUNT(*) FROM dialogue_changelog_collections WHERE channel = :channel), "
-        f"(SELECT COUNT(*) FROM dialogue_changelog_speakers WHERE channel = :channel), "
-        f"(SELECT COUNT(*) FROM dialogue_collections "
-        f"WHERE channel = :channel AND redacted_line_count > 0), "
-        f"(SELECT COALESCE(SUM(redacted_line_count), 0) "
-        f"FROM dialogue_collections WHERE channel = :channel)",
+        "SELECT (SELECT COUNT(*) FROM chapters WHERE channel = :channel), "
+        "(SELECT COUNT(*) FROM quests WHERE channel = :channel), "
+        "(SELECT COUNT(*) FROM subquests WHERE channel = :channel), "
+        "(SELECT COUNT(*) FROM quest_subtitles WHERE channel = :channel), "
+        "(SELECT COUNT(*) FROM activities WHERE channel = :channel), "
+        "(SELECT COUNT(*) FROM dialogue_changelog_collections WHERE channel = :channel), "
+        "(SELECT COUNT(*) FROM dialogue_changelog_speakers WHERE channel = :channel), "
+        "(SELECT COUNT(*) FROM dialogue_collections "
+        "WHERE channel = :channel AND redacted_line_count > 0), "
+        "(SELECT COALESCE(SUM(redacted_line_count), 0) "
+        "FROM dialogue_collections WHERE channel = :channel)",
         {"channel": channel},
     ).fetchone()
     assert row is not None
@@ -278,9 +279,6 @@ def _read_dialogue_channel_counts(
         quest_count,
         subquest_count,
         quest_subtitle_count,
-        conversation_count,
-        line_count,
-        speaker_count,
         activity_count,
         changelog_collection_count,
         changelog_speaker_count,
@@ -320,7 +318,13 @@ def _read_dialogue_channel_counts(
 def read_sqlite_stats(
     sqlite_path: str | Path,
 ) -> tuple[list[bundle_models.VersionRow], bundle_models.BundleCounts]:
-    with closing(open_readonly_sqlite(sqlite_path)) as conn:
+    with closing(
+        open_readonly_sqlite(
+            sqlite_path,
+            cache_size=_STATS_SQLITE_CACHE_KB,
+            mmap_size=_STATS_SQLITE_MMAP_BYTES,
+        )
+    ) as conn:
         versions: list[bundle_models.VersionRow] = []
         for code, label, raw_channel, seq_idx, has_tm, has_rd, has_sub in conn.execute(
             "SELECT code, label, channel, seq_idx, has_textmap, has_readable, has_subtitle "
@@ -372,9 +376,25 @@ def read_sqlite_stats(
             excel_changelogs.setdefault(str(channel_str), {}).setdefault(locale_str, {})[
                 str(change_kind)
             ] = int(count)
+        conv_row = conn.execute(
+            "SELECT COALESCE(SUM(in_rel), 0), COALESCE(SUM(in_beta), 0) FROM conversations"
+        ).fetchone()
+        line_row = conn.execute(
+            "SELECT COALESCE(SUM(in_rel), 0), COALESCE(SUM(in_beta), 0) FROM dialogue_lines"
+        ).fetchone()
+        spk_row = conn.execute(
+            "SELECT COALESCE(SUM(in_rel), 0), COALESCE(SUM(in_beta), 0) FROM speakers"
+        ).fetchone()
+        assert conv_row is not None and line_row is not None and spk_row is not None
+        shared_by_channel: dict[Channel, tuple[int, int, int]] = {
+            "REL": (int(conv_row[0]), int(line_row[0]), int(spk_row[0])),
+            "BETA": (int(conv_row[1]), int(line_row[1]), int(spk_row[1])),
+        }
         dialogue_by_channel: dict[Channel, bundle_models.DialogueCounts] = {}
         for ch in CHANNELS:
-            if (ch_counts := _read_dialogue_channel_counts(conn, ch)) is not None:
+            if (
+                ch_counts := _read_dialogue_channel_counts(conn, ch, shared_by_channel[ch])
+            ) is not None:
                 dialogue_by_channel[ch] = ch_counts
         return versions, bundle_models.BundleCounts(
             versions=len(versions),

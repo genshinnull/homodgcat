@@ -14,13 +14,20 @@ from litestar.testing import AsyncTestClient
 from homodgcat import query as q
 from homodgcat.bundle import models as bm
 from homodgcat.bundle.connection import SqliteConnectionPool
-from homodgcat.bundle.manifest import inspect_bundle, read_sqlite_stats
+from homodgcat.bundle.manifest import (
+    build_manifest,
+    inspect_bundle,
+    read_sqlite_stats,
+    write_manifest,
+)
 from homodgcat.cli import main as cli_main
 from homodgcat.core.types import Channel
 from homodgcat.core.version import encode_version
 from homodgcat.dialogue import models as dm
+from homodgcat.dialogue.voice import VoiceRef, overlay_beta_voices
 from homodgcat.pipeline import sqlite_writer as sw
 from homodgcat.pipeline.builder import build_bundle, build_bundle_from_pipeline_result
+from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
 from homodgcat.web.app import create_app
 from homodgcat.web.settings import WebSettings
 
@@ -1501,3 +1508,272 @@ def test_build_bundle_rejects_nested_schemas_out_dir_and_skips_appledouble(
     assert "schemas/field_mappings_7.2.json" in manifest.sha256
     assert not (clean_out / "schemas" / "._field_mappings_7.2.json").exists()
     assert inspect_bundle(clean_out).checksums_ok is True
+
+
+def test_sqlite_writer_voice_overlay_edge_cases_match_reference(tmp_path: Path) -> None:
+    def _empty_dialogue(
+        version: str, voice_entries: list[dm.DialogueVoiceEntry]
+    ) -> dm.DialogueBuildResult:
+        return dm.DialogueBuildResult(
+            version=version,
+            speakers=[],
+            activities=[],
+            activity_links=[],
+            collections=[],
+            quests=[],
+            subquests=[],
+            conversations=[],
+            dialogue_lines=[],
+            collection_speaker_counts=[],
+            changelog_collections=[],
+            changelog_speakers=[],
+            voice_entries=voice_entries,
+        )
+
+    r_same = (dm.DialogueVoiceRefRecord(source_file="vo_same_1", gender=0),)
+    r_rel_only = (dm.DialogueVoiceRefRecord(source_file="vo_rel_only", gender=1),)
+    r_diff_rel = (
+        dm.DialogueVoiceRefRecord(source_file="vo_shared", gender=0),
+        dm.DialogueVoiceRefRecord(source_file="vo_old_rel", gender=2),
+    )
+    r_diff_beta = (
+        dm.DialogueVoiceRefRecord(source_file="vo_new_beta", gender=1),
+        dm.DialogueVoiceRefRecord(source_file="vo_shared", gender=0),
+    )
+    r_beta_only = (dm.DialogueVoiceRefRecord(source_file="vo_beta_only", gender=2),)
+
+    rel_unsorted_with_dup = [
+        dm.DialogueVoiceEntry(source_ns=0, dialog_node_id=30, refs=r_diff_rel),
+        dm.DialogueVoiceEntry(source_ns=0, dialog_node_id=10, refs=r_rel_only),
+        dm.DialogueVoiceEntry(source_ns=0, dialog_node_id=10, refs=r_same),
+        dm.DialogueVoiceEntry(source_ns=1, dialog_node_id=5, refs=r_rel_only),
+    ]
+    beta_unsorted = [
+        dm.DialogueVoiceEntry(source_ns=0, dialog_node_id=40, refs=r_beta_only),
+        dm.DialogueVoiceEntry(source_ns=0, dialog_node_id=30, refs=r_diff_beta),
+        dm.DialogueVoiceEntry(source_ns=0, dialog_node_id=10, refs=r_same),
+    ]
+
+    cases: list[tuple[str, dict[Channel, dm.DialogueBuildResult]]] = [
+        ("rel_only", {"REL": _empty_dialogue("7.2", rel_unsorted_with_dup)}),
+        (
+            "beta_empty_inherits_rel",
+            {
+                "REL": _empty_dialogue("7.2", rel_unsorted_with_dup),
+                "BETA": _empty_dialogue("7.2.51", []),
+            },
+        ),
+        (
+            "dual_full_overlay",
+            {
+                "REL": _empty_dialogue("7.2", rel_unsorted_with_dup),
+                "BETA": _empty_dialogue("7.2.51", beta_unsorted),
+            },
+        ),
+        ("beta_only", {"BETA": _empty_dialogue("7.2.51", beta_unsorted)}),
+    ]
+
+    for case_name, by_channel in cases:
+        db_path = tmp_path / f"voices_{case_name}.sqlite"
+        conn, staging = sw.open_sqlite_staging(db_path)
+        sw.write_dialogue_tables(conn, by_channel)
+        sw.finalize_sqlite(
+            conn, staging, db_path, prune_overlap=False, ref_kinds_populated=True, threads=1
+        )
+        with closing(sqlite3.connect(db_path)) as check_conn:
+            actual = check_conn.execute(
+                "SELECT source_ns, dialog_node_id, take_idx, source_file, gender, in_rel, in_beta "
+                "FROM dialogue_voice_refs ORDER BY source_ns, dialog_node_id, take_idx"
+            ).fetchall()
+
+        rel_idx = (
+            {
+                (e.source_ns, e.dialog_node_id): tuple(
+                    VoiceRef(source_file=ref.source_file, gender=ref.gender) for ref in e.refs
+                )
+                for e in by_channel["REL"].voice_entries
+            }
+            if "REL" in by_channel
+            else {}
+        )
+        beta_idx = (
+            {
+                (e.source_ns, e.dialog_node_id): tuple(
+                    VoiceRef(source_file=ref.source_file, gender=ref.gender) for ref in e.refs
+                )
+                for e in by_channel["BETA"].voice_entries
+            }
+            if "BETA" in by_channel
+            else None
+        )
+        expected = [
+            (
+                row.source_ns,
+                row.dialog_node_id,
+                row.take_idx,
+                row.source_file,
+                row.gender,
+                int(row.in_rel),
+                int(row.in_beta),
+            )
+            for row in overlay_beta_voices(rel_idx, beta_idx)
+        ]
+        assert actual == expected, f"voice overlay mismatch in case {case_name}"
+
+
+def test_tantivy_parallel_matches_sequential_on_large_synthetic_db(tmp_path: Path) -> None:
+    v71 = encode_version("7.1")
+    v72 = encode_version("7.2")
+    versions = [
+        bm.VersionRow(
+            code=v71,
+            label="7.1",
+            channel="REL",
+            seq_idx=0,
+            has_textmap=True,
+            has_readable=False,
+            has_subtitle=False,
+        ),
+        bm.VersionRow(
+            code=v72,
+            label="7.2",
+            channel="REL",
+            seq_idx=1,
+            has_textmap=True,
+            has_readable=False,
+            has_subtitle=False,
+        ),
+    ]
+    pad = "Mondstadt Paimon’s Archon War Adventure " * 12
+    distinct_texts: list[bm.DistinctTextRow] = []
+    text_records: list[bm.TextRecordRow] = []
+    for idx in range(1, 1_501):
+        distinct_texts.append(
+            bm.DistinctTextRow(
+                doc_id=idx,
+                locale="CHS",
+                text_source="TextMap",
+                text=f"派蒙冒险第{idx}条：{pad}",
+                value_first_seen_code=v71 if idx % 2 == 0 else v72,
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+        text_records.append(
+            bm.TextRecordRow(
+                doc_id=idx,
+                locale="CHS",
+                text_source="TextMap",
+                text_key=f"chs_{idx}",
+                pair_first_seen_code=v71 if idx % 2 == 0 else v72,
+                spans_rel="7.1-7.2",
+                spans_all="7.1-7.2",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+    for idx in range(1_501, 3_001):
+        distinct_texts.append(
+            bm.DistinctTextRow(
+                doc_id=idx,
+                locale="EN",
+                text_source="TextMap",
+                text=f"Entry {idx}: {pad} ΟΔΥΣΣΕΥΣ",
+                value_first_seen_code=v71 if idx % 2 == 0 else v72,
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+        text_records.append(
+            bm.TextRecordRow(
+                doc_id=idx,
+                locale="EN",
+                text_source="TextMap",
+                text_key=f"en_{idx}",
+                pair_first_seen_code=v71 if idx % 2 == 0 else v72,
+                spans_rel="7.1-7.2",
+                spans_all="7.1-7.2",
+                in_latest_rel=True,
+                in_latest_beta=True,
+                has_rel=True,
+            )
+        )
+
+    db_path = tmp_path / "large.sqlite"
+    conn, staging = sw.open_sqlite_staging(db_path)
+    sw.write_text_tables(
+        conn,
+        versions=versions,
+        distinct_texts=distinct_texts,
+        text_records=text_records,
+        readable_titles=[],
+        excel_files=[],
+        excel_refs=[],
+        changelog_entries=[],
+        populate_ref_kinds=True,
+    )
+    sw.finalize_sqlite(
+        conn, staging, db_path, prune_overlap=False, ref_kinds_populated=True, threads=1
+    )
+    assert db_path.stat().st_size >= 1_000_000
+
+    seq_bundle = tmp_path / "seq_bundle"
+    par_bundle = tmp_path / "par_bundle"
+    seq_bundle.mkdir()
+    par_bundle.mkdir()
+    shutil.copyfile(db_path, seq_bundle / "data.sqlite")
+    shutil.copyfile(db_path, par_bundle / "data.sqlite")
+
+    seq_counts = build_tantivy_indexes(
+        seq_bundle, seq_bundle / "data.sqlite", heap_size=15_000_000, num_threads=1, max_workers=1
+    )
+    par_counts = build_tantivy_indexes(
+        par_bundle, par_bundle / "data.sqlite", heap_size=15_000_000, num_threads=1, max_workers=2
+    )
+    assert seq_counts == par_counts == {"CHS": 1_500, "EN": 1_500}
+
+    eff_latest = bm.EffectiveLatest(
+        rel=bm.EffectiveLatestChannel(textmap="7.2"),
+        beta=None,
+    )
+    for bdir in (seq_bundle, par_bundle):
+        write_manifest(
+            bdir,
+            build_manifest(
+                bundle_dir=bdir,
+                latest_rel="7.2",
+                previous_rel="7.1",
+                latest_beta=None,
+                previous_beta_base=None,
+                effective_latest=eff_latest,
+                built_at_utc="2026-01-01T00:00:00Z",
+                max_workers=1,
+            ),
+        )
+
+    with (
+        q.BundleSearcher(seq_bundle, manifest_sha256=None) as seq_s,
+        q.BundleSearcher(par_bundle, manifest_sha256=None) as par_s,
+    ):
+        for req in (
+            q.SearchRequest(locale="EN", query=q.FuzzyQuery(text="Paimon"), sort="alpha_asc"),
+            q.SearchRequest(
+                locale="EN",
+                query=q.ExactQuery(expr=q.ExactTerm(text="paimon’s"), case_sensitive=False),
+                sort="alpha_asc",
+            ),
+            q.SearchRequest(
+                locale="EN",
+                query=q.ExactQuery(expr=q.ExactTerm(text="οδυσσευς"), case_sensitive=False),
+                sort="alpha_asc",
+            ),
+            q.SearchRequest(locale="CHS", query=q.FuzzyQuery(text="派蒙"), sort="alpha_asc"),
+        ):
+            r1 = seq_s.text.search(req)
+            r2 = par_s.text.search(req)
+            assert r1.total == r2.total and [h.doc_id for h in r1.hits] == [
+                h.doc_id for h in r2.hits
+            ]

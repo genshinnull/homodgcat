@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 import importlib.util
 import operator
 import re
@@ -40,14 +39,17 @@ def _load_pinyin_dict() -> dict[str, str]:
     raise FileNotFoundError(msg)
 
 
-@functools.lru_cache(maxsize=1)
+_chs_alpha_table_cache: dict[int, str] = {}
+
+
 def _chs_alpha_table() -> dict[int, str]:
-    alpha: dict[int, str] = {}
+    if _chs_alpha_table_cache:
+        return _chs_alpha_table_cache
     for codepoint_str, raw in _load_pinyin_dict().items():
         pinyin = raw.split(",", 1)[0].translate(_TONE_STRIP_TABLE).lower()
         if pinyin:
-            alpha[int(codepoint_str)] = pinyin
-    return alpha
+            _chs_alpha_table_cache[int(codepoint_str)] = pinyin
+    return _chs_alpha_table_cache
 
 
 class FuzzyQueryPart(NamedTuple):
@@ -82,15 +84,45 @@ def tokenize_literal(text: str, *, case_sensitive: bool = False) -> tuple[str, s
 def tokenize_literal_pair(text: str) -> tuple[str, str, str, str]:
     if not text:
         return "", "", "", ""
-    bigrams_cs, unigrams_cs = tokenize_literal(text, case_sensitive=True)
-    if (lowered := text.lower()) == text:
+    escaped = text.translate(_LITERAL_WHITESPACE_TABLE)
+    if len(escaped) == 1:
+        bigrams_cs = f"{LITERAL_START_PREFIX}{escaped} {escaped}{LITERAL_END_SUFFIX}"
+        lowered = escaped.lower()
+        if lowered == escaped:
+            return bigrams_cs, escaped, bigrams_cs, escaped
+        if len(lowered) == 1:
+            return (
+                f"{LITERAL_START_PREFIX}{lowered} {lowered}{LITERAL_END_SUFFIX}",
+                lowered,
+                bigrams_cs,
+                escaped,
+            )
+        bigrams_ci = (
+            f"{LITERAL_START_PREFIX}{lowered[0]} "
+            f"{' '.join(map(_ADD, lowered, lowered[1:], strict=False))} "
+            f"{lowered[-1]}{LITERAL_END_SUFFIX}"
+        )
+        return bigrams_ci, " ".join(dict.fromkeys(lowered)), bigrams_cs, escaped
+    bigrams_cs = (
+        f"{LITERAL_START_PREFIX}{escaped[0]} "
+        f"{' '.join(map(_ADD, escaped, escaped[1:], strict=False))} "
+        f"{escaped[-1]}{LITERAL_END_SUFFIX}"
+    )
+    uniq_cs = dict.fromkeys(escaped)
+    unigrams_cs = " ".join(uniq_cs)
+    lowered = escaped.lower()
+    if lowered == escaped:
         return bigrams_cs, unigrams_cs, bigrams_cs, unigrams_cs
-    if text.isascii():
+    if len(lowered) == len(escaped) and "\u03a3" not in escaped:
         bigrams_ci = bigrams_cs.lower()
-        unigrams_ci = " ".join(dict.fromkeys(unigrams_cs.lower().split(" ")))
+        unigrams_ci = " ".join(dict.fromkeys("".join(uniq_cs).lower()))
         return bigrams_ci, unigrams_ci, bigrams_cs, unigrams_cs
-    bigrams_ci, unigrams_ci = tokenize_literal(lowered, case_sensitive=True)
-    return bigrams_ci, unigrams_ci, bigrams_cs, unigrams_cs
+    bigrams_ci = (
+        f"{LITERAL_START_PREFIX}{lowered[0]} "
+        f"{' '.join(map(_ADD, lowered, lowered[1:], strict=False))} "
+        f"{lowered[-1]}{LITERAL_END_SUFFIX}"
+    )
+    return bigrams_ci, " ".join(dict.fromkeys(lowered)), bigrams_cs, unigrams_cs
 
 
 def tokenize_literal_unigrams(text: str) -> str:

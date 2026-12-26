@@ -7,14 +7,14 @@ from collections import defaultdict
 from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from operator import attrgetter
 from pathlib import Path
-from typing import cast
+from typing import Final, cast
 
 import msgspec
 
 from homodgcat.bundle import models as bm
 from homodgcat.core.codec import staging_path
 from homodgcat.core.diff import compute_diff_blocks, encode_diff_json
-from homodgcat.core.resources import resolve_build_concurrency
+from homodgcat.core.resources import detect_memory_bytes, resolve_build_concurrency
 from homodgcat.core.tokenize import normalize_for_search
 from homodgcat.core.types import CHANNELS, Channel
 from homodgcat.dialogue.models import (
@@ -24,7 +24,6 @@ from homodgcat.dialogue.models import (
     DialogueVoiceEntry,
     SpeakerRecord,
 )
-from homodgcat.dialogue.voice import VoiceIndex, VoiceRef, overlay_beta_voices
 from homodgcat.pipeline.schema_sql import INDEXES_DDL, TABLES_DDL
 
 type _SqlValue = int | str | bytes | None
@@ -64,12 +63,15 @@ type _LinePayload = tuple[
     str,
 ]
 
-_MULTI_INSERT_ROWS = 500
-_SQLITE_STAGING_CACHE_KB = -1_048_576
-_SQLITE_INDEX_CACHE_KB = -8_192
-_SQLITE_MMAP_BYTES = 1_073_741_824
-_JSON_ENCODER = msgspec.json.Encoder()
-_EMPTY_LOOKUP: _DialogueLookup = ({}, set(), {}, set())
+_MAX_MULTI_INSERT_ROWS: Final = 2_000
+_SQLITE_MAX_VARS: Final = 30_000
+_SQLITE_STAGING_CACHE_KB: Final = -1_048_576
+_SQLITE_INDEX_CACHE_KB: Final = -8_192
+_SQLITE_VACUUM_MEM_CACHE_KB: Final = -524_288
+_SQLITE_VACUUM_MEM_THRESHOLD_BYTES: Final = 16 * 1024 * 1024 * 1024
+_SQLITE_MMAP_BYTES: Final = 1_073_741_824
+_JSON_ENCODER: Final = msgspec.json.Encoder()
+_EMPTY_LOOKUP: Final[_DialogueLookup] = ({}, set(), {}, set())
 
 
 def _normalize_dialogue_input(dialogue: _DialogueInput) -> dict[Channel, DialogueBuildResult]:
@@ -136,12 +138,22 @@ def _transaction(conn: sqlite3.Connection) -> Generator[None]:
         raise
 
 
+def _bulk_batch_rows(cols: int) -> int:
+    return max(1, min(_MAX_MULTI_INSERT_ROWS, _SQLITE_MAX_VARS // cols))
+
+
 def _insert_flat_chunks(
-    conn: sqlite3.Connection, table: str, cols: int, chunks: Iterator[list[_SqlValue]]
+    conn: sqlite3.Connection,
+    table: str,
+    cols: int,
+    chunks: Iterator[list[_SqlValue]],
+    *,
+    batch_rows: int | None = None,
 ) -> None:
+    rows_per_batch = _bulk_batch_rows(cols) if batch_rows is None else batch_rows
     placeholder = f"({','.join('?' * cols)})"
     prefix = f"INSERT INTO {table} VALUES "
-    full_len = _MULTI_INSERT_ROWS * cols
+    full_len = rows_per_batch * cols
     remainder: list[_SqlValue] = []
 
     def _full() -> Iterator[list[_SqlValue]]:
@@ -151,7 +163,7 @@ def _insert_flat_chunks(
             else:
                 remainder.extend(chunk)
 
-    conn.executemany(prefix + ",".join([placeholder] * _MULTI_INSERT_ROWS), _full())
+    conn.executemany(prefix + ",".join([placeholder] * rows_per_batch), _full())
     if remainder:
         conn.execute(prefix + ",".join([placeholder] * (len(remainder) // cols)), remainder)
 
@@ -167,9 +179,14 @@ def _insert_rows(
     if not bulk:
         conn.executemany(f"INSERT INTO {table} VALUES ({','.join('?' * cols)})", all_rows)
         return
-    batches = itertools.batched(all_rows, _MULTI_INSERT_ROWS, strict=False)
+    batch_rows = _bulk_batch_rows(cols)
+    batches = itertools.batched(all_rows, batch_rows, strict=False)
     _insert_flat_chunks(
-        conn, table, cols, (list(itertools.chain.from_iterable(batch)) for batch in batches)
+        conn,
+        table,
+        cols,
+        (list(itertools.chain.from_iterable(batch)) for batch in batches),
+        batch_rows=batch_rows,
     )
 
 
@@ -206,8 +223,15 @@ def _prepare_excel_data(
     excel_file_contents: Iterable[bm.ExcelFileContentRow],
     excel_diffs: Iterable[bm.ExcelDiffRow],
     dialogue_text_keys_by_channel: Mapping[Channel, set[str]],
+    *,
+    collect_excel_keys: bool = False,
 ) -> tuple[
-    list[_SqlRow], list[tuple[str, int, int, int, int, int, int, int]], list[_SqlRow], list[_SqlRow]
+    list[_SqlRow],
+    list[tuple[str, int, int, int, int, int, int, int]],
+    list[_SqlRow],
+    list[_SqlRow],
+    set[str],
+    set[str],
 ]:
     excel_file_list = list(excel_files)
     raw_refs = list(excel_refs)
@@ -224,26 +248,39 @@ def _prepare_excel_data(
 
     rel_counts: dict[int, int] = {}
     beta_counts: dict[int, int] = {}
+    excel_rel_keys: set[str] = set()
+    excel_beta_keys: set[str] = set()
+    add_rel_key = excel_rel_keys.add
+    add_beta_key = excel_beta_keys.add
+    file_id_get = file_id_map.__getitem__
+    rel_dlg_has = rel_dlg_keys.__contains__
+    beta_dlg_has = beta_dlg_keys.__contains__
     ref_tuples: list[tuple[str, int, int, int, int, int, int, int]] = []
+    append_ref = ref_tuples.append
     for ref in raw_refs:
-        file_id = file_id_map[ref.filename]
-        in_rel = ref.in_rel and (not pruned_rel or ref.text_key not in rel_dlg_keys)
-        in_beta = ref.in_beta and (not pruned_beta or ref.text_key not in beta_dlg_keys)
+        text_key = ref.text_key
+        file_id = file_id_get(ref.filename)
+        in_rel = ref.in_rel and (not pruned_rel or not rel_dlg_has(text_key))
+        in_beta = ref.in_beta and (not pruned_beta or not beta_dlg_has(text_key))
         if pruned_any and not in_rel and not in_beta:
             continue
         if in_rel:
             rel_counts[file_id] = rel_counts.get(file_id, 0) + 1
+            if collect_excel_keys:
+                add_rel_key(text_key)
         if in_beta:
             beta_counts[file_id] = beta_counts.get(file_id, 0) + 1
+            if collect_excel_keys:
+                add_beta_key(text_key)
         first_line_rel, match_count_rel = (
             (ref.first_line_rel, ref.match_count_rel) if (in_rel or not pruned_rel) else (0, 0)
         )
         first_line_beta, match_count_beta = (
             (ref.first_line_beta, ref.match_count_beta) if (in_beta or not pruned_beta) else (0, 0)
         )
-        ref_tuples.append(
+        append_ref(
             (
-                ref.text_key,
+                text_key,
                 file_id,
                 int(in_rel),
                 int(in_beta),
@@ -362,7 +399,14 @@ def _prepare_excel_data(
             or (diff.channel == "BETA" and diff.filename in pruned_beta_names)
         )
     ]
-    return excel_file_tuples, ref_tuples, content_tuples, diff_tuples
+    return (
+        excel_file_tuples,
+        ref_tuples,
+        content_tuples,
+        diff_tuples,
+        excel_rel_keys,
+        excel_beta_keys,
+    )
 
 
 def _build_channel_dialogue_lookup(
@@ -375,29 +419,65 @@ def _build_channel_dialogue_lookup(
     en_extra: set[tuple[str, int]] = set()
     if dialogue_result is not None:
         add_key = keys.add
+        chs_setdefault = chs_primary.setdefault
+        en_setdefault = en_primary.setdefault
         for line in dialogue_result.dialogue_lines:
             text_key = line.text_key
             add_key(text_key)
             if need_pairs:
-                if (doc_id_chs := line.doc_id_chs) is not None and chs_primary.setdefault(
+                if (doc_id_chs := line.doc_id_chs) is not None and chs_setdefault(
                     text_key, doc_id_chs
                 ) != doc_id_chs:
                     chs_extra.add((text_key, doc_id_chs))
-                if (doc_id_en := line.doc_id_en) is not None and en_primary.setdefault(
+                if (doc_id_en := line.doc_id_en) is not None and en_setdefault(
                     text_key, doc_id_en
                 ) != doc_id_en:
                     en_extra.add((text_key, doc_id_en))
     return keys, (chs_primary, chs_extra, en_primary, en_extra)
 
 
-def _has_dialogue_ref(
-    lookup: _DialogueLookup, locale_code: int, text_key: str, doc_id: int
-) -> bool:
-    chs_primary, chs_extra, en_primary, en_extra = lookup
-    primary, extra = (
-        (chs_primary, chs_extra) if locale_code == bm.LOCALE_CHS else (en_primary, en_extra)
-    )
-    return primary.get(text_key) == doc_id or (bool(extra) and (text_key, doc_id) in extra)
+def _insert_distinct_texts(
+    conn: sqlite3.Connection,
+    distinct_texts: Iterable[bm.DistinctTextRow],
+) -> None:
+    locale_map = bm.LOCALE_TO_CODE
+    source_map = bm.TEXT_SOURCE_TO_CODE
+    batch_rows = _bulk_batch_rows(9)
+    limit = batch_rows * 9
+
+    def _chunks() -> Iterator[list[_SqlValue]]:
+        buf: list[_SqlValue] = []
+        extend = buf.extend
+        for row in distinct_texts:
+            try:
+                locale_code = locale_map[row.locale]
+                source_code = source_map[row.text_source]
+            except KeyError:
+                raise sqlite3.IntegrityError(
+                    f"CHECK constraint failed for distinct_texts: "
+                    f"locale={row.locale!r}, source={row.text_source!r}"
+                ) from None
+            extend(
+                (
+                    row.doc_id,
+                    locale_code,
+                    source_code,
+                    row.text,
+                    row.ruby_json,
+                    row.value_first_seen_code,
+                    row.in_latest_rel,
+                    row.in_latest_beta,
+                    row.has_rel,
+                )
+            )
+            if len(buf) == limit:
+                yield buf
+                buf = []
+                extend = buf.extend
+        if buf:
+            yield buf
+
+    _insert_flat_chunks(conn, "distinct_texts", 9, _chunks(), batch_rows=batch_rows)
 
 
 def _insert_text_records(
@@ -408,75 +488,177 @@ def _insert_text_records(
     excel_keys: tuple[set[str], set[str]],
 ) -> None:
     ordered_records = sorted(records, key=attrgetter("doc_id"))
-    span_counts: dict[tuple[str, str], int] = {}
+    span_nested_counts: dict[str, dict[str, int]] = {}
+    nested_get = span_nested_counts.get
     for record in ordered_records:
-        pair = (record.spans_rel, record.spans_all)
-        span_counts[pair] = span_counts.get(pair, 0) + 1
-    ordered_spans = sorted(span_counts.items(), key=lambda item: (-item[1], item[0][0], item[0][1]))
-    span_ids = {pair: idx for idx, (pair, _) in enumerate(ordered_spans, start=1)}
+        sr = record.spans_rel
+        sa = record.spans_all
+        if (inner := nested_get(sr)) is None:
+            span_nested_counts[sr] = {sa: 1}
+        else:
+            inner[sa] = inner.get(sa, 0) + 1
+    ordered_spans = sorted(
+        (
+            (spans_rel, spans_all, count)
+            for spans_rel, inner in span_nested_counts.items()
+            for spans_all, count in inner.items()
+        ),
+        key=lambda item: (-item[2], item[0], item[1]),
+    )
+    span_nested_ids: dict[str, dict[str, int]] = {}
+    for idx, (spans_rel, spans_all, _) in enumerate(ordered_spans, start=1):
+        if (id_inner := span_nested_ids.get(spans_rel)) is None:
+            span_nested_ids[spans_rel] = {spans_all: idx}
+        else:
+            id_inner[spans_all] = idx
     _insert_rows(
         conn,
         "version_spans",
         (
             (idx, spans_rel, spans_all)
-            for idx, ((spans_rel, spans_all), _) in enumerate(ordered_spans, start=1)
+            for idx, (spans_rel, spans_all, _) in enumerate(ordered_spans, start=1)
         ),
         bulk=True,
     )
 
-    rel_lookup = dialogue_lookups.get("REL", _EMPTY_LOOKUP)
-    beta_lookup = dialogue_lookups.get("BETA", _EMPTY_LOOKUP)
-    locale_get, source_get = bm.LOCALE_TO_CODE.get, bm.TEXT_SOURCE_TO_CODE.get
-    span_get = span_ids.__getitem__
-    in_rel_excel, in_beta_excel = excel_keys[0].__contains__, excel_keys[1].__contains__
-    ref_other, ref_none = bm.REF_KIND_OTHER, bm.REF_KIND_NONE
-    ref_excel, ref_dialogue = bm.REF_KIND_EXCEL, bm.REF_KIND_DIALOGUE
-    limit = _MULTI_INSERT_ROWS * 11
+    locale_map = bm.LOCALE_TO_CODE
+    source_map = bm.TEXT_SOURCE_TO_CODE
+    ref_other = bm.REF_KIND_OTHER
+    batch_rows = _bulk_batch_rows(11)
+    limit = batch_rows * 11
 
-    def _chunks() -> Iterator[list[_SqlValue]]:
+    if not populate:
+
+        def _chunks_unpopulated() -> Iterator[list[_SqlValue]]:
+            buf: list[_SqlValue] = []
+            extend = buf.extend
+            for record in ordered_records:
+                try:
+                    locale_code = locale_map[record.locale]
+                    source_code = source_map[record.text_source]
+                except KeyError:
+                    raise sqlite3.IntegrityError(
+                        f"CHECK constraint failed for text_records: "
+                        f"locale={record.locale!r}, source={record.text_source!r}"
+                    ) from None
+                extend(
+                    (
+                        record.doc_id,
+                        locale_code,
+                        source_code,
+                        record.text_key,
+                        record.pair_first_seen_code,
+                        span_nested_ids[record.spans_rel][record.spans_all],
+                        record.in_latest_rel,
+                        record.in_latest_beta,
+                        record.has_rel,
+                        ref_other,
+                        ref_other,
+                    )
+                )
+                if len(buf) == limit:
+                    yield buf
+                    buf = []
+                    extend = buf.extend
+            if buf:
+                yield buf
+
+        _insert_flat_chunks(conn, "text_records", 11, _chunks_unpopulated(), batch_rows=batch_rows)
+        return
+
+    rel_chs_p, rel_chs_e, rel_en_p, rel_en_e = dialogue_lookups.get("REL", _EMPTY_LOOKUP)
+    beta_chs_p, beta_chs_e, beta_en_p, beta_en_e = dialogue_lookups.get("BETA", _EMPTY_LOOKUP)
+    rc_get = rel_chs_p.get
+    re_get = rel_en_p.get
+    bc_get = beta_chs_p.get
+    be_get = beta_en_p.get
+    has_rc_e = bool(rel_chs_e)
+    has_re_e = bool(rel_en_e)
+    has_bc_e = bool(beta_chs_e)
+    has_be_e = bool(beta_en_e)
+    in_rel_excel = excel_keys[0].__contains__
+    in_beta_excel = excel_keys[1].__contains__
+    loc_chs = bm.LOCALE_CHS
+    src_textmap = bm.TEXT_SOURCE_TEXTMAP
+    ref_none = bm.REF_KIND_NONE
+    ref_excel = bm.REF_KIND_EXCEL
+    ref_dialogue = bm.REF_KIND_DIALOGUE
+
+    def _chunks_populated() -> Iterator[list[_SqlValue]]:
         buf: list[_SqlValue] = []
         extend = buf.extend
         for record in ordered_records:
-            locale, text_source = record.locale, record.text_source
-            locale_code, source_code = locale_get(locale), source_get(text_source)
-            if locale_code is None or source_code is None:
+            try:
+                locale_code = locale_map[record.locale]
+                source_code = source_map[record.text_source]
+            except KeyError:
                 raise sqlite3.IntegrityError(
                     f"CHECK constraint failed for text_records: "
-                    f"locale={locale!r}, source={text_source!r}"
-                )
-            ref_kind_rel = ref_kind_beta = ref_other
-            if (
-                populate
-                and source_code == bm.TEXT_SOURCE_TEXTMAP
-                and (record.in_latest_rel or record.in_latest_beta)
-            ):
-                text_key, doc_id = record.text_key, record.doc_id
-                if record.in_latest_rel:
-                    ref_kind_rel = (
-                        ref_dialogue
-                        if _has_dialogue_ref(rel_lookup, locale_code, text_key, doc_id)
-                        else ref_excel
-                        if in_rel_excel(text_key)
-                        else ref_none
-                    )
-                if record.in_latest_beta:
-                    ref_kind_beta = (
-                        ref_dialogue
-                        if _has_dialogue_ref(beta_lookup, locale_code, text_key, doc_id)
-                        else ref_excel
-                        if in_beta_excel(text_key)
-                        else ref_none
-                    )
+                    f"locale={record.locale!r}, source={record.text_source!r}"
+                ) from None
+            doc_id = record.doc_id
+            in_rel = record.in_latest_rel
+            in_beta = record.in_latest_beta
+            ref_kind_rel = ref_other
+            ref_kind_beta = ref_other
+            if source_code == src_textmap and (in_rel or in_beta):
+                text_key = record.text_key
+                if locale_code == loc_chs:
+                    if in_rel:
+                        ref_kind_rel = (
+                            ref_dialogue
+                            if (
+                                rc_get(text_key) == doc_id
+                                or (has_rc_e and (text_key, doc_id) in rel_chs_e)
+                            )
+                            else ref_excel
+                            if in_rel_excel(text_key)
+                            else ref_none
+                        )
+                    if in_beta:
+                        ref_kind_beta = (
+                            ref_dialogue
+                            if (
+                                bc_get(text_key) == doc_id
+                                or (has_bc_e and (text_key, doc_id) in beta_chs_e)
+                            )
+                            else ref_excel
+                            if in_beta_excel(text_key)
+                            else ref_none
+                        )
+                else:
+                    if in_rel:
+                        ref_kind_rel = (
+                            ref_dialogue
+                            if (
+                                re_get(text_key) == doc_id
+                                or (has_re_e and (text_key, doc_id) in rel_en_e)
+                            )
+                            else ref_excel
+                            if in_rel_excel(text_key)
+                            else ref_none
+                        )
+                    if in_beta:
+                        ref_kind_beta = (
+                            ref_dialogue
+                            if (
+                                be_get(text_key) == doc_id
+                                or (has_be_e and (text_key, doc_id) in beta_en_e)
+                            )
+                            else ref_excel
+                            if in_beta_excel(text_key)
+                            else ref_none
+                        )
             extend(
                 (
-                    record.doc_id,
+                    doc_id,
                     locale_code,
                     source_code,
                     record.text_key,
                     record.pair_first_seen_code,
-                    span_get((record.spans_rel, record.spans_all)),
-                    record.in_latest_rel,
-                    record.in_latest_beta,
+                    span_nested_ids[record.spans_rel][record.spans_all],
+                    in_rel,
+                    in_beta,
                     record.has_rel,
                     ref_kind_rel,
                     ref_kind_beta,
@@ -489,7 +671,7 @@ def _insert_text_records(
         if buf:
             yield buf
 
-    _insert_flat_chunks(conn, "text_records", 11, _chunks())
+    _insert_flat_chunks(conn, "text_records", 11, _chunks_populated(), batch_rows=batch_rows)
 
 
 def _backfill_changelog_diffs(conn: sqlite3.Connection) -> None:
@@ -545,45 +727,29 @@ def write_text_tables(
         )
         dialogue_keys_by_channel[channel] = keys
         dialogue_lookups[channel] = lookup
-    excel_file_tuples, ref_tuples, content_tuples, diff_tuples = _prepare_excel_data(
+    (
+        excel_file_tuples,
+        ref_tuples,
+        content_tuples,
+        diff_tuples,
+        excel_rel_keys,
+        excel_beta_keys,
+    ) = _prepare_excel_data(
         excel_files,
         excel_refs,
         excel_file_contents,
         excel_diffs,
         dialogue_keys_by_channel,
+        collect_excel_keys=should_populate,
     )
     for keys in dialogue_keys_by_channel.values():
         keys.clear()
-    excel_rel_keys = {row[0] for row in ref_tuples if row[2]} if should_populate else set()
-    excel_beta_keys = {row[0] for row in ref_tuples if row[3]} if should_populate else set()
-
-    def _distinct_text_rows() -> Iterator[_SqlRow]:
-        locale_get, source_get = bm.LOCALE_TO_CODE.get, bm.TEXT_SOURCE_TO_CODE.get
-        for distinct_text in distinct_texts:
-            locale_code = locale_get(distinct_text.locale)
-            source_code = source_get(distinct_text.text_source)
-            if locale_code is None or source_code is None:
-                raise sqlite3.IntegrityError(
-                    f"CHECK constraint failed for distinct_texts: "
-                    f"locale={distinct_text.locale!r}, source={distinct_text.text_source!r}"
-                )
-            yield (
-                distinct_text.doc_id,
-                locale_code,
-                source_code,
-                distinct_text.text,
-                distinct_text.ruby_json,
-                distinct_text.value_first_seen_code,
-                distinct_text.in_latest_rel,
-                distinct_text.in_latest_beta,
-                distinct_text.has_rel,
-            )
 
     with _transaction(conn):
         _insert_rows(conn, "versions", _as_sql_rows(versions))
         conn.execute("PRAGMA ignore_check_constraints = ON")
         try:
-            _insert_rows(conn, "distinct_texts", _distinct_text_rows(), bulk=True)
+            _insert_distinct_texts(conn, distinct_texts)
             _insert_text_records(
                 conn,
                 text_records,
@@ -722,6 +888,9 @@ def _line_payload(
     line: DialogueLineRecord,
     speaker_map: Mapping[int, int],
 ) -> _LinePayload:
+    next_json = line.next_dialog_ids_json
+    if len(next_json) > 2 and "," not in next_json and next_json == f"[{line.dialog_node_id + 1}]":
+        next_json = "+"
     return (
         line.collection_id,
         line.seq_idx,
@@ -735,41 +904,190 @@ def _line_payload(
         line.talk_role_type,
         line.talk_role_id,
         int(line.is_choice),
-        "+"
-        if line.next_dialog_ids_json == f"[{line.dialog_node_id + 1}]"
-        else line.next_dialog_ids_json,
+        next_json,
     )
 
 
-def _voice_entries_to_index(entries: Sequence[DialogueVoiceEntry]) -> VoiceIndex:
-    return {
-        (entry.source_ns, entry.dialog_node_id): tuple(
-            VoiceRef(source_file=ref.source_file, gender=ref.gender) for ref in entry.refs
-        )
-        for entry in entries
+def _sorted_unique_voice_entries(
+    entries: Sequence[DialogueVoiceEntry],
+) -> list[DialogueVoiceEntry]:
+    if len(entries) <= 1:
+        return list(entries)
+    ordered = True
+    prev_ns = entries[0].source_ns
+    prev_id = entries[0].dialog_node_id
+    for entry in entries[1:]:
+        ns = entry.source_ns
+        nid = entry.dialog_node_id
+        if ns < prev_ns or (ns == prev_ns and nid <= prev_id):
+            ordered = False
+            break
+        prev_ns, prev_id = ns, nid
+    if ordered:
+        return list(entries)
+    dedup: dict[tuple[int, int], DialogueVoiceEntry] = {
+        (entry.source_ns, entry.dialog_node_id): entry for entry in entries
     }
+    return [dedup[key] for key in sorted(dedup)]
+
+
+def _insert_voice_ref_rows(
+    conn: sqlite3.Connection,
+    rel_entries: Sequence[DialogueVoiceEntry],
+    beta_entries: Sequence[DialogueVoiceEntry] | None,
+) -> None:
+    if not rel_entries and not beta_entries:
+        return
+    rel_list = _sorted_unique_voice_entries(rel_entries)
+    batch_rows = _bulk_batch_rows(7)
+    limit = batch_rows * 7
+
+    if beta_entries is None:
+
+        def _rel_only_chunks() -> Iterator[list[_SqlValue]]:
+            buf: list[_SqlValue] = []
+            extend = buf.extend
+            for entry in rel_list:
+                ns = entry.source_ns
+                nid = entry.dialog_node_id
+                for take_idx, ref in enumerate(entry.refs):
+                    extend((ns, nid, take_idx, ref.source_file, ref.gender, 1, 0))
+                    if len(buf) == limit:
+                        yield buf
+                        buf = []
+                        extend = buf.extend
+            if buf:
+                yield buf
+
+        _insert_flat_chunks(
+            conn, "dialogue_voice_refs", 7, _rel_only_chunks(), batch_rows=batch_rows
+        )
+        return
+
+    beta_list = _sorted_unique_voice_entries(beta_entries)
+
+    def _merged_chunks() -> Iterator[list[_SqlValue]]:
+        buf: list[_SqlValue] = []
+        extend = buf.extend
+        i = 0
+        j = 0
+        n_rel = len(rel_list)
+        n_beta = len(beta_list)
+        while i < n_rel or j < n_beta:
+            if j == n_beta:
+                take_rel = True
+                take_beta = False
+            elif i == n_rel:
+                take_rel = False
+                take_beta = True
+            else:
+                re_entry = rel_list[i]
+                be_entry = beta_list[j]
+                r_key = (re_entry.source_ns, re_entry.dialog_node_id)
+                b_key = (be_entry.source_ns, be_entry.dialog_node_id)
+                if r_key < b_key:
+                    take_rel = True
+                    take_beta = False
+                elif b_key < r_key:
+                    take_rel = False
+                    take_beta = True
+                else:
+                    take_rel = True
+                    take_beta = True
+
+            if take_rel and not take_beta:
+                entry = rel_list[i]
+                i += 1
+                ns = entry.source_ns
+                nid = entry.dialog_node_id
+                for take_idx, ref in enumerate(entry.refs):
+                    extend((ns, nid, take_idx, ref.source_file, ref.gender, 1, 1))
+                    if len(buf) == limit:
+                        yield buf
+                        buf = []
+                        extend = buf.extend
+            elif take_beta and not take_rel:
+                entry = beta_list[j]
+                j += 1
+                ns = entry.source_ns
+                nid = entry.dialog_node_id
+                for take_idx, ref in enumerate(entry.refs):
+                    extend((ns, nid, take_idx, ref.source_file, ref.gender, 0, 1))
+                    if len(buf) == limit:
+                        yield buf
+                        buf = []
+                        extend = buf.extend
+            else:
+                rel_entry = rel_list[i]
+                beta_entry = beta_list[j]
+                i += 1
+                j += 1
+                ns = rel_entry.source_ns
+                nid = rel_entry.dialog_node_id
+                rel_refs = rel_entry.refs
+                beta_refs = beta_entry.refs
+                if rel_refs == beta_refs:
+                    for take_idx, ref in enumerate(rel_refs):
+                        extend((ns, nid, take_idx, ref.source_file, ref.gender, 1, 1))
+                        if len(buf) == limit:
+                            yield buf
+                            buf = []
+                            extend = buf.extend
+                else:
+                    rel_set = set(rel_refs)
+                    beta_set = set(beta_refs)
+                    ordered_refs = dict.fromkeys((*beta_refs, *rel_refs))
+                    for take_idx, ref in enumerate(ordered_refs):
+                        extend(
+                            (
+                                ns,
+                                nid,
+                                take_idx,
+                                ref.source_file,
+                                ref.gender,
+                                int(ref in rel_set),
+                                int(ref in beta_set),
+                            )
+                        )
+                        if len(buf) == limit:
+                            yield buf
+                            buf = []
+                            extend = buf.extend
+        if buf:
+            yield buf
+
+    _insert_flat_chunks(conn, "dialogue_voice_refs", 7, _merged_chunks(), batch_rows=batch_rows)
 
 
 def _dedup_conversations_and_lines(
     by_channel: Mapping[Channel, DialogueBuildResult],
     speaker_maps: Mapping[Channel, Mapping[int, int]],
 ) -> tuple[
-    list[tuple[int, _ConvHeader, int, int]],
-    list[tuple[int, int, _LinePayload, int, int]],
+    list[tuple[int, _ConvHeader, int]],
+    bytearray,
+    list[tuple[int, int, _LinePayload, int]],
+    bytearray,
     dict[Channel, list[DialogueChangelogLineRecord]],
 ]:
-    unified_convs: list[tuple[int, _ConvHeader, int, int]] = []
-    unified_lines: list[tuple[int, int, _LinePayload, int, int]] = []
+    unified_convs: list[tuple[int, _ConvHeader, int]] = []
+    conv_in_beta = bytearray()
+    unified_lines: list[tuple[int, int, _LinePayload, int]] = []
+    line_in_beta = bytearray()
     rel_conv_index: dict[str, tuple[int, _ConvHeader, int, int]] = {}
     remapped_changelog_lines: dict[Channel, list[DialogueChangelogLineRecord]] = {}
 
     if (rel_result := by_channel.get("REL")) is not None:
         rel_speaker_map = speaker_maps["REL"]
         rel_cl_by_line = {entry.line_id: entry for entry in rel_result.changelog_lines}
+        has_rel_cl = bool(rel_cl_by_line)
         rel_cl_remapped: list[DialogueChangelogLineRecord] = []
         rel_lines_by_conv: dict[int, list[DialogueLineRecord]] = defaultdict(list)
         for line in rel_result.dialogue_lines:
             rel_lines_by_conv[line.conversation_id].append(line)
+        append_conv = unified_convs.append
+        append_conv_beta = conv_in_beta.append
+        append_line = unified_lines.append
+        append_line_beta = line_in_beta.append
         for conv in rel_result.conversations:
             conv_idx = len(unified_convs)
             conv_id = conv_idx + 1
@@ -788,12 +1106,14 @@ def _dedup_conversations_and_lines(
                 int(conv.has_dialog_chains),
                 conv.conds_json,
             )
-            unified_convs.append((conv_id, header, 1, 0))
+            append_conv((conv_id, header, 1))
+            append_conv_beta(0)
             line_start = len(unified_lines)
             for line in rel_lines_by_conv.get(conv.conversation_id, ()):
                 line_id = len(unified_lines) + 1
-                unified_lines.append((line_id, conv_id, _line_payload(line, rel_speaker_map), 1, 0))
-                if (cl_entry := rel_cl_by_line.get(line.line_id)) is not None:
+                append_line((line_id, conv_id, _line_payload(line, rel_speaker_map), 1))
+                append_line_beta(0)
+                if has_rel_cl and (cl_entry := rel_cl_by_line.get(line.line_id)) is not None:
                     rel_cl_remapped.append(msgspec.structs.replace(cl_entry, line_id=line_id))
             line_end = len(unified_lines)
             rel_conv_index[conv.conv_key] = (conv_idx, header, line_start, line_end)
@@ -803,10 +1123,16 @@ def _dedup_conversations_and_lines(
     if (beta_result := by_channel.get("BETA")) is not None:
         beta_speaker_map = speaker_maps["BETA"]
         beta_cl_by_line = {entry.line_id: entry for entry in beta_result.changelog_lines}
+        has_beta_cl = bool(beta_cl_by_line)
         beta_cl_remapped: list[DialogueChangelogLineRecord] = []
         beta_lines_by_conv: dict[int, list[DialogueLineRecord]] = defaultdict(list)
         for line in beta_result.dialogue_lines:
             beta_lines_by_conv[line.conversation_id].append(line)
+        append_conv = unified_convs.append
+        append_conv_beta = conv_in_beta.append
+        append_line = unified_lines.append
+        append_line_beta = line_in_beta.append
+        rel_index_get = rel_conv_index.get
         for conv in beta_result.conversations:
             header = (
                 conv.conv_key,
@@ -825,7 +1151,7 @@ def _dedup_conversations_and_lines(
             )
             local_lines = beta_lines_by_conv.get(conv.conversation_id, ())
             payloads = [_line_payload(line, beta_speaker_map) for line in local_lines]
-            rel_match = rel_conv_index.get(conv.conv_key)
+            rel_match = rel_index_get(conv.conv_key)
             if (
                 rel_match is not None
                 and rel_match[1] == header
@@ -835,29 +1161,107 @@ def _dedup_conversations_and_lines(
                     for idx, payload in enumerate(payloads)
                 )
             ):
-                rel_conv_idx, _, line_start, _ = rel_match
-                rel_conv_id, rel_header, rel_in_rel, _ = unified_convs[rel_conv_idx]
-                unified_convs[rel_conv_idx] = (rel_conv_id, rel_header, rel_in_rel, 1)
-                for idx, line in enumerate(local_lines):
-                    u_idx = line_start + idx
-                    u_line_id, u_conv_id, u_payload, u_in_rel, _ = unified_lines[u_idx]
-                    unified_lines[u_idx] = (u_line_id, u_conv_id, u_payload, u_in_rel, 1)
-                    if (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
-                        beta_cl_remapped.append(
-                            msgspec.structs.replace(cl_entry, line_id=u_line_id)
-                        )
+                rel_conv_idx, _, line_start, line_end = rel_match
+                conv_in_beta[rel_conv_idx] = 1
+                if line_end > line_start:
+                    line_in_beta[line_start:line_end] = b"\x01" * (line_end - line_start)
+                if has_beta_cl:
+                    for idx, line in enumerate(local_lines):
+                        if (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
+                            beta_cl_remapped.append(
+                                msgspec.structs.replace(
+                                    cl_entry, line_id=unified_lines[line_start + idx][0]
+                                )
+                            )
             else:
                 conv_id = len(unified_convs) + 1
-                unified_convs.append((conv_id, header, 0, 1))
+                append_conv((conv_id, header, 0))
+                append_conv_beta(1)
                 for line, payload in zip(local_lines, payloads, strict=True):
                     line_id = len(unified_lines) + 1
-                    unified_lines.append((line_id, conv_id, payload, 0, 1))
-                    if (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
+                    append_line((line_id, conv_id, payload, 0))
+                    append_line_beta(1)
+                    if has_beta_cl and (cl_entry := beta_cl_by_line.get(line.line_id)) is not None:
                         beta_cl_remapped.append(msgspec.structs.replace(cl_entry, line_id=line_id))
         beta_cl_remapped.sort(key=attrgetter("line_id"))
         remapped_changelog_lines["BETA"] = beta_cl_remapped
 
-    return unified_convs, unified_lines, remapped_changelog_lines
+    return unified_convs, conv_in_beta, unified_lines, line_in_beta, remapped_changelog_lines
+
+
+def _insert_conversations(
+    conn: sqlite3.Connection,
+    unified_convs: Sequence[tuple[int, _ConvHeader, int]],
+    conv_in_beta: bytearray,
+) -> None:
+    if not unified_convs:
+        return
+    batch_rows = _bulk_batch_rows(16)
+    limit = batch_rows * 16
+
+    def _chunks() -> Iterator[list[_SqlValue]]:
+        buf: list[_SqlValue] = []
+        extend = buf.extend
+        for (conv_id, header, in_rel), in_beta in zip(unified_convs, conv_in_beta, strict=True):
+            extend((conv_id, *header[:8], in_rel, in_beta, *header[8:]))
+            if len(buf) == limit:
+                yield buf
+                buf = []
+                extend = buf.extend
+        if buf:
+            yield buf
+
+    _insert_flat_chunks(conn, "conversations", 16, _chunks(), batch_rows=batch_rows)
+
+
+def _insert_dialogue_lines(
+    conn: sqlite3.Connection,
+    unified_lines: Sequence[tuple[int, int, _LinePayload, int]],
+    line_in_beta: bytearray,
+    role_type_ids: Mapping[str, int],
+) -> None:
+    if not unified_lines:
+        return
+    batch_rows = _bulk_batch_rows(17)
+    limit = batch_rows * 17
+    role_get = role_type_ids.__getitem__
+
+    def _chunks() -> Iterator[list[_SqlValue]]:
+        buf: list[_SqlValue] = []
+        extend = buf.extend
+        for (line_id, conv_id, payload, in_rel), in_beta in zip(
+            unified_lines, line_in_beta, strict=True
+        ):
+            role_type = payload[9]
+            extend(
+                (
+                    line_id,
+                    conv_id,
+                    payload[0],
+                    payload[1],
+                    payload[2],
+                    payload[3],
+                    payload[4],
+                    payload[5],
+                    payload[6],
+                    payload[7],
+                    payload[8],
+                    role_get(role_type) if role_type is not None else None,
+                    payload[10],
+                    payload[11],
+                    payload[12],
+                    in_rel,
+                    in_beta,
+                )
+            )
+            if len(buf) == limit:
+                yield buf
+                buf = []
+                extend = buf.extend
+        if buf:
+            yield buf
+
+    _insert_flat_chunks(conn, "dialogue_lines", 17, _chunks(), batch_rows=batch_rows)
 
 
 def write_dialogue_tables(
@@ -868,12 +1272,12 @@ def write_dialogue_tables(
     if not by_channel:
         return
     speaker_rows, speaker_maps = _merge_speakers(by_channel)
-    unified_convs, unified_lines, remapped_changelog_lines = _dedup_conversations_and_lines(
-        by_channel, speaker_maps
+    unified_convs, conv_in_beta, unified_lines, line_in_beta, remapped_changelog_lines = (
+        _dedup_conversations_and_lines(by_channel, speaker_maps)
     )
 
     role_type_counts: dict[str, int] = {}
-    for _, _, payload, _, _ in unified_lines:
+    for _, _, payload, _ in unified_lines:
         if (role_type := payload[9]) is not None:
             role_type_counts[role_type] = role_type_counts.get(role_type, 0) + 1
     ordered_role_types = sorted(role_type_counts.items(), key=lambda item: (-item[1], item[0]))
@@ -881,13 +1285,8 @@ def write_dialogue_tables(
 
     ordered_channels: tuple[Channel, ...] = tuple(ch for ch in ("BETA", "REL") if ch in by_channel)
 
-    rel_voices = (
-        _voice_entries_to_index(by_channel["REL"].voice_entries) if "REL" in by_channel else {}
-    )
-    beta_voices = (
-        _voice_entries_to_index(by_channel["BETA"].voice_entries) if "BETA" in by_channel else None
-    )
-    voice_rows = overlay_beta_voices(rel_voices, beta_voices) if (rel_voices or beta_voices) else []
+    rel_voice_entries = by_channel["REL"].voice_entries if "REL" in by_channel else ()
+    beta_voice_entries = by_channel["BETA"].voice_entries if "BETA" in by_channel else None
 
     redacted_talk_rows: list[_SqlRow] = []
     redacted_line_rows: list[_SqlRow] = []
@@ -921,11 +1320,13 @@ def write_dialogue_tables(
             res.redacted_lines,
             key=lambda item: (talk_id_map[item.redacted_talk_id], item.seq_idx),
         ):
-            next_json = (
-                "+"
-                if line.next_dialog_ids_json == f"[{line.dialog_node_id + 1}]"
-                else line.next_dialog_ids_json
-            )
+            next_json = line.next_dialog_ids_json
+            if (
+                len(next_json) > 2
+                and "," not in next_json
+                and next_json == f"[{line.dialog_node_id + 1}]"
+            ):
+                next_json = "+"
             redacted_line_rows.append(
                 (
                     talk_id_map[line.redacted_talk_id],
@@ -1094,47 +1495,13 @@ def write_dialogue_tables(
                 )
             ),
         )
-        _insert_rows(
-            conn,
-            "conversations",
-            (
-                (conv_id, *header[:8], in_rel, in_beta, *header[8:])
-                for conv_id, header, in_rel, in_beta in unified_convs
-            ),
-            bulk=True,
-        )
+        _insert_conversations(conn, unified_convs, conv_in_beta)
         _insert_rows(
             conn,
             "talk_role_types",
             ((idx, name) for idx, (name, _) in enumerate(ordered_role_types)),
         )
-        _insert_rows(
-            conn,
-            "dialogue_lines",
-            (
-                (
-                    line_id,
-                    conv_id,
-                    payload[0],
-                    payload[1],
-                    payload[2],
-                    payload[3],
-                    payload[4],
-                    payload[5],
-                    payload[6],
-                    payload[7],
-                    payload[8],
-                    role_type_ids[payload[9]] if payload[9] is not None else None,
-                    payload[10],
-                    payload[11],
-                    payload[12],
-                    in_rel,
-                    in_beta,
-                )
-                for line_id, conv_id, payload, in_rel, in_beta in unified_lines
-            ),
-            bulk=True,
-        )
+        _insert_dialogue_lines(conn, unified_lines, line_in_beta, role_type_ids)
         _insert_rows(
             conn,
             "dialogue_changelog_lines",
@@ -1249,24 +1616,7 @@ def write_dialogue_tables(
                 )
             ),
         )
-        if voice_rows:
-            _insert_rows(
-                conn,
-                "dialogue_voice_refs",
-                (
-                    (
-                        row.source_ns,
-                        row.dialog_node_id,
-                        row.take_idx,
-                        row.source_file,
-                        row.gender,
-                        int(row.in_rel),
-                        int(row.in_beta),
-                    )
-                    for row in voice_rows
-                ),
-                bulk=True,
-            )
+        _insert_voice_ref_rows(conn, rel_voice_entries, beta_voice_entries)
         _insert_rows(
             conn,
             "redacted_collection_voice_cues",
@@ -1424,14 +1774,24 @@ def finalize_sqlite(
         if fk_violations := conn.execute("PRAGMA foreign_key_check").fetchall():
             raise ValueError(f"SQLite foreign key integrity check failed: {fk_violations[:5]}")
 
-        _set_pragmas(
-            conn,
-            "journal_mode = OFF",
-            "temp_store = FILE",
-            f"cache_size = {_SQLITE_INDEX_CACHE_KB}",
-            "mmap_size = 0",
-        )
-        conn.execute("PRAGMA shrink_memory")
+        mem_bytes = detect_memory_bytes()
+        if mem_bytes is not None and mem_bytes >= _SQLITE_VACUUM_MEM_THRESHOLD_BYTES:
+            _set_pragmas(
+                conn,
+                "journal_mode = OFF",
+                "temp_store = MEMORY",
+                f"cache_size = {_SQLITE_VACUUM_MEM_CACHE_KB}",
+                "mmap_size = 0",
+            )
+        else:
+            _set_pragmas(
+                conn,
+                "journal_mode = OFF",
+                "temp_store = FILE",
+                f"cache_size = {_SQLITE_INDEX_CACHE_KB}",
+                "mmap_size = 0",
+            )
+            conn.execute("PRAGMA shrink_memory")
         conn.execute("VACUUM")
         conn.execute(f"PRAGMA mmap_size = {_SQLITE_MMAP_BYTES}")
         conn.execute("ANALYZE")
