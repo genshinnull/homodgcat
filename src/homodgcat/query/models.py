@@ -58,6 +58,63 @@ class _Strict(Struct, frozen=True, kw_only=True, forbid_unknown_fields=True):
     pass
 
 
+class _DR(Struct, frozen=True, kw_only=True):
+    channel: Channel = "REL"
+    locale: Locale
+
+
+class _BR(_DR, frozen=True, kw_only=True):
+    secondary_locale: Locale | None = None
+
+
+class _CV(_BR, frozen=True, kw_only=True):
+    collection_id: str
+
+
+class _ChapterBase(Struct, frozen=True, kw_only=True):
+    chapter_id: int
+    quest_family: QuestFamily
+    chapter_style: str | None = None
+    group_id: int | None = None
+    image_title: str = ""
+    num: str = ""
+    title: str = ""
+    quest_count: int = 0
+
+
+class _QuestBase(Struct, frozen=True, kw_only=True):
+    quest_id: int
+    collection_id: str
+    seq_idx: int = 0
+    quest_family: QuestFamily
+    title: str = ""
+    desc: str = ""
+
+
+class _ChangelogCollBase(Struct, frozen=True, kw_only=True):
+    collection_id: str
+    kind: CollectionKind
+    is_bounded: bool
+    quest_family: QuestFamily | None = None
+    title: str = ""
+    chapter_id: int | None = None
+    chapter_num: str | None = None
+    chapter_title: str | None = None
+    is_new_collection: bool = False
+
+
+class _ExcelFileBase(Struct, frozen=True, kw_only=True):
+    filename: str
+    channel: Channel
+    locale: Locale
+    secondary_locale: Locale | None = None
+
+
+class _ExcelViewBase(_ExcelFileBase, frozen=True, kw_only=True):
+    first_seen: str | None = None
+    total_lines: int
+
+
 class ExactTerm(_Strict, frozen=True, kw_only=True, gc=False, tag="term", tag_field="op"):
     text: str
 
@@ -214,18 +271,16 @@ class QueryLimits(_Strict, frozen=True, kw_only=True):
     max_autocomplete_limit: int | None = 20
 
     def __post_init__(self) -> None:
-        for field_name in self.__struct_fields__:
-            value = getattr(self, field_name)
-            if value is not None and value < 0:
-                raise ValueError(f"{field_name} must be non-negative")
+        for name in self.__struct_fields__:
+            if (value := getattr(self, name)) is not None and value < 0:
+                raise ValueError(f"{name} must be non-negative")
 
     @classmethod
     def unbounded(cls, *, excel_full_threshold: int = 5_000) -> QueryLimits:
-        data: dict[str, int | None] = {
-            field_name: excel_full_threshold if field_name == "excel_full_threshold" else None
-            for field_name in cls.__struct_fields__
-        }
-        return msgspec.convert(data, cls)
+        k = "excel_full_threshold"
+        return msgspec.convert(
+            {f: excel_full_threshold if f == k else None for f in cls.__struct_fields__}, cls
+        )
 
 
 class SearchRequest(TextFilterBase, frozen=True, kw_only=True):
@@ -297,9 +352,7 @@ class ResolvedSpeakerVariant(Struct, frozen=True, kw_only=True, gc=False):
     line_count: int
 
 
-class SpeakerLineCount(Struct, frozen=True, kw_only=True, gc=False):
-    name: str
-    line_count: int
+class SpeakerLineCount(ResolvedSpeakerVariant, frozen=True, kw_only=True, gc=False):
     is_metadata_fallback: bool = False
 
 
@@ -312,9 +365,7 @@ class SpeakerSummary(Struct, frozen=True, kw_only=True):
     title_line_count: int = 0
 
 
-class CollectionSpeakerBreakdown(Struct, frozen=True, kw_only=True):
-    name: str
-    line_count: int
+class CollectionSpeakerBreakdown(ResolvedSpeakerVariant, frozen=True, kw_only=True):
     voiced_line_count: int = 0
     is_metadata_fallback: bool = False
     override_variants: list[ResolvedSpeakerVariant] = field(default_factory=list)
@@ -458,10 +509,7 @@ class ConversationContextSecondary(Struct, frozen=True, kw_only=True, gc=False):
     activity_title: str | None = None
 
 
-class ConversationResponse(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
-    secondary_locale: Locale | None = None
+class ConversationResponse(_BR, frozen=True, kw_only=True):
     conversation: ConversationView
     collection_kind: CollectionKind
     source_id: int | None = None
@@ -515,29 +563,13 @@ class ChapterSiblingRef(Struct, frozen=True, kw_only=True):
     redacted_voiced_line_count: int = 0
 
 
-class ChapterRef(Struct, frozen=True, kw_only=True):
-    chapter_id: int
-    quest_family: QuestFamily
-    chapter_style: str | None = None
-    group_id: int | None = None
-    image_title: str = ""
-    num: str = ""
-    title: str = ""
-    quest_count: int = 0
+class ChapterRef(_ChapterBase, frozen=True, kw_only=True):
     seq_idx: int = 0
     prev_quest_id: int | None = None
     next_quest_id: int | None = None
 
 
-class ChapterSummary(Struct, frozen=True, kw_only=True):
-    chapter_id: int
-    quest_family: QuestFamily
-    chapter_style: str | None = None
-    group_id: int | None = None
-    image_title: str = ""
-    num: str = ""
-    title: str = ""
-    quest_count: int = 0
+class ChapterSummary(_ChapterBase, frozen=True, kw_only=True):
     conversation_count: int = 0
     line_count: int = 0
     redacted_line_count: int = 0
@@ -547,13 +579,7 @@ class ChapterSummary(Struct, frozen=True, kw_only=True):
     changelog_status: DialogueChangelogStatus | None = None
 
 
-class ChapterQuestSummary(Struct, frozen=True, kw_only=True):
-    quest_id: int
-    collection_id: str
-    seq_idx: int = 0
-    quest_family: QuestFamily
-    title: str = ""
-    desc: str = ""
+class ChapterQuestSummary(_QuestBase, frozen=True, kw_only=True):
     quest_tag: str | None = None
     series: int | None = None
     series_quest_count: int = 0
@@ -574,9 +600,7 @@ class ActivitySummary(Struct, frozen=True, kw_only=True):
     changelog_status: DialogueChangelogStatus | None = None
 
 
-class ChapterResponse(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
+class ChapterResponse(_DR, frozen=True, kw_only=True):
     chapter: ChapterSummary
     quests: list[ChapterQuestSummary] = field(default_factory=list)
     speakers: list[CollectionSpeakerBreakdown] = field(default_factory=list)
@@ -603,13 +627,7 @@ class QuestSeriesSummary(Struct, frozen=True, kw_only=True):
     changelog_status: DialogueChangelogStatus | None = None
 
 
-class QuestSeriesQuest(Struct, frozen=True, kw_only=True):
-    quest_id: int
-    collection_id: str
-    seq_idx: int = 0
-    quest_family: QuestFamily
-    title: str = ""
-    desc: str = ""
+class QuestSeriesQuest(_QuestBase, frozen=True, kw_only=True):
     chapter_id: int | None = None
     chapter_num: str | None = None
     chapter_title: str | None = None
@@ -624,9 +642,7 @@ class QuestSeriesQuest(Struct, frozen=True, kw_only=True):
     redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
 
 
-class QuestSeriesResponse(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
+class QuestSeriesResponse(_DR, frozen=True, kw_only=True):
     series: QuestSeriesSummary
     quests: list[QuestSeriesQuest] = field(default_factory=list)
     speakers: list[CollectionSpeakerBreakdown] = field(default_factory=list)
@@ -655,9 +671,7 @@ class CollectionSummary(Struct, frozen=True, kw_only=True):
     changelog_status: DialogueChangelogStatus | None = None
 
 
-class CollectionDetail(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
+class CollectionDetail(_DR, frozen=True, kw_only=True):
     collection: CollectionSummary
     is_bounded: bool
     series: int | None = None
@@ -711,9 +725,7 @@ class CollectionListPage(Struct, frozen=True, kw_only=True):
     change_counts: DialogueChangeFilterCounts | None = None
 
 
-class QuestListPage(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
+class QuestListPage(_DR, frozen=True, kw_only=True):
     total: int
     limit: int | None
     offset: int
@@ -721,13 +733,7 @@ class QuestListPage(Struct, frozen=True, kw_only=True):
     filter_counts: DialogueChangeFilterCounts | None = None
 
 
-class QuestCollectionContent(
-    Struct, frozen=True, kw_only=True, tag="quest", tag_field="content_kind"
-):
-    channel: Channel = "REL"
-    locale: Locale
-    secondary_locale: Locale | None = None
-    collection_id: str
+class QuestCollectionContent(_CV, frozen=True, kw_only=True, tag="quest", tag_field="content_kind"):
     quest_id: int
     subquests: list[SubquestView] = field(default_factory=list)
     unattached_conversations: list[ConversationView] = field(default_factory=list)
@@ -736,13 +742,7 @@ class QuestCollectionContent(
     redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
 
 
-class FlatCollectionContent(
-    Struct, frozen=True, kw_only=True, tag="flat", tag_field="content_kind"
-):
-    channel: Channel = "REL"
-    locale: Locale
-    secondary_locale: Locale | None = None
-    collection_id: str
+class FlatCollectionContent(_CV, frozen=True, kw_only=True, tag="flat", tag_field="content_kind"):
     kind: CollectionKind
     conversations: list[ConversationView] = field(default_factory=list)
     redacted_talks: list[RedactedTalkView] = field(default_factory=list)
@@ -752,11 +752,7 @@ class FlatCollectionContent(
 BoundedCollectionContent = QuestCollectionContent | FlatCollectionContent
 
 
-class PoolPageResponse(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
-    secondary_locale: Locale | None = None
-    collection_id: str
+class PoolPageResponse(_CV, frozen=True, kw_only=True):
     total_conversations: int
     limit: int | None = None
     offset: int = 0
@@ -780,11 +776,7 @@ class PoolWindowResponse(Struct, frozen=True, kw_only=True):
     conversations: list[ConversationView] = field(default_factory=list)
 
 
-class RedactedTalksPageResponse(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
-    secondary_locale: Locale | None = None
-    collection_id: str
+class RedactedTalksPageResponse(_CV, frozen=True, kw_only=True):
     total_talks: int
     limit: int | None = None
     offset: int = 0
@@ -871,30 +863,12 @@ class ChangelogRedactedVoiceCue(Struct, frozen=True, kw_only=True):
     sample_file: str = ""
 
 
-class ChangelogRedactedVoiceCollection(Struct, frozen=True, kw_only=True):
-    collection_id: str
-    kind: CollectionKind
-    is_bounded: bool
-    quest_family: QuestFamily | None = None
-    title: str = ""
-    chapter_id: int | None = None
-    chapter_num: str | None = None
-    chapter_title: str | None = None
-    is_new_collection: bool = False
+class ChangelogRedactedVoiceCollection(_ChangelogCollBase, frozen=True, kw_only=True):
     voiced_line_count: int = 0
     redacted_line_count: int = 0
 
 
-class ChangelogSpeakerCollection(Struct, frozen=True, kw_only=True):
-    collection_id: str
-    kind: CollectionKind
-    is_bounded: bool
-    quest_family: QuestFamily | None = None
-    title: str = ""
-    chapter_id: int | None = None
-    chapter_num: str | None = None
-    chapter_title: str | None = None
-    is_new_collection: bool = False
+class ChangelogSpeakerCollection(_ChangelogCollBase, frozen=True, kw_only=True):
     new_line_count: int = 0
     new_voiced_line_count: int = 0
     modified_line_count: int = 0
@@ -908,9 +882,7 @@ class DialogueChangelogSummaryCounts(Struct, frozen=True, kw_only=True, gc=False
     added_speakers_en: int
 
 
-class DialogueChangelogResponse(Struct, frozen=True, kw_only=True):
-    channel: Channel = "REL"
-    locale: Locale
+class DialogueChangelogResponse(_DR, frozen=True, kw_only=True):
     from_version: str | None
     to_version: str | None
     kind: CollectionKind | None = None
@@ -962,13 +934,7 @@ class ExcelLineAnnotation(Struct, frozen=True, kw_only=True, gc=False):
     secondary_text: str | None = None
 
 
-class ExcelFileResponse(Struct, frozen=True, kw_only=True):
-    filename: str
-    channel: Channel
-    locale: Locale
-    secondary_locale: Locale | None = None
-    first_seen: str | None = None
-    total_lines: int
+class ExcelFileResponse(_ExcelViewBase, frozen=True, kw_only=True):
     start_line: int
     end_line: int
     is_windowed: bool
@@ -1009,13 +975,7 @@ class ExcelRecordView(Struct, frozen=True, kw_only=True):
     raw_json: str = ""
 
 
-class ExcelRecordsResponse(Struct, frozen=True, kw_only=True):
-    filename: str
-    channel: Channel
-    locale: Locale
-    secondary_locale: Locale | None = None
-    first_seen: str | None = None
-    total_lines: int
+class ExcelRecordsResponse(_ExcelViewBase, frozen=True, kw_only=True):
     total_records: int
     hash_count: int = 0
     byte_size: int = 0
@@ -1032,11 +992,7 @@ class ExcelRecordsResponse(Struct, frozen=True, kw_only=True):
     records: list[ExcelRecordView] = field(default_factory=list)
 
 
-class ExcelDiffResponse(Struct, frozen=True, kw_only=True):
-    filename: str
-    channel: Channel
-    locale: Locale
-    secondary_locale: Locale | None = None
+class ExcelDiffResponse(_ExcelFileBase, frozen=True, kw_only=True):
     from_version: str | None
     to_version: str | None
     first_seen: str | None = None

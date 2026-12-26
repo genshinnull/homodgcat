@@ -3,96 +3,88 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import NamedTuple
 
 import msgspec
 import tantivy
 
+from homodgcat.bundle import models as bm
 from homodgcat.bundle.connection import SqliteConnectionPool
-from homodgcat.bundle.models import (
-    CODE_TO_LOCALE,
-    CODE_TO_TEXT_SOURCE,
-    LOCALE_CHS,
-    LOCALE_EN,
-    LOCALE_TO_CODE,
-    REF_KIND_DIALOGUE,
-    REF_KIND_EXCEL,
-    REF_KIND_TO_CODE,
-    TEXT_SOURCE_SUBTITLE,
-    TEXT_SOURCE_TO_CODE,
-    DistinctTextRow,
-)
-from homodgcat.core.diff import compute_diff_blocks, decode_diff_json
-from homodgcat.core.ruby import decode_ruby_annotations
-from homodgcat.core.tokenize import (
-    MAX_EXACT_DEPTH,
-    MAX_EXACT_TERMS,
-    MAX_SEARCH_QUERY_CHARS,
-    normalize_for_search,
-)
-from homodgcat.core.types import (
-    TEXT_SOURCE_RANK,
-    TEXT_SOURCES,
-    ChangeKind,
-    Channel,
-    Locale,
-    SearchSort,
-    TextSource,
-    normalize_excel_name,
-)
+from homodgcat.core import tokenize as tok
+from homodgcat.core import types as ct
+from homodgcat.core.diff import compute_diff_blocks
+from homodgcat.core.ruby import RubyAnnotation, decode_ruby_annotations
+from homodgcat.core.types import ChangeKind, Channel, Locale, SearchSort, TextSource
 from homodgcat.core.version import encode_version
-from homodgcat.query import _sql, _validation
+from homodgcat.query import _sql as sq
 from homodgcat.query import models as m
 from homodgcat.query import tantivy_query as tq
-from homodgcat.query._validation import _ResolvedTextFilter
-from homodgcat.query.dialogue import fetch_dialogue_refs_for_keys, fetch_subtitle_refs_for_keys
+from homodgcat.query._sql import (
+    ResolvedTextFilter,
+    as_int,
+    conv,
+    convert_rows,
+    iter_chunked,
+    opt_int,
+)
+from homodgcat.query.dialogue import fetch_refs_for_keys
 from homodgcat.query.highlight import compute_highlights
 
 _WS_RE = re.compile(
     r"^[ \t\n\r\x0b\x0c\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$"
 )
-_RECORD_COLS = (
+_REC_COLS = (
     "r.doc_id, r.text_key, r.pair_first_seen_code, r.span_id, r.in_latest_rel, r.in_latest_beta"
 )
-_DISTINCT_COLS = (
+_DIST_COLS = (
     "d.doc_id, d.locale, d.text_source, d.text, d.ruby_json, "
-    "d.value_first_seen_code, d.in_latest_rel, d.in_latest_beta, d.has_rel"
+    "d.value_first_seen_code, d.in_latest_rel, d.in_latest_beta"
 )
-_JOIN_CHANGELOG_RECORD = (
+_J_CL = (
     "JOIN text_records r ON r.doc_id = cl.new_doc_id AND r.text_key = cl.text_key "
     "AND r.text_source = cl.text_source AND r.locale = cl.locale"
 )
-_DESC_SORTS = frozenset({"relevance", "newest", "alpha_desc", "length_desc"})
-_BETA_PHASES = (
+_DESC = frozenset({"relevance", "newest", "alpha_desc", "length_desc"})
+_B_PHASES = (
     " AND r.in_latest_beta = 1 AND r.in_latest_rel = 1",
     " AND r.in_latest_beta = 1 AND r.in_latest_rel = 0",
     " AND r.in_latest_beta = 0 AND r.in_latest_rel = 1",
     " AND r.in_latest_beta = 0 AND r.in_latest_rel = 0",
 )
-_REL_PHASES = (" AND r.in_latest_rel = 1", " AND r.in_latest_rel = 0")
-_SOURCE_RANK_SQL = (
+_R_PHASES = (" AND r.in_latest_rel = 1", " AND r.in_latest_rel = 0")
+_SRC_RANK = (
     "CASE r.text_source "
-    + " ".join(
-        f"WHEN {TEXT_SOURCE_TO_CODE[src]} THEN {rank}" for src, rank in TEXT_SOURCE_RANK.items()
-    )
-    + f" ELSE {len(TEXT_SOURCE_RANK)} END ASC"
+    + " ".join(f"WHEN {bm.TEXT_SOURCE_TO_CODE[s]} THEN {r}" for s, r in ct.TEXT_SOURCE_RANK.items())
+    + f" ELSE {len(ct.TEXT_SOURCE_RANK)} END ASC"
 )
 
-type _SortOrder = tuple[str | None, tantivy.Order | None]
-type _DocCandidate = tuple[float, int, int]
+type _Conn = sqlite3.Connection
+type _Row = dict[str, object]
+type _RF = ResolvedTextFilter
+type _Ints = Sequence[int]
+type _Strs = Sequence[str]
+type _SecK = tuple[TextSource, str]
+type _SortOrd = tuple[str | None, tantivy.Order | None]
+type _DocCand = tuple[float, int, int]
+type _SKey = tuple[float | int, int, int, int]
+type _Srch = tantivy.Searcher
+type _Q = tantivy.Query
+type _SRes = tantivy.SearchResult
 
 
-class _TextRecordSqlRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+class _DistRow(NamedTuple):
     doc_id: int
-    text_key: str
-    pair_first_seen_code: int
-    span_id: int
+    locale: Locale
+    text_source: TextSource
+    text: str
+    ruby_json: str
+    value_first_seen_code: int
     in_latest_rel: bool
     in_latest_beta: bool
 
 
-class _ModifiedCandidate(NamedTuple):
+class _ModCand(NamedTuple):
     old_doc_id: int
     new_doc_id: int
     diff_json: str
@@ -101,1378 +93,885 @@ class _ModifiedCandidate(NamedTuple):
     sort_key: int
 
 
-def _presence_sql(channel: Channel, include_history: bool) -> str | None:
-    if not include_history:
-        return f"r.{'in_latest_beta' if channel == 'BETA' else 'in_latest_rel'} = 1"
-    return "r.has_rel = 1" if channel == "REL" else None
+def _pres_sql(ch: Channel, hist: bool) -> str | None:
+    if not hist:
+        return f"r.in_latest_{ch.lower()} = 1"
+    return "r.has_rel = 1" if ch == "REL" else None
 
 
-def _key_order_sql(channel: Channel) -> str:
-    ref_col = "r.ref_kind_beta" if channel == "BETA" else "r.ref_kind_rel"
-    return f"{ref_col} DESC, r.pair_first_seen_code DESC, r.text_key ASC"
+def _kord_sql(ch: Channel) -> str:
+    return f"r.ref_kind_{ch.lower()} DESC, r.pair_first_seen_code DESC, r.text_key ASC"
 
 
-def _sort_key_tuple(
-    sort: SearchSort,
-    score: float,
-    sort_key: int,
-    group_rank: int,
-    doc_id: int,
-    old_doc_id: int,
-) -> tuple[float | int, int, int, int]:
-    primary: float | int = (
-        -score if sort == "relevance" else (-sort_key if sort in _DESC_SORTS else sort_key)
+def _doc_match(a: str) -> str:
+    return (
+        f"((r.locale = {bm.LOCALE_CHS} AND {a}.doc_id_chs = r.doc_id) "
+        f"OR (r.locale = {bm.LOCALE_EN} AND {a}.doc_id_en = r.doc_id))"
     )
-    return (primary, group_rank, doc_id, old_doc_id)
 
 
-def _validate_text_query(query: m.TextQuery | None, locale: Locale) -> None:
-    if query is None:
+def _skey(sort: SearchSort, sc: float, sk: int, grp: int, did: int, oid: int) -> _SKey:
+    return (-sc if sort == "relevance" else (-sk if sort in _DESC else sk), grp, did, oid)
+
+
+def _check_qtext(txt: str, name: str, blank: bool) -> None:
+    if blank:
+        raise ValueError(f"{name}.text cannot be blank")
+    if len(txt) > tok.MAX_SEARCH_QUERY_CHARS:
+        raise ValueError(f"{name}.text cannot exceed {tok.MAX_SEARCH_QUERY_CHARS} characters")
+
+
+def _val_query(q: m.TextQuery | None, loc: Locale) -> None:
+    if q is None:
         return
-    if isinstance(query, m.FuzzyQuery):
-        _validation.validate_query_operator(query.operator)
-        if not query.text.strip():
-            raise ValueError("FuzzyQuery.text cannot be blank")
-        if len(query.text) > MAX_SEARCH_QUERY_CHARS:
-            raise ValueError(f"FuzzyQuery.text cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
+    if isinstance(q, m.FuzzyQuery):
+        sq.check_enum(q.operator, ("and", "or"), "operator")
+        _check_qtext(q.text, "FuzzyQuery", not q.text.strip())
         return
-    if not isinstance(query, m.ExactQuery):
-        raise TypeError(
-            f"query must be FuzzyQuery, ExactQuery, or None, got {type(query).__name__}"
-        )
-    if query.case_sensitive and locale == "CHS":
+    if not isinstance(q, m.ExactQuery):
+        raise TypeError(f"query must be FuzzyQuery, ExactQuery, or None, got {type(q).__name__}")
+    if q.case_sensitive and loc == "CHS":
         raise ValueError("case_sensitive=True is only supported for locale='EN'")
     leaves = 0
 
-    def _walk(node: m.ExactExpr, depth: int) -> None:
+    def _walk(node: m.ExactExpr, d: int) -> None:
         nonlocal leaves
-        if depth > MAX_EXACT_DEPTH:
-            raise ValueError(f"ExactQuery nesting depth cannot exceed {MAX_EXACT_DEPTH}")
+        if d > tok.MAX_EXACT_DEPTH:
+            raise ValueError(f"ExactQuery nesting depth cannot exceed {tok.MAX_EXACT_DEPTH}")
         if isinstance(node, m.ExactTerm):
-            if _WS_RE.fullmatch(node.text) is not None:
-                raise ValueError("ExactTerm.text cannot be blank")
-            if len(node.text) > MAX_SEARCH_QUERY_CHARS:
-                raise ValueError(
-                    f"ExactTerm.text cannot exceed {MAX_SEARCH_QUERY_CHARS} characters"
-                )
+            _check_qtext(node.text, "ExactTerm", _WS_RE.fullmatch(node.text) is not None)
             leaves += 1
-            if leaves > MAX_EXACT_TERMS:
-                raise ValueError(f"ExactQuery cannot exceed {MAX_EXACT_TERMS} terms")
+            if leaves > tok.MAX_EXACT_TERMS:
+                raise ValueError(f"ExactQuery cannot exceed {tok.MAX_EXACT_TERMS} terms")
             return
         if not isinstance(node, (m.ExactAnd, m.ExactOr)):
             raise TypeError(f"Unsupported ExactExpr node: {type(node).__name__}")
         if not node.clauses:
             raise ValueError(f"{type(node).__name__}.clauses cannot be empty")
-        children = node.clauses if isinstance(node, m.ExactOr) else (*node.clauses, *node.exclude)
-        for child in children:
-            _walk(child, depth + 1)
+        for c in node.clauses if isinstance(node, m.ExactOr) else (*node.clauses, *node.exclude):
+            _walk(c, d + 1)
 
-    _walk(query.expr, 1)
+    _walk(q.expr, 1)
 
 
-def _strip_required(value: str | None, name: str) -> str | None:
-    if value is None:
+def _strip_req(v: str | None, name: str) -> str | None:
+    if v is None:
         return None
-    if not (stripped := value.strip()):
+    if not (s := v.strip()):
         raise ValueError(f"{name} cannot be empty")
-    return stripped
+    return s
 
 
-def _validate_filters(
-    request: m.TextFilterBase,
-    *,
+def _dedupe_enums[T: str](vals: Sequence[T], allowed: Collection[str], name: str) -> tuple[T, ...]:
+    return tuple(dict.fromkeys(sq.check_enum(v, allowed, name) for v in vals))
+
+
+def _val_filters(
+    req: m.TextFilterBase,
     has_beta: bool,
-    has_dialogue: Callable[[Channel], bool],
-    locale: Locale | None = None,
-) -> _ResolvedTextFilter:
-    channel = _validation.validate_channel(request.channel, has_beta=has_beta)
-    sec_locale = _validation.validate_secondary_locale(request.secondary_locale, locale)
-    for src in request.text_sources:
-        _validation.validate_text_source(src)
-    _validation.validate_first_seen_kind(request.first_seen_kind)
-    if request.changelog is not None:
-        _validation.validate_changelog_filter(request.changelog)
-    min_code = (
-        encode_version(request.first_seen_min) if request.first_seen_min is not None else None
-    )
-    max_code = (
-        encode_version(request.first_seen_max) if request.first_seen_max is not None else None
-    )
-    if min_code is not None and max_code is not None and min_code > max_code:
+    has_dlg: Callable[[Channel], bool],
+    loc: Locale | None = None,
+) -> _RF:
+    ch = sq.validate_channel(req.channel, has_beta=has_beta)
+    sec = sq.validate_secondary_locale(req.secondary_locale, loc)
+    srcs = _dedupe_enums(req.text_sources, ct.TEXT_SOURCES, "text_source")
+    sq.check_enum(req.first_seen_kind, ("value", "pair"), "first_seen_kind")
+    if req.changelog is not None:
+        sq.check_enum(req.changelog, ("added", "modified", "all"), "changelog")
+        if req.include_history:
+            raise ValueError("Cannot combine changelog with include_history=True")
+    mn = encode_version(req.first_seen_min) if req.first_seen_min is not None else None
+    mx = encode_version(req.first_seen_max) if req.first_seen_max is not None else None
+    if mn is not None and mx is not None and mn > mx:
         raise ValueError("first_seen_min cannot be greater than first_seen_max")
-    if request.changelog is not None and request.include_history:
-        raise ValueError("Cannot combine changelog with include_history=True")
-    ref_kinds = list(dict.fromkeys(_validation.validate_ref_kind(rk) for rk in request.ref_kinds))
-    speaker_name = _strip_required(request.speaker_name, "speaker_name")
-    container_vals = (request.collection_id, request.chapter_id, request.activity_id)
-    has_dialogue_filter = any(
-        val is not None for val in (speaker_name, request.talk_role_id, *container_vals)
-    )
-    if (has_dialogue_filter or "dialogue" in ref_kinds) and not has_dialogue(channel):
-        raise ValueError(f"Dialogue filters are not available on the {channel} channel")
-    excel_filename = (
-        normalize_excel_name(request.excel_filename) if request.excel_filename is not None else None
-    )
-    if request.excel_filename is not None and not excel_filename:
+    rks = _dedupe_enums(req.ref_kinds, ("excel", "dialogue", "none"), "ref_kind")
+    spk = _strip_req(req.speaker_name, "speaker_name")
+    conts = (req.collection_id, req.chapter_id, req.activity_id)
+    dlg_f = any(v is not None for v in (spk, req.talk_role_id, *conts))
+    xfn = ct.normalize_excel_name(req.excel_filename) if req.excel_filename is not None else None
+    if (dlg_f or "dialogue" in rks) and not has_dlg(ch):
+        raise ValueError(f"Dialogue filters are not available on the {ch} channel")
+    if req.excel_filename is not None and not xfn:
         raise ValueError("excel_filename cannot be empty")
-    if excel_filename is not None and has_dialogue_filter:
+    if xfn is not None and dlg_f:
         raise ValueError("Cannot combine excel_filename with dialogue filters")
-    if excel_filename is not None and ref_kinds and set(ref_kinds) != {"excel"}:
+    if xfn is not None and rks and set(rks) != {"excel"}:
         raise ValueError("excel_filename can only be combined with ref_kinds=['excel']")
-    if has_dialogue_filter and ref_kinds and set(ref_kinds) != {"dialogue"}:
+    if dlg_f and rks and set(rks) != {"dialogue"}:
         raise ValueError("Dialogue sub-filters can only be combined with ref_kinds=['dialogue']")
-    if speaker_name is not None and request.talk_role_id is not None:
+    if spk is not None and req.talk_role_id is not None:
         raise ValueError("Cannot specify both speaker_name and talk_role_id")
-    if sum(val is not None for val in container_vals) > 1:
+    if sum(v is not None for v in conts) > 1:
         raise ValueError(
             "Cannot specify more than one of collection_id, chapter_id, and activity_id"
         )
-    return _ResolvedTextFilter(
-        channel=request.channel,
-        include_history=request.include_history,
-        text_sources=list(dict.fromkeys(request.text_sources)),
-        first_seen_kind=request.first_seen_kind,
-        first_seen_min_code=min_code,
-        first_seen_max_code=max_code,
-        ref_kinds=ref_kinds,
-        excel_filename=excel_filename,
-        speaker_name=speaker_name,
-        talk_role_id=_strip_required(request.talk_role_id, "talk_role_id"),
-        collection_id=_strip_required(request.collection_id, "collection_id"),
-        chapter_id=request.chapter_id,
-        activity_id=request.activity_id,
-        secondary_locale=sec_locale,
+    trid, cid = (
+        _strip_req(req.talk_role_id, "talk_role_id"),
+        _strip_req(req.collection_id, "collection_id"),
+    )
+    return ResolvedTextFilter(
+        req.channel,
+        req.include_history,
+        srcs,
+        req.first_seen_kind,
+        mn,
+        mx,
+        rks,
+        xfn,
+        spk,
+        trid,
+        cid,
+        req.chapter_id,
+        req.activity_id,
+        sec,
     )
 
 
-def _needs_overfetch(resolved_filter: _ResolvedTextFilter, *, is_changelog: bool) -> bool:
-    has_speaker = (
-        resolved_filter.speaker_ids is not None or resolved_filter.talk_role_id is not None
+def _needs_overfetch(rf: _RF, is_cl: bool) -> bool:
+    spk = rf.speaker_ids is not None or rf.talk_role_id is not None
+    cont = any(v is not None for v in (rf.collection_id, rf.chapter_id, rf.activity_id))
+    pair = rf.first_seen_kind == "pair" and (
+        rf.first_seen_min_code is not None or rf.first_seen_max_code is not None
     )
-    has_container = any(
-        val is not None
-        for val in (
-            resolved_filter.collection_id,
-            resolved_filter.chapter_id,
-            resolved_filter.activity_id,
-        )
-    )
-    has_pair = resolved_filter.first_seen_kind == "pair" and (
-        resolved_filter.first_seen_min_code is not None
-        or resolved_filter.first_seen_max_code is not None
-    )
-    has_extra = (
-        has_speaker
-        or has_container
-        or resolved_filter.excel_filename is not None
-        or bool(resolved_filter.ref_kinds)
-    )
-    return (
-        (has_pair or has_extra)
-        if is_changelog
-        else ((has_speaker and has_container) or (has_pair and has_extra))
-    )
+    extra = spk or cont or rf.excel_filename is not None or bool(rf.ref_kinds)
+    return (pair or extra) if is_cl else ((spk and cont) or (pair and extra))
 
 
-def _changelog_where(
-    channel: Channel,
-    change_kind: ChangeKind | None,
-    old_doc_id: int | None,
-    *,
-    locale: Locale | None = None,
+def _cl_where(
+    ch: Channel, kind: ChangeKind | None, oid: int | None, loc: Locale | None = None
 ) -> tuple[list[str], list[int | str]]:
-    conds = ["cl.channel = ?", "cl.locale = ?" if locale is not None else "cl.locale = r.locale"]
-    params: list[int | str] = [channel, *(() if locale is None else (LOCALE_TO_CODE[locale],))]
-    conds.append("cl.change_kind = ?" if change_kind else "cl.change_kind IN ('added', 'modified')")
-    if change_kind is not None:
-        params.append(change_kind)
-    if old_doc_id is not None:
-        conds.append("cl.old_doc_id = ?")
-        params.append(old_doc_id)
-    return conds, params
+    cs = ["cl.channel = ?", "cl.locale = ?" if loc else "cl.locale = r.locale"]
+    ps: list[int | str] = [ch] if loc is None else [ch, bm.LOCALE_TO_CODE[loc]]
+    cs.append("cl.change_kind = ?" if kind else "cl.change_kind IN ('added', 'modified')")
+    if kind is not None:
+        ps.append(kind)
+    if oid is not None:
+        cs.append("cl.old_doc_id = ?")
+        ps.append(oid)
+    return cs, ps
 
 
-def _record_filter_sql(
-    resolved_filter: _ResolvedTextFilter, *, include_changelog: bool = True
-) -> tuple[str, list[int | str]]:
-    clauses, params = list[str](), list[int | str]()
-    if (
-        presence := _presence_sql(resolved_filter.channel, resolved_filter.include_history)
-    ) is not None:
-        clauses.append(presence)
-    if resolved_filter.first_seen_kind == "pair":
-        for operator, code in (
-            (">=", resolved_filter.first_seen_min_code),
-            ("<=", resolved_filter.first_seen_max_code),
-        ):
-            if code is not None:
-                clauses.append(f"r.pair_first_seen_code {operator} ?")
-                params.append(code)
-    ref_col = "r.ref_kind_beta" if resolved_filter.channel == "BETA" else "r.ref_kind_rel"
-    if resolved_filter.ref_kinds:
-        codes = [REF_KIND_TO_CODE[ref_kind] for ref_kind in resolved_filter.ref_kinds]
-        placeholders = ",".join("?" for _ in codes)
-        clauses.append(f"{ref_col} = ?" if len(codes) == 1 else f"{ref_col} IN ({placeholders})")
-        params.extend(codes)
-    if resolved_filter.excel_filename is not None:
-        excel_ref_cond = "er.in_beta = 1" if resolved_filter.channel == "BETA" else "er.in_rel = 1"
-        clauses.append(
-            f"{ref_col} = {REF_KIND_EXCEL} AND EXISTS ("
-            "SELECT 1 FROM text_excel_refs er JOIN excel_files ef ON ef.file_id = er.file_id "
-            f"WHERE er.text_key = r.text_key AND ef.filename = ? AND {excel_ref_cond})"
+def _rec_filter_sql(rf: _RF, include_cl: bool = True) -> tuple[str, list[int | str]]:
+    cls, ps = list[str](), list[int | str]()
+    if (pres := _pres_sql(rf.channel, rf.include_history)) is not None:
+        cls.append(pres)
+    if rf.first_seen_kind == "pair":
+        for op, c in ((">=", rf.first_seen_min_code), ("<=", rf.first_seen_max_code)):
+            if c is not None:
+                cls.append(f"r.pair_first_seen_code {op} ?")
+                ps.append(c)
+    cs = rf.channel.lower()
+    rcol = f"r.ref_kind_{cs}"
+    if rf.ref_kinds:
+        cds = [bm.REF_KIND_TO_CODE[rk] for rk in rf.ref_kinds]
+        cls.append(sq.sql_in(rcol, len(cds)))
+        ps.extend(cds)
+    if rf.excel_filename is not None:
+        cls.append(
+            f"{rcol} = {bm.REF_KIND_EXCEL} AND EXISTS (SELECT 1 FROM text_excel_refs er "
+            f"JOIN excel_files ef ON ef.file_id = er.file_id WHERE er.text_key = r.text_key "
+            f"AND ef.filename = ? AND er.in_{cs} = 1)"
         )
-        params.append(resolved_filter.excel_filename)
-    line_clauses, line_params = _sql.dialogue_line_filter_sql(
-        resolved_filter, resolved_filter.channel
-    )
-    if line_clauses:
-        line_exists = (
-            f"({ref_col} = {REF_KIND_DIALOGUE} AND EXISTS ("
-            "SELECT 1 FROM dialogue_lines dl WHERE dl.text_key = r.text_key AND ("
-            f"(r.locale = {LOCALE_CHS} AND dl.doc_id_chs = r.doc_id) "
-            f"OR (r.locale = {LOCALE_EN} AND dl.doc_id_en = r.doc_id)) "
-            f"AND {' AND '.join(line_clauses)}))"
+        ps.append(rf.excel_filename)
+    lcl, lp = sq.ref_filter_sql(rf, rf.channel)
+    if lcl:
+        lex = (
+            f"({rcol} = {bm.REF_KIND_DIALOGUE} AND EXISTS (SELECT 1 FROM dialogue_lines dl "
+            f"WHERE dl.text_key = r.text_key AND {_doc_match('dl')} AND {' AND '.join(lcl)}))"
         )
-        can_match_subtitle = (
-            resolved_filter.speaker_ids is None
-            and resolved_filter.talk_role_id is None
-            and not resolved_filter.ref_kinds
-            and (not resolved_filter.text_sources or "Subtitle" in resolved_filter.text_sources)
-        )
-        if can_match_subtitle:
-            sub_clauses, sub_params = _sql.subtitle_ref_filter_sql(
-                resolved_filter, resolved_filter.channel
+        no_spk = rf.speaker_ids is None and rf.talk_role_id is None and not rf.ref_kinds
+        if no_spk and (not rf.text_sources or "Subtitle" in rf.text_sources):
+            scl, sp = sq.ref_filter_sql(rf, rf.channel, is_sub=True)
+            sex = (
+                f"(r.text_source = {bm.TEXT_SOURCE_SUBTITLE} AND EXISTS ("
+                "SELECT 1 FROM quest_subtitles qs JOIN quests q ON q.channel = qs.channel "
+                "AND q.quest_id = qs.quest_id WHERE qs.channel = ? "
+                f"AND qs.subtitle_key = r.text_key AND {_doc_match('qs')} AND {' AND '.join(scl)}))"
             )
-            sub_exists = (
-                f"(r.text_source = {TEXT_SOURCE_SUBTITLE} AND EXISTS ("
-                "SELECT 1 FROM quest_subtitles qs "
-                "JOIN quests q ON q.channel = qs.channel AND q.quest_id = qs.quest_id "
-                "WHERE qs.channel = ? AND qs.subtitle_key = r.text_key AND ("
-                f"(r.locale = {LOCALE_CHS} AND qs.doc_id_chs = r.doc_id) "
-                f"OR (r.locale = {LOCALE_EN} AND qs.doc_id_en = r.doc_id)) "
-                f"AND {' AND '.join(sub_clauses)}))"
-            )
-            clauses.append(f"({line_exists} OR {sub_exists})")
-            params.extend(line_params)
-            params.append(resolved_filter.channel)
-            params.extend(sub_params)
+            cls.append(f"({lex} OR {sex})")
+            ps.extend((*lp, rf.channel, *sp))
         else:
-            clauses.append(line_exists)
-            params.extend(line_params)
-    if include_changelog and resolved_filter.changelog_channel is not None:
-        cl_clauses, cl_params = _changelog_where(
-            resolved_filter.changelog_channel,
-            resolved_filter.changelog_kind,
-            resolved_filter.changelog_old_doc_id,
+            cls.append(lex)
+            ps.extend(lp)
+    if include_cl and rf.changelog_channel is not None:
+        cc, cp = _cl_where(rf.changelog_channel, rf.changelog_kind, rf.changelog_old_doc_id)
+        cc.extend(
+            (
+                "cl.new_doc_id = r.doc_id",
+                "cl.text_key = r.text_key",
+                "cl.text_source = r.text_source",
+            )
         )
-        cl_clauses.append(
-            "cl.new_doc_id = r.doc_id AND cl.text_key = r.text_key "
-            "AND cl.text_source = r.text_source"
-        )
-        clauses.append(
-            f"EXISTS (SELECT 1 FROM changelog_entries cl WHERE {' AND '.join(cl_clauses)})"
-        )
-        params.extend(cl_params)
-    return (" AND " + " AND ".join(clauses)) if clauses else "", params
+        cls.append(f"EXISTS (SELECT 1 FROM changelog_entries cl WHERE {' AND '.join(cc)})")
+        ps.extend(cp)
+    return (" AND " + " AND ".join(cls)) if cls else "", ps
 
 
-def _run_tantivy(
-    searcher: tantivy.Searcher,
-    query: tantivy.Query,
-    limit: int,
-    offset: int,
-    order: _SortOrder = (None, None),
-    *,
-    count: bool = True,
-) -> tantivy.SearchResult:
-    order_field, order_dir = order
-    if order_field is not None and order_dir is not None:
-        return searcher.search(
-            query,
-            limit=limit,
-            count=count,
-            order_by_field=order_field,
-            offset=offset,
-            order=order_dir,
-        )
-    return searcher.search(query, limit=limit, count=count, offset=offset)
+def _rd_titles(
+    conn: _Conn, keys: _Strs, loc: Locale, ch: Channel, hist: bool = False
+) -> dict[str, str]:
+    if not keys:
+        return {}
+    is_b = ch == "BETA"
+    te = "COALESCE(title_beta, title_rel)" if is_b else "title_rel"
+    cond = ("(in_beta = 1 OR in_rel = 1)" if hist else "in_beta = 1") if is_b else "in_rel = 1"
+    sql = (
+        f"SELECT text_key, {te} FROM readable_titles "
+        f"WHERE locale = ? AND text_key IN ({{ph}}) AND {cond}"
+    )
+    lc = (bm.LOCALE_TO_CODE[loc],)
+    return {str(k): str(t) for k, t in iter_chunked(conn, sql, keys, lc) if t is not None}
 
 
-def _extract_hits(
-    searcher: tantivy.Searcher, result: tantivy.SearchResult
-) -> list[tuple[float | int, int]]:
-    if not result.hits:
+def _tv(
+    s: _Srch, q: _Q, lim: int, off: int, ord_: _SortOrd = (None, None), cnt: bool = True
+) -> _SRes:
+    if ord_[0] is not None and ord_[1] is not None:
+        return s.search(q, limit=lim, count=cnt, order_by_field=ord_[0], offset=off, order=ord_[1])
+    return s.search(q, limit=lim, count=cnt, offset=off)
+
+
+def _ext_hits(s: _Srch, res: _SRes) -> list[tuple[float | int, int]]:
+    if not res.hits:
         return []
-    doc_ids = searcher.fast_field_values("doc_id", [addr for _, addr in result.hits])
-    return [
-        (score_or_key, int(doc_id))
-        for (score_or_key, _), doc_id in zip(result.hits, doc_ids, strict=True)
-        if doc_id is not None
-    ]
+    dids = s.fast_field_values("doc_id", [a for _, a in res.hits])
+    return [(sc, int(d)) for (sc, _), d in zip(res.hits, dids, strict=True) if d is not None]
 
 
-def _fetch_all_hits(
-    searcher: tantivy.Searcher,
-    query: tantivy.Query,
-    order: _SortOrder = (None, None),
-    *,
-    init_limit: int = 50_000,
+def _all_hits(
+    s: _Srch, q: _Q, ord_: _SortOrd = (None, None), init: int = 50_000
 ) -> list[tuple[float | int, int]]:
-    result = _run_tantivy(searcher, query, init_limit, 0, order)
-    total = int(getattr(result, "count", None) or 0)
-    if total == 0:
+    res = _tv(s, q, init, 0, ord_)
+    if (tot := int(getattr(res, "count", None) or 0)) == 0:
         return []
-    if total > init_limit:
-        result = _run_tantivy(searcher, query, total, 0, order, count=False)
-    return _extract_hits(searcher, result)
+    return _ext_hits(s, _tv(s, q, tot, 0, ord_, False) if tot > init else res)
 
 
 class TextService:
     def __init__(
         self,
-        *,
         db_conn: SqliteConnectionPool,
         indexes: Mapping[Locale, tantivy.Index],
-        version_labels: Mapping[int, str],
-        version_spans: Mapping[int, tuple[str, str]],
         has_beta: bool,
-        limits: m.QueryLimits = _validation.DEFAULT_QUERY_LIMITS,
+        limits: m.QueryLimits = sq.DEFAULT_QUERY_LIMITS,
     ) -> None:
-        self._db_conn, self._indexes = db_conn, indexes
-        self._version_labels, self._version_spans = version_labels, version_spans
-        self._has_beta, self._limits = has_beta, limits
+        self._db_conn, self._indexes, self._has_beta = db_conn, indexes, has_beta
+        self._limits = limits
+        self._vlabels, self._vspans = db_conn.version_labels, db_conn.version_spans
 
-    def _index_for(self, locale: Locale) -> tantivy.Index:
-        if (index := self._indexes.get(locale)) is None:
+    def _idx(self, loc: Locale) -> tantivy.Index:
+        if (idx := self._indexes.get(loc)) is None:
             raise sqlite3.ProgrammingError("Cannot operate on a closed BundleSearcher")
-        return index
+        return idx
 
-    def _version_label(self, code: int) -> str:
-        return self._version_labels.get(code, str(code))
+    def _val_cl(self, ch: Channel, loc: Locale, sec: Locale | None) -> Locale | None:
+        sq.validate_channel(ch, has_beta=self._has_beta)
+        sq.validate_locale(loc)
+        return sq.validate_secondary_locale(sec, loc)
 
-    def _version_span(self, span_id: int, channel: Channel) -> str:
-        pair = self._version_spans.get(span_id)
-        if pair is None:
-            return ""
-        return pair[0] if channel == "REL" else pair[1]
+    def _vlabel(self, c: int) -> str:
+        return self._vlabels.get(c, str(c))
 
-    def _resolve_speaker_filter(
-        self, resolved_filter: _ResolvedTextFilter, locale: Locale
-    ) -> _ResolvedTextFilter:
-        if resolved_filter.speaker_name is None:
-            return resolved_filter
-        norm = normalize_for_search(resolved_filter.speaker_name).strip()
-        if not norm:
-            return msgspec.structs.replace(resolved_filter, speaker_ids=())
-        loc_suffix = _validation.locale_suffix(locale)
-        flag_col = _sql.channel_flag_col(resolved_filter.channel)
+    def _vspan(self, sid: int, ch: Channel) -> str:
+        return "" if (p := self._vspans.get(sid)) is None else p[0 if ch == "REL" else 1]
+
+    def _resolve_spk(self, rf: _RF, loc: Locale, conn: _Conn | None = None) -> _RF:
+        if rf.speaker_name is None:
+            return rf
+        if not (norm := tok.normalize_for_search(rf.speaker_name).strip()):
+            return msgspec.structs.replace(rf, speaker_ids=())
         sql = (
-            f"SELECT speaker_id FROM speakers WHERE {flag_col} = 1 AND name_{loc_suffix}_norm = ? "
-            "ORDER BY speaker_id ASC"
+            f"SELECT speaker_id FROM speakers WHERE in_{rf.channel.lower()} = 1 "
+            f"AND name_{loc.lower()}_norm = ? ORDER BY speaker_id ASC"
         )
-        with self._db_conn.acquire() as conn:
-            speaker_ids = tuple(_validation.as_int(row[0]) for row in conn.execute(sql, (norm,)))
-        return msgspec.structs.replace(resolved_filter, speaker_ids=speaker_ids)
+        if conn is not None:
+            sids = tuple(as_int(r[0]) for r in conn.execute(sql, (norm,)))
+        else:
+            with self._db_conn.acquire() as c:
+                sids = tuple(as_int(r[0]) for r in c.execute(sql, (norm,)))
+        return msgspec.structs.replace(rf, speaker_ids=sids)
 
-    def _distinct_map(
-        self, conn: sqlite3.Connection, doc_ids: Sequence[int]
-    ) -> dict[int, DistinctTextRow]:
-        if not doc_ids:
+    def _dmap(self, conn: _Conn, dids: _Ints) -> dict[int, _DistRow]:
+        if not dids:
             return {}
-        sql = f"SELECT {_DISTINCT_COLS} FROM distinct_texts d WHERE d.doc_id IN ({{ph}})"
-        return {
-            _validation.as_int(doc_id): DistinctTextRow(
-                doc_id=_validation.as_int(doc_id),
-                locale=CODE_TO_LOCALE[_validation.as_int(locale_code)],
-                text_source=CODE_TO_TEXT_SOURCE[_validation.as_int(source_code)],
-                text=str(text),
-                ruby_json=str(ruby_json),
-                value_first_seen_code=_validation.as_int(first_seen),
-                in_latest_rel=bool(in_rel),
-                in_latest_beta=bool(in_beta),
-                has_rel=bool(has_rel),
-            )
-            for (
-                doc_id,
-                locale_code,
-                source_code,
-                text,
-                ruby_json,
-                first_seen,
-                in_rel,
-                in_beta,
-                has_rel,
-            ) in _sql.iter_chunked(conn, sql, doc_ids)
-        }
+        sql = f"SELECT {_DIST_COLS} FROM distinct_texts d WHERE d.doc_id IN ({{ph}})"
+        out: dict[int, _DistRow] = {}
+        for d, lo, ts, t, rj, fs, rel, beta in iter_chunked(conn, sql, dids):
+            di = as_int(d)
+            l_, s_ = bm.CODE_TO_LOCALE[as_int(lo)], bm.CODE_TO_TEXT_SOURCE[as_int(ts)]
+            out[di] = _DistRow(di, l_, s_, str(t), str(rj), as_int(fs), bool(rel), bool(beta))
+        return out
 
     def _count_docs(
-        self,
-        doc_ids: Sequence[int],
-        resolved_filter: _ResolvedTextFilter,
-        *,
-        locale: Locale | None = None,
+        self, dids: _Ints, rf: _RF, loc: Locale | None = None, conn: _Conn | None = None
     ) -> dict[int, int]:
-        if not doc_ids:
+        if not dids:
             return {}
-        unique_ids = sorted(set(doc_ids))
-        with self._db_conn.acquire() as conn:
-            if (
-                resolved_filter.changelog_channel is not None
-                and locale is not None
-                and len(unique_ids) > _sql.IN_CHUNK_SIZE
-            ):
-                rec_where, rec_params = _record_filter_sql(resolved_filter, include_changelog=False)
-                cl_clauses, cl_params = _changelog_where(
-                    resolved_filter.changelog_channel,
-                    resolved_filter.changelog_kind,
-                    resolved_filter.changelog_old_doc_id,
-                    locale=locale,
+        uids = sorted(set(dids))
+
+        def _run(c: _Conn) -> dict[int, int]:
+            if rf.changelog_channel and loc and len(uids) > sq.IN_CHUNK_SIZE:
+                rw, rp = _rec_filter_sql(rf, False)
+                cc, cp = _cl_where(
+                    rf.changelog_channel, rf.changelog_kind, rf.changelog_old_doc_id, loc
                 )
                 sql = (
-                    f"SELECT cl.new_doc_id, COUNT(*) FROM changelog_entries cl "
-                    f"{_JOIN_CHANGELOG_RECORD} "
-                    f"WHERE {' AND '.join(cl_clauses)}{rec_where} GROUP BY cl.new_doc_id"
+                    f"SELECT cl.new_doc_id, COUNT(*) FROM changelog_entries cl {_J_CL} "
+                    f"WHERE {' AND '.join(cc)}{rw} GROUP BY cl.new_doc_id"
                 )
-                allowed = set(unique_ids)
+                allow = set(uids)
                 return {
-                    doc_id: _validation.as_int(cnt)
-                    for raw_doc_id, cnt in conn.execute(sql, [*cl_params, *rec_params])
-                    if (doc_id := _validation.as_int(raw_doc_id)) in allowed
+                    d: as_int(n)
+                    for rd, n in c.execute(sql, [*cp, *rp])
+                    if (d := as_int(rd)) in allow
                 }
-            extra_where, filter_params = _record_filter_sql(resolved_filter)
+            ew, fp = _rec_filter_sql(rf)
             sql = (
-                f"SELECT r.doc_id, COUNT(*) FROM text_records r "
-                f"WHERE r.doc_id IN ({{ph}}){extra_where} GROUP BY r.doc_id"
+                "SELECT r.doc_id, COUNT(*) FROM text_records r "
+                f"WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"
             )
-            return {
-                _validation.as_int(doc_id): _validation.as_int(cnt)
-                for doc_id, cnt in _sql.iter_chunked(conn, sql, unique_ids, suffix=filter_params)
-            }
+            return {as_int(d): as_int(n) for d, n in iter_chunked(c, sql, uids, sfx=fp)}
+
+        if conn is not None:
+            return _run(conn)
+        with self._db_conn.acquire() as c:
+            return _run(c)
 
     def _fetch_pages(
-        self,
-        conn: sqlite3.Connection,
-        doc_ids: Sequence[int],
-        resolved_filter: _ResolvedTextFilter,
-        *,
-        limit: int | None,
-        offset: int = 0,
-    ) -> dict[int, list[_TextRecordSqlRow]]:
-        unique_ids = list(dict.fromkeys(doc_ids))
-        if not unique_ids or limit == 0:
-            return {doc_id: [] for doc_id in unique_ids}
-        extra_where, filter_params = _record_filter_sql(resolved_filter)
-        order_sql = _key_order_sql(resolved_filter.channel)
-        phases = (
-            ("",)
-            if not resolved_filter.include_history
-            else (_BETA_PHASES if resolved_filter.channel == "BETA" else _REL_PHASES)
+        self, conn: _Conn, dids: _Ints, rf: _RF, lim: int | None, off: int = 0
+    ) -> dict[int, list[_Row]]:
+        uids = list(dict.fromkeys(dids))
+        if not uids or lim == 0:
+            return {d: [] for d in uids}
+        ew, fp = _rec_filter_sql(rf)
+        ord_s = _kord_sql(rf.channel)
+        phs = (
+            ("",) if not rf.include_history else (_B_PHASES if rf.channel == "BETA" else _R_PHASES)
         )
-        out: dict[int, list[_TextRecordSqlRow]] = {}
-        for doc_id in unique_ids:
-            collected, rem_limit, rem_offset = list[_TextRecordSqlRow](), limit, offset
-            for phase_sql in phases:
-                if rem_limit is not None and rem_limit <= 0:
+        out: dict[int, list[_Row]] = {}
+        for d in uids:
+            acc, rl, ro = list[_Row](), lim, off
+            for ph in phs:
+                if rl is not None and rl <= 0:
                     break
-                where_sql = f"r.doc_id = ?{phase_sql}{extra_where}"
-                if rem_offset > 0 and len(phases) > 1:
-                    cnt_sql = f"SELECT COUNT(*) FROM text_records r WHERE {where_sql}"
-                    phase_count = _sql.scalar_int(conn, cnt_sql, [doc_id, *filter_params])
-                    if phase_count <= rem_offset:
-                        rem_offset -= phase_count
+                w = f"r.doc_id = ?{ph}{ew}"
+                if ro > 0 and len(phs) > 1:
+                    cnt = sq.scalar_int(
+                        conn, f"SELECT COUNT(*) FROM text_records r WHERE {w}", [d, *fp]
+                    )
+                    if cnt <= ro:
+                        ro -= cnt
                         continue
                 sql = (
-                    f"SELECT {_RECORD_COLS} FROM text_records r WHERE {where_sql} "
-                    f"ORDER BY {order_sql} LIMIT ? OFFSET ?"
+                    f"SELECT {_REC_COLS} FROM text_records r "
+                    f"WHERE {w} ORDER BY {ord_s} LIMIT ? OFFSET ?"
                 )
-                params: list[object] = [
-                    doc_id,
-                    *filter_params,
-                    -1 if rem_limit is None else rem_limit,
-                    rem_offset,
-                ]
-                rows = _sql.query_structs(conn, _TextRecordSqlRow, sql, params)
-                collected.extend(rows)
-                rem_offset = 0
-                if rem_limit is not None:
-                    rem_limit -= len(rows)
-            out[doc_id] = collected
+                rows = sq.query_dicts(conn, sql, [d, *fp, -1 if rl is None else rl, ro])
+                acc.extend(rows)
+                ro, rl = 0, (None if rl is None else rl - len(rows))
+            out[d] = acc
         return out
 
-    def _hydrate_secondary(
-        self,
-        conn: sqlite3.Connection,
-        secondary_pairs: Sequence[tuple[TextSource, str]],
-        *,
-        secondary_locale: Locale,
-        channel: Channel,
-        changelog_channel: Channel | None,
-    ) -> dict[tuple[TextSource, str], m.SecondaryText]:
-        if not secondary_pairs:
+    def _hyd_sec(
+        self, conn: _Conn, pairs: Sequence[_SecK], sec: Locale, ch: Channel, cl_ch: Channel | None
+    ) -> dict[_SecK, m.SecondaryText]:
+        if not pairs:
             return {}
-        in_col = "r.in_latest_beta" if channel == "BETA" else "r.in_latest_rel"
-        by_source: dict[TextSource, list[str]] = defaultdict(list)
-        for source, key in dict.fromkeys(secondary_pairs):
-            by_source[source].append(key)
-        secondary_sql = (
-            "SELECT r.text_key, d.doc_id, d.text, d.ruby_json, "
-            "r.span_id, r.pair_first_seen_code FROM text_records r "
-            "JOIN distinct_texts d ON d.doc_id = r.doc_id "
-            f"WHERE r.text_source = ? AND r.text_key IN ({{ph}}) "
-            f"AND r.locale = ? AND {in_col} = 1"
+        by_s: dict[TextSource, list[str]] = defaultdict(list)
+        for s, k in dict.fromkeys(pairs):
+            by_s[s].append(k)
+        sc = bm.LOCALE_TO_CODE[sec]
+        sql = (
+            "SELECT r.text_key, d.doc_id, d.text, d.ruby_json, r.span_id, r.pair_first_seen_code "
+            "FROM text_records r JOIN distinct_texts d ON d.doc_id = r.doc_id "
+            "WHERE r.text_source = ? AND r.text_key IN ({ph}) AND r.locale = ? "
+            f"AND r.in_latest_{ch.lower()} = 1"
         )
-        sec_locale_code = LOCALE_TO_CODE[secondary_locale]
-        sec_rows: dict[tuple[TextSource, str], dict[str, object]] = {}
-        found_by_source: dict[TextSource, list[str]] = defaultdict(list)
-        for source, keys in by_source.items():
-            for row in _sql.chunked_dicts(
-                conn,
-                secondary_sql,
-                keys,
-                prefix=(TEXT_SOURCE_TO_CODE[source],),
-                suffix=(sec_locale_code,),
-            ):
-                text_key = str(row["text_key"])
-                sec_rows[(source, text_key)] = row
-                found_by_source[source].append(text_key)
-
-        sec_readable_titles: dict[str, str] = {}
-        if sec_readable_keys := found_by_source.get("Readable"):
-            is_beta = channel == "BETA"
-            title_expr = "COALESCE(title_beta, title_rel)" if is_beta else "title_rel"
-            channel_cond = "in_beta = 1" if is_beta else "in_rel = 1"
-            readable_sql = (
-                f"SELECT text_key, {title_expr} FROM readable_titles "
-                f"WHERE locale = ? AND text_key IN ({{ph}}) AND {channel_cond}"
-            )
-            readable_rows = _sql.iter_chunked(
-                conn, readable_sql, sec_readable_keys, prefix=(sec_locale_code,)
-            )
-            sec_readable_titles = {
-                str(text_key): str(title) for text_key, title in readable_rows if title is not None
-            }
-
-        sec_changes: dict[tuple[TextSource, str], dict[str, object]] = {}
-        old_distinct_map: dict[int, DistinctTextRow] = {}
-        if changelog_channel is not None and sec_rows:
-            cl_sql = (
-                "SELECT text_key, change_kind, old_doc_id, diff_json "
-                "FROM changelog_entries "
+        srows, found = dict[_SecK, _Row](), defaultdict[TextSource, list[str]](list)
+        for s, ks in by_s.items():
+            for r in sq.chunked_dicts(conn, sql, ks, (bm.TEXT_SOURCE_TO_CODE[s],), (sc,)):
+                tk = str(r["text_key"])
+                srows[(s, tk)] = r
+                found[s].append(tk)
+        stits = _rd_titles(conn, found.get("Readable", ()), sec, ch)
+        scl, oids = dict[_SecK, _Row](), list[int]()
+        if cl_ch and srows:
+            csql = (
+                "SELECT text_key, change_kind, old_doc_id, diff_json FROM changelog_entries "
                 "WHERE channel = ? AND locale = ? AND text_source = ? AND text_key IN ({ph})"
             )
-            old_doc_ids: list[int] = []
-            for source, keys in found_by_source.items():
-                for cl_row in _sql.chunked_dicts(
-                    conn,
-                    cl_sql,
-                    keys,
-                    prefix=(changelog_channel, sec_locale_code, TEXT_SOURCE_TO_CODE[source]),
-                ):
-                    text_key = str(cl_row["text_key"])
-                    sec_changes[(source, text_key)] = cl_row
-                    if cl_row["change_kind"] == "modified" and cl_row["old_doc_id"] is not None:
-                        old_doc_ids.append(_validation.as_int(cl_row["old_doc_id"]))
-            if old_doc_ids:
-                old_distinct_map = self._distinct_map(conn, old_doc_ids)
-
-        out: dict[tuple[TextSource, str], m.SecondaryText] = {}
-        for pair_key, row in sec_rows.items():
-            change: m.HitChange | None = None
-            if (cl_row := sec_changes.get(pair_key)) is not None:
-                if cl_row["change_kind"] == "added":
-                    change = m.AddedChange()
-                elif cl_row["old_doc_id"] is not None:
-                    old_doc_id = _validation.as_int(cl_row["old_doc_id"])
-                    old_distinct = old_distinct_map.get(old_doc_id)
-                    old_rubies = (
-                        decode_ruby_annotations(old_distinct.ruby_json)
-                        if old_distinct is not None
-                        else []
-                    )
-                    diff_json = str(cl_row["diff_json"])
-                    diff = (
-                        decode_diff_json(diff_json)
-                        if diff_json
-                        else (
-                            compute_diff_blocks(
-                                old_distinct.text, str(row["text"]), locale=secondary_locale
-                            )
-                            if old_distinct is not None
-                            else []
-                        )
-                    )
-                    change = m.ModifiedChange(
-                        old_doc_id=old_doc_id, old_rubies=old_rubies, diff=diff
-                    )
-            out[pair_key] = m.SecondaryText(
-                doc_id=_validation.as_int(row["doc_id"]),
-                text=str(row["text"]),
-                rubies=decode_ruby_annotations(str(row["ruby_json"])),
-                version_spans=self._version_span(_validation.as_int(row["span_id"]), channel),
-                pair_first_seen=self._version_label(
-                    _validation.as_int(row["pair_first_seen_code"])
-                ),
-                readable_title=(
-                    sec_readable_titles.get(pair_key[1]) if pair_key[0] == "Readable" else None
-                ),
-                change=change,
+            for s, ks in found.items():
+                for cr in sq.chunked_dicts(conn, csql, ks, (cl_ch, sc, bm.TEXT_SOURCE_TO_CODE[s])):
+                    scl[(s, str(cr["text_key"]))] = cr
+                    if cr["change_kind"] == "modified" and cr["old_doc_id"] is not None:
+                        oids.append(as_int(cr["old_doc_id"]))
+        ots = sq.fetch_old_texts(conn, oids)
+        out: dict[_SecK, m.SecondaryText] = {}
+        for pk, r in srows.items():
+            chg: m.HitChange | None = None
+            if cr := scl.get(pk):
+                oid = opt_int(cr["old_doc_id"])
+                old_p = ots.get(oid) if oid is not None else None
+                chg = sq.build_hit_change(
+                    cr["change_kind"], oid, str(r["text"]), sec, old_p, str(cr["diff_json"])
+                )
+            r["rubies"] = decode_ruby_annotations(str(r["ruby_json"]))
+            r["version_spans"] = self._vspan(as_int(r["span_id"]), ch)
+            r["pair_first_seen"] = self._vlabel(as_int(r["pair_first_seen_code"]))
+            r["readable_title"], r["change"] = (
+                (stits.get(pk[1]) if pk[0] == "Readable" else None),
+                chg,
             )
+            out[pk] = conv(m.SecondaryText, r)
         return out
 
-    def _hydrate_keys[K](
+    def _hyd_keys[K](
         self,
-        conn: sqlite3.Connection,
+        conn: _Conn,
         items: Sequence[tuple[K, int]],
-        distinct_map: Mapping[int, DistinctTextRow],
-        recs_by_item: Mapping[K, list[_TextRecordSqlRow]],
-        locale: Locale,
-        resolved_filter: _ResolvedTextFilter,
+        dm: Mapping[int, _DistRow],
+        recs_by: Mapping[K, list[_Row]],
+        loc: Locale,
+        rf: _RF,
     ) -> dict[K, list[m.HydratedKey]]:
-        is_beta = resolved_filter.channel == "BETA"
-        allow_dialogue = self._db_conn.has_dialogue(resolved_filter.channel)
-        readable_keys: list[str] = []
-        excel_keys: list[str] = []
-        dialogue_docs: dict[str, int] = {}
-        subtitle_docs: dict[str, int] = {}
-        secondary_pairs: list[tuple[TextSource, str]] = []
-        for item_key, doc_id in items:
-            if (distinct := distinct_map.get(doc_id)) is None:
+        ic, allow_d = (
+            ("in_latest_beta" if rf.channel == "BETA" else "in_latest_rel"),
+            self._db_conn.has_dialogue(rf.channel),
+        )
+        rdk, xlk, secp = list[str](), list[str](), list[_SecK]()
+        ddocs, sdocs = dict[str, int](), dict[str, int]()
+        for ik, did in items:
+            if (dist := dm.get(did)) is None:
                 continue
-            for rec in recs_by_item.get(item_key, []):
-                in_channel = rec.in_latest_beta if is_beta else rec.in_latest_rel
-                if distinct.text_source == "Readable":
-                    readable_keys.append(rec.text_key)
-                elif distinct.text_source == "TextMap":
-                    if in_channel:
-                        excel_keys.append(rec.text_key)
-                        if allow_dialogue:
-                            dialogue_docs[rec.text_key] = rec.doc_id
-                elif distinct.text_source == "Subtitle" and allow_dialogue and in_channel:
-                    subtitle_docs[rec.text_key] = rec.doc_id
-                if resolved_filter.secondary_locale is not None and in_channel:
-                    secondary_pairs.append((distinct.text_source, rec.text_key))
-
-        readable_titles: dict[str, str] = {}
-        excel_refs: dict[str, list[m.ExcelRef]] = defaultdict(list)
-        secondary_map: dict[tuple[TextSource, str], m.SecondaryText] = {}
-        dialogue_refs: dict[str, list[m.DialogueLineRef]] = {}
-        subtitle_refs: dict[str, list[m.DialogueLineRef]] = {}
-        if readable_keys:
-            title_expr = "COALESCE(title_beta, title_rel)" if is_beta else "title_rel"
-            beta_cond = (
-                "(in_beta = 1 OR in_rel = 1)" if resolved_filter.include_history else "in_beta = 1"
-            )
-            channel_cond = beta_cond if is_beta else "in_rel = 1"
-            readable_sql = (
-                f"SELECT text_key, {title_expr} FROM readable_titles "
-                f"WHERE locale = ? AND text_key IN ({{ph}}) AND {channel_cond}"
-            )
-            readable_rows = _sql.iter_chunked(
-                conn, readable_sql, readable_keys, prefix=(LOCALE_TO_CODE[locale],)
-            )
-            readable_titles = {
-                str(text_key): str(title) for text_key, title in readable_rows if title is not None
-            }
-        if excel_keys:
-            channel_suffix = "beta" if is_beta else "rel"
-            excel_sql = (
-                f"SELECT er.text_key, ef.filename, er.first_line_{channel_suffix} AS first_line, "
-                f"MAX(1, er.match_count_{channel_suffix}) AS match_count FROM text_excel_refs er "
+            src = dist.text_source
+            for r in recs_by.get(ik, ()):
+                tk, inc = str(r["text_key"]), bool(r[ic])
+                if src == "Readable":
+                    rdk.append(tk)
+                elif src == "TextMap" and inc:
+                    xlk.append(tk)
+                    if allow_d:
+                        ddocs[tk] = as_int(r["doc_id"])
+                elif src == "Subtitle" and allow_d and inc:
+                    sdocs[tk] = as_int(r["doc_id"])
+                if rf.secondary_locale and inc:
+                    secp.append((src, tk))
+        rdt = _rd_titles(conn, rdk, loc, rf.channel, rf.include_history)
+        xlr: dict[str, list[m.ExcelRef]] = defaultdict(list)
+        if xlk:
+            cs = rf.channel.lower()
+            xsql = (
+                f"SELECT er.text_key, ef.filename, er.first_line_{cs} AS first_line, "
+                f"MAX(1, er.match_count_{cs}) AS match_count FROM text_excel_refs er "
                 f"JOIN excel_files ef ON ef.file_id = er.file_id WHERE er.text_key IN ({{ph}}) "
-                f"AND er.in_{channel_suffix} = 1 ORDER BY er.text_key ASC, ef.filename ASC"
+                f"AND er.in_{cs} = 1 ORDER BY er.text_key ASC, ef.filename ASC"
             )
-            for row in _sql.chunked_dicts(conn, excel_sql, excel_keys):
-                excel_refs[str(row["text_key"])].append(
-                    msgspec.convert(row, m.ExcelRef, strict=False)
-                )
-        if secondary_pairs and resolved_filter.secondary_locale is not None:
-            secondary_map = self._hydrate_secondary(
-                conn,
-                secondary_pairs,
-                secondary_locale=resolved_filter.secondary_locale,
-                channel=resolved_filter.channel,
-                changelog_channel=resolved_filter.changelog_channel,
-            )
-        if dialogue_docs:
-            dialogue_refs = fetch_dialogue_refs_for_keys(
-                conn,
-                self._db_conn,
-                list(dialogue_docs),
-                channel=resolved_filter.channel,
-                locale=locale,
-                doc_ids_by_key=dialogue_docs,
-                resolved_filter=resolved_filter,
-            )
-        if subtitle_docs:
-            subtitle_refs = fetch_subtitle_refs_for_keys(
-                conn,
-                self._db_conn,
-                list(subtitle_docs),
-                channel=resolved_filter.channel,
-                locale=locale,
-                doc_ids_by_key=subtitle_docs,
-                resolved_filter=resolved_filter,
-            )
+            for row in sq.chunked_dicts(conn, xsql, xlk):
+                xlr[str(row["text_key"])].append(conv(m.ExcelRef, row))
+        secm = (
+            self._hyd_sec(conn, secp, rf.secondary_locale, rf.channel, rf.changelog_channel)
+            if secp and rf.secondary_locale
+            else {}
+        )
+        drefs = fetch_refs_for_keys(conn, self._db_conn, False, list(ddocs), rf, loc, ddocs)
+        srefs = fetch_refs_for_keys(conn, self._db_conn, True, list(sdocs), rf, loc, sdocs)
         out: dict[K, list[m.HydratedKey]] = {}
-        for item_key, doc_id in items:
-            if (distinct := distinct_map.get(doc_id)) is None:
+        for ik, did in items:
+            if (dist := dm.get(did)) is None:
                 continue
-            source, is_textmap = distinct.text_source, distinct.text_source == "TextMap"
-            hydrated_list: list[m.HydratedKey] = []
-            for rec in recs_by_item.get(item_key, []):
-                text_key = rec.text_key
-                in_channel = rec.in_latest_beta if is_beta else rec.in_latest_rel
-                line_refs = (
-                    [*dialogue_refs.get(text_key, ())]
-                    if allow_dialogue and is_textmap and in_channel
-                    else [*subtitle_refs.get(text_key, ())]
-                    if allow_dialogue and source == "Subtitle" and in_channel
-                    else []
-                )
-                hydrated_list.append(
-                    m.HydratedKey(
-                        text_key=text_key,
-                        pair_first_seen=self._version_label(rec.pair_first_seen_code),
-                        version_spans=self._version_span(rec.span_id, resolved_filter.channel),
-                        in_latest_rel=rec.in_latest_rel,
-                        in_latest_beta=rec.in_latest_beta,
-                        readable_title=readable_titles.get(text_key)
-                        if source == "Readable"
-                        else None,
-                        excel_refs=[*excel_refs[text_key]] if is_textmap and in_channel else [],
-                        secondary=(
-                            secondary_map.get((source, text_key))
-                            if resolved_filter.secondary_locale is not None and in_channel
-                            else None
-                        ),
-                        dialogue_refs=line_refs,
-                    )
-                )
-            out[item_key] = hydrated_list
+            src, is_tm, rs = dist.text_source, dist.text_source == "TextMap", recs_by.get(ik, ())
+            for r in rs:
+                inc, tk = bool(r[ic]), str(r["text_key"])
+                ref_m = drefs if is_tm else (srefs if src == "Subtitle" else None)
+                r["pair_first_seen"] = self._vlabel(as_int(r["pair_first_seen_code"]))
+                r["version_spans"] = self._vspan(as_int(r["span_id"]), rf.channel)
+                r["readable_title"] = rdt.get(tk) if src == "Readable" else None
+                r["excel_refs"] = [*xlr[tk]] if is_tm and inc else []
+                r["secondary"] = secm.get((src, tk)) if rf.secondary_locale and inc else None
+                r["dialogue_refs"] = [*ref_m.get(tk, ())] if allow_d and inc and ref_m else []
+            out[ik] = convert_rows(m.HydratedKey, rs)
         return out
 
     def _make_hit(
         self,
-        distinct: DistinctTextRow,
-        score: float,
-        key_count: int,
+        dist: _DistRow,
+        sc: float,
+        kcnt: int,
         keys: list[m.HydratedKey],
-        request: m.SearchRequest,
-        change: m.HitChange | None,
+        q: m.TextQuery | None,
+        loc: Locale,
+        chg: m.HitChange | None = None,
     ) -> m.SearchHit:
-        rubies = decode_ruby_annotations(distinct.ruby_json)
-        text_highlights, ruby_highlights = compute_highlights(
-            distinct.text, rubies, request.query, locale=request.locale
-        )
+        rub = decode_ruby_annotations(dist.ruby_json)
+        thl, rhl = compute_highlights(dist.text, rub, q, locale=loc)
         return m.SearchHit(
-            doc_id=distinct.doc_id,
-            locale=distinct.locale,
-            text_source=distinct.text_source,
-            text=distinct.text,
-            rubies=rubies,
-            score=score,
-            value_first_seen=self._version_label(distinct.value_first_seen_code),
-            in_latest_rel=distinct.in_latest_rel,
-            in_latest_beta=distinct.in_latest_beta,
-            total_key_count=key_count,
+            doc_id=dist.doc_id,
+            locale=dist.locale,
+            text_source=dist.text_source,
+            text=dist.text,
+            rubies=rub,
+            score=sc,
+            value_first_seen=self._vlabel(dist.value_first_seen_code),
+            in_latest_rel=dist.in_latest_rel,
+            in_latest_beta=dist.in_latest_beta,
+            total_key_count=kcnt,
             keys=keys,
-            text_highlights=text_highlights,
-            ruby_highlights=ruby_highlights,
-            change=change,
+            text_highlights=thl,
+            ruby_highlights=rhl,
+            change=chg,
         )
 
-    def _hydrate_doc_hits(
+    def _hyd_docs(
         self,
-        candidates: Sequence[_DocCandidate],
-        counts: Mapping[int, int],
-        request: m.SearchRequest,
-        resolved_filter: _ResolvedTextFilter,
-        change: m.HitChange | None = None,
+        cands: Sequence[_DocCand],
+        cnts: Mapping[int, int],
+        req: m.SearchRequest,
+        rf: _RF,
+        chg: m.HitChange | None = None,
     ) -> list[m.SearchHit]:
-        if not candidates:
+        if not cands:
             return []
-        doc_ids = [doc_id for _, _, doc_id in candidates]
+        dids = [d for _, _, d in cands]
         with self._db_conn.acquire() as conn:
-            distinct_map = self._distinct_map(conn, doc_ids)
-            pages = self._fetch_pages(conn, doc_ids, resolved_filter, limit=request.key_limit)
-            hydrated = self._hydrate_keys(
-                conn,
-                [(doc_id, doc_id) for doc_id in doc_ids],
-                distinct_map,
-                pages,
-                request.locale,
-                resolved_filter,
-            )
+            dm = self._dmap(conn, dids)
+            pgs = self._fetch_pages(conn, dids, rf, req.key_limit)
+            hyd = self._hyd_keys(conn, [(d, d) for d in dids], dm, pgs, req.locale, rf)
         return [
-            self._make_hit(
-                distinct,
-                score,
-                counts.get(doc_id, 0),
-                hydrated.get(doc_id, []),
-                request,
-                change,
-            )
-            for score, _, doc_id in candidates
-            if (distinct := distinct_map.get(doc_id)) is not None
+            self._make_hit(dist, sc, cnts.get(d, 0), hyd.get(d, []), req.query, req.locale, chg)
+            for sc, _, d in cands
+            if (dist := dm.get(d)) is not None
         ]
 
-    def _hydrate_modified_hits(
-        self,
-        groups: Sequence[_ModifiedCandidate],
-        request: m.SearchRequest,
-        resolved_filter: _ResolvedTextFilter,
+    def _hyd_mods(
+        self, grps: Sequence[_ModCand], req: m.SearchRequest, rf: _RF
     ) -> list[m.SearchHit]:
-        if not groups:
+        if not grps:
             return []
-        all_ids = [doc_id for group in groups for doc_id in (group.new_doc_id, group.old_doc_id)]
-        pairs = list(dict.fromkeys((group.old_doc_id, group.new_doc_id) for group in groups))
-        non_history_filter = msgspec.structs.replace(
-            resolved_filter,
-            include_history=False,
-            changelog_channel=resolved_filter.channel,
-            changelog_kind="modified",
+        nhf = msgspec.structs.replace(
+            rf, include_history=False, changelog_channel=rf.channel, changelog_kind="modified"
         )
-        rec_where, rec_params = _record_filter_sql(non_history_filter, include_changelog=False)
-        order_sql = _key_order_sql(resolved_filter.channel)
+        rw, rp = _rec_filter_sql(nhf, False)
         sql = (
-            f"SELECT {_RECORD_COLS} FROM changelog_entries cl {_JOIN_CHANGELOG_RECORD} "
+            f"SELECT {_REC_COLS} FROM changelog_entries cl {_J_CL} "
             "WHERE cl.channel = ? AND cl.locale = ? AND cl.change_kind = 'modified' "
-            f"AND cl.new_doc_id = ? AND cl.old_doc_id = ?{rec_where} "
-            f"ORDER BY {order_sql} LIMIT ?"
+            f"AND cl.new_doc_id = ? AND cl.old_doc_id = ?{rw} "
+            f"ORDER BY {_kord_sql(rf.channel)} LIMIT ?"
         )
-        key_limit = -1 if request.key_limit is None else request.key_limit
+        klim, lc = (-1 if req.key_limit is None else req.key_limit), bm.LOCALE_TO_CODE[req.locale]
+        pairs = list(dict.fromkeys((g.old_doc_id, g.new_doc_id) for g in grps))
         with self._db_conn.acquire() as conn:
-            distinct_map = self._distinct_map(conn, all_ids)
-            pages: dict[tuple[int, int], list[_TextRecordSqlRow]] = {}
-            for old_doc_id, new_doc_id in pairs:
-                pages[(old_doc_id, new_doc_id)] = (
+            dm = self._dmap(conn, [d for g in grps for d in (g.new_doc_id, g.old_doc_id)])
+            pgs: dict[tuple[int, int], list[_Row]] = {}
+            for o, n in pairs:
+                pgs[(o, n)] = (
                     []
-                    if request.key_limit == 0
-                    else _sql.query_structs(
-                        conn,
-                        _TextRecordSqlRow,
-                        sql,
-                        [
-                            resolved_filter.channel,
-                            LOCALE_TO_CODE[request.locale],
-                            new_doc_id,
-                            old_doc_id,
-                            *rec_params,
-                            key_limit,
-                        ],
-                    )
+                    if req.key_limit == 0
+                    else sq.query_dicts(conn, sql, [rf.channel, lc, n, o, *rp, klim])
                 )
-            keys_spec = [
-                ((group.old_doc_id, group.new_doc_id), group.new_doc_id) for group in groups
-            ]
-            hydrated = self._hydrate_keys(
-                conn, keys_spec, distinct_map, pages, request.locale, non_history_filter
-            )
+            its = [((g.old_doc_id, g.new_doc_id), g.new_doc_id) for g in grps]
+            hyd = self._hyd_keys(conn, its, dm, pgs, req.locale, nhf)
+
+        def _hl(t: str, rb: Sequence[RubyAnnotation]) -> sq._HlOut:
+            return compute_highlights(t, rb, req.query, locale=req.locale)
+
         hits: list[m.SearchHit] = []
-        for group in groups:
-            if (new_distinct := distinct_map.get(group.new_doc_id)) is None:
+        for g in grps:
+            if (nd := dm.get(g.new_doc_id)) is None:
                 continue
-            old_distinct = distinct_map.get(group.old_doc_id)
-            if old_distinct is not None:
-                old_rubies = decode_ruby_annotations(old_distinct.ruby_json)
-                old_text_hl, old_ruby_hl = compute_highlights(
-                    old_distinct.text, old_rubies, request.query, locale=request.locale
-                )
-            else:
-                old_rubies, old_text_hl, old_ruby_hl = [], [], []
-            diff = (
-                decode_diff_json(group.diff_json)
-                if group.diff_json
-                else (
-                    compute_diff_blocks(old_distinct.text, new_distinct.text, locale=request.locale)
-                    if old_distinct
-                    else []
-                )
+            od = dm.get(g.old_doc_id)
+            old_p = (od.text, od.ruby_json) if od else None
+            chg = sq.build_hit_change(
+                "modified", g.old_doc_id, nd.text, req.locale, old_p, g.diff_json, _hl
             )
-            change = m.ModifiedChange(
-                old_doc_id=group.old_doc_id,
-                old_rubies=old_rubies,
-                diff=diff,
-                old_text_highlights=old_text_hl,
-                old_ruby_highlights=old_ruby_hl,
-            )
-            keys = hydrated.get((group.old_doc_id, group.new_doc_id), [])
-            hits.append(
-                self._make_hit(new_distinct, group.score, group.key_count, keys, request, change)
-            )
+            ks = hyd.get((g.old_doc_id, g.new_doc_id), [])
+            hits.append(self._make_hit(nd, g.score, g.key_count, ks, req.query, req.locale, chg))
         return hits
 
     def _search_docs(
-        self,
-        request: m.SearchRequest,
-        resolved_filter: _ResolvedTextFilter,
-        sort: SearchSort,
-        limit: int | None,
-        offset: int,
-    ) -> tuple[int, list[_DocCandidate], dict[int, int]]:
-        index = self._index_for(request.locale)
-        searcher = index.searcher()
-        scope = (
-            f"{resolved_filter.changelog_channel.lower()}:{resolved_filter.changelog_kind}"
-            if resolved_filter.changelog_channel and resolved_filter.changelog_kind
+        self, req: m.SearchRequest, rf: _RF, sort: SearchSort, lim: int | None, off: int
+    ) -> tuple[int, list[_DocCand], dict[int, int]]:
+        idx = self._idx(req.locale)
+        srch, ord_, is_r = idx.searcher(), tq.SORT_SPECS[sort], sort == "relevance"
+        stok = (
+            f"{rf.changelog_channel.lower()}:{rf.changelog_kind}"
+            if rf.changelog_channel and rf.changelog_kind
             else None
         )
-        tantivy_query = tq.build_search_query(
-            index,
-            request.query,
-            resolved_filter,
-            locale=request.locale,
-            changelog_scope_token=scope,
+        qobj = tq.build_search_query(
+            idx, req.query, rf, locale=req.locale, changelog_scope_token=stok
         )
-        order, is_relevance = tq.SORT_SPECS[sort], sort == "relevance"
-
-        if not _needs_overfetch(
-            resolved_filter, is_changelog=resolved_filter.changelog_channel is not None
-        ):
-            unbounded = limit == 0 or limit is None
-            search_result = _run_tantivy(
-                searcher,
-                tantivy_query,
-                1 if unbounded else limit,
-                0 if unbounded else offset,
-                order,
-            )
-            total = int(getattr(search_result, "count", None) or 0)
-            if unbounded:
-                if limit == 0 or total == 0 or offset >= total:
-                    return total, [], {}
-                if not (offset == 0 and total == 1 and search_result.hits):
-                    search_result = _run_tantivy(
-                        searcher, tantivy_query, total - offset, offset, order, count=False
-                    )
-            if not (raw_hits := _extract_hits(searcher, search_result)):
-                return total, [], {}
-            candidates = [
-                (float(val), 0, doc_id) if is_relevance else (0.0, int(val), doc_id)
-                for val, doc_id in raw_hits
-            ]
-            counts = self._count_docs(
-                [doc_id for _, _, doc_id in candidates], resolved_filter, locale=request.locale
-            )
-            page = [cand for cand in candidates if cand[2] in counts]
-            return total, page[:limit] if limit is not None else page, counts
-
-        if not (
-            raw_hits := _fetch_all_hits(
-                searcher,
-                tantivy_query,
-                (None, None) if limit == 0 else order,
-                init_limit=1,
-            )
-        ):
+        if not _needs_overfetch(rf, rf.changelog_channel is not None):
+            unb = lim == 0 or lim is None
+            res = _tv(srch, qobj, 1 if unb else lim, 0 if unb else off, ord_)
+            tot = int(getattr(res, "count", None) or 0)
+            if unb:
+                if lim == 0 or tot == 0 or off >= tot:
+                    return tot, [], {}
+                if not (off == 0 and tot == 1 and res.hits):
+                    res = _tv(srch, qobj, tot - off, off, ord_, False)
+            if not (raw := _ext_hits(srch, res)):
+                return tot, [], {}
+            cands = [(float(v), 0, d) if is_r else (0.0, int(v), d) for v, d in raw]
+            cnts = self._count_docs([d for _, _, d in cands], rf, req.locale)
+            pg = [c for c in cands if c[2] in cnts]
+            return tot, pg[:lim] if lim is not None else pg, cnts
+        if not (raw := _all_hits(srch, qobj, (None, None) if lim == 0 else ord_, 1)):
             return 0, [], {}
-        counts = self._count_docs(
-            [doc_id for _, doc_id in raw_hits], resolved_filter, locale=request.locale
-        )
-        if limit == 0:
-            return len(counts), [], {}
-        valid = [
-            (float(val), 0, doc_id) if is_relevance else (0.0, int(val), doc_id)
-            for val, doc_id in raw_hits
-            if doc_id in counts
-        ]
-        page = _validation.slice_page(valid, offset, limit)
-        return len(valid), page, {doc_id: counts[doc_id] for _, _, doc_id in page}
+        cnts = self._count_docs([d for _, d in raw], rf, req.locale)
+        if lim == 0:
+            return len(cnts), [], {}
+        val = [(float(v), 0, d) if is_r else (0.0, int(v), d) for v, d in raw if d in cnts]
+        pg = sq.slice_page(val, off, lim)
+        return len(val), pg, {d: cnts[d] for _, _, d in pg}
 
-    def _collect_modified(
-        self,
-        request: m.SearchRequest,
-        resolved_filter: _ResolvedTextFilter,
-        sort: SearchSort,
-    ) -> list[_ModifiedCandidate]:
-        index = self._index_for(request.locale)
-        searcher, order = index.searcher(), tq.SORT_SPECS[sort]
-        new_scores, old_scores = dict[int, float](), dict[int, float]()
-        if request.query is not None:
-            scope_token = f"{resolved_filter.channel.lower()}:modified"
-            new_query = tq.build_search_query(
-                index,
-                request.query,
-                resolved_filter,
-                locale=request.locale,
-                changelog_scope_token=scope_token,
+    def _collect_mod(self, req: m.SearchRequest, rf: _RF, sort: SearchSort) -> list[_ModCand]:
+        idx = self._idx(req.locale)
+        srch, ord_ = idx.searcher(), tq.SORT_SPECS[sort]
+        nsc, osc = dict[int, float](), dict[int, float]()
+        if req.query is not None:
+            tk_ = f"{rf.channel.lower()}:modified"
+            nq = tq.build_search_query(
+                idx, req.query, rf, locale=req.locale, changelog_scope_token=tk_
             )
-            old_query = tq.build_old_changelog_query(
-                index, request.query, resolved_filter, locale=request.locale
-            )
-            new_scores = {
-                doc_id: float(score) for score, doc_id in _fetch_all_hits(searcher, new_query)
-            }
-            old_scores = {
-                doc_id: float(score) for score, doc_id in _fetch_all_hits(searcher, old_query)
-            }
-            if not new_scores and not old_scores:
+            oq = tq.build_old_changelog_query(idx, req.query, rf, locale=req.locale)
+            nsc = {d: float(s) for s, d in _all_hits(srch, nq)}
+            osc = {d: float(s) for s, d in _all_hits(srch, oq)}
+            if not nsc and not osc:
                 return []
-
-        rec_where, rec_params = _record_filter_sql(
-            msgspec.structs.replace(resolved_filter, include_history=False),
-            include_changelog=False,
-        )
-        clauses = [
+        rw, rp = _rec_filter_sql(msgspec.structs.replace(rf, include_history=False), False)
+        cls = [
             "cl.channel = ? AND cl.locale = ?",
             "cl.change_kind = 'modified' AND cl.old_doc_id IS NOT NULL",
         ]
-        params: list[int | str] = [resolved_filter.channel, LOCALE_TO_CODE[request.locale]]
-        if 1 <= len(resolved_filter.text_sources) < 3:
-            placeholders = ",".join("?" for _ in resolved_filter.text_sources)
-            clauses.append(f"d.text_source IN ({placeholders})")
-            params.extend(TEXT_SOURCE_TO_CODE[src] for src in resolved_filter.text_sources)
-        if resolved_filter.first_seen_kind == "value":
-            for operator, code in (
-                (">=", resolved_filter.first_seen_min_code),
-                ("<=", resolved_filter.first_seen_max_code),
-            ):
-                if code is not None:
-                    clauses.append(f"d.value_first_seen_code {operator} ?")
-                    params.append(code)
-
-        python_filter = False
-        if request.query is not None:
-            new_ids, old_ids = sorted(new_scores), sorted(old_scores)
-            if len(new_ids) + len(old_ids) <= 400:
-                or_parts = [
-                    f"cl.{col} IN ({','.join('?' for _ in id_list)})"
-                    for col, id_list in (("new_doc_id", new_ids), ("old_doc_id", old_ids))
-                    if id_list
-                ]
-                params.extend((*new_ids, *old_ids))
-                clauses.append(f"({' OR '.join(or_parts)})")
+        ps: list[int | str] = [rf.channel, bm.LOCALE_TO_CODE[req.locale]]
+        if 1 <= len(rf.text_sources) < 3:
+            cls.append(sq.sql_in("d.text_source", len(rf.text_sources)))
+            ps.extend(bm.TEXT_SOURCE_TO_CODE[s] for s in rf.text_sources)
+        if rf.first_seen_kind == "value":
+            for op, c in ((">=", rf.first_seen_min_code), ("<=", rf.first_seen_max_code)):
+                if c is not None:
+                    cls.append(f"d.value_first_seen_code {op} ?")
+                    ps.append(c)
+        py_f = False
+        if req.query is not None:
+            nids, oids = sorted(nsc), sorted(osc)
+            if len(nids) + len(oids) <= 400:
+                pairs_ = (("new_doc_id", nids), ("old_doc_id", oids))
+                ors = [sq.sql_in(f"cl.{c}", len(xs)) for c, xs in pairs_ if xs]
+                ps.extend((*nids, *oids))
+                cls.append(f"({' OR '.join(ors)})")
             else:
-                python_filter = True
-
+                py_f = True
         sql = (
             "SELECT cl.old_doc_id, cl.new_doc_id, MIN(cl.diff_json), COUNT(*) "
-            f"FROM changelog_entries cl JOIN distinct_texts d ON d.doc_id = cl.new_doc_id "
-            f"{_JOIN_CHANGELOG_RECORD} WHERE {' AND '.join(clauses)}{rec_where} "
-            "GROUP BY cl.old_doc_id, cl.new_doc_id"
+            f"FROM changelog_entries cl JOIN distinct_texts d ON d.doc_id = cl.new_doc_id {_J_CL} "
+            f"WHERE {' AND '.join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"
         )
         with self._db_conn.acquire() as conn:
-            rows = conn.execute(sql, [*params, *rec_params]).fetchall()
-        groups = [
-            (old_id, new_id, str(diff_json), _validation.as_int(cnt))
-            for raw_old, raw_new, diff_json, cnt in rows
-            for old_id, new_id in ((_validation.as_int(raw_old), _validation.as_int(raw_new)),)
-            if not python_filter or new_id in new_scores or old_id in old_scores
+            rows = conn.execute(sql, [*ps, *rp]).fetchall()
+        grps = [
+            (o, n, str(dj), as_int(c))
+            for ro, rn, dj, c in rows
+            for o, n in ((as_int(ro), as_int(rn)),)
+            if not py_f or n in nsc or o in osc
         ]
-        if not groups:
+        if not grps:
             return []
+        sks: dict[int, int] = {}
+        if ord_[0] is not None and ord_[1] is not None:
+            mq = tq.build_changelog_scope_query(idx.schema, channel=rf.channel, scope="modified")
+            sks = {d: int(k) for k, d in _all_hits(srch, mq, ord_, max(len(grps) + 64, 2_048))}
+        is_r = sort == "relevance"
+        cands = [
+            _ModCand(
+                o, n, dj, c, max(nsc.get(n, 0.0), osc.get(o, 0.0)) if is_r else 0.0, sks.get(n, 0)
+            )
+            for o, n, dj, c in grps
+        ]
+        cands.sort(key=lambda c: _skey(sort, c.score, c.sort_key, 0, c.new_doc_id, c.old_doc_id))
+        return cands
 
-        sort_keys: dict[int, int] = {}
-        if order[0] is not None and order[1] is not None:
-            mod_query = tq.build_changelog_scope_query(
-                index.schema, channel=resolved_filter.channel, scope="modified"
-            )
-            mod_hits = _fetch_all_hits(
-                searcher, mod_query, order, init_limit=max(len(groups) + 64, 2_048)
-            )
-            sort_keys = {doc_id: int(key_val) for key_val, doc_id in mod_hits}
-        is_relevance = sort == "relevance"
-        candidates: list[_ModifiedCandidate] = []
-        for old_id, new_id, diff_json, key_count in groups:
-            score = (
-                max(new_scores.get(new_id, 0.0), old_scores.get(old_id, 0.0))
-                if is_relevance
-                else 0.0
-            )
-            candidates.append(
-                _ModifiedCandidate(
-                    old_id, new_id, diff_json, key_count, score, sort_keys.get(new_id, 0)
-                )
-            )
-        candidates.sort(
-            key=lambda cand: _sort_key_tuple(
-                sort, cand.score, cand.sort_key, 0, cand.new_doc_id, cand.old_doc_id
-            )
+    def _sr(
+        self,
+        loc: Locale,
+        sec: Locale | None,
+        ch: Channel,
+        hist: bool,
+        sort: SearchSort = "newest",
+        req: m.SearchRequest | None = None,
+        hits: list[m.SearchHit] | None = None,
+    ) -> m.SearchResponse:
+        hs = hits or []
+        return m.SearchResponse(
+            query=req.query if req else None,
+            locale=loc,
+            secondary_locale=sec,
+            channel=ch,
+            include_history=hist,
+            changelog=req.changelog if req else None,
+            sort=sort,
+            limit=req.limit if req else None,
+            offset=req.offset if req else 0,
+            key_limit=req.key_limit if req else 1,
+            total=len(hs),
+            hits=hs,
         )
-        return candidates
 
     def search(self, request: m.SearchRequest) -> m.SearchResponse:
-        _validation.validate_locale(request.locale)
-        _validation.validate_limit(request.limit, self._limits.max_search_limit, name="limit")
-        _validation.validate_bound(request.offset, self._limits.max_search_offset, name="offset")
-        _validation.validate_limit(
-            request.key_limit, self._limits.max_search_key_limit, name="key_limit"
-        )
-        _validate_text_query(request.query, request.locale)
-        resolved_filter = _validate_filters(
-            request,
-            has_beta=self._has_beta,
-            has_dialogue=self._db_conn.has_dialogue,
-            locale=request.locale,
-        )
-
-        is_empty_query = request.query is None
-        if request.sort is not None:
-            _validation.validate_search_sort(request.sort)
-        if request.sort == "relevance" and is_empty_query:
+        req = request
+        sq.validate_locale(req.locale)
+        sq.validate_bound(req.limit, self._limits.max_search_limit)
+        sq.validate_bound(req.offset, self._limits.max_search_offset, "offset")
+        sq.validate_bound(req.key_limit, self._limits.max_search_key_limit, "key_limit")
+        _val_query(req.query, req.locale)
+        rf = _val_filters(req, self._has_beta, self._db_conn.has_dialogue, req.locale)
+        empty_q = req.query is None
+        if req.sort is not None:
+            sq.check_enum(req.sort, tq.SORT_SPECS, "sort")
+        if req.sort == "relevance" and empty_q:
             raise ValueError("sort='relevance' requires a non-empty query")
-        self._index_for(request.locale)
-        effective_sort: SearchSort = (
-            ("newest" if is_empty_query else "relevance") if request.sort is None else request.sort
+        self._idx(req.locale)
+        sort: SearchSort = ("newest" if empty_q else "relevance") if req.sort is None else req.sort
+        base = self._sr(
+            req.locale, rf.secondary_locale, req.channel, req.include_history, sort, req
         )
-
-        def _response(total: int, hits: list[m.SearchHit]) -> m.SearchResponse:
-            return m.SearchResponse(
-                query=request.query,
-                locale=request.locale,
-                secondary_locale=resolved_filter.secondary_locale,
-                channel=request.channel,
-                include_history=request.include_history,
-                changelog=request.changelog,
-                sort=effective_sort,
-                limit=request.limit,
-                offset=request.offset,
-                key_limit=request.key_limit,
-                total=total,
-                hits=hits,
-            )
-
-        resolved_filter = self._resolve_speaker_filter(resolved_filter, request.locale)
-        if resolved_filter.speaker_ids == ():
-            return _response(0, [])
-
-        added_filter = msgspec.structs.replace(
-            resolved_filter, changelog_channel=request.channel, changelog_kind="added"
-        )
-        if request.changelog in (None, "added"):
-            active_filter = added_filter if request.changelog == "added" else resolved_filter
-            total, candidates, counts = self._search_docs(
-                request, active_filter, effective_sort, request.limit, request.offset
-            )
-            change = m.AddedChange() if request.changelog == "added" else None
-            return _response(
-                total, self._hydrate_doc_hits(candidates, counts, request, active_filter, change)
-            )
-
-        modified_groups = self._collect_modified(request, resolved_filter, effective_sort)
-        if request.changelog == "modified":
-            mod_page = _validation.slice_page(modified_groups, request.offset, request.limit)
-            return _response(
-                len(modified_groups),
-                self._hydrate_modified_hits(mod_page, request, resolved_filter),
-            )
-
-        mod_total = len(modified_groups)
-        if is_empty_query:
-            mod_slice = (
-                _validation.slice_page(modified_groups, request.offset, request.limit)
-                if request.offset < mod_total
-                else []
-            )
-            add_limit = None if request.limit is None else max(0, request.limit - len(mod_slice))
-            add_offset = max(0, request.offset - mod_total)
-            add_total, add_candidates, add_counts = self._search_docs(
-                request, added_filter, effective_sort, add_limit, add_offset
-            )
-            mod_hits = self._hydrate_modified_hits(mod_slice, request, resolved_filter)
-            add_hits = self._hydrate_doc_hits(
-                add_candidates, add_counts, request, added_filter, m.AddedChange()
-            )
-            return _response(mod_total + add_total, [*mod_hits, *add_hits])
-
-        needed = (
-            None
-            if request.limit is None
-            else (request.offset + request.limit if request.limit else 0)
-        )
-        add_total, add_candidates, add_counts = self._search_docs(
-            request, added_filter, effective_sort, needed, 0
-        )
-        total = mod_total + add_total
-        if request.limit == 0 or total == 0:
-            return _response(total, [])
-
-        mod_keyed = [
-            (
-                _sort_key_tuple(
-                    effective_sort,
-                    cand.score,
-                    cand.sort_key,
-                    0,
-                    cand.new_doc_id,
-                    cand.old_doc_id,
-                ),
-                cand,
-            )
-            for cand in modified_groups
+        if (rf := self._resolve_spk(rf, req.locale)).speaker_ids == ():
+            return base
+        arf = msgspec.structs.replace(rf, changelog_channel=req.channel, changelog_kind="added")
+        if req.changelog in (None, "added"):
+            act = arf if req.changelog == "added" else rf
+            tot, cands, cnts = self._search_docs(req, act, sort, req.limit, req.offset)
+            chg = m.AddedChange() if req.changelog == "added" else None
+            hs = self._hyd_docs(cands, cnts, req, act, chg)
+            return msgspec.structs.replace(base, total=tot, hits=hs)
+        mods = self._collect_mod(req, rf, sort)
+        if req.changelog == "modified":
+            msl = sq.slice_page(mods, req.offset, req.limit)
+            return msgspec.structs.replace(base, total=len(mods), hits=self._hyd_mods(msl, req, rf))
+        mtot = len(mods)
+        if empty_q:
+            msl = sq.slice_page(mods, req.offset, req.limit) if req.offset < mtot else []
+            alim = None if req.limit is None else max(0, req.limit - len(msl))
+            atot, ac, acn = self._search_docs(req, arf, sort, alim, max(0, req.offset - mtot))
+            hs = [
+                *self._hyd_mods(msl, req, rf),
+                *self._hyd_docs(ac, acn, req, arf, m.AddedChange()),
+            ]
+            return msgspec.structs.replace(base, total=mtot + atot, hits=hs)
+        needed = None if req.limit is None else (req.offset + req.limit if req.limit else 0)
+        atot, ac, acn = self._search_docs(req, arf, sort, needed, 0)
+        total = mtot + atot
+        if req.limit == 0 or total == 0:
+            return msgspec.structs.replace(base, total=total)
+        merged: list[tuple[_SKey, _ModCand | _DocCand]] = [
+            *((_skey(sort, c.score, c.sort_key, 0, c.new_doc_id, c.old_doc_id), c) for c in mods),
+            *((_skey(sort, s, k, 1, d, 0), (s, k, d)) for s, k, d in ac),
         ]
-        add_keyed = [
-            (
-                _sort_key_tuple(effective_sort, score, sort_key, 1, doc_id, 0),
-                (score, sort_key, doc_id),
-            )
-            for score, sort_key, doc_id in add_candidates
-        ]
-        merged: list[
-            tuple[tuple[float | int, int, int, int], _ModifiedCandidate | _DocCandidate]
-        ] = [
-            *mod_keyed,
-            *add_keyed,
-        ]
-        merged.sort(key=lambda item: item[0])
-        entries = [
-            entry for _, entry in _validation.slice_page(merged, request.offset, request.limit)
-        ]
-        mod_hits = self._hydrate_modified_hits(
-            [entry for entry in entries if isinstance(entry, _ModifiedCandidate)],
-            request,
-            resolved_filter,
+        merged.sort(key=lambda x: x[0])
+        ents = [e for _, e in sq.slice_page(merged, req.offset, req.limit)]
+        mh = self._hyd_mods([e for e in ents if isinstance(e, _ModCand)], req, rf)
+        ac_pg = [e for e in ents if not isinstance(e, _ModCand)]
+        ah = self._hyd_docs(ac_pg, acn, req, arf, m.AddedChange())
+        by_k: dict[object, m.SearchHit] = {h.doc_id: h for h in ah}
+        for h in mh:
+            if isinstance(h.change, m.ModifiedChange):
+                by_k[(h.doc_id, h.change.old_doc_id)] = h
+        ks_ = ((e.new_doc_id, e.old_doc_id) if isinstance(e, _ModCand) else e[2] for e in ents)
+        return msgspec.structs.replace(
+            base, total=total, hits=[h for k in ks_ if (h := by_k.get(k))]
         )
-        add_entries = [entry for entry in entries if not isinstance(entry, _ModifiedCandidate)]
-        add_hits = self._hydrate_doc_hits(
-            add_entries, add_counts, request, added_filter, m.AddedChange()
-        )
-        mod_map = {
-            (hit.doc_id, hit.change.old_doc_id): hit
-            for hit in mod_hits
-            if isinstance(hit.change, m.ModifiedChange)
-        }
-        add_map = {hit.doc_id: hit for hit in add_hits}
-        hits: list[m.SearchHit] = []
-        for entry in entries:
-            hit = (
-                mod_map.get((entry.new_doc_id, entry.old_doc_id))
-                if isinstance(entry, _ModifiedCandidate)
-                else add_map.get(entry[2])
-            )
-            if hit is not None:
-                hits.append(hit)
-        return _response(total, hits)
 
     def doc_keys(self, request: m.DocKeysRequest) -> m.DocKeysResponse:
-        if request.locale is not None:
-            _validation.validate_locale(request.locale)
-        _validation.validate_limit(request.limit, self._limits.max_doc_keys_limit, name="limit")
-        _validation.validate_bound(request.offset, self._limits.max_doc_keys_offset, name="offset")
-        resolved_filter = _validate_filters(
-            request,
-            has_beta=self._has_beta,
-            has_dialogue=self._db_conn.has_dialogue,
-            locale=request.locale,
-        )
-        if request.change_kind is not None:
-            _validation.validate_change_kind(request.change_kind)
-            if request.changelog is None:
+        req = request
+        if req.locale is not None:
+            sq.validate_locale(req.locale)
+        sq.validate_bound(req.limit, self._limits.max_doc_keys_limit)
+        sq.validate_bound(req.offset, self._limits.max_doc_keys_offset, "offset")
+        rf = _val_filters(req, self._has_beta, self._db_conn.has_dialogue, req.locale)
+        if req.change_kind is not None:
+            sq.check_enum(req.change_kind, sq.CHANGE_KINDS, "change_kind")
+            if req.changelog is None:
                 raise ValueError("change_kind requires changelog to be set")
-        if (
-            request.change_kind is not None
-            and request.changelog in ("added", "modified")
-            and request.change_kind != request.changelog
-        ):
-            msg = (
-                f"change_kind={request.change_kind!r} "
-                f"conflicts with changelog={request.changelog!r}"
-            )
-            raise ValueError(msg)
-        if request.old_doc_id is not None:
-            if request.changelog not in ("modified", "all"):
+            if req.changelog in ("added", "modified") and req.change_kind != req.changelog:
+                raise ValueError(
+                    f"change_kind={req.change_kind!r} conflicts with changelog={req.changelog!r}"
+                )
+        if req.old_doc_id is not None:
+            if req.changelog not in ("modified", "all"):
                 raise ValueError("old_doc_id requires changelog='modified' or 'all'")
-            if request.change_kind == "added":
+            if req.change_kind == "added":
                 raise ValueError("Cannot combine old_doc_id with change_kind='added'")
-
-        doc_id = request.doc_id
+        did = req.doc_id
         empty = m.DocKeysResponse(
-            doc_id=doc_id,
-            secondary_locale=resolved_filter.secondary_locale,
-            limit=request.limit,
-            offset=request.offset,
+            doc_id=did,
+            secondary_locale=rf.secondary_locale,
+            limit=req.limit,
+            offset=req.offset,
             total=0,
             keys=[],
         )
         with self._db_conn.acquire() as conn:
-            distinct_map = self._distinct_map(conn, [doc_id])
-        if (distinct := distinct_map.get(doc_id)) is None:
-            return empty
-        if request.locale is None:
-            _validation.validate_secondary_locale(resolved_filter.secondary_locale, distinct.locale)
-        if (request.locale is not None and request.locale != distinct.locale) or (
-            resolved_filter.text_sources
-            and distinct.text_source not in resolved_filter.text_sources
-        ):
-            return empty
-        if resolved_filter.first_seen_kind == "value" and (
-            (
-                resolved_filter.first_seen_min_code is not None
-                and distinct.value_first_seen_code < resolved_filter.first_seen_min_code
+            dm = self._dmap(conn, [did])
+            if (dist := dm.get(did)) is None:
+                return empty
+            if req.locale is None:
+                sq.validate_secondary_locale(rf.secondary_locale, dist.locale)
+            v_fs = dist.value_first_seen_code
+            fs_bad = rf.first_seen_kind == "value" and (
+                (rf.first_seen_min_code is not None and v_fs < rf.first_seen_min_code)
+                or (rf.first_seen_max_code is not None and v_fs > rf.first_seen_max_code)
             )
-            or (
-                resolved_filter.first_seen_max_code is not None
-                and distinct.value_first_seen_code > resolved_filter.first_seen_max_code
-            )
-        ):
-            return empty
-        resolved_filter = self._resolve_speaker_filter(resolved_filter, distinct.locale)
-        if resolved_filter.speaker_ids == ():
-            return empty
-        if request.changelog is not None:
-            cl_kind: ChangeKind | None = (
-                "modified"
-                if request.old_doc_id is not None
-                else (
-                    request.change_kind
-                    or (request.changelog if request.changelog != "all" else None)
+            if (
+                (req.locale and req.locale != dist.locale)
+                or (rf.text_sources and dist.text_source not in rf.text_sources)
+                or fs_bad
+            ):
+                return empty
+            if (rf := self._resolve_spk(rf, dist.locale, conn)).speaker_ids == ():
+                return empty
+            if req.changelog is not None:
+                ck: ChangeKind | None = (
+                    "modified"
+                    if req.old_doc_id is not None
+                    else req.change_kind or (None if req.changelog == "all" else req.changelog)
                 )
-            )
-            resolved_filter = msgspec.structs.replace(
-                resolved_filter,
-                changelog_channel=request.channel,
-                changelog_kind=cl_kind,
-                changelog_old_doc_id=request.old_doc_id,
-            )
-        totals = self._count_docs([doc_id], resolved_filter)
-        if doc_id not in totals:
-            return empty
-        with self._db_conn.acquire() as conn:
-            pages = self._fetch_pages(
-                conn, [doc_id], resolved_filter, limit=request.limit, offset=request.offset
-            )
-            hydrated = self._hydrate_keys(
-                conn, [(doc_id, doc_id)], distinct_map, pages, distinct.locale, resolved_filter
-            )
-        return msgspec.structs.replace(empty, total=totals[doc_id], keys=hydrated.get(doc_id, []))
+                rf = msgspec.structs.replace(
+                    rf,
+                    changelog_channel=req.channel,
+                    changelog_kind=ck,
+                    changelog_old_doc_id=req.old_doc_id,
+                )
+            if did not in (tots := self._count_docs([did], rf, conn=conn)):
+                return empty
+            pgs = self._fetch_pages(conn, [did], rf, req.limit, req.offset)
+            hyd = self._hyd_keys(conn, [(did, did)], dm, pgs, dist.locale, rf)
+        return msgspec.structs.replace(empty, total=tots[did], keys=hyd.get(did, []))
 
-    def _fetch_history_entries(
-        self,
-        conn: sqlite3.Connection,
-        *,
-        locale: Locale,
-        text_source: TextSource,
-        text_key: str,
-        channel: Channel,
+    def _hist(
+        self, conn: _Conn, loc: Locale, src: TextSource, tk: str, ch: Channel
     ) -> list[m.KeyHistoryEntry]:
-        channel_sql = " AND r.has_rel = 1" if channel == "REL" else ""
+        cs = " AND r.has_rel = 1" if ch == "REL" else ""
         sql = (
             "SELECT d.doc_id, d.text, d.ruby_json, d.value_first_seen_code, "
             "r.pair_first_seen_code, r.span_id, r.in_latest_rel, r.in_latest_beta "
             "FROM text_records r JOIN distinct_texts d ON d.doc_id = r.doc_id "
-            f"WHERE r.text_source = ? AND r.text_key = ? AND r.locale = ?{channel_sql} "
+            f"WHERE r.text_source = ? AND r.text_key = ? AND r.locale = ?{cs} "
             "ORDER BY r.pair_first_seen_code ASC, r.doc_id ASC"
         )
-        rows = _sql.query_dicts(
-            conn, sql, (TEXT_SOURCE_TO_CODE[text_source], text_key, LOCALE_TO_CODE[locale])
-        )
-        prev_text: str | None = None
-        for row in rows:
-            text = str(row["text"])
-            row["rubies"] = decode_ruby_annotations(str(row["ruby_json"]))
-            row["version_spans"] = self._version_span(_validation.as_int(row["span_id"]), channel)
-            row["pair_first_seen"] = self._version_label(
-                _validation.as_int(row["pair_first_seen_code"])
+        rows = sq.query_dicts(conn, sql, (bm.TEXT_SOURCE_TO_CODE[src], tk, bm.LOCALE_TO_CODE[loc]))
+        prev: str | None = None
+        for r in rows:
+            txt = str(r["text"])
+            r["rubies"] = decode_ruby_annotations(str(r["ruby_json"]))
+            r["version_spans"] = self._vspan(as_int(r["span_id"]), ch)
+            r["pair_first_seen"] = self._vlabel(as_int(r["pair_first_seen_code"]))
+            r["value_first_seen"] = self._vlabel(as_int(r["value_first_seen_code"]))
+            r["diff_from_prev"] = (
+                compute_diff_blocks(prev, txt, locale=loc) if prev is not None else []
             )
-            row["value_first_seen"] = self._version_label(
-                _validation.as_int(row["value_first_seen_code"])
-            )
-            row["diff_from_prev"] = (
-                compute_diff_blocks(prev_text, text, locale=locale) if prev_text is not None else []
-            )
-            prev_text = text
+            prev = txt
         rows.reverse()
-        return _sql.convert_rows(m.KeyHistoryEntry, rows)
+        return convert_rows(m.KeyHistoryEntry, rows)
 
     def history(
         self,
@@ -1483,39 +982,21 @@ class TextService:
         channel: Channel = "REL",
         secondary_locale: Locale | None = None,
     ) -> m.KeyHistoryResponse:
-        _validation.validate_channel(channel, has_beta=self._has_beta)
-        _validation.validate_locale(locale)
-        _validation.validate_text_source(text_source)
-        sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
-        if not (cleaned_key := text_key.strip()):
+        sec = self._val_cl(channel, locale, secondary_locale)
+        sq.check_enum(text_source, ct.TEXT_SOURCES, "text_source")
+        if not (tk := text_key.strip()):
             raise ValueError("text_key cannot be empty")
         with self._db_conn.acquire() as conn:
-            entries = self._fetch_history_entries(
-                conn,
-                locale=locale,
-                text_source=text_source,
-                text_key=cleaned_key,
-                channel=channel,
-            )
-            secondary_entries = (
-                self._fetch_history_entries(
-                    conn,
-                    locale=sec_locale,
-                    text_source=text_source,
-                    text_key=cleaned_key,
-                    channel=channel,
-                )
-                if sec_locale is not None
-                else []
-            )
+            ents = self._hist(conn, locale, text_source, tk, channel)
+            sents = self._hist(conn, sec, text_source, tk, channel) if sec else []
         return m.KeyHistoryResponse(
             locale=locale,
-            secondary_locale=sec_locale,
+            secondary_locale=sec,
             text_source=text_source,
-            text_key=cleaned_key,
+            text_key=tk,
             channel=channel,
-            entries=entries,
-            secondary_entries=secondary_entries,
+            entries=ents,
+            secondary_entries=sents,
         )
 
     def lookup_key(
@@ -1528,105 +1009,41 @@ class TextService:
         include_history: bool = False,
         secondary_locale: Locale | None = None,
     ) -> m.SearchResponse:
-        _validation.validate_channel(channel, has_beta=self._has_beta)
-        _validation.validate_locale(locale)
-        sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
+        sec = self._val_cl(channel, locale, secondary_locale)
         if text_source is not None:
-            _validation.validate_text_source(text_source)
-        if not (cleaned_key := text_key.strip()):
+            sq.check_enum(text_source, ct.TEXT_SOURCES, "text_source")
+        if not (tk := text_key.strip()):
             raise ValueError("text_key cannot be empty")
-        sources: tuple[TextSource, ...] = TEXT_SOURCES if text_source is None else (text_source,)
-        presence = _presence_sql(channel, include_history)
-        presence_sql = f" AND {presence}" if presence is not None else ""
-        source_sql = (
-            "r.text_source = ?"
-            if len(sources) == 1
-            else f"r.text_source IN ({','.join('?' for _ in sources)})"
-        )
-        order_sql = (
-            "r.in_latest_beta DESC, r.in_latest_rel DESC, "
-            f"r.pair_first_seen_code DESC, {_SOURCE_RANK_SQL}, r.doc_id DESC"
-            if channel == "BETA"
-            else (
-                "r.in_latest_rel DESC, r.pair_first_seen_code DESC, "
-                f"{_SOURCE_RANK_SQL}, r.doc_id DESC"
-            )
+        srcs: tuple[TextSource, ...] = ct.TEXT_SOURCES if text_source is None else (text_source,)
+        pres, bpfx = (
+            _pres_sql(channel, include_history),
+            ("r.in_latest_beta DESC, " if channel == "BETA" else ""),
         )
         sql = (
-            f"SELECT {_RECORD_COLS} FROM text_records r "
-            f"WHERE {source_sql} AND r.text_key = ? AND r.locale = ?{presence_sql} "
-            f"ORDER BY {order_sql}"
+            f"SELECT {_REC_COLS} FROM text_records r WHERE {sq.sql_in('r.text_source', len(srcs))} "
+            f"AND r.text_key = ? AND r.locale = ?{f' AND {pres}' if pres else ''} "
+            f"ORDER BY {bpfx}r.in_latest_rel DESC, r.pair_first_seen_code DESC, "
+            f"{_SRC_RANK}, r.doc_id DESC"
         )
-        resolved_filter = _ResolvedTextFilter(
-            channel=channel,
-            include_history=include_history,
-            text_sources=list(sources),
-            first_seen_kind="value",
-            first_seen_min_code=None,
-            first_seen_max_code=None,
-            ref_kinds=[],
-            excel_filename=None,
-            speaker_name=None,
-            talk_role_id=None,
-            collection_id=None,
-            chapter_id=None,
-            activity_id=None,
-            secondary_locale=sec_locale,
-        )
+        rf = ResolvedTextFilter(channel, include_history, srcs, secondary_locale=sec)
+        ps: list[object] = [
+            *(bm.TEXT_SOURCE_TO_CODE[s] for s in srcs),
+            tk,
+            bm.LOCALE_TO_CODE[locale],
+        ]
         hits: list[m.SearchHit] = []
         with self._db_conn.acquire() as conn:
-            records = _sql.query_structs(
-                conn,
-                _TextRecordSqlRow,
-                sql,
-                [
-                    *(TEXT_SOURCE_TO_CODE[src] for src in sources),
-                    cleaned_key,
-                    LOCALE_TO_CODE[locale],
-                ],
-            )
-            if records:
-                distinct_map = self._distinct_map(conn, [rec.doc_id for rec in records])
-                hydrated = self._hydrate_keys(
-                    conn,
-                    [(idx, rec.doc_id) for idx, rec in enumerate(records)],
-                    distinct_map,
-                    {idx: [rec] for idx, rec in enumerate(records)},
-                    locale,
-                    resolved_filter,
+            if recs := sq.query_dicts(conn, sql, ps):
+                dids = [as_int(r["doc_id"]) for r in recs]
+                dm = self._dmap(conn, dids)
+                its = list(enumerate(dids))
+                hyd = self._hyd_keys(
+                    conn, its, dm, {i: [r] for i, r in enumerate(recs)}, locale, rf
                 )
-                for idx, rec in enumerate(records):
-                    if (distinct := distinct_map.get(rec.doc_id)) is None:
-                        continue
-                    hits.append(
-                        m.SearchHit(
-                            doc_id=distinct.doc_id,
-                            locale=distinct.locale,
-                            text_source=distinct.text_source,
-                            text=distinct.text,
-                            rubies=decode_ruby_annotations(distinct.ruby_json),
-                            score=0.0,
-                            value_first_seen=self._version_label(distinct.value_first_seen_code),
-                            in_latest_rel=distinct.in_latest_rel,
-                            in_latest_beta=distinct.in_latest_beta,
-                            total_key_count=1,
-                            keys=hydrated.get(idx, []),
-                        )
-                    )
-        return m.SearchResponse(
-            query=None,
-            locale=locale,
-            secondary_locale=sec_locale,
-            channel=channel,
-            include_history=include_history,
-            changelog=None,
-            sort="newest",
-            limit=None,
-            offset=0,
-            key_limit=1,
-            total=len(hits),
-            hits=hits,
-        )
+                for i, did in its:
+                    if (dist := dm.get(did)) is not None:
+                        hits.append(self._make_hit(dist, 0.0, 1, hyd.get(i, []), None, locale))
+        return self._sr(locale, sec, channel, include_history, hits=hits)
 
     def find_excel_matching_keys(
         self,
@@ -1638,65 +1055,34 @@ class TextService:
         secondary_locale: Locale | None = None,
         max_docs: int = 1_000,
     ) -> tuple[dict[str, float], bool]:
-        _validation.validate_channel(channel, has_beta=self._has_beta)
-        _validation.validate_locale(locale)
-        sec_locale = _validation.validate_secondary_locale(secondary_locale, locale)
-        cleaned = query_text.strip()
-        if not cleaned:
+        sec = self._val_cl(channel, locale, secondary_locale)
+        if not (cleaned := query_text.strip()):
             return {}, False
-        if len(cleaned) > MAX_SEARCH_QUERY_CHARS:
-            raise ValueError(f"query cannot exceed {MAX_SEARCH_QUERY_CHARS} characters")
-        norm_name = normalize_excel_name(filename)
-        if not norm_name:
+        if len(cleaned) > tok.MAX_SEARCH_QUERY_CHARS:
+            raise ValueError(f"query cannot exceed {tok.MAX_SEARCH_QUERY_CHARS} characters")
+        if not (norm := ct.normalize_excel_name(filename)):
             return {}, False
-        locales_to_search: tuple[Locale, ...] = (
-            (locale, sec_locale) if sec_locale is not None else (locale,)
-        )
-        doc_scores: dict[int, float] = {}
-        capped = False
-        fuzzy = m.FuzzyQuery(text=cleaned)
-        for loc in locales_to_search:
-            index = self._index_for(loc)
-            resolved_filter = _ResolvedTextFilter(
-                channel=channel,
-                include_history=False,
-                text_sources=["TextMap"],
-                first_seen_kind="value",
-                first_seen_min_code=None,
-                first_seen_max_code=None,
-                ref_kinds=[],
-                excel_filename=norm_name,
-                speaker_name=None,
-                talk_role_id=None,
-                collection_id=None,
-                chapter_id=None,
-                activity_id=None,
-                secondary_locale=None,
-            )
-            tantivy_query = tq.build_search_query(index, fuzzy, resolved_filter, locale=loc)
-            searcher = index.searcher()
-            result = _run_tantivy(searcher, tantivy_query, max_docs, 0, count=True)
-            if int(getattr(result, "count", None) or 0) > max_docs:
-                capped = True
-            for score, doc_id in _extract_hits(searcher, result):
-                score_f = float(score)
-                prev = doc_scores.get(doc_id)
-                if prev is None or score_f > prev:
-                    doc_scores[doc_id] = score_f
-        if not doc_scores:
-            return {}, capped
-        channel_suffix = "beta" if channel == "BETA" else "rel"
+        dsc, cap, fz = dict[int, float](), False, m.FuzzyQuery(text=cleaned)
+        rf = ResolvedTextFilter(channel, text_sources=("TextMap",), excel_filename=norm)
+        for loc in (locale, sec) if sec else (locale,):
+            idx = self._idx(loc)
+            srch = idx.searcher()
+            res = _tv(srch, tq.build_search_query(idx, fz, rf, locale=loc), max_docs, 0)
+            cap = cap or int(getattr(res, "count", None) or 0) > max_docs
+            for sc, d in _ext_hits(srch, res):
+                if (sf := float(sc)) > dsc.get(d, float("-inf")):
+                    dsc[d] = sf
+        if not dsc:
+            return {}, cap
         sql = (
             "SELECT text_key, doc_id FROM text_records "
-            f"WHERE text_source = {TEXT_SOURCE_TO_CODE['TextMap']} "
-            f"AND doc_id IN ({{ph}}) AND in_latest_{channel_suffix} = 1"
+            f"WHERE text_source = {bm.TEXT_SOURCE_TEXTMAP} AND doc_id IN ({{ph}}) "
+            f"AND in_latest_{channel.lower()} = 1"
         )
-        key_scores: dict[str, float] = {}
+        ksc: dict[str, float] = {}
         with self._db_conn.acquire() as conn:
-            for row in _sql.iter_chunked(conn, sql, list(doc_scores)):
-                text_key = str(row[0])
-                doc_score = doc_scores.get(_validation.as_int(row[1]), 0.0)
-                prev = key_scores.get(text_key)
-                if prev is None or doc_score > prev:
-                    key_scores[text_key] = doc_score
-        return key_scores, capped
+            for rtk, rdid in iter_chunked(conn, sql, list(dsc)):
+                tk, s = str(rtk), dsc.get(as_int(rdid), 0.0)
+                if s > ksc.get(tk, float("-inf")):
+                    ksc[tk] = s
+        return ksc, cap

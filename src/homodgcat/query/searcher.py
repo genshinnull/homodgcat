@@ -5,13 +5,12 @@ from typing import override
 
 import tantivy
 
+from homodgcat.bundle import models as bm
 from homodgcat.bundle.connection import SqliteConnectionPool
 from homodgcat.bundle.manifest import read_manifest_with_sha256, verify_bundle_checksums
-from homodgcat.bundle.models import SQLITE_FILENAME, TANTIVY_DIRNAME, Manifest
 from homodgcat.core.types import LOCALES, CloseableMixin, Locale
-from homodgcat.query import _validation
 from homodgcat.query import models as m
-from homodgcat.query.autocomplete import AutocompleteService
+from homodgcat.query._sql import DEFAULT_QUERY_LIMITS
 from homodgcat.query.dialogue import DialogueService
 from homodgcat.query.excel import ExcelService
 from homodgcat.query.text import TextService
@@ -24,82 +23,31 @@ class BundleSearcher(CloseableMixin):
         *,
         manifest_sha256: str | None,
         verify_checksums: bool = False,
-        limits: m.QueryLimits = _validation.DEFAULT_QUERY_LIMITS,
+        limits: m.QueryLimits = DEFAULT_QUERY_LIMITS,
     ) -> None:
-        self._limits, self._bundle_dir = limits, Path(bundle_dir).resolve()
-        self._manifest, self._manifest_sha256 = read_manifest_with_sha256(
-            self._bundle_dir, expected_manifest_sha256=manifest_sha256
+        self.limits, self.bundle_dir = limits, Path(bundle_dir).resolve()
+        self.manifest, self.manifest_sha256 = read_manifest_with_sha256(
+            self.bundle_dir, expected_manifest_sha256=manifest_sha256
         )
-        if verify_checksums and (
-            errors := verify_bundle_checksums(self._bundle_dir, self._manifest)
-        ):
-            raise ValueError(f"Bundle checksum verification failed: {'; '.join(errors[:5])}")
-        has_beta = self._manifest.latest_beta is not None
-        self._conn = SqliteConnectionPool(self._bundle_dir / SQLITE_FILENAME)
+        if verify_checksums and (errs := verify_bundle_checksums(self.bundle_dir, self.manifest)):
+            raise ValueError(f"Bundle checksum verification failed: {'; '.join(errs[:5])}")
+        has_beta = self.manifest.latest_beta is not None
+        self._conn = SqliteConnectionPool(self.bundle_dir / bm.SQLITE_FILENAME)
+        tdir = self.bundle_dir / bm.TANTIVY_DIRNAME
         try:
-            autocomplete = AutocompleteService(self._conn, limits=limits)
             self._indexes: dict[Locale, tantivy.Index] = {
-                locale: tantivy.Index.open(str(self._bundle_dir / TANTIVY_DIRNAME / locale.lower()))
-                for locale in LOCALES
+                loc: tantivy.Index.open(str(tdir / loc.lower())) for loc in LOCALES
             }
-            self._text = TextService(
-                db_conn=self._conn,
-                indexes=self._indexes,
-                version_labels=self._conn.version_labels,
-                version_spans=self._conn.version_spans,
-                has_beta=has_beta,
-                limits=limits,
-            )
-            self._dialogue = DialogueService(
-                db_conn=self._conn,
-                autocomplete=autocomplete,
-                manifest=self._manifest,
-                has_beta=has_beta,
-                limits=limits,
-            )
-            self._excel = ExcelService(
-                db_conn=self._conn,
-                autocomplete=autocomplete,
-                manifest=self._manifest,
-                has_beta=has_beta,
-                version_labels=self._conn.version_labels,
-                text_service=self._text,
-                limits=limits,
-            )
+            c, man = self._conn, self.manifest
+            self.text = TextService(c, self._indexes, has_beta, limits)
+            self.dialogue = DialogueService(c, man, limits)
+            self.excel = ExcelService(c, man, self.text, limits)
         except Exception:
             self._conn.close()
             raise
 
-    @property
-    def bundle_dir(self) -> Path:
-        return self._bundle_dir
-
-    @property
-    def manifest(self) -> Manifest:
-        return self._manifest
-
-    @property
-    def manifest_sha256(self) -> str:
-        return self._manifest_sha256
-
-    @property
-    def limits(self) -> m.QueryLimits:
-        return self._limits
-
-    @property
-    def text(self) -> TextService:
-        return self._text
-
-    @property
-    def dialogue(self) -> DialogueService:
-        return self._dialogue
-
-    @property
-    def excel(self) -> ExcelService:
-        return self._excel
-
     @override
     def close(self) -> None:
-        self._excel.clear_cache()
+        self.excel.clear_cache()
         self._indexes.clear()
         self._conn.close()
