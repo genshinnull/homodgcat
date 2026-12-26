@@ -1,19 +1,31 @@
 from __future__ import annotations
 
-import itertools
+import operator
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import cast
+from typing import Literal, TypedDict, Unpack, cast
 
 from homodgcat.core.types import Channel
-from homodgcat.schemas import helpers
-from homodgcat.schemas import models as schema_models
+from homodgcat.schemas import helpers as hp
+from homodgcat.schemas import models as sm
+from homodgcat.schemas.helpers import Doc, Rows
 
-_CAMEL_1 = re.compile(r"(.)([A-Z][a-z]+)")
-_CAMEL_2 = re.compile(r"([a-z0-9])([A-Z])")
-_DICT_GET = dict.get
-_REPEAT = itertools.repeat
+_CAMEL_1, _CAMEL_2 = re.compile(r"(.)([A-Z][a-z]+)"), re.compile(r"([a-z0-9])([A-Z])")
+type FkRank = Literal["hits", "strict", "non_empty"]
+type _Rank = Literal["dominant", "strict"] | None
+
+
+class FkOpts(TypedDict, total=False):
+    lst: bool
+    div: int
+    ex: set[str] | None
+    rate: float | None
+    n: int
+    rank: FkRank | None
+    factor: float
+    pos2: bool
+    filt: Callable[[str], bool] | None
 
 
 def tier3_disambiguate(
@@ -37,399 +49,299 @@ def finalize_field(
     resolved_so_far: dict[str, str],
     channel: Channel,
     detail_note: str = "",
-) -> tuple[str, schema_models.FieldDiagnostic]:
-    def _diag(
-        raw_key: str, tier: schema_models.ResolutionTier, detail: str
-    ) -> tuple[str, schema_models.FieldDiagnostic]:
-        return raw_key, schema_models.FieldDiagnostic(
-            source=table_path,
-            canonical_field=canonical_field,
-            raw_key=raw_key,
-            tier=tier,
-            detail=detail,
+) -> tuple[str, sm.FieldDiagnostic]:
+    pfx = canonical_field.rpartition(".")[0]
+    used = {raw for c, raw in resolved_so_far.items() if c.rpartition(".")[0] == pfx}
+    if not (cands := [c for c in tier1_candidates if c not in used]):
+        raise sm.SchemaResolutionError(
+            f"Failed to resolve {table_path}.{canonical_field}: 0 Tier 1 candidates"
         )
-
-    parent_prefix = canonical_field.rpartition(".")[0]
-    used = {
-        raw for canon, raw in resolved_so_far.items() if canon.rpartition(".")[0] == parent_prefix
-    }
-    if not (candidates := [cand for cand in tier1_candidates if cand not in used]):
-        raise schema_models.SchemaResolutionError(
-            f"Failed to resolve {table_path}.{canonical_field}: "
-            f"0 Tier 1 candidates ({detail_note or 'no matching column'})"
+    if len(cands) == 1:
+        raw, tier, detail = cands[0], "tier1", detail_note or "unique structural candidate"
+    else:
+        t3_k, t3_d = tier3_disambiguate(
+            canonical_field=canonical_field, candidates=cands, channel=channel
         )
-    if len(candidates) == 1:
-        return _diag(candidates[0], "tier1", detail_note or "unique structural candidate")
-    tier3_winner, tier3_detail = tier3_disambiguate(
-        canonical_field=canonical_field, candidates=candidates, channel=channel
-    )
-    if tier3_winner is not None:
-        return _diag(tier3_winner, "tier3", tier3_detail)
-    raise schema_models.SchemaResolutionError(
-        f"Ambiguous resolution for {table_path}.{canonical_field}: "
-        f"{len(candidates)} candidates remain {candidates!r}"
+        if not t3_k:
+            raise sm.SchemaResolutionError(
+                f"Ambiguous resolution for {table_path}.{canonical_field}: {cands!r}"
+            )
+        raw, tier, detail = t3_k, "tier3", t3_d
+    t = cast("sm.ResolutionTier", tier)
+    return raw, sm.FieldDiagnostic(
+        source=table_path, canonical_field=canonical_field, raw_key=raw, tier=t, detail=detail
     )
 
 
 def dominant_leader(
-    scored: Sequence[tuple[str, float]], factor: float, *, require_positive_second: bool = False
+    pairs: Iterable[tuple[str, float]],
+    factor: float = 2.0,
+    *,
+    pos2: bool = False,
+    strict: bool = False,
 ) -> list[str]:
-    if (
-        len(scored) >= 2
-        and (not require_positive_second or scored[1][1] > 0)
-        and scored[0][1] >= scored[1][1] * factor
-    ):
-        return [scored[0][0]]
-    return [key for key, _ in scored]
+    sc = sorted(pairs, key=lambda x: (-x[1], x[0]))
+    if strict:
+        return [k for k, v in sc if v == sc[0][1]] if sc else []
+    if len(sc) >= 2 and (not pos2 or sc[1][1] > 0) and sc[0][1] >= sc[1][1] * factor:
+        return [sc[0][0]]
+    return [k for k, _ in sc]
+
+
+def shortest_leader(asc: Sequence[tuple[str, float]], factor: float) -> list[str]:
+    if len(asc) >= 2 and asc[0][1] > 0 and asc[1][1] >= asc[0][1] * factor:
+        return [asc[0][0]]
+    return [k for k, _ in asc]
 
 
 def split_pair_by_ratio(
-    scored_desc: Sequence[tuple[str, float]], factor: float, *, require_positive: bool = False
+    desc: Sequence[tuple[str, float]], factor: float
 ) -> tuple[list[str], list[str]]:
-    if (
-        len(scored_desc) == 2
-        and (not require_positive or (scored_desc[0][1] > 0 and scored_desc[1][1] > 0))
-        and scored_desc[0][1] >= scored_desc[1][1] * factor
-    ):
-        return [scored_desc[0][0]], [scored_desc[1][0]]
-    all_keys = [key for key, _ in scored_desc]
-    return all_keys, all_keys
+    if len(desc) == 2 and desc[1][1] > 0 and desc[0][1] >= desc[1][1] * factor:
+        return [desc[0][0]], [desc[1][0]]
+    keys = [k for k, _ in desc]
+    return keys, keys
 
 
 @dataclass(slots=True)
 class ResolverEnv:
-    cache: helpers.SnapshotDataCache
+    cache: hp.SnapshotDataCache
     textmap_keys: set[int]
-    textmap_lengths: helpers.TextMapLengths
+    textmap_lengths: hp.TextMapLengths
     channel: Channel
-    cfg: schema_models.ResolverConfig
-    sources_out: dict[str, schema_models.SourceFieldMapping] = field(default_factory=dict)
-    diagnostics: list[schema_models.FieldDiagnostic] = field(default_factory=list)
+    cfg: sm.ResolverConfig
+    sources_out: dict[str, sm.SourceFieldMapping] = field(default_factory=dict)
+    diagnostics: list[sm.FieldDiagnostic] = field(default_factory=list)
 
-    def scope(
-        self,
-        source: str,
-        rows: Sequence[Mapping[str, object]],
-        *,
-        required_element_keys: tuple[str, ...] = (),
-    ) -> SourceScope:
-        return SourceScope(self, source, rows, {}, required_element_keys=required_element_keys)
+    def scope(self, source: str, rows: Rows, *, req_keys: tuple[str, ...] = ()) -> SourceScope:
+        return SourceScope(self, source, rows, {}, req_keys)
 
     def excel(self, table_path: str) -> SourceScope:
         return self.scope(table_path, self.cache.excel_rows(table_path))
 
-    def binoutput(
-        self, source_group: str, *, max_files: int | None = None
-    ) -> tuple[SourceScope, str]:
-        docs = self.cache.binoutput_group_values(source_group, max_files=max_files)
-        dom_docs, dom_key = helpers.select_dominant_binoutput_docs(docs)
-        required_element_keys = helpers.detect_required_element_keys(dom_docs, dom_key)
-        if required_element_keys:
-            dom_docs = [
-                doc
-                for doc in dom_docs
-                if helpers.doc_matches_required_element_keys(doc, dom_key, required_element_keys)
-            ]
-        return self.scope(
-            source_group, dom_docs, required_element_keys=required_element_keys
-        ), dom_key
+    def binoutput(self, group: str, *, max_files: int | None = None) -> tuple[SourceScope, str]:
+        docs = self.cache.binoutput_group_values(group, max_files=max_files)
+        dom, dk = hp.select_dominant_binoutput_docs(docs)
+        if req := hp.detect_required_element_keys(dom, dk):
+            dom = [d for d in dom if hp.doc_matches_required_element_keys(d, dk, req)]
+        return self.scope(group, dom, req_keys=req), dk
 
-    def finish(self, scope: SourceScope, order: Sequence[str] | None = None) -> None:
-        fields = (
-            {key: scope.resolved[key] for key in order}
-            if order is not None
-            else dict(scope.resolved)
-        )
-        self.sources_out[scope.source_path] = schema_models.SourceFieldMapping(
-            fields=fields,
-            required_element_keys=scope.required_element_keys,
-        )
+    def finish(self, s: SourceScope, *, ordered: bool = False) -> None:
+        ks = sm.ALL_SCHEMA_SOURCES[s.source_path]
+        fields = {k: s.resolved[k] for k in ks} if ordered else dict(s.resolved)
+        self.sources_out[s.source_path] = sm.SourceFieldMapping(fields, s.required_element_keys)
 
 
+@dataclass(slots=True)
 class SourceScope:
-    __slots__ = (
-        "cfg",
-        "env",
-        "profile",
-        "required_element_keys",
-        "resolved",
-        "rows",
-        "source_path",
-    )
+    env: ResolverEnv
+    source_path: str
+    rows: Rows
+    resolved: dict[str, str]
+    required_element_keys: tuple[str, ...] = ()
+    cfg: sm.ResolverConfig = field(init=False)
+    profile: hp.SourceProfile = field(init=False)
 
-    def __init__(
-        self,
-        env: ResolverEnv,
-        source_path: str,
-        rows: Sequence[Mapping[str, object]],
-        resolved: dict[str, str],
-        *,
-        required_element_keys: tuple[str, ...] = (),
-    ) -> None:
-        self.env, self.cfg, self.source_path = env, env.cfg, source_path
-        self.rows, self.resolved, self.profile = rows, resolved, env.cache.source_profile(rows)
-        env.cache.record_source_rows(source_path, rows)
-        self.required_element_keys = required_element_keys
+    def __post_init__(self) -> None:
+        self.cfg, self.profile = self.env.cfg, self.env.cache.source_profile(self.rows)
+        self.env.cache.record_source_rows(self.source_path, self.rows)
 
-    def with_rows(self, rows: Sequence[Mapping[str, object]]) -> SourceScope:
+    def with_rows(self, rows: Rows) -> SourceScope:
         return SourceScope(
-            self.env,
-            self.source_path,
-            rows,
-            self.resolved,
-            required_element_keys=self.required_element_keys,
+            self.env, self.source_path, rows, self.resolved, self.required_element_keys
         )
 
-    def nested(
-        self, raw_key: str, *, precomputed: Mapping[str, list[dict[str, object]]] | None = None
+    def keys(self, kind: sm.FieldKind) -> tuple[str, ...]:
+        return self.profile.keys_of_kind(kind)
+
+    def ids(self, raw_key: str, *, pos: bool = False) -> set[int]:
+        return hp.collect_int_ids(self.rows, raw_key, positive_only=pos)
+
+    def nested(self, raw_key: str, pre: Mapping[str, list[Doc]] | None = None) -> SourceScope:
+        pc = pre.get(raw_key) if pre else None
+        return self.with_rows(self.env.cache.nested_rows(self.rows, raw_key, precomputed=pc))
+
+    def enter(
+        self, field_name: str, cands: Sequence[str], pre: Mapping[str, list[Doc]] | None = None
     ) -> SourceScope:
-        nested_rows = self.env.cache.nested_rows(
-            self.rows,
-            raw_key,
-            kind_mask=self.profile.kind_masks.get(raw_key, 0),
-            precomputed=precomputed[raw_key]
-            if precomputed is not None and raw_key in precomputed
-            else None,
-        )
-        return self.with_rows(nested_rows)
+        return self.nested(self.resolve(field_name, cands), pre)
 
-    def resolve(self, field_name: str, candidates: Sequence[str], detail: str = "") -> str:
-        raw_key, diag = finalize_field(
+    def resolve(self, field_name: str, candidates: Sequence[str]) -> str:
+        raw, diag = finalize_field(
             table_path=self.source_path,
             canonical_field=field_name,
             tier1_candidates=candidates,
             resolved_so_far=self.resolved,
             channel=self.env.channel,
-            detail_note=detail,
         )
-        self.resolved[field_name] = raw_key
+        self.resolved[field_name] = raw
         self.env.diagnostics.append(diag)
-        return raw_key
+        return raw
 
-    def unique_id_cands(self, *, exclude: set[str] | None = None) -> list[str]:
-        total = len(self.rows)
-        if not total:
+    def opt(self, field_name: str, candidates: Sequence[str]) -> str | None:
+        return self.resolve(field_name, candidates) if candidates else None
+
+    def unique_id_cands(self, *, ex: set[str] | None = None) -> list[str]:
+        if not (tot := len(self.rows)):
             return []
-        min_cov = self.cfg.min_id_coverage
-        _type, _int = type, int
-        is_dict_rows = _type(self.rows[0]) is dict
-        matches: list[str] = []
-        if is_dict_rows:
-            dict_rows = cast("Sequence[dict[str, object]]", self.rows)
-            for key in self.profile.keys_of_kind("int"):
-                if exclude and key in exclude:
-                    continue
-                vals = list(map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))
-                missing = vals.count(None)
-                present = total - missing
-                if present == 0 or (present / total) < min_cov:
-                    continue
+        out: list[str] = []
+        for k in self.keys("int"):
+            if ex and k in ex:
+                continue
+            vals = list(hp.col_vals(self.rows, k))
+            present = tot - (missing := vals.count(None))
+            if present and present / tot >= self.cfg.min_id_coverage:
                 uniq: set[object] = set(vals)
                 if missing:
                     uniq.discard(None)
                 if len(uniq) == present and min(cast("Iterable[int]", uniq)) > 0:
-                    matches.append(key)
-            return matches
-        for key in self.profile.keys_of_kind("int"):
-            if exclude and key in exclude:
-                continue
-            seen: set[int] = set()
-            seen_add = seen.add
-            valid = True
-            missing = 0
-            for row in self.rows:
-                val = row.get(key)
-                if val is None:
-                    missing += 1
-                    if (total - missing) / total < min_cov:
-                        valid = False
-                        break
-                    continue
-                if _type(val) is _int or helpers.is_strict_int(val):
-                    int_val = val
-                else:
-                    valid = False
-                    break
-                if int_val <= 0 or int_val in seen:
-                    valid = False
-                    break
-                seen_add(int_val)
-            if valid and seen and (len(seen) / total) >= min_cov:
-                matches.append(key)
-        return matches
+                    out.append(k)
+        return out
 
-    def unique_id(self, field_name: str = "id", *, exclude: set[str] | None = None) -> str:
-        return self.resolve(
-            field_name, self.unique_id_cands(exclude=exclude), "unique positive int primary key"
-        )
+    def unique_id(self, field_name: str = "id", *, ex: set[str] | None = None) -> str:
+        return self.resolve(field_name, self.unique_id_cands(ex=ex))
 
-    def pos_int_cands(
-        self, *, min_coverage: float = 0.0, exclude: set[str] | None = None
-    ) -> list[str]:
-        total = len(self.rows)
-        if not total:
+    def pos_ints(self, cov: float = 0.0, *, ex: set[str] | None = None) -> list[str]:
+        if not (tot := len(self.rows)):
             return []
-        _type, _int = type, int
-        rows = self.rows
-        matches: list[str] = []
-        if _type(rows[0]) is dict:
-            dict_rows = cast("Sequence[dict[str, object]]", rows)
-            if min_coverage <= 0.0:
-                for key in self.profile.keys_of_kind("int"):
-                    if exclude and key in exclude:
-                        continue
-                    nz = cast(
-                        "list[int]",
-                        list(filter(None, map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))),
-                    )
-                    if nz and max(nz) > 0:
-                        matches.append(key)
-                return matches
-            for key in self.profile.keys_of_kind("int"):
-                if exclude and key in exclude:
-                    continue
-                nz = cast(
-                    "list[int]",
-                    list(filter(None, map(_DICT_GET, dict_rows, _REPEAT(key), strict=False))),
-                )
-                if not nz or (len(nz) / total) < min_coverage:
-                    continue
-                if min(nz) > 0 or (sum(1 for val in nz if val > 0) / total) >= min_coverage:
-                    matches.append(key)
-            return matches
-        if min_coverage <= 0.0:
-            for key in self.profile.keys_of_kind("int"):
-                if exclude and key in exclude:
-                    continue
-                for row in rows:
-                    if (
-                        (val := row.get(key))
-                        and (_type(val) is _int or helpers.is_strict_int(val))
-                        and val > 0
-                    ):
-                        matches.append(key)
-                        break
-            return matches
-        for key in self.profile.keys_of_kind("int"):
-            if exclude and key in exclude:
+        out: list[str] = []
+        for k in self.keys("int"):
+            if ex and k in ex:
                 continue
-            hits = 0
-            misses = 0
-            for row in rows:
-                if (
-                    (val := row.get(key))
-                    and (_type(val) is _int or helpers.is_strict_int(val))
-                    and val > 0
-                ):
-                    hits += 1
-                    if hits / total >= min_coverage:
-                        matches.append(key)
-                        break
-                else:
-                    misses += 1
-                    if (total - misses) / total < min_coverage:
-                        break
-        return matches
-
-    def tm_ranked(self, *, min_rate: float | None = None) -> list[tuple[str, float]]:
-        threshold = self.cfg.min_textmap_hit_rate if min_rate is None else min_rate
-        scored = [
-            (key, float(stats[1]))
-            for key in self.profile.keys_of_kind("int")
+            if not (nz := list(cast("Iterable[int]", filter(None, hp.col_vals(self.rows, k))))):
+                continue
             if (
-                stats := helpers.int_hit_stats(
-                    self.rows,
-                    key,
-                    self.env.textmap_keys,
-                    positive_only=False,
-                    strict_int=True,
-                )
-            )[1]
+                max(nz) > 0
+                if cov <= 0.0
+                else (len(nz) / tot >= cov and (min(nz) > 0 or sum(v > 0 for v in nz) / tot >= cov))
+            ):
+                out.append(k)
+        return out
+
+    def rank_unique(self, cands: Sequence[str]) -> list[str]:
+        if len(cands) <= 1:
+            return list(cands)
+        return dominant_leader((k, float(len(self.ids(k, pos=True)))) for k in cands)
+
+    def tm_stats(self, rate: float | None = None) -> list[tuple[str, float, float]]:
+        thr, tm = self.cfg.min_textmap_hit_rate if rate is None else rate, self.env.textmap_keys
+        res = [
+            (k, float(st[1]), st[2])
+            for k in self.keys("int")
+            if (st := hp.int_hit_stats(self.rows, k, tm, positive_only=False, strict_int=True))[1]
             >= self.cfg.min_textmap_matches
-            and stats[2] >= threshold
+            and st[2] >= thr
         ]
-        scored.sort(key=lambda item: item[1], reverse=True)
-        return scored
+        res.sort(key=lambda x: x[1], reverse=True)
+        return res
 
-    def tm_cands(self, *, min_rate: float | None = None) -> list[str]:
-        return [key for key, _ in self.tm_ranked(min_rate=min_rate)]
+    def tm_cands(self, rate: float | None = None) -> list[str]:
+        return [k for k, _, _ in self.tm_stats(rate)]
 
-    def fk_cands(
-        self,
-        target_ids: set[int],
-        *,
-        is_list: bool = False,
-        divisor: int = 1,
-        exclude: set[str] | None = None,
-        min_rate: float | None = None,
-        min_matches: int = 1,
-    ) -> list[str]:
-        threshold = self.cfg.min_fk_join_rate if min_rate is None else min_rate
-        kind: schema_models.FieldKind = "int_list" if is_list else "int"
-        return [
-            key
-            for key in self.profile.keys_of_kind(kind)
-            if (not exclude or key not in exclude)
-            and (
-                stats := (
-                    helpers.int_list_fk_stats(self.rows, key, target_ids, strict_int_list=True)
-                    if is_list
-                    else helpers.int_hit_stats(
-                        self.rows, key, target_ids, divisor=divisor, strict_int=True
-                    )
-                )
-            )[1]
-            >= min_matches
-            and stats[2] >= threshold
-        ]
+    def tm_high(self, ranked: Sequence[tuple[str, float, float]]) -> list[str]:
+        cut = (ranked[0][1] if ranked else 0.0) * 0.5
+        return [k for k, h, _ in ranked if h >= cut] or [k for k, _, _ in ranked]
 
-    def fk(
-        self,
-        field_name: str,
-        target_ids: set[int],
-        *,
-        is_list: bool = False,
-        divisor: int = 1,
-        exclude: set[str] | None = None,
-        min_rate: float | None = None,
-        min_matches: int = 1,
-    ) -> str:
-        candidates = self.fk_cands(
-            target_ids,
-            is_list=is_list,
-            divisor=divisor,
-            exclude=exclude,
-            min_rate=min_rate,
-            min_matches=min_matches,
+    def tm_len_desc(self, keys: Sequence[str]) -> list[tuple[str, float]]:
+        al, tl = hp.textmap_avg_length, self.env.textmap_lengths
+        return sorted(((k, al(self.rows, k, tl)) for k in keys), key=lambda x: (-x[1], x[0]))
+
+    def tm_top_by_rate(self, rate: float | None = None) -> list[tuple[str, float]]:
+        al, tl = hp.textmap_avg_length, self.env.textmap_lengths
+        scored = [(k, r, al(self.rows, k, tl)) for k, _, r in self.tm_stats(rate)]
+        cut = max(0.90, max((r for _, r, _ in scored), default=0.0) - 0.05)
+        top = sorted(
+            [x for x in scored if x[1] >= cut] or scored,
+            key=lambda x: (x[2] if x[2] > 0 else float("inf"), x[0]),
         )
-        return self.resolve(field_name, candidates, "int_list FK" if is_list else "int FK")
+        return [(k, ln) for k, _, ln in top]
 
-    def str_prefix_cands(self, prefix: str) -> list[str]:
-        return helpers.keys_with_prefix(self.rows, self.profile.keys_of_kind("str"), prefix)
+    def fk_cands(self, targets: set[int], **kw: Unpack[FkOpts]) -> list[str]:
+        if not targets:
+            return []
+        lst, div, ex = kw.get("lst", False), kw.get("div", 1), kw.get("ex")
+        rate, n, rank = kw.get("rate"), kw.get("n", 1), kw.get("rank")
+        factor, pos2, filt = kw.get("factor", 2.0), kw.get("pos2", False), kw.get("filt")
+        thr, s_idx = (
+            self.cfg.min_fk_join_rate if rate is None else rate,
+            0 if rank == "non_empty" else 1,
+        )
+        out: list[tuple[str, float]] = []
+        for k in self.keys("int_list" if lst else "int"):
+            if (ex and k in ex) or (filt is not None and not filt(k)):
+                continue
+            st = (
+                hp.int_list_fk_stats(self.rows, k, targets, strict_int_list=True)
+                if lst
+                else hp.int_hit_stats(self.rows, k, targets, divisor=div, strict_int=True)
+            )
+            if st[1] >= n and st[2] >= thr:
+                out.append((k, float(st[s_idx])))
+        if rank is None:
+            return [k for k, _ in out]
+        return dominant_leader(out, factor, pos2=pos2, strict=rank in ("strict", "non_empty"))
 
-    def str_prefix(self, field_name: str, prefix: str) -> str:
-        return self.resolve(field_name, self.str_prefix_cands(prefix), f"{prefix}* enum")
+    def fk(self, field_name: str, targets: set[int], **kw: Unpack[FkOpts]) -> str:
+        return self.resolve(field_name, self.fk_cands(targets, **kw))
+
+    def fk_opt(self, field_name: str, targets: set[int], **kw: Unpack[FkOpts]) -> str | None:
+        return self.opt(field_name, self.fk_cands(targets, **kw))
+
+    def pfx_cands(self, prefix: str) -> list[str]:
+        return self.str_match(operator.methodcaller("startswith", prefix))
+
+    def pfx(self, field_name: str, prefix: str) -> str:
+        return self.resolve(field_name, self.pfx_cands(prefix))
+
+    def str_match(self, pred: Callable[[str], bool], *, rank: _Rank = None) -> list[str]:
+        ks = self.keys("str")
+        if rank is None:
+            return [k for k in ks if any(map(pred, hp.str_vals(self.rows, k)))]
+        scored = [(k, float(h)) for k in ks if (h := sum(map(pred, hp.str_vals(self.rows, k)))) > 0]
+        return dominant_leader(scored, strict=rank == "strict")
+
+    def str_opt(
+        self, field_name: str, pred: Callable[[str], bool], *, rank: _Rank = None
+    ) -> str | None:
+        return self.opt(field_name, self.str_match(pred, rank=rank))
+
+    def nested_matching(
+        self, kind: sm.FieldKind, scorer: Callable[[list[Doc]], float], *, rank: _Rank = None
+    ) -> tuple[list[str], dict[str, list[Doc]]]:
+        by_key, scored = dict[str, list[Doc]](), list[tuple[str, float]]()
+        for k in self.keys(kind):
+            if (nr := self.env.cache.nested_rows(self.rows, k)) and (sc := scorer(nr)) > 0:
+                by_key[k] = nr
+                scored.append((k, sc))
+        res = list(by_key) if rank is None else dominant_leader(scored, strict=rank == "strict")
+        return res, by_key
 
     def find_nested_by_prefix(
-        self, kind: schema_models.FieldKind, prefix: str
-    ) -> tuple[list[str], dict[str, list[dict[str, object]]]]:
-        kind_masks = self.profile.kind_masks
-        rows_by_key: dict[str, list[dict[str, object]]] = {}
-        _type, _str = type, str
-        for key in self.profile.keys_of_kind(kind):
-            nested_rows = self.env.cache.nested_rows(
-                self.rows, key, kind_mask=kind_masks.get(key, 0)
-            )
-            if not nested_rows:
-                continue
-            has_any = False
-            for row in nested_rows:
-                for val in row.values():
-                    if (_type(val) is _str or isinstance(val, _str)) and val.startswith(prefix):
-                        has_any = True
-                        break
-                if has_any:
-                    break
-            if has_any and self.with_rows(nested_rows).str_prefix_cands(prefix):
-                rows_by_key[key] = nested_rows
-        return list(rows_by_key), rows_by_key
+        self, kind: sm.FieldKind, prefix: str
+    ) -> tuple[list[str], dict[str, list[Doc]]]:
+        def _sc(nr: list[Doc]) -> float:
+            ok = any(isinstance(v, str) and v.startswith(prefix) for r in nr for v in r.values())
+            return float(len(nr)) if ok and self.with_rows(nr).pfx_cands(prefix) else 0.0
+
+        return self.nested_matching(kind, _sc)
+
+    def resolve_cond(
+        self,
+        field_name: str,
+        prefix: str,
+        param_kind: sm.FieldKind,
+        *,
+        comb: str | None = None,
+        highest: bool = False,
+        opt: bool = False,
+    ) -> None:
+        cands, by_key = self.find_nested_by_prefix("dict_list", prefix)
+        if not cands and opt:
+            return
+        if highest and len(cands) > 1:
+            cands = dominant_leader(((k, float(len(by_key[k]))) for k in cands), strict=True)
+        cs = self.enter(field_name, cands, by_key)
+        if comb is not None and (not opt or self.pfx_cands("LOGIC_")):
+            self.pfx(comb, "LOGIC_")
+        cs.pfx(f"{field_name}.type", prefix)
+        cs.resolve(f"{field_name}.param", cs.keys(param_kind))

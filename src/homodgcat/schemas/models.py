@@ -17,284 +17,213 @@ FieldKind = Literal[
 ]
 ResolutionTier = Literal["tier1", "tier1+identical_twin", "tier3"]
 
-MANUAL_TEXTMAP_TABLE = "ExcelBinOutput/ManualTextMapConfigData.json"
-LOCALIZATION_TABLE = "ExcelBinOutput/LocalizationExcelConfigData.json"
-DOCUMENT_TABLE = "ExcelBinOutput/DocumentExcelConfigData.json"
-WEAPON_TABLE = "ExcelBinOutput/WeaponExcelConfigData.json"
-RELIQUARY_TABLE = "ExcelBinOutput/ReliquaryExcelConfigData.json"
-AVATAR_COSTUME_TABLE = "ExcelBinOutput/AvatarCostumeExcelConfigData.json"
-AVATAR_FLYCLOAK_TABLE = "ExcelBinOutput/AvatarFlycloakExcelConfigData.json"
+_XL, _BO = "ExcelBinOutput/", "BinOutput/"
+MANUAL_TEXTMAP_TABLE = f"{_XL}ManualTextMapConfigData.json"
+LOCALIZATION_TABLE = f"{_XL}LocalizationExcelConfigData.json"
+DOCUMENT_TABLE = f"{_XL}DocumentExcelConfigData.json"
+WEAPON_TABLE = f"{_XL}WeaponExcelConfigData.json"
+RELIQUARY_TABLE = f"{_XL}ReliquaryExcelConfigData.json"
+AVATAR_COSTUME_TABLE = f"{_XL}AvatarCostumeExcelConfigData.json"
+AVATAR_FLYCLOAK_TABLE = f"{_XL}AvatarFlycloakExcelConfigData.json"
+NPC_TABLE = f"{_XL}NpcExcelConfigData.json"
+AVATAR_TABLE = f"{_XL}AvatarExcelConfigData.json"
+HOMEWORLD_NPC_TABLE = f"{_XL}HomeWorldNPCExcelConfigData.json"
+HOMEWORLD_EVENT_TABLE = f"{_XL}HomeWorldEventExcelConfigData.json"
+FURNITURE_SUITE_TABLE = f"{_XL}FurnitureSuiteExcelConfigData.json"
+HOMEWORLD_FURNITURE_TABLE = f"{_XL}HomeWorldFurnitureExcelConfigData.json"
+QUEST_PRIMARY_SCENERY_TABLE = f"{_XL}QuestPrimarySceneryExcelConfigData.json"
+GADGET_TABLE = f"{_XL}GadgetExcelConfigData.json"
+MAIN_QUEST_TABLE = f"{_XL}MainQuestExcelConfigData.json"
+CHAPTER_TABLE = f"{_XL}ChapterExcelConfigData.json"
+NEW_ACTIVITY_TABLE = f"{_XL}NewActivityExcelConfigData.json"
+NEW_ACTIVITY_MAIN_QUEST_TABLE = f"{_XL}NewActivityMainQuestDataExcelConfigData.json"
+ANECDOTE_TABLE = f"{_XL}AnecdoteExcelConfigData.json"
+REMINDER_TABLE = f"{_XL}ReminderExcelConfigData.json"
+QUEST_CODEX_TABLE = f"{_XL}QuestCodexExcelConfigData.json"
+MAIN_QUEST_FMT_RELATE_TABLE = f"{_XL}MainQuestFmtQuestRelateExcelConfigData.json"
+TALK_EXCEL_TABLE = f"{_XL}TalkExcelConfigData*.json"
 
-NPC_TABLE = "ExcelBinOutput/NpcExcelConfigData.json"
-AVATAR_TABLE = "ExcelBinOutput/AvatarExcelConfigData.json"
-HOMEWORLD_NPC_TABLE = "ExcelBinOutput/HomeWorldNPCExcelConfigData.json"
-HOMEWORLD_EVENT_TABLE = "ExcelBinOutput/HomeWorldEventExcelConfigData.json"
-FURNITURE_SUITE_TABLE = "ExcelBinOutput/FurnitureSuiteExcelConfigData.json"
-HOMEWORLD_FURNITURE_TABLE = "ExcelBinOutput/HomeWorldFurnitureExcelConfigData.json"
-QUEST_PRIMARY_SCENERY_TABLE = "ExcelBinOutput/QuestPrimarySceneryExcelConfigData.json"
-GADGET_TABLE = "ExcelBinOutput/GadgetExcelConfigData.json"
-MAIN_QUEST_TABLE = "ExcelBinOutput/MainQuestExcelConfigData.json"
-CHAPTER_TABLE = "ExcelBinOutput/ChapterExcelConfigData.json"
-NEW_ACTIVITY_TABLE = "ExcelBinOutput/NewActivityExcelConfigData.json"
-NEW_ACTIVITY_MAIN_QUEST_TABLE = "ExcelBinOutput/NewActivityMainQuestDataExcelConfigData.json"
-ANECDOTE_TABLE = "ExcelBinOutput/AnecdoteExcelConfigData.json"
-REMINDER_TABLE = "ExcelBinOutput/ReminderExcelConfigData.json"
-QUEST_CODEX_TABLE = "ExcelBinOutput/QuestCodexExcelConfigData.json"
-MAIN_QUEST_FMT_RELATE_TABLE = "ExcelBinOutput/MainQuestFmtQuestRelateExcelConfigData.json"
-TALK_EXCEL_TABLE = "ExcelBinOutput/TalkExcelConfigData*.json"
-
-BINOUTPUT_TALK_GROUP = "BinOutput/Talk/**/*.json"
-BINOUTPUT_TALK_COOP_GROUP = "BinOutput/Talk/Coop/*.json"
-BINOUTPUT_QUEST_GROUP = "BinOutput/Quest/*.json"
-BINOUTPUT_CODEX_QUEST_GROUP = "BinOutput/CodexQuest/*.json"
-BINOUTPUT_CUTSCENE_GROUP = "BinOutput/Cutscene/*.json"
-BINOUTPUT_INTERACTION_GROUP = "BinOutput/InterAction/**/*.json"
-BINOUTPUT_STORY_GROUP = "BinOutput/Story/*.json"
-BINOUTPUT_ACTIVITY_GROUP = "BinOutput/Talk/ActivityGroup/*.json"
-BINOUTPUT_GADGET_GROUP = "BinOutput/Talk/GadgetGroup/*.json"
-BINOUTPUT_STORYBOARD_GROUP = "BinOutput/Talk/StoryboardGroup/*.json"
-BINOUTPUT_NPC_GROUP = "BinOutput/Talk/NpcGroup/*.json"
-BINOUTPUT_BLOSSOM_GROUP = "BinOutput/Talk/BlossomGroup/*.json"
-BINOUTPUT_FURNITURE_GROUP = "BinOutput/Talk/FurnitureGroup/*.json"
-BINOUTPUT_SCENERY_GROUP = "BinOutput/Talk/SceneryGroup/*.json"
-BINOUTPUT_VOICE_ITEMS_GROUP = "BinOutput/Voice/Items/*.json"
-
-GLOBAL_DIALOG_PATH = "BinOutput/Talk/Quest/GlobalDialog.json"
-
-ORDINARY_TALK_EXCLUDED_DIRS: tuple[str, ...] = tuple(
-    f"BinOutput/Talk/{dirname}/"
-    for dirname in (
-        "ActivityGroup",
-        "BlossomGroup",
-        "Coop",
-        "FurnitureGroup",
-        "GadgetGroup",
-        "NpcGroup",
-        "SceneryGroup",
-        "StoryboardGroup",
-    )
+BINOUTPUT_TALK_GROUP = f"{_BO}Talk/**/*.json"
+BINOUTPUT_TALK_COOP_GROUP = f"{_BO}Talk/Coop/*.json"
+BINOUTPUT_QUEST_GROUP = f"{_BO}Quest/*.json"
+BINOUTPUT_CODEX_QUEST_GROUP = f"{_BO}CodexQuest/*.json"
+BINOUTPUT_CUTSCENE_GROUP = f"{_BO}Cutscene/*.json"
+BINOUTPUT_INTERACTION_GROUP = f"{_BO}InterAction/**/*.json"
+BINOUTPUT_STORY_GROUP = f"{_BO}Story/*.json"
+BINOUTPUT_ACTIVITY_GROUP = f"{_BO}Talk/ActivityGroup/*.json"
+BINOUTPUT_GADGET_GROUP = f"{_BO}Talk/GadgetGroup/*.json"
+BINOUTPUT_STORYBOARD_GROUP = f"{_BO}Talk/StoryboardGroup/*.json"
+BINOUTPUT_NPC_GROUP = f"{_BO}Talk/NpcGroup/*.json"
+BINOUTPUT_BLOSSOM_GROUP = f"{_BO}Talk/BlossomGroup/*.json"
+BINOUTPUT_FURNITURE_GROUP = f"{_BO}Talk/FurnitureGroup/*.json"
+BINOUTPUT_SCENERY_GROUP = f"{_BO}Talk/SceneryGroup/*.json"
+BINOUTPUT_VOICE_ITEMS_GROUP = f"{_BO}Voice/Items/*.json"
+GLOBAL_DIALOG_PATH = f"{_BO}Talk/Quest/GlobalDialog.json"
+_EXCL_TALK_NAMES = (
+    "ActivityGroup",
+    "BlossomGroup",
+    "Coop",
+    "FurnitureGroup",
+    "GadgetGroup",
+    "NpcGroup",
+    "SceneryGroup",
+    "StoryboardGroup",
 )
+ORDINARY_TALK_EXCLUDED_DIRS: tuple[str, ...] = tuple(f"{_BO}Talk/{d}/" for d in _EXCL_TALK_NAMES)
 
-_FIELD_KINDS: tuple[FieldKind, ...] = (
-    "str",
-    "int",
-    "int_list",
-    "str_list",
-    "dict",
-    "dict_list",
-    "dict_list_list",
-    "str_or_int",
-    "bool",
-)
-_KIND_MAP: dict[str, FieldKind] = {kind: kind for kind in _FIELD_KINDS}
-
-
-def _spec(fields_def: str) -> dict[str, FieldKind]:
-    return {
-        name: _KIND_MAP[kind]
-        for token in fields_def.split()
-        for name, kind in (token.split(":", 1),)
-    }
-
-
-_DIALOG_LIST_REQUIRED = _spec(
-    "dialogList:dict_list dialogList.id:int dialogList.nextDialogs:int_list "
-    "dialogList.talkRole:dict dialogList.talkRole.type:str dialogList.talkRole.id:str "
-    "dialogList.talkContentTextMapHash:int dialogList.talkRoleNameTextMapHash:int "
-    "dialogList.talkShowType:str"
-)
-_DIALOG_LIST_OPTIONAL = _spec("dialogList.talkTitleTextMapHash:int dialogList.optionIcon:str")
-
-_CORE_TEXT_SPEC: dict[str, dict[str, FieldKind]] = {
-    MANUAL_TEXTMAP_TABLE: _spec("textMapId:str textMapContentTextMapHash:int"),
-    LOCALIZATION_TABLE: _spec("id:int scPath:str enPath:str"),
-    DOCUMENT_TABLE: _spec("id:int contentLocalizedIds:int_list titleTextMapHash:int"),
-    WEAPON_TABLE: _spec("nameTextMapHash:int storyId:int"),
-    RELIQUARY_TABLE: _spec("nameTextMapHash:int storyId:int"),
-    AVATAR_COSTUME_TABLE: _spec("nameTextMapHash:int itemId:int"),
-    AVATAR_FLYCLOAK_TABLE: _spec("nameTextMapHash:int materialId:int"),
+_K: dict[str, FieldKind] = {
+    "s": "str",
+    "i": "int",
+    "I": "int_list",
+    "S": "str_list",
+    "d": "dict",
+    "D": "dict_list",
+    "L": "dict_list_list",
+    "x": "str_or_int",
+    "b": "bool",
 }
 
-_DIALOGUE_SPEC: dict[str, dict[str, FieldKind]] = {
-    NPC_TABLE: _spec("id:int nameTextMapHash:int"),
-    AVATAR_TABLE: _spec("id:int nameTextMapHash:int"),
-    HOMEWORLD_NPC_TABLE: _spec("npcID:int"),
-    HOMEWORLD_EVENT_TABLE: _spec("eventID:int eventType:str avatarID:int furnitureSuitID:int"),
-    FURNITURE_SUITE_TABLE: _spec("suiteID:int suiteNameTextMapHash:int"),
-    HOMEWORLD_FURNITURE_TABLE: _spec("id:int nameTextMapHash:int"),
-    QUEST_PRIMARY_SCENERY_TABLE: _spec("sceneryId:int activityCondId:int questIdList:int_list"),
-    GADGET_TABLE: _spec("id:int nameTextMapHash:int"),
-    MAIN_QUEST_TABLE: _spec(
-        "id:int chapterId:int series:int type:str mainQuestTag:str "
-        "activityId:int suggestTrackMainQuestList:int_list "
-        "titleTextMapHash:int descTextMapHash:int"
-    ),
-    CHAPTER_TABLE: _spec(
-        "id:int beginQuestId:int endQuestId:int style:str "
-        "chapterTitleTextMapHash:int chapterNumTextMapHash:int"
-    ),
-    NEW_ACTIVITY_TABLE: _spec("activityId:int nameTextMapHash:int"),
-    NEW_ACTIVITY_MAIN_QUEST_TABLE: _spec("activityType:int questIdList:int_list"),
-    ANECDOTE_TABLE: _spec("id:int storyboardIds:int_list titleTextMapHash:int descTextMapHash:int"),
-    REMINDER_TABLE: _spec(
-        "id:int nextReminderId:int speakerTextMapHash:int contentTextMapHash:int"
-    ),
-    QUEST_CODEX_TABLE: _spec("chapterId:int parentQuestId:int sortOrder:int"),
-    MAIN_QUEST_FMT_RELATE_TABLE: _spec("mainQuestID:int preMainQuestIds:int_list"),
-    TALK_EXCEL_TABLE: _spec("id:int questId:int initDialog:int loadType:str"),
-    BINOUTPUT_TALK_GROUP: {
-        **_spec("talkId:int type:str"),
-        **_DIALOG_LIST_REQUIRED,
-        **_DIALOG_LIST_OPTIONAL,
-    },
-    BINOUTPUT_TALK_COOP_GROUP: {**_spec("talkId:int"), **_DIALOG_LIST_REQUIRED},
-    BINOUTPUT_QUEST_GROUP: {
-        **_spec(
-            "id:int subQuests:dict_list subQuests.subId:int subQuests.order:int "
-            "subQuests.descTextMapHash:int subQuests.stepDescTextMapHash:int "
-            "subQuests.finishCond:dict_list subQuests.finishCond.type:str "
-            "subQuests.finishCond.param:int_list talks:dict_list talks.id:int "
-            "talks.initDialog:int talks.nextTalks:int_list talks.beginCond:dict_list "
-            "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list"
+
+def _p(prefix: str, spec: str) -> str:
+    return " ".join(f"{prefix}.{t}" for t in spec.split())
+
+
+def _spec(s: str) -> dict[str, FieldKind]:
+    return {n: _K[k] for tok in s.split() for n, k in (tok.split(":", 1),)}
+
+
+_DL_REQ = "dialogList:D " + _p(
+    "dialogList",
+    "id:i nextDialogs:I talkRole:d talkRole.type:s talkRole.id:s "
+    "talkContentTextMapHash:i talkRoleNameTextMapHash:i talkShowType:s",
+)
+_DL_OPT = "dialogList.talkTitleTextMapHash:i dialogList.optionIcon:s"
+_ID_NAME = "id:i nameTextMapHash:i"
+_TK = "talks:D talks.id:i talks.initDialog:i"
+_TK_Q = "talks:D talks.id:i talks.questId:i talks.initDialog:i"
+_BC = "beginCond:D beginCondComb:s beginCond.type:s beginCond.param:S"
+_TG_C = _p("talks", f"nextTalks:I {_BC} performCfg:s")
+_TG_O = f"talks.npcId:I {_TG_C}"
+_SQ = "subQuests:D " + _p(
+    "subQuests",
+    "subId:i order:i descTextMapHash:i stepDescTextMapHash:i "
+    "finishCond:D finishCond.type:s finishCond.param:I",
+)
+
+_CORE_RAW: dict[str, str] = {
+    MANUAL_TEXTMAP_TABLE: "textMapId:s textMapContentTextMapHash:i",
+    LOCALIZATION_TABLE: "id:i scPath:s enPath:s",
+    DOCUMENT_TABLE: "id:i contentLocalizedIds:I titleTextMapHash:i",
+    WEAPON_TABLE: "nameTextMapHash:i storyId:i",
+    RELIQUARY_TABLE: "nameTextMapHash:i storyId:i",
+    AVATAR_COSTUME_TABLE: "nameTextMapHash:i itemId:i",
+    AVATAR_FLYCLOAK_TABLE: "nameTextMapHash:i materialId:i",
+}
+
+_DLG_RAW: dict[str, tuple[str, str]] = {
+    NPC_TABLE: (_ID_NAME, "jsonName:s invisiable:b isDaily:b isActivityDailyNpc:b"),
+    AVATAR_TABLE: (_ID_NAME, ""),
+    HOMEWORLD_NPC_TABLE: ("npcID:i", "avatarID:i furnitureID:i talkIDs:I"),
+    HOMEWORLD_EVENT_TABLE: ("eventID:i eventType:s avatarID:i furnitureSuitID:i", "talkID:i"),
+    FURNITURE_SUITE_TABLE: ("suiteID:i suiteNameTextMapHash:i", "suiteDescTextMapHash:i"),
+    HOMEWORLD_FURNITURE_TABLE: (_ID_NAME, "descTextMapHash:i"),
+    QUEST_PRIMARY_SCENERY_TABLE: ("sceneryId:i activityCondId:i questIdList:I", ""),
+    GADGET_TABLE: (_ID_NAME, ""),
+    MAIN_QUEST_TABLE: (
+        (
+            "id:i chapterId:i series:i type:s mainQuestTag:s activityId:i "
+            "suggestTrackMainQuestList:I titleTextMapHash:i descTextMapHash:i"
         ),
-        **_DIALOG_LIST_REQUIRED,
-    },
-    BINOUTPUT_ACTIVITY_GROUP: _spec(
-        "activityId:int talks:dict_list talks.id:int talks.initDialog:int"
+        "showType:s",
     ),
-    BINOUTPUT_GADGET_GROUP: _spec(
-        "talks:dict_list talks.id:int talks.questId:int talks.initDialog:int"
-    ),
-    BINOUTPUT_STORYBOARD_GROUP: _spec(
-        "talks:dict_list talks.id:int talks.questId:int talks.initDialog:int"
-    ),
-    BINOUTPUT_NPC_GROUP: _spec("npcId:int talks:dict_list talks.id:int talks.initDialog:int"),
-    BINOUTPUT_BLOSSOM_GROUP: _spec("id:int initDialog:int npcId:int_list loadType:str"),
-    BINOUTPUT_FURNITURE_GROUP: _spec(
-        "furnitureId:int talks:dict_list talks.id:int talks.initDialog:int talks.questId:int"
-    ),
-    BINOUTPUT_SCENERY_GROUP: _spec(
-        "sceneryId:int talks:dict_list talks.id:int talks.initDialog:int talks.questId:int"
-    ),
-    BINOUTPUT_CODEX_QUEST_GROUP: _spec(
-        "mainQuestId:int subQuests:dict_list subQuests.subQuestTitle:dict "
-        "subQuests.subQuestTitle.textId:int subQuests.items:dict_list "
-        "subQuests.items.itemId:int subQuests.items.nextItemId:int "
-        "subQuests.items.dialogs:dict_list subQuests.items.dialogs.soundId:int"
-    ),
-    BINOUTPUT_CUTSCENE_GROUP: _spec(
-        "normal:dict normal.videoConfig:dict normal.videoConfig.subtitleId:int "
-        "normal.videoConfig.videoName:str"
-    ),
-    BINOUTPUT_INTERACTION_GROUP: _spec("group:dict_list_list group.type:str group.dialogID:int"),
-    BINOUTPUT_STORY_GROUP: _spec(
-        "mainQuestContainer:dict mainQuestContainer.mainQuestId:int "
-        "graphContainer:dict graphContainer.graphs:dict_list "
-        "graphContainer.graphs.items:dict_list"
-    ),
-    BINOUTPUT_VOICE_ITEMS_GROUP: _spec(
-        "gameTrigger:str gameTriggerArgs:int sourceNames:dict_list sourceNames.sourceFileName:str"
-    ),
-}
-
-_DIALOGUE_OPTIONAL_SPEC: dict[str, dict[str, FieldKind]] = {
-    NPC_TABLE: _spec("jsonName:str invisiable:bool isDaily:bool isActivityDailyNpc:bool"),
-    HOMEWORLD_NPC_TABLE: _spec("avatarID:int furnitureID:int talkIDs:int_list"),
-    HOMEWORLD_EVENT_TABLE: _spec("talkID:int"),
-    FURNITURE_SUITE_TABLE: _spec("suiteDescTextMapHash:int"),
-    HOMEWORLD_FURNITURE_TABLE: _spec("descTextMapHash:int"),
-    MAIN_QUEST_TABLE: _spec("showType:str"),
-    CHAPTER_TABLE: _spec("groupId:int chapterImageTitleTextMapHash:int"),
-    QUEST_CODEX_TABLE: _spec("isDisuse:bool"),
-    TALK_EXCEL_TABLE: _spec(
-        "npcId:int_list beginCond:dict_list beginCond.type:str beginCond.param:str_list "
-        "nextTalks:int_list performCfg:str"
-    ),
-    BINOUTPUT_TALK_COOP_GROUP: _spec("dialogList.optionIcon:str"),
-    BINOUTPUT_QUEST_GROUP: {
-        **_DIALOG_LIST_OPTIONAL,
-        **_spec(
-            "subQuests.showType:str subQuests.exclusiveNpcList:int_list "
-            "talks.npcId:int_list talks.performCfg:str freeStyleDic:dict"
+    CHAPTER_TABLE: (
+        (
+            "id:i beginQuestId:i endQuestId:i style:s "
+            "chapterTitleTextMapHash:i chapterNumTextMapHash:i"
         ),
-    },
-    BINOUTPUT_ACTIVITY_GROUP: _spec(
-        "talks.npcId:int_list talks.nextTalks:int_list talks.beginCond:dict_list "
-        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
-        "talks.performCfg:str"
+        "groupId:i chapterImageTitleTextMapHash:i",
     ),
-    BINOUTPUT_GADGET_GROUP: _spec(
-        "groupId:int configId:int talks.nextTalks:int_list talks.beginCond:dict_list "
-        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
-        "talks.performCfg:str"
+    NEW_ACTIVITY_TABLE: ("activityId:i nameTextMapHash:i", ""),
+    NEW_ACTIVITY_MAIN_QUEST_TABLE: ("activityType:i questIdList:I", ""),
+    ANECDOTE_TABLE: ("id:i storyboardIds:I titleTextMapHash:i descTextMapHash:i", ""),
+    REMINDER_TABLE: ("id:i nextReminderId:i speakerTextMapHash:i contentTextMapHash:i", ""),
+    QUEST_CODEX_TABLE: ("chapterId:i parentQuestId:i sortOrder:i", "isDisuse:b"),
+    MAIN_QUEST_FMT_RELATE_TABLE: ("mainQuestID:i preMainQuestIds:I", ""),
+    TALK_EXCEL_TABLE: (
+        "id:i questId:i initDialog:i loadType:s",
+        "npcId:I beginCond:D beginCond.type:s beginCond.param:S nextTalks:I performCfg:s",
     ),
-    BINOUTPUT_STORYBOARD_GROUP: _spec("talks.performCfg:str"),
-    BINOUTPUT_NPC_GROUP: _spec(
-        "talks.npcId:int_list talks.nextTalks:int_list talks.beginCond:dict_list "
-        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
-        "talks.performCfg:str"
+    BINOUTPUT_TALK_GROUP: (f"talkId:i type:s {_DL_REQ} {_DL_OPT}", ""),
+    BINOUTPUT_TALK_COOP_GROUP: (f"talkId:i {_DL_REQ}", "dialogList.optionIcon:s"),
+    BINOUTPUT_QUEST_GROUP: (
+        f"id:i {_SQ} {_TK} {_p('talks', f'nextTalks:I {_BC}')} {_DL_REQ}",
+        (
+            f"{_DL_OPT} subQuests.showType:s subQuests.exclusiveNpcList:I "
+            "talks.npcId:I talks.performCfg:s freeStyleDic:d"
+        ),
     ),
-    BINOUTPUT_BLOSSOM_GROUP: _spec(
-        "beginCond:dict_list beginCondComb:str beginCond.type:str beginCond.param:str_list"
+    BINOUTPUT_ACTIVITY_GROUP: (f"activityId:i {_TK}", _TG_O),
+    BINOUTPUT_GADGET_GROUP: (_TK_Q, f"groupId:i configId:i {_TG_C}"),
+    BINOUTPUT_STORYBOARD_GROUP: (_TK_Q, "talks.performCfg:s"),
+    BINOUTPUT_NPC_GROUP: (f"npcId:i {_TK}", _TG_O),
+    BINOUTPUT_BLOSSOM_GROUP: ("id:i initDialog:i npcId:I loadType:s", _BC),
+    BINOUTPUT_FURNITURE_GROUP: (f"furnitureId:i {_TK} talks.questId:i", ""),
+    BINOUTPUT_SCENERY_GROUP: (f"sceneryId:i {_TK} talks.questId:i", _TG_O),
+    BINOUTPUT_CODEX_QUEST_GROUP: (
+        "mainQuestId:i subQuests:D "
+        + _p(
+            "subQuests",
+            "subQuestTitle:d subQuestTitle.textId:i items:D items.itemId:i "
+            "items.nextItemId:i items.dialogs:D items.dialogs.soundId:i",
+        ),
+        _p(
+            "subQuests.items",
+            "nextItemIdList:I cutsceneIndex:i itemType:s speakerText:d "
+            "speakerText.textType:x dialogs.soundType:s dialogs.nextItemId:i",
+        ),
     ),
-    BINOUTPUT_SCENERY_GROUP: _spec(
-        "talks.npcId:int_list talks.nextTalks:int_list talks.beginCond:dict_list "
-        "talks.beginCondComb:str talks.beginCond.type:str talks.beginCond.param:str_list "
-        "talks.performCfg:str"
+    BINOUTPUT_CUTSCENE_GROUP: (
+        "normal:d normal.videoConfig:d " + _p("normal.videoConfig", "subtitleId:i videoName:s"),
+        _p("normal.videoConfig", "subtitleIdOther:i videoNameOther:s"),
     ),
-    BINOUTPUT_CODEX_QUEST_GROUP: _spec(
-        "subQuests.items.nextItemIdList:int_list subQuests.items.cutsceneIndex:int "
-        "subQuests.items.itemType:str "
-        "subQuests.items.speakerText:dict subQuests.items.speakerText.textType:str_or_int "
-        "subQuests.items.dialogs.soundType:str subQuests.items.dialogs.nextItemId:int"
+    BINOUTPUT_INTERACTION_GROUP: (
+        "group:L group.type:s group.dialogID:i",
+        "groupId:D groupId.grpId:i "
+        + _p("group", "dialogIDOther:i dialogIDList:I grpIDList:I audioDialogID:i cutsceneIndex:i"),
     ),
-    BINOUTPUT_CUTSCENE_GROUP: _spec(
-        "normal.videoConfig.subtitleIdOther:int normal.videoConfig.videoNameOther:str"
+    BINOUTPUT_STORY_GROUP: (
+        (
+            "mainQuestContainer:d mainQuestContainer.mainQuestId:i graphContainer:d "
+            "graphContainer.graphs:D graphContainer.graphs.items:D"
+        ),
+        "graphContainer.graphs.items.payload:d "
+        + _p("graphContainer.graphs.items.payload", "narratorTalkId:i narratorType:s"),
     ),
-    BINOUTPUT_INTERACTION_GROUP: _spec(
-        "groupId:dict_list groupId.grpId:int group.dialogIDOther:int "
-        "group.dialogIDList:int_list group.grpIDList:int_list "
-        "group.audioDialogID:int group.cutsceneIndex:int"
+    BINOUTPUT_VOICE_ITEMS_GROUP: (
+        "gameTrigger:s gameTriggerArgs:i sourceNames:D sourceNames.sourceFileName:s",
+        "sourceNames.gender:i sourceNames.avatarName:s",
     ),
-    BINOUTPUT_STORY_GROUP: _spec(
-        "graphContainer.graphs.items.payload:dict "
-        "graphContainer.graphs.items.payload.narratorTalkId:int "
-        "graphContainer.graphs.items.payload.narratorType:str"
-    ),
-    BINOUTPUT_VOICE_ITEMS_GROUP: _spec("sourceNames.gender:int sourceNames.avatarName:str"),
 }
 
-CORE_TEXT_TABLES = {
-    source_path: tuple(fields_spec) for source_path, fields_spec in _CORE_TEXT_SPEC.items()
-}
-DIALOGUE_SOURCES = {
-    source_path: tuple(fields_spec) for source_path, fields_spec in _DIALOGUE_SPEC.items()
-}
+_CORE_TEXT_SPEC = {p: _spec(s) for p, s in _CORE_RAW.items()}
+_DIALOGUE_SPEC = {p: _spec(req) for p, (req, _) in _DLG_RAW.items()}
+_DIALOGUE_OPT_SPEC = {p: _spec(opt) for p, (_, opt) in _DLG_RAW.items() if opt}
+
+CORE_TEXT_TABLES = {p: tuple(s) for p, s in _CORE_TEXT_SPEC.items()}
+DIALOGUE_SOURCES = {p: tuple(s) for p, s in _DIALOGUE_SPEC.items()}
 REQUIRED_DIALOGUE_SOURCES: frozenset[str] = frozenset(
-    {
-        NPC_TABLE,
-        MAIN_QUEST_TABLE,
-        TALK_EXCEL_TABLE,
-        BINOUTPUT_TALK_GROUP,
-        BINOUTPUT_QUEST_GROUP,
-    }
+    {NPC_TABLE, MAIN_QUEST_TABLE, TALK_EXCEL_TABLE, BINOUTPUT_TALK_GROUP, BINOUTPUT_QUEST_GROUP}
 )
 OPTIONAL_DIALOGUE_SOURCES: frozenset[str] = frozenset(DIALOGUE_SOURCES) - REQUIRED_DIALOGUE_SOURCES
-DIALOGUE_EXCEL_TABLES = tuple(
-    source_path for source_path in DIALOGUE_SOURCES if source_path.startswith("ExcelBinOutput/")
-)
-DIALOGUE_BINOUTPUT_GROUPS = tuple(
-    source_path for source_path in DIALOGUE_SOURCES if source_path.startswith("BinOutput/")
-)
+DIALOGUE_EXCEL_TABLES = tuple(p for p in DIALOGUE_SOURCES if p.startswith(_XL))
+DIALOGUE_BINOUTPUT_GROUPS = tuple(p for p in DIALOGUE_SOURCES if p.startswith(_BO))
 ALL_SCHEMA_SOURCES = {**CORE_TEXT_TABLES, **DIALOGUE_SOURCES}
-DIALOGUE_OPTIONAL_FIELDS = {
-    source_path: tuple(fields_spec) for source_path, fields_spec in _DIALOGUE_OPTIONAL_SPEC.items()
-}
+DIALOGUE_OPTIONAL_FIELDS = {p: tuple(s) for p, s in _DIALOGUE_OPT_SPEC.items()}
 ALL_FIELD_KINDS = {
-    (source_path, field_name): kind
-    for spec in (_CORE_TEXT_SPEC, _DIALOGUE_SPEC, _DIALOGUE_OPTIONAL_SPEC)
-    for source_path, fields_spec in spec.items()
-    for field_name, kind in fields_spec.items()
+    (p, f): k
+    for spec in (_CORE_TEXT_SPEC, _DIALOGUE_SPEC, _DIALOGUE_OPT_SPEC)
+    for p, fields in spec.items()
+    for f, k in fields.items()
 }
 
 
@@ -323,17 +252,14 @@ class FieldMapping(msgspec.Struct, kw_only=True, frozen=True, forbid_unknown_fie
 
     def get_fields(self, source_path: str) -> dict[str, str]:
         if (entry := self.sources.get(source_path)) is None:
-            raise KeyError(
-                f"Source {source_path!r} not found in FieldMapping for version {self.version!r}"
-            )
+            raise KeyError(f"Source {source_path!r} not found in FieldMapping {self.version!r}")
         return entry.fields
 
     def raw_key(self, source_path: str, canonical_field: str) -> str:
         fields = self.get_fields(source_path)
         if canonical_field not in fields:
             raise KeyError(
-                f"Canonical field {canonical_field!r} not mapped for {source_path!r} "
-                f"in version {self.version!r}"
+                f"Field {canonical_field!r} not mapped for {source_path!r} in {self.version!r}"
             )
         return fields[canonical_field]
 

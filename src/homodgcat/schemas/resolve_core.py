@@ -1,115 +1,78 @@
 from __future__ import annotations
 
-from homodgcat.schemas import helpers
-from homodgcat.schemas import models as schema_models
+from homodgcat.schemas import helpers as hp
+from homodgcat.schemas import models as sm
 from homodgcat.schemas.solver import ResolverEnv, tier3_disambiguate
 
 
 def resolve_core_text_schemas(env: ResolverEnv) -> None:
     cfg = env.cfg
-    env.cache.preload_excel_tables(tuple(schema_models.CORE_TEXT_TABLES))
+    env.cache.preload_excel_tables(tuple(sm.CORE_TEXT_TABLES))
 
-    manual_textmap = env.excel(schema_models.MANUAL_TEXTMAP_TABLE)
-    manual_textmap.resolve(
-        "textMapContentTextMapHash", manual_textmap.tm_cands(), "TextMap hash lookup"
-    )
-    manual_id_cands = [
-        key
-        for key in manual_textmap.profile.keys_of_kind("str")
-        if (
-            non_empty := [
-                val for row in manual_textmap.rows if isinstance(val := row.get(key), str) and val
-            ]
-        )
-        and len(non_empty) / len(manual_textmap.rows) >= cfg.min_str_id_coverage
-        and len(set(non_empty)) / len(non_empty) >= cfg.min_str_id_uniqueness
+    mtm = env.excel(sm.MANUAL_TEXTMAP_TABLE)
+    mtm.resolve("textMapContentTextMapHash", mtm.tm_cands())
+    id_c = [
+        k
+        for k in mtm.keys("str")
+        if (ne := list(hp.str_vals(mtm.rows, k)))
+        and len(ne) / len(mtm.rows) >= cfg.min_str_id_coverage
+        and len(set(ne)) / len(ne) >= cfg.min_str_id_uniqueness
     ]
-    manual_textmap.resolve("textMapId", manual_id_cands, "unique string identifier")
-    env.finish(manual_textmap, schema_models.CORE_TEXT_TABLES[schema_models.MANUAL_TEXTMAP_TABLE])
+    mtm.resolve("textMapId", id_c)
+    env.finish(mtm, ordered=True)
 
-    localization = env.excel(schema_models.LOCALIZATION_TABLE)
-    raw_loc_id = localization.unique_id(exclude=set(localization.tm_cands()))
-    sc_cands, en_cands = list[str](), list[str]()
-    sc_en_markers, en_chs_counts = dict[str, int](), dict[str, int]()
-    for key in localization.profile.keys_of_kind("str"):
-        chs_count = en_count = en_marker_count = 0
-        for row in localization.rows:
-            if not isinstance(val := row.get(key), str):
-                continue
-            chs_count += helpers.is_readable_chs_path(val)
-            en_hit = helpers.is_readable_en_path(val)
-            en_count += en_hit
-            en_marker_count += en_hit or ("_EN_" in val)
-        if chs_count >= cfg.min_readable_rows:
-            sc_cands.append(key)
-            sc_en_markers[key] = en_marker_count
-        if en_count >= cfg.min_readable_rows:
-            en_cands.append(key)
-            en_chs_counts[key] = chs_count
-    if len(sc_cands) > 1:
-        sc_cands = [key for key in sc_cands if sc_en_markers[key] == 0] or sc_cands
-    if len(en_cands) > 1:
-        en_cands = [key for key in en_cands if en_chs_counts[key] == 0] or en_cands
-    raw_sc = localization.resolve("scPath", sc_cands, "CHS readable paths")
-    raw_en = localization.resolve("enPath", en_cands, "EN readable paths")
-    env.finish(localization, schema_models.CORE_TEXT_TABLES[schema_models.LOCALIZATION_TABLE])
-    readable_lids = helpers.readable_loc_ids(
-        localization.rows, id_key=raw_loc_id, sc_key=raw_sc, en_key=raw_en
-    )
+    loc = env.excel(sm.LOCALIZATION_TABLE)
+    raw_loc_id = loc.unique_id(ex=set(loc.tm_cands()))
+    sc_c, en_c, sc_en_m, en_chs = list[str](), list[str](), dict[str, int](), dict[str, int]()
+    for k in loc.keys("str"):
+        chs = en = en_m = 0
+        for v in hp.str_vals(loc.rows, k):
+            chs += hp.is_readable_path(v, "CHS")
+            en_hit = hp.is_readable_path(v, "EN")
+            en += en_hit
+            en_m += en_hit or ("_EN_" in v)
+        if chs >= cfg.min_readable_rows:
+            sc_c.append(k)
+            sc_en_m[k] = en_m
+        if en >= cfg.min_readable_rows:
+            en_c.append(k)
+            en_chs[k] = chs
+    sc_c = [k for k in sc_c if sc_en_m[k] == 0] or sc_c if len(sc_c) > 1 else sc_c
+    en_c = [k for k in en_c if en_chs[k] == 0] or en_c if len(en_c) > 1 else en_c
+    raw_sc, raw_en = loc.resolve("scPath", sc_c), loc.resolve("enPath", en_c)
+    env.finish(loc, ordered=True)
+    lids = hp.readable_loc_ids(loc.rows, id_key=raw_loc_id, sc_key=raw_sc, en_key=raw_en)
 
-    document = env.excel(schema_models.DOCUMENT_TABLE)
-    doc_textmap = document.tm_cands()
-    raw_doc_id = document.unique_id(exclude=set(doc_textmap))
-    document.fk(
-        "contentLocalizedIds",
-        readable_lids,
-        is_list=True,
-        min_rate=0.50,
-        min_matches=cfg.min_readable_rows,
-    )
-    document.resolve("titleTextMapHash", doc_textmap, "TextMap hash lookup")
-    env.finish(document, schema_models.CORE_TEXT_TABLES[schema_models.DOCUMENT_TABLE])
-    doc_ids = helpers.collect_int_ids(document.rows, raw_doc_id)
+    doc = env.excel(sm.DOCUMENT_TABLE)
+    doc_tm = doc.tm_cands()
+    raw_doc_id = doc.unique_id(ex=set(doc_tm))
+    doc.fk("contentLocalizedIds", lids, lst=True, rate=0.50, n=cfg.min_readable_rows)
+    doc.resolve("titleTextMapHash", doc_tm)
+    env.finish(doc, ordered=True)
+    doc_ids = doc.ids(raw_doc_id)
 
-    for table_path, fk_field in (
-        (schema_models.WEAPON_TABLE, "storyId"),
-        (schema_models.RELIQUARY_TABLE, "storyId"),
-        (schema_models.AVATAR_COSTUME_TABLE, "itemId"),
-    ):
-        table_scope = env.excel(table_path)
-        table_scope.fk(
-            fk_field, doc_ids, min_rate=cfg.min_doc_join_rate, min_matches=cfg.min_doc_join_matches
-        )
-        table_scope.resolve("nameTextMapHash", table_scope.tm_cands(), "TextMap hash lookup")
-        env.finish(table_scope, schema_models.CORE_TEXT_TABLES[table_path])
+    for tbl, fk_field in hp.EQUIP_TITLE_TABLES[:3]:
+        s = env.excel(tbl)
+        s.fk(fk_field, doc_ids, rate=cfg.min_doc_join_rate, n=cfg.min_doc_join_matches)
+        s.resolve("nameTextMapHash", s.tm_cands())
+        env.finish(s, ordered=True)
 
-    flycloak = env.excel(schema_models.AVATAR_FLYCLOAK_TABLE)
-    flycloak.resolve("nameTextMapHash", flycloak.tm_cands(), "TextMap hash lookup")
-    flycloak_fk = flycloak.fk_cands(
-        doc_ids, min_rate=cfg.min_doc_join_rate, min_matches=cfg.min_doc_join_matches
-    )
-    has_named = (
-        tier3_disambiguate(
-            canonical_field="materialId", candidates=flycloak_fk, channel=env.channel
-        )[0]
-        is not None
-    )
-    if (
-        not has_named
-        and len(flycloak_fk) == 2
-        and all(row.get(flycloak_fk[0]) == row.get(flycloak_fk[1]) for row in flycloak.rows)
-    ):
-        first_col, second_col = flycloak_fk
-        flycloak.resolved["materialId"] = first_col
+    fly = env.excel(sm.AVATAR_FLYCLOAK_TABLE)
+    fly.resolve("nameTextMapHash", fly.tm_cands())
+    fk = fly.fk_cands(doc_ids, rate=cfg.min_doc_join_rate, n=cfg.min_doc_join_matches)
+    t3 = tier3_disambiguate(canonical_field="materialId", candidates=fk, channel=env.channel)[0]
+    if t3 is None and len(fk) == 2 and all(r.get(fk[0]) == r.get(fk[1]) for r in fly.rows):
+        fly.resolved["materialId"] = fk[0]
+        detail = f"element-wise identical pair ({fk[0]}, {fk[1]}) -> Document.id"
         env.diagnostics.append(
-            schema_models.FieldDiagnostic(
-                source=schema_models.AVATAR_FLYCLOAK_TABLE,
+            sm.FieldDiagnostic(
+                source=sm.AVATAR_FLYCLOAK_TABLE,
                 canonical_field="materialId",
-                raw_key=first_col,
+                raw_key=fk[0],
                 tier="tier1+identical_twin",
-                detail=f"element-wise identical pair ({first_col}, {second_col}) -> Document.id",
+                detail=detail,
             )
         )
     else:
-        flycloak.resolve("materialId", flycloak_fk, "Document.id FK")
-    env.finish(flycloak, schema_models.CORE_TEXT_TABLES[schema_models.AVATAR_FLYCLOAK_TABLE])
+        fly.resolve("materialId", fk)
+    env.finish(fly, ordered=True)
