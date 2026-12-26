@@ -25,21 +25,21 @@ class BundleSearcher(CloseableMixin):
         verify_checksums: bool = False,
         limits: m.QueryLimits = DEFAULT_QUERY_LIMITS,
     ) -> None:
-        self.limits, self.bundle_dir = limits, Path(bundle_dir).resolve()
+        self.limits, bdir = limits, Path(bundle_dir).resolve()
+        self.bundle_dir = bdir
         self.manifest, self.manifest_sha256 = read_manifest_with_sha256(
-            self.bundle_dir, expected_manifest_sha256=manifest_sha256
+            bdir, expected_manifest_sha256=manifest_sha256
         )
-        if verify_checksums and (errs := verify_bundle_checksums(self.bundle_dir, self.manifest)):
+        if verify_checksums and (errs := verify_bundle_checksums(bdir, self.manifest)):
             raise ValueError(f"Bundle checksum verification failed: {'; '.join(errs[:5])}")
-        has_beta = self.manifest.latest_beta is not None
-        self._conn = SqliteConnectionPool(self.bundle_dir / bm.SQLITE_FILENAME)
-        tdir = self.bundle_dir / bm.TANTIVY_DIRNAME
+        self._conn = SqliteConnectionPool(bdir / bm.SQLITE_FILENAME)
         try:
+            tdir = bdir / bm.TANTIVY_DIRNAME
             self._indexes: dict[Locale, tantivy.Index] = {
                 loc: tantivy.Index.open(str(tdir / loc.lower())) for loc in LOCALES
             }
             c, man = self._conn, self.manifest
-            self.text = TextService(c, self._indexes, has_beta, limits)
+            self.text = TextService(c, self._indexes, man.latest_beta is not None, limits)
             self.dialogue = DialogueService(c, man, limits)
             self.excel = ExcelService(c, man, self.text, limits)
         except Exception:
