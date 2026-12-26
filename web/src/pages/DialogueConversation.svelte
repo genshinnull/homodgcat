@@ -1,325 +1,226 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
   import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
-  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import Hash from "@lucide/svelte/icons/hash";
   import { onDestroy, tick } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
+  import { buildChapterLabel, localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
   import PlayscriptConversation from "@/components/dialogue/PlayscriptConversation.svelte";
-  import SpeakerActionPopover, {
-    type SpeakerMenuTarget,
-  } from "@/components/dialogue/SpeakerActionPopover.svelte";
+  import SpeakerActionPopover from "@/components/dialogue/SpeakerActionPopover.svelte";
   import VoiceRefsPopover, {
     type VoiceMenuController,
   } from "@/components/dialogue/VoiceRefsPopover.svelte";
   import KeyHistoryDrawer, {
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
-  import { AppLink, LocaleSwitcher, SecondaryLocaleToggle } from "@/components/shared";
+  import {
+    AppLink,
+    BreadcrumbNav,
+    LocaleSwitcher,
+    SecondaryLocaleToggle,
+    type BreadcrumbItem,
+  } from "@/components/shared";
   import { Badge } from "@/components/ui/badge";
   import type { DialogueConversationPageProps } from "@/generated/types";
+  import { isPoolCollectionId } from "@/lib/dialogue-filter.ts";
   import { scrollElementIntoViewAsync } from "@/lib/dialogue-script.ts";
-  import {
-    buildDialogueActivityUrl,
-    buildDialogueChapterUrl,
-    buildDialogueCollectionUrl,
-    buildDialogueConversationUrl,
-    buildDialogueIndexUrl,
-    getCollectionDisplayTitle,
-    getCollectionKindLabel,
-    getParentTabForCollection,
-  } from "@/lib/dialogue-url.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
+  import * as dlgUrl from "@/lib/dialogue-url.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
+  import { ClipboardCopy } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
   import { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
 
-  let {
-    bundle,
-    supported_locales,
-    versions,
-    channel,
-    locale,
-    secondary_locale,
-    data,
-    voice_config = null,
-    voice_audio = {},
-  }: DialogueConversationPageProps = $props();
-
+  let p: DialogueConversationPageProps = $props();
   let showTechIds = $state(false);
   let highlightedLineKey = $state<string | null>(null);
   let historyTarget = $state<HistoryTarget | null>(null);
-  let copiedId = $state<string | null>(null);
   let speakerPopover = $state<SpeakerActionPopover | null>(null);
   let voicePopover = $state<VoiceRefsPopover | null>(null);
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastVoiceScopeKey: string | null = null;
+  let lastVoiceScope: string | null = null;
+  let lastLandedKey: string | null = null;
   let destroyed = false;
 
+  const clipboard = new ClipboardCopy();
   const voicePlayer = new VoiceAudioController({
-    getVoiceConfig: () => voice_config,
-    getVoiceAudio: () => voice_audio,
-    getLocale: () => locale,
+    getVoiceConfig: () => p.voice_config ?? null,
+    getVoiceAudio: () => p.voice_audio ?? {},
+    getLocale: () => p.locale,
   });
+  const voiceProps = $derived({
+    voiceConfig: p.voice_config ?? null,
+    voiceAudio: p.voice_audio ?? {},
+    voicePlayer,
+  });
+  const voiceMenu: VoiceMenuController = {
+    open: (tr, tgt, kb) => voicePopover?.open(tr, tgt, kb),
+    preview: (tr, tgt) => voicePopover?.preview(tr, tgt),
+    scheduleClose: (tr, rel) => voicePopover?.scheduleClose(tr, rel),
+  };
+  onDestroy(() => ((destroyed = true), voicePlayer.dispose(), clipboard.dispose()));
 
-  onDestroy(() => {
-    destroyed = true;
-    voicePlayer.dispose();
-    if (copyTimer !== null) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
+  const d = $derived(p.data);
+  const conv = $derived(d.conversation);
+  const navBase = $derived({
+    channel: p.channel,
+    locale: p.locale,
+    secondaryLocale: p.secondary_locale,
   });
-
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const primaryLang = $derived(locale === "CHS" ? "zh-Hans" : "en");
-  const secondaryLang = $derived(secondary_locale === "CHS" ? "zh-Hans" : "en");
-  const counterpartLocale = $derived<Locale>(locale === "CHS" ? "EN" : "CHS");
-  const conv = $derived(data.conversation);
-  $effect(() => {
-    const scopeKey = `${channel}:${conv.conversation_key}`;
-    if (lastVoiceScopeKey !== null && lastVoiceScopeKey !== scopeKey) {
-      voicePlayer.stop();
-    }
-    lastVoiceScopeKey = scopeKey;
-  });
+  const primaryLang = $derived(localeToHtmlLang(p.locale));
+  const secondaryLang = $derived(p.secondary_locale ? localeToHtmlLang(p.secondary_locale) : "en");
+  const counterpartLocale = $derived<Locale>(p.locale === "CHS" ? "EN" : "CHS");
+  const isPool = $derived(isPoolCollectionId(conv.collection_id));
   const firstNodeId = $derived(conv.lines?.[0]?.dialog_node_id ?? null);
-  const isPool = $derived(
-    data.collection_kind === "talk_type" ||
-      data.collection_kind === "global_dialog" ||
-      data.collection_kind === "reminder",
+  const subDesc = $derived(d.subquest_desc || d.subquest_step_desc);
+  const secSubDesc = $derived(
+    p.secondary_locale ? d.secondary?.subquest_desc || d.secondary?.subquest_step_desc : null,
   );
   const collectionTitle = $derived(
-    getCollectionDisplayTitle(
+    dlgUrl.getCollectionDisplayTitle(
       {
         collection_id: conv.collection_id,
-        kind: data.collection_kind,
-        title: data.collection_title ?? "",
+        kind: d.collection_kind,
+        title: d.collection_title ?? "",
       },
-      t,
+      i18n.t,
     ),
   );
+
+  $effect(() => {
+    const scope = `${p.channel}:${conv.conversation_key}`;
+    if (lastVoiceScope !== null && lastVoiceScope !== scope) voicePlayer.stop();
+    lastVoiceScope = scope;
+  });
+
   const parentCollectionHref = $derived(
-    isPool && firstNodeId !== null
-      ? buildDialogueCollectionUrl(conv.collection_id, {
-          channel,
-          locale,
-          secondaryLocale: secondary_locale,
-          node: firstNodeId,
-          hash: `node-${firstNodeId}`,
-        })
-      : buildDialogueCollectionUrl(conv.collection_id, {
-          channel,
-          locale,
-          secondaryLocale: secondary_locale,
-          conv: firstNodeId !== null ? conv.conversation_key : null,
-          hash: firstNodeId !== null ? `node-${firstNodeId}` : null,
-        }),
+    dlgUrl.buildDialogueCollectionUrl(conv.collection_id, {
+      ...navBase,
+      ...(firstNodeId === null
+        ? { conv: null, hash: null }
+        : isPool
+          ? { node: firstNodeId, hash: `node-${firstNodeId}` }
+          : { conv: conv.conversation_key, hash: `node-${firstNodeId}` }),
+    }),
   );
 
+  const breadcrumbs = $derived.by<readonly BreadcrumbItem[]>(() => {
+    const bt = i18n.t.dialogue.browse;
+    const { tab, sub } = dlgUrl.getParentTabForCollection(conv.collection_id, d.collection_kind);
+    const items: BreadcrumbItem[] = [
+      {
+        label: i18n.t.dialogue.chapterPage.breadcrumbRoot,
+        href: dlgUrl.buildDialogueIndexUrl({ channel: p.channel, locale: p.locale, tab, sub }),
+      },
+    ];
+    if (d.chapter_id != null) {
+      const prim =
+        buildChapterLabel(d.chapter_num, d.chapter_title) ||
+        i18n.fmt(bt.untitledChapter, { id: d.chapter_id });
+      const sec =
+        p.secondary_locale && d.secondary
+          ? buildChapterLabel(d.secondary.chapter_num, d.secondary.chapter_title)
+          : "";
+      items.push({
+        label: sec ? `${prim} / ${sec}` : prim,
+        href: dlgUrl.buildDialogueChapterUrl(d.chapter_id, p.locale, p.channel),
+        lang: !sec && (d.chapter_title || d.chapter_num) ? primaryLang : undefined,
+      });
+    } else if (d.activity_id != null) {
+      items.push({
+        label: d.activity_title || i18n.fmt(bt.untitledActivity, { id: d.activity_id }),
+        href: dlgUrl.buildDialogueActivityUrl(d.activity_id, p.locale, p.channel),
+        lang: d.activity_title ? primaryLang : undefined,
+      });
+    }
+    items.push({
+      label: collectionTitle,
+      href: dlgUrl.buildDialogueCollectionUrl(conv.collection_id, navBase),
+      lang: isPool ? undefined : primaryLang,
+    });
+    return items;
+  });
+
   async function jumpToNode(nodeId: number): Promise<void> {
-    if (typeof document === "undefined") {
-      return;
-    }
-    const el = document.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`);
-    if (el === null) {
-      return;
-    }
+    const el =
+      typeof document !== "undefined"
+        ? document.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`)
+        : null;
+    if (!el) return;
     highlightedLineKey = `${conv.conversation_key}#${nodeId}`;
     await scrollElementIntoViewAsync(el, { behavior: "smooth", block: "center" });
     el.focus({ preventScroll: true });
   }
 
-  const parentTab = $derived(getParentTabForCollection(conv.collection_id, data.collection_kind));
-
   async function applyHashLanding(): Promise<void> {
-    if (destroyed || typeof window === "undefined") {
-      return;
-    }
-    const rawHash = window.location.hash.replace(/^#/, "");
-    if (rawHash.startsWith("node-")) {
-      const parsed = Number.parseInt(rawHash.slice(5), 10);
-      if (!Number.isNaN(parsed)) {
-        await jumpToNode(parsed);
-      }
-    }
+    if (destroyed || typeof window === "undefined") return;
+    const raw = window.location.hash.replace(/^#/, "");
+    const parsed = raw.startsWith("node-") ? Number.parseInt(raw.slice(5), 10) : Number.NaN;
+    if (!Number.isNaN(parsed)) await jumpToNode(parsed);
   }
 
-  let lastLandedConvKey: string | null = null;
   const runInitialHashLanding: Attachment = () => {
-    const key = conv.conversation_key;
-    if (key === lastLandedConvKey) {
-      return;
-    }
-    lastLandedConvKey = key;
+    if (conv.conversation_key === lastLandedKey) return;
+    lastLandedKey = conv.conversation_key;
     void tick().then(applyHashLanding);
   };
 
-  async function copyText(id: string, value: string): Promise<void> {
-    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(value);
-      if (destroyed) {
-        return;
-      }
-      copiedId = id;
-      if (copyTimer !== null) {
-        clearTimeout(copyTimer);
-      }
-      copyTimer = setTimeout(() => {
-        copiedId = null;
-        copyTimer = null;
-      }, 1800);
-    } catch {
-      return;
-    }
-  }
-
   function handleCopyPermalink(convKey: string, nodeId: number): void {
-    const rel = buildDialogueConversationUrl(convKey, {
-      channel,
-      locale,
-      secondaryLocale: secondary_locale,
+    const rel = dlgUrl.buildDialogueConversationUrl(convKey, {
+      ...navBase,
       hash: `node-${nodeId}`,
     });
-    const abs =
-      typeof window !== "undefined" ? new URL(rel, window.location.origin).toString() : rel;
-    void copyText(`link:${convKey}:${nodeId}`, abs);
-  }
-
-  function openSpeakerMenu(trigger: HTMLElement, target: SpeakerMenuTarget): void {
-    speakerPopover?.open(trigger, target);
-  }
-
-  const voiceMenu: VoiceMenuController = {
-    open: (trigger, target, isKeyboard) => voicePopover?.open(trigger, target, isKeyboard),
-    preview: (trigger, target) => voicePopover?.preview(trigger, target),
-    scheduleClose: (trigger, relatedTarget) => voicePopover?.scheduleClose(trigger, relatedTarget),
-  };
-
-  function navigateLocale(nextLocale: Locale, nextSecondary: Locale | null): void {
-    const currentHash =
-      typeof window !== "undefined" && window.location.hash.length > 1
-        ? window.location.hash
-        : null;
-    router.get(
-      buildDialogueConversationUrl(conv.conversation_key, {
-        channel,
-        locale: nextLocale,
-        secondaryLocale: nextSecondary,
-        hash: currentHash,
-      }),
-      {},
-      { preserveState: true, preserveScroll: true },
+    void clipboard.copy(
+      `link:${convKey}:${nodeId}`,
+      typeof window !== "undefined" ? new URL(rel, window.location.origin).toString() : rel,
     );
   }
 
-  function switchChannel(next: Channel): void {
-    if (next === channel) {
-      return;
-    }
+  function navigate(
+    opts: { channel?: Channel; locale?: Locale; secondaryLocale?: Locale | null },
+    preserve = true,
+  ): void {
+    const hash =
+      preserve && typeof window !== "undefined" && window.location.hash.length > 1
+        ? window.location.hash
+        : null;
     router.get(
-      buildDialogueConversationUrl(conv.conversation_key, {
-        channel: next,
-        locale,
-        secondaryLocale: secondary_locale,
-      }),
+      dlgUrl.buildDialogueConversationUrl(conv.conversation_key, { ...navBase, ...opts, hash }),
+      {},
+      preserve ? { preserveState: true, preserveScroll: true } : {},
     );
   }
 </script>
 
 <svelte:window onhashchange={() => void applyHashLanding()} />
-
 <svelte:head>
-  <title>{collectionTitle} — {t.dialogue.pageTitle} — {t.siteName}</title>
+  <title>{collectionTitle} — {i18n.t.dialogue.pageTitle} — {i18n.t.siteName}</title>
 </svelte:head>
 
 <AppShell
-  {bundle}
-  {channel}
-  {locale}
+  bundle={p.bundle}
+  channel={p.channel}
+  locale={p.locale}
   activeNav="dialogue"
-  requiresDialogue={true}
-  onChannelSwitch={switchChannel}
+  requiresDialogue
+  onChannelSwitch={(next) => {
+    if (next !== p.channel) navigate({ channel: next }, false);
+  }}
 >
   <div {@attach runInitialHashLanding} class="flex flex-col gap-5">
     <header class="flex flex-col gap-3 border-b border-border pb-4">
-      <nav
-        aria-label={t.dialogue.breadcrumbAriaLabel}
-        class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
-      >
-        <AppLink
-          href={buildDialogueIndexUrl({
-            channel,
-            tab: parentTab.tab,
-            sub: parentTab.sub,
-            locale,
-          })}
-          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-        >
-          {t.dialogue.chapterPage.breadcrumbRoot}
-        </AppLink>
-        {#if data.chapter_id !== null && data.chapter_id !== undefined}
-          <ChevronRight class="size-3.5" aria-hidden="true" />
-          <AppLink
-            href={buildDialogueChapterUrl(data.chapter_id, locale, channel)}
-            class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-          >
-            <span lang={data.chapter_title || data.chapter_num ? primaryLang : undefined}>
-              {[data.chapter_num, data.chapter_title].filter(Boolean).join(" ") ||
-                formatMessage(t.dialogue.browse.untitledChapter, { id: data.chapter_id })}
-            </span>
-            {#if secondary_locale !== null && data.secondary && (data.secondary.chapter_num || data.secondary.chapter_title)}
-              <span class="mx-1 opacity-60" aria-hidden="true">/</span>
-              <span lang={secondaryLang} class="opacity-85">
-                {[data.secondary.chapter_num, data.secondary.chapter_title]
-                  .filter(Boolean)
-                  .join(" ")}
-              </span>
-            {/if}
-          </AppLink>
-        {:else if data.activity_id !== null && data.activity_id !== undefined}
-          <ChevronRight class="size-3.5" aria-hidden="true" />
-          <AppLink
-            href={buildDialogueActivityUrl(data.activity_id, locale, channel)}
-            class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-          >
-            <span lang={data.activity_title ? primaryLang : undefined}>
-              {data.activity_title ||
-                formatMessage(t.dialogue.browse.untitledActivity, { id: data.activity_id })}
-            </span>
-          </AppLink>
-        {/if}
-        <ChevronRight class="size-3.5" aria-hidden="true" />
-        <AppLink
-          href={buildDialogueCollectionUrl(conv.collection_id, {
-            channel,
-            locale,
-            secondaryLocale: secondary_locale,
-          })}
-          class="hover:text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-        >
-          <span lang={isPool ? undefined : primaryLang}>{collectionTitle}</span>
-        </AppLink>
-      </nav>
-
+      <BreadcrumbNav items={breadcrumbs} />
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="flex flex-col gap-1.5">
           <div class="flex flex-wrap items-center gap-1.5">
-            {#if data.quest_family}
-              <Badge variant="secondary" class="font-mono" lang="en">
-                {data.quest_family}
-              </Badge>
-            {:else}
-              <Badge variant="secondary">
-                {getCollectionKindLabel(data.collection_kind, t)}
-              </Badge>
-            {/if}
+            <Badge
+              variant="secondary"
+              class={d.quest_family ? "font-mono" : undefined}
+              lang={d.quest_family ? "en" : undefined}
+            >
+              {d.quest_family || dlgUrl.getCollectionKindLabel(d.collection_kind, i18n.t)}
+            </Badge>
             <code lang="en" class="font-mono text-xs text-muted-foreground">
               {conv.conversation_key}
             </code>
@@ -327,65 +228,56 @@
           <h1 lang={isPool ? undefined : primaryLang} class="text-xl font-semibold tracking-tight">
             {collectionTitle}
           </h1>
-          {#if secondary_locale !== null && !isPool && data.secondary?.collection_title}
+          {#if p.secondary_locale && !isPool && d.secondary?.collection_title}
             <p lang={secondaryLang} class="text-sm font-medium text-muted-foreground">
-              {data.secondary.collection_title}
+              {d.secondary.collection_title}
             </p>
           {/if}
-          {#if data.subquest_desc || data.subquest_step_desc}
-            <p lang={primaryLang} class="text-xs text-muted-foreground">
-              {data.subquest_desc || data.subquest_step_desc}
-            </p>
+          {#if subDesc}
+            <p lang={primaryLang} class="text-xs text-muted-foreground">{subDesc}</p>
           {/if}
-          {#if secondary_locale !== null && (data.secondary?.subquest_desc || data.secondary?.subquest_step_desc)}
-            <p lang={secondaryLang} class="text-xs text-muted-foreground/85">
-              {data.secondary.subquest_desc || data.secondary.subquest_step_desc}
-            </p>
+          {#if secSubDesc}
+            <p lang={secondaryLang} class="text-xs text-muted-foreground/85">{secSubDesc}</p>
           {/if}
         </div>
-
         <div class="flex flex-wrap items-center gap-2">
           <LocaleSwitcher
-            locales={supported_locales}
-            value={locale}
-            onSelect={(loc) => {
-              const nextSec = secondary_locale !== null ? (loc === "CHS" ? "EN" : "CHS") : null;
-              navigateLocale(loc, nextSec);
-            }}
+            locales={p.supported_locales}
+            value={p.locale}
+            onSelect={(loc) =>
+              navigate({
+                locale: loc,
+                secondaryLocale: p.secondary_locale ? (loc === "CHS" ? "EN" : "CHS") : null,
+              })}
           />
-
           <SecondaryLocaleToggle
             {counterpartLocale}
-            active={secondary_locale !== null}
+            active={p.secondary_locale !== null}
             onclick={() =>
-              navigateLocale(locale, secondary_locale === null ? counterpartLocale : null)}
+              navigate({ secondaryLocale: p.secondary_locale ? null : counterpartLocale })}
           />
-
           <button
             type="button"
             aria-pressed={showTechIds}
-            onclick={() => {
-              showTechIds = !showTechIds;
-            }}
+            onclick={() => (showTechIds = !showTechIds)}
             class={cn(
-              "inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring",
+              "archival-action h-8 rounded-lg",
               showTechIds
                 ? "border-primary/50 bg-accent text-accent-foreground"
-                : "border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground",
+                : "text-muted-foreground hover:text-foreground",
             )}
           >
             <Hash class="size-3.5" aria-hidden="true" />
-            <span>{t.dialogue.reader.showTechIds}</span>
+            <span>{i18n.t.dialogue.reader.showTechIds}</span>
           </button>
-
           <AppLink
             href={parentCollectionHref}
-            class="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-primary transition-colors hover:border-primary/50 hover:bg-accent/40 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring"
+            class="archival-action h-8 rounded-lg text-primary hover:bg-accent/40"
           >
             <span>
               {isPool
-                ? t.dialogue.reader.conversationViewInPoolWindow
-                : t.dialogue.reader.conversationViewInCollection}
+                ? i18n.t.dialogue.reader.conversationViewInPoolWindow
+                : i18n.t.dialogue.reader.conversationViewInCollection}
             </span>
             <ArrowUpRight class="size-3.5" aria-hidden="true" />
           </AppLink>
@@ -394,46 +286,34 @@
     </header>
 
     <PlayscriptConversation
-      {channel}
+      channel={p.channel}
       conversation={conv}
-      {locale}
-      secondaryLocale={secondary_locale}
+      locale={p.locale}
+      secondaryLocale={p.secondary_locale}
       {showTechIds}
       {highlightedLineKey}
-      onOpenHistory={(target) => {
-        historyTarget = target;
-      }}
-      onOpenSpeakerMenu={openSpeakerMenu}
+      onOpenHistory={(target) => (historyTarget = target)}
+      onOpenSpeakerMenu={(tr, tgt) => speakerPopover?.open(tr, tgt)}
       {voiceMenu}
-      voiceConfig={voice_config}
-      voiceAudio={voice_audio}
-      {voicePlayer}
-      onJumpToNode={(_convKey, nodeId) => {
-        void jumpToNode(nodeId);
-      }}
+      {...voiceProps}
+      onJumpToNode={(_k, nodeId) => void jumpToNode(nodeId)}
       onCopyPermalink={handleCopyPermalink}
-      onCopyLine={(id, text) => void copyText(id, text)}
-      {copiedId}
+      onCopyLine={(id, text) => void clipboard.copy(id, text)}
+      copiedId={clipboard.copiedId}
     />
   </div>
 
   <KeyHistoryDrawer
     target={historyTarget}
-    {versions}
-    shortSha={bundle.short_sha}
-    onClose={() => {
-      historyTarget = null;
-    }}
+    versions={p.versions}
+    shortSha={p.bundle.short_sha}
+    onClose={() => (historyTarget = null)}
   />
-
   <SpeakerActionPopover bind:this={speakerPopover} />
-
   <VoiceRefsPopover
     bind:this={voicePopover}
-    {copiedId}
-    onCopyPath={(id, value) => void copyText(id, value)}
-    voiceConfig={voice_config}
-    voiceAudio={voice_audio}
-    {voicePlayer}
+    copiedId={clipboard.copiedId}
+    onCopyPath={(id, value) => void clipboard.copy(id, value)}
+    {...voiceProps}
   />
 </AppShell>

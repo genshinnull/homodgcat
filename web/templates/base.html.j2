@@ -3,6 +3,7 @@
 {% set page_description = meta.description if meta else default_site_description() %}
 {% set og_type = meta.og_type if meta else "website" %}
 {% set is_not_found = meta.not_found if meta else false %}
+{% set noscript_tag = "main" if is_not_found else "div" %}
 <!DOCTYPE html>
 <html lang="en">
   <head>
@@ -10,18 +11,12 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" href="{{ static_asset_url('favicon.ico') }}" sizes="16x16 24x24 32x32 48x48" />
     <link rel="icon" type="image/png" sizes="192x192" href="{{ static_asset_url('favicon.png') }}" />
-    <link
-      rel="apple-touch-icon"
-      sizes="180x180"
-      href="{{ static_asset_url('apple-touch-icon.png') }}"
-    />
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ static_asset_url('apple-touch-icon.png') }}" />
     <meta name="color-scheme" content="light dark" />
     <script>
       try {
-        const stored = localStorage.getItem("color-scheme");
-        if (stored === "light" || stored === "dark") {
-          document.querySelector('meta[name="color-scheme"]').content = stored;
-        }
+        const s = localStorage.getItem("color-scheme");
+        if (s === "light" || s === "dark") document.querySelector('meta[name="color-scheme"]').content = s;
       } catch {}
     </script>
     <title>{{ page_title }}</title>
@@ -35,12 +30,13 @@
   <body class="bg-background text-foreground antialiased">
     <div id="app"></div>
     <noscript>
-      {% if is_not_found %}
-      <main class="mx-auto max-w-3xl px-4 py-8 text-sm leading-relaxed text-foreground">
+      <{{ noscript_tag }} class="mx-auto max-w-3xl px-4 py-8 text-sm leading-relaxed text-foreground">
+        {% if is_not_found %}
         <h1 class="mb-2 text-lg font-semibold">404 — Page not found</h1>
         <p class="mb-4">
           The requested page could not be found. Return to <a href="/" class="underline">Home</a>.
         </p>
+        {% endif %}
         <p>
           HomoDGCat requires JavaScript for interactive browsing. This website is optimized for
           human browsing only. For programmatic or agentic access, download the source code (<a
@@ -53,23 +49,7 @@
             >{{ bundle_download_url() }}</a
           >), or build your own locally.
         </p>
-      </main>
-      {% else %}
-      <div class="mx-auto max-w-3xl px-4 py-8 text-sm leading-relaxed text-foreground">
-        <p>
-          HomoDGCat requires JavaScript for interactive browsing. This website is optimized for
-          human browsing only. For programmatic or agentic access, download the source code (<a
-            href="{{ github_repo_url() }}"
-            class="underline"
-            >{{ github_repo_url() }}</a
-          >) and the pre-built data bundle (<a
-            href="{{ bundle_download_url() }}"
-            class="underline"
-            >{{ bundle_download_url() }}</a
-          >), or build your own locally.
-        </p>
-      </div>
-      {% endif %}
+      </{{ noscript_tag }}>
     </noscript>
     {{ inertia_page }}
   </body>

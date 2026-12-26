@@ -8,338 +8,227 @@
   import DialogueChangelogView from "@/components/dialogue/DialogueChangelogView.svelte";
   import ExcelChangelogView from "@/components/excel/ExcelChangelogView.svelte";
   import TextSearchWorkspace from "@/components/search/TextSearchWorkspace.svelte";
-  import { AppLink } from "@/components/shared";
+  import { AppLink, EmptyState, StatusBadge } from "@/components/shared";
   import type { ChangelogPageProps } from "@/generated/types";
   import { buildDialogueChangelogUrl } from "@/lib/dialogue-url.ts";
-  import { formatMessage, getMessages, getUiLang } from "@/lib/i18n.svelte.ts";
-  import {
-    buildChannelNavUrl,
-    buildTextSearchUrl,
-    channelHasDialogue,
-    createDefaultSearchState,
-    switchTextSearchChannel,
-    type Channel,
-    type Locale,
-  } from "@/lib/search-url.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
+  import * as searchUrl from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
-  let {
-    bundle,
-    supported_locales,
-    versions,
-    active_tab,
-    patch_summary,
-    state: queryState,
-    response,
-    error,
-    active_container_label,
-    max_exact_terms,
-    max_query_chars,
-    max_search_offset,
-    max_doc_keys_offset,
-    dialogue_state = null,
-    dialogue_changelog = null,
-    dialogue_added_speakers = [],
-    dialogue_redacted_voice_cues = [],
-    dialogue_has_redacted_voice_cues = false,
-    dialogue_quest_tags = [],
-    excel_state = null,
-    excel_changelog = null,
-  }: ChangelogPageProps = $props();
-
-  const uiLang = $derived(getUiLang());
-  const t = $derived(getMessages(uiLang));
-  const numberFormatter = $derived(new Intl.NumberFormat(uiLang));
-
-  function formatCount(value: number): string {
-    return numberFormatter.format(value);
-  }
-
-  const displayLocale = $derived<Locale>(
-    active_tab === "text"
-      ? queryState.locale
-      : active_tab === "excel" && excel_state !== null
-        ? excel_state.locale
-        : active_tab === "dialogue" && dialogue_state !== null
-          ? dialogue_state.locale
-          : uiLang === "zh-Hans"
+  let p: ChangelogPageProps = $props();
+  const s = $derived(p.state);
+  const ps = $derived(p.patch_summary);
+  const cl = $derived(i18n.t.changelog);
+  const displayLocale = $derived<searchUrl.Locale>(
+    p.active_tab === "text"
+      ? s.locale
+      : p.active_tab === "excel" && p.excel_state
+        ? p.excel_state.locale
+        : p.active_tab === "dialogue" && p.dialogue_state
+          ? p.dialogue_state.locale
+          : i18n.lang === "zh-Hans"
             ? "CHS"
             : "EN",
   );
-
-  const excelChsTotal = $derived(patch_summary.excel_added_chs + patch_summary.excel_modified_chs);
-  const excelEnTotal = $derived(patch_summary.excel_added_en + patch_summary.excel_modified_en);
-  const excelTabTotal = $derived(displayLocale === "EN" ? excelEnTotal : excelChsTotal);
-
-  const textTabTotal = $derived(
-    displayLocale === "EN"
-      ? patch_summary.text_added_en + patch_summary.text_modified_en
-      : patch_summary.text_added_chs + patch_summary.text_modified_chs,
-  );
-
-  const dialogueTabTotal = $derived<number | null>(
-    displayLocale === "EN"
-      ? (patch_summary.dialogue_collections_en ?? patch_summary.dialogue_collections)
-      : (patch_summary.dialogue_collections_chs ?? patch_summary.dialogue_collections),
-  );
-
-  const activeFromVersion = $derived.by(() => {
-    if (active_tab === "excel") {
-      return patch_summary.excel_from_version ?? patch_summary.from_version;
-    }
-    if (active_tab === "dialogue") {
-      return patch_summary.dialogue_from_version ?? patch_summary.from_version;
-    }
-    return patch_summary.text_from_version ?? patch_summary.from_version;
-  });
-
-  const windowPillText = $derived.by(() => {
-    if (activeFromVersion === null || patch_summary.to_version === null) {
-      return null;
-    }
-    return formatMessage(t.changelog.windowLabel, {
-      channel: t.channels[patch_summary.channel],
-      from: activeFromVersion,
-      to: patch_summary.to_version,
+  const pick = <T>(en: T, chs: T): T => (displayLocale === "EN" ? en : chs);
+  const navCl = (path: string, ch: searchUrl.Channel) =>
+    searchUrl.buildChannelNavUrl(path, ch, displayLocale, {
+      allowBetaDialogue: p.bundle.has_beta_dialogue,
     });
-  });
-
-  const excelTabUrl = $derived(
-    buildChannelNavUrl("/changelog/excel", queryState.channel, displayLocale),
+  const fromVer = $derived(
+    {
+      excel: ps.excel_from_version,
+      dialogue: ps.dialogue_from_version,
+      text: ps.text_from_version,
+    }[p.active_tab] ?? ps.from_version,
   );
-  const textTabUrl = $derived(
-    active_tab === "text"
-      ? buildTextSearchUrl(queryState, {
-          changelogMode: true,
-          hasChannelDialogue: channelHasDialogue(bundle, queryState.channel),
+  const windowPill = $derived(
+    fromVer && ps.to_version
+      ? i18n.fmt(cl.windowLabel, {
+          channel: i18n.t.channels[ps.channel],
+          from: fromVer,
+          to: ps.to_version,
         })
-      : buildTextSearchUrl(
-          createDefaultSearchState({
-            channel: queryState.channel,
-            locale: displayLocale,
-            changelog: "all",
-          }),
-          {
-            changelogMode: true,
-            hasChannelDialogue: channelHasDialogue(bundle, queryState.channel),
-          },
-        ),
+      : null,
   );
-  const dialogueTabChannel = $derived<Channel>(
-    channelHasDialogue(bundle, queryState.channel)
-      ? queryState.channel
-      : queryState.channel === "REL" && bundle.has_beta_dialogue
+  const tabs = $derived.by(() => {
+    const ch = s.channel;
+    const hasDial = searchUrl.channelHasDialogue(p.bundle, ch);
+    const dialCh: searchUrl.Channel = hasDial
+      ? ch
+      : ch === "REL" && p.bundle.has_beta_dialogue
         ? "BETA"
-        : "REL",
-  );
-  const dialogueTabUrl = $derived(
-    buildChannelNavUrl("/changelog/dialogue", dialogueTabChannel, displayLocale, {
-      allowBetaDialogue: bundle.has_beta_dialogue,
-    }),
-  );
-
-  const pageTitle = $derived.by(() => {
-    if (active_tab === "excel") {
-      return `${t.changelog.excelPreviewTitle} — ${t.siteName}`;
-    }
-    if (active_tab === "dialogue") {
-      return `${t.changelog.dialoguePreviewTitle} — ${t.siteName}`;
-    }
-    if (queryState.mode === "fuzzy" && queryState.q.trim().length > 0) {
-      return `${queryState.q.trim().slice(0, 48)} — ${t.changelog.heading} — ${t.siteName}`;
-    }
-    return `${t.changelog.heading} — ${t.siteName}`;
+        : "REL";
+    return [
+      [
+        "excel",
+        i18n.t.nav.excel,
+        Table2,
+        navCl("/changelog/excel", ch),
+        pick(ps.excel_added_en + ps.excel_modified_en, ps.excel_added_chs + ps.excel_modified_chs),
+      ],
+      [
+        "text",
+        i18n.t.nav.text,
+        Search,
+        searchUrl.buildTextSearchUrl(
+          p.active_tab === "text"
+            ? s
+            : searchUrl.createDefaultSearchState({
+                channel: ch,
+                locale: displayLocale,
+                changelog: "all",
+              }),
+          { changelogMode: true, hasChannelDialogue: hasDial },
+        ),
+        pick(ps.text_added_en + ps.text_modified_en, ps.text_added_chs + ps.text_modified_chs),
+      ],
+      [
+        "dialogue",
+        i18n.t.nav.dialogue,
+        MessagesSquare,
+        navCl("/changelog/dialogue", dialCh),
+        pick(ps.dialogue_collections_en, ps.dialogue_collections_chs) ?? ps.dialogue_collections,
+      ],
+    ] as const;
   });
 
-  function handleChannelSwitch(next: Channel): void {
-    if (active_tab === "text") {
-      const nextState = switchTextSearchChannel(queryState, next, { versions, bundle });
-      router.get(
-        buildTextSearchUrl(nextState, {
-          changelogMode: true,
-          hasChannelDialogue: channelHasDialogue(bundle, next),
-        }),
-      );
-      return;
-    }
-    if (active_tab === "excel") {
-      router.get(buildChannelNavUrl("/changelog/excel", next, displayLocale));
-      return;
-    }
-    if (dialogue_state !== null) {
-      const nextView =
-        next === "REL" && dialogue_state.view === "redacted_voice"
-          ? "collections"
-          : dialogue_state.view;
-      router.get(buildDialogueChangelogUrl({ ...dialogue_state, channel: next, view: nextView }));
-      return;
-    }
+  const pageTitle = $derived(
+    p.active_tab === "excel"
+      ? `${cl.excelPreviewTitle} — ${i18n.t.siteName}`
+      : p.active_tab === "dialogue"
+        ? `${cl.dialoguePreviewTitle} — ${i18n.t.siteName}`
+        : `${s.mode === "fuzzy" && s.q.trim() ? `${s.q.trim().slice(0, 48)} — ` : ""}${cl.heading} — ${i18n.t.siteName}`,
+  );
+
+  function handleChannelSwitch(next: searchUrl.Channel): void {
     router.get(
-      buildChannelNavUrl("/changelog/dialogue", next, displayLocale, {
-        allowBetaDialogue: bundle.has_beta_dialogue,
-      }),
+      p.active_tab === "text"
+        ? searchUrl.buildTextSearchUrl(
+            searchUrl.switchTextSearchChannel(s, next, { versions: p.versions, bundle: p.bundle }),
+            {
+              changelogMode: true,
+              hasChannelDialogue: searchUrl.channelHasDialogue(p.bundle, next),
+            },
+          )
+        : p.active_tab === "excel"
+          ? navCl("/changelog/excel", next)
+          : p.dialogue_state
+            ? buildDialogueChangelogUrl({
+                ...p.dialogue_state,
+                channel: next,
+                view:
+                  next === "REL" && p.dialogue_state.view === "redacted_voice"
+                    ? "collections"
+                    : p.dialogue_state.view,
+              })
+            : navCl("/changelog/dialogue", next),
     );
   }
 </script>
 
-<svelte:head>
-  <title>{pageTitle}</title>
-</svelte:head>
+<svelte:head><title>{pageTitle}</title></svelte:head>
 
 <AppShell
-  {bundle}
-  channel={queryState.channel}
+  bundle={p.bundle}
+  channel={s.channel}
   locale={displayLocale}
   activeNav="changelog"
-  requiresDialogue={active_tab === "dialogue"}
+  requiresDialogue={p.active_tab === "dialogue"}
   onChannelSwitch={handleChannelSwitch}
 >
   <div class="flex flex-col gap-4">
     <div class="flex flex-col gap-3 border-b border-border">
       <div class="flex min-h-8.5 flex-wrap items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold tracking-tight">{t.changelog.heading}</h1>
-        {#if windowPillText !== null}
-          <span
+        <h1 class="text-xl font-semibold tracking-tight">{cl.heading}</h1>
+        {#if windowPill}
+          <StatusBadge
+            tone={ps.channel === "BETA" ? "beta" : "neutral"}
+            mono={i18n.lang === "en"}
             class={cn(
-              "inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-              uiLang === "en" ? "font-mono" : "tabular-nums",
-              patch_summary.channel === "BETA"
-                ? "border-beta-channel-border bg-beta-channel text-beta-channel-foreground"
-                : "border-border bg-secondary text-secondary-foreground",
+              "px-2.5 py-0.5 text-xs",
+              ps.channel !== "BETA" && "border-border bg-secondary text-secondary-foreground",
             )}
           >
-            {windowPillText}
-          </span>
+            {windowPill}
+          </StatusBadge>
         {/if}
       </div>
-
-      <nav
-        aria-label={t.changelog.subNavAriaLabel}
-        class="-mb-px flex items-center gap-1 overflow-x-auto"
-      >
-        <AppLink
-          href={excelTabUrl}
-          prefetch
-          aria-current={active_tab === "excel" ? "page" : undefined}
-          class={cn(
-            "inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-            active_tab === "excel"
-              ? "border-primary font-semibold text-foreground"
-              : "border-transparent font-medium text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <Table2 class="size-4" aria-hidden="true" />
-          <span>{t.nav.excel}</span>
-          <span
-            class="rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground"
+      <nav aria-label={cl.subNavAriaLabel} class="-mb-px flex items-center gap-1 overflow-x-auto">
+        {#each tabs as [id, label, Icon, href, count] (id)}
+          <AppLink
+            {href}
+            prefetch
+            aria-current={p.active_tab === id ? "page" : undefined}
+            class={cn(
+              "inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm",
+              p.active_tab === id
+                ? "border-primary font-semibold text-foreground"
+                : "border-transparent font-medium text-muted-foreground hover:text-foreground",
+            )}
           >
-            {formatCount(excelTabTotal)}
-          </span>
-        </AppLink>
-
-        <AppLink
-          href={textTabUrl}
-          prefetch
-          aria-current={active_tab === "text" ? "page" : undefined}
-          class={cn(
-            "inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-            active_tab === "text"
-              ? "border-primary font-semibold text-foreground"
-              : "border-transparent font-medium text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <Search class="size-4" aria-hidden="true" />
-          <span>{t.nav.text}</span>
-          <span
-            class="rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground"
-          >
-            {formatCount(textTabTotal)}
-          </span>
-        </AppLink>
-
-        <AppLink
-          href={dialogueTabUrl}
-          prefetch
-          aria-current={active_tab === "dialogue" ? "page" : undefined}
-          class={cn(
-            "inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
-            active_tab === "dialogue"
-              ? "border-primary font-semibold text-foreground"
-              : "border-transparent font-medium text-muted-foreground hover:text-foreground",
-          )}
-        >
-          <MessagesSquare class="size-4" aria-hidden="true" />
-          <span>{t.nav.dialogue}</span>
-          {#if dialogueTabTotal !== null}
-            <span
-              class="rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground"
-            >
-              {formatCount(dialogueTabTotal)}
-            </span>
-          {:else}
-            <span
-              class="rounded-full border border-disabled-pill-border bg-disabled-pill px-2 py-0.5 text-xs font-medium text-disabled-pill-foreground"
-            >
-              {t.changelog.dialogueTabUnavailable}
-            </span>
-          {/if}
-        </AppLink>
+            <Icon class="size-4" aria-hidden="true" />
+            <span>{label}</span>
+            {#if count !== null}
+              <span
+                class="rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground"
+              >
+                {i18n.num(count)}
+              </span>
+            {:else}
+              <span
+                class="rounded-full border border-disabled-pill-border bg-disabled-pill px-2 py-0.5 text-xs font-medium text-disabled-pill-foreground"
+              >
+                {cl.dialogueTabUnavailable}
+              </span>
+            {/if}
+          </AppLink>
+        {/each}
       </nav>
     </div>
 
-    {#if active_tab === "text"}
+    {#if p.active_tab === "text"}
       <TextSearchWorkspace
-        {bundle}
-        {versions}
-        state={queryState}
-        {response}
-        {error}
-        activeContainerLabel={active_container_label}
-        maxExactTerms={max_exact_terms}
-        maxQueryChars={max_query_chars}
-        maxSearchOffset={max_search_offset}
-        maxDocKeysOffset={max_doc_keys_offset}
-        changelogMode={true}
+        bundle={p.bundle}
+        versions={p.versions}
+        state={s}
+        response={p.response}
+        error={p.error}
+        activeContainerLabel={p.active_container_label}
+        maxExactTerms={p.max_exact_terms}
+        maxQueryChars={p.max_query_chars}
+        maxSearchOffset={p.max_search_offset}
+        maxDocKeysOffset={p.max_doc_keys_offset}
+        changelogMode
       />
-    {:else if active_tab === "excel" && excel_state !== null && excel_changelog !== null}
+    {:else if p.active_tab === "excel" && p.excel_state && p.excel_changelog}
       <ExcelChangelogView
-        supportedLocales={supported_locales}
-        state={excel_state}
-        changelog={excel_changelog}
+        supportedLocales={p.supported_locales}
+        state={p.excel_state}
+        changelog={p.excel_changelog}
       />
-    {:else if active_tab === "excel"}
-      <div
-        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
-      >
-        <Table2 class="size-5 text-muted-foreground" aria-hidden="true" />
-        <h2 class="text-base font-semibold text-foreground">{t.changelog.excelPreviewTitle}</h2>
-        <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
-          {formatMessage(t.excel.changelog.emptyNoEntries, { locale: displayLocale })}
-        </p>
-      </div>
-    {:else if dialogue_state !== null && dialogue_changelog !== null}
+    {:else if p.active_tab === "dialogue" && p.dialogue_state && p.dialogue_changelog}
       <DialogueChangelogView
-        shortSha={bundle.short_sha}
-        supportedLocales={supported_locales}
-        state={dialogue_state}
-        changelog={dialogue_changelog}
-        addedSpeakers={dialogue_added_speakers ?? []}
-        redactedVoiceCues={dialogue_redacted_voice_cues ?? []}
-        hasRedactedVoiceCues={Boolean(dialogue_has_redacted_voice_cues)}
-        questTags={dialogue_quest_tags ?? []}
+        shortSha={p.bundle.short_sha}
+        supportedLocales={p.supported_locales}
+        state={p.dialogue_state}
+        changelog={p.dialogue_changelog}
+        addedSpeakers={p.dialogue_added_speakers ?? []}
+        redactedVoiceCues={p.dialogue_redacted_voice_cues ?? []}
+        hasRedactedVoiceCues={Boolean(p.dialogue_has_redacted_voice_cues)}
+        questTags={p.dialogue_quest_tags ?? []}
       />
     {:else}
-      <div
-        class="flex flex-col items-center gap-2 rounded-xl border border-dashed border-border bg-card/50 px-6 py-10 text-center"
+      {const isExcel = $derived(p.active_tab === "excel")}
+      {const EmptyIcon = $derived(isExcel ? Table2 : MessagesSquare)}
+      <EmptyState
+        title={isExcel ? cl.excelPreviewTitle : cl.dialoguePreviewTitle}
+        message={isExcel
+          ? i18n.fmt(i18n.t.excel.changelog.emptyNoEntries, { locale: displayLocale })
+          : i18n.fmt(cl.dialogueUnavailableNote, { channel: i18n.t.channels[s.channel] })}
       >
-        <MessagesSquare class="size-5 text-muted-foreground" aria-hidden="true" />
-        <h2 class="text-base font-semibold text-foreground">{t.changelog.dialoguePreviewTitle}</h2>
-        <p class="max-w-md text-sm leading-relaxed text-muted-foreground">
-          {formatMessage(t.changelog.dialogueUnavailableNote, {
-            channel: t.channels[queryState.channel],
-          })}
-        </p>
-      </div>
+        <EmptyIcon class="order-first size-5 text-muted-foreground" aria-hidden="true" />
+      </EmptyState>
     {/if}
   </div>
 </AppShell>
