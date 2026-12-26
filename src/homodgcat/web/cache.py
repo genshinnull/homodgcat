@@ -12,7 +12,7 @@ import msgspec
 _MISSING = object()
 
 
-class CacheStats(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+class CacheStats(msgspec.Struct, frozen=True, gc=False):
     hits: int
     misses: int
     coalesced: int
@@ -39,20 +39,19 @@ class QueryCache:
         self._limiter = anyio.CapacityLimiter(max_concurrency) if max_concurrency else None
         self._entries: OrderedDict[Hashable, object] = OrderedDict()
         self._inflight: dict[Hashable, _InflightCall] = {}
-        self._lock = threading.Lock()
-        self._counts = [0, 0, 0]
+        self._lock, self._counts = threading.Lock(), [0, 0, 0]
 
     def get(self, key: Hashable) -> object:
         with self._lock:
-            if self._max_entries == 0 or (value := self._entries.get(key, _MISSING)) is _MISSING:
+            if not self._max_entries or (val := self._entries.get(key, _MISSING)) is _MISSING:
                 self._counts[1] += 1
                 return _MISSING
             self._entries.move_to_end(key)
             self._counts[0] += 1
-            return value
+            return val
 
     def set(self, key: Hashable, value: object) -> None:
-        if self._max_entries == 0:
+        if not self._max_entries:
             return
         with self._lock:
             self._entries[key] = value
@@ -66,31 +65,30 @@ class QueryCache:
 
     def stats(self) -> CacheStats:
         with self._lock:
-            h, m, c = self._counts
-            return CacheStats(hits=h, misses=m, coalesced=c, size=len(self._entries))
+            return CacheStats(self._counts[0], self._counts[1], self._counts[2], len(self._entries))
 
-    async def _run_inflight[T](
+    async def _run[T](
         self, key: Hashable, loader: Callable[[], T], *, store: bool, cache_none: bool
     ) -> T:
         while True:
             if store and (cached := self.get(key)) is not _MISSING:
                 return cast("T", cached)
-            if (existing := self._inflight.get(key)) is not None:
+            if (cur := self._inflight.get(key)) is not None:
                 with self._lock:
                     self._counts[2] += 1
-                await existing.event.wait()
-                if existing.cancelled:
+                await cur.event.wait()
+                if cur.cancelled:
                     continue
-                if existing.error is not None:
-                    raise existing.error
-                return cast("T", existing.value)
+                if cur.error is not None:
+                    raise cur.error
+                return cast("T", cur.value)
             entry = self._inflight[key] = _InflightCall()
             try:
-                value = await anyio.to_thread.run_sync(loader, limiter=self._limiter)
-                if store and (cache_none or value is not None):
-                    self.set(key, value)
-                entry.value = value
-                return value
+                val = await anyio.to_thread.run_sync(loader, limiter=self._limiter)
+                if store and (cache_none or val is not None):
+                    self.set(key, val)
+                entry.value = val
+                return val
             except Exception as exc:
                 entry.error = exc
                 raise
@@ -103,9 +101,9 @@ class QueryCache:
                 entry.event.set()
 
     async def run_uncached[T](self, key: Hashable, loader: Callable[[], T]) -> T:
-        return await self._run_inflight(key, loader, store=False, cache_none=False)
+        return await self._run(key, loader, store=False, cache_none=False)
 
     async def run_cached[T](
         self, key: Hashable, loader: Callable[[], T], *, cache_none: bool = True
     ) -> T:
-        return await self._run_inflight(key, loader, store=True, cache_none=cache_none)
+        return await self._run(key, loader, store=True, cache_none=cache_none)

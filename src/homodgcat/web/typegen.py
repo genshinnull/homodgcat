@@ -4,6 +4,7 @@ import json
 import os
 import re
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 
 import msgspec
@@ -15,13 +16,6 @@ from homodgcat.web.settings import default_project_root
 type JsonSchema = dict[str, object]
 
 _IDENT_RE = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
-_PRIMITIVES = {
-    "null": "null",
-    "boolean": "boolean",
-    "integer": "number",
-    "number": "number",
-    "string": "string",
-}
 
 
 def _as_schema(value: object) -> JsonSchema:
@@ -31,8 +25,7 @@ def _as_schema(value: object) -> JsonSchema:
 
 
 def _render_object_body(schema: JsonSchema, indent: int) -> str:
-    raw_props = schema.get("properties")
-    if not isinstance(raw_props, dict) or not raw_props:
+    if not isinstance(raw_props := schema.get("properties"), dict) or not raw_props:
         return "{}"
     raw_req = schema.get("required")
     req = {str(i) for i in raw_req} if isinstance(raw_req, list) else set()
@@ -45,24 +38,24 @@ def _render_object_body(schema: JsonSchema, indent: int) -> str:
     return "\n".join(["{", *rows, f"{' ' * indent}}}"])
 
 
-def _render_primitive_type(type_name: str, schema: JsonSchema, indent: int) -> str:
-    if (prim := _PRIMITIVES.get(type_name)) is not None:
-        return prim
+def _render_type(type_name: str, schema: JsonSchema, indent: int) -> str:
+    if type_name in {"null", "boolean", "string"}:
+        return type_name
+    if type_name in {"integer", "number"}:
+        return "number"
     if type_name == "array":
         if isinstance(prefix := schema.get("prefixItems"), list):
             return f"[{', '.join(_render_schema(_as_schema(i), indent) for i in prefix)}]"
         raw = schema.get("items")
-        ts = _render_schema(_as_schema(raw), indent) if raw is not None else "unknown"
+        ts = "unknown" if raw is None else _render_schema(_as_schema(raw), indent)
         return f"({ts})[]" if any(s in ts for s in (" | ", " & ", "\n")) else f"{ts}[]"
     if type_name == "object":
-        raw_props, raw_add = schema.get("properties"), schema.get("additionalProperties")
-        has_props = isinstance(raw_props, dict) and bool(raw_props)
-        if isinstance(raw_add, dict):
+        has_p = isinstance(p := schema.get("properties"), dict) and bool(p)
+        body = _render_object_body(schema, indent) if has_p else None
+        if isinstance(raw_add := schema.get("additionalProperties"), dict):
             rec = f"Record<string, {_render_schema(_as_schema(raw_add), indent)}>"
-            return f"{_render_object_body(schema, indent)} & {rec}" if has_props else rec
-        if has_props:
-            return _render_object_body(schema, indent)
-        return "Record<string, never>" if raw_add is False else "Record<string, unknown>"
+            return f"{body} & {rec}" if body else rec
+        return body or ("Record<string, never>" if raw_add is False else "Record<string, unknown>")
     raise ValueError(f"Unsupported JSON schema type: {type_name!r}")
 
 
@@ -78,33 +71,22 @@ def _render_schema(schema: JsonSchema, indent: int = 0) -> str:
     for key, sep in (("anyOf", " | "), ("oneOf", " | "), ("allOf", " & ")):
         if isinstance(parts := schema.get(key), list):
             return sep.join(dict.fromkeys(_render_schema(_as_schema(p), indent) for p in parts))
-    raw_type = schema.get("type")
-    if isinstance(raw_type, str):
-        return _render_primitive_type(raw_type, schema, indent)
+    if isinstance(raw_type := schema.get("type"), str):
+        return _render_type(raw_type, schema, indent)
     if isinstance(raw_type, list):
-        return " | ".join(
-            dict.fromkeys(_render_primitive_type(str(t), schema, indent) for t in raw_type)
-        )
+        return " | ".join(dict.fromkeys(_render_type(str(t), schema, indent) for t in raw_type))
     return "unknown"
 
 
 def render_typescript_types(exported_types: Sequence[object]) -> str:
-    _, raw_components = msgspec.json.schema_components(exported_types)
-    blocks: list[str] = []
-    for name in sorted(raw_components):
-        schema = _as_schema(raw_components[name])
-        raw_props = schema.get("properties")
-        is_iface = (
-            schema.get("type") == "object"
-            and isinstance(raw_props, dict)
-            and bool(raw_props)
-            and not isinstance(schema.get("additionalProperties"), dict)
-        )
-        blocks.append(
-            f"export interface {name} {_render_object_body(schema, 0)}"
-            if is_iface
-            else f"export type {name} = {_render_schema(schema, 0)};"
-        )
+    _, comps = msgspec.json.schema_components(exported_types)
+    blocks = [
+        f"export interface {n} {ts}"
+        if ts.startswith("{") and ts.endswith("}") and "\n} " not in ts
+        else f"export type {n} = {ts};"
+        for n in sorted(comps)
+        for ts in (_render_schema(_as_schema(comps[n]), 0),)
+    ]
     return "\n\n".join(blocks) + "\n"
 
 
@@ -121,12 +103,9 @@ def sync_typescript_types(
 ) -> tuple[Path, bool]:
     target = default_types_output_path() if output_path is None else output_path
     rendered = render_typescript_types(exported_types).encode("utf-8")
-    if target.is_file():
-        try:
-            if target.read_bytes() == rendered:
-                return target, False
-        except OSError:
-            pass
+    with suppress(OSError):
+        if target.read_bytes() == rendered:
+            return target, False
     target.parent.mkdir(parents=True, exist_ok=True)
     staged = staging_path(target, "types")
     try:
@@ -138,6 +117,5 @@ def sync_typescript_types(
     return target, True
 
 
-if __name__ == "__main__":
-    if os.getenv("HOMODGCAT_SKIP_TYPEGEN") != "1":
-        sync_typescript_types()
+if __name__ == "__main__" and os.getenv("HOMODGCAT_SKIP_TYPEGEN") != "1":
+    sync_typescript_types()

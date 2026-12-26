@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, closing
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, closing, suppress
 from dataclasses import dataclass
 
 import anyio
+import msgspec
 from litestar import Litestar
 from litestar.datastructures import State
 from litestar_vite import VitePlugin
@@ -54,55 +55,44 @@ class WebRuntime:
         self.searcher.close()
 
 
+def get_runtime(state: State) -> WebRuntime:
+    if (rt := state.get(RUNTIME_STATE_KEY)) is None:
+        raise RuntimeError("WebRuntime is not initialized in application state")
+    if not isinstance(rt, WebRuntime):
+        raise TypeError(f"Expected WebRuntime in application state, got {type(rt).__name__}")
+    return rt
+
+
 def _open_runtime(s: WebSettings) -> WebRuntime:
-    searcher = BundleSearcher(
-        s.bundle_dir, manifest_sha256=s.manifest_sha256, verify_checksums=s.verify_checksums
-    )
+    sha_pin, vfy = s.manifest_sha256, s.verify_checksums
+    searcher = BundleSearcher(s.bundle_dir, manifest_sha256=sha_pin, verify_checksums=vfy)
     try:
-        sqlite_path = searcher.bundle_dir / SQLITE_FILENAME
-        version_rows, counts = read_sqlite_stats(sqlite_path)
-        with closing(open_readonly_sqlite(sqlite_path)) as conn:
+        db = searcher.bundle_dir / SQLITE_FILENAME
+        v_rows, c = read_sqlite_stats(db)
+        with closing(open_readonly_sqlite(db)) as conn:
             row = conn.execute(
                 "SELECT (SELECT COUNT(DISTINCT collection_id) FROM dialogue_collections), "
                 "(SELECT COUNT(*) FROM speakers WHERE in_rel = 1 OR in_beta = 1)"
             ).fetchone()
             assert row is not None
-        m, dlg = searcher.manifest, searcher.dialogue
-        info = BundleInfo(
-            manifest_sha256=searcher.manifest_sha256,
-            short_sha=searcher.manifest_sha256[:8],
-            built_at_utc=m.built_at_utc,
-            latest_rel=m.latest_rel,
-            previous_rel=m.previous_rel,
-            latest_beta=m.latest_beta,
-            previous_beta_base=m.previous_beta_base,
-            effective_latest=m.effective_latest,
-            has_beta=m.latest_beta is not None,
-            has_rel_dialogue=dlg.has_dialogue("REL"),
-            has_beta_dialogue=dlg.has_dialogue("BETA"),
-            dev_mode=s.dev_mode,
-        )
-        stats = ArchiveStats(
-            version_count=counts.versions,
-            earliest_version=version_rows[0].label if version_rows else None,
-            distinct_texts=counts.distinct_texts,
-            excel_files=counts.excel_files,
-            dialogue_collections=int(row[0]),
-            dialogue_speakers=int(row[1]),
-        )
-        channels: tuple[Channel, ...] = ("REL", "BETA") if m.latest_beta else ("REL",)
-        dlg_counts = counts.dialogue or {}
-        patches = {
-            ch: PatchSummary.from_bundle_stats(
-                m,
-                counts,
-                ch,
-                dialogue_cl_counts=dlg.changelog_summary_counts(channel=ch)
-                if ch in dlg_counts
-                else None,
-            )
-            for ch in channels
+        m, dlg, sha = searcher.manifest, searcher.dialogue, searcher.manifest_sha256
+        raw_info: dict[str, object] = {
+            **{f.name: getattr(m, f.name) for f in msgspec.structs.fields(type(m))},
+            "manifest_sha256": sha,
+            "short_sha": sha[:8],
+            "has_beta": m.latest_beta is not None,
+            "has_rel_dialogue": dlg.has_dialogue("REL"),
+            "has_beta_dialogue": dlg.has_dialogue("BETA"),
+            "dev_mode": s.dev_mode,
         }
+        info = msgspec.convert(raw_info, BundleInfo)
+        v0, r0, r1 = (v_rows[0].label if v_rows else None), int(row[0]), int(row[1])
+        stats = ArchiveStats(c.versions, v0, c.distinct_texts, c.excel_files, r0, r1)
+        chs: tuple[Channel, ...] = ("REL", "BETA") if m.latest_beta else ("REL",)
+        dlg_c, patches = c.dialogue or {}, dict[Channel, PatchSummary]()
+        for ch in chs:
+            dc = dlg.changelog_summary_counts(channel=ch) if ch in dlg_c else None
+            patches[ch] = PatchSummary.from_bundle_stats(m, c, ch, dialogue_cl_counts=dc)
         voice: VoiceManager | None = None
         if s.voice_dir is not None:
             voice = VoiceManager.from_local_dir(s.voice_dir)
@@ -114,22 +104,12 @@ def _open_runtime(s: WebSettings) -> WebRuntime:
     except Exception:
         searcher.close()
         raise
-    fav_pair = (s.web_root / "public" / "favicon.ico", s.bundle_output_dir / "favicon.ico")
-    fav = next(
-        (p.read_bytes() for p in (fav_pair if s.dev_mode else reversed(fav_pair)) if p.is_file()),
-        None,
-    )
-    return WebRuntime(
-        searcher=searcher,
-        cache=QueryCache(max_entries=s.cache_max_entries, max_concurrency=s.max_concurrency),
-        bundle_info=info,
-        versions=[VersionOption(label=r.label, channel=r.channel) for r in version_rows],
-        archive_stats=stats,
-        patch_summaries=patches,
-        asset_url=s.asset_url,
-        favicon_ico=fav,
-        voice=voice,
-    )
+    favs = (s.web_root / "public" / "favicon.ico", s.bundle_output_dir / "favicon.ico")
+    order = favs if s.dev_mode else reversed(favs)
+    fav = next((p.read_bytes() for p in order if p.is_file()), None)
+    cache = QueryCache(max_entries=s.cache_max_entries, max_concurrency=s.max_concurrency)
+    vers = [VersionOption(r.label, r.channel) for r in v_rows]
+    return WebRuntime(searcher, cache, info, vers, stats, patches, s.asset_url, fav, voice)
 
 
 def build_runtime_lifespan(
@@ -138,23 +118,18 @@ def build_runtime_lifespan(
     @asynccontextmanager
     async def _lifespan(app: Litestar) -> AsyncGenerator[None]:
         if sync_types and (settings.web_root / "src").is_dir():
-            await anyio.to_thread.run_sync(
-                sync_typescript_types, settings.web_root / "src" / "generated" / "types.ts"
-            )
-        runtime = await anyio.to_thread.run_sync(_open_runtime, settings)
-        app.state[RUNTIME_STATE_KEY] = runtime
-        try:
-            loader = app.plugins.get(VitePlugin).asset_loader
-        except KeyError:
-            loader = None
-        if loader is not None and not loader.version_id.endswith(
-            suffix := f":{runtime.bundle_info.short_sha}"
-        ):
-            loader.__dict__["version_id"] = f"{loader.version_id}{suffix}"
+            tp = settings.web_root / "src" / "generated" / "types.ts"
+            await anyio.to_thread.run_sync(sync_typescript_types, tp)
+        rt = await anyio.to_thread.run_sync(_open_runtime, settings)
+        app.state[RUNTIME_STATE_KEY] = rt
+        with suppress(KeyError):
+            ldr = app.plugins.get(VitePlugin).asset_loader
+            if not ldr.version_id.endswith(sfx := f":{rt.bundle_info.short_sha}"):
+                ldr.__dict__["version_id"] = f"{ldr.version_id}{sfx}"
         try:
             async with anyio.create_task_group() as tg:
-                if runtime.voice is not None and runtime.voice.should_poll:
-                    tg.start_soon(runtime.voice.run_refresh_loop)
+                if rt.voice is not None and rt.voice.should_poll:
+                    tg.start_soon(rt.voice.run_refresh_loop)
                 try:
                     yield
                 finally:
@@ -162,14 +137,6 @@ def build_runtime_lifespan(
         finally:
             app.state.pop(RUNTIME_STATE_KEY, None)
             with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(runtime.close)
+                await anyio.to_thread.run_sync(rt.close)
 
     return _lifespan
-
-
-async def provide_runtime(state: State) -> WebRuntime:
-    if (runtime := state.get(RUNTIME_STATE_KEY)) is None:
-        raise RuntimeError("WebRuntime is not initialized in application state")
-    if not isinstance(runtime, WebRuntime):
-        raise TypeError(f"Expected WebRuntime in application state, got {type(runtime).__name__}")
-    return runtime

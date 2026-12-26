@@ -60,12 +60,12 @@ class BundleInfo(Struct, frozen=True, kw_only=True):
         return self.has_beta_dialogue if channel == "BETA" else self.has_rel_dialogue
 
 
-class VersionOption(Struct, frozen=True, kw_only=True, gc=False):
+class VersionOption(Struct, frozen=True, gc=False):
     label: str
     channel: ct.Channel
 
 
-class ArchiveStats(Struct, frozen=True, kw_only=True, gc=False):
+class ArchiveStats(Struct, frozen=True, gc=False):
     version_count: int
     earliest_version: str | None
     distinct_texts: int
@@ -105,41 +105,39 @@ class PatchSummary(Struct, frozen=True, kw_only=True, gc=False):
         *,
         dialogue_cl_counts: qm.DialogueChangelogSummaryCounts | None = None,
     ) -> PatchSummary:
-        is_beta = channel == "BETA"
-        t_from = manifest.previous_beta_base if is_beta else manifest.previous_rel
+        beta = channel == "BETA"
+        t_from = manifest.previous_beta_base if beta else manifest.previous_rel
         rel_base = manifest.latest_rel if manifest.latest_rel and manifest.latest_beta else None
-        o_from = rel_base if is_beta else manifest.previous_rel
+        o_from = rel_base if beta else manifest.previous_rel
         t_cl = counts.changelog.get(channel, {})
         e_cl = (counts.excel_changelogs or {}).get(channel, {})
         dlg = counts.dialogue.get(channel) if counts.dialogue is not None else None
         cl = dialogue_cl_counts if dlg is not None else None
-        raw_c = dlg.changelog_collections if dlg is not None else None
-        raw_s = dlg.changelog_speakers if dlg is not None else None
+        rc, rs = (dlg.changelog_collections, dlg.changelog_speakers) if dlg else (None, None)
         raw: dict[str, object] = {
             "channel": channel,
             "from_version": t_from,
-            "to_version": manifest.latest_beta if is_beta else manifest.latest_rel,
+            "to_version": manifest.latest_beta if beta else manifest.latest_rel,
             "text_from_version": t_from,
             "excel_from_version": o_from,
             "dialogue_from_version": o_from,
-            "dialogue_collections": raw_c,
-            "dialogue_speakers": raw_s,
-            "dialogue_collections_chs": cl.collections_chs if cl else raw_c,
-            "dialogue_collections_en": cl.collections_en if cl else raw_c,
-            "dialogue_speakers_chs": cl.added_speakers_chs if cl else raw_s,
-            "dialogue_speakers_en": cl.added_speakers_en if cl else raw_s,
+            "dialogue_collections": rc,
+            "dialogue_speakers": rs,
+            "dialogue_collections_chs": cl.collections_chs if cl else rc,
+            "dialogue_collections_en": cl.collections_en if cl else rc,
+            "dialogue_speakers_chs": cl.added_speakers_chs if cl else rs,
+            "dialogue_speakers_en": cl.added_speakers_en if cl else rs,
         }
         for loc in ct.LOCALES:
-            low = loc.lower()
             for kind in ("added", "modified"):
-                raw[f"excel_{kind}_{low}"] = e_cl.get(loc, {}).get(kind, 0)
-                raw[f"text_{kind}_{low}"] = sum(
+                raw[f"excel_{kind}_{loc.lower()}"] = e_cl.get(loc, {}).get(kind, 0)
+                raw[f"text_{kind}_{loc.lower()}"] = sum(
                     p.groups for b in t_cl.get(loc, {}).values() if (p := b.get(kind))
                 )
         return msgspec.convert(raw, cls)
 
 
-class VoiceConfigView(Struct, frozen=True, kw_only=True, gc=False):
+class VoiceConfigView(Struct, frozen=True, gc=False):
     base_url: str
     ext: str
     mime_type: str
@@ -346,7 +344,7 @@ class DialogueConversationPageProps(_DialogueItemPageBase, frozen=True, kw_only=
     voice_audio: dict[str, dict[str, str]] = field(default_factory=dict)
 
 
-class CollectionSpeakersResponse(Struct, frozen=True, kw_only=True):
+class CollectionSpeakersResponse(Struct, frozen=True):
     collection_id: str
     channel: ct.Channel
     locale: ct.Locale
@@ -402,7 +400,7 @@ class ExcelFileMeta(Struct, frozen=True, kw_only=True):
     diff: qm.ExcelDiffCounts | None = None
 
 
-class ExcelFileAnnotationsResponse(Struct, frozen=True, kw_only=True):
+class ExcelFileAnnotationsResponse(Struct, frozen=True):
     filename: str
     channel: ct.Channel
     locale: ct.Locale
@@ -447,7 +445,7 @@ class ExcelDiffPageProps(_PagePropsBase, frozen=True, kw_only=True):
     error: str | None
 
 
-class NotFoundChannelMatch(Struct, frozen=True, kw_only=True, gc=False):
+class NotFoundChannelMatch(Struct, frozen=True, gc=False):
     channel: ct.Channel
     version: str | None
     url: str
@@ -482,27 +480,17 @@ class PageNotFoundError(NotFoundException):
         self.other_channel_match = other_channel_match
 
 
-_EXTRA_EXPORTS = (
-    qm.CollectionListPage,
-    qm.ConditionBadgeView,
-    qm.DocKeysResponse,
-    qm.KeyHistoryResponse,
+_EX = (qm.CollectionListPage, qm.ConditionBadgeView, qm.DocKeysResponse, qm.KeyHistoryResponse)
+_LOC = (
+    v
+    for k, v in list(globals().items())
+    if not k.startswith("_")
+    and isinstance(v, type)
+    and issubclass(v, Struct)
+    and v.__module__ == __name__
 )
 WEB_EXPORTED_TYPES: tuple[type[Struct], ...] = tuple(
-    sorted(
-        (
-            *(
-                v
-                for k, v in list(globals().items())
-                if not k.startswith("_")
-                and isinstance(v, type)
-                and issubclass(v, Struct)
-                and v.__module__ == __name__
-            ),
-            *_EXTRA_EXPORTS,
-        ),
-        key=lambda c: c.__name__,
-    )
+    sorted((*_LOC, *_EX), key=lambda c: c.__name__)
 )
 
 

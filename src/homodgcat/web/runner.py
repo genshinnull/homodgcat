@@ -48,7 +48,7 @@ class WebBuildOptions(msgspec.Struct, frozen=True, kw_only=True):
     capture_output: bool = False
 
 
-class WebBuildResult(msgspec.Struct, frozen=True, kw_only=True):
+class WebBuildResult(msgspec.Struct, frozen=True):
     assets_dir: str
     manifest_path: str
     types_path: str
@@ -86,42 +86,35 @@ def _run_checked(
     verbose: bool = False,
     sep: str = ": ",
 ) -> None:
-    proc = subprocess.run(
+    p = subprocess.run(
         cmd, cwd=cwd, env=env, capture_output=capture, text=True, encoding="utf-8", check=False
     )
     if capture and verbose:
-        sys.stderr.write((proc.stdout or "") + (proc.stderr or ""))
-    if proc.returncode != 0:
-        detail = (
-            "\n".join(p for p in ((proc.stderr or "").strip(), (proc.stdout or "").strip()) if p)
-            if capture
-            else ""
-        )
-        raise RuntimeError(
-            f"{err_prefix} (exit code {proc.returncode}){f'{sep}{detail}' if detail else ''}"
-        )
+        sys.stderr.write((p.stdout or "") + (p.stderr or ""))
+    if p.returncode != 0:
+        parts = ((p.stderr or "").strip(), (p.stdout or "").strip()) if capture else ()
+        detail = "\n".join(x for x in parts if x)
+        sfx = f"{sep}{detail}" if detail else ""
+        raise RuntimeError(f"{err_prefix} (exit code {p.returncode}){sfx}")
 
 
 def ensure_web_dependencies(web_root: Path, *, capture_output: bool = False) -> bool:
     if (web_root / "node_modules" / ".modules.yaml").is_file():
         return False
-    _run_checked(
-        [ensure_pnpm_available(), "install"],
-        cwd=web_root,
-        env={**os.environ, "HOMODGCAT_SKIP_TYPEGEN": "1"},
-        capture=capture_output,
-        err_prefix=f"pnpm install failed in {web_root}",
-    )
+    cmd, env = [ensure_pnpm_available(), "install"], {**os.environ, "HOMODGCAT_SKIP_TYPEGEN": "1"}
+    msg = f"pnpm install failed in {web_root}"
+    _run_checked(cmd, cwd=web_root, env=env, capture=capture_output, err_prefix=msg)
     return True
 
 
 def _base_env(dev: bool, vite_env: bool, require_pin: bool = False) -> dict[str, str | None]:
+    d = str(int(dev))
     return {
         "LITESTAR_APP": APP_IMPORT_PATH,
-        "HOMODGCAT_DEV_MODE": "1" if dev else "0",
-        "HOMODGCAT_DEBUG": "1" if dev else "0",
-        "HOMODGCAT_VITE_SET_ENVIRONMENT": "1" if vite_env else "0",
-        "HOMODGCAT_REQUIRE_PIN": "1" if require_pin else "0",
+        "HOMODGCAT_DEV_MODE": d,
+        "HOMODGCAT_DEBUG": d,
+        "HOMODGCAT_VITE_SET_ENVIRONMENT": str(int(vite_env)),
+        "HOMODGCAT_REQUIRE_PIN": str(int(require_pin)),
         "HOMODGCAT_ALLOW_UNPINNED": "0",
         "HOMODGCAT_MANIFEST_SHA256": None,
         "HOMODGCAT_VOICE_URL": None,
@@ -132,18 +125,18 @@ def _base_env(dev: bool, vite_env: bool, require_pin: bool = False) -> dict[str,
 
 
 def _server_env(opts: _ServerOptions, dev: bool, require_pin: bool) -> dict[str, str | None]:
-    voice_dir = str(opts.voice_dir.resolve()) if opts.voice_dir is not None else None
+    vd = str(opts.voice_dir.resolve()) if opts.voice_dir is not None else None
     env = _base_env(dev, dev, require_pin) | {
         "HOMODGCAT_BUNDLE": str(opts.bundle_dir.resolve()),
-        "HOMODGCAT_VERIFY_CHECKSUMS": "1" if opts.verify_checksums else "0",
+        "HOMODGCAT_VERIFY_CHECKSUMS": str(int(opts.verify_checksums)),
         "HOMODGCAT_MANIFEST_SHA256": opts.manifest_sha256,
         "HOMODGCAT_VOICE_URL": opts.voice_url,
-        "HOMODGCAT_VOICE_DIR": voice_dir,
+        "HOMODGCAT_VOICE_DIR": vd,
     }
     if opts.log_level is not None:
         env["HOMODGCAT_LOG_LEVEL"] = opts.log_level
     if opts.log_json is not None:
-        env["HOMODGCAT_LOG_JSON"] = "1" if opts.log_json else "0"
+        env["HOMODGCAT_LOG_JSON"] = str(int(opts.log_json))
     return env
 
 
@@ -152,11 +145,8 @@ def build_serve_env(options: ServeOptions) -> dict[str, str | None]:
 
 
 def build_dev_env(options: DevOptions) -> dict[str, str | None]:
-    vite_port = str(options.vite_port) if options.vite_port is not None else None
-    return _server_env(options, True, False) | {
-        "HOMODGCAT_SKIP_TYPEGEN": "1",
-        "VITE_PORT": vite_port,
-    }
+    vp = str(options.vite_port) if options.vite_port is not None else None
+    return _server_env(options, True, False) | {"HOMODGCAT_SKIP_TYPEGEN": "1", "VITE_PORT": vp}
 
 
 def build_web_build_env(
@@ -167,7 +157,9 @@ def build_web_build_env(
         "HOMODGCAT_ASSETS_DIR": str(bundle_output_dir),
         "HOMODGCAT_SKIP_TYPEGEN": "1",
     }
-    return env | ({"ASSET_URL": options.asset_url} if options.asset_url is not None else {})
+    if options.asset_url is not None:
+        env["ASSET_URL"] = options.asset_url
+    return env
 
 
 def _run_args(opts: _ServerOptions, workers: int, static_expires: str) -> list[str]:
@@ -194,43 +186,36 @@ def build_litestar_assets_build_args(options: WebBuildOptions) -> list[str]:
     return ["--app", APP_IMPORT_PATH, "assets", "build", *flag]
 
 
-def _apply_env(mapping: Mapping[str, str | None]) -> None:
-    for k, v in mapping.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
-
-
 @contextmanager
 def _scoped_env(overrides: Mapping[str, str | None]) -> Generator[None]:
     prev = {k: os.environ.get(k) for k in overrides}
-    _apply_env(overrides)
+
+    def _apply(m: Mapping[str, str | None]) -> None:
+        for k, v in m.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    _apply(overrides)
     try:
         yield
     finally:
-        _apply_env(prev)
+        _apply(prev)
 
 
-def _resolve_web_paths(
-    web_root: Path | None = None, bundle_output_dir: Path | None = None
-) -> tuple[Path, Path]:
-    w = (
-        web_root or Path(os.getenv("HOMODGCAT_WEB_ROOT", str(default_project_root() / "web")))
-    ).resolve()
-    o = (bundle_output_dir or Path(os.getenv("HOMODGCAT_ASSETS_DIR", str(w / "dist")))).resolve()
+def _resolve_web_paths(web: Path | None = None, out: Path | None = None) -> tuple[Path, Path]:
+    default_web = str(default_project_root() / "web")
+    w = (web or Path(os.getenv("HOMODGCAT_WEB_ROOT", default_web))).resolve()
+    o = (out or Path(os.getenv("HOMODGCAT_ASSETS_DIR", str(w / "dist")))).resolve()
     return w, o
 
 
-def _run_litestar(env: Mapping[str, str | None], args: list[str], prog_name: str) -> None:
-    with _scoped_env(env):
-        litestar_group.main(args=args, prog_name=prog_name, standalone_mode=False)
-
-
 def run_web_server(options: ServeOptions) -> None:
-    _, out_dir = _resolve_web_paths()
-    ensure_built_frontend_assets(out_dir)
-    _run_litestar(build_serve_env(options), build_litestar_run_args(options), "homodgcat serve")
+    ensure_built_frontend_assets(_resolve_web_paths()[1])
+    with _scoped_env(build_serve_env(options)):
+        args = build_litestar_run_args(options)
+        litestar_group.main(args=args, prog_name="homodgcat serve", standalone_mode=False)
 
 
 def run_dev_server(options: DevOptions) -> None:
@@ -240,11 +225,11 @@ def run_dev_server(options: DevOptions) -> None:
     ensure_web_dependencies(web_root)
     for name in ("hot", "hot.hmr"):
         (out_dir / name).unlink(missing_ok=True)
-    args = build_litestar_dev_args(
-        options, reload_paths=default_dev_reload_paths(web_root=web_root)
-    )
+    rp = default_dev_reload_paths(web_root=web_root)
+    args = build_litestar_dev_args(options, reload_paths=rp)
     try:
-        _run_litestar(build_dev_env(options), args, "homodgcat dev")
+        with _scoped_env(build_dev_env(options)):
+            litestar_group.main(args=args, prog_name="homodgcat dev", standalone_mode=False)
     finally:
         for path in (out_dir / "hot", out_dir / "hot.hmr", web_root / ".litestar.json"):
             path.unlink(missing_ok=True)
@@ -256,38 +241,20 @@ def run_web_build(options: WebBuildOptions | None = None) -> WebBuildResult:
     if not web_root.is_dir():
         raise FileNotFoundError(f"Web directory not found: {web_root}")
     ensure_pnpm_available()
-    types_path, types_updated = sync_typescript_types(web_root / "src" / "generated" / "types.ts")
-    capture = opts.capture_output or opts.quiet
-    installed_deps = ensure_web_dependencies(web_root, capture_output=capture)
+    tp, tu = sync_typescript_types(web_root / "src" / "generated" / "types.ts")
+    cap = opts.capture_output or opts.quiet
+    inst = ensure_web_dependencies(web_root, capture_output=cap)
     ov = build_web_build_env(opts, web_root=web_root, bundle_output_dir=out_dir)
-    proc_env = {k: v for k, v in os.environ.items() if k not in ov} | {
-        k: v for k, v in ov.items() if v is not None
-    }
+    penv = {k: v for k, v in (os.environ | ov).items() if v is not None}
+    cmd = [sys.executable, "-m", "litestar", *build_litestar_assets_build_args(opts)]
+    err_p = "Frontend asset build failed"
     try:
-        _run_checked(
-            [sys.executable, "-m", "litestar", *build_litestar_assets_build_args(opts)],
-            env=proc_env,
-            capture=capture,
-            verbose=opts.verbose,
-            err_prefix="Frontend asset build failed",
-            sep=":\n",
-        )
+        _run_checked(cmd, env=penv, capture=cap, verbose=opts.verbose, err_prefix=err_p, sep=":\n")
     finally:
         (web_root / ".litestar.json").unlink(missing_ok=True)
-    manifest_path = ensure_built_frontend_assets(out_dir)
-    raw = msgspec.json.decode(manifest_path.read_bytes())
-    files = [
-        c
-        for c in out_dir.rglob("*")
-        if c.is_file() and c.name != ".DS_Store" and not c.name.startswith("._")
-    ]
-    return WebBuildResult(
-        assets_dir=str(out_dir),
-        manifest_path=str(manifest_path),
-        types_path=str(types_path),
-        types_updated=types_updated,
-        installed_deps=installed_deps,
-        entry_count=len(raw) if isinstance(raw, dict) else 0,
-        asset_count=len(files),
-        total_size_bytes=sum(c.stat().st_size for c in files),
-    )
+    manifest = ensure_built_frontend_assets(out_dir)
+    raw = msgspec.json.decode(manifest.read_bytes())
+    all_f = (c for c in out_dir.rglob("*") if c.is_file())
+    files = [c for c in all_f if c.name != ".DS_Store" and not c.name.startswith("._")]
+    entries, size = (len(raw) if isinstance(raw, dict) else 0), sum(c.stat().st_size for c in files)
+    return WebBuildResult(str(out_dir), str(manifest), str(tp), tu, inst, entries, len(files), size)
