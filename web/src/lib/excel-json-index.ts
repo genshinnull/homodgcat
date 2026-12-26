@@ -1,55 +1,53 @@
 import type { LineMatchSpan } from "@/lib/excel-json.ts";
 
 export type ExcelJsonFilterMode = "all" | "records" | "lines";
-
-interface ExcelRecordSpans {
-  readonly isDictOfDicts: boolean;
-  readonly starts: Uint32Array;
-  readonly ends: Uint32Array;
-  readonly count: number;
-}
-
+type RecordSpans = Readonly<{
+  isDictOfDicts: boolean;
+  starts: Uint32Array;
+  ends: Uint32Array;
+  count: number;
+}>;
 export interface ExcelJsonIndex {
   readonly content: string;
   readonly lineStarts: Uint32Array;
   readonly lineCount: number;
   rawLower: string | null;
-  recordSpans: ExcelRecordSpans | null;
+  recordSpans: RecordSpans | null;
   idFieldResolved: boolean;
   idFieldWithHashes: boolean;
   idField: string | null;
 }
-
 export type ExcelJsonSearchResult = ReturnType<typeof searchExcelJson>;
-export type ExcelDisplayProjection = ReturnType<typeof buildDisplayProjection>;
+export type ExcelDisplayProjection = Readonly<{
+  mode: ExcelJsonFilterMode;
+  rowCount: number;
+  rows: Int32Array | null;
+}>;
+type Scalar = Readonly<{ value: string; isInt: boolean }>;
+type SampleRow = ReadonlyMap<string, Scalar | null>;
 
-interface TopLevelScalar {
-  readonly value: string;
-  readonly isInt: boolean;
+const MAX_MATCHES = 100_000;
+const EMPTY_I32 = new Int32Array(0);
+const EMPTY_U32 = new Uint32Array(0);
+const EXPLICIT_HASH_RE = /(?:TextMapHash(?:es|s|List|Vec)?|_text_map_hash(?:es|_list)?)$/;
+const TOP_FIELD_RE = /^ {4}("(?:[^"\\]|\\.)*"): (.*)$/;
+
+function lowerBound(arr: ArrayLike<number>, len: number, target: number, upper = false): number {
+  let [lo, hi] = [0, len];
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (upper ? arr[mid]! <= target : arr[mid]! < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
-type SampledRecord = ReadonlyMap<string, TopLevelScalar | null>;
 
-const MAX_TRACKED_MATCHES = 100_000;
-const EXPLICIT_HASH_SUFFIXES = [
-  "TextMapHash",
-  "TextMapHashs",
-  "TextMapHashes",
-  "TextMapHashList",
-  "TextMapHashVec",
-  "_text_map_hash",
-  "_text_map_hashes",
-  "_text_map_hash_list",
-] as const;
-
-const isExplicitHashField = (name: string): boolean =>
-  EXPLICIT_HASH_SUFFIXES.some((s) => name.endsWith(s));
-
-function parseJsonStringToken(token: string): string | null {
-  if (!token.startsWith('"') || !token.endsWith('"') || token.length < 2) return null;
-  if (!token.includes("\\")) return token.slice(1, -1);
+function parseJsonStr(tok: string): string | null {
+  if (!tok.startsWith('"') || !tok.endsWith('"') || tok.length < 2) return null;
+  if (!tok.includes("\\")) return tok.slice(1, -1);
   try {
-    const parsed: unknown = JSON.parse(token);
-    return typeof parsed === "string" ? parsed : null;
+    const v: unknown = JSON.parse(tok);
+    return typeof v === "string" ? v : null;
   } catch {
     return null;
   }
@@ -60,10 +58,8 @@ export function buildExcelJsonIndex(content: string): ExcelJsonIndex {
   if (content.length) {
     const eff = content.charCodeAt(content.length - 1) === 10 ? content.length - 1 : content.length;
     starts.push(0);
-    for (let pos = content.indexOf("\n", 0); pos !== -1 && pos < eff;) {
-      starts.push(pos + 1);
-      pos = content.indexOf("\n", pos + 1);
-    }
+    for (let p = content.indexOf("\n", 0); p !== -1 && p < eff; p = content.indexOf("\n", p + 1))
+      starts.push(p + 1);
     starts.push(eff + 1);
   }
   return {
@@ -78,297 +74,198 @@ export function buildExcelJsonIndex(content: string): ExcelJsonIndex {
   };
 }
 
-export function getExcelLine(index: ExcelJsonIndex, lineIdx0: number): string {
-  if (lineIdx0 < 0 || lineIdx0 >= index.lineCount) return "";
-  const start = index.lineStarts[lineIdx0] ?? 0;
-  let end = (index.lineStarts[lineIdx0 + 1] ?? start + 1) - 1;
-  if (end > start && index.content.charCodeAt(end - 1) === 13) end -= 1;
-  return index.content.slice(start, end);
+export function getExcelLine(index: ExcelJsonIndex, i: number): string {
+  if (i < 0 || i >= index.lineCount) return "";
+  const s = index.lineStarts[i] ?? 0;
+  let e = (index.lineStarts[i + 1] ?? s + 1) - 1;
+  if (e > s && index.content.charCodeAt(e - 1) === 13) e -= 1;
+  return index.content.slice(s, e);
 }
 
-function isCanonicalDictOfDicts(index: ExcelJsonIndex): boolean {
-  if (index.lineCount < 3 || getExcelLine(index, 0) !== "{") return false;
-  let found = false;
-  for (let i = 1; i < index.lineCount - 1; i += 1) {
-    const line = getExcelLine(index, i);
-    if (line.startsWith('  "')) {
-      found = true;
-      if (!line.endsWith(": {") && !line.endsWith(": {}") && !line.endsWith(": {},")) return false;
-    }
-  }
-  return found;
-}
-
-export function getRecordSpans(index: ExcelJsonIndex): ExcelRecordSpans {
+export function getRecordSpans(index: ExcelJsonIndex): RecordSpans {
   if (index.recordSpans) return index.recordSpans;
-  const { lineCount } = index;
-  const firstLine = lineCount > 0 ? getExcelLine(index, 0) : "";
-  if (firstLine !== "[" && firstLine !== "{") {
-    return (index.recordSpans = {
-      isDictOfDicts: false,
-      starts: new Uint32Array(0),
-      ends: new Uint32Array(0),
-      count: 0,
+  const save = (isDictOfDicts: boolean, s: readonly number[], e: readonly number[]) =>
+    (index.recordSpans = {
+      isDictOfDicts,
+      starts: Uint32Array.from(s),
+      ends: Uint32Array.from(e),
+      count: s.length,
     });
-  }
-  const isDictOfDicts = firstLine === "{" && isCanonicalDictOfDicts(index);
-  if (firstLine === "{" && !isDictOfDicts) {
-    return (index.recordSpans = {
-      isDictOfDicts: false,
-      starts: new Uint32Array([0]),
-      ends: new Uint32Array([lineCount - 1]),
-      count: 1,
-    });
-  }
-  const startsList: number[] = [];
-  const endsList: number[] = [];
-  const isList = firstLine === "[";
-  const end = lineCount - 1;
-  for (let idx = 1; idx < end;) {
-    const line = getExcelLine(index, idx);
-    const closes: readonly [string, string] | null = (
-      isList ? line === "  {" : line.startsWith('  "') && line.endsWith(": {")
-    )
-      ? ["  }", "  },"]
-      : isList && line === "  ["
-        ? ["  ]", "  ],"]
-        : null;
-    if (closes) {
-      let closeIdx = end;
-      for (let pos = idx + 1; pos < end; pos += 1) {
-        const cand = getExcelLine(index, pos);
-        if (cand === closes[0] || cand === closes[1]) {
-          closeIdx = pos;
-          break;
-        }
-      }
-      startsList.push(idx);
-      endsList.push(Math.min(closeIdx, end));
-      idx = closeIdx + 1;
-    } else {
-      if (isList || line.startsWith('  "')) {
-        startsList.push(idx);
-        endsList.push(idx);
-      }
-      idx += 1;
+  const n = index.lineCount;
+  const first = n ? getExcelLine(index, 0) : "";
+  if (first !== "[" && first !== "{") return save(false, [], []);
+  if (first === "{") {
+    let saw = false;
+    for (let i = 1; i < n - 1; i += 1) {
+      const ln = getExcelLine(index, i);
+      if (!ln.startsWith('  "')) continue;
+      if (!/: \{(?:\},?)?$/.test(ln)) return save(false, [0], [n - 1]);
+      saw = true;
     }
+    if (!saw) return save(false, [0], [n - 1]);
   }
-  return (index.recordSpans = {
-    isDictOfDicts,
-    starts: Uint32Array.from(startsList),
-    ends: Uint32Array.from(endsList),
-    count: startsList.length,
-  });
+  const [starts, ends]: [number[], number[]] = [[], []];
+  const [isList, end] = [first === "[", n - 1];
+  for (let idx = 1; idx < end;) {
+    const ln = getExcelLine(index, idx);
+    const ch = (isList ? ln === "  {" : ln.startsWith('  "') && ln.endsWith(": {"))
+      ? "}"
+      : isList && ln === "  ["
+        ? "]"
+        : null;
+    let close = ch ? -1 : idx;
+    if (ch) {
+      for (let p = idx + 1; close < 0 && p < end; p += 1) {
+        const c = getExcelLine(index, p);
+        if (c === `  ${ch}` || c === `  ${ch},`) close = p;
+      }
+      if (close < 0) close = end;
+    }
+    if (ch || isList || ln.startsWith('  "')) {
+      starts.push(idx);
+      ends.push(Math.min(close, end));
+    }
+    idx = close + 1;
+  }
+  return save(!isList, starts, ends);
 }
 
-export function findRecordIndexForLine(spans: ExcelRecordSpans, lineIdx0: number): number {
-  let [lo, hi] = [0, spans.count];
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if ((spans.starts[mid] ?? 0) <= lineIdx0) lo = mid + 1;
-    else hi = mid;
-  }
-  const c = lo - 1;
+export function findRecordIndexForLine(spans: RecordSpans, lineIdx0: number): number {
+  const c = lowerBound(spans.starts, spans.count, lineIdx0, true) - 1;
   return c >= 0 && lineIdx0 >= (spans.starts[c] ?? 0) && lineIdx0 <= (spans.ends[c] ?? -1) ? c : -1;
 }
 
-const compareAnchorFields = (a: string, b: string, hashRoots: ReadonlySet<string>): number => {
-  const prio = (name: string) => {
-    const low = name.toLowerCase();
-    return (
-      (hashRoots.has(name) || isExplicitHashField(name) ? 10 : 0) +
-      (low === "id"
-        ? 0
-        : low.endsWith("id") || low.endsWith("_id")
-          ? 1
-          : low.endsWith("hash")
-            ? 3
-            : 2)
-    );
-  };
-  return prio(a) - prio(b) || (a < b ? -1 : a > b ? 1 : 0);
+const anchorPrio = (s: string) => {
+  const l = s.toLowerCase();
+  return l === "id" ? 0 : l.endsWith("id") ? 1 : l.endsWith("hash") ? 3 : 2;
 };
+const cmpAnchor = (a: string, b: string) =>
+  anchorPrio(a) - anchorPrio(b) || (a < b ? -1 : a > b ? 1 : 0);
 
-class ZeroGapTracker {
-  missingCount = 0;
-  missingIdx = -1;
-  #missingIsAbsent = true;
-  #allPositiveInt = true;
-  #hasOne = false;
-  #seenCount = 0;
-
-  record(idx: number, present: boolean, scalar: TopLevelScalar | null): void {
-    if (!present) {
-      this.missingIdx = idx;
-      this.missingCount += 1;
-    } else if (!scalar) {
-      this.#missingIsAbsent = false;
-      this.missingCount += 1;
-    } else {
-      this.#seenCount += 1;
-      if (!scalar.isInt || !/^[1-9]\d*$/.test(scalar.value)) this.#allPositiveInt = false;
-      else if (scalar.value === "1") this.#hasOne = true;
-    }
-  }
-
-  canInferZero(minSeen = this.#seenCount): boolean {
-    return (
-      this.missingCount === 1 &&
-      this.#missingIsAbsent &&
-      this.#allPositiveInt &&
-      this.#hasOne &&
-      minSeen >= 2
-    );
-  }
+function createZeroGap() {
+  let [missing, seen, absent, posInt, hasOne] = [0, 0, true, true, false];
+  const z = {
+    missingIdx: -1,
+    record(idx: number, present: boolean, sc: Scalar | null) {
+      if (!present) [z.missingIdx, missing] = [idx, missing + 1];
+      else if (!sc) [absent, missing] = [false, missing + 1];
+      else {
+        seen += 1;
+        if (!sc.isInt || !/^[1-9]\d*$/.test(sc.value)) posInt = false;
+        else if (sc.value === "1") hasOne = true;
+      }
+    },
+    canInfer: (minSeen = seen) => missing === 1 && absent && posInt && hasOne && minSeen >= 2,
+  };
+  return z;
 }
 
-function isUniqueScalarColumn(rows: readonly SampledRecord[], col: string): boolean {
-  const needed = 0.95 * rows.length;
-  const seen = new Set<string>();
-  const zero = new ZeroGapTracker();
+function isUniqueCols(rows: readonly SampleRow[], cols: readonly string[]): boolean {
+  const [needed, seen, single] = [0.95 * rows.length, new Set<string>(), cols.length === 1];
+  const zero = single ? createZeroGap() : null;
+  let missing = 0;
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i]!;
-    const present = row.has(col);
-    const raw = present ? (row.get(col) ?? null) : null;
-    zero.record(i, present, raw);
-    if (!raw) {
-      if (zero.missingCount > 1 && rows.length - zero.missingCount < needed) return false;
-      continue;
-    }
-    if (seen.has(raw.value)) return false;
-    seen.add(raw.value);
-  }
-  if (zero.canInferZero(seen.size)) seen.add("0");
-  return seen.size >= needed;
-}
-
-function isUniqueCompositeColumns(
-  rows: readonly SampledRecord[],
-  cols: readonly string[],
-): boolean {
-  const needed = 0.95 * rows.length;
-  const seen = new Set<string>();
-  let missing = 0;
-  for (const row of rows) {
-    const vals = cols.map((c) => row.get(c)?.value ?? null);
+    const vals = cols.map((c) => row.get(c) ?? null);
+    if (zero) zero.record(i, row.has(cols[0]!), vals[0]!);
     if (vals.includes(null)) {
-      if (rows.length - ++missing < needed) return false;
+      if (++missing > Number(single) && rows.length - missing < needed) return false;
       continue;
     }
-    const key = vals.join("\u0000");
+    const key = single ? vals[0]!.value : vals.map((v) => v!.value).join("\0");
     if (seen.has(key)) return false;
     seen.add(key);
   }
+  if (zero?.canInfer(seen.size)) seen.add("0");
   return seen.size >= needed;
 }
 
-function extractTopLevelScalar(rawToken: string): TopLevelScalar | null {
-  const tok = rawToken.endsWith(",") ? rawToken.slice(0, -1) : rawToken;
-  const str = parseJsonStringToken(tok);
+function extractScalar(raw: string): Scalar | null {
+  const tok = raw.endsWith(",") ? raw.slice(0, -1) : raw;
+  const str = parseJsonStr(tok);
   if (str !== null) return str ? { value: str, isInt: false } : null;
   return /^-?\d+$/.test(tok) ? { value: tok === "-0" ? "0" : tok, isInt: true } : null;
 }
 
-const TOP_FIELD_RE = /^ {4}("(?:[^"\\]|\\.)*"): (.*)$/;
-
-function findUniqueComposite(
-  rows: readonly SampledRecord[],
+function findComposite(
+  rows: readonly SampleRow[],
   pool: readonly string[],
   size: number,
   start = 0,
   acc: readonly string[] = [],
 ): string | null {
-  if (acc.length === size) return isUniqueCompositeColumns(rows, acc) ? acc.join(", ") : null;
+  if (acc.length === size) return isUniqueCols(rows, acc) ? acc.join(", ") : null;
   for (let i = start; i <= pool.length - (size - acc.length); i += 1) {
-    const hit = findUniqueComposite(rows, pool, size, i + 1, [...acc, pool[i]!]);
+    const hit = findComposite(rows, pool, size, i + 1, [...acc, pool[i]!]);
     if (hit !== null) return hit;
   }
   return null;
 }
 
-function resolveIdField(
-  index: ExcelJsonIndex,
-  spans: ExcelRecordSpans,
-  hashLines: Int32Array | null,
-): string | null {
+function resolveIdField(index: ExcelJsonIndex, spans: RecordSpans, hashLines: Int32Array | null) {
   const hasHashes = (hashLines?.length ?? 0) > 0;
   if (index.idFieldResolved && (!hasHashes || index.idFieldWithHashes)) return index.idField;
   index.idFieldResolved = true;
   index.idFieldWithHashes = hasHashes;
-  if (spans.isDictOfDicts || !spans.count || getExcelLine(index, 0) !== "[") {
+  if (spans.isDictOfDicts || !spans.count || getExcelLine(index, 0) !== "[")
     return (index.idField = null);
-  }
-  const sampleIndices =
-    spans.count <= 512
-      ? Array.from({ length: spans.count }, (_, i) => i)
-      : [
-          ...Array.from({ length: 256 }, (_, i) => i),
-          ...Array.from({ length: 256 }, (_, i) => spans.count - 256 + i),
-        ];
-  const rows: SampledRecord[] = [];
-  for (const r of sampleIndices) {
+  const rows: SampleRow[] = [];
+  for (let r = 0; r < spans.count; r += 1) {
+    if (spans.count > 512 && r === 256) r = spans.count - 256;
     const [s, e] = [spans.starts[r] ?? 0, spans.ends[r] ?? 0];
     const first = getExcelLine(index, s);
-    if (first === "  {}" || first === "  {},") {
-      rows.push(new Map());
-    } else if (first === "  {") {
-      const fields = new Map<string, TopLevelScalar | null>();
+    if (first === "  {}" || first === "  {},") rows.push(new Map());
+    else if (first === "  {") {
+      const fields = new Map<string, Scalar | null>();
       for (let ln = s + 1; ln < e; ln += 1) {
         const m = TOP_FIELD_RE.exec(getExcelLine(index, ln));
-        const key = m ? parseJsonStringToken(m[1]!) : null;
-        if (key !== null) fields.set(key, extractTopLevelScalar(m![2]!));
+        const key = m ? parseJsonStr(m[1]!) : null;
+        if (key !== null) fields.set(key, extractScalar(m![2]!));
       }
       rows.push(fields);
     }
   }
   if (!rows.length) return (index.idField = null);
-
   const hashRoots = new Set<string>();
-  for (let i = 0; i < (hashLines?.length ?? 0); i += 1) {
-    for (let idx = (hashLines![i] ?? 1) - 1; idx >= 0 && idx < index.lineCount; idx -= 1) {
-      const ln = getExcelLine(index, idx);
+  for (const rawLn of hashLines ?? []) {
+    for (let i = rawLn - 1; i >= 0 && i < index.lineCount; i -= 1) {
+      const ln = getExcelLine(index, i);
       if (ln.startsWith('    "')) {
-        const endQ = ln.indexOf('": ', 5);
-        if (endQ !== -1) hashRoots.add(ln.slice(5, endQ));
+        const q = ln.indexOf('": ', 5);
+        if (q !== -1) hashRoots.add(ln.slice(5, q));
         break;
       }
       if (ln.startsWith("  ") && !ln.startsWith("    ")) break;
     }
   }
-
-  const orderedKeys = [...new Set(rows.flatMap((r) => [...r.keys()]))].toSorted((a, b) =>
-    compareAnchorFields(a, b, hashRoots),
-  );
-  const nonUnique: string[] = [];
-  for (const key of orderedKeys) {
-    if (hashRoots.has(key) || isExplicitHashField(key)) continue;
-    if (isUniqueScalarColumn(rows, key)) return (index.idField = key);
-    nonUnique.push(key);
-  }
+  const cands = [...new Set(rows.flatMap((r) => [...r.keys()]))]
+    .filter((k) => !hashRoots.has(k) && !EXPLICIT_HASH_RE.test(k))
+    .toSorted(cmpAnchor);
+  const single = cands.find((k) => isUniqueCols(rows, [k]));
+  if (single) return (index.idField = single);
   if (rows.length >= 2 && spans.count <= 5_000) {
     const minCov = 0.95 * rows.length;
-    const pool = nonUnique
+    const pool = cands
       .flatMap((key) => {
         const vals = rows.flatMap((r) => (r.get(key) ? [r.get(key)!.value] : []));
         const uniq = new Set(vals).size;
         return vals.length >= minCov && uniq > 1 ? [{ key, uniq }] : [];
       })
-      .toSorted((a, b) => b.uniq - a.uniq || compareAnchorFields(a.key, b.key, hashRoots))
+      .toSorted((a, b) => b.uniq - a.uniq || cmpAnchor(a.key, b.key))
       .slice(0, 10)
       .map((x) => x.key);
-    const hit =
-      findUniqueComposite(rows, pool, 2) ?? findUniqueComposite(rows, pool.slice(0, 6), 3);
-    if (hit !== null) return (index.idField = hit);
+    return (index.idField =
+      findComposite(rows, pool, 2) ?? findComposite(rows, pool.slice(0, 6), 3));
   }
   return (index.idField = null);
 }
 
 export function resolveRecordStartLine(
   index: ExcelJsonIndex,
-  rawRecordId: string,
-  hashLineNumbers: Int32Array | null = null,
+  rawId: string,
+  hashLines: Int32Array | null = null,
 ): number | null {
-  const target = rawRecordId.trim().replace(/^#/, "").trim();
+  const target = rawId.trim().replace(/^#/, "").trim();
   const spans = target && index.lineCount ? getRecordSpans(index) : null;
   if (!spans?.count) return null;
   if (spans.isDictOfDicts) {
@@ -376,51 +273,39 @@ export function resolveRecordStartLine(
       const s = spans.starts[i] ?? 0;
       const trimmed = getExcelLine(index, s).trimStart();
       const sep = trimmed.startsWith('"') ? trimmed.indexOf('": ', 1) : -1;
-      if (sep !== -1 && parseJsonStringToken(trimmed.slice(0, sep + 1)) === target) return s + 1;
+      if (sep !== -1 && parseJsonStr(trimmed.slice(0, sep + 1)) === target) return s + 1;
     }
     return null;
   }
-  const idField = resolveIdField(index, spans, hashLineNumbers);
+  const idField = resolveIdField(index, spans, hashLines);
   if (!idField) return null;
   const cols = idField.split(", ");
-  const prefixes = cols.map((col) => `    ${JSON.stringify(col)}: `);
-  const zero = new ZeroGapTracker();
-
+  const prefixes = cols.map((c) => `    ${JSON.stringify(c)}: `);
+  const zero = createZeroGap();
   for (let r = 0; r < spans.count; r += 1) {
     const [s, e] = [spans.starts[r] ?? 0, spans.ends[r] ?? 0];
-    const present = new Array<boolean>(cols.length).fill(false);
-    const scalars = new Array<TopLevelScalar | null>(cols.length).fill(null);
-    let remaining = cols.length;
-    for (let ln = s + 1; ln < e && remaining > 0; ln += 1) {
+    const found = new Map<number, Scalar | null>();
+    for (let ln = s + 1; ln < e && found.size < cols.length; ln += 1) {
       const line = getExcelLine(index, ln);
       if (!line.startsWith('    "')) continue;
-      for (let c = 0; c < prefixes.length; c += 1) {
-        if (!present[c] && line.startsWith(prefixes[c]!)) {
-          present[c] = true;
-          scalars[c] = extractTopLevelScalar(line.slice(prefixes[c]!.length));
-          remaining -= 1;
-          break;
-        }
-      }
+      const c = prefixes.findIndex((p, idx) => !found.has(idx) && line.startsWith(p));
+      if (c !== -1) found.set(c, extractScalar(line.slice(prefixes[c]!.length)));
     }
-    if (
-      scalars.every((sc) => sc !== null) &&
-      scalars.map((sc) => sc!.value).join(", ") === target
-    ) {
+    const vals = cols.map((_, c) => found.get(c) ?? null);
+    if (vals.every((sc) => sc !== null) && vals.map((sc) => sc!.value).join(", ") === target)
       return s + 1;
-    }
-    if (cols.length === 1 && target === "0") zero.record(r, present[0]!, scalars[0] ?? null);
+    if (cols.length === 1 && target === "0") zero.record(r, found.has(0), vals[0] ?? null);
   }
-  return cols.length === 1 && target === "0" && zero.missingIdx >= 0 && zero.canInferZero()
+  return cols.length === 1 && target === "0" && zero.missingIdx >= 0 && zero.canInfer()
     ? (spans.starts[zero.missingIdx] ?? 0) + 1
     : null;
 }
 
-function scanTextMatches(
+function scanMatches(
   text: string,
-  effectiveLen: number,
+  effLen: number,
   query: string,
-  opts: { readonly caseSensitive: boolean; readonly regex: boolean; readonly flags?: string },
+  opts: Readonly<{ caseSensitive: boolean; regex: boolean; flags?: string }>,
   getLower: () => string,
   onHit: (pos: number, len: number) => number | "stop" | null,
 ): string | null {
@@ -432,119 +317,90 @@ function scanTextMatches(
       return err instanceof Error ? err.message : "Invalid regular expression";
     }
     for (let m = re.exec(text); m !== null; m = re.exec(text)) {
-      const [hitPos, rawLen] = [m.index, m[0].length];
-      if (hitPos > effectiveLen || (hitPos === effectiveLen && rawLen > 0)) break;
-      const action = onHit(hitPos, rawLen);
-      if (action === "stop" || hitPos === effectiveLen) break;
-      if (action !== null) {
-        re.lastIndex = Math.max(re.lastIndex, action);
-      } else if (rawLen === 0) {
-        re.lastIndex = hitPos + 1;
-        if (re.lastIndex > effectiveLen) break;
-      }
+      const [pos, len] = [m.index, m[0].length];
+      if (pos > effLen || (pos === effLen && len > 0)) break;
+      const act = onHit(pos, len);
+      if (act === "stop" || pos === effLen) break;
+      if (act !== null) re.lastIndex = Math.max(re.lastIndex, act);
+      else if (len === 0 && (re.lastIndex = pos + 1) > effLen) break;
     }
     return null;
   }
-  const hay = opts.caseSensitive ? text : getLower();
-  const needle = opts.caseSensitive ? query : query.toLowerCase();
-  for (let pos = hay.indexOf(needle, 0); pos !== -1 && pos < effectiveLen;) {
-    const action = onHit(pos, needle.length);
-    if (action === "stop") break;
-    pos = hay.indexOf(needle, action ?? pos + needle.length);
+  const [hay, needle] = opts.caseSensitive ? [text, query] : [getLower(), query.toLowerCase()];
+  for (let p = hay.indexOf(needle, 0); p !== -1 && p < effLen;) {
+    const act = onHit(p, needle.length);
+    if (act === "stop") break;
+    p = hay.indexOf(needle, act ?? p + needle.length);
   }
   return null;
 }
 
-function forEachMatchedRecordSpan(
-  spans: ExcelRecordSpans,
+function forEachMatchedSpan(
+  spans: RecordSpans,
   lines: Int32Array,
-  cb: (spanIdx: number, start: number, end: number) => void,
+  cb: (i: number, s: number, e: number) => void,
 ): void {
-  for (let i = 0, cursor = 0; i < lines.length; i += 1) {
+  for (let i = 0, c = 0; i < lines.length; i += 1) {
     const ln = lines[i] ?? 0;
-    while (cursor < spans.count && (spans.ends[cursor] ?? 0) < ln) cursor += 1;
-    if (
-      cursor < spans.count &&
-      ln >= (spans.starts[cursor] ?? 0) &&
-      ln <= (spans.ends[cursor] ?? 0)
-    ) {
-      cb(cursor, spans.starts[cursor] ?? ln, spans.ends[cursor] ?? ln);
-    }
+    while (c < spans.count && (spans.ends[c] ?? 0) < ln) c += 1;
+    if (c < spans.count && ln >= (spans.starts[c] ?? 0) && ln <= (spans.ends[c] ?? 0))
+      cb(c, spans.starts[c] ?? ln, spans.ends[c] ?? ln);
   }
 }
 
 export function searchExcelJson(
   index: ExcelJsonIndex,
   query: string,
-  options: { readonly caseSensitive: boolean; readonly regex: boolean },
+  opts: Readonly<{ caseSensitive: boolean; regex: boolean }>,
 ) {
-  const empty = (error: string | null = null) => ({
+  const base = {
     query,
-    caseSensitive: options.caseSensitive,
-    regex: options.regex,
-    error,
+    caseSensitive: opts.caseSensitive,
+    regex: opts.regex,
+    error: null as string | null,
     totalMatches: 0,
     matchesCapped: false,
-    matchLines: new Int32Array(0),
-    matchCols: new Uint32Array(0),
-    matchLens: new Uint32Array(0),
-    uniqueMatchedLines: new Int32Array(0),
+    matchLines: EMPTY_I32,
+    matchCols: EMPTY_U32,
+    matchLens: EMPTY_U32,
+    uniqueMatchedLines: EMPTY_I32,
     matchedRecordCount: 0,
-  });
-  if (!query.length || !index.lineCount) return empty();
-
+  };
+  if (!query.length || !index.lineCount) return base;
   const { lineStarts, lineCount } = index;
-  const effectiveLen = (lineStarts[lineCount] ?? index.content.length + 1) - 1;
-  const matchLines: number[] = [];
-  const matchCols: number[] = [];
-  const matchLens: number[] = [];
-  const uniqueLines: number[] = [];
-  let [matchesCapped, lastUniqueLine, lineCursor] = [false, -1, 0];
-
-  const err = scanTextMatches(
+  const effLen = (lineStarts[lineCount] ?? index.content.length + 1) - 1;
+  const [mLines, mCols, mLens, uLines]: [number[], number[], number[], number[]] = [[], [], [], []];
+  let [capped, lastU, cur] = [false, -1, 0];
+  const err = scanMatches(
     index.content,
-    effectiveLen,
+    effLen,
     query,
-    options,
+    opts,
     () => (index.rawLower ??= index.content.toLowerCase()),
     (pos, rawLen) => {
-      while (lineCursor + 1 < lineCount && (lineStarts[lineCursor + 1] ?? 0) <= pos)
-        lineCursor += 1;
-      const lineStart = lineStarts[lineCursor] ?? 0;
-      const lineEnd = (lineStarts[lineCursor + 1] ?? effectiveLen + 1) - 1;
-      if (lineCursor !== lastUniqueLine) {
-        uniqueLines.push(lineCursor);
-        lastUniqueLine = lineCursor;
-      }
-      if (matchesCapped || matchLines.length >= MAX_TRACKED_MATCHES) {
-        matchesCapped = true;
-        return lineEnd + 1;
-      }
-      matchLines.push(lineCursor);
-      matchCols.push(pos - lineStart);
-      matchLens.push(Math.max(options.regex ? 0 : 1, Math.min(rawLen, lineEnd - pos)));
+      while (cur + 1 < lineCount && (lineStarts[cur + 1] ?? 0) <= pos) cur += 1;
+      const [ls, le] = [lineStarts[cur] ?? 0, (lineStarts[cur + 1] ?? effLen + 1) - 1];
+      if (cur !== lastU) uLines.push((lastU = cur));
+      if (capped || mLines.length >= MAX_MATCHES) return ((capped = true), le + 1);
+      mLines.push(cur);
+      mCols.push(pos - ls);
+      mLens.push(Math.max(opts.regex ? 0 : 1, Math.min(rawLen, le - pos)));
       return null;
     },
   );
-  if (err !== null) return empty(err);
-
-  const uniqueMatchedLines = Int32Array.from(uniqueLines);
+  if (err !== null) return { ...base, error: err };
+  const uniqueMatchedLines = Int32Array.from(uLines);
   let [matchedRecordCount, lastRec] = [0, -2];
-  if (uniqueMatchedLines.length) {
-    forEachMatchedRecordSpan(getRecordSpans(index), uniqueMatchedLines, (spanIdx) => {
-      if (spanIdx !== lastRec) {
-        matchedRecordCount += 1;
-        lastRec = spanIdx;
-      }
-    });
-  }
+  forEachMatchedSpan(getRecordSpans(index), uniqueMatchedLines, (spanIdx) => {
+    if (spanIdx !== lastRec) [matchedRecordCount, lastRec] = [matchedRecordCount + 1, spanIdx];
+  });
   return {
-    ...empty(),
-    totalMatches: matchLines.length,
-    matchesCapped,
-    matchLines: Int32Array.from(matchLines),
-    matchCols: Uint32Array.from(matchCols),
-    matchLens: Uint32Array.from(matchLens),
+    ...base,
+    totalMatches: mLines.length,
+    matchesCapped: capped,
+    matchLines: Int32Array.from(mLines),
+    matchCols: Uint32Array.from(mCols),
+    matchLens: Uint32Array.from(mLens),
     uniqueMatchedLines,
     matchedRecordCount,
   };
@@ -554,35 +410,30 @@ export function getLineMatchSpans(
   lineText: string,
   lineIdx0: number,
   search: ExcelJsonSearchResult | null,
-  activeMatchIdx: number,
+  activeIdx: number,
 ): readonly LineMatchSpan[] {
   if (!search?.query.length || search.error !== null) return [];
   const { matchLines } = search;
-  let [lo, hi] = [0, matchLines.length];
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if ((matchLines[mid] ?? 0) < lineIdx0) lo = mid + 1;
-    else hi = mid;
-  }
+  const lo = lowerBound(matchLines, matchLines.length, lineIdx0);
+  const spans: LineMatchSpan[] = [];
   if (lo < matchLines.length && matchLines[lo] === lineIdx0) {
-    const spans: LineMatchSpan[] = [];
     for (let i = lo; i < matchLines.length && matchLines[i] === lineIdx0; i += 1) {
       const [col, len] = [search.matchCols[i] ?? 0, search.matchLens[i] ?? 0];
-      if (len > 0) spans.push({ start: col, end: col + len, active: i === activeMatchIdx });
+      if (len > 0) spans.push({ start: col, end: col + len, active: i === activeIdx });
     }
     return spans;
   }
-  if (!search.matchesCapped) return [];
-  const spans: LineMatchSpan[] = [];
-  scanTextMatches(
+  if (!search.matchesCapped) return spans;
+  const opts = {
+    caseSensitive: search.caseSensitive,
+    regex: search.regex,
+    flags: search.caseSensitive ? "g" : "gi",
+  };
+  scanMatches(
     lineText,
     lineText.length,
     search.query,
-    {
-      caseSensitive: search.caseSensitive,
-      regex: search.regex,
-      flags: search.caseSensitive ? "g" : "gi",
-    },
+    opts,
     () => lineText.toLowerCase(),
     (pos, len) => {
       if (len > 0) spans.push({ start: pos, end: pos + len, active: false });
@@ -596,47 +447,31 @@ export function buildDisplayProjection(
   index: ExcelJsonIndex,
   search: ExcelJsonSearchResult | null,
   mode: ExcelJsonFilterMode,
-): {
-  readonly mode: ExcelJsonFilterMode;
-  readonly rowCount: number;
-  readonly rows: Int32Array | null;
-} {
-  if (mode === "all" || !search?.query.length || search.error !== null) {
+): ExcelDisplayProjection {
+  if (mode === "all" || !search?.query.length || search.error !== null)
     return { mode: "all", rowCount: index.lineCount, rows: null };
-  }
-  if (mode === "lines") {
-    return {
-      mode: "lines",
-      rowCount: search.uniqueMatchedLines.length,
-      rows: search.uniqueMatchedLines,
-    };
-  }
   const matched = search.uniqueMatchedLines;
-  if (!matched.length) return { mode: "records", rowCount: 0, rows: new Int32Array(0) };
-
-  const ranges: Array<{ start: number; end: number }> = [];
-  forEachMatchedRecordSpan(getRecordSpans(index), matched, (_idx, segStart, segEnd) => {
+  if (mode === "lines") return { mode: "lines", rowCount: matched.length, rows: matched };
+  if (!matched.length) return { mode: "records", rowCount: 0, rows: EMPTY_I32 };
+  const ranges: [number, number][] = [];
+  forEachMatchedSpan(getRecordSpans(index), matched, (_i, s, e) => {
     const prev = ranges.at(-1);
-    if (prev && segStart <= prev.end + 1) prev.end = Math.max(prev.end, segEnd);
-    else ranges.push({ start: segStart, end: segEnd });
+    if (prev && s <= prev[1] + 1) prev[1] = Math.max(prev[1], e);
+    else ranges.push([s, e]);
   });
-  const out = new Int32Array(
-    ranges.reduce((sum, r, i) => sum + (i > 0 ? 1 : 0) + (r.end - r.start + 1), 0),
-  );
+  const total = ranges.reduce((sum, [s, e], i) => sum + Number(i > 0) + (e - s + 1), 0);
+  const out = new Int32Array(total);
   let p = 0;
-  ranges.forEach((range, i) => {
-    if (i > 0) out[p++] = -(range.start - ranges[i - 1]!.end - 1);
-    for (let ln = range.start; ln <= range.end; ln += 1) out[p++] = ln;
+  ranges.forEach(([s, e], i) => {
+    if (i > 0) out[p++] = -(s - ranges[i - 1]![1] - 1);
+    for (let ln = s; ln <= e; ln += 1) out[p++] = ln;
   });
   return { mode: "records", rowCount: out.length, rows: out };
 }
 
-export function findDisplayRowForLine(
-  projection: ExcelDisplayProjection,
-  lineIdx0: number,
-): number {
-  const { rows } = projection;
-  if (rows === null) return lineIdx0 >= 0 && lineIdx0 < projection.rowCount ? lineIdx0 : -1;
+export function findDisplayRowForLine(proj: ExcelDisplayProjection, lineIdx0: number): number {
+  const { rows } = proj;
+  if (rows === null) return lineIdx0 >= 0 && lineIdx0 < proj.rowCount ? lineIdx0 : -1;
   for (let lo = 0, hi = rows.length - 1; lo <= hi;) {
     let probe = (lo + hi) >>> 1;
     let val = rows[probe] ?? -1;

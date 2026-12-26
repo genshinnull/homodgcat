@@ -1,4 +1,4 @@
-import type { BundleInfo, NotFoundChannelMatch, NotFoundPageProps } from "@/generated/types";
+import type * as G from "@/generated/types";
 import { formatMessage, type Messages, type UiLang } from "@/lib/i18n.svelte.ts";
 import {
   buildChannelNavUrl,
@@ -7,40 +7,21 @@ import {
   type Locale,
 } from "@/lib/search-url.ts";
 
-export type NotFoundSection = NonNullable<NotFoundPageProps["section"]>;
-export type NotFoundCopy = ReturnType<typeof formatNotFoundCopy>;
-
-const SIMPLE_SECTION_PATHS: Readonly<Partial<Record<NotFoundSection, string>>> = {
+export type NotFoundSection = NonNullable<G.NotFoundPageProps["section"]>;
+type RetryBundle = Pick<G.BundleInfo, "has_beta" | "has_rel_dialogue" | "has_beta_dialogue">;
+const SIMPLE_PATHS: Readonly<Partial<Record<NotFoundSection, string>>> = {
   excel: "/excel",
   text: "/text",
   changelog: "/changelog",
 };
 
 function splitUrlParts(rawUrl: string) {
-  const hashIdx = rawUrl.indexOf("#");
-  const beforeHash = hashIdx === -1 ? rawUrl : rawUrl.slice(0, hashIdx);
-  const qIdx = beforeHash.indexOf("?");
-  const rawPath = qIdx === -1 ? beforeHash : beforeHash.slice(0, qIdx);
-  const safePath =
-    rawPath === "/" ||
-    (rawPath.startsWith("/") && !rawPath.startsWith("//") && !rawPath.startsWith("/\\"))
-      ? rawPath
-      : "/";
-  return {
-    pathname: safePath,
-    query: qIdx === -1 ? "" : beforeHash.slice(qIdx + 1),
-    hash: hashIdx === -1 ? "" : rawUrl.slice(hashIdx),
-  };
+  const [, rawPath = "", query = "", hash = ""] =
+    /^([^?#]*)(?:\?([^#]*))?(#.*)?$/.exec(rawUrl) ?? [];
+  return { pathname: /^\/(?![/\\])/.test(rawPath) ? rawPath : "/", query, hash };
 }
-
-export function isDialogueNotFoundPath(rawUrl: string): boolean {
-  const p = splitUrlParts(rawUrl).pathname;
-  const trimmed = p.length > 1 ? p.replace(/\/+$/, "") : p;
-  return (
-    trimmed === "/dialogue" || trimmed.startsWith("/dialogue/") || trimmed === "/changelog/dialogue"
-  );
-}
-
+export const isDialogueNotFoundPath = (rawUrl: string) =>
+  /^(?:\/dialogue(?:\/|$)|\/changelog\/dialogue\/*$)/.test(splitUrlParts(rawUrl).pathname);
 export function buildChannelRetryUrl(rawUrl: string, channel: Channel): string {
   const { pathname, query, hash } = splitUrlParts(rawUrl);
   const params = new URLSearchParams(query);
@@ -49,137 +30,111 @@ export function buildChannelRetryUrl(rawUrl: string, channel: Channel): string {
   const qs = params.toString();
   return `${qs ? `${pathname}?${qs}` : pathname}${hash}`;
 }
-
-export const canRetryChannelOnPath = (
-  rawUrl: string,
-  channel: Channel,
-  bundle: Pick<BundleInfo, "has_beta" | "has_rel_dialogue" | "has_beta_dialogue">,
-): boolean =>
+export const canRetryChannelOnPath = (rawUrl: string, ch: Channel, bundle: RetryBundle) =>
   isDialogueNotFoundPath(rawUrl)
-    ? channelHasDialogue(bundle, channel)
-    : channel === "BETA"
+    ? channelHasDialogue(bundle, ch)
+    : ch === "BETA"
       ? bundle.has_beta
       : true;
 
 export function resolveNotFoundChannelSwitch(
-  options: {
-    readonly reason: NotFoundPageProps["reason"];
-    readonly otherChannelMatch: NotFoundChannelMatch | null;
-    readonly currentUrl: string;
-    readonly bundle: Pick<BundleInfo, "has_beta" | "has_rel_dialogue" | "has_beta_dialogue">;
-  },
-  nextChannel: Channel,
-):
-  | { readonly kind: "navigate"; readonly url: string }
-  | { readonly kind: "local"; readonly channel: Channel } {
-  if (options.otherChannelMatch?.channel === nextChannel) {
-    return { kind: "navigate", url: options.otherChannelMatch.url };
-  }
-  if (
-    options.reason === "channel" &&
-    canRetryChannelOnPath(options.currentUrl, nextChannel, options.bundle)
-  ) {
-    return { kind: "navigate", url: buildChannelRetryUrl(options.currentUrl, nextChannel) };
-  }
-  return { kind: "local", channel: nextChannel };
+  o: Readonly<{
+    reason: G.NotFoundPageProps["reason"];
+    otherChannelMatch: G.NotFoundChannelMatch | null;
+    currentUrl: string;
+    bundle: RetryBundle;
+  }>,
+  next: Channel,
+) {
+  if (o.otherChannelMatch?.channel === next)
+    return { kind: "navigate" as const, url: o.otherChannelMatch.url };
+  if (o.reason === "channel" && canRetryChannelOnPath(o.currentUrl, next, o.bundle))
+    return { kind: "navigate" as const, url: buildChannelRetryUrl(o.currentUrl, next) };
+  return { kind: "local" as const, channel: next };
 }
 
 export function buildNotFoundSectionLink(
   section: NotFoundSection | null,
-  channel: Channel,
+  ch: Channel,
   locale: Locale,
-  bundle: Pick<BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">,
+  bundle: Pick<G.BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">,
 ) {
   if (section === null) return null;
-  const simplePath = SIMPLE_SECTION_PATHS[section];
-  if (simplePath) return { section, href: buildChannelNavUrl(simplePath, channel, locale) };
-  const dialogueChannel: Channel = channelHasDialogue(bundle, channel)
-    ? channel
-    : channel === "REL" && bundle.has_beta_dialogue
+  const simple = SIMPLE_PATHS[section];
+  if (simple) return { section, href: buildChannelNavUrl(simple, ch, locale) };
+  const dlgCh: Channel = channelHasDialogue(bundle, ch)
+    ? ch
+    : ch === "REL" && bundle.has_beta_dialogue
       ? "BETA"
       : "REL";
   return {
     section,
-    href: buildChannelNavUrl("/dialogue", dialogueChannel, locale, {
+    href: buildChannelNavUrl("/dialogue", dlgCh, locale, {
       allowBetaDialogue: bundle.has_beta_dialogue,
     }),
   };
 }
 
 export const formatNotFoundChannelMessage = (
-  template: string,
+  tpl: string,
   lang: UiLang,
-  channelName: string,
-  version: string | null,
-  extraParams?: Readonly<Record<string, string | number>>,
-): string =>
+  chName: string,
+  ver: string | null,
+  extra?: Readonly<Record<string, string | number>>,
+) =>
   formatMessage(
-    version === null && lang === "zh-Hans"
-      ? template.replaceAll("{channel} ", "{channel}")
-      : template,
-    { ...extraParams, channel: version ? `${channelName} ${version}` : channelName },
+    ver === null && lang === "zh-Hans" ? tpl.replaceAll("{channel} ", "{channel}") : tpl,
+    { ...extra, channel: ver ? `${chName} ${ver}` : chName },
   );
 
 export function formatNotFoundCopy(
   p: Pick<
-    NotFoundPageProps,
+    G.NotFoundPageProps,
     "bundle" | "channel" | "reason" | "resource_id" | "requested_channel" | "other_channel_match"
   > & { readonly currentUrl: string },
   uiLang: UiLang,
   t: Messages,
 ) {
   const { bundle, channel, reason, other_channel_match: other, currentUrl } = p;
-  const chVer = (ch: Channel) => (ch === "BETA" ? bundle.latest_beta : bundle.latest_rel);
-  const fmtCh = (tpl: string, ch: Channel, ver: string | null, extra?: Record<string, string>) =>
-    formatNotFoundChannelMessage(tpl, uiLang, t.channels[ch], ver, extra);
-  const nf = t.notFound;
-
+  const { descriptions: d, otherChannel: oc, channelRecovery: cr } = t.notFound;
+  const ver = (ch: Channel) => (ch === "BETA" ? bundle.latest_beta : bundle.latest_rel);
+  const fmtCh = (tpl: string, ch: Channel, v: string | null, extra?: Record<string, string>) =>
+    formatNotFoundChannelMessage(tpl, uiLang, t.channels[ch], v, extra);
+  const channels: readonly Channel[] = bundle.has_beta ? ["REL", "BETA"] : ["REL"];
   const channelRecoveryOptions =
     reason === "channel"
-      ? ((bundle.has_beta ? ["REL", "BETA"] : ["REL"]) as readonly Channel[])
+      ? channels
           .filter((ch) => canRetryChannelOnPath(currentUrl, ch, bundle))
           .map((ch) => ({
             channel: ch,
-            label: fmtCh(nf.channelRecovery.openAction, ch, chVer(ch)),
+            label: fmtCh(cr.openAction, ch, ver(ch)),
             href: buildChannelRetryUrl(currentUrl, ch),
           }))
       : [];
-
-  let description: string;
-  if (reason === "page") {
-    description = nf.descriptions.page;
-  } else if (reason === "channel") {
-    const hasRec = channelRecoveryOptions.length > 0;
-    description = p.requested_channel
-      ? formatMessage(hasRec ? nf.descriptions.channel : nf.descriptions.channelNoOptions, {
-          channel: p.requested_channel,
-        })
-      : hasRec
-        ? nf.descriptions.channelGeneric
-        : nf.descriptions.channelGenericNoOptions;
-  } else if (p.resource_id) {
-    description = fmtCh(nf.descriptions[reason], channel, chVer(channel), { id: p.resource_id });
-  } else {
-    description = fmtCh(nf.descriptions[`${reason}Generic`], channel, chVer(channel));
-  }
-
-  const diffTableOnly = reason === "excel_diff" && !other?.is_diff;
-  const fmtOther = (tpl: string) => fmtCh(tpl, other!.channel, other!.version);
+  const hasRec = channelRecoveryOptions.length > 0;
+  const description =
+    reason === "page"
+      ? d.page
+      : reason === "channel"
+        ? p.requested_channel
+          ? formatMessage(hasRec ? d.channel : d.channelNoOptions, { channel: p.requested_channel })
+          : hasRec
+            ? d.channelGeneric
+            : d.channelGenericNoOptions
+        : p.resource_id
+          ? fmtCh(d[reason], channel, ver(channel), { id: p.resource_id })
+          : fmtCh(d[`${reason}Generic`], channel, ver(channel));
+  const diffOnly = reason === "excel_diff" && !other?.is_diff;
+  const fmtO = (tpl: string) => fmtCh(tpl, other!.channel, other!.version);
   return {
-    heading: nf.headings[reason],
+    heading: t.notFound.headings[reason],
     description,
     channelRecoveryOptions,
     otherChannel: other
       ? {
-          title: fmtOther(nf.otherChannel.foundTitle),
-          description: fmtOther(
-            diffTableOnly
-              ? nf.otherChannel.foundDiffTableOnlyDescription
-              : nf.otherChannel.foundDescription,
-          ),
-          actionLabel: fmtOther(
-            diffTableOnly ? nf.otherChannel.openTableAction : nf.otherChannel.openAction,
-          ),
+          title: fmtO(oc.foundTitle),
+          description: fmtO(diffOnly ? oc.foundDiffTableOnlyDescription : oc.foundDescription),
+          actionLabel: fmtO(diffOnly ? oc.openTableAction : oc.openAction),
         }
       : null,
   };

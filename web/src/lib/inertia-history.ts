@@ -1,23 +1,19 @@
-const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object";
-
+const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object";
 export function buildInertiaHistoryState(
   prev: unknown,
   nextUrl: string,
   nextState: unknown,
 ): unknown {
-  if (!isPlainObject(prev)) return prev;
-  const rawPage = prev.page;
-  if (!isPlainObject(rawPage) || rawPage instanceof ArrayBuffer) return prev;
-  const nextProps = isPlainObject(rawPage.props)
-    ? { ...rawPage.props, state: nextState }
-    : rawPage.props;
-  return { ...prev, page: { ...rawPage, url: nextUrl, props: nextProps } };
+  if (!isObj(prev) || !isObj(prev.page) || prev.page instanceof ArrayBuffer) return prev;
+  const props = isObj(prev.page.props) ? { ...prev.page.props, state: nextState } : prev.page.props;
+  return { ...prev, page: { ...prev.page, url: nextUrl, props } };
 }
-
 export function replaceInertiaUrlState(nextUrl: string, nextState: unknown): void {
-  if (typeof window === "undefined") return;
-  if (`${window.location.pathname}${window.location.search}` === nextUrl) return;
+  if (
+    typeof window === "undefined" ||
+    `${window.location.pathname}${window.location.search}` === nextUrl
+  )
+    return;
   window.history.replaceState(
     buildInertiaHistoryState(window.history.state, nextUrl, nextState),
     "",

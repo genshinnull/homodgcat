@@ -1,109 +1,66 @@
-import type {
-  DiffDeleteBlock,
-  DiffEqualBlock,
-  DiffInsertBlock,
-  DiffReplaceBlock,
-} from "@/generated/types";
 import type { JsonValueKind } from "@/lib/excel-format.ts";
+import type { DiffBlock } from "@/lib/text-render.ts";
 
-type ExcelDiffBlock = DiffEqualBlock | DiffDeleteBlock | DiffInsertBlock | DiffReplaceBlock;
-
-export interface LineMatchSpan {
-  readonly start: number;
-  readonly end: number;
-  readonly active: boolean;
-}
-
-const KEY_LINE_RE = /^(\s*)("(?:[^"\\]|\\.)*")(: )(.*)$/;
-const NUMBER_TOKEN_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
-
-function classifyJsonValue(token: string): JsonValueKind {
-  if (token.startsWith('"') && token.endsWith('"') && token.length >= 2) return "string";
-  if (NUMBER_TOKEN_RE.test(token)) return "number";
-  if (token === "true" || token === "false" || token === "null") return "keyword";
-  return "punct";
-}
+export type LineMatchSpan = Readonly<{ start: number; end: number; active: boolean }>;
+const LINE_RE = /^(\s*)(?:("(?:[^"\\]|\\.)*")(: ))?(.*?)(,?)$/;
+const NUM_RE = /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const classify = (tok: string): JsonValueKind =>
+  tok.startsWith('"') && tok.endsWith('"') && tok.length >= 2
+    ? "string"
+    : NUM_RE.test(tok)
+      ? "number"
+      : tok === "true" || tok === "false" || tok === "null"
+        ? "keyword"
+        : "punct";
 
 export function parseCanonicalJsonLine(line: string) {
-  const km = KEY_LINE_RE.exec(line);
-  const pm = km ? null : /^(\s*)(.*)$/.exec(line);
-  const raw = km ? (km[4] ?? "") : (pm?.[2] ?? line);
-  const hasComma = raw.endsWith(",");
-  const valueToken = hasComma ? raw.slice(0, -1) : raw;
-  return {
-    indent: km ? (km[1] ?? "") : (pm?.[1] ?? ""),
-    keyToken: km ? (km[2] ?? "") : null,
-    colon: km ? (km[3] ?? ": ") : "",
-    valueToken,
-    valueKind: classifyJsonValue(valueToken),
-    trailingComma: hasComma ? "," : "",
-  };
+  const [, indent = "", keyToken = null, colon = "", valueToken = "", trailingComma = ""] =
+    LINE_RE.exec(line) ?? [];
+  return { indent, keyToken, colon, valueToken, valueKind: classify(valueToken), trailingComma };
 }
 
-const inlineLen = (text: string | null | undefined): number | null =>
-  text == null ? 24 : text.includes("\n") ? null : text.length;
-
-export function shouldInlineAnnotation(
-  primaryText: string | null | undefined,
-  secondaryText: string | null | undefined,
-  hasSecondary: boolean,
-): boolean {
-  const pLen = inlineLen(primaryText);
-  if (pLen === null) return false;
-  if (!hasSecondary) return pLen <= 64;
-  const sLen = inlineLen(secondaryText);
-  return sLen !== null && pLen + sLen <= 72;
+const inlineLen = (t?: string | null) => (t == null ? 24 : t.includes("\n") ? null : t.length);
+export function shouldInlineAnnotation(p?: string | null, s?: string | null, hasSec = false) {
+  const [pl, sl] = [inlineLen(p), hasSec ? inlineLen(s) : 0];
+  return pl !== null && sl !== null && pl + sl <= (hasSec ? 72 : 64);
 }
 
 export function splitTokenWithHighlights(
   token: string,
-  tokenStartCol: number,
+  startCol: number,
   matches: readonly LineMatchSpan[],
 ) {
-  const endCol = tokenStartCol + token.length;
-  if (!token || !matches.some((m) => m.end > tokenStartCol && m.start < endCol)) {
+  const endCol = startCol + token.length;
+  if (!token || !matches.some((m) => m.end > startCol && m.start < endCol))
     return [{ text: token, hit: false, active: false }];
-  }
-  const out: Array<{ readonly text: string; readonly hit: boolean; readonly active: boolean }> = [];
-  let cursor = tokenStartCol;
+  const out: Array<Readonly<{ text: string; hit: boolean; active: boolean }>> = [];
+  const seg = (a: number, b: number, hit: boolean, active = false) =>
+    b > a && out.push({ text: token.slice(a - startCol, b - startCol), hit, active });
+  let cur = startCol;
   for (const m of matches) {
-    if (m.end <= cursor) continue;
+    if (m.end <= cur) continue;
     if (m.start >= endCol) break;
-    const s = Math.max(cursor, m.start);
-    const e = Math.min(endCol, m.end);
-    if (s > cursor)
-      out.push({
-        text: token.slice(cursor - tokenStartCol, s - tokenStartCol),
-        hit: false,
-        active: false,
-      });
-    if (e > s) {
-      out.push({
-        text: token.slice(s - tokenStartCol, e - tokenStartCol),
-        hit: true,
-        active: m.active,
-      });
-      cursor = e;
-    }
+    const [s, e] = [Math.max(cur, m.start), Math.min(endCol, m.end)];
+    seg(cur, s, false);
+    if (seg(s, e, true, m.active)) cur = e;
   }
-  if (cursor < endCol)
-    out.push({ text: token.slice(cursor - tokenStartCol), hit: false, active: false });
+  seg(cur, endCol, false);
   return out;
 }
 
 export function reconstructTextFromDiffBlocks(
-  blocks: readonly ExcelDiffBlock[],
+  blocks: readonly DiffBlock[],
   side: "new" | "old" = "new",
 ): string {
-  const keepOp = side === "new" ? "insert" : "delete";
+  const keep = side === "new" ? "insert" : "delete";
   return blocks
     .flatMap((b) =>
-      b.kind === "equal" || b.kind === keepOp
+      b.kind === "equal" || b.kind === keep
         ? [b.text]
         : b.kind === "replace"
           ? [
               b.segments
-                .filter((s) => s.op === "equal" || s.op === keepOp)
+                .filter((s) => s.op === "equal" || s.op === keep)
                 .map((s) => s.text)
                 .join(""),
             ]

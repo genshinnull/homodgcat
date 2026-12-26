@@ -5,22 +5,16 @@ const VALUE_COLOR_CLASSES = {
   keyword: "text-code-keyword",
   punct: "text-muted-foreground",
 } as const;
-
 export type JsonValueKind = keyof typeof VALUE_COLOR_CLASSES;
-export const valueColorClass = (kind: JsonValueKind): string => VALUE_COLOR_CLASSES[kind];
-
+export const valueColorClass = (kind: JsonValueKind) => VALUE_COLOR_CLASSES[kind];
 export function splitExcelFilename(filename: string): readonly [stem: string, suffix: string] {
-  const suffix = FILENAME_SUFFIXES.find((s) => filename.endsWith(s) && filename.length > s.length);
-  return suffix ? [filename.slice(0, -suffix.length), suffix] : [filename, ""];
+  const s = FILENAME_SUFFIXES.find((x) => filename.endsWith(x) && filename.length > x.length);
+  return s ? [filename.slice(0, -s.length), s] : [filename, ""];
 }
-
-export function matchesExcelFilenameQuery(filename: string, rawQuery: string): boolean {
-  const trimmed = rawQuery.trim().toLowerCase();
-  if (!trimmed) return true;
-  const hay = filename.toLowerCase();
-  return trimmed.split(/\s+/).every((tok) => hay.includes(tok));
-}
-
+export const matchesExcelFilenameQuery = (filename: string, rawQuery: string) => {
+  const [q, hay] = [rawQuery.trim().toLowerCase(), filename.toLowerCase()];
+  return !q || q.split(/\s+/).every((tok) => hay.includes(tok));
+};
 export function formatByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
@@ -28,7 +22,6 @@ export function formatByteSize(bytes: number): string {
   const [val, unit] = kb < 1024 ? [kb, "KB"] : [kb / 1024, "MB"];
   return `${val >= 100 ? Math.round(val) : val.toFixed(1)} ${unit}`;
 }
-
 export function versionSortKey(version: string | null | undefined): number {
   if (!version) return -1;
   const [a = "0", b = "0", c] = version.split(".");

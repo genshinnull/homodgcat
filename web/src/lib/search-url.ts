@@ -1,26 +1,27 @@
-import type { BundleInfo, SearchHit, TextSearchQueryState, VersionOption } from "@/generated/types";
-import { buildQueryUrl, channelQuery, commonQueryParams, nonEmpty } from "@/lib/url.ts";
+import type * as G from "@/generated/types";
+import * as u from "@/lib/url.ts";
 
-export type Channel = TextSearchQueryState["channel"];
-export type Locale = TextSearchQueryState["locale"];
-export type SearchMode = TextSearchQueryState["mode"];
-export type TextSource = TextSearchQueryState["text_sources"][number];
-export type RefKind = TextSearchQueryState["ref_kinds"][number];
-export type SearchSort = NonNullable<TextSearchQueryState["sort"]>;
-export type ChangelogFilter = NonNullable<TextSearchQueryState["changelog"]>;
+type State = G.TextSearchQueryState;
+type DlgBundle = Pick<G.BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">;
+export type Channel = State["channel"];
+export type Locale = State["locale"];
+export type SearchMode = State["mode"];
+export type TextSource = State["text_sources"][number];
+export type RefKind = State["ref_kinds"][number];
+export type SearchSort = NonNullable<State["sort"]>;
+export type ChangelogFilter = NonNullable<State["changelog"]>;
 
-const LOCALE_EXACT_ROUTES = new Set([
-  "/text",
-  "/excel",
-  "/changelog",
-  "/changelog/text",
-  "/changelog/excel",
-  "/changelog/dialogue",
-]);
+const LOCALE_ROUTE_RE =
+  /^\/(?:text|excel(?:\/|$)|dialogue|changelog(?:\/(?:text|excel|dialogue))?$)/;
+const CLEARED_DIALOGUE = {
+  speaker_name: null,
+  talk_role_id: null,
+  collection_id: null,
+  chapter_id: null,
+  activity_id: null,
+} as const;
 
-export const createDefaultSearchState = (
-  overrides: Partial<TextSearchQueryState> = {},
-): TextSearchQueryState => ({
+export const createDefaultSearchState = (overrides: Partial<State> = {}): State => ({
   mode: "fuzzy",
   channel: "REL",
   locale: "CHS",
@@ -37,11 +38,7 @@ export const createDefaultSearchState = (
   first_seen_kind: "value",
   first_seen_min: null,
   first_seen_max: null,
-  speaker_name: null,
-  talk_role_id: null,
-  collection_id: null,
-  chapter_id: null,
-  activity_id: null,
+  ...CLEARED_DIALOGUE,
   excel_filename: null,
   sort: null,
   page: 1,
@@ -49,68 +46,56 @@ export const createDefaultSearchState = (
   ...overrides,
 });
 
-export const channelHasDialogue = (
-  bundle: Pick<BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">,
-  channel: Channel,
-): boolean => (channel === "BETA" ? bundle.has_beta_dialogue : bundle.has_rel_dialogue);
-
-export const hasDialogueFilters = (s: TextSearchQueryState): boolean =>
+export const channelHasDialogue = (bundle: DlgBundle, ch: Channel) =>
+  ch === "BETA" ? bundle.has_beta_dialogue : bundle.has_rel_dialogue;
+export const hasDialogueFilters = (s: State) =>
   (s.speaker_name ?? s.talk_role_id ?? s.collection_id ?? s.chapter_id ?? s.activity_id) !== null;
-
-export const withClearedDialogueFilters = (s: TextSearchQueryState): TextSearchQueryState => ({
+export const withClearedDialogueFilters = (s: State): State => ({
   ...s,
-  speaker_name: null,
-  talk_role_id: null,
-  collection_id: null,
-  chapter_id: null,
-  activity_id: null,
+  ...CLEARED_DIALOGUE,
   ref_kinds: s.ref_kinds.filter((rk) => rk !== "dialogue"),
 });
-
 export function switchTextSearchChannel(
-  state: TextSearchQueryState,
+  state: State,
   next: Channel,
-  context: {
-    readonly versions: readonly VersionOption[];
-    readonly bundle: Pick<BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">;
-  },
-): TextSearchQueryState {
-  const betaLabels =
+  ctx: Readonly<{ versions: readonly G.VersionOption[]; bundle: DlgBundle }>,
+): State {
+  const beta =
     next === "REL"
-      ? new Set(context.versions.filter((v) => v.channel === "BETA").map((v) => v.label))
+      ? new Set(ctx.versions.filter((v) => v.channel === "BETA").map((v) => v.label))
       : null;
-  const dropBeta = (v: string | null) => (v !== null && betaLabels?.has(v) ? null : v);
-  const nextState: TextSearchQueryState = {
+  const drop = (v: string | null) => (v !== null && beta?.has(v) ? null : v);
+  const nextState: State = {
     ...state,
     channel: next,
     page: 1,
-    first_seen_min: dropBeta(state.first_seen_min),
-    first_seen_max: dropBeta(state.first_seen_max),
+    first_seen_min: drop(state.first_seen_min),
+    first_seen_max: drop(state.first_seen_max),
   };
-  return channelHasDialogue(context.bundle, next)
-    ? nextState
-    : withClearedDialogueFilters(nextState);
+  return channelHasDialogue(ctx.bundle, next) ? nextState : withClearedDialogueFilters(nextState);
 }
-
-export const hasActiveQuery = (s: TextSearchQueryState): boolean =>
+export const hasActiveQuery = (s: State) =>
   s.mode === "fuzzy"
     ? Boolean(s.q.trim())
     : s.mode === "exact"
       ? s.exact !== null
       : Boolean(s.key.trim());
+export const countActiveAdvancedFilters = (s: State): number =>
+  [
+    s.text_sources.length > 0,
+    ...(s.mode === "key"
+      ? []
+      : [
+          s.ref_kinds.length > 0,
+          (s.first_seen_min ?? s.first_seen_max) !== null,
+          (s.speaker_name ?? s.talk_role_id) !== null,
+          (s.collection_id ?? s.chapter_id ?? s.activity_id) !== null,
+          s.excel_filename !== null,
+        ]),
+  ].filter(Boolean).length;
 
-export const countActiveAdvancedFilters = (s: TextSearchQueryState): number =>
-  s.mode === "key"
-    ? Number(s.text_sources.length > 0)
-    : Number(s.text_sources.length > 0) +
-      Number(s.ref_kinds.length > 0) +
-      Number((s.first_seen_min ?? s.first_seen_max) !== null) +
-      Number((s.speaker_name ?? s.talk_role_id) !== null) +
-      Number((s.collection_id ?? s.chapter_id ?? s.activity_id) !== null) +
-      Number(s.excel_filename !== null);
-
-const filterQueryParams = (s: TextSearchQueryState, trimStrings: boolean) => {
-  const str = (v: string | null) => (trimStrings ? nonEmpty(v) : v);
+const filterQueryParams = (s: State, trim: boolean) => {
+  const str = (v: string | null) => (trim ? u.nonEmpty(v) : v);
   return {
     refs: s.ref_kinds.length ? s.ref_kinds.join(",") : undefined,
     fs_kind: s.first_seen_kind !== "value" ? s.first_seen_kind : undefined,
@@ -126,18 +111,23 @@ const filterQueryParams = (s: TextSearchQueryState, trimStrings: boolean) => {
 };
 
 export function buildTextSearchUrl(
-  rawState: TextSearchQueryState,
-  options: { readonly changelogMode?: boolean; readonly hasChannelDialogue?: boolean } = {},
+  rawState: State,
+  opts: Readonly<{ changelogMode?: boolean; hasChannelDialogue?: boolean }> = {},
 ): string {
-  const changelogMode = options.changelogMode ?? false;
-  const s = (options.hasChannelDialogue ?? true) ? rawState : withClearedDialogueFilters(rawState);
-  const mode: SearchMode = changelogMode && s.mode === "key" ? "fuzzy" : s.mode;
-  const hasFuzzy = mode === "fuzzy" && s.q.trim().length > 0;
-  const hasExact = mode === "exact" && s.exact !== null;
-  const notKey = mode !== "key";
-
-  return buildQueryUrl(changelogMode ? "/changelog/text" : "/text", {
-    ...commonQueryParams({
+  const changelog = opts.changelogMode ?? false;
+  const s = (opts.hasChannelDialogue ?? true) ? rawState : withClearedDialogueFilters(rawState);
+  const mode: SearchMode = changelog && s.mode === "key" ? "fuzzy" : s.mode;
+  const [hasFuzzy, hasExact, notKey] = [
+    mode === "fuzzy" && s.q.trim().length > 0,
+    mode === "exact" && s.exact !== null,
+    mode !== "key",
+  ];
+  const sort = s.sort && !(s.sort === "relevance" && !hasFuzzy && !hasExact) ? s.sort : undefined;
+  const sources = s.text_sources.length
+    ? (notKey ? s.text_sources : s.text_sources.slice(0, 1)).join(",")
+    : undefined;
+  return u.buildQueryUrl(changelog ? "/changelog/text" : "/text", {
+    ...u.commonQueryParams({
       channel: s.channel,
       locale: s.locale,
       secondaryLocale: s.secondary_locale,
@@ -147,20 +137,11 @@ export function buildTextSearchUrl(
     op: hasFuzzy && s.operator !== "and" ? s.operator : undefined,
     exact: hasExact ? JSON.stringify(s.exact) : undefined,
     cs: mode === "exact" && s.case_sensitive && s.locale === "EN",
-    key: mode === "key" ? nonEmpty(s.key) : undefined,
-    change: changelogMode && s.changelog && s.changelog !== "all" ? s.changelog : undefined,
-    history: !changelogMode && s.include_history,
-    sources: s.text_sources.length
-      ? (notKey ? s.text_sources : s.text_sources.slice(0, 1)).join(",")
-      : undefined,
-    ...(notKey
-      ? {
-          ...filterQueryParams(s, true),
-          sort: s.sort && !(s.sort === "relevance" && !hasFuzzy && !hasExact) ? s.sort : undefined,
-          page: s.page > 1 ? s.page : undefined,
-          limit: s.limit !== 50 ? s.limit : undefined,
-        }
-      : {}),
+    key: mode === "key" ? u.nonEmpty(s.key) : undefined,
+    change: changelog && s.changelog && s.changelog !== "all" ? s.changelog : undefined,
+    history: !changelog && s.include_history,
+    sources,
+    ...(notKey ? { ...filterQueryParams(s, true), sort, ...u.pageParams(s.page, s.limit) } : {}),
   });
 }
 
@@ -168,51 +149,43 @@ export function buildChannelNavUrl(
   path: string,
   channel: Channel,
   locale?: Locale,
-  options: { readonly allowBetaDialogue?: boolean } = {},
+  { allowBetaDialogue = true }: { readonly allowBetaDialogue?: boolean } = {},
 ): string {
   const [pathname = path] = path.split("?", 2);
-  const isDialogue = pathname.startsWith("/dialogue") || pathname === "/changelog/dialogue";
-  const supportsLocale =
-    LOCALE_EXACT_ROUTES.has(pathname) ||
-    pathname.startsWith("/excel/") ||
-    pathname.startsWith("/dialogue");
-  return buildQueryUrl(path, {
-    channel: !isDialogue || (options.allowBetaDialogue ?? true) ? channelQuery(channel) : undefined,
-    locale: supportsLocale && locale === "EN" ? "EN" : undefined,
+  const isDlg = pathname.startsWith("/dialogue") || pathname === "/changelog/dialogue";
+  return u.buildQueryUrl(path, {
+    channel: !isDlg || allowBetaDialogue ? u.channelQuery(channel) : undefined,
+    locale: LOCALE_ROUTE_RE.test(pathname) && locale === "EN" ? "EN" : undefined,
   });
 }
-
 export const buildHelperUrl = (
   path: string,
   params: Readonly<Record<string, string | number | undefined | null>>,
   shortSha: string,
-): string => buildQueryUrl(path, { ...params, v: shortSha });
+) => u.buildQueryUrl(path, { ...params, v: shortSha });
 
 export function buildDocKeysHelperUrl(
-  hit: SearchHit,
-  state: TextSearchQueryState,
+  hit: G.SearchHit,
+  state: State,
   shortSha: string,
   offset: number,
   limit = 100,
   hasChannelDialogue = true,
 ): string {
   const s = hasChannelDialogue ? state : withClearedDialogueFilters(state);
-  const change = hit.change ?? null;
-  return buildHelperUrl(
-    "/_internal/text/doc-keys",
-    {
-      doc_id: hit.doc_id,
-      channel: channelQuery(s.channel),
-      locale: hit.locale,
-      history: s.include_history && s.changelog === null ? "1" : undefined,
-      change: s.changelog ?? undefined,
-      change_kind: change?.kind,
-      old_doc_id: change?.kind === "modified" ? change.old_doc_id : undefined,
-      sources: s.text_sources.length ? s.text_sources.join(",") : undefined,
-      ...filterQueryParams(s, false),
-      limit,
-      offset,
-    },
-    shortSha,
-  );
+  const ch = hit.change ?? null;
+  const params = {
+    doc_id: hit.doc_id,
+    channel: u.channelQuery(s.channel),
+    locale: hit.locale,
+    history: s.include_history && s.changelog === null ? "1" : undefined,
+    change: s.changelog ?? undefined,
+    change_kind: ch?.kind,
+    old_doc_id: ch?.kind === "modified" ? ch.old_doc_id : undefined,
+    sources: s.text_sources.length ? s.text_sources.join(",") : undefined,
+    ...filterQueryParams(s, false),
+    limit,
+    offset,
+  };
+  return buildHelperUrl("/_internal/text/doc-keys", params, shortSha);
 }

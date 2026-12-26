@@ -1,52 +1,43 @@
-export const DEFAULT_MAX_PHYSICAL_HEIGHT = 8_000_000;
+import { clamp } from "@/lib/utils.ts";
 
+export const DEFAULT_MAX_PHYSICAL_HEIGHT = 8_000_000;
 const BLOCK_SHIFT = 8;
 const BLOCK_SIZE = 1 << BLOCK_SHIFT;
-const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v));
 
 export class RowMeasureBatch {
   #model: VirtualHeightModel | null = null;
   readonly #deltas = new Map<number, number>();
-
-  record(activeModel: VirtualHeightModel, rowIdx: number, height: number): void {
-    if (this.#model !== activeModel) {
+  record(model: VirtualHeightModel, rowIdx: number, height: number): void {
+    if (this.#model !== model) {
       this.#deltas.clear();
-      this.#model = activeModel;
+      this.#model = model;
     }
     this.#deltas.set(rowIdx, height);
   }
-
-  flush(activeModel: VirtualHeightModel, visibleStart: number) {
-    let anchorDelta = 0;
-    let changed = false;
-    if (this.#deltas.size > 0 && this.#model === activeModel) {
-      for (const [rowIdx, h] of this.#deltas) {
-        const delta = activeModel.setMeasuredHeight(rowIdx, h);
-        if (delta !== 0) {
-          changed = true;
-          if (rowIdx < visibleStart) anchorDelta += delta;
-        }
+  flush(model: VirtualHeightModel, visibleStart: number) {
+    let [anchorDelta, changed] = [0, false];
+    if (this.#model === model) {
+      for (const [idx, h] of this.#deltas) {
+        const d = model.setMeasuredHeight(idx, h);
+        if (!d) continue;
+        changed = true;
+        if (idx < visibleStart) anchorDelta += d;
       }
     }
     this.clear();
     return { changed, anchorDelta };
   }
-
-  clear(): void {
-    this.#deltas.clear();
-    this.#model = null;
-  }
+  clear = () => (this.#deltas.clear(), (this.#model = null));
 }
 
 export class VirtualHeightModel {
   readonly count: number;
   readonly defaultHeight: number;
   readonly maxPhysicalHeight: number;
-  readonly #blockTotals: Float64Array;
-  readonly #estimated = new Map<number, number>();
-  readonly #measured = new Map<number, number>();
+  readonly #blocks: Float64Array;
+  readonly #est = new Map<number, number>();
+  readonly #meas = new Map<number, number>();
   #totalLogical: number;
-
   constructor(
     count: number,
     defaultHeight: number,
@@ -55,91 +46,70 @@ export class VirtualHeightModel {
     this.count = Math.max(0, count);
     this.defaultHeight = Math.max(1, defaultHeight);
     this.maxPhysicalHeight = Math.max(1, maxPhysicalHeight);
-    const numBlocks = this.count ? ((this.count - 1) >> BLOCK_SHIFT) + 1 : 0;
-    this.#blockTotals = new Float64Array(numBlocks);
-    for (let b = 0; b < numBlocks; b += 1) {
-      this.#blockTotals[b] =
-        Math.min(BLOCK_SIZE, this.count - (b << BLOCK_SHIFT)) * this.defaultHeight;
-    }
+    const n = this.count ? ((this.count - 1) >> BLOCK_SHIFT) + 1 : 0;
+    this.#blocks = Float64Array.from(
+      { length: n },
+      (_, b) => Math.min(BLOCK_SIZE, this.count - (b << BLOCK_SHIFT)) * this.defaultHeight,
+    );
     this.#totalLogical = this.count * this.defaultHeight;
   }
-
-  get totalLogicalHeight(): number {
+  get totalLogicalHeight() {
     return this.#totalLogical;
   }
-  get physicalHeight(): number {
+  get physicalHeight() {
     return Math.min(this.#totalLogical, this.maxPhysicalHeight);
   }
-  get isScaled(): boolean {
+  get isScaled() {
     return this.#totalLogical > this.maxPhysicalHeight;
   }
-
-  #applyDelta(index: number, delta: number): void {
+  #add(index: number, delta: number): void {
     const b = index >> BLOCK_SHIFT;
-    this.#blockTotals[b] = (this.#blockTotals[b] ?? 0) + delta;
+    this.#blocks[b] = (this.#blocks[b] ?? 0) + delta;
     this.#totalLogical += delta;
   }
-
-  getRowHeight(index: number): number {
-    return index < 0 || index >= this.count
-      ? 0
-      : (this.#measured.get(index) ?? this.#estimated.get(index) ?? this.defaultHeight);
+  getRowHeight = (i: number) =>
+    i < 0 || i >= this.count ? 0 : (this.#meas.get(i) ?? this.#est.get(i) ?? this.defaultHeight);
+  setEstimatedHeight(i: number, height: number): void {
+    if (i < 0 || i >= this.count) return;
+    const h = Math.max(1, height);
+    const snap = Math.abs(h - this.defaultHeight) < 0.25;
+    const [target, prev] = [snap ? this.defaultHeight : h, this.#est.get(i) ?? this.defaultHeight];
+    if (snap) this.#est.delete(i);
+    else this.#est.set(i, target);
+    if (!this.#meas.has(i) && Math.abs(target - prev) >= 0.25) this.#add(i, target - prev);
   }
-
-  setEstimatedHeight(index: number, height: number): void {
-    if (index < 0 || index >= this.count) return;
-    const clamped = Math.max(1, height);
-    const snap = Math.abs(clamped - this.defaultHeight) < 0.25;
-    const target = snap ? this.defaultHeight : clamped;
-    const prev = this.#estimated.get(index) ?? this.defaultHeight;
-    if (snap) this.#estimated.delete(index);
-    else this.#estimated.set(index, target);
-    if (!this.#measured.has(index) && Math.abs(target - prev) >= 0.25) {
-      this.#applyDelta(index, target - prev);
-    }
-  }
-
-  setMeasuredHeight(index: number, height: number): number {
-    if (index < 0 || index >= this.count) return 0;
-    const clamped = Math.max(1, height);
-    const prev = this.getRowHeight(index);
-    const delta = clamped - prev;
+  setMeasuredHeight(i: number, height: number): number {
+    if (i < 0 || i >= this.count) return 0;
+    const [h, prev] = [Math.max(1, height), this.getRowHeight(i)];
+    const delta = h - prev;
     if (Math.abs(delta) < 0.25) {
-      if (!this.#measured.has(index)) this.#measured.set(index, prev);
+      if (!this.#meas.has(i)) this.#meas.set(i, prev);
       return 0;
     }
-    this.#measured.set(index, clamped);
-    this.#applyDelta(index, delta);
+    this.#meas.set(i, h);
+    this.#add(i, delta);
     return delta;
   }
-
   clearMeasurements(): void {
-    for (const [index, measured] of this.#measured) {
-      this.#applyDelta(index, (this.#estimated.get(index) ?? this.defaultHeight) - measured);
-    }
-    this.#measured.clear();
+    for (const [i, m] of this.#meas) this.#add(i, (this.#est.get(i) ?? this.defaultHeight) - m);
+    this.#meas.clear();
   }
-
   getRowOffset(index: number): number {
     if (index <= 0 || !this.count) return 0;
     if (index >= this.count) return this.#totalLogical;
-    const targetBlock = index >> BLOCK_SHIFT;
-    let offset = 0;
-    for (let b = 0; b < targetBlock; b += 1) offset += this.#blockTotals[b] ?? 0;
-    for (let i = targetBlock << BLOCK_SHIFT; i < index; i += 1) offset += this.getRowHeight(i);
-    return offset;
+    const tb = index >> BLOCK_SHIFT;
+    let off = 0;
+    for (let b = 0; b < tb; b += 1) off += this.#blocks[b] ?? 0;
+    for (let i = tb << BLOCK_SHIFT; i < index; i += 1) off += this.getRowHeight(i);
+    return off;
   }
-
   findIndexAtOffset(logicalOffset: number): number {
     if (!this.count || logicalOffset <= 0) return 0;
     if (logicalOffset >= this.#totalLogical) return this.count - 1;
-    let acc = 0;
-    let b = 0;
-    while (b < this.#blockTotals.length - 1 && acc + (this.#blockTotals[b] ?? 0) <= logicalOffset) {
-      acc += this.#blockTotals[b++] ?? 0;
-    }
-    const start = b << BLOCK_SHIFT;
-    const end = Math.min(this.count, start + BLOCK_SIZE);
+    let [acc, b] = [0, 0];
+    while (b < this.#blocks.length - 1 && acc + (this.#blocks[b] ?? 0) <= logicalOffset)
+      acc += this.#blocks[b++] ?? 0;
+    const [start, end] = [b << BLOCK_SHIFT, Math.min(this.count, (b << BLOCK_SHIFT) + BLOCK_SIZE)];
     for (let i = start; i < end; i += 1) {
       const h = this.getRowHeight(i);
       if (acc + h > logicalOffset) return i;
@@ -147,74 +117,52 @@ export class VirtualHeightModel {
     }
     return Math.min(this.count - 1, end);
   }
-
-  #scaleScroll(pos: number, viewportHeight: number, toPhysical: boolean): number {
-    const maxL = Math.max(0, this.#totalLogical - viewportHeight);
-    const clamped = Math.max(0, pos);
-    if (!this.isScaled) return Math.min(clamped, maxL);
-    const maxP = Math.max(0, this.physicalHeight - viewportHeight);
-    return toPhysical
+  #scale(pos: number, vp: number, toPhys: boolean): number {
+    const [maxL, c] = [Math.max(0, this.#totalLogical - vp), Math.max(0, pos)];
+    if (!this.isScaled) return Math.min(c, maxL);
+    const maxP = Math.max(0, this.physicalHeight - vp);
+    return toPhys
       ? maxL === 0
         ? 0
-        : Math.min(1, clamped / maxL) * maxP
-      : Math.min(1, clamped / Math.max(1, maxP)) * maxL;
+        : Math.min(1, c / maxL) * maxP
+      : Math.min(1, c / Math.max(1, maxP)) * maxL;
   }
-
-  physicalToLogicalScroll(physicalScrollTop: number, viewportHeight: number): number {
-    return this.#scaleScroll(physicalScrollTop, viewportHeight, false);
-  }
-
-  logicalToPhysicalScroll(logicalScrollTop: number, viewportHeight: number): number {
-    return this.#scaleScroll(logicalScrollTop, viewportHeight, true);
-  }
-
+  physicalToLogicalScroll = (physTop: number, vp: number) => this.#scale(physTop, vp, false);
+  logicalToPhysicalScroll = (logTop: number, vp: number) => this.#scale(logTop, vp, true);
   computeScrollTopForRow(
     index: number,
-    viewportHeight: number,
+    vp: number,
     align: "start" | "center" | "nearest" = "center",
-    currentPhysicalScrollTop = 0,
+    curPhys = 0,
   ): number {
     if (!this.count) return 0;
     const idx = clamp(index, 0, this.count - 1);
-    const rowTop = this.getRowOffset(idx);
-    const rowHeight = this.getRowHeight(idx);
-    let targetLogical: number;
-    if (align === "start") {
-      targetLogical = rowTop;
-    } else if (align === "nearest") {
-      const cur = this.physicalToLogicalScroll(currentPhysicalScrollTop, viewportHeight);
-      if (rowTop >= cur && rowTop + rowHeight <= cur + viewportHeight)
-        return currentPhysicalScrollTop;
-      targetLogical = rowTop < cur ? rowTop : rowTop + rowHeight - viewportHeight;
-    } else {
-      targetLogical = rowTop - Math.max(0, (viewportHeight - rowHeight) / 2);
+    const [top, h] = [this.getRowOffset(idx), this.getRowHeight(idx)];
+    let target = align === "start" ? top : top - Math.max(0, (vp - h) / 2);
+    if (align === "nearest") {
+      const cur = this.physicalToLogicalScroll(curPhys, vp);
+      if (top >= cur && top + h <= cur + vp) return curPhys;
+      target = top < cur ? top : top + h - vp;
     }
-    return this.logicalToPhysicalScroll(
-      clamp(targetLogical, 0, Math.max(0, this.#totalLogical - viewportHeight)),
-      viewportHeight,
-    );
+    return this.logicalToPhysicalScroll(clamp(target, 0, Math.max(0, this.#totalLogical - vp)), vp);
   }
-
-  computeViewportRange(physicalScrollTop: number, viewportHeight: number, overscan: number) {
-    const vp = Math.max(1, viewportHeight);
-    const phys = this.count ? this.physicalHeight : 0;
-    const clampedTop = this.count ? clamp(physicalScrollTop, 0, Math.max(0, phys - vp)) : 0;
-    const logicalScrollTop = this.count ? this.physicalToLogicalScroll(clampedTop, vp) : 0;
-    const visibleStart = this.count ? this.findIndexAtOffset(logicalScrollTop) : 0;
-    const visibleEnd = this.count ? this.findIndexAtOffset(logicalScrollTop + vp) : -1;
-    const startIndex = this.count ? Math.max(0, visibleStart - overscan) : 0;
+  computeViewportRange(physTop: number, viewportHeight: number, overscan: number) {
+    const [n, vp, phys] = [this.count, Math.max(1, viewportHeight), this.physicalHeight];
+    const top = clamp(physTop, 0, Math.max(0, phys - vp));
+    const logicalScrollTop = this.physicalToLogicalScroll(top, vp);
+    const visibleStart = this.findIndexAtOffset(logicalScrollTop);
+    const visibleEnd = n ? this.findIndexAtOffset(logicalScrollTop + vp) : -1;
+    const startIndex = Math.max(0, visibleStart - overscan);
     return {
       physicalHeight: Math.ceil(phys),
       totalLogicalHeight: this.#totalLogical,
-      isScaled: this.count ? this.isScaled : false,
+      isScaled: this.isScaled,
       logicalScrollTop,
       visibleStart,
       visibleEnd,
       startIndex,
-      endIndex: this.count ? Math.min(this.count - 1, visibleEnd + overscan) : -1,
-      firstRowPhysicalTop: this.count
-        ? Math.round(clampedTop + (this.getRowOffset(startIndex) - logicalScrollTop))
-        : 0,
+      endIndex: n ? Math.min(n - 1, visibleEnd + overscan) : -1,
+      firstRowPhysicalTop: Math.round(top + (this.getRowOffset(startIndex) - logicalScrollTop)),
     };
   }
 }

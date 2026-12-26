@@ -8,126 +8,66 @@ export type VoiceAudioMap = Readonly<Record<string, Readonly<Record<string, stri
 export type VoicePlaybackStatus = "idle" | "loading" | "playing" | "paused" | "error";
 export type VoiceDownloadStatus = "idle" | "loading" | "error";
 export const VOICE_LANG_STORAGE_KEY = "voice-lang";
+type VoiceMsgs = Messages["dialogue"]["voice"];
+type KnownVoiceLang = keyof VoiceMsgs["languages"];
+type MaybeCfg = VoiceConfigView | null | undefined;
+type MaybeAudio = VoiceAudioMap | null | undefined;
 
-type KnownVoiceLang = keyof Messages["dialogue"]["voice"]["languages"];
-
-export const normalizeVoiceStem = (sourceFile: string): string => sourceFile.trim().toLowerCase();
-export const voiceTakeKey = (lineKey: string, sourceFile: string): string =>
-  `${lineKey}::${normalizeVoiceStem(sourceFile)}`;
-
-function getRevs(
-  voiceAudio: VoiceAudioMap | null | undefined,
-  sourceFile: string,
-): Readonly<Record<string, string>> | null {
-  const stem = voiceAudio ? normalizeVoiceStem(sourceFile) : "";
-  return stem && Object.hasOwn(voiceAudio!, stem) ? (voiceAudio![stem] ?? null) : null;
-}
-
-export function getVoiceAudioRev(
-  voiceAudio: VoiceAudioMap | null | undefined,
-  sourceFile: string,
-  lang: string,
-): string | null {
-  const revs = getRevs(voiceAudio, sourceFile);
+const withDot = (ext: string) => (ext.startsWith(".") ? ext : `.${ext}`);
+export const normalizeVoiceStem = (src: string) => src.trim().toLowerCase();
+export const voiceTakeKey = (lineKey: string, src: string) =>
+  `${lineKey}::${normalizeVoiceStem(src)}`;
+export const defaultVoiceLangForLocale = (locale: Locale) => (locale === "CHS" ? "zh-cn" : "en-us");
+export function getVoiceAudioRev(audio: MaybeAudio, src: string, lang: string): string | null {
+  const stem = audio ? normalizeVoiceStem(src) : "";
+  const revs = stem && Object.hasOwn(audio!, stem) ? audio![stem] : null;
   const rev = revs && Object.hasOwn(revs, lang) ? revs[lang] : null;
   return typeof rev === "string" && rev.length > 0 ? rev : null;
 }
-
-export const getAvailableLanguagesForRef = (
-  voiceConfig: VoiceConfigView | null | undefined,
-  voiceAudio: VoiceAudioMap | null | undefined,
-  sourceFile: string,
-): readonly string[] => {
-  const revs = voiceConfig?.languages.length ? getRevs(voiceAudio, sourceFile) : null;
-  return revs
-    ? voiceConfig!.languages.filter(
-        (lang) =>
-          Object.hasOwn(revs, lang) && typeof revs[lang] === "string" && revs[lang].length > 0,
-      )
-    : [];
-};
-
 export const getAvailableLanguagesForRefs = (
-  voiceConfig: VoiceConfigView | null | undefined,
-  voiceAudio: VoiceAudioMap | null | undefined,
+  cfg: MaybeCfg,
+  audio: MaybeAudio,
   voices: readonly DialogueVoiceRefView[],
 ): readonly string[] =>
-  !voiceConfig?.languages.length || !voices.length
+  !cfg?.languages.length || !voices.length
     ? []
-    : voiceConfig.languages.filter((lang) =>
-        voices.some((v) => getVoiceAudioRev(voiceAudio, v.source_file, lang) !== null),
+    : cfg.languages.filter((l) =>
+        voices.some((v) => getVoiceAudioRev(audio, v.source_file, l) !== null),
       );
-
-export const defaultVoiceLangForLocale = (locale: Locale): string =>
-  locale === "CHS" ? "zh-cn" : "en-us";
-
-export function resolvePreferredVoiceLang(
-  voiceConfig: VoiceConfigView | null | undefined,
-  locale: Locale,
-  manualLang: string | null,
-): string | null {
-  const langs = voiceConfig?.languages;
+export const getAvailableLanguagesForRef = (cfg: MaybeCfg, audio: MaybeAudio, src: string) =>
+  getAvailableLanguagesForRefs(cfg, audio, [{ source_file: src }]);
+export function resolvePreferredVoiceLang(cfg: MaybeCfg, locale: Locale, manual: string | null) {
+  const langs = cfg?.languages;
   if (!langs?.length) return null;
-  if (manualLang !== null && langs.includes(manualLang)) return manualLang;
-  const fallback = defaultVoiceLangForLocale(locale);
-  return langs.includes(fallback) ? fallback : (langs[0] ?? null);
+  if (manual !== null && langs.includes(manual)) return manual;
+  const fb = defaultVoiceLangForLocale(locale);
+  return langs.includes(fb) ? fb : (langs[0] ?? null);
 }
-
-export const resolveEffectiveVoiceLang = (
-  preferredLang: string | null,
-  availableLangs: readonly string[],
-): string | null =>
-  preferredLang !== null && availableLangs.includes(preferredLang)
-    ? preferredLang
-    : (availableLangs[0] ?? null);
-
-export function buildVoiceAudioUrl(
-  voiceConfig: VoiceConfigView,
-  lang: string,
-  sourceFile: string,
-  rev: string,
-): string {
-  const baseUrl = voiceConfig.base_url.replace(/\/+$/, "");
-  const path = normalizeVoiceStem(sourceFile)
-    .split("/")
-    .filter(Boolean)
-    .map(encodeURIComponent)
-    .join("/");
-  const ext = voiceConfig.ext.startsWith(".") ? voiceConfig.ext : `.${voiceConfig.ext}`;
-  return `${baseUrl}/${encodeURIComponent(lang)}/${path}${ext}${rev ? `?v=${encodeURIComponent(rev)}` : ""}`;
+export const resolveEffectiveVoiceLang = (pref: string | null, avail: readonly string[]) =>
+  pref !== null && avail.includes(pref) ? pref : (avail[0] ?? null);
+export function buildVoiceAudioUrl(cfg: VoiceConfigView, lang: string, src: string, rev: string) {
+  const base = cfg.base_url.replace(/\/+$/, "");
+  const path = normalizeVoiceStem(src).split("/").filter(Boolean).map(encodeURIComponent).join("/");
+  return `${base}/${encodeURIComponent(lang)}/${path}${withDot(cfg.ext)}${rev ? `?v=${encodeURIComponent(rev)}` : ""}`;
 }
-
-export function buildVoiceDownloadFilename(sourceFile: string, lang: string, ext: string): string {
-  const { filename } = splitVoicePath(sourceFile.trim());
-  return `${filename || "voice"}.${lang}${ext.startsWith(".") ? ext : `.${ext}`}`;
-}
-
+export const buildVoiceDownloadFilename = (src: string, lang: string, ext: string) =>
+  `${splitVoicePath(src.trim()).filename || "voice"}.${lang}${withDot(ext)}`;
 export function formatVoiceTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "0:00";
   const s = Math.floor(seconds);
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
-
-export const formatVoiceDuration = (duration: number): string =>
-  !Number.isFinite(duration) || duration <= 0 ? "--:--" : formatVoiceTime(duration);
-
-const lookupLang = (lang: string, dict: Readonly<Record<KnownVoiceLang, string>>): string => {
+export const formatVoiceDuration = (dur: number) =>
+  !Number.isFinite(dur) || dur <= 0 ? "--:--" : formatVoiceTime(dur);
+const lookupLang = (lang: string, dict: Readonly<Record<KnownVoiceLang, string>>) => {
   const k = lang.toLowerCase();
   return Object.hasOwn(dict, k) ? dict[k as KnownVoiceLang] : lang;
 };
-
-export const getVoiceLanguageLabel = (
-  lang: string,
-  voiceMessages: Messages["dialogue"]["voice"],
-): string => lookupLang(lang, voiceMessages.languages);
-
-export const getVoiceLanguageName = (
-  lang: string,
-  voiceMessages: Messages["dialogue"]["voice"],
-): string => lookupLang(lang, voiceMessages.languageNames);
-
-export const readStoredVoiceLang = (): string | null =>
+export const getVoiceLanguageLabel = (lang: string, vm: VoiceMsgs) =>
+  lookupLang(lang, vm.languages);
+export const getVoiceLanguageName = (lang: string, vm: VoiceMsgs) =>
+  lookupLang(lang, vm.languageNames);
+export const readStoredVoiceLang = () =>
   typeof document === "undefined" ? null : readStorage(VOICE_LANG_STORAGE_KEY)?.trim() || null;
-
-export const writeStoredVoiceLang = (lang: string): boolean =>
+export const writeStoredVoiceLang = (lang: string) =>
   typeof document !== "undefined" && writeStorage(VOICE_LANG_STORAGE_KEY, lang);
