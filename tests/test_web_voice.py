@@ -51,14 +51,17 @@ def _mk_idx(rows: Sequence[tuple[str, ...]], langs: Sequence[str] = _L2, **kw: o
 def voice_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
     b, rn = SqliteBundleBuilder(tmp_path_factory.mktemp("voice_bundle")), "TALK_ROLE_NPC"
     b.versions(("7.3", "REL")).spans((1, "7.3", "7.3")).role_types((1, rn))
-    b.speaker(1, "长顺", "Changshun", roles_rel=(rn,), role_ids_rel=(100,), lines_rel=7)
+    b.speaker(1, "长顺", "Changshun", roles_rel=(rn,), role_ids_rel=(100,), lines_rel=6)
+    b.speaker(2, "丽莎", "Lisa", roles_rel=(rn,), role_ids_rel=(101,), lines_rel=1)
     for cid, kd, t, f, o, sid, ln, cv in (
         ("quest:1000", "quest", "Q", "AQ", 1000, 1000, 4, 2),
         ("anecdote:1", "anecdote", "A", None, 1, 1, 1, 1),
         ("talk_type:FREE", "talk_type", "F", None, 10, None, 2, 2),
     ):
         kw = {"fam": f, "order": o, "src_id": sid, "lines": ln, "convs": cv, "redacted": cv}
-        b.collection("REL", cid, kd, (t, t), voiced=ln, **kw).speaker_count("REL", cid, 1, ln)
+        b.collection("REL", cid, kd, (t, t), voiced=ln, **kw)
+        b.speaker_count("REL", cid, 1, 1 if cid == "talk_type:FREE" else ln)
+    b.speaker_count("REL", "talk_type:FREE", 2, 1)
     b.quest("REL", 1000).subquest("REL", 100001, 1000, 1, ("S", "S"))
     cm = {"q": "quest:1000", "a": "anecdote:1", "f": "talk_type:FREE"}
     cv_s = "q:10001:0:3 q:10002:1:1 a:20001:0:1 f:30001:0:1 f:30002:1:1"
@@ -71,9 +74,11 @@ def voice_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
     nids = list(dict.fromkeys(int(r[0]) for r in _SPECS if int(r[0]) >= 10_000_000))
     vr, l_s = encode_version("7.3"), "1q0 1q1 1q2 2q0 3a0 4f0 5f0"
     for i, (n, t) in enumerate(zip(nids, l_s.split(), strict=True), 1):
-        c, e, k = 2 * i - 1, 2 * i, f"k{i}"
+        c, e, k, spk = 2 * i - 1, 2 * i, f"k{i}", 2 if i == 7 else 1
         b.text_pair(c, e, f"台词{i}", f"L{i}", vr, key=k, in_beta=0, rel_ref=REF_KIND_DIALOGUE)
-        b.line(i, int(t[0]), cm[t[1]], int(t[2]), n, k, chs=c, en=e, spk=1, rt_id=1, role_id="100")
+        b.line(
+            i, int(t[0]), cm[t[1]], int(t[2]), n, k, chs=c, en=e, spk=spk, rt_id=1, role_id="100"
+        )
     for a, tk, p, s, g, _, _ in _SPECS:
         b.voice_ref(int(a), _PFX[p] + s, take=int(tk), gender=int(g))
     return b.finalize(latest_rel="7.3")[0]
@@ -291,6 +296,9 @@ async def test_local_and_disabled_voice_serving(voice_bundle: Path, tmp_path: Pa
             (_Q1, True, None, q_k),
             (f"{dc}anecdote:1", True, None, [k for k in vm if k.startswith("vo_eq/")]),
             (_T1, True, None, [_S1, _S2A, _S2B]),
+            (f"{dc}talk_type:FREE", False, None, [lc, f"{vf}pool_p2"]),
+            (f"{fp}speaker=%E9%95%BF%E9%A1%BA", False, None, [lc]),
+            (f"{fp}speaker=%E4%B8%BD%E8%8E%8E", False, None, [f"{vf}pool_p2"]),
             (f"{fp}limit=1&page=1", False, None, [lc]),
             (f"{fp}node=30002001&radius=0", False, "pool_window", [f"{vf}pool_p2"]),
             (f"{fp}view=redacted&limit=1&page=1", False, "redacted_page", [f"{vf}red_p1"]),

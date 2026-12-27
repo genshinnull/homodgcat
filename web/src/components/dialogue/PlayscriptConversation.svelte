@@ -88,9 +88,11 @@
   const TWIN_BASE =
     "ui-hit-expand inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition-colors";
   const CH_TONE = [
-    ["border-primary/30 text-primary", "text-primary"],
-    ["border-border text-muted-foreground", "text-muted-foreground"],
+    ["border-border text-foreground/80", "text-muted-foreground"],
+    ["border-border-subtle text-muted-foreground", "text-muted-foreground/80"],
   ] as const;
+  const SPOT_BG =
+    "border-l-[3px] border-l-[var(--spot-color)] bg-[color-mix(in_oklch,var(--spot-color)_10%,transparent)] dark:bg-[color-mix(in_oklch,var(--spot-color)_16%,transparent)]";
   const SEC_CELL =
     "ui-stack-xs min-w-0 rounded-md border border-border-subtle bg-surface-subtle/70 px-2.5 py-1.5 md:rounded-none md:border-0 md:border-l md:border-border-subtle md:bg-transparent md:px-0 md:py-0 md:pl-4";
   const ART_C =
@@ -416,16 +418,23 @@
       if (isTarget) return "border-l-primary bg-accent/55";
       if (pinned) return "border-l-primary bg-accent/50";
       if (playing) return "border-l-primary/70 bg-accent/30";
-      if (spot) return "border-l-[var(--spot-color)] bg-surface-subtle";
-      if (g.isPairedExit) return cn("border-l-border", hov ? HOV_BG : "bg-surface-subtle/80");
+      if (spot) return cn(SPOT_BG, g.isChoice && "ring-1 ring-border-subtle/70 ring-inset");
+      if (g.isPairedExit)
+        return cn(
+          "border-l-border-subtle ring-1 ring-border-subtle/60 ring-inset",
+          hov ? HOV_BG : "bg-surface-subtle/30",
+        );
       if (g.isChoice)
-        return hov ? "border-l-primary/50 bg-accent/35" : "border-l-primary/40 bg-accent/25";
+        return cn(
+          "border-l-border ring-1 ring-border-subtle/85 ring-inset",
+          hov ? HOV_BG : "bg-surface-subtle/45",
+        );
       return cn("border-l-transparent", hov ? HOV_BG : "hover:bg-surface-subtle/60");
     })();
     const cls = cn(LINE_BASE, tone, isTarget && "border-l-primary ring-2 ring-primary/60");
-    const spotColor = (!changes && spot && !isTarget && spotC(sp)) || "var(--primary)";
+    const spotColor = (!(changes && ck) && spot && !isTarget && spotC(sp)) || "var(--primary)";
     const [priChg, secChg] = [line.change?.kind ?? null, line.secondary?.change?.kind ?? null];
-    return { key, ck, pinned, playing, cls, spotColor, priChg, secChg };
+    return { key, ck, spot, pinned, playing, cls, spotColor, priChg, secChg };
   }
   const actOpts = (l: Line, mode?: ActMode, hasVoiceButton?: boolean, cls?: string) => {
     const [nid, sTxt] = [l.dialog_node_id, l.secondary?.text];
@@ -636,6 +645,13 @@
       <div class="mb-1 flex flex-nowrap items-center justify-between gap-2">
         <div class="flex min-w-0 flex-wrap items-center gap-1.5">
           <Ic.CornerDownRight class={cn("size-3.5 shrink-0", iT)} />
+          {#if st.spot}
+            <span
+              style:--dot-color={st.spotColor}
+              class="inline-block size-2 shrink-0 rounded-full bg-[var(--dot-color)]"
+              aria-hidden="true"
+            ></span>
+          {/if}
           <span class={cn("archival-pill bg-card font-medium", pT)}>{dt.reader.choiceBadge}</span>
           {@render chgBadge(st.ck)}
         </div>

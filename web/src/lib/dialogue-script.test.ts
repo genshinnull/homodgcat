@@ -386,8 +386,6 @@ it("handles unattached lines, meta strip, redacted cast, hero/heroine cues, and 
   });
   same(oneC, [{ name: "角色甲", addedCount: 0, modifiedCount: 3, isMetadataFallback: false }]);
   same(ds.mergeEntrySpeakerChips({ added_speakers: [], modified_speakers: [] }), []);
-  const pf = ds.resolvePoolSpeakerChangelogFilter;
-  same([pf(47, 0), pf(0, 2), pf(6, 6), pf(0, 0)], ["added", "modified", "all", "all"]);
 });
 
 const mkC1 = (q: number, x: string) => {

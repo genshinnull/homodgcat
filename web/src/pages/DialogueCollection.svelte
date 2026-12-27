@@ -114,6 +114,7 @@
     secondaryLocale: su.Locale | null;
     view: du.DialogueCollectionView;
     changes: boolean;
+    speaker: string | null;
     node: number | null;
     page: number;
   }>;
@@ -274,7 +275,7 @@
     close: (rf) => voicePop?.close(rf),
   };
   $effect(() => {
-    const k = `${poolKey}:${loc}:${d.is_bounded ? "" : q.changes}:${q.node ?? ""}`;
+    const k = `${poolKey}:${loc}:${d.is_bounded ? "" : q.changes}:${q.node ?? ""}:${d.is_bounded ? "" : (q.speaker ?? "")}`;
     if (lastVoiceKey !== null && lastVoiceKey !== k) {
       voicePlayer.stop();
       voicePop?.close(false);
@@ -553,6 +554,14 @@
   const poolConvs = $derived(
     p.pool_window ? (p.pool_window.conversations ?? []) : (p.pool_page?.conversations ?? []),
   );
+  const poolSpeaker = $derived(
+    !d.is_bounded && view === "conversations" && p.pool_window === null
+      ? (p.pool_page?.speaker_name ?? q.speaker)
+      : null,
+  );
+  const poolSelList = $derived(poolSpeaker !== null ? [poolSpeaker] : []);
+  const poolSelSet = $derived(new Set(poolSelList));
+  const poolSpColors = $derived(ds.assignSpeakerColors([], poolSelList));
   const activeCue = $derived(
     activeCueKey ? (cues.find((c) => ds.voiceCueKey(c) === activeCueKey) ?? null) : null,
   );
@@ -592,10 +601,23 @@
       poolPage: p.pool_page,
       hasPoolWindow: p.pool_window !== null,
       changes: q.changes,
+      speaker: poolSpeaker,
       page: q.page,
     });
     if (st === "non_empty") return null;
     if (st === "no_changes") return "no_changes" as const;
+    if (st === "no_speaker_changes" && poolSpeaker)
+      return {
+        message: fmt(rt.poolSpeakerChangesEmpty, { speaker: poolSpeaker }),
+        actionLabel: rt.clearSpeakerFilter,
+        onAction: () => clearPoolSpeaker(),
+      };
+    if (st === "no_speaker" && poolSpeaker)
+      return {
+        message: fmt(rt.poolSpeakerEmpty, { speaker: poolSpeaker }),
+        actionLabel: rt.clearSpeakerFilter,
+        onAction: () => clearPoolSpeaker(),
+      };
     if (st === "out_of_range" && p.pool_page)
       return {
         title: outTitle,
@@ -603,7 +625,7 @@
           items: cnt(bt.conversationsCount, p.pool_page.total_conversations),
         }),
         actionLabel: cm.backToFirstPage,
-        actionHref: poolUrl({ changes: q.changes, page: 1 }),
+        actionHref: poolUrl({ changes: q.changes, speaker: poolSpeaker, page: 1 }),
       };
     return isFullRed ? ("hidden" as const) : { message: rt.noDialogueContent };
   });
@@ -946,6 +968,15 @@
   }
   const pickKey = (st: SpotlightStepper<string>, u: string | null) =>
     !st.active ? null : st.selected.length === 1 ? st.selected[0]! : u && st.has(u) ? u : null;
+  function togglePoolSpeaker(name: string, fromDrawer = false): void {
+    if (fromDrawer) mobOpen = false;
+    const next = poolSpeaker === name ? null : name;
+    navCol({ view: "conversations", node: null, speaker: next, page: 1 });
+  }
+  function clearPoolSpeaker(fromDrawer = false): void {
+    if (fromDrawer) mobOpen = false;
+    navCol({ view: "conversations", node: null, speaker: null, page: 1 });
+  }
   function navCol(over: NavOver): void {
     if (over.changes === false) clearHl("change");
     const locale = over.locale ?? loc;
@@ -961,13 +992,30 @@
     const viewChg = nextView !== view;
     const changes = nextView === "redacted" ? false : (over.changes ?? q.changes);
     const node = nextView === "redacted" ? null : over.node !== undefined ? over.node : q.node;
-    const keepPos = !viewChg && over.node === undefined && over.page === undefined;
-    const speaker = locale !== loc ? null : pickKey(spStep, q.speaker);
+    const speaker =
+      over.speaker !== undefined
+        ? over.speaker
+        : locale !== loc || nextView === "redacted" || node !== null
+          ? null
+          : d.is_bounded
+            ? pickKey(spStep, q.speaker)
+            : q.speaker;
+    const keepPos =
+      !viewChg &&
+      over.node === undefined &&
+      over.page === undefined &&
+      (d.is_bounded || speaker === q.speaker);
+    if (!keepPos) [hl, poolJumpErr] = [null, null];
     const ck = pickKey(cueStep, ds.resolveVoiceCueParam(cues, q.cue ?? null));
     const cue = hasCues && ck ? (cueLabels.get(ck) ?? q.cue ?? null) : null;
     const conv = keepPos ? q.conv : null;
     const preserveScroll = keepPos && over.changes === undefined;
-    const page = viewChg ? (over.page ?? 1) : (over.page ?? q.page);
+    const page =
+      over.page !== undefined
+        ? over.page
+        : viewChg || (!d.is_bounded && speaker !== q.speaker)
+          ? 1
+          : q.page;
     const hash =
       keepPos && typeof window !== "undefined" && window.location.hash.length > 1
         ? window.location.hash
@@ -1001,7 +1049,7 @@
       }),
       {},
       {
-        preserveState: keepPos,
+        preserveState: true,
         preserveScroll,
         ...(isSecToggle ? { onFinish: () => (secondaryLoading = false) } : {}),
       },
@@ -1012,13 +1060,14 @@
     const nextView: du.DialogueCollectionView = channel === "BETA" ? view : "conversations";
     const changes =
       nextView === "conversations" && q.changes && Boolean(d.other_channel_has_changelog);
-    const page = (!d.is_bounded && q.changes) || nextView !== view ? 1 : q.page;
+    const page =
+      (!d.is_bounded && (q.changes || Boolean(q.speaker))) || nextView !== view ? 1 : q.page;
     router.get(
       poolUrl({
         channel,
         view: nextView,
         changes,
-        speaker: q.speaker,
+        speaker: nextView === "redacted" ? null : q.speaker,
         conv: q.conv,
         node: nextView === "redacted" ? null : q.node,
         radius: q.radius,
@@ -1031,7 +1080,8 @@
     const cleaned = poolJumpInput.trim();
     if (!cleaned) {
       poolJumpErr = null;
-      return navCol({ node: null, page: 1 });
+      if (q.node !== null) navCol({ node: null, speaker: null, page: 1 });
+      return;
     }
     const node = /^\d+$/.test(cleaned) ? Number.parseInt(cleaned, 10) : Number.NaN;
     if (!Number.isSafeInteger(node) || node < 0) {
@@ -1221,6 +1271,46 @@
   </div>
 {/snippet}
 
+{#snippet poolSpeakerBar(speaker: string)}
+  {const sl = $derived(i18n.t.search.searchInAllText)}
+  <div data-tone="accent" class="ui-banner">
+    <div class="ui-row-sm">
+      <button
+        type="button"
+        aria-label={fmt(i18n.t.search.filters.chipRemove, { label: speaker })}
+        onclick={() => clearPoolSpeaker()}
+        class="ui-pill h-auto py-0.5 hover:border-primary/50"
+      >
+        <span
+          class="size-2 rounded-full bg-[var(--dot-color)]"
+          style:--dot-color={poolSpColors.get(speaker) ?? "var(--primary)"}
+          aria-hidden="true"
+        ></span>
+        <span lang={priLang}>{speaker}</span>
+        <Ic.X class="size-3 text-muted-foreground" />
+      </button>
+      <sh.AppLink
+        href={searchHref({ secondary_locale: secLoc, speaker_name: speaker })}
+        title={sl}
+        aria-label={sl}
+        data-size="xs"
+        data-variant="subtle"
+        class="ui-btn px-2 text-muted-foreground hover:text-primary"
+      >
+        <Ic.Search class="size-3" /><span class="hidden sm:inline">{sl}</span>
+      </sh.AppLink>
+    </div>
+    {#if p.pool_page}
+      <span class="ui-meta-xs">
+        {cnt(
+          q.changes && p.pool_page.changes_only ? rt.poolChangedConvsCount : bt.conversationsCount,
+          p.pool_page.total_conversations,
+        )}
+      </span>
+    {/if}
+  </div>
+{/snippet}
+
 {#snippet mobileStickyBar(isPool: boolean)}
   {const bothActive = $derived(!isPool && q.changes && (hasSpSpot || hasCueSpot))}
   {const toolsActive = $derived((!isPool && anyFilter) || (q.changes && diffMode === "latest"))}
@@ -1228,6 +1318,32 @@
     class="flex max-h-12 min-h-10 items-center justify-between gap-1.5 rounded-lg border border-border bg-card px-2 py-1 text-xs shadow-xs lg:hidden"
   >
     <div class="flex min-w-0 flex-1 [scrollbar-width:none] items-center gap-1 overflow-x-auto">
+      {#if isPool && poolSpeaker !== null}
+        <button
+          type="button"
+          aria-label={fmt(i18n.t.search.filters.chipRemove, { label: poolSpeaker })}
+          onclick={() => clearPoolSpeaker()}
+          class="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-accent/55 px-2 text-xs font-medium text-foreground"
+        >
+          <span
+            class="size-2 shrink-0 rounded-full bg-[var(--dot-color)]"
+            style:--dot-color={poolSpColors.get(poolSpeaker) ?? "var(--primary)"}
+            aria-hidden="true"
+          ></span>
+          <span lang={priLang} class="max-w-32 truncate">{poolSpeaker}</span>
+          <Ic.X class="size-3 shrink-0 text-muted-foreground" />
+        </button>
+        {#if p.pool_page}
+          <span class="ui-meta-xs shrink-0 px-1">
+            {cnt(
+              q.changes && p.pool_page.changes_only
+                ? rt.poolChangedConvsCount
+                : bt.conversationsCount,
+              p.pool_page.total_conversations,
+            )}
+          </span>
+        {/if}
+      {/if}
       {#if !isPool}
         {#each [...(hasCueSpot ? cueStep.selected.map((key) => ["cue", key, cueLabels.get(key) ?? key, cueColors.get(key)] as const) : []), ...(hasSpSpot ? spStep.selected.map((key) => ["speaker", key, key, spColors.get(key)] as const) : [])] as const as [kind, key, label, color] (`${kind}:${key}`)}
           {const isAct = $derived(activeMobStep === kind)}
@@ -1379,7 +1495,7 @@
       {#each chgBadges(isPool) as b, i (i)}<span class="ui-badge py-0.5" data-tone={b.tone}>
           {b.text}
         </span>{/each}
-      {#if isPool && p.pool_page?.changes_only}
+      {#if isPool && p.pool_page?.changes_only && poolSpeaker === null}
         <span class="ui-meta-xs">
           {cnt(rt.poolChangedConvsCount, p.pool_page.total_conversations)}
         </span>
@@ -1524,8 +1640,8 @@
     {...psBase}
     {conversation}
     showConversationHeader={isPool}
-    selectedSpeakers={isPool ? undefined : spStep.selectedSet}
-    speakerColors={isPool ? undefined : spColors}
+    selectedSpeakers={isPool ? (poolSpeaker ? poolSelSet : undefined) : spStep.selectedSet}
+    speakerColors={isPool ? (poolSpeaker ? poolSpColors : undefined) : spColors}
     duplicateNodeIds={isPool ? poolDupes : (flat?.duplicateNodeIds ?? new Set())}
   />
 {/snippet}
@@ -2014,13 +2130,16 @@
         </section>
       {/if}
     {:else}
-      {#if q.changes}
+      {#if q.changes || poolSpeaker !== null}
         <div
           {@attach observeSticky}
-          class="sticky top-[var(--sticky-header-offset,0px)] z-20 -mx-4 border-b border-border-subtle bg-background px-4 py-1.5 sm:-mx-6 sm:px-6 lg:mx-0 lg:border-b-0 lg:bg-transparent lg:px-0 lg:py-0"
+          class="sticky top-[var(--sticky-header-offset,0px)] z-20 -mx-4 flex flex-col gap-1.5 border-b border-border-subtle bg-background px-4 py-1.5 sm:-mx-6 sm:px-6 lg:mx-0 lg:border-b-0 lg:bg-transparent lg:px-0 lg:py-0"
         >
           {@render mobileStickyBar(true)}
-          <div class="hidden lg:block">{@render changesBar(true)}</div>
+          <div class="hidden lg:flex lg:flex-col lg:gap-1.5">
+            {#if poolSpeaker !== null}{@render poolSpeakerBar(poolSpeaker)}{/if}
+            {#if q.changes}{@render changesBar(true)}{/if}
+          </div>
         </div>
       {/if}
       {#if redLines > 0}
@@ -2124,7 +2243,9 @@
             limit={q.limit}
             buildPageUrl={(page) =>
               poolUrl(
-                view === "redacted" ? { view: "redacted", page } : { changes: q.changes, page },
+                view === "redacted"
+                  ? { view: "redacted", page }
+                  : { changes: q.changes, speaker: poolSpeaker, page },
               )}
           />
         {/if}
@@ -2138,6 +2259,10 @@
             shortSha: p.bundle.short_sha,
             totalSpeakerCount: d.speaker_count ?? 0,
           }}
+          selected={poolSelList}
+          colors={poolSpColors}
+          onToggle={(k, fr) => togglePoolSpeaker(k, fr)}
+          onClear={(fr) => clearPoolSpeaker(fr)}
           {...panelProps}
         />
       {/if}
@@ -2216,6 +2341,13 @@
   >
     {#snippet children(mode: "bounded" | "pool", { close })}
       {const isPool = $derived(mode === "pool")}
+      {const activeSpk = $derived(
+        isPool
+          ? poolSpeaker
+          : hasSpSpot && spStep.selected.length === 1
+            ? spStep.selected[0]!
+            : null,
+      )}
       <div class="flex flex-col gap-2.5 text-xs">
         {#if !isPool && (hasSpSpot || (hasCueSpot && isRedVoice))}
           {@render filterCheck(
@@ -2225,9 +2357,9 @@
             "min-h-9 w-full",
           )}
         {/if}
-        {#if !isPool && hasSpSpot && spStep.selected.length === 1}
+        {#if activeSpk !== null}
           <sh.AppLink
-            href={searchHref({ secondary_locale: secLoc, speaker_name: spStep.selected[0]! })}
+            href={searchHref({ secondary_locale: secLoc, speaker_name: activeSpk })}
             onclick={() => close(false)}
             class={POP_ROW}
           >
@@ -2236,7 +2368,9 @@
           </sh.AppLink>
         {/if}
         {#if q.changes}
-          {const hasAbove = $derived(!isPool && (hasSpSpot || (hasCueSpot && isRedVoice)))}
+          {const hasAbove = $derived(
+            isPool ? poolSpeaker !== null : hasSpSpot || (hasCueSpot && isRedVoice),
+          )}
           <div class={cn("flex flex-col gap-2", hasAbove && "border-t border-border-subtle pt-2")}>
             <div class="ui-row-sm">
               <span class="inline-flex items-center gap-1 font-semibold text-foreground">
@@ -2245,7 +2379,7 @@
               {#each chgBadges(isPool) as b, i (i)}
                 <span class="ui-badge py-0.5" data-tone={b.tone}>{b.text}</span>
               {/each}
-              {#if isPool && p.pool_page?.changes_only}
+              {#if isPool && p.pool_page?.changes_only && poolSpeaker === null}
                 <span class="ui-meta-xs">
                   {cnt(rt.poolChangedConvsCount, p.pool_page.total_conversations)}
                 </span>
@@ -2277,17 +2411,18 @@
   </sh.AnchoredPopover>
   <SpeakerActionPopover
     bind:this={speakerPop}
-    isBounded={d.is_bounded}
-    selectedSpeakers={spStep.selectedSet}
+    selectedSpeakers={d.is_bounded ? spStep.selectedSet : poolSelSet}
     onToggleSpotlight={(name, t) =>
-      void toggleSpot(
-        "speaker",
-        name,
-        "inline-popover",
-        t.convKey !== undefined && t.nodeId !== undefined
-          ? { convKey: t.convKey, nodeId: t.nodeId }
-          : null,
-      )}
+      d.is_bounded
+        ? void toggleSpot(
+            "speaker",
+            name,
+            "inline-popover",
+            t.convKey !== undefined && t.nodeId !== undefined
+              ? { convKey: t.convKey, nodeId: t.nodeId }
+              : null,
+          )
+        : togglePoolSpeaker(name)}
   />
   <LineActionPopover bind:this={linePop} copiedId={clip.copiedId} />
   <VoiceRefsList

@@ -821,11 +821,6 @@ export function mergeEntrySpeakerChips(
       (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
   );
 }
-export const resolvePoolSpeakerChangelogFilter = (
-  added: number,
-  mod: number,
-): "added" | "modified" | "all" =>
-  added > 0 && !mod ? "added" : mod > 0 && !added ? "modified" : "all";
 
 export function scrollElementIntoViewAsync(
   element: Element,

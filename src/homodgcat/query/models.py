@@ -757,6 +757,7 @@ class PoolPageResponse(_CV, frozen=True, kw_only=True):
     limit: int | None = None
     offset: int = 0
     changes_only: bool = False
+    speaker_name: str | None = None
     conversations: list[ConversationView] = field(default_factory=list)
     redacted_talks: list[RedactedTalkView] = field(default_factory=list)
     redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)

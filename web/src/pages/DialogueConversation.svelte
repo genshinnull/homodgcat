@@ -331,7 +331,14 @@
       onClose={() => (historyTarget = null)}
     />
   {/if}
-  <SpeakerActionPopover bind:this={speakerPop} />
+  <SpeakerActionPopover
+    bind:this={speakerPop}
+    spotlightHref={(speaker) =>
+      dlgUrl.buildDialogueCollectionUrl(conv.collection_id, {
+        ...navBase,
+        speaker,
+      })}
+  />
   <LineActionPopover bind:this={linePop} copiedId={clip.copiedId} />
   <VoiceRefsList
     asPopover

@@ -10,7 +10,7 @@
   import type * as T from "@/generated/types";
   import * as ds from "@/lib/dialogue-script.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
-  import * as su from "@/lib/search-url.ts";
+  import type * as su from "@/lib/search-url.ts";
   import { AsyncResource, ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -42,7 +42,6 @@
     "ui-hit-expand ms-6 w-fit py-0.5 text-[10px] font-medium text-primary hover:underline";
   const POOL_VAR_BTN =
     "ui-hit-expand ms-2.5 w-fit py-0.5 text-[10px] font-medium text-primary hover:underline";
-  const ARR_C = "size-3 opacity-60 group-hover:text-primary group-hover:opacity-100";
   let p: {
     locale: su.Locale;
     desktopOpen: boolean;
@@ -64,7 +63,7 @@
     colors?: ReadonlyMap<string, string>;
     selected?: readonly string[];
     onToggle?: (key: string, fromDrawer: boolean) => void;
-    onClear?: () => void;
+    onClear?: (fromDrawer: boolean) => void;
     onHover?: (key: string | null) => void;
     onJumpToSubquest?: (subquestId: number) => void;
     onJumpToUnattached?: () => void;
@@ -106,11 +105,6 @@
   const fSp = $derived(
     !p.pool && !isCue ? speakers.filter((sp) => ds.matchesSpeakerQuery(sp, effQ)) : [],
   );
-  const selTotal = $derived(
-    isCue
-      ? cues.reduce((a, c) => a + (selSet.has(ds.voiceCueKey(c)) ? c.voiced_line_count : 0), 0)
-      : speakers.reduce((a, sp) => a + (selSet.has(sp.name) ? sp.line_count : 0), 0),
-  );
   const tabOptions = $derived<readonly sh.SegmentedOption<"cast" | "outline">[]>([
     ...(hasCast || !hasOutline
       ? [
@@ -130,6 +124,14 @@
   const shouldLoadPool = $derived(Boolean(p.pool && (p.mobileOpen || (p.desktopOpen && isWide))));
   const poolLoaded = $derived(Boolean(p.pool && poolRes.isLoaded(poolKey)));
   const poolItems = $derived(poolLoaded ? (poolRes.data ?? []) : []);
+  const selTotal = $derived(
+    isCue
+      ? cues.reduce((a, c) => a + (selSet.has(ds.voiceCueKey(c)) ? c.voiced_line_count : 0), 0)
+      : (p.pool ? poolItems : speakers).reduce(
+          (a, sp) => a + (selSet.has(sp.name) ? sp.line_count : 0),
+          0,
+        ),
+  );
   const poolFiltered = $derived(poolItems.filter((sp) => ds.matchesSpeakerQuery(sp, effQ)));
   const poolVisible = $derived(poolChunk.slice(poolFiltered));
   const emptyList = $derived(p.pool ? !poolFiltered.length : isCue ? !fCues.length : !fSp.length);
@@ -159,15 +161,6 @@
         ),
     };
   });
-  const poolHref = (speaker_name: string) =>
-    su.buildTextSearchUrl(
-      su.createDefaultSearchState({
-        channel: p.pool!.channel,
-        locale: p.locale,
-        collection_id: p.pool!.collectionId,
-        speaker_name,
-      }),
-    );
   const close = (d: boolean) => () => (
     p.onHover?.(null),
     d ? p.onCloseMobile() : p.onCloseDesktop()
@@ -295,16 +288,29 @@
       ariaLabel={ph}
       placeholder={ph}
     />
-    {#if !p.pool && selList.length > 0}
+    {#if selList.length > 0}
       <div class={SEL_BAR}>
-        <span class="font-medium text-foreground">
-          {i18n.fmt(isCue ? rt.selectedVoiceCuesCount : rt.selectedSpeakersCount, {
-            count: selList.length,
-            lines: i18n.num(selTotal),
-          })}
-        </span>
-        <button type="button" onclick={p.onClear} class={CLR_BTN}>
-          {i18n.fmt(rt.clearSpeakerSelection, { count: selList.length })}
+        {#if p.pool}
+          <span class="flex min-w-0 items-baseline gap-1 font-medium text-foreground">
+            <span {lang} class="truncate">{selList[0]}</span>
+            {#if poolLoaded}
+              <span class="ui-meta-xs shrink-0">
+                · {i18n.count(i18n.t.search.filters.speakerLines, selTotal)}
+              </span>
+            {/if}
+          </span>
+        {:else}
+          <span class="font-medium text-foreground">
+            {i18n.fmt(isCue ? rt.selectedVoiceCuesCount : rt.selectedSpeakersCount, {
+              count: selList.length,
+              lines: i18n.num(selTotal),
+            })}
+          </span>
+        {/if}
+        <button type="button" onclick={() => p.onClear?.(isDrawer)} class={CLR_BTN}>
+          {selList.length > 1
+            ? sh.parenCount(rt.clearSpeakerSelection, selList.length)
+            : rt.clearSpeakerSelection}
         </button>
       </div>
     {/if}
@@ -335,33 +341,70 @@
             dui.countSpeakerVariants(sp.override_variants, sp.title_variants),
           )}
           {const varExp = $derived(expVars.has(sp.name))}
+          {const sel = $derived(selSet.has(sp.name))}
+          {const col = $derived(sel ? (p.colors?.get(sp.name) ?? "var(--primary)") : null)}
+          {const vc = $derived(sp.voiced_line_count ?? 0)}
           <li
             class={cn("flex flex-col", idx >= 16 && "deferred-row")}
             style:--deferred-h={idx >= 16 ? "52px" : undefined}
           >
-            <sh.AppLink href={poolHref(sp.name)} title={rt.poolSpeakersOpenSearch} class={POOL_ROW}>
-              <div class="flex items-center justify-between gap-2">
-                <span {lang} class={POOL_N}>{sp.name}</span>
-                <span class="ui-meta-xs inline-flex shrink-0 items-center gap-1">
-                  {i18n.num(sp.line_count)}<Ic.ArrowUpRight class={ARR_C} />
-                </span>
+            {#if sp.is_metadata_fallback}
+              <div
+                title={rt.metadataFallbackTooltip}
+                class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"
+              >
+                <span {lang} class="truncate text-xs font-medium text-foreground">{sp.name}</span>
+                <sh.TouchHint
+                  label={cm.metadata}
+                  title={cm.metadata}
+                  text={rt.metadataFallbackTooltip}
+                  tone="warn"
+                  size="xs"
+                />
               </div>
-              {@render dui.speakerVariants(p.locale, sp.override_variants, sp.title_variants, {
-                maxItems: MAX_VARIANTS,
-                query: effQ,
-                expanded: varExp,
-                hideOverflowLabel: true,
-              })}
-            </sh.AppLink>
-            {#if totalVars > MAX_VARIANTS}
+            {:else}
               <button
                 type="button"
-                aria-expanded={varExp}
-                onclick={() => togVar(sp.name)}
-                class={POOL_VAR_BTN}
+                aria-pressed={sel}
+                data-active={sel ? "" : undefined}
+                onclick={() => p.onToggle?.(sp.name, isDrawer)}
+                class={POOL_ROW}
               >
-                {varExp ? cm.showFewer : i18n.count(cm.moreItems, totalVars - MAX_VARIANTS)}
+                <div class="flex items-center justify-between gap-2">
+                  <span class="flex min-w-0 items-center gap-1.5">
+                    {#if sel}
+                      <span {...DOT_A} style:--dot-color={col} style:--dot-op="1"></span>
+                    {/if}
+                    <span {lang} class={POOL_N}>{sp.name}</span>
+                  </span>
+                  <span class="ui-meta-xs flex shrink-0 items-center gap-1.5">
+                    {i18n.num(sp.line_count)}
+                    {#if vc > 0}{@render dui.voicedCount(
+                        vc,
+                        undefined,
+                        V_CLS,
+                        "size-2.5 shrink-0",
+                      )}{/if}
+                  </span>
+                </div>
+                {@render dui.speakerVariants(p.locale, sp.override_variants, sp.title_variants, {
+                  class: sel ? "pl-3.5" : undefined,
+                  maxItems: MAX_VARIANTS,
+                  query: effQ,
+                  expanded: varExp,
+                  hideOverflowLabel: true,
+                })}
               </button>
+              {#if totalVars > MAX_VARIANTS}
+                <button
+                  type="button"
+                  aria-expanded={varExp}
+                  onclick={() => togVar(sp.name)}
+                  class={POOL_VAR_BTN}
+                >
+                  {varExp ? cm.showFewer : i18n.count(cm.moreItems, totalVars - MAX_VARIANTS)}
+                </button>
+              {/if}
             {/if}
           </li>
         {/each}

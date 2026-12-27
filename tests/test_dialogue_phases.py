@@ -269,6 +269,124 @@ def test_phase1_unbounded_pool_changes_only_and_web_route(tmp_path: Path) -> Non
     anyio.run(_web)
 
 
+def test_unbounded_pool_speaker_filter_and_changes_composition(tmp_path: Path) -> None:
+    v2, v3, cid = fx.V72, fx.V73, "talk_type:FREE"
+    dts = [
+        _dt(1, "第一句", "CHS", v2),
+        _dt(2, "First", "EN", v2),
+        _dt(3, "第二句", "CHS", v2),
+        _dt(4, "Second", "EN", v2),
+        _dt(5, "旧改动句", "CHS", v2, "", True),
+        _dt(6, "新改动句", "CHS", v3),
+        _dt(7, "Third", "EN", v2),
+        _dt(8, "第四句", "CHS", v2),
+        _dt(9, "Fourth", "EN", v2),
+    ]
+    trs = [
+        _tr(1, "10", "CHS", v2, "7.2-7.3"),
+        _tr(2, "10", "EN", v2, "7.2-7.3"),
+        _tr(3, "20", "CHS", v2, "7.2-7.3"),
+        _tr(4, "20", "EN", v2, "7.2-7.3"),
+        _tr(6, "30", "CHS", v3, "7.3"),
+        _tr(7, "30", "EN", v2, "7.2-7.3"),
+        _tr(8, "40", "CHS", v2, "7.2-7.3"),
+        _tr(9, "40", "EN", v2, "7.2-7.3"),
+    ]
+    ks = [(i, f"{cid}/talk:{i}:{100 + i}:0") for i in (1, 2, 3)]
+    convs = [
+        dlg.conv(1, ks[0][1], cid, talk_id=1, talk_type="FREE", seq=0, lines=3),
+        dlg.conv(2, ks[1][1], cid, talk_id=2, talk_type="FREE", seq=1, lines=2),
+        dlg.conv(3, ks[2][1], cid, talk_id=3, talk_type="FREE", seq=2, lines=1),
+    ]
+    dls = [
+        dlg.dline(1, 1, cid, 0, 101, "10", 1, 2, 1),
+        dlg.dline(2, 1, cid, 1, 102, "20", 3, 4, 2),
+        dlg.dline(3, 1, cid, 2, 103, "10", 1, 2, 3),
+        dlg.dline(4, 2, cid, 0, 201, "10", 1, 2, 3),
+        dlg.dline(5, 2, cid, 1, 202, "30", 6, 7, 2),
+        dlg.dline(6, 3, cid, 0, 301, "40", 8, 9, 2, ov_spk=1),
+    ]
+    co = dlg.coll(cid, "talk_type", "FREE", "FREE", sort_order=1, lines=6, convs=3)
+    res = dlg.dlg_result(
+        "7.3",
+        previous_version="7.2",
+        speakers=[
+            dlg.spk(1, "派蒙", "Paimon", lines=1),
+            dlg.spk(2, "旅行者", "Traveler", lines=3),
+            dlg.spk(3, "派蒙", "Paimon_Alt", lines=2),
+        ],
+        collections=[co],
+        conversations=convs,
+        dialogue_lines=dls,
+        collection_speaker_counts=[dlg.csc(cid, 1, 1), dlg.csc(cid, 2, 3), dlg.csc(cid, 3, 2)],
+        changelog_lines=[
+            dlg.cl_line(2, (None, "added")),
+            dlg.cl_line(5, ("modified", None), old_chs=5),
+        ],
+        changelog_collections=[dlg.cl_coll(cid, False, new_en=1, mod_chs=1)],
+        changelog_speakers=[dlg.cl_spk(cid, 2, new_en=1, mod_chs=1)],
+    )
+    out = fx.quick_bundle(tmp_path / "pool_spk", ["7.2", "7.3"], dts, trs, dlg=res)
+    with q.BundleSearcher(out, manifest_sha256=None) as s:
+        gp = s.dialogue.get_pool_page
+        p1 = gp(cid, locale="CHS", speaker_name="  派蒙  ")
+        assert (p1.speaker_name, p1.total_conversations) == ("派蒙", 2)
+        assert [c.conversation_key for c in p1.conversations] == [ks[0][1], ks[1][1]]
+        p1_z = gp(cid, locale="CHS", speaker_name="派蒙", limit=0)
+        assert (p1_z.total_conversations, p1_z.conversations) == (2, [])
+        p_blank = gp(cid, locale="CHS", speaker_name="   ")
+        assert (p_blank.speaker_name, p_blank.total_conversations) == (None, 3)
+        p1_pg = gp(cid, locale="CHS", speaker_name="派蒙", limit=1, offset=1)
+        assert p1_pg.total_conversations == 2
+        assert [c.conversation_key for c in p1_pg.conversations] == [ks[1][1]]
+        p1_en = gp(cid, locale="EN", speaker_name="Paimon")
+        assert (p1_en.speaker_name, p1_en.total_conversations) == ("Paimon", 1)
+        p1_chg = gp(cid, locale="CHS", speaker_name="派蒙", changes_only=True)
+        assert (p1_chg.changes_only, p1_chg.speaker_name, p1_chg.total_conversations) == (
+            True,
+            "派蒙",
+            1,
+        )
+        assert [c.conversation_key for c in p1_chg.conversations] == [ks[1][1]]
+        p1_bi = gp(cid, locale="CHS", secondary_locale="EN", speaker_name="派蒙", changes_only=True)
+        assert p1_bi.total_conversations == 2
+        p_miss = gp(cid, locale="CHS", speaker_name="不存在")
+        assert (p_miss.speaker_name, p_miss.total_conversations, p_miss.conversations) == (
+            "不存在",
+            0,
+            [],
+        )
+
+    async def _web() -> None:
+        async with AsyncTestClient(app=wh.build_test_app(out, tmp_path / "web_pool_spk")) as cl:
+            pm = {"locale": "CHS", "speaker": "派蒙"}
+            pp = (await wh.get_inertia(cl, f"/dialogue/collections/{cid}", params=pm)).json()[
+                "props"
+            ]["pool_page"]
+            assert pp["speaker_name"] == "派蒙" and pp["total_conversations"] == 2
+            pm2 = {"locale": "CHS", "speaker": "派蒙", "changes": "1"}
+            pp2 = (await wh.get_inertia(cl, f"/dialogue/collections/{cid}", params=pm2)).json()[
+                "props"
+            ]["pool_page"]
+            assert pp2["speaker_name"] == "派蒙" and pp2["changes_only"] is True
+            assert pp2["total_conversations"] == 1
+            pw = (
+                await wh.get_inertia(
+                    cl, f"/dialogue/collections/{cid}", params={**pm, "node": "101"}
+                )
+            ).json()["props"]
+            assert pw["pool_window"] is not None and pw["pool_page"] is None
+            pf = (
+                await wh.get_inertia(
+                    cl, f"/dialogue/collections/{cid}", params={**pm, "node": "999999"}
+                )
+            ).json()["props"]
+            assert pf["error"] is not None and pf["pool_page"]["speaker_name"] == "派蒙"
+            assert pf["pool_page"]["total_conversations"] == 2
+
+    anyio.run(_web)
+
+
 def test_phase2_multi_beta_split_baselines_and_directory_filters(tmp_path: Path) -> None:
     ws = fx.build_synthetic_workspace(tmp_path / "mb_ws", rel_dialogue=True, beta_dialogue=True)
     out = tmp_path / "mb_b"

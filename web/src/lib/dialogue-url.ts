@@ -186,15 +186,23 @@ export const shouldResetPoolPageOnViewSwitch = (
 export function resolvePoolEmptyState(
   o: Readonly<{
     visibleConversations: number;
-    poolPage: Pick<G.PoolPageResponse, "total_conversations" | "changes_only"> | null;
+    poolPage: Pick<
+      G.PoolPageResponse,
+      "total_conversations" | "changes_only" | "speaker_name"
+    > | null;
     hasPoolWindow: boolean;
     changes: boolean;
+    speaker?: string | null;
     page: number;
   }>,
-): "non_empty" | "out_of_range" | "no_changes" | "empty" {
+): "non_empty" | "out_of_range" | "no_speaker_changes" | "no_speaker" | "no_changes" | "empty" {
   if (o.visibleConversations > 0) return "non_empty";
   if (!o.hasPoolWindow && (o.poolPage?.total_conversations ?? 0) > 0 && o.page > 1)
     return "out_of_range";
+  const hasSpk = Boolean(o.speaker ?? o.poolPage?.speaker_name);
+  if (hasSpk && o.changes && o.poolPage?.changes_only && o.poolPage.total_conversations === 0)
+    return "no_speaker_changes";
+  if (hasSpk && o.poolPage && o.poolPage.total_conversations === 0) return "no_speaker";
   if (o.changes && o.poolPage?.changes_only && o.poolPage.total_conversations === 0)
     return "no_changes";
   return "empty";

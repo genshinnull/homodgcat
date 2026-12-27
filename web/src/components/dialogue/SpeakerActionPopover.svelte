@@ -31,9 +31,9 @@
   const CLOSE_A = { type: "button", "data-variant": "ghost" } as const;
 
   let p: {
-    isBounded?: boolean;
     selectedSpeakers?: ReadonlySet<string>;
     onToggleSpotlight?: (speakerName: string, target: SpeakerMenuTarget) => void;
+    spotlightHref?: (speakerName: string, target: SpeakerMenuTarget) => string;
   } = $props();
   let pop: AnchoredPopover<SpeakerMenuTarget> | undefined;
   const sm = $derived(i18n.t.dialogue.reader.speakerMenu);
@@ -77,12 +77,22 @@
       </button>
     </div>
     <div class="mt-1 flex flex-col gap-0.5 text-xs">
-      {#if p.isBounded && p.onToggleSpotlight && m.spot !== null}
+      {#if m.spot !== null && p.onToggleSpotlight}
         {const onSpot = () => (close(true), p.onToggleSpotlight?.(m.spot!, t))}
         <button type="button" data-popover-action="" onclick={onSpot} class={ROW}>
           <Funnel class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
           {p.selectedSpeakers?.has(m.spot) ? sm.unspotlightInCollection : sm.spotlightInCollection}
         </button>
+      {:else if m.spot !== null && p.spotlightHref}
+        <AppLink
+          href={p.spotlightHref(m.spot, t)}
+          data-popover-action=""
+          onclick={onNav}
+          class={ROW}
+        >
+          <Funnel class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+          {sm.spotlightInCollection}
+        </AppLink>
       {/if}
       {#each m.links as [name, label, href, extra] (name)}
         {const pa = $derived(extra ? undefined : "")}

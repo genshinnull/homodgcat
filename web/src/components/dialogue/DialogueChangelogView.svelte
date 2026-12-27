@@ -11,7 +11,7 @@
   import * as ds from "@/lib/dialogue-script.ts";
   import * as du from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
-  import * as su from "@/lib/search-url.ts";
+  import type * as su from "@/lib/search-url.ts";
   import { AsyncResource, ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -49,8 +49,6 @@
     speakers: "dialogue_added_speakers",
     redacted_voice: "dialogue_redacted_voice_cues",
   };
-  const CHIP_ARR =
-    "size-2.5 shrink-0 text-muted-foreground opacity-70 group-hover:text-primary group-hover:opacity-100";
   const MORE_C =
     "archival-pill bg-card font-medium text-primary hover:bg-accent hover:text-accent-foreground";
   const HDR_PLAIN =
@@ -323,17 +321,12 @@
     expandedKey = expandedKey === row.key ? null : row.key;
     if (expandedKey === row.key && !bdCache.has(bdKey(row.key))) loadBreakdown(row);
   };
-  function spkUrl(id: string, b: boolean, isNew: boolean, spk: string, add: number, mod: number) {
+  function spkUrl(id: string, isNew: boolean, spk: string, add: number, mod: number) {
     const ok = add > 0 || mod > 0;
-    if (b) return collUrl(id, { changes: !isNew && ok, speaker: ok ? spk : null });
-    if (!ok) return collUrl(id);
-    const changelog = ds.resolvePoolSpeakerChangelogFilter(add, mod);
-    const [collection_id, speaker_name] = [id, spk];
-    const st = su.createDefaultSearchState({ ...chLoc, collection_id, speaker_name, changelog });
-    return su.buildTextSearchUrl(st, { changelogMode: true });
+    return collUrl(id, { changes: !isNew && ok, speaker: ok ? spk : null });
   }
   const chipUrl = (cid: string, e: Entry, c: Chip) =>
-    spkUrl(cid, e.is_bounded, e.is_new_collection, c.name, c.addedCount, c.modifiedCount);
+    spkUrl(cid, e.is_new_collection, c.name, c.addedCount, c.modifiedCount);
   const eCounts = (e: Entry) =>
     [
       e.new_line_count,
@@ -368,14 +361,12 @@
       ? b
         ? clT.openReader
         : clT.openPool
-      : !b
-        ? clT.openSpeakerInTextChangelog
-        : it.is_new_collection
-          ? clT.openSpeakerInCollection
-          : clT.openSpeakerChangesInCollection;
-    const href = spkUrl(it.collection_id, b, Boolean(it.is_new_collection), rk, add, mod);
+      : it.is_new_collection
+        ? clT.openSpeakerInCollection
+        : clT.openSpeakerChangesInCollection;
+    const href = spkUrl(it.collection_id, Boolean(it.is_new_collection), rk, add, mod);
     const voiced = it.new_voiced_line_count ?? 0;
-    const icon = (b ? Ic.BookOpen : ok ? Ic.Search : Ic.Globe) as IC;
+    const icon = (b ? Ic.BookOpen : Ic.Globe) as IC;
     const counts = [add, mod, it.redacted_line_count ?? 0, 0] as const;
     return { title, tLang, ch, href, voiced, counts, icon, label };
   }
@@ -468,11 +459,7 @@
   const onFamChange = (v: string) => nav({ quest_family: (v || null) as du.QuestFamily | null });
   const onTagChange = (v: string) => nav({ quest_tag: v || null });
   const chipTitle = (e: Entry) =>
-    !e.is_bounded
-      ? clT.openSpeakerInTextChangelog
-      : e.is_new_collection
-        ? clT.openSpeakerInCollection
-        : clT.openSpeakerChangesInCollection;
+    e.is_new_collection ? clT.openSpeakerInCollection : clT.openSpeakerChangesInCollection;
   const togExp = (k: string) => (expEntries.has(k) ? expEntries.delete(k) : expEntries.add(k));
   const emptyO = (onAction?: () => void) => ({
     message: cm.emptyFiltered,
@@ -549,12 +536,11 @@
               href={chipUrl(cid, entry, ch)}
               title={chipTitle(entry)}
               data-interactive=""
-              class="ui-chip group"
+              class="ui-chip"
             >
               {ch.name}
               {#if ch.addedCount > 0}<span class={ADD_N}>+{n(ch.addedCount)}</span>{/if}
               {#if ch.modifiedCount > 0}<span class={MOD_N}>~{n(ch.modifiedCount)}</span>{/if}
-              {#if !entry.is_bounded}<Ic.ArrowUpRight class={CHIP_ARR} />{/if}
             </sh.AppLink>
           {/if}
         {/each}

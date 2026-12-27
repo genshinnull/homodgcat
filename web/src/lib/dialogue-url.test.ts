@@ -123,12 +123,20 @@ it("checks change filters, bilingual updates, pool reset, empty states, and term
   same([rst(false, true, null), rst(false, true, 12345)], [true, false]);
   same([rst(false, false, null), rst(true, true, null)], [false, false]);
   const emp =
-    "0,180,1,1,10|out_of_range;0,180,0,0,10|out_of_range;0,0,1,1,1|no_changes;0,0,1,1,10|no_changes;0,0,0,0,1|empty;3,180,1,1,1|non_empty";
+    "0,180,1,1,10,|out_of_range;0,180,0,0,10,|out_of_range;0,180,0,0,10,派蒙|out_of_range;0,180,1,1,5,派蒙|out_of_range;0,0,1,1,1,派蒙|no_speaker_changes;0,0,1,1,5,派蒙|no_speaker_changes;0,0,0,0,1,派蒙|no_speaker;0,0,1,1,1,|no_changes;0,0,1,1,10,|no_changes;0,0,0,0,1,|empty;3,180,1,1,1,派蒙|non_empty";
   for (const row of rows(emp)) {
-    const [nums = "", exp] = row.split("|");
-    const [vis = 0, tot = 0, co = 0, ch = 0, page = 1] = nums.split(",").map(Number);
-    const poolPage = { total_conversations: tot, changes_only: !!co };
-    const st = { visibleConversations: vis, poolPage, hasPoolWindow: false, changes: !!ch, page };
+    const [head = "", exp] = row.split("|");
+    const [vis = "0", tot = "0", co = "0", ch = "0", page = "1", spk = ""] = head.split(",");
+    const speaker = spk || null;
+    const poolPage = { total_conversations: +tot, changes_only: !!+co, speaker_name: speaker };
+    const st = {
+      visibleConversations: +vis,
+      poolPage,
+      hasPoolWindow: false,
+      changes: !!+ch,
+      speaker,
+      page: +page,
+    };
     is(du.resolvePoolEmptyState(st), exp);
   }
   const [zh, en] = await Promise.all([loadMessages("zh-Hans"), loadMessages("en")]);

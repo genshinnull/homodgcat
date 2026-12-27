@@ -987,30 +987,53 @@ ORDER BY qs.seq_idx, qs.cutscene_id, qs.subtitle_key"""
         offset: int = 0,
         secondary_locale: _OptLoc = None,
         changes_only: bool = False,
+        speaker_name: _OptStr = None,
     ) -> m.PoolPageResponse:
         ctx, flag = self._ctx(channel, locale, secondary_locale), f"in_{channel.lower()}"
         self._val_page(limit, offset)
+        speaker = speaker_name.strip() if speaker_name and speaker_name.strip() else None
         with self._db_conn.acquire() as conn:
             cols = "kind, conversation_count, redacted_line_count"
             row = self._req_coll(conn, ctx.ch, collection_id, cols, False, "get_pool_page")
             rl, slim = as_int(row[2]), -1 if limit is None else limit
-            if changes_only:
-                p_loc = f"dcl.change_kind_{ctx.sfx} IS NOT NULL"
-                s_loc = f"dcl.change_kind_{ctx.sec_sfx} IS NOT NULL"
-                pred = f"({p_loc} OR {s_loc})" if ctx.sec_sfx else p_loc
-                subq = f"""SELECT DISTINCT dl.conversation_id FROM dialogue_changelog_lines dcl
+            sids: list[int] | None = None
+            if speaker is not None:
+                s_sql = f"SELECT speaker_id FROM speakers WHERE {flag} = 1 AND name_{ctx.sfx} = ?"
+                sids = [as_int(r[0]) for r in conn.execute(s_sql, (speaker,))]
+            if sids == []:
+                tot, convs = 0, []
+            else:
+                cls, ps = ["collection_id = ?", f"{flag} = 1"], list[object]([collection_id])
+                if changes_only:
+                    p_loc = f"dcl.change_kind_{ctx.sfx} IS NOT NULL"
+                    s_loc = f"dcl.change_kind_{ctx.sec_sfx} IS NOT NULL"
+                    pred = f"({p_loc} OR {s_loc})" if ctx.sec_sfx else p_loc
+                    subq = f"""SELECT DISTINCT dl.conversation_id FROM dialogue_changelog_lines dcl
 JOIN dialogue_lines dl ON dl.line_id = dcl.line_id WHERE dcl.channel = ?
 AND dl.collection_id = ? AND dl.{flag} = 1 AND {pred}"""
-                tot = sq.scalar_int(conn, f"SELECT COUNT(*) FROM ({subq})", (ctx.ch, collection_id))
-                wh = f"conversation_id IN ({subq}) AND {flag} = 1"
-                cp: tuple[object, ...] = (ctx.ch, collection_id, slim, offset)
-            else:
-                tot, wh = as_int(row[1]), f"collection_id = ? AND {flag} = 1"
-                cp = (collection_id, slim, offset)
-            skip = limit == 0 or (changes_only and tot == 0)
-            convs = [] if skip else self._load_convs(conn, wh, cp, ctx, changes_only, True)
+                    cls.append(f"conversation_id IN ({subq})")
+                    ps.extend((ctx.ch, collection_id))
+                if sids:
+                    ph = ", ".join("?" * len(sids))
+                    cls.append(
+                        f"EXISTS (SELECT 1 FROM dialogue_lines dl "
+                        f"WHERE dl.conversation_id = conversations.conversation_id "
+                        f"AND dl.{flag} = 1 AND dl.speaker_id IN ({ph}))"
+                    )
+                    ps.extend(sids)
+                wh = " AND ".join(cls)
+                if changes_only or sids:
+                    tot = sq.scalar_int(conn, f"SELECT COUNT(*) FROM conversations WHERE {wh}", ps)
+                else:
+                    tot = as_int(row[1])
+                skip = limit == 0 or tot == 0
+                convs = (
+                    []
+                    if skip
+                    else self._load_convs(conn, wh, (*ps, slim, offset), ctx, changes_only, True)
+                )
             rcues = _red_cues(conn, [collection_id], ctx.ch).get(collection_id, []) if rl else []
-        v = (tot, limit, offset, changes_only, convs, [], rcues)
+        v = (tot, limit, offset, changes_only, speaker, convs, [], rcues)
         return ctx.cv(m.PoolPageResponse, collection_id, *v)
 
     def get_redacted_talks_page(

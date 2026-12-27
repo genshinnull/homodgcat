@@ -667,11 +667,16 @@ async def _dialogue_collection(request: Request[object, object, State]) -> dict[
             except KeyError:
                 error = f"Dialog node #{st.node} not found in {cid}"
         if pw is None:
-            fn_p = dlg.get_pool_page
-            pp = await _c(rt, fn_p, cid, **ctx, limit=lim, offset=off, changes_only=chg)
+            fn_p, spk = dlg.get_pool_page, st.speaker
+            pp = await _c(
+                rt, fn_p, cid, **ctx, limit=lim, offset=off, changes_only=chg, speaker_name=spk
+            )
             props["pool_page"] = pp
             groups.extend((pp.conversations, pp.redacted_talks))
-    v_key = (cid, msgspec.structs.replace(st, speaker=None, cue=None, conv=None))
+    v_st = msgspec.structs.replace(
+        st, speaker=None if detail.is_bounded else st.speaker, cue=None, conv=None
+    )
+    v_key = (cid, v_st)
     v_ns = "dialogue_collection_voice"
     v_cfg, v_audio = await _resolve_voice(rt, v_ns, v_key, lambda: _stems(*groups))
     props["error"], props["voice_config"], props["voice_audio"] = error, v_cfg, v_audio
