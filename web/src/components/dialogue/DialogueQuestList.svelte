@@ -23,6 +23,8 @@
 </script>
 
 <script lang="ts">
+  import { onDestroy } from "svelte";
+
   import * as dui from "@/components/dialogue/dialogue-ui.svelte";
   import { AppLink } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
@@ -30,9 +32,16 @@
   import * as du from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
+  import { ChunkedListController } from "@/lib/ui.svelte.ts";
+  import { cn } from "@/lib/utils.ts";
 
   type Q = DialogueQuestListItem;
-  const CH_L = "ui-link w-fit text-xs text-muted-foreground";
+  const CH_L = "ui-link ui-hit-expand relative z-10 w-fit text-xs text-muted-foreground";
+  const NEST_PILL = "ui-hit-expand relative z-10 min-h-6";
+  const ROW_C =
+    "ui-list-row group relative py-3.5 has-[[data-row-link]:focus-visible]:outline-2 has-[[data-row-link]:focus-visible]:-outline-offset-2 has-[[data-row-link]:focus-visible]:outline-ring";
+  const TITLE_A =
+    "ui-link text-sm font-semibold outline-none after:absolute after:inset-0 focus-visible:outline-none";
   const FAM_A = { "data-tone": "sec", lang: "en", class: "ui-badge font-mono" } as const;
   let p: {
     quests: readonly Q[];
@@ -49,6 +58,13 @@
     showActivityPill?: boolean;
     showVoiceCues?: boolean;
   } = $props();
+  const listChunk = new ChunkedListController(80, 80);
+  onDestroy(listChunk.dispose);
+  const visibleQuests = $derived(listChunk.slice(p.quests));
+  const syncChunk = listChunk.attach(
+    () => p.quests.length,
+    () => `${p.channel}:${p.locale}:${p.quests[0]?.collection_id ?? ""}:${p.quests.length}`,
+  );
   const lang = $derived(dui.localeToHtmlLang(p.locale));
   const bt = $derived(i18n.t.dialogue.browse);
   const openLbl = $derived(i18n.t.changelog.dialogue.openReader);
@@ -72,24 +88,32 @@
     {#if isUnch(q)}<span class="ui-badge font-normal">{unchLbl}</span>{/if}
     {#if hasCh(q)}
       {const ct = $derived(chLbl || unt(bt.untitledChapter, q.chapter_id!))}
-      <AppLink href={chUrl(q.chapter_id!)} class="archival-pill">
+      <AppLink href={chUrl(q.chapter_id!)} class={cn("archival-pill", NEST_PILL)}>
         <Ic.BookOpen class="size-3 shrink-0" />
         <span lang={chLbl ? lang : undefined}>{ct}</span>
       </AppLink>
     {/if}
-    {#if hasSer(q)}{@render dui.seriesPill(q.series!, p.locale, p.channel)}{/if}
-    {#if hasTag(q)}{@render dui.tagPill(q.quest_tag!, p.locale, p.channel, !!p.showTagCode)}{/if}
+    {#if hasSer(q)}{@render dui.seriesPill(q.series!, p.locale, p.channel, {
+        class: NEST_PILL,
+      })}{/if}
+    {#if hasTag(q)}{@render dui.tagPill(
+        q.quest_tag!,
+        p.locale,
+        p.channel,
+        !!p.showTagCode,
+        NEST_PILL,
+      )}{/if}
     {#if hasAct(q)}
       {const at = $derived(q.activity_title || unt(bt.untitledActivity, q.activity_id!))}
-      <AppLink href={actUrl(q.activity_id!)} class="archival-pill">
+      <AppLink href={actUrl(q.activity_id!)} class={cn("archival-pill", NEST_PILL)}>
         <Ic.Calendar class="size-3 shrink-0" />
         <span lang={q.activity_title ? lang : undefined}>{at}</span>
       </AppLink>
     {/if}
   </div>
 {/snippet}
-<div class="archival-list">
-  {#each p.quests as q, idx (q.collection_id)}
+<div {@attach syncChunk} class="archival-list">
+  {#each visibleQuests as q, idx (q.collection_id)}
     {const cid = $derived(q.collection_id)}
     {const title = $derived(q.title || unt(bt.untitledCollection, cid))}
     {const href = $derived(du.buildDialogueCollectionUrl(cid, scope))}
@@ -97,12 +121,15 @@
     {const cues = $derived(q.redacted_voice_cues ?? [])}
     {const extra = $derived(cues.length - 6)}
     {const subT = $derived(q.subtitle_count ? i18n.count(bt.subtitlesCount, q.subtitle_count) : "")}
-    <div class="ui-list-row py-3.5">
+    <div
+      class={cn(ROW_C, idx >= 16 && "deferred-row")}
+      style:--deferred-h={idx >= 16 ? "96px" : undefined}
+    >
       <div class="ui-stack-xs min-w-0">
         <div class="ui-row">
           {#if p.showIndex}<span class="ui-meta">{idx + 1}.</span>{/if}
           {#if p.showFamily && q.quest_family}<span {...FAM_A}>{q.quest_family}</span>{/if}
-          <AppLink {href} class="ui-link text-sm font-semibold">
+          <AppLink {href} data-row-link="" class={TITLE_A}>
             <span lang={q.title ? lang : undefined}>{title}</span>
           </AppLink>
           <code lang="en" class="ui-meta-xs">{cid}</code>
@@ -115,19 +142,31 @@
         {#if p.showVoiceCues && !(q.line_count ?? 0) && cues.length > 0}
           <div class="ui-row-sm pt-0.5 text-[11px]">
             {#each cues.slice(0, 6) as cue (voiceCueKey(cue))}
-              {@render dui.cueChip(cue, cid, p.locale, p.channel)}
+              {@render dui.cueChip(cue, cid, p.locale, p.channel, { class: NEST_PILL })}
             {/each}
             {#if extra > 0}<span class="ui-meta-xs text-[10px]">+{i18n.num(extra)}</span>{/if}
           </div>
         {/if}
       </div>
-      <div class="ui-row shrink-0 gap-2.5 text-xs text-muted-foreground">
-        <span>{i18n.count(i18n.t.search.filters.speakerLines, q.line_count ?? 0)}</span>
-        {@render dui.redactedBadges(q.redacted_line_count, q.redacted_voiced_line_count)}
-        {#if subT}<span class="ui-badge font-normal">{subT}</span>{/if}
-        <AppLink {href} {...openA(title)} class="archival-action px-2 sm:px-2.5">
+      <div
+        class="ui-row w-full shrink-0 justify-between gap-2.5 text-xs text-muted-foreground sm:w-auto sm:justify-end"
+      >
+        <div class="ui-row-sm">
+          <span>{i18n.count(i18n.t.search.filters.speakerLines, q.line_count ?? 0)}</span>
+          {@render dui.redactedBadges(q.redacted_line_count, q.redacted_voiced_line_count)}
+          {#if subT}<span class="ui-badge font-normal">{subT}</span>{/if}
+        </div>
+        <Ic.ArrowRight
+          aria-hidden="true"
+          class="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary sm:hidden"
+        />
+        <AppLink
+          {href}
+          {...openA(title)}
+          class="archival-action relative z-10 hidden sm:inline-flex"
+        >
           <Ic.BookOpen class="size-3.5 shrink-0" />
-          <span class="hidden sm:inline">{openLbl}</span>
+          <span>{openLbl}</span>
         </AppLink>
       </div>
     </div>

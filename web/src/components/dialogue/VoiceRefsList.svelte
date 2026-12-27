@@ -44,7 +44,7 @@
   import Play from "@lucide/svelte/icons/play";
 
   import { voiceLangToggle } from "@/components/dialogue/dialogue-ui.svelte";
-  import { AnchoredPopover, copyBtn } from "@/components/shared";
+  import { AnchoredPopover, copyBtn, pathWbr } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import { orderVoiceRefs, splitVoicePath } from "@/lib/dialogue-script.ts";
   import { cn } from "@/lib/utils.ts";
@@ -70,7 +70,7 @@
     "border-border-subtle bg-surface-subtle/75",
   ] as const;
   const SEEK_C =
-    "h-1.5 min-w-24 flex-1 cursor-pointer accent-primary disabled:cursor-not-allowed disabled:opacity-50";
+    "h-10 min-w-24 flex-1 cursor-pointer py-3 accent-primary disabled:cursor-not-allowed disabled:opacity-50 sm:h-5 sm:py-1";
   const PLAY_M = {
     loading: [Ic.LoaderCircle, "loadingAudio", ACT_C],
     playing: [Pause, "pauseAudio", ACT_C],
@@ -99,9 +99,9 @@
   const isPop = $derived(Boolean(p.asPopover) || (p.variant ?? "popover") === "popover");
   const StaticIc = $derived(audioOn ? Ic.VolumeOff : Ic.Volume2);
   const stCls = $derived(
-    cn("size-3 shrink-0", audioOn ? "text-muted-foreground/45" : "text-muted-foreground/80"),
+    cn("size-3 shrink-0", audioOn ? "text-muted-foreground/65" : "text-muted-foreground/80"),
   );
-  const sz = $derived(isPop ? ("sm" as const) : ("xs" as const));
+  const sz = $derived(isPop ? ("md" as const) : ("xs" as const));
   const boxC = $derived(isPop ? "rounded-lg px-2 py-1.5" : "rounded-md px-2 py-1");
   const spin = (on: boolean) => cn("size-3", on && "animate-spin");
   const fmtT = (c: VoiceAudioController) =>
@@ -213,21 +213,21 @@
         {const r = $derived(row(lk, pfx, hasA, lang, tap, v, i))}
         <li class={r.liC}>
           <div class="flex min-w-0 items-center justify-between gap-2">
-            <div class="flex min-w-0 flex-1 items-center gap-1.5">
+            <div class={cn("flex min-w-0 flex-1 items-center", isPop ? "gap-2" : "gap-1.5")}>
               {#if hasA}<button {...r.pA}><r.PI class={spin(r.st === "loading")} /></button>
               {:else if !isPop}<StaticIc class={stCls} />{/if}
               {#if hasTrav}<span aria-hidden={r.lbl ? undefined : "true"} class={r.tc}>
                   {r.lbl ?? ""}
                 </span>{/if}
-              <code lang="en" class="min-w-0 flex-1 font-mono text-[11px] break-all select-all">
-                {#if r.parts.dir}<span class="text-muted-foreground">{r.parts.dir}</span>{/if}<span
-                  class="font-medium text-foreground"
-                >
-                  {r.parts.filename}
+              <code lang="en" class="min-w-0 flex-1 font-mono text-[11px] break-words select-all">
+                {#if r.parts.dir}<span class="text-muted-foreground">
+                    {@render pathWbr(r.parts.dir)}
+                  </span>{/if}<span class="font-medium text-foreground">
+                  {@render pathWbr(r.parts.filename)}
                 </span>
               </code>
             </div>
-            <div class="flex shrink-0 items-center gap-1">
+            <div class={cn("flex shrink-0 items-center", isPop ? "gap-2" : "gap-1")}>
               {#if r.ok}<button {...r.dA}><r.DI class={spin(r.dl === "loading")} /></button>{/if}
               {@render copyBtn(r.copyO)}
             </div>
@@ -254,12 +254,14 @@
     bind:this={pop}
     align="end"
     hoverBridge
+    showClose
+    title={vt.popoverTitle}
     fallbackWidth={340}
     fallbackHeight={96}
     ariaLabel={vt.popoverTitle}
     preventHoverClose={(t: VoiceMenuTarget | null) =>
       t !== null && (vp?.isLinePlayingOrLoading(t.lineKey) ?? false)}
-    class="w-max max-w-[min(36rem,calc(100vw-1rem))] p-2"
+    class="w-max max-w-[min(36rem,calc(100dvw-1rem))] p-2"
   >
     {#snippet children(t: VoiceMenuTarget, { pin })}{@render voiceBody(
         t.lineKey,

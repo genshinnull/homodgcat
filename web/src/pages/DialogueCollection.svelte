@@ -73,6 +73,7 @@
   import AppShell from "@/components/AppShell.svelte";
   import BoundedNavPanel from "@/components/dialogue/BoundedNavPanel.svelte";
   import * as dui from "@/components/dialogue/dialogue-ui.svelte";
+  import LineActionPopover from "@/components/dialogue/LineActionPopover.svelte";
   import PlayscriptConversation from "@/components/dialogue/PlayscriptConversation.svelte";
   import RedactedTalksSection from "@/components/dialogue/RedactedTalksSection.svelte";
   import SpeakerActionPopover from "@/components/dialogue/SpeakerActionPopover.svelte";
@@ -81,9 +82,6 @@
     type VoiceMenuController,
   } from "@/components/dialogue/VoiceRefsList.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
-  import KeyHistoryDrawer, {
-    type HistoryTarget,
-  } from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
   import * as sh from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
@@ -120,6 +118,9 @@
     page: number;
   }>;
 
+  const loadKeyHistoryDrawer = () => import("@/components/search/KeyHistoryDrawer.svelte");
+  type KeyHistoryDrawerComp = Awaited<ReturnType<typeof loadKeyHistoryDrawer>>["default"];
+
   const BTN_XS = {
     type: "button" as const,
     "data-size": "xs" as const,
@@ -129,7 +130,10 @@
   const DESC_P = "max-w-3xl text-xs leading-relaxed text-muted-foreground";
   const SUB_BASE =
     "ui-scroll-target ui-stack-sm rounded-xl border bg-surface-subtle/80 p-3.5 transition-colors";
-  const POOL_TAB = "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transition-colors";
+  const POOL_TAB =
+    "inline-flex min-h-9 flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 rounded-md px-2.5 py-1 text-center text-xs transition-colors sm:min-h-7 sm:flex-nowrap sm:px-3";
+  const POP_ROW =
+    "ui-row-btn justify-start px-2 font-medium text-foreground hover:bg-accent hover:text-accent-foreground";
   const { count: cnt, fmt, num } = i18n;
 
   let p: T.DialogueCollectionPageProps = $props();
@@ -164,9 +168,14 @@
   const poolKey = $derived(`${ch}:${cid}:${view}:${q.page}`);
 
   let showTechIds = $state(false);
+  let secondaryLoading = $state(false);
+  let descExpanded = $derived.by(() => (void scopeKey, false));
+  let descClamped = $state(false);
   let diffMode = $state<sh.DiffViewMode>("diff");
   let deskOpen = $derived(secLoc === null);
   let mobOpen = $state(false);
+  let mobileStepKind = $state<"speaker" | "cue" | "change">("speaker");
+  let stickyOffsetPx = $state(0);
   const spStep = $derived.by(
     () => (void scopeKey, new SpotlightStepper<string>(q.speaker ? [q.speaker] : [])),
   );
@@ -182,18 +191,64 @@
   let filterMatch = $derived.by(() => (void scopeKey, false));
   let filterChg = $derived.by(() => (void changesKey, false));
   let hl = $derived.by<Hl>(() => (void scopeKey, null));
-  let historyTarget = $state<HistoryTarget | null>(null);
+  let historyTarget = $state<sh.HistoryTarget | null>(null);
+  let HistoryDrawerComp = $state.raw<KeyHistoryDrawerComp | null>(null);
+  let historyLoading: Promise<void> | null = null;
   let liveAnn = $state("");
   let poolJumpInput = $derived(q.node !== null ? String(q.node) : "");
   let poolJumpErr = $derived.by<string | null>(() => (void `${ch}:${cid}:${q.node}`, null));
   let activeCueKey = $derived.by<string | null>(() => (void poolKey, null));
   let scriptEl = $state<HTMLElement | null>(null);
   let speakerPop = $state<SpeakerActionPopover | null>(null);
+  let linePop = $state<LineActionPopover | null>(null);
   let voicePop = $state<VoiceRefsList | null>(null);
+  let headerToolsPop = $state<sh.AnchoredPopover<"tools"> | undefined>();
+  let stickyToolsPop = $state<sh.AnchoredPopover<"bounded" | "pool"> | undefined>();
   let [scrollOp, spotOp] = [0, 0];
   let lastLandKey: string | null = null;
   let lastVoiceKey: string | null = null;
   let destroyed = false;
+
+  function openHistory(target: sh.HistoryTarget): void {
+    historyTarget = target;
+    if (!HistoryDrawerComp && !historyLoading) {
+      historyLoading = loadKeyHistoryDrawer()
+        .then((m) => {
+          if (!destroyed) HistoryDrawerComp = m.default;
+        })
+        .catch(() => {
+          historyLoading = null;
+        });
+    }
+  }
+  const measureDesc: Attachment<HTMLElement> = (node) => {
+    const check = () => {
+      if (!descExpanded) descClamped = node.scrollHeight > node.clientHeight + 1;
+    };
+    check();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(check) : null;
+    ro?.observe(node);
+    return () => ro?.disconnect();
+  };
+  const observeSticky: Attachment<HTMLElement> = (node) => {
+    const sync = () => {
+      const h = Math.round(node.getBoundingClientRect().height);
+      stickyOffsetPx = h;
+      if (typeof document !== "undefined") {
+        document.documentElement.style.setProperty("--dialogue-sticky-offset", `${h}px`);
+      }
+    };
+    sync();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    ro?.observe(node);
+    return () => {
+      ro?.disconnect();
+      stickyOffsetPx = 0;
+      if (typeof document !== "undefined") {
+        document.documentElement.style.removeProperty("--dialogue-sticky-offset");
+      }
+    };
+  };
 
   const clip = new ClipboardCopy();
   const voicePlayer = new VoiceAudioController({
@@ -413,6 +468,38 @@
       ? ds.buildRedactedMinimapModel(redLinesVis, cueColors, cueStep.selectedSet, cueStep.hovered)
       : ds.buildMinimapModel(visLines, spColors, spStep.selectedSet, spStep.hovered, q.changes),
   );
+  const hasCueSpot = $derived(hasCues && cueStep.active);
+  const hasSpSpot = $derived(spStep.active);
+  const hasActiveBar = $derived(hasCueSpot || hasSpSpot || q.changes);
+  const showMobileMinimap = $derived(
+    minimapLines.length > 0 &&
+      (hasSpSpot || hasCueSpot || (q.changes && minimapModel.changeTicks.length > 0)),
+  );
+  const activeMobStep = $derived<"speaker" | "cue" | "change">(
+    mobileStepKind === "cue" && hasCueSpot
+      ? "cue"
+      : mobileStepKind === "speaker" && hasSpSpot
+        ? "speaker"
+        : mobileStepKind === "change" && q.changes
+          ? "change"
+          : hasSpSpot
+            ? "speaker"
+            : hasCueSpot
+              ? "cue"
+              : "change",
+  );
+  const mobStepState = $derived.by(() => {
+    if (activeMobStep === "cue") {
+      const total = cueMatches.length;
+      return { idx: cueStep.safeIndex(total), total };
+    }
+    if (activeMobStep === "speaker") {
+      const total = visSpMatches.length;
+      return { idx: spStep.safeIndex(total), total };
+    }
+    const total = visChgTargets.length;
+    return { idx: chgStep.safeIndex(total), total };
+  });
   const effHl = $derived.by(() => {
     const [h, okChg] = [hl, hl?.source !== "change" || q.changes];
     return {
@@ -788,6 +875,7 @@
     const st = kind === "speaker" ? spStep : cueStep;
     const tr = resolveSpeakerToggleTransition(st.selected, key, origin);
     st.setSelected([...tr.nextSpeakers]);
+    if (tr.removedSpeaker === null) mobileStepKind = kind;
     if (tr.removedSpeaker !== null) {
       if (!st.active) filterMatch = false;
       const cur = hl?.kind === "line" ? hl.speaker : hl?.kind === "redacted" ? hl.cueKey : null;
@@ -883,6 +971,8 @@
         node ?? "",
         cue ?? "",
       ].join(":");
+    const isSecToggle = over.secondaryLocale !== undefined && over.locale === undefined;
+    if (isSecToggle) secondaryLoading = true;
     router.get(
       poolUrl({
         locale,
@@ -898,7 +988,11 @@
         hash,
       }),
       {},
-      { preserveState: keepPos, preserveScroll },
+      {
+        preserveState: keepPos,
+        preserveScroll,
+        ...(isSecToggle ? { onFinish: () => (secondaryLoading = false) } : {}),
+      },
     );
   }
   function switchChannel(channel: su.Channel): void {
@@ -943,9 +1037,14 @@
     changesMode: q.changes,
     diffDisplayMode: diffMode,
     highlightedLineKey: effHl.lineKey,
-    onOpenHistory: (t: HistoryTarget) => (historyTarget = t),
+    onOpenHistory: (t: sh.HistoryTarget) => openHistory(t),
     onOpenSpeakerMenu: (tr: HTMLElement, tgt: Parameters<SpeakerActionPopover["open"]>[1]) =>
       speakerPop?.open(tr, tgt),
+    onOpenLineMenu: (
+      tr: HTMLElement,
+      tgt: Parameters<LineActionPopover["open"]>[1],
+      kb?: boolean,
+    ) => linePop?.open(tr, tgt, kb),
     voiceMenu,
     ...voiceProps,
     onJumpToNode: (k: string, id: number) =>
@@ -992,14 +1091,19 @@
     );
 </script>
 
-{#snippet filterCheck(checked: boolean, label: string, onChange: (v: boolean) => void)}
-  <label class="inline-flex cursor-pointer items-center gap-1.5 select-none">
+{#snippet filterCheck(
+  checked: boolean,
+  label: string,
+  onChange: (v: boolean) => void,
+  cls?: string,
+)}
+  <label class={cn("inline-flex min-h-6 cursor-pointer items-center gap-1.5 select-none", cls)}>
     <input
       type="checkbox"
       {checked}
       onchange={(e) => onChange(e.currentTarget.checked)}
-      class="size-3.5 rounded border-input accent-primary"
-    />{label}
+      class="size-3.5 shrink-0 rounded border-input accent-primary"
+    /><span>{label}</span>
   </label>
 {/snippet}
 
@@ -1105,11 +1209,157 @@
   </div>
 {/snippet}
 
-{#snippet changesBar(isPool: boolean)}
+{#snippet mobileStickyBar(isPool: boolean)}
+  {const bothActive = $derived(!isPool && q.changes && (hasSpSpot || hasCueSpot))}
+  {const toolsActive = $derived((!isPool && anyFilter) || (q.changes && diffMode === "latest"))}
   <div
-    data-tone="mod"
-    class={cn("ui-banner", isPool && "sticky top-0 z-20 lg:top-[var(--sticky-header-offset)]")}
+    class="flex max-h-12 min-h-10 items-center justify-between gap-1.5 rounded-lg border border-border bg-card px-2 py-1 text-xs shadow-xs lg:hidden"
   >
+    <div class="flex min-w-0 flex-1 [scrollbar-width:none] items-center gap-1 overflow-x-auto">
+      {#if !isPool}
+        {#each [...(hasCueSpot ? cueStep.selected.map((key) => ["cue", key, cueLabels.get(key) ?? key, cueColors.get(key)] as const) : []), ...(hasSpSpot ? spStep.selected.map((key) => ["speaker", key, key, spColors.get(key)] as const) : [])] as const as [kind, key, label, color] (`${kind}:${key}`)}
+          {const isAct = $derived(activeMobStep === kind)}
+          {#if bothActive}
+            <span
+              class={cn(
+                "inline-flex h-7 shrink-0 items-center overflow-hidden rounded-full border text-xs",
+                isAct
+                  ? "border-primary bg-accent font-semibold text-accent-foreground"
+                  : "border-border bg-surface-subtle text-foreground",
+              )}
+            >
+              <button
+                type="button"
+                aria-pressed={isAct}
+                onclick={() => (mobileStepKind = kind)}
+                class={cn(
+                  "inline-flex h-full items-center gap-1 pr-1 pl-2",
+                  kind === "cue" && "font-mono",
+                )}
+              >
+                <span
+                  class="size-2 shrink-0 rounded-full bg-[var(--dot-color)]"
+                  style:--dot-color={color ?? "var(--primary)"}
+                  aria-hidden="true"
+                ></span>
+                <svelte:element
+                  this={kind === "speaker" ? "span" : "code"}
+                  lang={kind === "speaker" ? priLang : "en"}
+                  class="max-w-28 truncate"
+                >
+                  {label}
+                </svelte:element>
+              </button>
+              <button
+                type="button"
+                aria-label={fmt(i18n.t.search.filters.chipRemove, { label })}
+                onclick={() => void toggleSpot(kind, key, "chip")}
+                class="inline-flex h-full items-center px-1.5 text-muted-foreground hover:text-foreground"
+              >
+                <Ic.X class="size-3" />
+              </button>
+            </span>
+          {:else}
+            <button
+              type="button"
+              aria-label={fmt(i18n.t.search.filters.chipRemove, { label })}
+              onclick={() => void toggleSpot(kind, key, "chip")}
+              class={cn(
+                "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-primary/40 bg-accent/55 px-2 text-xs font-medium text-foreground",
+                kind === "cue" && "font-mono",
+              )}
+            >
+              <span
+                class="size-2 shrink-0 rounded-full bg-[var(--dot-color)]"
+                style:--dot-color={color ?? "var(--primary)"}
+                aria-hidden="true"
+              ></span>
+              <svelte:element
+                this={kind === "speaker" ? "span" : "code"}
+                lang={kind === "speaker" ? priLang : "en"}
+                class="max-w-32 truncate"
+              >
+                {label}
+              </svelte:element>
+              <Ic.X class="size-3 shrink-0 text-muted-foreground" />
+            </button>
+          {/if}
+        {/each}
+      {/if}
+      {#if q.changes}
+        {const chgSel = $derived(isPool || activeMobStep === "change")}
+        {const badges = $derived(chgBadges(isPool))}
+        <button
+          type="button"
+          aria-pressed={!isPool ? chgSel : undefined}
+          onclick={() => !isPool && (mobileStepKind = "change")}
+          class={cn(
+            "inline-flex h-7 shrink-0 items-center gap-1 rounded-full border px-2 text-xs font-medium",
+            chgSel
+              ? "border-diff-mod-border bg-diff-mod text-diff-mod-foreground"
+              : "border-border bg-surface-subtle text-foreground",
+          )}
+        >
+          <Ic.FileDiff class="size-3.5 shrink-0" />
+          {#if badges.length > 0}
+            <span class="font-mono text-[11px] tabular-nums">
+              {badges.map((b) => b.text).join(" · ")}
+            </span>
+          {:else}
+            <span class="truncate">{rt.changesBarTitle}</span>
+          {/if}
+        </button>
+      {/if}
+    </div>
+    <div class="flex shrink-0 items-center gap-0.5">
+      {#if !isPool}
+        <button
+          type="button"
+          data-variant="ghost"
+          disabled={!mobStepState.total}
+          onclick={() => stepSpot(activeMobStep, -1)}
+          aria-label={rt.prevMatch}
+          title={rt.prevMatch}
+          class="ui-icon-btn ui-hit-expand"
+        >
+          <Ic.ChevronLeft class="size-3.5" />
+        </button>
+        <span class="ui-meta-xs min-w-9 text-center">
+          {mobStepState.total > 0 ? `${mobStepState.idx + 1}/${mobStepState.total}` : "0/0"}
+        </span>
+        <button
+          type="button"
+          data-variant="ghost"
+          disabled={!mobStepState.total}
+          onclick={() => stepSpot(activeMobStep, 1)}
+          aria-label={rt.nextMatch}
+          title={rt.nextMatch}
+          class="ui-icon-btn ui-hit-expand"
+        >
+          <Ic.ChevronRight class="size-3.5" />
+        </button>
+      {/if}
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded="false"
+        aria-label={cm.moreActions}
+        title={cm.moreActions}
+        onclick={(e) =>
+          stickyToolsPop?.open(e.currentTarget, isPool ? "pool" : "bounded", e.detail === 0)}
+        class={cn(
+          "ui-icon-btn ui-hit-expand",
+          toolsActive && "border-primary/50 bg-accent text-accent-foreground",
+        )}
+      >
+        <Ic.Ellipsis class="size-3.5" />
+      </button>
+    </div>
+  </div>
+{/snippet}
+
+{#snippet changesBar(isPool: boolean)}
+  <div data-tone="mod" class="ui-banner">
     <div class="ui-row">
       <span class="inline-flex items-center gap-1.5 font-semibold text-foreground">
         <Ic.FileDiff class="size-4 text-diff-mod-foreground" />{rt.changesBarTitle}
@@ -1228,7 +1478,7 @@
         onCopyPermalink: () =>
           copyAbs(`sublink:${domId}`, colUrl({ changes: q.changes, hash: domId })),
         onOpenHistory: () =>
-          (historyTarget = {
+          openHistory({
             textKey: sub.text_key,
             textSource: "Subtitle",
             locale: loc,
@@ -1318,19 +1568,49 @@
         </div>
         <h1 lang={d.is_bounded ? priLang : undefined} class="ui-h1">{displayTitle}</h1>
         {#if secLoc && d.is_bounded && d.secondary_title}
-          <p lang={secLang} class="text-sm font-medium text-muted-foreground">
+          <p
+            lang={secLang}
+            class="line-clamp-1 text-xs font-medium text-muted-foreground sm:line-clamp-none sm:text-sm"
+          >
             {d.secondary_title}
           </p>
         {/if}
-        {#if d.is_bounded}
-          {#if col.desc}<p lang={priLang} class={DESC_P}>{col.desc}</p>{/if}
-          {#if secLoc && d.secondary_desc}<p
-              lang={secLang}
-              class={cn(DESC_P, "text-muted-foreground/85")}
-            >
-              {d.secondary_desc}
-            </p>{/if}
-        {:else if poolDesc}<p lang="en" class="ui-meta max-w-3xl">{poolDesc}</p>{/if}
+        {#if d.is_bounded && (col.desc || (secLoc && d.secondary_desc))}
+          {const hasBothDesc = $derived(Boolean(col.desc && secLoc && d.secondary_desc))}
+          {const showDescToggle = $derived(descExpanded || descClamped || hasBothDesc)}
+          <div class="flex max-w-3xl flex-col gap-1">
+            {#if col.desc}
+              <p
+                {@attach measureDesc}
+                lang={priLang}
+                class={cn(DESC_P, !descExpanded && "line-clamp-2")}
+              >
+                {col.desc}
+              </p>
+            {/if}
+            {#if secLoc && d.secondary_desc && (descExpanded || !col.desc)}
+              <p
+                {@attach !col.desc ? measureDesc : undefined}
+                lang={secLang}
+                class={cn(DESC_P, "text-muted-foreground/85", !descExpanded && "line-clamp-2")}
+              >
+                {d.secondary_desc}
+              </p>
+            {/if}
+            {#if showDescToggle}
+              <button
+                type="button"
+                aria-expanded={descExpanded}
+                onclick={() => (descExpanded = !descExpanded)}
+                class="ui-hit-expand w-fit text-xs font-medium text-primary hover:underline"
+              >
+                {descExpanded ? rt.showLess : rt.showMore}
+              </button>
+            {/if}
+          </div>
+        {:else if !d.is_bounded && poolDesc}<p lang="en" class="ui-meta max-w-3xl">
+            {poolDesc}
+          </p>{/if}
         <div class="ui-row text-xs text-muted-foreground">
           <span>
             {cnt(bt.conversationsCount, col.conversation_count ?? 0)} · {cnt(
@@ -1373,15 +1653,21 @@
           (l) => navCol({ locale: l, ...pageReset }),
           p.supported_locales,
         )}
-        {@render sh.secondaryToggle(counterpart, secLoc !== null, () =>
-          navCol({ secondaryLocale: secLoc === null ? counterpart : null, ...pageReset }),
+        {@render sh.secondaryToggle(
+          counterpart,
+          secLoc !== null,
+          () => navCol({ secondaryLocale: secLoc === null ? counterpart : null, ...pageReset }),
+          { loading: secondaryLoading },
         )}
         <button
           type="button"
           aria-pressed={showTechIds}
           data-variant={showTechIds ? "accent" : undefined}
           onclick={() => (showTechIds = !showTechIds)}
-          class={cn("ui-btn", !showTechIds && "text-muted-foreground hover:text-foreground")}
+          class={cn(
+            "ui-btn hidden sm:inline-flex",
+            !showTechIds && "text-muted-foreground hover:text-foreground",
+          )}
         >
           <Ic.Hash class="size-3.5" />{rt.showTechIds}
         </button>
@@ -1395,19 +1681,22 @@
                   ? { changes: true }
                   : { view: "conversations", changes: true, node: null, page: 1 },
               )}
-            class="ui-btn"
+            class="ui-btn max-w-full"
           >
-            <Ic.FileDiff class="size-3.5" />{fmt(rt.viewChangesPill, {
-              summary: chgBadges(true)
-                .map((b) => b.text)
-                .join(" · "),
-            })}
+            <Ic.FileDiff class="size-3.5 shrink-0" />
+            <span class="truncate">
+              {fmt(rt.viewChangesPill, {
+                summary: chgBadges(true)
+                  .map((b) => b.text)
+                  .join(" · "),
+              })}
+            </span>
           </button>
         {/if}
         {#if (col.line_count ?? 0) > 0 || (d.subtitle_count ?? 0) > 0}
           <sh.AppLink
             href={searchHref({ collection_id: cid })}
-            class="ui-btn hover:border-primary/50 hover:bg-surface-subtle"
+            class="ui-btn hidden hover:border-primary/50 hover:bg-surface-subtle sm:inline-flex"
           >
             <Ic.Search class="size-3.5" />{rt.searchInCollection}
           </sh.AppLink>
@@ -1427,6 +1716,19 @@
             </button>
           {/each}
         {/if}
+        <button
+          type="button"
+          data-size="icon"
+          data-variant={showTechIds ? "accent" : undefined}
+          aria-haspopup="dialog"
+          aria-expanded="false"
+          aria-label={cm.moreActions}
+          title={cm.filtersAndTools}
+          onclick={(e) => headerToolsPop?.open(e.currentTarget, "tools", e.detail === 0)}
+          class="ui-btn sm:hidden"
+        >
+          <Ic.Ellipsis class="size-4" />
+        </button>
       </div>
     </div>
     {#if (d.activities?.length ?? 0) > 0 || adjNav}
@@ -1462,16 +1764,19 @@
 {#snippet boundedView()}
   <div class="flex items-start gap-5">
     <div class="ui-stack min-w-0 flex-1">
-      {#if q.changes || spStep.active || (hasCues && cueStep.active) || minimapLines.length > 0}
+      {#if hasActiveBar || showMobileMinimap}
         <div
-          class={cn(
-            "sticky top-0 z-20 flex flex-col gap-1.5 pt-1 lg:top-[var(--sticky-header-offset)]",
-            !q.changes && !spStep.active && !(hasCues && cueStep.active) && "lg:contents",
-          )}
+          {@attach observeSticky}
+          class="sticky top-[var(--sticky-header-offset,0px)] z-20 -mx-4 flex flex-col gap-1.5 border-b border-border-subtle bg-background px-4 py-1.5 sm:-mx-6 sm:px-6 lg:mx-0 lg:border-b-0 lg:bg-transparent lg:px-0 lg:py-0 lg:pt-1"
         >
-          {#if hasCues && cueStep.active}{@render spotlightBar("cue")}{/if}
-          {#if spStep.active}{@render spotlightBar("speaker")}{/if}
-          {#if q.changes}{@render changesBar(false)}{/if}
+          {#if hasActiveBar}
+            {@render mobileStickyBar(false)}
+            <div class="hidden lg:flex lg:flex-col lg:gap-1.5">
+              {#if hasCueSpot}{@render spotlightBar("cue")}{/if}
+              {#if hasSpSpot}{@render spotlightBar("speaker")}{/if}
+              {#if q.changes}{@render changesBar(false)}{/if}
+            </div>
+          {/if}
           <VerticalMinimap
             model={minimapModel}
             visibleLines={minimapLines}
@@ -1479,6 +1784,8 @@
             changesMode={isRedVoice ? false : q.changes}
             targetLineIndex={targetVisIdx}
             stickyMobile={false}
+            showMobile={showMobileMinimap}
+            stickyOffset={stickyOffsetPx}
             onScrubToLine={(it, o) =>
               "line" in it
                 ? void scrollLine(it.convKey, it.nodeId, { highlight: false })
@@ -1486,9 +1793,27 @@
           />
         </div>
         {#if q.changes && flat && !flat.changedLineIndices.length && !flat.changedSubtitles.length}{@render noChangesBanner()}{/if}
+      {:else if minimapLines.length > 0}
+        <VerticalMinimap
+          model={minimapModel}
+          visibleLines={minimapLines}
+          scriptContainer={scriptEl}
+          changesMode={isRedVoice ? false : q.changes}
+          targetLineIndex={targetVisIdx}
+          stickyMobile={false}
+          showMobile={false}
+          stickyOffset={0}
+          onScrubToLine={(it, o) =>
+            "line" in it
+              ? void scrollLine(it.convKey, it.nodeId, { highlight: false })
+              : void scrollRedLine(it, { highlight: false, autoOpen: !(o?.dragging ?? false) })}
+        />
       {/if}
       {#if redLines > 0}
-        <div data-tone="warn" class="ui-banner gap-3">
+        <div
+          data-tone="warn"
+          class="ui-banner flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between"
+        >
           <div class="flex min-w-0 flex-1 items-start gap-2.5">
             <Ic.EyeOff class="mt-0.5 size-4 shrink-0" />
             <p class="min-w-0 flex-1">
@@ -1503,7 +1828,7 @@
             </p>
           </div>
           {#if talks.length > 0}
-            <div class="flex shrink-0 items-center gap-2">
+            <div class="flex shrink-0 items-center justify-between gap-2 sm:justify-end">
               <span class="font-mono text-[11px] tabular-nums opacity-85">
                 {fmt(rdt.openTalksCount, { open: num(openRedCnt), total: num(talks.length) })}
               </span>
@@ -1600,7 +1925,7 @@
   )}
   <div class="ui-stack">
     {#if redLines > 0}
-      <nav aria-label={cm.viewsAria} class="ui-seg w-fit max-w-full flex-wrap">
+      <nav aria-label={cm.viewsAria} class="ui-seg grid w-full grid-cols-2 sm:inline-flex sm:w-fit">
         {#each [["conversations", poolUrl(), rdt.tabConversations, num(col.conversation_count ?? 0), "bg-primary font-semibold text-primary-foreground"], ["redacted", poolUrl( { view: "redacted" } ), rdt.tabRedacted, redCount, "border border-warning-border bg-warning font-semibold text-warning-foreground"]] as const as [id, href, label, count, actCls] (id)}
           <sh.AppLink
             {href}
@@ -1677,34 +2002,51 @@
         </section>
       {/if}
     {:else}
-      {#if q.changes}{@render changesBar(true)}{/if}
+      {#if q.changes}
+        <div
+          {@attach observeSticky}
+          class="sticky top-[var(--sticky-header-offset,0px)] z-20 -mx-4 border-b border-border-subtle bg-background px-4 py-1.5 sm:-mx-6 sm:px-6 lg:mx-0 lg:border-b-0 lg:bg-transparent lg:px-0 lg:py-0"
+        >
+          {@render mobileStickyBar(true)}
+          <div class="hidden lg:block">{@render changesBar(true)}</div>
+        </div>
+      {/if}
       {#if redLines > 0}
-        <div role="status" data-tone="warn" class="ui-banner gap-2.5 px-3.5 py-2.5">
-          <div class="flex min-w-0 flex-1 items-center gap-2">
-            <Ic.EyeOff class="size-4 shrink-0" />
+        <div
+          role="status"
+          data-tone="warn"
+          class="ui-banner flex-col items-stretch gap-2.5 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div class="flex min-w-0 flex-1 items-start gap-2">
+            <Ic.EyeOff class="mt-0.5 size-4 shrink-0" />
             <p class="min-w-0 leading-relaxed">{cnt(rt.redactedBannerPool, redLines)}</p>
           </div>
           <sh.AppLink
             href={poolUrl({ view: "redacted" })}
             data-size="sm"
-            class="ui-btn border-warning-border bg-card/85 px-2.5 text-warning-foreground hover:bg-card"
+            class="ui-btn w-full border-warning-border bg-card/85 px-2.5 text-warning-foreground hover:bg-card sm:w-auto"
           >
             {rdt.viewRedactedCta}<Ic.ArrowRight class="size-3.5" />
           </sh.AppLink>
         </div>
       {/if}
       <div class="archival-card ui-between gap-3 p-3.5">
-        <form onsubmit={submitPoolJump} class="ui-row">
+        <form
+          onsubmit={submitPoolJump}
+          class="flex w-full flex-col gap-1.5 sm:w-auto sm:flex-row sm:items-center sm:gap-2"
+        >
           <label for="pool-node-jump" class="ui-kicker">{rt.poolJumpLabel}</label>
-          <input
-            id="pool-node-jump"
-            type="text"
-            inputmode="numeric"
-            bind:value={poolJumpInput}
-            placeholder={rt.poolJumpPlaceholder}
-            class="ui-input w-44 rounded-md bg-background font-mono placeholder:font-sans md:text-xs"
-          />
-          <button type="submit" data-variant="primary" class="ui-btn text-sm">{cm.jump}</button>
+          <div class="flex min-w-0 items-center gap-2">
+            <input
+              id="pool-node-jump"
+              type="text"
+              inputmode="numeric"
+              bind:value={poolJumpInput}
+              placeholder={rt.poolJumpPlaceholder}
+              class="ui-input min-w-0 flex-1 rounded-md bg-background font-mono placeholder:font-sans sm:w-44 sm:flex-none md:text-xs"
+            />
+            <button type="submit" data-variant="primary" class="ui-btn text-sm">{cm.jump}</button>
+          </div>
         </form>
         {#if p.pool_window}
           <div class="ui-row-sm">
@@ -1809,12 +2151,117 @@
     {@render collectionHeader()}
     {#if d.is_bounded}{@render boundedView()}{:else}{@render poolView()}{/if}
   </div>
-  <KeyHistoryDrawer
-    target={historyTarget}
-    versions={p.versions}
-    shortSha={p.bundle.short_sha}
-    onClose={() => (historyTarget = null)}
-  />
+  {#if HistoryDrawerComp}
+    <HistoryDrawerComp
+      target={historyTarget}
+      versions={p.versions}
+      shortSha={p.bundle.short_sha}
+      onClose={() => (historyTarget = null)}
+    />
+  {/if}
+  <sh.AnchoredPopover
+    bind:this={headerToolsPop}
+    align="end"
+    showClose
+    title={cm.filtersAndTools}
+    ariaLabel={cm.filtersAndTools}
+    class="w-56 max-w-[calc(100dvw-1rem)] p-1.5"
+  >
+    {#snippet children(_t: "tools", { close })}
+      <div class="flex flex-col gap-0.5 text-xs">
+        <button
+          type="button"
+          data-popover-action=""
+          aria-pressed={showTechIds}
+          onclick={() => (showTechIds = !showTechIds)}
+          class={POP_ROW}
+        >
+          <Ic.Hash class="size-3.5 shrink-0 text-muted-foreground" />
+          <span class="flex-1">{rt.showTechIds}</span>
+          {#if showTechIds}<Ic.Check class="size-3.5 shrink-0 text-primary" />{/if}
+        </button>
+        {#if (col.line_count ?? 0) > 0 || (d.subtitle_count ?? 0) > 0}
+          <sh.AppLink
+            href={searchHref({ collection_id: cid })}
+            onclick={() => close(false)}
+            class={POP_ROW}
+          >
+            <Ic.Search class="size-3.5 shrink-0 text-muted-foreground" />
+            <span>{rt.searchInCollection}</span>
+          </sh.AppLink>
+        {/if}
+      </div>
+    {/snippet}
+  </sh.AnchoredPopover>
+  <sh.AnchoredPopover
+    bind:this={stickyToolsPop}
+    align="end"
+    showClose
+    title={cm.filtersAndTools}
+    ariaLabel={cm.filtersAndTools}
+    class="w-72 max-w-[calc(100dvw-1rem)] p-3"
+  >
+    {#snippet children(mode: "bounded" | "pool", { close })}
+      {const isPool = $derived(mode === "pool")}
+      <div class="flex flex-col gap-2.5 text-xs">
+        {#if !isPool && (hasSpSpot || (hasCueSpot && isRedVoice))}
+          {@render filterCheck(
+            filterMatch,
+            rt.filterMatchingConvs,
+            (v) => (filterMatch = v),
+            "min-h-9 w-full",
+          )}
+        {/if}
+        {#if !isPool && hasSpSpot && spStep.selected.length === 1}
+          <sh.AppLink
+            href={searchHref({ secondary_locale: secLoc, speaker_name: spStep.selected[0]! })}
+            onclick={() => close(false)}
+            class={POP_ROW}
+          >
+            <Ic.Search class="size-3.5 shrink-0 text-muted-foreground" />
+            <span>{i18n.t.search.searchInAllText}</span>
+          </sh.AppLink>
+        {/if}
+        {#if q.changes}
+          {const hasAbove = $derived(!isPool && (hasSpSpot || (hasCueSpot && isRedVoice)))}
+          <div class={cn("flex flex-col gap-2", hasAbove && "border-t border-border-subtle pt-2")}>
+            <div class="ui-row-sm">
+              <span class="inline-flex items-center gap-1 font-semibold text-foreground">
+                <Ic.FileDiff class="size-3.5 text-diff-mod-foreground" />{rt.changesBarTitle}
+              </span>
+              {#each chgBadges(isPool) as b, i (i)}
+                <span class="ui-badge py-0.5" data-tone={b.tone}>{b.text}</span>
+              {/each}
+              {#if isPool && p.pool_page?.changes_only}
+                <span class="ui-meta-xs">
+                  {cnt(rt.poolChangedConvsCount, p.pool_page.total_conversations)}
+                </span>
+              {/if}
+            </div>
+            {#if !isPool}
+              {@render filterCheck(
+                filterChg,
+                rt.changesFilterConvs,
+                (v) => (filterChg = v),
+                "min-h-9 w-full",
+              )}
+            {/if}
+            {@render sh.diffToggle(diffMode, (next) => (diffMode = next), { class: "w-full" })}
+            <button
+              type="button"
+              onclick={() => (
+                close(false),
+                navCol(isPool ? { changes: false, page: 1 } : { changes: false })
+              )}
+              class="ui-btn w-full"
+            >
+              <Ic.X class="size-3.5" />{rt.exitChangesMode}
+            </button>
+          </div>
+        {/if}
+      </div>
+    {/snippet}
+  </sh.AnchoredPopover>
   <SpeakerActionPopover
     bind:this={speakerPop}
     isBounded={d.is_bounded}
@@ -1829,6 +2276,7 @@
           : null,
       )}
   />
+  <LineActionPopover bind:this={linePop} copiedId={clip.copiedId} />
   <VoiceRefsList
     asPopover
     bind:this={voicePop}

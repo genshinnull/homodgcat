@@ -8,17 +8,16 @@
 
   type PE = PointerEvent & { currentTarget: HTMLElement };
   const P = "pointer-events-none absolute";
-  const LENS = `${P} border border-foreground/70 bg-background/35`;
   const ASIDE_C =
     "fixed top-[calc(var(--sticky-header-offset)+1rem)] right-2.5 bottom-20 z-20 hidden select-none lg:flex lg:items-stretch";
   const TIP_C =
     "pointer-events-none absolute top-[var(--p)] right-full mr-2.5 max-w-60 -translate-y-1/2 truncate rounded-md border border-border bg-popover px-2.5 py-1 text-xs font-medium text-popover-foreground shadow-md";
-  const MOB_B = "select-none border-border bg-background/95 py-1.5 backdrop-blur-xs lg:hidden";
-  const MOB_N = "rounded-xl border px-2.5 shadow-xs";
+  const MOB_B = "select-none border-border bg-background lg:hidden";
+  const MOB_N = "rounded-xl border px-1.5 py-0.5 shadow-xs";
   const MOB_S =
-    "sticky top-0 z-20 -mx-4 border-b px-4 sm:-mx-6 sm:px-6 lg:top-[var(--sticky-header-offset)]";
+    "sticky top-[var(--sticky-header-offset,0px)] z-20 -mx-4 border-b px-4 py-1 sm:-mx-6 sm:px-6";
   const TRK =
-    "relative flex cursor-pointer overflow-hidden rounded-full border border-border p-0.5 focus-visible:outline-offset-2";
+    "relative flex cursor-pointer touch-none overflow-hidden rounded-full border border-border p-0.5 focus-visible:outline-offset-2";
   const SL_A = { role: "slider", tabindex: 0, "aria-valuemin": 1 } as const;
   const KEYS: Record<string, number> = { ArrowDown: 1, PageDown: 1, ArrowUp: -1, PageUp: -1 };
   const HKEYS: Record<string, number> = { ...KEYS, ArrowRight: 1, ArrowLeft: -1 };
@@ -34,23 +33,32 @@
       app: `${P} mm-appendix right-0 bottom-0 top-[var(--s)] left-0`,
       sep: `${P} inset-x-0 top-[var(--p)] border-t-2 border-dashed border-foreground/75`,
       tgt: `${P} inset-x-0 top-[var(--p)] h-1 -translate-y-1/2 bg-primary shadow-xs`,
-      lens: `${LENS} inset-x-0 top-[var(--s)] h-[var(--z)] rounded-sm shadow-xs`,
+      lensFill: `${P} mm-lens-v inset-0 origin-top border-x border-foreground/70 bg-background/35 shadow-xs will-change-transform`,
+      lensCap: `${P} mm-cap-v inset-0 will-change-transform`,
     },
     h: {
-      trk: `${TRK} flex-col gap-0.5 bg-card`,
+      trk: `${TRK} min-h-7 flex-col justify-center gap-0.5 bg-card px-1 py-1.5`,
       ch: "relative h-1.5 w-full",
-      bar: "relative h-2.5 w-full overflow-hidden rounded-full",
+      bar: "relative h-3 w-full overflow-hidden rounded-full",
       tick: "absolute rounded-xs inset-y-0 left-[var(--p)] min-w-[4px] -translate-x-1/2",
       span: "absolute inset-y-0 left-[var(--s)] w-[var(--z)]",
       div: `${P} inset-y-0 left-[var(--p)] w-px bg-background/80`,
       app: `${P} mm-appendix right-0 bottom-0 top-0 left-[var(--s)]`,
       sep: `${P} inset-y-0 left-[var(--p)] border-l-2 border-dashed border-foreground/75`,
       tgt: `${P} inset-y-0 left-[var(--p)] w-1 -translate-x-1/2 bg-primary shadow-xs`,
-      lens: `${LENS} inset-y-0 left-[var(--s)] w-[var(--z)] rounded-xs`,
+      lensFill: `${P} mm-lens-h inset-0 origin-left border-y border-foreground/70 bg-background/35 will-change-transform`,
+      lensCap: `${P} mm-cap-h inset-0 will-change-transform`,
     },
   } as const;
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
   const pct = (n: number) => `${n * 100}%`;
+  const readCssPx = (cs: CSSStyleDeclaration, prop: string): number => {
+    const raw = cs.getPropertyValue(prop).trim();
+    const n = parseFloat(raw);
+    if (Number.isNaN(n)) return 0;
+    if (raw.endsWith("rem")) return n * (parseFloat(cs.fontSize) || 16);
+    return raw.endsWith("px") ? n : 0;
+  };
   let p: {
     model: MinimapModel;
     visibleLines: readonly MinimapLineEntry[];
@@ -58,6 +66,8 @@
     changesMode: boolean;
     targetLineIndex: number | null;
     stickyMobile?: boolean;
+    showMobile?: boolean;
+    stickyOffset?: number;
     onScrubToLine: (line: MinimapLineEntry, options?: { readonly dragging: boolean }) => void;
   } = $props();
   let lensTop = $state(0);
@@ -89,14 +99,11 @@
   function syncLens() {
     rafId = null;
     if (typeof window === "undefined" || !p.scriptContainer) return;
-    let off = 0;
-    if (window.innerWidth >= 1024) {
-      const cs = getComputedStyle(document.documentElement);
-      const raw = cs.getPropertyValue("--sticky-header-offset").trim();
-      const n = parseFloat(raw);
-      const u = raw.endsWith("rem") ? parseFloat(cs.fontSize) || 16 : raw.endsWith("px") ? 1 : 0;
-      off = !Number.isNaN(n) && u ? n * u : 53;
-    }
+    const cs = getComputedStyle(document.documentElement);
+    const hdrOff = readCssPx(cs, "--sticky-header-offset");
+    const dlgOff =
+      p.stickyOffset !== undefined ? p.stickyOffset : readCssPx(cs, "--dialogue-sticky-offset");
+    const off = hdrOff + dlgOff;
     const r = p.scriptContainer.getBoundingClientRect();
     const h = Math.max(1, r.height);
     lensH = clamp(Math.max(80, window.innerHeight - off) / h, 0.04, 1);
@@ -106,6 +113,7 @@
     typeof window !== "undefined" && rafId === null && (rafId = requestAnimationFrame(syncLens));
   const bindLens: Attachment = () => {
     void nLines;
+    void p.stickyOffset;
     scheduleLens();
     const obs = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleLens) : null;
     if (p.scriptContainer) obs?.observe(p.scriptContainer);
@@ -187,7 +195,22 @@
         {#if unatt > 0}<span style:--p={pct(unatt)} class={c.sep}></span>{/if}
       {/if}
       {#if targetFrac !== null}<span style:--p={pct(targetFrac)} class={c.tgt}></span>{/if}
-      <div style:--s={pct(lensTop)} style:--z={pct(lensH)} class={c.lens}></div>
+      {const lensEnd = $derived(Math.min(1, lensTop + lensH))}
+      <div style:--lens-pos={pct(lensTop)} style:--lens-scale={lensH} class={c.lensFill}></div>
+      <div style:--lens-pos={pct(lensTop)} class={c.lensCap}>
+        <span
+          class={v
+            ? "absolute inset-x-0 top-0 h-px bg-foreground/75"
+            : "absolute inset-y-0 left-0 w-px bg-foreground/75"}
+        ></span>
+      </div>
+      <div style:--lens-pos={pct(lensEnd)} class={c.lensCap}>
+        <span
+          class={v
+            ? "absolute inset-x-0 -top-px h-px bg-foreground/75"
+            : "absolute inset-y-0 -left-px w-px bg-foreground/75"}
+        ></span>
+      </div>
     </div>
   </div>
 {/snippet}
@@ -200,10 +223,24 @@
     {/if}
     {@render track("v")}
   </aside>
-  <div aria-label={rt.minimapAriaLabel} class={mobCls}>{@render track("h")}</div>
+  {#if p.showMobile !== false}
+    <div aria-label={rt.minimapAriaLabel} class={mobCls}>{@render track("h")}</div>
+  {/if}
 {/if}
 
 <style>
+  .mm-lens-v {
+    transform: translate3d(0, var(--lens-pos), 0) scaleY(var(--lens-scale));
+  }
+  .mm-lens-h {
+    transform: translate3d(var(--lens-pos), 0, 0) scaleX(var(--lens-scale));
+  }
+  .mm-cap-v {
+    transform: translate3d(0, var(--lens-pos), 0);
+  }
+  .mm-cap-h {
+    transform: translate3d(var(--lens-pos), 0, 0);
+  }
   .mm-appendix {
     background-color: color-mix(in oklch, var(--muted) 32%, transparent);
     background-image: repeating-linear-gradient(

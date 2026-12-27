@@ -3,6 +3,7 @@
   import Archive from "@lucide/svelte/icons/archive";
   import Compass from "@lucide/svelte/icons/compass";
   import Gamepad2 from "@lucide/svelte/icons/gamepad-2";
+  import { onDestroy, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
@@ -17,6 +18,7 @@
   import { i18n } from "@/lib/i18n.svelte.ts";
   import { replaceInertiaUrlState } from "@/lib/inertia-history.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
+  import { ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   type CardBadge = { label: string; outline?: boolean; mono?: boolean; lang?: string };
@@ -52,6 +54,11 @@
   const HDR_ROW =
     "flex min-h-8.5 flex-wrap items-center justify-between gap-2.5 sm:flex-nowrap sm:gap-3";
   const CARD_A = "outline-none after:absolute after:inset-0 focus-visible:outline-none";
+  const SRV_ROW =
+    "ui-list-row group relative has-[[data-row-link]:focus-visible]:outline-2 has-[[data-row-link]:focus-visible]:-outline-offset-2 has-[[data-row-link]:focus-visible]:outline-ring";
+  const SRV_TITLE =
+    "ui-link text-sm font-semibold outline-none after:absolute after:inset-0 focus-visible:outline-none";
+  const NEST_PILL = "ui-hit-expand relative z-10 min-h-6";
   const FAM_A = {
     "data-tone": "sec",
     "data-size": "md",
@@ -91,6 +98,16 @@
   let selFam = $derived.by<du.QuestFamily | null>(() => (void scopeKey, s.quest_family));
   let selArc = $derived<string | null>(s.arc);
   let selStyle = $derived<string | null>(s.chapter_style);
+  const debouncedQ = new DebouncedValue(
+    untrack(() => s.q),
+    135,
+  );
+  const cardsChunk = new ChunkedListController(80, 80);
+  $effect(() => {
+    void scopeKey;
+    debouncedQ.flush(s.q);
+  });
+  onDestroy(() => (clearTimer(), debouncedQ.dispose(), cardsChunk.dispose()));
   let timer: ReturnType<typeof setTimeout> | null = null;
   const clearTimer = () => {
     if (timer !== null) clearTimeout(timer);
@@ -103,7 +120,7 @@
       p.chapters.filter((c) => c.quest_family === "AQ" && c.image_title).map((c) => c.image_title!),
     ),
   ]);
-  const prepQ = $derived(df.prepareFilterQuery(localQ));
+  const prepQ = $derived(df.prepareFilterQuery(debouncedQ.value));
   const baseItems = $derived.by(() => {
     if (tab === "chapters")
       return p.chapters.filter(
@@ -253,6 +270,12 @@
       : [];
   });
 
+  const visibleCards = $derived(cardsChunk.slice(activeCards));
+  const syncCardsChunk = cardsChunk.attach(
+    () => activeCards.length,
+    () =>
+      `${scopeKey}:${debouncedQ.value}:${selFam ?? ""}:${selArc ?? ""}:${selStyle ?? ""}:${selSub ?? ""}:${effChg}`,
+  );
   const hasFilters = $derived(
     effChg !== "all" ||
       (isServer
@@ -426,6 +449,7 @@
       });
     }
     localQ = "";
+    debouncedQ.flush("");
     selFam = selArc = selStyle = selSub = null;
     selChg = "all";
     syncUrl(false, "all");
@@ -533,7 +557,7 @@
       <div class="ui-row-sm pt-0.5">
         {#each card.seriesIds ?? [] as sid (sid)}{@render dui.seriesPill(sid, s.locale, s.channel, {
             compact: true,
-            class: "relative z-10",
+            class: NEST_PILL,
           })}{/each}
       </div>
     {/if}
@@ -606,8 +630,8 @@
         {:else}
           <sh.SearchInput
             bind:value={localQ}
-            oninput={() => syncUrl(true)}
-            onclear={() => syncUrl()}
+            oninput={() => (debouncedQ.set(localQ), syncUrl(true))}
+            onclear={() => (debouncedQ.flush(""), syncUrl())}
             placeholder={clientPh}
             ariaLabel={clientPh}
             surface="background"
@@ -657,13 +681,13 @@
     {#each serverRows as row (row.collection_id)}
       {const title = $derived(row.title || fmt(bt.untitledCollection, { id: row.collection_id }))}
       {const href = $derived(colHref(row.collection_id))}
-      <div class="ui-list-row">
+      <div class={SRV_ROW}>
         <div class="ui-stack-xs min-w-0">
           <div class="ui-row-sm">
             {#if "quest_family" in row && row.quest_family}<span {...FAM_A}>
                 {row.quest_family}
               </span>{/if}
-            <sh.AppLink {href} class="ui-link text-sm font-semibold">
+            <sh.AppLink {href} data-row-link="" class={SRV_TITLE}>
               <span lang={row.title ? dataLang : undefined}>{title}</span>
             </sh.AppLink>
             <code lang="en" class="ui-meta-xs">{row.collection_id}</code>
@@ -674,7 +698,7 @@
               {#if row.chapter_id != null}
                 <sh.AppLink
                   href={du.buildDialogueChapterUrl(row.chapter_id, s.locale, s.channel)}
-                  class="ui-link text-muted-foreground"
+                  class="ui-link ui-hit-expand relative z-10 text-muted-foreground"
                 >
                   <span lang={dataLang}>
                     {dui.buildChapterLabel(row.chapter_num, row.chapter_title)}
@@ -685,30 +709,45 @@
                   row.series,
                   s.locale,
                   s.channel,
+                  { class: NEST_PILL },
                 )}{/if}
-              {#if row.quest_tag}{@render dui.tagPill(row.quest_tag, s.locale, s.channel)}{/if}
+              {#if row.quest_tag}{@render dui.tagPill(
+                  row.quest_tag,
+                  s.locale,
+                  s.channel,
+                  true,
+                  NEST_PILL,
+                )}{/if}
             </div>
           {/if}
         </div>
-        <div class="ui-row shrink-0 gap-2.5 text-xs text-muted-foreground">
-          <span>
-            {!isQuest && "conversation_count" in row
-              ? `${cnt(bt.conversationsCount, row.conversation_count ?? 0)} · `
-              : ""}{cnt(i18n.t.search.filters.speakerLines, row.line_count ?? 0)}
-          </span>
-          {@render dui.redactedBadges(row.redacted_line_count)}
-          {#if isQuest && "subtitle_count" in row && (row.subtitle_count ?? 0) > 0}
-            <span class="ui-badge font-normal">
-              {cnt(bt.subtitlesCount, row.subtitle_count ?? 0)}
+        <div
+          class="ui-row w-full shrink-0 justify-between gap-2.5 text-xs text-muted-foreground sm:w-auto sm:justify-end"
+        >
+          <div class="ui-row-sm">
+            <span>
+              {!isQuest && "conversation_count" in row
+                ? `${cnt(bt.conversationsCount, row.conversation_count ?? 0)} · `
+                : ""}{cnt(i18n.t.search.filters.speakerLines, row.line_count ?? 0)}
             </span>
-          {/if}
+            {@render dui.redactedBadges(row.redacted_line_count)}
+            {#if isQuest && "subtitle_count" in row && (row.subtitle_count ?? 0) > 0}
+              <span class="ui-badge font-normal">
+                {cnt(bt.subtitlesCount, row.subtitle_count ?? 0)}
+              </span>
+            {/if}
+          </div>
+          <Ic.ArrowRight
+            aria-hidden="true"
+            class="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary sm:hidden"
+          />
           <sh.AppLink
             {href}
             title={`${openLbl} — ${title}`}
             aria-label={`${openLbl}: ${title}`}
-            class="archival-action px-2 sm:px-2.5"
+            class="archival-action relative z-10 hidden sm:inline-flex"
           >
-            <Ic.BookOpen class="size-3.5 shrink-0" /><span class="hidden sm:inline">{openLbl}</span>
+            <Ic.BookOpen class="size-3.5 shrink-0" /><span>{openLbl}</span>
           </sh.AppLink>
         </div>
       </div>
@@ -737,16 +776,7 @@
     <div class="flex flex-col gap-3">
       <div class={HDR_ROW}>
         <h1 class="ui-h1 shrink-0">{cm.dialogueBrowser}</h1>
-        <div class="flex w-full items-center gap-2 sm:w-auto sm:justify-end">
-          <DialogueQuickJump
-            channel={s.channel}
-            locale={s.locale}
-            shortSha={p.bundle.short_sha}
-            compact
-            enableSlashShortcut
-            questTags={p.quest_tags.map((it) => it.tag)}
-            class="min-w-0 flex-1 sm:w-72 sm:flex-none md:w-80 lg:w-96"
-          />
+        <div class="shrink-0 sm:order-3">
           {@render sh.localeSwitcher(
             s.locale,
             (next: Locale) =>
@@ -754,8 +784,17 @@
             p.supported_locales,
           )}
         </div>
+        <DialogueQuickJump
+          channel={s.channel}
+          locale={s.locale}
+          shortSha={p.bundle.short_sha}
+          compact
+          enableSlashShortcut
+          questTags={p.quest_tags.map((it) => it.tag)}
+          class="w-full sm:order-2 sm:ms-auto sm:w-72 md:w-80 lg:w-96"
+        />
       </div>
-      <nav aria-label={cm.viewsAria} class="ui-tab-bar">
+      <nav {@attach sh.tabBarScroll} aria-label={cm.viewsAria} class="ui-tab-bar relative">
         {#each tabItems as [id, Icon, label, count] (id)}
           <sh.AppLink
             href={du.buildDialogueIndexUrl({ channel: s.channel, tab: id, locale: s.locale })}
@@ -781,10 +820,15 @@
       {:else if isServer}
         {@render serverList()}
       {:else}
-        <div class={cn("grid gap-3 sm:grid-cols-2", tab !== "pools" && "lg:grid-cols-3")}>
-          {#each activeCards as card (card.key)}
+        <div
+          {@attach syncCardsChunk}
+          class={cn("grid gap-3 sm:grid-cols-2", tab !== "pools" && "lg:grid-cols-3")}
+        >
+          {#each visibleCards as card, idx (card.key)}
             {#if tab === "chapters"}
-              <div class="ui-stretched-card">{@render cardInner(card, true)}</div>
+              <div class={cn("ui-stretched-card", idx >= 16 && "deferred-card")}>
+                {@render cardInner(card, true)}
+              </div>
             {:else}
               <sh.AppLink
                 href={card.href}
@@ -792,6 +836,7 @@
                 class={cn(
                   "ui-link-card group focus-visible:outline-offset-2",
                   card.tight ? "gap-2.5" : "gap-3",
+                  idx >= 16 && "deferred-card",
                 )}
               >
                 {@render cardInner(card, false)}

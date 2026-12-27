@@ -27,7 +27,7 @@
   const BASE = "ui-row-btn justify-start px-2 hover:bg-accent hover:text-accent-foreground";
   const ROW = `${BASE} font-medium text-foreground`;
   const EXTRA = `${BASE} min-w-0 gap-1.5 py-1 text-[11px] text-muted-foreground`;
-  const CLOSE_A = { type: "button", "data-size": "xs", "data-variant": "ghost" } as const;
+  const CLOSE_A = { type: "button", "data-variant": "ghost" } as const;
 
   let p: {
     isBounded?: boolean;
@@ -57,7 +57,7 @@
   }
 </script>
 
-<AnchoredPopover bind:this={pop} ariaLabel={aria} class="w-64 max-w-[calc(100vw-1rem)] p-1.5">
+<AnchoredPopover bind:this={pop} ariaLabel={aria} class="w-64 max-w-[calc(100dvw-1rem)] p-1.5">
   {#snippet children(t: SpeakerMenuTarget, { close })}
     {const m = $derived(menuInfo(t))}
     {const cl = $derived(i18n.t.common.close)}
@@ -71,7 +71,13 @@
           <span lang={m.lang} class="truncate text-[11px] text-muted-foreground">{sub}</span>
         {/each}
       </div>
-      <button {...CLOSE_A} onclick={onX} aria-label={cl} title={cl} class="ui-icon-btn rounded-sm">
+      <button
+        {...CLOSE_A}
+        onclick={onX}
+        aria-label={cl}
+        title={cl}
+        class="ui-icon-btn size-9 rounded-sm sm:size-6"
+      >
         <Ic.X class="size-3.5" />
       </button>
     </div>

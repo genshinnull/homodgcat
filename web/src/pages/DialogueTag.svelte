@@ -1,6 +1,7 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
   import Tag from "@lucide/svelte/icons/tag";
+  import { onDestroy } from "svelte";
 
   import AppShell from "@/components/AppShell.svelte";
   import DialogueQuestList from "@/components/dialogue/DialogueQuestList.svelte";
@@ -16,6 +17,7 @@
   import * as dlgUrl from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
+  import { DebouncedValue } from "@/lib/ui.svelte.ts";
 
   const FAMILIES: readonly dlgUrl.QuestFamily[] = ["AQ", "LQ", "EQ", "WQ", "IQ"];
 
@@ -24,11 +26,17 @@
   const resetKey = $derived(`${tag}:${p.locale}:${p.channel}`);
   let query = $derived.by(() => (void resetKey, ""));
   let family = $derived.by<dlgUrl.QuestFamily | null>(() => (void resetKey, null));
+  const debouncedQ = new DebouncedValue("", 135);
+  $effect(() => {
+    void resetKey;
+    debouncedQ.flush("");
+  });
+  onDestroy(debouncedQ.dispose);
   const bt = $derived(i18n.t.dialogue.browse);
   const tagLabel = $derived(dlgUrl.getQuestTagLabel(tag, i18n.t));
   const quests = $derived(p.tag_data.quests ?? []);
   const families = $derived(FAMILIES.filter((f) => quests.some((q) => q.quest_family === f)));
-  const prepared = $derived(prepareFilterQuery(query));
+  const prepared = $derived(prepareFilterQuery(debouncedQ.value));
   const filtered = $derived(
     quests.filter(
       (q) => (!family || q.quest_family === family) && matchesTagQuestQuery(q, prepared),
@@ -89,6 +97,8 @@
         <search class="ui-panel">
           <SearchInput
             bind:value={query}
+            oninput={() => debouncedQ.set(query)}
+            onclear={() => debouncedQ.flush("")}
             placeholder={bt.filterQuestsPlaceholder}
             ariaLabel={bt.filterQuestsPlaceholder}
             surface="background"
@@ -120,7 +130,9 @@
         message: i18n.t.common.emptyFiltered,
         actionLabel: quests.length && filteredActive ? i18n.t.common.clearFilters : undefined,
         onAction:
-          quests.length && filteredActive ? () => ((query = ""), (family = null)) : undefined,
+          quests.length && filteredActive
+            ? () => ((query = ""), debouncedQ.flush(""), (family = null))
+            : undefined,
       })}
     {:else}
       <DialogueQuestList

@@ -12,7 +12,7 @@
   import * as du from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import * as su from "@/lib/search-url.ts";
-  import { AsyncResource } from "@/lib/ui.svelte.ts";
+  import { AsyncResource, ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   type IC = dui.IconComp;
@@ -43,6 +43,12 @@
     ) as du.CollectionKind[];
   const FAMILIES: readonly du.QuestFamily[] = ["AQ", "LQ", "EQ", "WQ", "IQ"];
   const MAX_CHIPS = 8;
+  const MAX_VARIANTS = 6;
+  const VIEW_PROP: Record<du.DialogueChangelogSubView, string> = {
+    collections: "dialogue_changelog",
+    speakers: "dialogue_added_speakers",
+    redacted_voice: "dialogue_redacted_voice_cues",
+  };
   const CHIP_ARR =
     "size-2.5 shrink-0 text-muted-foreground opacity-70 group-hover:text-primary group-hover:opacity-100";
   const MORE_C =
@@ -65,9 +71,10 @@
     shortSha: string;
     supportedLocales: readonly su.Locale[];
     state: T.DialogueChangelogQueryState;
-    changelog: T.DialogueChangelogResponse;
-    addedSpeakers: readonly T.ChangelogSpeakerBreakdown[];
-    redactedVoiceCues?: readonly T.ChangelogRedactedVoiceCue[];
+    tabCounts?: T.DialogueChangelogTabCounts | null;
+    changelog?: T.DialogueChangelogResponse | null;
+    addedSpeakers?: readonly T.ChangelogSpeakerBreakdown[] | null;
+    redactedVoiceCues?: readonly T.ChangelogRedactedVoiceCue[] | null;
     hasRedactedVoiceCues?: boolean;
     questTags?: readonly T.QuestTagSummary[];
   } = $props();
@@ -75,25 +82,92 @@
   const cm = $derived(i18n.t.common);
   const dl = $derived(i18n.t.dialogue);
   const clT = $derived(i18n.t.changelog.dialogue);
-  const cues = $derived(p.redactedVoiceCues ?? []);
   const tags = $derived(p.questTags ?? []);
   const chLoc = $derived({ channel: s.channel, locale: s.locale });
   const chLocKey = $derived(`${s.channel}:${s.locale}`);
   const scopeKey = $derived([chLocKey, s.kind, s.quest_family, s.quest_tag].join(":"));
   const lang = $derived(dui.localeToHtmlLang(s.locale));
-  const isVoice = $derived(s.view === "redacted_voice");
   const n = (v: number) => i18n.num(v);
+  const clCache = new SvelteMap<string, T.DialogueChangelogResponse>();
+  const spCache = new SvelteMap<string, readonly T.ChangelogSpeakerBreakdown[]>();
+  const vcCache = new SvelteMap<string, readonly T.ChangelogRedactedVoiceCue[]>();
+  let pendingView = $derived.by<du.DialogueChangelogSubView | null>(
+    () => (void scopeKey, void s.view, null),
+  );
+  let loadingView = $derived.by<du.DialogueChangelogSubView | null>(
+    () => (void scopeKey, void s.view, null),
+  );
+  let loadErrorView = $derived.by<du.DialogueChangelogSubView | null>(
+    () => (void scopeKey, void s.view, null),
+  );
+  const activeView = $derived<du.DialogueChangelogSubView>(pendingView ?? s.view);
+  const isVoice = $derived(activeView === "redacted_voice");
+  const propClValid = $derived(
+    p.changelog != null && (s.view === "collections" || (p.changelog.entries?.length ?? 0) > 0),
+  );
+  const propSpValid = $derived(
+    p.addedSpeakers != null && (s.view === "speakers" || p.addedSpeakers.length > 0),
+  );
+  const propVcValid = $derived(
+    p.redactedVoiceCues != null && (s.view === "redacted_voice" || p.redactedVoiceCues.length > 0),
+  );
+  $effect(() => {
+    if (propClValid && p.changelog) clCache.set(scopeKey, p.changelog);
+    if (propSpValid && p.addedSpeakers) spCache.set(scopeKey, p.addedSpeakers);
+    if (propVcValid && p.redactedVoiceCues) vcCache.set(scopeKey, p.redactedVoiceCues);
+  });
+  const activeChangelog = $derived(clCache.get(scopeKey) ?? (propClValid ? p.changelog! : null));
+  const activeSpeakers = $derived(spCache.get(scopeKey) ?? (propSpValid ? p.addedSpeakers! : null));
+  const activeCues = $derived(vcCache.get(scopeKey) ?? (propVcValid ? p.redactedVoiceCues! : null));
+  const speakersList = $derived(activeSpeakers ?? []);
+  const cues = $derived(activeCues ?? []);
   let spSearch = $derived.by(() => (void chLocKey, ""));
   let vcSearch = $derived.by(() => (void chLocKey, ""));
-  let secFilter = $derived.by<SecF>(() => (void scopeKey, void s.view, "all"));
-  let expandedKey = $derived.by<string | null>(() => (void scopeKey, void s.view, null));
+  const spDebounced = new DebouncedValue("", 135);
+  const vcDebounced = new DebouncedValue("", 135);
+  $effect(() => {
+    void chLocKey;
+    spDebounced.flush("");
+    vcDebounced.flush("");
+  });
+  let secFilter = $derived.by<SecF>(() => (void scopeKey, void activeView, "all"));
+  let expandedKey = $derived.by<string | null>(() => (void scopeKey, void activeView, null));
   const expEntries = new SvelteSet<string>();
+  const expVars = new SvelteSet<string>();
   const bdCache = new SvelteMap<string, readonly BdEntry[]>();
   const bdRes = new AsyncResource<readonly BdEntry[]>();
-  onDestroy(bdRes.dispose);
+  const updChunk = new ChunkedListController(80, 80);
+  const poolChunk = new ChunkedListController(80, 80);
+  const chGrpChunk = new ChunkedListController(40, 40);
+  const tagGrpChunk = new ChunkedListController(40, 40);
+  const standaloneChunk = new ChunkedListController(80, 80);
+  const lbChunk = new ChunkedListController(80, 80);
+  onDestroy(() => {
+    bdRes.dispose();
+    spDebounced.dispose();
+    vcDebounced.dispose();
+    updChunk.dispose();
+    poolChunk.dispose();
+    chGrpChunk.dispose();
+    tagGrpChunk.dispose();
+    standaloneChunk.dispose();
+    lbChunk.dispose();
+  });
   const scopeCleanup: Attachment = () => (void scopeKey, bdRes.abort);
   const search = $derived(isVoice ? vcSearch : spSearch);
-  const setS = (v: string) => (isVoice ? (vcSearch = v) : (spSearch = v));
+  const effSearch = $derived(isVoice ? vcDebounced.value : spDebounced.value);
+  const setS = (v: string, flush = false) => {
+    if (isVoice) {
+      vcSearch = v;
+      if (flush) vcDebounced.flush(v);
+      else vcDebounced.set(v);
+    } else {
+      spSearch = v;
+      if (flush) spDebounced.flush(v);
+      else spDebounced.set(v);
+    }
+  };
+  const togVar = (k: string) => (expVars.has(k) ? expVars.delete(k) : expVars.add(k));
   const mkOpts = (all: string, xs: readonly (readonly [string, string, string])[]) => [
     { value: "", label: all },
     ...xs.map(([value, l, d]) => ({
@@ -104,7 +178,7 @@
   const sf = (ariaLabel: string, v: NStr, options: SO, onchange: Fn, cls?: string) => {
     return { ariaLabel, value: v ?? "", options, onchange, class: cls };
   };
-  const grouped = $derived(ds.groupChangelogEntries(p.changelog.entries ?? []));
+  const grouped = $derived(ds.groupChangelogEntries(activeChangelog?.entries ?? []));
   const gSum = ({ entries, totalNewLines: a, totalRedactedLines: r }: Grp) =>
     [
       i18n.count(dl.browse.questsCount, entries.length),
@@ -115,7 +189,10 @@
       .join(" · ");
   const sumL = (xs: readonly { entries: readonly unknown[] }[]) =>
     xs.reduce((a, g) => a + g.entries.length, 0);
-  const totalCount = $derived(p.changelog.entries?.length ?? 0);
+  const totalCount = $derived(activeChangelog?.entries?.length ?? 0);
+  const collectionsBadgeCount = $derived(p.tabCounts?.collections ?? totalCount);
+  const speakersBadgeCount = $derived(p.tabCounts?.speakers ?? speakersList.length);
+  const voiceBadgeCount = $derived(p.tabCounts?.redacted_voice ?? cues.length);
   const updCount = $derived(grouped.updatedBounded.length);
   const newCount = $derived(
     sumL(grouped.newChapterGroups) + sumL(grouped.newTagGroups) + grouped.newStandalone.length,
@@ -125,7 +202,61 @@
   const effSec = $derived<SecF>(secCnt[secFilter] ? secFilter : "all");
   const hasFilters = $derived(s.kind !== null || s.quest_family !== null || s.quest_tag !== null);
   const nav = (patch: Partial<T.DialogueChangelogQueryState>) =>
-    router.get(du.buildDialogueChangelogUrl({ ...s, ...patch }));
+    router.get(du.buildDialogueChangelogUrl({ ...s, view: activeView, ...patch }));
+  function hasCachedView(v: du.DialogueChangelogSubView): boolean {
+    if (v === "collections")
+      return activeChangelog !== null && (clCache.has(scopeKey) || propClValid);
+    if (v === "speakers") return activeSpeakers !== null && (spCache.has(scopeKey) || propSpValid);
+    return activeCues !== null && (vcCache.has(scopeKey) || propVcValid);
+  }
+  let autoFetchedKey = "";
+  function switchView(nextView: du.DialogueChangelogSubView, force = false): void {
+    if (!force && nextView === activeView) return;
+    const url = du.buildDialogueChangelogUrl({ ...s, view: nextView });
+    const cached = !force && hasCachedView(nextView);
+    pendingView = nextView;
+    loadErrorView = null;
+    loadingView = cached ? null : nextView;
+    router.get(
+      url,
+      {},
+      {
+        only: cached ? ["dialogue_state"] : ["dialogue_state", VIEW_PROP[nextView]],
+        preserveState: true,
+        preserveScroll: true,
+        onCancel: () => {
+          if (loadingView === nextView) loadingView = null;
+          if (pendingView === nextView) pendingView = null;
+        },
+        onFinish: () => {
+          if (loadingView === nextView) loadingView = null;
+        },
+        onError: () => {
+          loadErrorView = nextView;
+        },
+      },
+    );
+  }
+  const activeTabDataLoaded = $derived(
+    activeView === "collections"
+      ? activeChangelog !== null
+      : activeView === "speakers"
+        ? activeSpeakers !== null
+        : activeCues !== null,
+  );
+  $effect(() => {
+    const k = `${scopeKey}:${s.view}`;
+    if (
+      activeView === s.view &&
+      !activeTabDataLoaded &&
+      loadingView === null &&
+      loadErrorView === null &&
+      autoFetchedKey !== k
+    ) {
+      autoFetchedKey = k;
+      switchView(s.view, true);
+    }
+  });
   const clearFilters = () => nav({ kind: null, quest_family: null, quest_tag: null });
   const collUrl = (id: string, o?: Parameters<typeof du.buildDialogueCollectionUrl>[1]) =>
     du.buildDialogueCollectionUrl(id, { ...chLoc, ...o });
@@ -144,7 +275,7 @@
     if (isVoice) {
       const max = Math.max(1, ...cues.map((c) => c.voiced_line_count));
       return cues.flatMap((c, i) => {
-        if (!dui.matchesVoiceCueQuery(c, vcSearch)) return [];
+        if (!dui.matchesVoiceCueQuery(c, vcDebounced.value)) return [];
         const bt = Math.max(2, Math.min(100, Math.round((c.voiced_line_count / max) * 100)));
         const [key, label] = [ds.voiceCueKey(c), ds.formatVoiceCueLabel(c)];
         const extra = { voice_dir: c.voice_dir, voice_token: c.voice_token };
@@ -156,12 +287,12 @@
     let rankN = 0;
     const max = Math.max(
       1,
-      ...p.addedSpeakers.map((sp) => (sp.is_metadata_fallback ? 0 : sp.new_line_count)),
+      ...speakersList.map((sp) => (sp.is_metadata_fallback ? 0 : sp.new_line_count)),
     );
-    return p.addedSpeakers.flatMap((sp) => {
+    return speakersList.flatMap((sp) => {
       const isMeta = Boolean(sp.is_metadata_fallback) || !sp.new_line_count;
       const rank = isMeta ? null : ++rankN;
-      if (!ds.matchesSpeakerQuery(sp, spSearch)) return [];
+      if (!ds.matchesSpeakerQuery(sp, spDebounced.value)) return [];
       const voiced = sp.new_voiced_line_count ?? 0;
       const { totalPct: bt, voicedOfBarPct: bv } = ds.computeSpeakerVoicedBarPercents(
         sp.new_line_count,
@@ -248,16 +379,46 @@
     const counts = [add, mod, it.redacted_line_count ?? 0, 0] as const;
     return { title, tLang, ch, href, voiced, counts, icon, label };
   }
+  const visibleUpd = $derived(updChunk.slice(grouped.updatedBounded));
+  const visiblePools = $derived(poolChunk.slice(grouped.unboundedPools));
+  const visibleChGroups = $derived(chGrpChunk.slice(grouped.newChapterGroups));
+  const visibleTagGroups = $derived(tagGrpChunk.slice(grouped.newTagGroups));
+  const visibleStandalone = $derived(standaloneChunk.slice(grouped.newStandalone));
+  const visibleRows = $derived(lbChunk.slice(rows));
+  const syncUpdChunk = updChunk.attach(
+    () => grouped.updatedBounded.length,
+    () => `${scopeKey}:${effSec}:upd`,
+  );
+  const syncPoolChunk = poolChunk.attach(
+    () => grouped.unboundedPools.length,
+    () => `${scopeKey}:${effSec}:pool`,
+  );
+  const syncChGrpChunk = chGrpChunk.attach(
+    () => grouped.newChapterGroups.length,
+    () => `${scopeKey}:${effSec}:ch`,
+  );
+  const syncTagGrpChunk = tagGrpChunk.attach(
+    () => grouped.newTagGroups.length,
+    () => `${scopeKey}:${effSec}:tag`,
+  );
+  const syncStandaloneChunk = standaloneChunk.attach(
+    () => grouped.newStandalone.length,
+    () => `${scopeKey}:${effSec}:sa`,
+  );
+  const syncLbChunk = lbChunk.attach(
+    () => rows.length,
+    () => `${scopeKey}:${activeView}:${effSearch}`,
+  );
   const viewOptions = $derived<readonly sh.SegmentedOption<du.DialogueChangelogSubView>[]>(
     (
       [
-        ["collections", clT.viewCollections, Ic.MessagesSquare, totalCount, true],
-        ["speakers", clT.viewSpeakers, Ic.Users, p.addedSpeakers.length, true],
+        ["collections", clT.viewCollections, Ic.MessagesSquare, collectionsBadgeCount, true],
+        ["speakers", clT.viewSpeakers, Ic.Users, speakersBadgeCount, true],
         [
           "redacted_voice",
           clT.viewRedactedVoice,
           Ic.Volume2,
-          cues.length,
+          voiceBadgeCount,
           !!p.hasRedactedVoiceCues,
         ],
       ] as const
@@ -346,7 +507,7 @@
 {/snippet}
 {#snippet actionLink(href: string, Icon: IC, label: string, primary = false, title?: string)}
   {const v = $derived(primary ? "primary" : undefined)}
-  {const cls = $derived(primary ? "ui-btn" : "archival-action")}
+  {const cls = $derived(cn(primary ? "ui-btn" : "archival-action", "max-w-full"))}
   <sh.AppLink {href} {title} data-variant={v} data-size="sm" class={cls}>
     <Icon class="size-3.5 shrink-0" />{label}
   </sh.AppLink>
@@ -376,9 +537,13 @@
       {:else}
         {#each isExp ? chips : chips.slice(0, MAX_CHIPS) as ch (ch.name)}
           {#if ch.isMetadataFallback || (!ch.addedCount && !ch.modifiedCount)}
-            <span title={dl.reader.metadataFallbackTooltip} data-tone="warn" class="ui-chip">
-              {ch.name}
-            </span>
+            <sh.TouchHint
+              variant="chip"
+              label={ch.name}
+              title={cm.metadata}
+              text={dl.reader.metadataFallbackTooltip}
+              tone="warn"
+            />
           {:else}
             <sh.AppLink
               href={chipUrl(cid, entry, ch)}
@@ -407,7 +572,7 @@
     </div>
   {/if}
 {/snippet}
-{#snippet collectionRow(entry: Entry, v: RowV)}
+{#snippet collectionRow(entry: Entry, v: RowV, idx = 0)}
   {const c = $derived(entry.collection)}
   {const cid = $derived(c.collection_id)}
   {const hasDiff = $derived(entry.new_line_count > 0 || entry.modified_line_count > 0)}
@@ -418,7 +583,14 @@
   {const title = $derived(
     v === "pool" ? du.getPoolLabel(cid, i18n.t) : du.getCollectionDisplayTitle(c, i18n.t),
   )}
-  <div class={cn("ui-list-row hover:bg-transparent", bold && "gap-2.5 py-3.5")}>
+  <div
+    class={cn(
+      "ui-list-row hover:bg-transparent",
+      bold && "gap-2.5 py-3.5",
+      idx >= 16 && "deferred-row",
+    )}
+    style:--deferred-h={idx >= 16 ? "96px" : undefined}
+  >
     <div class="ui-stack-xs min-w-0">
       <div class="ui-row-sm">
         {#if v === "updated" || v === "group_new"}{@render collBadge(c.quest_family, c.kind)}{/if}
@@ -443,7 +615,7 @@
       {/if}
       {@render topSpeakers(entry)}
     </div>
-    <div class="ui-row shrink-0">
+    <div class="ui-row max-w-full min-w-0 sm:shrink-0">
       {@render countPills(eCounts(entry))}
       {#if bold && hasDiff}{@render actionLink(dHref, Ic.FileDiff, dShort, true, dFull)}{/if}
       {#if v === "pool"}
@@ -454,38 +626,63 @@
     </div>
   </div>
 {/snippet}
-{#snippet listSection(entries: readonly Entry[], v: "updated" | "pool")}
+{#snippet listSection(
+  totalEntries: number,
+  entries: readonly Entry[],
+  v: "updated" | "pool",
+  syncAtt: Attachment,
+)}
   {const isU = $derived(v === "updated")}
   <section class="flex flex-col gap-3">
     {@render secHead(
       isU ? Ic.FileDiff : Ic.Globe,
       isU ? "text-diff-mod-foreground" : "text-primary",
       isU ? clT.sectionUpdatedBounded : clT.sectionUnboundedPools,
-      entries.length,
+      totalEntries,
     )}
-    <div class="archival-list">
-      {#each entries as e (e.collection.collection_id)}{@render collectionRow(e, v)}{/each}
+    <div {@attach syncAtt} class="archival-list">
+      {#each entries as e, idx (e.collection.collection_id)}{@render collectionRow(
+          e,
+          v,
+          idx,
+        )}{/each}
     </div>
   </section>
 {/snippet}
-{#snippet cardBox(entries: readonly Entry[], v: CardV, title: string, h?: CardHdr)}
-  <div class="archival-card">
+{#snippet cardBox(
+  entries: readonly Entry[],
+  v: CardV,
+  title: string,
+  h?: CardHdr,
+  deferred = false,
+  syncAtt?: Attachment,
+)}
+  <div class={cn("archival-card", deferred && "deferred-card")}>
     <div class={h ? "ui-card-hdr bg-surface-subtle/70" : HDR_PLAIN}>
       {#if h}
         {const [Icon, href, isData, summary, fam, code] = $derived(h)}
-        <div class="ui-row">
-          <Icon class="size-4 text-primary" />
+        <div class="ui-row min-w-0">
+          <Icon class="size-4 shrink-0 text-primary" />
           {#if fam}<span data-tone="sec" lang="en" class="ui-badge font-mono">{fam}</span>{/if}
-          <sh.AppLink {href} class="ui-link text-sm font-semibold">
+          <sh.AppLink
+            {href}
+            class="ui-link min-w-0 text-sm font-semibold [overflow-wrap:anywhere] break-words"
+          >
             <span lang={isData ? lang : undefined}>{title}</span>
           </sh.AppLink>
-          {#if code}<code lang="en" class="ui-meta-xs">{code}</code>{/if}
+          {#if code}<code lang="en" class="ui-meta-xs min-w-0 [overflow-wrap:anywhere] break-words">
+              {code}
+            </code>{/if}
         </div>
         {#if summary}<span class="text-xs text-muted-foreground">{summary}</span>{/if}
       {:else}{title}{/if}
     </div>
-    <div class="flex flex-col divide-y divide-border-subtle">
-      {#each entries as e (e.collection.collection_id)}{@render collectionRow(e, v)}{/each}
+    <div {@attach syncAtt} class="flex flex-col divide-y divide-border-subtle">
+      {#each entries as e, idx (e.collection.collection_id)}{@render collectionRow(
+          e,
+          v,
+          idx,
+        )}{/each}
     </div>
   </div>
 {/snippet}
@@ -508,12 +705,14 @@
           <li class="ui-between rounded-lg border border-border-subtle bg-card px-3 py-2 text-xs">
             <div class="ui-row-sm min-w-0">
               {@render collBadge(raw.quest_family, raw.kind)}
-              <sh.AppLink href={bi.href} class="ui-link font-medium">
+              <sh.AppLink href={bi.href} class="ui-link min-w-0 font-medium break-words">
                 <span lang={bi.tLang}>{bi.title}</span>
               </sh.AppLink>
-              {#if bi.ch}<span {lang} class="text-muted-foreground">· {bi.ch}</span>{/if}
+              {#if bi.ch}<span {lang} class="min-w-0 break-words text-muted-foreground">
+                  · {bi.ch}
+                </span>{/if}
             </div>
-            <div class="ui-row shrink-0">
+            <div class="ui-row max-w-full min-w-0 sm:shrink-0">
               {#if bi.voiced > 0}
                 {@render dui.voicedCount(bi.voiced, undefined, "gap-0.5 text-[11px]")}
               {/if}
@@ -536,28 +735,55 @@
   {const elL = $derived(isVoice ? "en" : lang)}
   {const nc = $derived(cn(LB_N, isVoice && "font-mono"))}
   {const cc = $derived(cn("size-3.5 shrink-0", exp ? "text-primary" : "text-muted-foreground"))}
-  <div class={cn("flex flex-col", rowIdx >= 20 && "deferred-row")}>
+  <div class={cn("flex flex-col", rowIdx >= 16 && "deferred-row")}>
     <div class="ui-stack-sm px-4 py-3 transition-colors hover:bg-surface-subtle/50">
-      <div class="flex items-center justify-between gap-3">
-        <button type="button" aria-expanded={exp} title={tip} onclick={() => togBd(r)} class={LB}>
-          {#if r.rank !== null}<span class="ui-meta w-8 shrink-0">#{r.rank}</span>{/if}
-          <svelte:element this={el} lang={elL} title={r.title} class={nc}>{r.label}</svelte:element>
-          <Caret class={cc} />
-        </button>
-        {#if r.isMeta}
-          <span data-tone="warn" title={dl.reader.metadataFallbackTooltip} class="ui-badge">
-            {cm.metadata}
-          </span>
-        {:else}
-          <div class="flex shrink-0 items-center gap-2">
-            {#if r.note}<span class={NOTE_C}>{r.note}</span>{/if}
-            {#if (r.voiced ?? 0) > 0}{@render dui.voicedCount(r.voiced!)}{/if}
-            <span data-tone={isVoice ? "primary" : "add"} class={LB_B}>
-              {#if isVoice}<Ic.Volume2 class="size-3 shrink-0" />{/if}{r.badge}
+      {#if isVoice}
+        <button
+          type="button"
+          aria-expanded={exp}
+          title={tip}
+          onclick={() => togBd(r)}
+          class="flex w-full min-w-0 flex-col gap-1 text-left focus-visible:rounded-sm focus-visible:outline-offset-2"
+        >
+          <span class="flex w-full min-w-0 items-center justify-between gap-2">
+            <span class="flex min-w-0 flex-1 items-center gap-2">
+              {#if r.rank !== null}<span class="ui-meta w-8 shrink-0">#{r.rank}</span>{/if}
+              <code lang="en" title={r.title} class={nc}>{r.label}</code>
             </span>
-          </div>
-        {/if}
-      </div>
+            <span class="flex shrink-0 items-center gap-1.5">
+              <span data-tone="primary" class={LB_B}>
+                <Ic.Volume2 class="size-3 shrink-0" />{r.badge}
+              </span>
+              <Caret class={cc} />
+            </span>
+          </span>
+          {#if r.note}<span class={cn(NOTE_C, "pl-10")}>{r.note}</span>{/if}
+        </button>
+      {:else}
+        <div class="flex items-center justify-between gap-3">
+          <button type="button" aria-expanded={exp} title={tip} onclick={() => togBd(r)} class={LB}>
+            {#if r.rank !== null}<span class="ui-meta w-8 shrink-0">#{r.rank}</span>{/if}
+            <svelte:element this={el} lang={elL} title={r.title} class={nc}>
+              {r.label}
+            </svelte:element>
+            <Caret class={cc} />
+          </button>
+          {#if r.isMeta}
+            <sh.TouchHint
+              label={cm.metadata}
+              title={cm.metadata}
+              text={dl.reader.metadataFallbackTooltip}
+              tone="warn"
+            />
+          {:else}
+            <div class="flex shrink-0 items-center gap-2">
+              {#if r.note}<span class={NOTE_C}>{r.note}</span>{/if}
+              {#if (r.voiced ?? 0) > 0}{@render dui.voicedCount(r.voiced!)}{/if}
+              <span data-tone="add" class={LB_B}>{r.badge}</span>
+            </div>
+          {/if}
+        </div>
+      {/if}
       {#if !r.isMeta}
         <div class="h-1.5 w-full overflow-hidden rounded-full bg-surface-subtle">
           <div class={BAR_T} style:--bar-w={`${r.bt}%`}>
@@ -565,7 +791,13 @@
           </div>
         </div>
       {/if}
-      {@render dui.speakerVariants(s.locale, r.ov, r.ti, true)}
+      {@render dui.speakerVariants(s.locale, r.ov, r.ti, {
+        boxed: true,
+        maxItems: MAX_VARIANTS,
+        query: effSearch,
+        expanded: expVars.has(r.key),
+        onToggleExpand: () => togVar(r.key),
+      })}
     </div>
     {#if exp}{@render breakdownList(r, ck, rawItems)}{/if}
   </div>
@@ -573,17 +805,30 @@
 <div {@attach scopeCleanup} class="flex flex-col gap-5">
   <div class="ui-panel">
     <div class="ui-between gap-2.5">
-      <sh.SegmentedToggle
-        role="tablist"
-        idPrefix="dialogue-cl"
-        options={viewOptions}
-        value={s.view}
-        onSelect={(view) => nav({ view })}
-        ariaLabel={cm.viewsAria}
-        size="md"
-        class="max-w-full overflow-x-auto"
-        buttonClass="shrink-0 whitespace-nowrap sm:px-3"
-      />
+      <div {@attach sh.tabBarScroll} class="ui-tab-bar relative mb-0 max-w-full border-b-0">
+        <sh.SegmentedToggle
+          role="tablist"
+          idPrefix="dialogue-cl"
+          options={viewOptions}
+          value={activeView}
+          onSelect={(view) => switchView(view)}
+          ariaLabel={cm.viewsAria}
+          size="md"
+          class="w-max"
+          buttonClass="shrink-0 gap-1 px-2 text-[11px] whitespace-nowrap sm:gap-1.5 sm:px-3 sm:text-xs"
+        >
+          {#snippet renderLabel(opt)}
+            {const Icon = $derived(opt.icon)}
+            {#if Icon}<Icon class="hidden size-3.5 shrink-0 sm:inline" />{/if}
+            <span>{opt.label}</span>
+            {#if opt.badge !== undefined}<span
+                class="font-mono text-[10px] tabular-nums opacity-80"
+              >
+                {opt.badge}
+              </span>{/if}
+          {/snippet}
+        </sh.SegmentedToggle>
+      </div>
       {@render sh.localeSwitcher(s.locale, (locale) => nav({ locale }), p.supportedLocales)}
     </div>
     <div class="ui-row border-t border-border-subtle pt-2.5">
@@ -594,7 +839,7 @@
           {@render sh.selectField(sf(clT.allTags, s.quest_tag, tagOpts, onTagChange, "max-w-full"))}
         {/if}
       {/if}
-      {#if s.view === "collections" && secOpts.length > 2}
+      {#if activeView === "collections" && activeTabDataLoaded && secOpts.length > 2}
         <sh.FilterPillBar
           options={secOpts}
           value={effSec}
@@ -605,17 +850,25 @@
     </div>
   </div>
   <div
-    id={`dialogue-cl-panel-${s.view}`}
+    id={`dialogue-cl-panel-${activeView}`}
     role="tabpanel"
-    aria-labelledby={`dialogue-cl-tab-${s.view}`}
-    class={s.view === "collections" ? "flex flex-col gap-5" : "flex flex-col gap-3"}
+    aria-labelledby={`dialogue-cl-tab-${activeView}`}
+    class={activeView === "collections" ? "flex flex-col gap-5" : "flex flex-col gap-3"}
   >
-    {#if s.view === "collections"}
+    {#if loadErrorView === activeView}
+      {@render sh.errorAlert(i18n.fmt(cm.loadError, { target: cm.dialogueChangelog }), {
+        onRetry: () => switchView(activeView, true),
+      })}
+    {:else if loadingView === activeView || !activeTabDataLoaded}
+      <div class="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
+        <Ic.LoaderCircle class="size-4 animate-spin" />{cm.loading}
+      </div>
+    {:else if activeView === "collections"}
       {#if totalCount === 0}
         {@render sh.emptyState(emptyO(hasFilters ? clearFilters : undefined))}
       {:else}
         {#if updCount > 0 && (effSec === "all" || effSec === "updated")}
-          {@render listSection(grouped.updatedBounded, "updated")}
+          {@render listSection(updCount, visibleUpd, "updated", syncUpdChunk)}
         {/if}
         {#if newCount > 0 && (effSec === "all" || effSec === "new")}
           <section class="flex flex-col gap-3">
@@ -625,24 +878,37 @@
               clT.sectionNewBounded,
               newCount,
             )}
-            <div class="flex flex-col gap-3">
-              {#each grouped.newChapterGroups as g (g.chapterId)}
+            <div {@attach syncChGrpChunk} {@attach syncTagGrpChunk} class="flex flex-col gap-3">
+              {#each visibleChGroups as g, idx (g.chapterId)}
                 {const [chT, hdr] = $derived(chCard(g))}
-                {@render cardBox(g.entries, "chapter_new", chT, hdr)}
+                {@render cardBox(g.entries, "chapter_new", chT, hdr, idx >= 16)}
               {/each}
-              {#each grouped.newTagGroups as g (g.tag)}
+              {#each visibleTagGroups as g, idx (g.tag)}
                 {const href = $derived(du.buildDialogueTagUrl(g.tag, s.locale, s.channel))}
                 {const hdr = $derived<CardHdr>([Ic.Tag, href, false, gSum(g), undefined, g.tag])}
-                {@render cardBox(g.entries, "group_new", du.getQuestTagLabel(g.tag, i18n.t), hdr)}
+                {@render cardBox(
+                  g.entries,
+                  "group_new",
+                  du.getQuestTagLabel(g.tag, i18n.t),
+                  hdr,
+                  idx >= 16,
+                )}
               {/each}
               {#if grouped.newStandalone.length > 0}
-                {@render cardBox(grouped.newStandalone, "group_new", clT.standaloneNew)}
+                {@render cardBox(
+                  visibleStandalone,
+                  "group_new",
+                  clT.standaloneNew,
+                  undefined,
+                  false,
+                  syncStandaloneChunk,
+                )}
               {/if}
             </div>
           </section>
         {/if}
         {#if poolsCount > 0 && (effSec === "all" || effSec === "pools")}
-          {@render listSection(grouped.unboundedPools, "pool")}
+          {@render listSection(poolsCount, visiblePools, "pool", syncPoolChunk)}
         {/if}
       {/if}
     {:else}
@@ -652,11 +918,11 @@
       {const rankSum = $derived(
         i18n.fmt(isVoice ? clT.redactedVoiceRankSummary : clT.speakerRankSummary, {
           shown: n(rows.length),
-          total: n(isVoice ? cues.length : p.addedSpeakers.length),
+          total: n(isVoice ? cues.length : speakersList.length),
         }),
       )}
       {const clrLb = $derived(
-        search.trim() ? () => setS("") : isVoice && hasFilters ? clearFilters : undefined,
+        search.trim() ? () => setS("", true) : isVoice && hasFilters ? clearFilters : undefined,
       )}
       {#if isVoice}
         <div class={NOTE_BOX}>
@@ -666,13 +932,19 @@
       {/if}
       <div class="ui-between">
         <span class="text-xs text-muted-foreground">{rankSum}</span>
-        <sh.SearchInput bind:value={() => search, setS} placeholder={ph} ariaLabel={ph} {...S_IN} />
+        <sh.SearchInput
+          bind:value={() => search, (v) => setS(v)}
+          onclear={() => setS("", true)}
+          placeholder={ph}
+          ariaLabel={ph}
+          {...S_IN}
+        />
       </div>
       {#if rows.length === 0}
         {@render sh.emptyState(emptyO(clrLb))}
       {:else}
-        <div class="archival-list">
-          {#each rows as row, i (row.key)}{@render leaderboardRow(row, i)}{/each}
+        <div {@attach syncLbChunk} class="archival-list">
+          {#each visibleRows as row, i (row.key)}{@render leaderboardRow(row, i)}{/each}
         </div>
       {/if}
     {/if}

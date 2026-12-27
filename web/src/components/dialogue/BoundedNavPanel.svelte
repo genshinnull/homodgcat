@@ -2,6 +2,7 @@
   import ListTree from "@lucide/svelte/icons/list-tree";
   import { onDestroy } from "svelte";
   import type { Attachment } from "svelte/attachments";
+  import { SvelteSet } from "svelte/reactivity";
 
   import * as dui from "@/components/dialogue/dialogue-ui.svelte";
   import * as sh from "@/components/shared";
@@ -10,7 +11,7 @@
   import * as ds from "@/lib/dialogue-script.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import * as su from "@/lib/search-url.ts";
-  import { AsyncResource } from "@/lib/ui.svelte.ts";
+  import { AsyncResource, ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   type OutR = { lineCount: number; subtitleCount: number; redactedLineCount: number };
@@ -36,6 +37,11 @@
   const CLR_BTN =
     "shrink-0 text-[11px] font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-offset-2";
   const POOL_N = "min-w-0 truncate text-xs font-medium text-foreground group-hover:text-primary";
+  const MAX_VARIANTS = 5;
+  const VAR_MORE_BTN =
+    "ui-hit-expand ms-6 w-fit py-0.5 text-[10px] font-medium text-primary hover:underline";
+  const POOL_VAR_BTN =
+    "ui-hit-expand ms-2.5 w-fit py-0.5 text-[10px] font-medium text-primary hover:underline";
   const ARR_C = "size-3 opacity-60 group-hover:text-primary group-hover:opacity-100";
   let p: {
     locale: su.Locale;
@@ -66,12 +72,22 @@
   const rt = $derived(i18n.t.dialogue.reader);
   const cm = $derived(i18n.t.common);
   const poolKey = $derived(p.pool ? `${p.pool.channel}:${p.pool.collectionId}:${p.locale}` : "");
+  const scopeReset = $derived(p.pool ? poolKey : p.locale);
   let activeTab = $state<"cast" | "outline">("cast");
-  let query = $derived.by(() => (void (p.pool ? poolKey : p.locale), ""));
-  let showAll = $derived.by(() => (void poolKey, void query, false));
+  let query = $derived.by(() => (void scopeReset, ""));
   let isWide = $state(false);
+  const expVars = new SvelteSet<string>();
+  const debouncedQ = new DebouncedValue("", 135);
+  const poolChunk = new ChunkedListController(80, 80);
   const poolRes = new AsyncResource<readonly Sp[]>();
-  onDestroy(poolRes.dispose);
+  $effect(() => {
+    void scopeReset;
+    debouncedQ.flush("");
+    expVars.clear();
+  });
+  onDestroy(() => (poolRes.dispose(), debouncedQ.dispose(), poolChunk.dispose()));
+  const togVar = (k: string) => (expVars.has(k) ? expVars.delete(k) : expVars.add(k));
+  const effQ = $derived(debouncedQ.value);
 
   const isCue = $derived(Boolean(!p.pool && p.isCue));
   const speakers = $derived(p.speakers ?? []);
@@ -86,9 +102,9 @@
     p.pool ? "cast" : !hasCast && hasOutline ? "outline" : hasOutline ? activeTab : "cast",
   );
   const fallbacks = $derived(speakers.filter((sp) => Boolean(sp.is_metadata_fallback)));
-  const fCues = $derived(isCue ? cues.filter((c) => dui.matchesVoiceCueQuery(c, query)) : []);
+  const fCues = $derived(isCue ? cues.filter((c) => dui.matchesVoiceCueQuery(c, effQ)) : []);
   const fSp = $derived(
-    !p.pool && !isCue ? speakers.filter((sp) => ds.matchesSpeakerQuery(sp, query)) : [],
+    !p.pool && !isCue ? speakers.filter((sp) => ds.matchesSpeakerQuery(sp, effQ)) : [],
   );
   const selTotal = $derived(
     isCue
@@ -114,9 +130,13 @@
   const shouldLoadPool = $derived(Boolean(p.pool && (p.mobileOpen || (p.desktopOpen && isWide))));
   const poolLoaded = $derived(Boolean(p.pool && poolRes.isLoaded(poolKey)));
   const poolItems = $derived(poolLoaded ? (poolRes.data ?? []) : []);
-  const poolFiltered = $derived(poolItems.filter((sp) => ds.matchesSpeakerQuery(sp, query)));
-  const poolVisible = $derived(showAll || query.trim() ? poolFiltered : poolFiltered.slice(0, 120));
-  const emptyList = $derived(p.pool ? !poolVisible.length : isCue ? !fCues.length : !fSp.length);
+  const poolFiltered = $derived(poolItems.filter((sp) => ds.matchesSpeakerQuery(sp, effQ)));
+  const poolVisible = $derived(poolChunk.slice(poolFiltered));
+  const emptyList = $derived(p.pool ? !poolFiltered.length : isCue ? !fCues.length : !fSp.length);
+  const syncPoolChunk = poolChunk.attach(
+    () => (p.pool ? poolFiltered.length : 0),
+    () => `${poolKey}:${effQ}`,
+  );
   const syncWide: Attachment = () => {
     const mq = typeof window !== "undefined" ? window.matchMedia?.("(min-width: 1280px)") : null;
     if (!mq) return;
@@ -170,12 +190,22 @@
         <span class="size-2 shrink-0 rounded-full bg-muted-foreground/35" aria-hidden="true"></span>
         <span {lang} class="truncate text-xs font-medium text-foreground">{lbl}</span>
       </span>
-      <span data-tone="warn" data-size="xs" class="ui-badge">{cm.metadata}</span>
+      <sh.TouchHint
+        label={cm.metadata}
+        title={cm.metadata}
+        text={rt.metadataFallbackTooltip}
+        tone="warn"
+        size="xs"
+      />
     </li>
   {:else}
     {const sel = $derived(selSet.has(k))}
     {const vc = $derived(sp?.voiced_line_count ?? 0)}
-    <li>
+    {const totalVars = $derived(
+      dui.countSpeakerVariants(sp?.override_variants, sp?.title_variants),
+    )}
+    {const varExp = $derived(expVars.has(k))}
+    <li class="flex flex-col">
       <button
         type="button"
         aria-pressed={sel}
@@ -202,13 +232,13 @@
             {#if vc > 0}{@render dui.voicedCount(vc, undefined, V_CLS, "size-2.5 shrink-0")}{/if}
           </span>
         </div>
-        {@render dui.speakerVariants(
-          p.locale,
-          sp?.override_variants,
-          sp?.title_variants,
-          false,
-          "pl-3.5",
-        )}
+        {@render dui.speakerVariants(p.locale, sp?.override_variants, sp?.title_variants, {
+          class: "pl-3.5",
+          maxItems: MAX_VARIANTS,
+          query: effQ,
+          expanded: varExp,
+          hideOverflowLabel: true,
+        })}
         {#if bins.length > 0}
           <div class={SPARK_C} aria-hidden="true">
             {#each bins as lv, bIdx (`${k}-${bIdx}`)}
@@ -222,6 +252,11 @@
           </div>
         {/if}
       </button>
+      {#if totalVars > MAX_VARIANTS}
+        <button type="button" aria-expanded={varExp} onclick={() => togVar(k)} class={VAR_MORE_BTN}>
+          {varExp ? cm.showFewer : i18n.count(cm.moreItems, totalVars - MAX_VARIANTS)}
+        </button>
+      {/if}
     </li>
   {/if}
 {/snippet}
@@ -253,7 +288,13 @@
 {/snippet}
 {#snippet castBody(isDrawer: boolean)}
   <div class="ui-stack-sm border-b border-border-subtle px-3 py-2.5">
-    <sh.SearchInput bind:value={query} ariaLabel={ph} placeholder={ph} />
+    <sh.SearchInput
+      bind:value={query}
+      oninput={() => debouncedQ.set(query)}
+      onclear={() => debouncedQ.flush("")}
+      ariaLabel={ph}
+      placeholder={ph}
+    />
     {#if !p.pool && selList.length > 0}
       <div class={SEL_BAR}>
         <span class="font-medium text-foreground">
@@ -268,7 +309,12 @@
       </div>
     {/if}
   </div>
-  <div class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+  <div
+    class={cn(
+      "min-h-0 flex-1 overflow-y-auto px-2 py-2",
+      isDrawer && "pb-[calc(0.75rem+env(safe-area-inset-bottom,0px))]",
+    )}
+  >
     {#if p.pool && shouldLoadPool && !poolLoaded && !poolRes.isError(poolKey)}
       <div class="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
         <Ic.LoaderCircle class="size-4 animate-spin" />{cm.loading}
@@ -283,11 +329,15 @@
     {:else if emptyList}
       <p class="px-2 py-6 text-center text-xs text-muted-foreground">{cm.emptyFiltered}</p>
     {:else if p.pool}
-      <ul class="ui-stack-xs">
+      <ul {@attach syncPoolChunk} class="ui-stack-xs">
         {#each poolVisible as sp, idx (sp.name)}
+          {const totalVars = $derived(
+            dui.countSpeakerVariants(sp.override_variants, sp.title_variants),
+          )}
+          {const varExp = $derived(expVars.has(sp.name))}
           <li
-            class={idx >= 24 ? "deferred-row" : undefined}
-            style:--deferred-h={idx >= 24 ? "52px" : undefined}
+            class={cn("flex flex-col", idx >= 16 && "deferred-row")}
+            style:--deferred-h={idx >= 16 ? "52px" : undefined}
           >
             <sh.AppLink href={poolHref(sp.name)} title={rt.poolSpeakersOpenSearch} class={POOL_ROW}>
               <div class="flex items-center justify-between gap-2">
@@ -296,21 +346,26 @@
                   {i18n.num(sp.line_count)}<Ic.ArrowUpRight class={ARR_C} />
                 </span>
               </div>
-              {@render dui.speakerVariants(p.locale, sp.override_variants, sp.title_variants)}
+              {@render dui.speakerVariants(p.locale, sp.override_variants, sp.title_variants, {
+                maxItems: MAX_VARIANTS,
+                query: effQ,
+                expanded: varExp,
+                hideOverflowLabel: true,
+              })}
             </sh.AppLink>
+            {#if totalVars > MAX_VARIANTS}
+              <button
+                type="button"
+                aria-expanded={varExp}
+                onclick={() => togVar(sp.name)}
+                class={POOL_VAR_BTN}
+              >
+                {varExp ? cm.showFewer : i18n.count(cm.moreItems, totalVars - MAX_VARIANTS)}
+              </button>
+            {/if}
           </li>
         {/each}
       </ul>
-      {#if poolFiltered.length > poolVisible.length}
-        <button
-          type="button"
-          data-size="sm"
-          onclick={() => (showAll = true)}
-          class="ui-btn mt-2 min-h-11 w-full sm:min-h-9"
-        >
-          {i18n.count(rt.poolSpeakersShowMore, poolFiltered.length - poolVisible.length)}
-        </button>
-      {/if}
     {:else}
       <ul class="ui-stack-xs">
         {#if isCue}
@@ -338,8 +393,11 @@
     {#if isCue && fallbacks.length > 0}
       <div class="mt-3 border-t border-border-subtle px-1 pt-2.5">
         <div class="mb-1.5 flex items-center justify-between gap-2 px-1">
-          <span class="text-[11px] font-medium text-muted-foreground">
-            {rt.metadataFallbackSection}
+          <span
+            class="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground"
+          >
+            <span>{rt.metadataFallbackSection}</span>
+            <sh.TouchHint variant="icon" title={cm.metadata} text={rt.metadataFallbackTooltip} />
           </span>
           <span class="ui-meta-xs text-[10px]">{i18n.num(fallbacks.length)}</span>
         </div>
@@ -361,27 +419,28 @@
 {/snippet}
 {#snippet panelBody(isDrawer: boolean)}
   {const idPfx = $derived(isDrawer ? "bounded-drawer" : "bounded-aside")}
-  <div class="ui-subhdr">
+  <div class={cn("ui-subhdr", isDrawer && "pt-[calc(0.625rem+env(safe-area-inset-top,0px))]")}>
     {#if p.pool}
-      <div class="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+      <div
+        data-drawer-focus={isDrawer ? "" : undefined}
+        class="flex items-center gap-1.5 text-xs font-semibold text-foreground outline-none"
+      >
         <Ic.Users class="size-3.5 text-primary" />
         {sh.parenCount(cm.allSpeakers, poolLoaded ? poolItems.length : p.pool.totalSpeakerCount)}
       </div>
     {:else}
-      <sh.SegmentedToggle
-        role="tablist"
-        idPrefix={idPfx}
-        options={tabOptions}
-        value={tab}
-        onSelect={(t) => (activeTab = t)}
-        ariaLabel={rt.navPanelAriaLabel}
-      />
+      <div data-drawer-focus={isDrawer ? "" : undefined} class="min-w-0 outline-none">
+        <sh.SegmentedToggle
+          role="tablist"
+          idPrefix={idPfx}
+          options={tabOptions}
+          value={tab}
+          onSelect={(t) => (activeTab = t)}
+          ariaLabel={rt.navPanelAriaLabel}
+        />
+      </div>
     {/if}
-    {@render dui.panelCloseBtn(
-      isDrawer,
-      close(isDrawer),
-      p.pool && isDrawer ? "size-11" : "size-7",
-    )}
+    {@render dui.panelCloseBtn(isDrawer, close(isDrawer), isDrawer ? "size-11" : "size-7")}
   </div>
   {#if p.pool}
     {@render castBody(isDrawer)}
@@ -435,7 +494,7 @@
     onClose={close(true)}
     ariaLabel={rt.navPanelAriaLabel}
     closeAboveMedia="(min-width: 1280px)"
-    class="max-w-sm xl:hidden"
+    class="max-w-full sm:max-w-sm xl:hidden"
   >
     {@render panelBody(true)}
   </sh.DrawerDialog>

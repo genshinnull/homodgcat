@@ -18,9 +18,18 @@
   type Params = Record<string, string | number | null | undefined>;
   type CueBase = { voice_dir: string; voice_token: string; sample_file?: string | null };
   type Cue = CueBase & { voiced_line_count: number; sample_file?: string };
-  type CueOpts = { showIcon?: boolean; compact?: boolean; pool?: boolean };
+  type CueOpts = { showIcon?: boolean; compact?: boolean; pool?: boolean; class?: string };
   type RedOpts = { compact?: boolean; voicedTone?: "primary" | "neutral"; voicedTitle?: string };
   type SerOpts = { title?: string | null; compact?: boolean; class?: string };
+  type SpeakerVarOpts = {
+    boxed?: boolean;
+    class?: string;
+    maxItems?: number;
+    query?: string;
+    expanded?: boolean;
+    hideOverflowLabel?: boolean;
+    onToggleExpand?: () => void;
+  };
   type Act = { readonly activity_id: number; readonly title?: string | null };
   type LineAct = {
     copiedId: string | null;
@@ -56,6 +65,8 @@
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     return ((await r.json()) as { items: readonly R[] }).items;
   }
+  export const countSpeakerVariants = (ov?: SList, ti?: SList): number =>
+    (ov?.length ?? 0) + (ti?.length ?? 0);
   export { activityPills, cueChip, lineActions, panelCloseBtn, redactedBadges };
   export { seriesPill, speakerVariants, tagPill, voiceCueChip, voicedCount, voiceLangToggle };
 </script>
@@ -83,7 +94,12 @@
 {#snippet voiceCueChip(href: string, label: string, count: number, title?: string, o?: CueOpts)}
   {const show = o?.showIcon ?? true}
   {const sc = cn("text-muted-foreground tabular-nums", !o?.compact && "text-[10px]")}
-  <AppLink {href} {title} data-tone="primary" class={cn("ui-chip", o?.compact && "text-[10px]")}>
+  <AppLink
+    {href}
+    {title}
+    data-tone="primary"
+    class={cn("ui-chip", o?.compact && "text-[10px]", o?.class)}
+  >
     {#if show}<Ic.Volume2 class="size-2.5 shrink-0 text-primary" />{/if}
     <span lang="en">{label}</span><span class={sc}>{i18n.num(count)}</span>
   </AppLink>
@@ -93,16 +109,28 @@
   {const u = dlgUrl.buildDialogueCollectionUrl(cid, cueQ(locale, channel, l, o?.pool))}
   {@render voiceCueChip(u, l, cue.voiced_line_count, cue.sample_file, o)}
 {/snippet}
-{#snippet speakerVariants(l: Loc, ov?: SList, ti?: SList, boxed = false, cls?: string)}
-  {const items = [
-    ...(ov ?? []).map((v) => [`o:${v.name}`, `→ ${v.name}`, v.line_count, false] as const),
+{#snippet speakerVariants(l: Loc, ov?: SList, ti?: SList, o?: SpeakerVarOpts)}
+  {const all = [
+    ...(ov ?? []).map((v) => [`o:${v.name}`, `→ ${v.name}`, v.line_count, false, v.name] as const),
     ...(ti ?? []).map(
-      (v) => [`t:${v.name}`, formatTitleVariant(v.name, l), v.line_count, true] as const,
+      (v) => [`t:${v.name}`, formatTitleVariant(v.name, l), v.line_count, true, v.name] as const,
     ),
   ]}
-  {#if items.length > 0}
+  {#if all.length > 0}
+    {const boxed = Boolean(o?.boxed)}
+    {const q = (o?.query ?? "").trim().toLowerCase()}
+    {const ordered = q
+      ? [
+          ...all.filter((v) => v[4].toLowerCase().includes(q)),
+          ...all.filter((v) => !v[4].toLowerCase().includes(q)),
+        ]
+      : all}
+    {const cap = o?.maxItems}
+    {const isExp = Boolean(o?.expanded)}
+    {const items = cap && !isExp && ordered.length > cap ? ordered.slice(0, cap) : ordered}
+    {const hidden = ordered.length - items.length}
     {const sz = boxed ? "items-center gap-1.5 text-[11px]" : "gap-x-1.5 gap-y-0.5 text-[10px]"}
-    <div lang={localeToHtmlLang(l)} class={cn(SV_W, sz, cls)}>
+    <div lang={localeToHtmlLang(l)} class={cn(SV_W, sz, o?.class)}>
       {#each items as [k, txt, cnt, isT] (k)}
         {const c = boxed
           ? cn(SV_B, isT ? "bg-card" : "bg-surface-subtle")
@@ -111,6 +139,22 @@
           {txt}{#if boxed}<span class="font-mono opacity-75">({cnt})</span>{/if}
         </span>
       {/each}
+      {#if o?.onToggleExpand && cap && ordered.length > cap}
+        <button
+          type="button"
+          aria-expanded={isExp}
+          onclick={o.onToggleExpand}
+          class={boxed
+            ? "archival-pill ui-hit-expand bg-card font-medium text-primary hover:bg-accent hover:text-accent-foreground"
+            : "ui-hit-expand font-medium text-primary hover:underline"}
+        >
+          {isExp ? i18n.t.common.showFewer : i18n.count(i18n.t.common.moreItems, hidden)}
+        </button>
+      {:else if !o?.onToggleExpand && !o?.hideOverflowLabel && hidden > 0}
+        <span class="font-mono text-muted-foreground/80">
+          {i18n.count(i18n.t.common.moreItems, hidden)}
+        </span>
+      {/if}
     </div>
   {/if}
 {/snippet}
@@ -146,10 +190,12 @@
     </span>
   {/if}
 {/snippet}
-{#snippet tagPill(tag: string, l: Loc, ch: Ch, showCode = true)}
-  <AppLink href={dlgUrl.buildDialogueTagUrl(tag, l, ch)} class="archival-pill">
-    <Ic.Tag class="size-3" /><span>{dlgUrl.getQuestTagLabel(tag, i18n.t)}</span>
-    {#if showCode}<span lang="en" class="font-mono text-[10px] opacity-75">{tag}</span>{/if}
+{#snippet tagPill(tag: string, l: Loc, ch: Ch, showCode = true, cls?: string)}
+  <AppLink href={dlgUrl.buildDialogueTagUrl(tag, l, ch)} class={cn("archival-pill", cls)}>
+    <Ic.Tag class="size-3 shrink-0" /><span>{dlgUrl.getQuestTagLabel(tag, i18n.t)}</span>
+    {#if showCode}<span lang="en" class="hidden font-mono text-[10px] opacity-75 sm:inline">
+        {tag}
+      </span>{/if}
   </AppLink>
 {/snippet}
 {#snippet seriesPill(id: number, l: Loc, ch: Ch, o?: SerOpts)}

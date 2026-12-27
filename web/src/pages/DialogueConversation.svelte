@@ -5,20 +5,19 @@
 
   import AppShell from "@/components/AppShell.svelte";
   import { buildChapterLabel, localeToHtmlLang } from "@/components/dialogue/dialogue-ui.svelte";
+  import LineActionPopover from "@/components/dialogue/LineActionPopover.svelte";
   import PlayscriptConversation from "@/components/dialogue/PlayscriptConversation.svelte";
   import SpeakerActionPopover from "@/components/dialogue/SpeakerActionPopover.svelte";
   import VoiceRefsList, {
     type VoiceMenuController,
   } from "@/components/dialogue/VoiceRefsList.svelte";
-  import KeyHistoryDrawer, {
-    type HistoryTarget,
-  } from "@/components/search/KeyHistoryDrawer.svelte";
   import {
     AppLink,
     breadcrumbs,
     localeSwitcher,
     secondaryToggle,
     type BreadcrumbItem,
+    type HistoryTarget,
   } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type { DialogueConversationPageProps } from "@/generated/types";
@@ -31,15 +30,35 @@
   import { cn } from "@/lib/utils.ts";
   import { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
 
+  const loadKeyHistoryDrawer = () => import("@/components/search/KeyHistoryDrawer.svelte");
+  type KeyHistoryDrawerComp = Awaited<ReturnType<typeof loadKeyHistoryDrawer>>["default"];
+
   let p: DialogueConversationPageProps = $props();
   let showTechIds = $state(false);
+  let secondaryLoading = $state(false);
   let highlightedLineKey = $state<string | null>(null);
   let historyTarget = $state<HistoryTarget | null>(null);
+  let HistoryDrawerComp = $state.raw<KeyHistoryDrawerComp | null>(null);
+  let historyLoading: Promise<void> | null = null;
   let speakerPop = $state<SpeakerActionPopover | null>(null);
+  let linePop = $state<LineActionPopover | null>(null);
   let voicePop = $state<VoiceRefsList | null>(null);
   let lastVoiceScope: string | null = null;
   let lastLandKey: string | null = null;
   let destroyed = false;
+
+  function openHistory(target: HistoryTarget): void {
+    historyTarget = target;
+    if (!HistoryDrawerComp && !historyLoading) {
+      historyLoading = loadKeyHistoryDrawer()
+        .then((m) => {
+          if (!destroyed) HistoryDrawerComp = m.default;
+        })
+        .catch(() => {
+          historyLoading = null;
+        });
+    }
+  }
 
   const clip = new ClipboardCopy();
   const voicePlayer = new VoiceAudioController({
@@ -182,10 +201,15 @@
       preserve && typeof window !== "undefined" && window.location.hash.length > 1
         ? window.location.hash
         : null;
+    const isSecToggle = opts.secondaryLocale !== undefined && opts.locale === undefined;
+    if (isSecToggle) secondaryLoading = true;
     router.get(
       dlgUrl.buildDialogueConversationUrl(conv.conversation_key, { ...navBase, ...opts, hash }),
       {},
-      preserve ? { preserveState: true, preserveScroll: true } : {},
+      {
+        ...(preserve ? { preserveState: true, preserveScroll: true } : {}),
+        ...(isSecToggle ? { onFinish: () => (secondaryLoading = false) } : {}),
+      },
     );
   }
 </script>
@@ -240,8 +264,11 @@
               }),
             p.supported_locales,
           )}
-          {@render secondaryToggle(counterpart, p.secondary_locale !== null, () =>
-            nav({ secondaryLocale: p.secondary_locale ? null : counterpart }),
+          {@render secondaryToggle(
+            counterpart,
+            p.secondary_locale !== null,
+            () => nav({ secondaryLocale: p.secondary_locale ? null : counterpart }),
+            { loading: secondaryLoading },
           )}
           <button
             type="button"
@@ -271,8 +298,9 @@
       secondaryLocale={p.secondary_locale}
       {showTechIds}
       {highlightedLineKey}
-      onOpenHistory={(target) => (historyTarget = target)}
+      onOpenHistory={openHistory}
       onOpenSpeakerMenu={(tr, tgt) => speakerPop?.open(tr, tgt)}
+      onOpenLineMenu={(tr, tgt, kb) => linePop?.open(tr, tgt, kb)}
       {voiceMenu}
       {...voiceProps}
       onJumpToNode={(_k, nodeId) => void jumpToNode(nodeId)}
@@ -281,13 +309,16 @@
       copiedId={clip.copiedId}
     />
   </div>
-  <KeyHistoryDrawer
-    target={historyTarget}
-    versions={p.versions}
-    shortSha={p.bundle.short_sha}
-    onClose={() => (historyTarget = null)}
-  />
+  {#if HistoryDrawerComp}
+    <HistoryDrawerComp
+      target={historyTarget}
+      versions={p.versions}
+      shortSha={p.bundle.short_sha}
+      onClose={() => (historyTarget = null)}
+    />
+  {/if}
   <SpeakerActionPopover bind:this={speakerPop} />
+  <LineActionPopover bind:this={linePop} copiedId={clip.copiedId} />
   <VoiceRefsList
     asPopover
     bind:this={voicePop}

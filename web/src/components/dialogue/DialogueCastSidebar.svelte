@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
+
   import * as dui from "@/components/dialogue/dialogue-ui.svelte";
   import * as sh from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
@@ -7,6 +10,7 @@
   import { buildDialogueCollectionUrl } from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
+  import { DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   const ASIDE_CLS =
@@ -17,6 +21,9 @@
   const ROW_D = "flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs";
   const N_C = "truncate font-medium text-foreground";
   const S_IN = { surface: "background", class: "w-full shrink-0" } as const;
+  const MAX_VARIANTS = 5;
+  const VAR_MORE_BTN =
+    "ui-hit-expand ms-2.5 w-fit py-0.5 text-[10px] font-medium text-primary hover:underline";
   const CHIP_O = { showIcon: false, compact: true } as const;
   let p: {
     channel: Channel;
@@ -38,6 +45,16 @@
   const cues = $derived(p.voiceCues ?? []);
   const resetKey = $derived(`${p.channel}:${p.locale}:${p.scopeKey}:${pri}`);
   let query = $derived.by(() => (void resetKey, ""));
+  const expVars = new SvelteSet<string>();
+  const debouncedQ = new DebouncedValue("", 135);
+  $effect(() => {
+    void resetKey;
+    debouncedQ.flush("");
+    expVars.clear();
+  });
+  onDestroy(debouncedQ.dispose);
+  const togVar = (k: string) => (expVars.has(k) ? expVars.delete(k) : expVars.add(k));
+  const effQ = $derived(debouncedQ.value);
   const lang = $derived(dui.localeToHtmlLang(p.locale));
   const rt = $derived(i18n.t.dialogue.reader);
   const cm = $derived(i18n.t.common);
@@ -66,7 +83,7 @@
   const rows = $derived.by(() => {
     if (pri)
       return cues
-        .filter((c) => dui.matchesVoiceCueQuery(c, query))
+        .filter((c) => dui.matchesVoiceCueQuery(c, effQ))
         .map((c) => {
           const lbl = formatVoiceCueLabel(c);
           const cid = resolveCueCid(c);
@@ -74,7 +91,7 @@
           return [voiceCueKey(c), lbl, c.voiced_line_count, u, c.sample_file, false] as const;
         });
     return p.speakers
-      .filter((sp) => matchesSpeakerQuery(sp, query))
+      .filter((sp) => matchesSpeakerQuery(sp, effQ))
       .map((sp) => {
         const fb = Boolean(sp.is_metadata_fallback);
         const u = fb ? null : p.speakerSearchHref(sp.name);
@@ -86,7 +103,9 @@
   const emptyO = $derived({
     compact: true,
     message: cm.emptyFiltered,
-    ...(query.trim() ? { actionLabel: cm.clearFilters, onAction: () => (query = "") } : {}),
+    ...(query.trim()
+      ? { actionLabel: cm.clearFilters, onAction: () => ((query = ""), debouncedQ.flush("")) }
+      : {}),
   });
 </script>
 
@@ -95,7 +114,14 @@
     <HeadIcon class="size-4 text-primary" />
     <h2 class="text-sm font-semibold">{heading}</h2>
   </div>
-  <sh.SearchInput bind:value={query} placeholder={ph} ariaLabel={ph} {...S_IN} />
+  <sh.SearchInput
+    bind:value={query}
+    oninput={() => debouncedQ.set(query)}
+    onclear={() => debouncedQ.flush("")}
+    placeholder={ph}
+    ariaLabel={ph}
+    {...S_IN}
+  />
   <div class="flex flex-col gap-3 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
     {#if !rows.length}
       {@render sh.emptyState(emptyO)}
@@ -108,7 +134,13 @@
               {label}
             </svelte:element>
             {#if fb}
-              <span data-tone="warn" data-size="xs" class="ui-badge">{cm.metadata}</span>
+              <sh.TouchHint
+                label={cm.metadata}
+                title={cm.metadata}
+                text={rt.metadataFallbackTooltip}
+                tone="warn"
+                size="xs"
+              />
             {:else}
               <span class="ui-meta-xs inline-flex shrink-0 items-center gap-1">
                 {i18n.num(count)}
@@ -116,12 +148,29 @@
               </span>
             {/if}
           {/snippet}
-          <li>
+          {const totalVars = $derived(dui.countSpeakerVariants(ov, ti))}
+          {const varExp = $derived(expVars.has(key))}
+          <li class="flex flex-col">
             {#if href !== null}
               <sh.AppLink {href} {title} class={ROW_A}>
                 <div class="flex items-center justify-between gap-2 text-xs">{@render head()}</div>
-                {@render dui.speakerVariants(p.locale, ov, ti)}
+                {@render dui.speakerVariants(p.locale, ov, ti, {
+                  maxItems: MAX_VARIANTS,
+                  query: effQ,
+                  expanded: varExp,
+                  hideOverflowLabel: true,
+                })}
               </sh.AppLink>
+              {#if totalVars > MAX_VARIANTS}
+                <button
+                  type="button"
+                  aria-expanded={varExp}
+                  onclick={() => togVar(key)}
+                  class={VAR_MORE_BTN}
+                >
+                  {varExp ? cm.showFewer : i18n.count(cm.moreItems, totalVars - MAX_VARIANTS)}
+                </button>
+              {/if}
             {:else}
               <div {title} class={ROW_D}>{@render head()}</div>
             {/if}
@@ -134,7 +183,10 @@
       <div class="ui-stack-sm border-t border-border-subtle pt-3">
         <span class={FTR_CLS}>
           {#if !showMeta}<Ic.Volume2 class="size-3 text-primary" />{/if}
-          {sh.parenCount(fLbl, (showMeta ? metaSp : cues).length)}
+          <span>{sh.parenCount(fLbl, (showMeta ? metaSp : cues).length)}</span>
+          {#if showMeta}
+            <sh.TouchHint variant="icon" title={cm.metadata} text={rt.metadataFallbackTooltip} />
+          {/if}
         </span>
         <div lang={showMeta ? lang : undefined} class="flex flex-wrap gap-1">
           {#if showMeta}

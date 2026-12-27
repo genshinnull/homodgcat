@@ -26,7 +26,7 @@
   const LISTBOX_ID = "dialogue-quick-jump-listbox";
   const OPT_PFX = "dialogue-quick-jump-opt-";
   const OPT_META =
-    "inline-flex max-w-[45%] shrink-0 items-center gap-1 truncate text-[11px] text-muted-foreground";
+    "flex min-w-0 items-center gap-1 pl-5.5 text-[11px] text-muted-foreground sm:inline-flex sm:max-w-[45%] sm:shrink-0 sm:pl-0";
   const KBD_C =
     "pointer-events-none absolute top-1/2 right-2 hidden -translate-y-1/2 items-center rounded border border-border bg-surface-subtle px-1.5 py-px font-mono text-[10px] font-medium text-muted-foreground sm:inline-flex";
   const GRP_H = "px-2.5 py-1 text-[11px] font-semibold tracking-wide text-muted-foreground";
@@ -42,7 +42,12 @@
     spellcheck: false,
     maxlength: df.MAX_AUTOCOMPLETE_QUERY_CHARS,
   } as const;
-  const OPT_A = { type: "button", tabindex: -1, class: "ui-option rounded-lg py-2" } as const;
+  const OPT_A = {
+    type: "button",
+    tabindex: -1,
+    class:
+      "ui-option min-h-11 flex-col items-stretch justify-center gap-0.5 rounded-lg py-2 sm:min-h-0 sm:flex-row sm:items-center sm:justify-between sm:gap-2",
+  } as const;
   let p: {
     channel: su.Channel;
     locale: su.Locale;
@@ -207,15 +212,22 @@
   >
     <span class="flex min-w-0 items-center gap-2">
       <Icon class={ic} />
-      <span lang={isData ? lang : undefined} class="min-w-0 truncate font-medium">{label}</span>
+      <span lang={isData ? lang : undefined} class="min-w-0 flex-1 truncate font-medium">
+        {label}
+      </span>
+      {#if sp}<Ic.ArrowUpRight class="size-3 shrink-0 text-muted-foreground sm:hidden" />{/if}
     </span>
-    <span class={OPT_META}>
-      {#if pfx}<span class="shrink-0">{pfx}</span>{/if}
-      {#if pfx && dataT}<span aria-hidden="true">·</span>{/if}
-      {#if dataT}<span {lang} class="min-w-0 truncate">{dataT}</span>{/if}
-      {#if code}<span lang={sp ? undefined : "en"} class="truncate font-mono">{code}</span>{/if}
-      {#if sp}<Ic.ArrowUpRight class="size-3 shrink-0" />{/if}
-    </span>
+    {#if pfx || dataT || code || sp}
+      <span class={OPT_META}>
+        {#if pfx}<span class="shrink-0">{pfx}</span>{/if}
+        {#if pfx && dataT}<span aria-hidden="true" class="shrink-0">·</span>{/if}
+        {#if dataT}<span {lang} class="min-w-0 truncate">{dataT}</span>{/if}
+        {#if code}<span lang={sp ? undefined : "en"} class="min-w-0 truncate font-mono">
+            {code}
+          </span>{/if}
+        {#if sp}<Ic.ArrowUpRight class="hidden size-3 shrink-0 sm:inline" />{/if}
+      </span>
+    {/if}
   </button>
 {/snippet}
 <svelte:window onkeydown={onWinKey} />

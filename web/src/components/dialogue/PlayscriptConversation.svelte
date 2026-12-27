@@ -4,6 +4,7 @@
   import ScrollText from "@lucide/svelte/icons/scroll-text";
 
   import * as dui from "@/components/dialogue/dialogue-ui.svelte";
+  import type { LineActionTarget } from "@/components/dialogue/LineActionPopover.svelte";
   import type { SpeakerMenuTarget } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import VoiceRefsList, {
     buildVoiceLangOptions,
@@ -12,8 +13,7 @@
   } from "@/components/dialogue/VoiceRefsList.svelte";
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
-  import type { HistoryTarget } from "@/components/search/KeyHistoryDrawer.svelte";
-  import { AppLink } from "@/components/shared";
+  import { AppLink, type HistoryTarget } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type * as T from "@/generated/types";
   import { createBilingualGridAttachment } from "@/lib/bilingual-grid.ts";
@@ -46,6 +46,7 @@
     showConversationHeader?: boolean;
     onOpenHistory: (target: HistoryTarget) => void;
     onOpenSpeakerMenu?: (trigger: HTMLElement, target: SpeakerMenuTarget) => void;
+    onOpenLineMenu?: (trigger: HTMLElement, target: LineActionTarget, isKeyboard?: boolean) => void;
     voiceMenu?: VoiceMenuController;
     onJumpToNode: (convKey: string, nodeId: number) => void;
     onCopyPermalink: (convKey: string, nodeId: number) => void;
@@ -59,7 +60,7 @@
     pause: ["border-border bg-accent/60 text-accent-foreground", "pausedVoicePopover"],
     off: ["text-muted-foreground/65", "openVoicePopover"],
     ok: [VOICE_OK, "openVoicePopover"],
-    none: ["text-muted-foreground/35 hover:text-muted-foreground", "audioUnavailablePopover"],
+    none: ["text-muted-foreground/65 hover:text-muted-foreground", "audioUnavailablePopover"],
   } as const;
   const CH_TONE = [
     ["border-primary/30 text-primary", "text-primary"],
@@ -75,7 +76,9 @@
   const MUTED_XS = "text-xs break-words text-muted-foreground";
   const SPK_NAME = "text-sm font-semibold break-words text-foreground";
   const SPK_LINK =
-    "decoration-primary/50 underline-offset-2 group-hover/spk:text-primary group-hover/spk:underline";
+    "underline decoration-muted-foreground/45 decoration-dotted underline-offset-4 group-hover/spk:text-primary group-hover/spk:decoration-primary/60 group-hover/spk:decoration-solid";
+  const MORE_C =
+    "ui-icon-btn ui-hit-expand border-transparent bg-transparent text-muted-foreground/65 hover:text-foreground sm:hidden";
   const SPK_BTN =
     "group/spk inline-flex max-w-full cursor-pointer flex-col items-start rounded-md text-left leading-snug focus-visible:outline-offset-2";
   const BACK_C =
@@ -154,7 +157,10 @@
     });
   const selVL = (k: string) => (l: string) => p.voicePlayer?.selectLanguage(l, k);
   const vCol = (v: boolean) =>
-    cn("shrink-0", hasSec && "items-start justify-end", v ? "flex" : "hidden md:flex");
+    cn(
+      "shrink-0 items-start justify-end gap-0.5",
+      v ? "flex" : hasSec ? "flex sm:hidden md:flex" : "flex sm:hidden",
+    );
   const grpCls = (d: number) => {
     const b = d > 0 && "border-l-2 border-border pl-3";
     return cn("flex flex-col gap-1.5", b, dui.DEPTH_MARGIN[Math.min(d, 4)]);
@@ -242,7 +248,7 @@
     const [priChg, secChg] = [line.change?.kind ?? null, line.secondary?.change?.kind ?? null];
     return { key, ck, pinned, playing, cls, hv, spotColor, priChg, secChg };
   }
-  const actOpts = (l: Line, mode?: ActMode, hasVoiceButton?: boolean) => {
+  const actOpts = (l: Line, mode?: ActMode, hasVoiceButton?: boolean, cls?: string) => {
     const [nid, sTxt] = [l.dialog_node_id, l.secondary?.text];
     const [copyLineId, copyLinkId] = [`line:${cKey}:${nid}`, `link:${cKey}:${nid}`];
     const txt = hasSec && sTxt ? `${l.text ?? ""}\n${sTxt}` : (l.text ?? "");
@@ -256,10 +262,25 @@
       copyLinkId,
       mode,
       hasVoiceButton,
+      class: cls,
       onCopyLine,
       onCopyPermalink,
       onOpenHistory,
     };
+  };
+  const openLineMenu = (el: HTMLElement, l: Line, kb: boolean) => {
+    const o = actOpts(l);
+    p.onOpenLineMenu?.(
+      el,
+      {
+        copyLineId: o.copyLineId,
+        copyLinkId: o.copyLinkId,
+        onCopyLine: o.onCopyLine,
+        onCopyPermalink: o.onCopyPermalink,
+        onOpenHistory: o.onOpenHistory,
+      },
+      kb,
+    );
   };
 </script>
 
@@ -281,6 +302,12 @@
           <span class="shrink-0 text-xs text-muted-foreground" aria-hidden="true">→</span>
         {/if}
         <span {lang} class={cn(SPK_NAME, isBtn && SPK_LINK)}>{sig.displayName}</span>
+        {#if isBtn}
+          <Ic.ChevronDown
+            class="size-3 shrink-0 self-center text-muted-foreground/55 transition-colors group-hover/spk:text-primary"
+            aria-hidden="true"
+          />
+        {/if}
       </div>
       {#if sig.title !== null}
         <span {lang} class={cn(MUTED_XS, hasDot && "pl-3.5")}>{sig.title}</span>
@@ -301,6 +328,19 @@
         {@render inner(false)}
       </div>{/if}
   {:else if !hideNarrator}<div class="ui-italic-note">{dt.reader.narratorLabel}</div>{/if}
+{/snippet}
+{#snippet moreBtn(line: Line)}
+  {#if p.onOpenLineMenu !== undefined}
+    <button
+      {...DLG_A}
+      aria-label={dt.reader.lineActions}
+      title={dt.reader.lineActions}
+      onclick={(e) => openLineMenu(e.currentTarget, line, e.detail === 0)}
+      class={MORE_C}
+    >
+      <Ic.EllipsisVertical class="size-3.5" aria-hidden="true" />
+    </button>
+  {/if}
 {/snippet}
 {#snippet vBtn(line: Line, key: string)}
   {const vb = $derived(voiceBtnInfo(line, key))}
@@ -406,14 +446,19 @@
   >
     {#if g.isChoice}
       {const [pT, iT] = $derived(CH_TONE[g.isPairedExit ? 1 : 0])}
-      <div class="ui-between mb-1">
-        <div class="flex items-center gap-1.5">
-          <Ic.CornerDownRight class={cn("size-3.5", iT)} />
+      <div class="mb-1 flex flex-nowrap items-center justify-between gap-2">
+        <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+          <Ic.CornerDownRight class={cn("size-3.5 shrink-0", iT)} />
           <span class={cn("archival-pill bg-card font-medium", pT)}>{dt.reader.choiceBadge}</span>
           {@render chgBadge(st.ck)}
-          {@render vBtn(line, st.key)}
         </div>
-        {#if !p.showTechIds}{@render dui.lineActions(actOpts(line, "choice"))}{/if}
+        {#if !p.showTechIds}
+          <div class="flex shrink-0 items-center gap-0.5 sm:gap-1">
+            {@render dui.lineActions(actOpts(line, "choice", false, "hidden sm:flex"))}
+            {@render vBtn(line, st.key)}
+            {@render moreBtn(line)}
+          </div>
+        {/if}
       </div>
     {/if}
     <div class={cn("flex items-start gap-2", hasSec && ["md:grid md:gap-0", biGrid])}>
@@ -441,9 +486,10 @@
           {@render edges(line, g.exitHints, true)}
         </div>
       {/if}
-      {#if !p.showTechIds && (hasSec || st.hv)}
+      {#if !p.showTechIds && (!g.isChoice || hasSec)}
         <div class={vCol(st.hv)}>
           {#if st.hv}{@render vBtn(line, st.key)}{/if}
+          {#if !g.isChoice}{@render moreBtn(line)}{/if}
         </div>
       {/if}
     </div>
@@ -454,13 +500,17 @@
 <article id={`conv-${cKey}`} tabindex="-1" data-conversation-key={cKey} class={ART_C}>
   {#if p.showConversationHeader || p.showTechIds}
     {const openLbl = $derived(dt.reader.openConversation)}
-    <header class="ui-between border-b border-border-subtle pb-2 text-xs text-muted-foreground">
-      <div class="ui-row font-mono">
+    <header
+      class="flex flex-nowrap items-start justify-between gap-2 border-b border-border-subtle pb-2 text-xs text-muted-foreground"
+    >
+      <div class="ui-row min-w-0 flex-1 font-mono">
         {#if conv.talk_id != null}<span lang="en">talk:{conv.talk_id}</span>{/if}
         {#if conv.talk_type}<span lang="en" class="archival-code">{conv.talk_type}</span>{/if}
-        <span lang="en" class="text-[11px] opacity-80">{cKey}</span>
+        <span lang="en" class="min-w-0 text-[11px] [overflow-wrap:anywhere] break-words opacity-80">
+          {cKey}
+        </span>
       </div>
-      <AppLink href={convHref} aria-label={openLbl} title={openLbl} class={OPEN_C}>
+      <AppLink href={convHref} aria-label={openLbl} title={openLbl} class={cn(OPEN_C, "shrink-0")}>
         <Ic.ArrowUpRight class="size-3.5" />
       </AppLink>
     </header>
