@@ -14,7 +14,6 @@
     showPopover(options?: { source?: HTMLElement }): void;
     hidePopover(): void;
   }
-
   interface Props {
     align?: "start" | "end";
     hoverBridge?: boolean;
@@ -27,245 +26,220 @@
   }
 
   let p: Props = $props();
-  let popoverEl = $state<AnchorablePopoverElement | null>(null);
+  let el = $state<AnchorablePopoverElement | null>(null);
   let target = $state<T | null>(null);
-  let activeTrigger = $state<HTMLElement | null>(null);
-  let isPinned = $state(false);
-  let isAnchored = $state(false);
-  let popTop = $state(0);
-  let popLeft = $state(0);
+  let trigger = $state<HTMLElement | null>(null);
+  let pinned = $state(false);
+  let anchored = $state(false);
+  let top = $state(0);
+  let left = $state(0);
 
   const timers: Record<"open" | "close" | "dismiss", ReturnType<typeof setTimeout> | null> = {
     open: null,
     close: null,
     dismiss: null,
   };
-  let pendingTrigger: HTMLElement | null = null;
-  let dismissedTrigger: HTMLElement | null = null;
-  let dismissedWasPinned = false;
-  let suppressPreviewTrigger: HTMLElement | null = null;
+  let pending: HTMLElement | null = null;
+  let dismissed: HTMLElement | null = null;
+  let dismissedPinned = false;
+  let suppressPreview: HTMLElement | null = null;
   let switching = false;
 
-  const stopTimer = (k: keyof typeof timers): void => {
+  const stop = (k: keyof typeof timers) => {
     if (timers[k] !== null) clearTimeout(timers[k]);
     timers[k] = null;
-    if (k === "open") pendingTrigger = null;
-    if (k === "dismiss") [dismissedTrigger, dismissedWasPinned] = [null, false];
+    if (k === "open") pending = null;
+    if (k === "dismiss") [dismissed, dismissedPinned] = [null, false];
   };
-  const stopAllTimers = (): void => (stopTimer("open"), stopTimer("close"), stopTimer("dismiss"));
-  const holdHover = (): boolean => isPinned || (p.preventHoverClose?.(target) ?? false);
-  const setExpanded = (el: HTMLElement | null, val: boolean): void => {
-    if (el?.isConnected) el.setAttribute("aria-expanded", String(val));
-  };
-  const focusFirst = (el: HTMLElement): void =>
-    el
+  const stopAll = () => (stop("open"), stop("close"), stop("dismiss"));
+  const holdHover = () => pinned || (p.preventHoverClose?.(target) ?? false);
+  const setExp = (node: HTMLElement | null, v: boolean) =>
+    node?.isConnected && node.setAttribute("aria-expanded", String(v));
+  const focusFirst = (node: HTMLElement) =>
+    node
       .querySelector<HTMLElement>("[data-popover-action], a[href], button:not([disabled])")
       ?.focus({ preventScroll: true });
 
-  onDestroy(() => (stopAllTimers(), setExpanded(activeTrigger, false)));
+  onDestroy(() => (stopAll(), setExp(trigger, false)));
 
-  function positionFallback(triggerEl: HTMLElement, el: HTMLElement): void {
+  function placeFallback(tr: HTMLElement, node: HTMLElement): void {
     if (typeof window === "undefined") return;
-    const r = triggerEl.getBoundingClientRect();
-    const w = el.offsetWidth || (p.fallbackWidth ?? 256);
-    const h = el.offsetHeight || (p.fallbackHeight ?? 168);
+    const r = tr.getBoundingClientRect();
+    const w = node.offsetWidth || (p.fallbackWidth ?? 256);
+    const h = node.offsetHeight || (p.fallbackHeight ?? 168);
     const m = 8;
     const clamp = (v: number, hi: number) => Math.max(m, Math.min(v, Math.max(m, hi)));
-    popLeft = clamp(p.align === "end" ? r.right - w : r.left, window.innerWidth - w - m);
+    left = clamp(p.align === "end" ? r.right - w : r.left, window.innerWidth - w - m);
     const below = r.bottom + 6;
-    popTop =
+    top =
       below + h + m > window.innerHeight && r.top - h - 6 >= m
         ? Math.max(m, r.top - h - 6)
         : clamp(below, window.innerHeight - h - m);
   }
 
   export function pin(): void {
-    if (!activeTrigger) return;
-    stopTimer("close");
-    isPinned = true;
+    if (!trigger) return;
+    stop("close");
+    pinned = true;
   }
-
   export function close(restoreFocus = false): void {
-    stopAllTimers();
-    const prev = activeTrigger;
-    activeTrigger = null;
-    isPinned = false;
-    setExpanded(prev, false);
-    if (popoverEl?.matches(":popover-open")) popoverEl.hidePopover();
+    stopAll();
+    const prev = trigger;
+    trigger = null;
+    pinned = false;
+    setExp(prev, false);
+    if (el?.matches(":popover-open")) el.hidePopover();
     if (restoreFocus && prev?.isConnected) {
-      suppressPreviewTrigger = prev;
+      suppressPreview = prev;
       prev.focus({ preventScroll: true });
-      suppressPreviewTrigger = null;
+      suppressPreview = null;
     }
   }
 
-  function showForTrigger(
-    triggerEl: HTMLElement,
-    nextTarget: T,
-    shouldFocus: boolean,
-    pinned: boolean,
-  ): void {
-    if (!popoverEl || !triggerEl.isConnected) return;
-    stopTimer("dismiss");
-    if (popoverEl.matches(":popover-open")) {
+  function show(tr: HTMLElement, next: T, focus: boolean, isPin: boolean): void {
+    if (!el || !tr.isConnected) return;
+    stop("dismiss");
+    if (el.matches(":popover-open")) {
       switching = true;
-      setExpanded(activeTrigger, false);
-      popoverEl.hidePopover();
+      setExp(trigger, false);
+      el.hidePopover();
       switching = false;
     }
-    target = nextTarget;
-    activeTrigger = triggerEl;
-    isPinned = pinned;
+    [target, trigger, pinned] = [next, tr, isPin];
     const useAnchor =
       typeof CSS !== "undefined" &&
       Boolean(CSS.supports?.("position-area: block-end")) &&
       typeof ToggleEvent !== "undefined" &&
       "source" in ToggleEvent.prototype;
-    isAnchored = useAnchor;
+    anchored = useAnchor;
     void tick().then(() => {
-      if (activeTrigger !== triggerEl) return;
-      if (!popoverEl || !triggerEl.isConnected) {
-        setExpanded(triggerEl, false);
-        activeTrigger = null;
-        isPinned = false;
+      if (trigger !== tr) return;
+      if (!el || !tr.isConnected) {
+        setExp(tr, false);
+        trigger = null;
+        pinned = false;
         return;
       }
-      let anchoredOk = false;
+      let ok = false;
       if (useAnchor) {
         try {
-          popoverEl.showPopover({ source: triggerEl });
-          anchoredOk = true;
+          el.showPopover({ source: tr });
+          ok = true;
         } catch {
-          isAnchored = false;
+          anchored = false;
         }
       }
-      if (!anchoredOk) {
-        positionFallback(triggerEl, popoverEl);
-        popoverEl.showPopover();
-        positionFallback(triggerEl, popoverEl);
+      if (!ok) {
+        placeFallback(tr, el);
+        el.showPopover();
+        placeFallback(tr, el);
       }
-      setExpanded(triggerEl, true);
-      if (shouldFocus) focusFirst(popoverEl);
+      setExp(tr, true);
+      if (focus) focusFirst(el);
     });
   }
 
-  export function preview(triggerEl: HTMLElement, nextTarget: T): void {
-    if (!popoverEl || suppressPreviewTrigger === triggerEl) return;
-    const active = popoverEl.matches(":popover-open") || activeTrigger !== null;
-    if (active && activeTrigger !== triggerEl && holdHover()) return;
-    stopTimer("close");
-    if (active && activeTrigger === triggerEl) return;
-    stopTimer("open");
-    if (active) return showForTrigger(triggerEl, nextTarget, false, false);
-    pendingTrigger = triggerEl;
+  export function preview(tr: HTMLElement, next: T): void {
+    if (!el || suppressPreview === tr) return;
+    const active = el.matches(":popover-open") || trigger !== null;
+    if (active && trigger !== tr && holdHover()) return;
+    stop("close");
+    if (active && trigger === tr) return;
+    stop("open");
+    if (active) return show(tr, next, false, false);
+    pending = tr;
     timers.open = setTimeout(() => {
       timers.open = null;
-      if (pendingTrigger === triggerEl) {
-        pendingTrigger = null;
-        showForTrigger(triggerEl, nextTarget, false, false);
+      if (pending === tr) {
+        pending = null;
+        show(tr, next, false, false);
       }
     }, 110);
   }
 
-  export function scheduleClose(
-    triggerEl: HTMLElement,
-    relatedTarget: EventTarget | null = null,
-  ): void {
-    if (pendingTrigger === triggerEl) stopTimer("open");
-    if (relatedTarget instanceof Node && popoverEl?.contains(relatedTarget)) return;
-    if (activeTrigger !== triggerEl || holdHover()) return;
-    stopTimer("close");
+  export function scheduleClose(tr: HTMLElement, rel: EventTarget | null = null): void {
+    if (pending === tr) stop("open");
+    if ((rel instanceof Node && el?.contains(rel)) || trigger !== tr || holdHover()) return;
+    stop("close");
     timers.close = setTimeout(() => {
       timers.close = null;
-      if (activeTrigger === triggerEl && !holdHover()) close(false);
+      if (trigger === tr && !holdHover()) close(false);
     }, 180);
   }
 
-  export function open(triggerEl: HTMLElement, nextTarget: T, isKeyboard = false): void {
-    if (!popoverEl) return;
-    stopTimer("open");
-    stopTimer("close");
-    const wasOpen = popoverEl.matches(":popover-open");
-    if (wasOpen && activeTrigger === triggerEl) {
-      if (!isPinned) {
-        isPinned = true;
-        if (isKeyboard) focusFirst(popoverEl);
-      } else if (isKeyboard && !popoverEl.contains(document.activeElement)) {
-        focusFirst(popoverEl);
-      } else {
-        close(true);
-      }
+  export function open(tr: HTMLElement, next: T, kb = false): void {
+    if (!el) return;
+    stop("open");
+    stop("close");
+    const wasOpen = el.matches(":popover-open");
+    if (wasOpen && trigger === tr) {
+      if (!pinned) {
+        pinned = true;
+        if (kb) focusFirst(el);
+      } else if (kb && !el.contains(document.activeElement)) focusFirst(el);
+      else close(true);
       return;
     }
-    if (!wasOpen && dismissedTrigger === triggerEl) {
-      const wasPinnedBefore = dismissedWasPinned;
-      stopTimer("dismiss");
-      if (!wasPinnedBefore) showForTrigger(triggerEl, nextTarget, isKeyboard, true);
+    if (!wasOpen && dismissed === tr) {
+      const wasPin = dismissedPinned;
+      stop("dismiss");
+      if (!wasPin) show(tr, next, kb, true);
       return;
     }
-    stopTimer("dismiss");
-    showForTrigger(triggerEl, nextTarget, true, true);
+    stop("dismiss");
+    show(tr, next, true, true);
   }
 
-  function handleBeforeToggle(event: ToggleEvent): void {
-    if (event.newState !== "closed" || switching) return;
-    stopTimer("close");
-    const wasPinned = isPinned;
-    isPinned = false;
-    if (!activeTrigger) return;
-    const closed = activeTrigger;
-    setExpanded(closed, false);
-    activeTrigger = null;
-    stopTimer("dismiss");
-    dismissedTrigger = closed;
-    dismissedWasPinned = wasPinned;
-    timers.dismiss = setTimeout(() => stopTimer("dismiss"), 0);
+  function onBeforeToggle(e: ToggleEvent): void {
+    if (e.newState !== "closed" || switching) return;
+    stop("close");
+    const wasPin = pinned;
+    pinned = false;
+    if (!trigger) return;
+    const closed = trigger;
+    setExp(closed, false);
+    trigger = null;
+    stop("dismiss");
+    [dismissed, dismissedPinned] = [closed, wasPin];
+    timers.dismiss = setTimeout(() => stop("dismiss"), 0);
   }
 
-  function handleFocusOut(event: FocusEvent): void {
-    if (!popoverEl?.matches(":popover-open") || (p.hoverBridge && holdHover())) return;
-    const rel = event.relatedTarget;
-    if (rel instanceof Node && (popoverEl.contains(rel) || rel === activeTrigger)) return;
-    if (rel === null) {
-      if (!p.hoverBridge) {
-        queueMicrotask(() => {
-          if (
-            popoverEl?.matches(":popover-open") &&
-            !popoverEl.contains(document.activeElement) &&
-            document.activeElement !== activeTrigger
-          ) {
-            close(false);
-          }
-        });
-      }
-      return;
-    }
-    close(false);
+  function onFocusOut(e: FocusEvent): void {
+    if (!el?.matches(":popover-open") || (p.hoverBridge && holdHover())) return;
+    const rel = e.relatedTarget;
+    if (rel instanceof Node && (el.contains(rel) || rel === trigger)) return;
+    if (rel !== null) return close(false);
+    if (!p.hoverBridge)
+      queueMicrotask(() => {
+        if (
+          el?.matches(":popover-open") &&
+          !el.contains(document.activeElement) &&
+          document.activeElement !== trigger
+        )
+          close(false);
+      });
   }
 
-  function handleViewportChange(): void {
-    if (isAnchored || !activeTrigger || !popoverEl?.matches(":popover-open")) return;
-    const r = activeTrigger.isConnected ? activeTrigger.getBoundingClientRect() : null;
+  function onViewport(): void {
+    if (anchored || !trigger || !el?.matches(":popover-open")) return;
+    const r = trigger.isConnected ? trigger.getBoundingClientRect() : null;
     if (
       !r ||
       r.bottom < 0 ||
       r.top > window.innerHeight ||
       r.right < 0 ||
       r.left > window.innerWidth
-    ) {
+    )
       close(false);
-    } else {
-      positionFallback(activeTrigger, popoverEl);
-    }
+    else placeFallback(trigger, el);
   }
 
   const controls: PopoverControls = { close, pin };
 </script>
 
-<svelte:window onscroll={handleViewportChange} onresize={handleViewportChange} />
-
+<svelte:window onscroll={onViewport} onresize={onViewport} />
 <div
-  bind:this={popoverEl}
+  bind:this={el}
   popover="auto"
   role="dialog"
   aria-label={typeof p.ariaLabel === "function"
@@ -274,21 +248,19 @@
       : undefined
     : p.ariaLabel}
   tabindex="-1"
-  data-anchored={isAnchored ? "true" : "false"}
+  data-anchored={anchored ? "true" : "false"}
   data-align={p.align === "end" ? "end" : undefined}
   data-hover-bridge={p.hoverBridge ? "true" : undefined}
-  onbeforetoggle={handleBeforeToggle}
-  onfocusout={handleFocusOut}
+  onbeforetoggle={onBeforeToggle}
+  onfocusout={onFocusOut}
   onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), close(true))}
   onpointerdown={p.hoverBridge ? pin : undefined}
-  onpointerenter={p.hoverBridge
-    ? (e) => e.pointerType === "mouse" && stopTimer("close")
-    : undefined}
+  onpointerenter={p.hoverBridge ? (e) => e.pointerType === "mouse" && stop("close") : undefined}
   onpointerleave={p.hoverBridge
-    ? (e) => e.pointerType === "mouse" && activeTrigger && scheduleClose(activeTrigger)
+    ? (e) => e.pointerType === "mouse" && trigger && scheduleClose(trigger)
     : undefined}
-  style:--pop-top={`${popTop}px`}
-  style:--pop-left={`${popLeft}px`}
+  style:--pop-top={`${top}px`}
+  style:--pop-left={`${left}px`}
   class={cn(
     "anchored-popover rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none",
     p.class,

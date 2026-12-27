@@ -17,143 +17,80 @@
 
 <script lang="ts">
   import Funnel from "@lucide/svelte/icons/funnel";
-  import Search from "@lucide/svelte/icons/search";
-  import X from "@lucide/svelte/icons/x";
 
-  import { localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
+  import { localeToHtmlLang } from "@/components/dialogue/dialogue-ui.svelte";
   import { AnchoredPopover, AppLink } from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import { buildTextSearchUrl, createDefaultSearchState } from "@/lib/search-url.ts";
 
-  interface Props {
+  const BASE = "ui-row-btn justify-start px-2 hover:bg-accent hover:text-accent-foreground";
+  const ROW = `${BASE} font-medium text-foreground`;
+  const EXTRA = `${BASE} min-w-0 gap-1.5 py-1 text-[11px] text-muted-foreground`;
+  const CLOSE_A = { type: "button", "data-size": "xs", "data-variant": "ghost" } as const;
+
+  let p: {
     isBounded?: boolean;
     selectedSpeakers?: ReadonlySet<string>;
     onToggleSpotlight?: (speakerName: string, target: SpeakerMenuTarget) => void;
-  }
-
-  let p: Props = $props();
-  let popoverRef: AnchoredPopover<SpeakerMenuTarget> | undefined;
+  } = $props();
+  let pop: AnchoredPopover<SpeakerMenuTarget> | undefined;
   const sm = $derived(i18n.t.dialogue.reader.speakerMenu);
+  export const open = (el: HTMLElement, next: SpeakerMenuTarget) => pop?.open(el, next);
+  const aria = (t: SpeakerMenuTarget) => i18n.fmt(sm.ariaLabel, { name: t.displayName });
 
-  export function open(triggerEl: HTMLElement, nextTarget: SpeakerMenuTarget): void {
-    popoverRef?.open(triggerEl, nextTarget);
-  }
-
-  const speakerUrl = (t: SpeakerMenuTarget, speakerName: string): string =>
-    buildTextSearchUrl(
-      createDefaultSearchState({
-        channel: t.channel,
-        locale: t.locale,
-        secondary_locale: t.secondaryLocale,
-        speaker_name: speakerName,
-      }),
-    );
-
-  function extraSearches(t: SpeakerMenuTarget, primary: string) {
-    const out: { name: string; label: string }[] = [];
-    if (t.overrideSpeakerName && t.overrideSpeakerName !== primary) {
-      out.push({
-        name: t.overrideSpeakerName,
-        label: i18n.fmt(sm.searchOverride, { name: t.overrideSpeakerName }),
-      });
-    }
-    if (
-      t.titleSpeakerName &&
-      t.titleSpeakerName !== primary &&
-      t.titleSpeakerName !== t.overrideSpeakerName
-    ) {
-      out.push({
-        name: t.titleSpeakerName,
-        label: i18n.fmt(sm.searchTitle, { name: t.titleSpeakerName }),
-      });
-    }
-    return out;
+  function menuInfo(t: SpeakerMenuTarget) {
+    const { speakerName: sp, overrideSpeakerName: ov, titleSpeakerName: ti } = t;
+    const base = { channel: t.channel, locale: t.locale, secondary_locale: t.secondaryLocale };
+    const url = (speaker_name: string) =>
+      buildTextSearchUrl(createDefaultSearchState({ ...base, speaker_name }));
+    const pri = sp ?? ov ?? ti ?? t.displayName;
+    const spot = t.spotlightSpeakerName === undefined ? sp : t.spotlightSpeakerName;
+    const links: [string, string, string, boolean][] = [];
+    const add = (n: string, tpl: string) =>
+      links.push([n, i18n.fmt(tpl, { name: n }), url(n), true]);
+    links.push([pri, i18n.t.search.searchInAllText, url(pri), false]);
+    if (ov && ov !== pri) add(ov, sm.searchOverride);
+    if (ti && ti !== pri && ti !== ov) add(ti, sm.searchTitle);
+    const subs = [sp, ti].filter((s): s is string => Boolean(s) && s !== t.displayName);
+    return { lang: localeToHtmlLang(t.locale), spot, links, subs };
   }
 </script>
 
-<AnchoredPopover
-  bind:this={popoverRef}
-  align="start"
-  fallbackWidth={256}
-  fallbackHeight={168}
-  ariaLabel={(t: SpeakerMenuTarget) => i18n.fmt(sm.ariaLabel, { name: t.displayName })}
-  class="w-64 max-w-[calc(100vw-1rem)] p-1.5"
->
-  {#snippet children(target: SpeakerMenuTarget, { close })}
-    {const lang = $derived(localeToHtmlLang(target.locale))}
-    {const primary = $derived(
-      target.speakerName ??
-        target.overrideSpeakerName ??
-        target.titleSpeakerName ??
-        target.displayName,
-    )}
-    {const spotName = $derived(
-      target.spotlightSpeakerName !== undefined ? target.spotlightSpeakerName : target.speakerName,
-    )}
-    {const canSpot = $derived(
-      Boolean(p.isBounded) && p.onToggleSpotlight !== undefined && spotName !== null,
-    )}
-    {const isSpot = $derived(spotName !== null && Boolean(p.selectedSpeakers?.has(spotName)))}
-
+<AnchoredPopover bind:this={pop} ariaLabel={aria} class="w-64 max-w-[calc(100vw-1rem)] p-1.5">
+  {#snippet children(t: SpeakerMenuTarget, { close })}
+    {const m = $derived(menuInfo(t))}
+    {const cl = $derived(i18n.t.common.close)}
+    {const n = $derived(t.displayName)}
+    {const onX = () => close(true)}
+    {const onNav = () => close(false)}
     <div class="flex items-start justify-between gap-2 border-b border-border-subtle px-2 py-1.5">
       <div class="flex min-w-0 flex-col">
-        <span {lang} class="truncate text-xs font-semibold text-foreground">
-          {target.displayName}
-        </span>
-        {#each [target.speakerName, target.titleSpeakerName] as sub, i (i)}
-          {#if sub && sub !== target.displayName}
-            <span {lang} class="truncate text-[11px] text-muted-foreground">{sub}</span>
-          {/if}
+        <span lang={m.lang} class="truncate text-xs font-semibold text-foreground">{n}</span>
+        {#each m.subs as sub, i (i)}
+          <span lang={m.lang} class="truncate text-[11px] text-muted-foreground">{sub}</span>
         {/each}
       </div>
-      <button
-        type="button"
-        onclick={() => close(true)}
-        aria-label={sm.close}
-        title={sm.close}
-        data-size="xs"
-        data-variant="ghost"
-        class="ui-icon-btn rounded-sm"
-      >
-        <X class="size-3.5" aria-hidden="true" />
+      <button {...CLOSE_A} onclick={onX} aria-label={cl} title={cl} class="ui-icon-btn rounded-sm">
+        <Ic.X class="size-3.5" />
       </button>
     </div>
-
     <div class="mt-1 flex flex-col gap-0.5 text-xs">
-      {#if canSpot && spotName !== null}
-        <button
-          type="button"
-          data-popover-action=""
-          onclick={() => {
-            close(true);
-            p.onToggleSpotlight?.(spotName, target);
-          }}
-          class="ui-row-btn justify-start px-2 font-medium text-foreground hover:bg-accent hover:text-accent-foreground"
-        >
+      {#if p.isBounded && p.onToggleSpotlight && m.spot !== null}
+        {const onSpot = () => (close(true), p.onToggleSpotlight?.(m.spot!, t))}
+        <button type="button" data-popover-action="" onclick={onSpot} class={ROW}>
           <Funnel class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-          <span>{isSpot ? sm.unspotlightInCollection : sm.spotlightInCollection}</span>
+          {p.selectedSpeakers?.has(m.spot) ? sm.unspotlightInCollection : sm.spotlightInCollection}
         </button>
       {/if}
-
-      <AppLink
-        href={speakerUrl(target, primary)}
-        data-popover-action=""
-        onclick={() => close(false)}
-        class="ui-row-btn justify-start px-2 font-medium text-foreground hover:bg-accent hover:text-accent-foreground"
-      >
-        <Search class="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-        <span>{sm.searchAllText}</span>
-      </AppLink>
-
-      {#each extraSearches(target, primary) as extra (extra.name)}
-        <div class="mt-1 border-t border-border-subtle pt-1">
-          <AppLink
-            href={speakerUrl(target, extra.name)}
-            onclick={() => close(false)}
-            class="ui-row-btn min-w-0 justify-start gap-1.5 px-2 py-1 text-[11px] text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-          >
-            <Search class="size-3 shrink-0" aria-hidden="true" />
-            <span {lang} class="truncate">{extra.label}</span>
+      {#each m.links as [name, label, href, extra] (name)}
+        {const pa = $derived(extra ? undefined : "")}
+        {const ic = $derived(extra ? "size-3 shrink-0" : "size-3.5 shrink-0 text-muted-foreground")}
+        {const lg = $derived(extra ? m.lang : undefined)}
+        <div class={extra ? "mt-1 border-t border-border-subtle pt-1" : "contents"}>
+          <AppLink {href} data-popover-action={pa} onclick={onNav} class={extra ? EXTRA : ROW}>
+            <Ic.Search class={ic} />
+            <span lang={lg} class={extra ? "truncate" : undefined}>{label}</span>
           </AppLink>
         </div>
       {/each}

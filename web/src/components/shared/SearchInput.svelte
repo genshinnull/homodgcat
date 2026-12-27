@@ -1,8 +1,7 @@
 <script lang="ts">
-  import Search from "@lucide/svelte/icons/search";
-  import X from "@lucide/svelte/icons/x";
   import type { HTMLInputAttributes } from "svelte/elements";
 
+  import * as Ic from "@/components/shared/icons.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
@@ -24,12 +23,12 @@
   } & ({ ariaLabel: string; id?: string } | { id: string; ariaLabel?: string });
 
   let { value = $bindable(""), ref = $bindable(null), ...p }: Props = $props();
-  const clearLabel = $derived(p.clearLabel ?? i18n.t.controls.clearInput);
+  const clearLbl = $derived(p.clearLabel ?? i18n.t.controls.clearInput);
   const showClear = $derived(value.length > 0 && !p.disabled);
 </script>
 
 <div class={cn("relative flex min-w-0 items-center", p.class)}>
-  <Search class="ui-input-icon left-2.5" aria-hidden="true" />
+  <Ic.Search class="ui-input-icon left-2.5" />
   <input
     bind:this={ref}
     type="search"
@@ -53,16 +52,12 @@
   {#if showClear}
     <button
       type="button"
-      onclick={() => {
-        value = "";
-        p.onclear?.();
-        ref?.focus();
-      }}
-      aria-label={clearLabel}
-      title={clearLabel}
+      onclick={() => ((value = ""), p.onclear?.(), ref?.focus())}
+      aria-label={clearLbl}
+      title={clearLbl}
       class="ui-clear-btn"
     >
-      <X class="size-3.5" aria-hidden="true" />
+      <Ic.X class="size-3.5" />
     </button>
   {/if}
 </div>

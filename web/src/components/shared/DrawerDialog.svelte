@@ -19,14 +19,12 @@
   }
 
   let { dialogEl = $bindable(null), ...p }: Props = $props();
-  let pointerDownOutside = false;
-
-  const isBackdropHit = (e: PointerEvent & { currentTarget: HTMLDialogElement }): boolean => {
+  let downOutside = false;
+  const isBackdrop = (e: PointerEvent & { currentTarget: HTMLDialogElement }) => {
     if ("closedBy" in HTMLDialogElement.prototype || e.target !== e.currentTarget) return false;
     const r = e.currentTarget.getBoundingClientRect();
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
-
   const syncModal: Attachment<HTMLDialogElement> = (dialog) => {
     const mq =
       p.closeAboveMedia && typeof window !== "undefined"
@@ -34,13 +32,9 @@
         : null;
     if (p.open && !mq?.matches) {
       if (!dialog.open) dialog.showModal();
-    } else if (dialog.open) {
-      dialog.close();
-    }
+    } else if (dialog.open) dialog.close();
     if (!mq) return;
-    const onChange = (e: MediaQueryListEvent): void => {
-      if (e.matches && dialog.open) dialog.close();
-    };
+    const onChange = (e: MediaQueryListEvent) => e.matches && dialog.open && dialog.close();
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   };
@@ -54,11 +48,11 @@
   aria-labelledby={p.ariaLabelledBy}
   onkeydown={p.onkeydown}
   onclose={() => p.open && p.onClose()}
-  onpointerdown={(e) => (pointerDownOutside = isBackdropHit(e))}
+  onpointerdown={(e) => (downOutside = isBackdrop(e))}
   onpointerup={(e) => {
-    const closeNow = pointerDownOutside && isBackdropHit(e);
-    pointerDownOutside = false;
-    if (closeNow && e.currentTarget.open) e.currentTarget.close();
+    const hit = downOutside && isBackdrop(e);
+    downOutside = false;
+    if (hit && e.currentTarget.open) e.currentTarget.close();
   }}
   class={cn(
     "flex-col overflow-hidden bg-card p-0 text-foreground open:flex",

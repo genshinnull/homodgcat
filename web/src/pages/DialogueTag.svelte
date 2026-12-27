@@ -5,13 +5,12 @@
   import AppShell from "@/components/AppShell.svelte";
   import DialogueQuestList from "@/components/dialogue/DialogueQuestList.svelte";
   import {
-    BreadcrumbNav,
-    EmptyState,
+    breadcrumbs,
+    emptyState,
     FilterPillBar,
-    LocaleSwitcher,
+    localeSwitcher,
     SearchInput,
   } from "@/components/shared";
-  import { Badge } from "@/components/ui/badge";
   import type { DialogueTagPageProps } from "@/generated/types";
   import { matchesTagQuestQuery, prepareFilterQuery } from "@/lib/dialogue-filter.ts";
   import * as dlgUrl from "@/lib/dialogue-url.ts";
@@ -25,7 +24,6 @@
   const resetKey = $derived(`${tag}:${p.locale}:${p.channel}`);
   let query = $derived.by(() => (void resetKey, ""));
   let family = $derived.by<dlgUrl.QuestFamily | null>(() => (void resetKey, null));
-
   const bt = $derived(i18n.t.dialogue.browse);
   const tagLabel = $derived(dlgUrl.getQuestTagLabel(tag, i18n.t));
   const quests = $derived(p.tag_data.quests ?? []);
@@ -37,18 +35,15 @@
     ),
   );
   const filteredActive = $derived(query.trim().length > 0 || family !== null);
-
   const idxHref = (tab: "chapters" | "tags") =>
     dlgUrl.buildDialogueIndexUrl({ channel: p.channel, locale: p.locale, tab });
-  const navigate = (locale: Locale, channel: Channel) => {
-    if (locale !== p.locale || channel !== p.channel) {
-      router.get(dlgUrl.buildDialogueTagUrl(tag, locale, channel));
-    }
-  };
+  const nav = (locale: Locale, channel: Channel) =>
+    (locale !== p.locale || channel !== p.channel) &&
+    router.get(dlgUrl.buildDialogueTagUrl(tag, locale, channel));
 </script>
 
 <svelte:head>
-  <title>{tagLabel} ({tag}) — {i18n.t.dialogue.pageTitle} — {i18n.t.siteName}</title>
+  <title>{tagLabel} ({tag}) — {i18n.t.common.dialogueBrowser} — {i18n.t.siteName}</title>
 </svelte:head>
 
 <AppShell
@@ -57,32 +52,26 @@
   locale={p.locale}
   activeNav="dialogue"
   requiresDialogue
-  onChannelSwitch={(next) => navigate(p.locale, next)}
+  onChannelSwitch={(next) => nav(p.locale, next)}
 >
   <div class="flex flex-col gap-5">
-    <div class="flex flex-col gap-3 border-b border-border pb-4">
-      <BreadcrumbNav
-        items={[
-          { label: i18n.t.dialogue.chapterPage.breadcrumbRoot, href: idxHref("chapters") },
-          { label: i18n.t.dialogue.tabs.tags, href: idxHref("tags") },
-        ]}
-      />
+    <div class="ui-page-hdr">
+      {@render breadcrumbs([
+        { label: i18n.t.nav.dialogue, href: idxHref("chapters") },
+        { label: i18n.t.dialogue.tabs.tags, href: idxHref("tags") },
+      ])}
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="flex flex-col gap-1.5">
-          <div class="flex flex-wrap items-center gap-2">
-            <Tag class="size-4 text-primary" aria-hidden="true" />
-            <h1 class="text-xl font-semibold tracking-tight">{tagLabel}</h1>
-            <Badge variant="outline" class="font-mono" lang="en">{tag}</Badge>
+          <div class="ui-row">
+            <Tag class="size-4 text-primary" />
+            <h1 class="ui-h1">{tagLabel}</h1>
+            <span class="ui-badge font-mono" data-tone="outline" data-size="md" lang="en">
+              {tag}
+            </span>
           </div>
-          <p class="text-xs text-muted-foreground">
-            {i18n.count(i18n.t.dialogue.tagPage.questsCount, quests.length)}
-          </p>
+          <p class="text-xs text-muted-foreground">{i18n.count(bt.questsCount, quests.length)}</p>
         </div>
-        <LocaleSwitcher
-          locales={p.supported_locales}
-          value={p.locale}
-          onSelect={(next) => navigate(next, p.channel)}
-        />
+        {@render localeSwitcher(p.locale, (next) => nav(next, p.channel), p.supported_locales)}
       </div>
       <FilterPillBar
         value={tag}
@@ -95,14 +84,13 @@
         class="pt-1"
       />
     </div>
-
     {#if quests.length > 0}
-      <div class="flex flex-col gap-4">
-        <search class="archival-card flex flex-col gap-3 p-3.5">
+      <div class="ui-stack">
+        <search class="ui-panel">
           <SearchInput
             bind:value={query}
-            placeholder={bt.filterTagQuestsPlaceholder}
-            ariaLabel={bt.filterTagQuestsPlaceholder}
+            placeholder={bt.filterQuestsPlaceholder}
+            ariaLabel={bt.filterQuestsPlaceholder}
             surface="background"
             class="w-full"
           />
@@ -127,15 +115,13 @@
         </div>
       </div>
     {/if}
-
     {#if !filtered.length}
-      <EmptyState
-        message={bt.emptyResults}
-        actionLabel={quests.length && filteredActive ? bt.clearFilters : undefined}
-        onAction={quests.length && filteredActive
-          ? () => ((query = ""), (family = null))
-          : undefined}
-      />
+      {@render emptyState({
+        message: i18n.t.common.emptyFiltered,
+        actionLabel: quests.length && filteredActive ? i18n.t.common.clearFilters : undefined,
+        onAction:
+          quests.length && filteredActive ? () => ((query = ""), (family = null)) : undefined,
+      })}
     {:else}
       <DialogueQuestList
         quests={filtered}

@@ -1,51 +1,26 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
   import Archive from "@lucide/svelte/icons/archive";
-  import ArrowRight from "@lucide/svelte/icons/arrow-right";
-  import BookOpen from "@lucide/svelte/icons/book-open";
-  import Calendar from "@lucide/svelte/icons/calendar";
   import Compass from "@lucide/svelte/icons/compass";
-  import EyeOff from "@lucide/svelte/icons/eye-off";
   import Gamepad2 from "@lucide/svelte/icons/gamepad-2";
-  import Layers from "@lucide/svelte/icons/layers";
-  import ListChecks from "@lucide/svelte/icons/list-checks";
-  import Search from "@lucide/svelte/icons/search";
-  import Tag from "@lucide/svelte/icons/tag";
-  import Users from "@lucide/svelte/icons/users";
-  import Volume2 from "@lucide/svelte/icons/volume-2";
   import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { buildChapterLabel, localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
+  import * as dui from "@/components/dialogue/dialogue-ui.svelte";
   import DialogueQuickJump from "@/components/dialogue/DialogueQuickJump.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import {
-    AppLink,
-    EmptyState,
-    FilterPillBar,
-    LocaleSwitcher,
-    SearchInput,
-    SegmentedToggle,
-    StatusBadge,
-    type FilterPillOption,
-  } from "@/components/shared";
-  import { Badge } from "@/components/ui/badge";
-  import { Button } from "@/components/ui/button";
+  import * as sh from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
   import type { DialogueIndexPageProps, DialogueIndexQueryState } from "@/generated/types";
-  import * as dlgFilter from "@/lib/dialogue-filter.ts";
-  import * as dlgUrl from "@/lib/dialogue-url.ts";
+  import * as df from "@/lib/dialogue-filter.ts";
+  import * as du from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import { replaceInertiaUrlState } from "@/lib/inertia-history.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
   import { cn } from "@/lib/utils.ts";
 
-  interface CardBadge {
-    label: string;
-    outline?: boolean;
-    mono?: boolean;
-    lang?: string;
-  }
-  interface BrowseCard {
+  type CardBadge = { label: string; outline?: boolean; mono?: boolean; lang?: string };
+  type BrowseCard = {
     key: string | number;
     href: string;
     title: string;
@@ -63,42 +38,46 @@
     redacted?: number | null;
     voiced?: number | null;
     tight?: boolean;
-  }
+  };
 
-  const CHAPTER_FAMILIES: readonly dlgUrl.QuestFamily[] = ["AQ", "LQ", "EQ", "WQ"];
-  const QUEST_FAMILIES: readonly dlgUrl.QuestFamily[] = ["AQ", "LQ", "EQ", "WQ", "IQ"];
-  const MODE_SUBS: readonly dlgUrl.DialogueModeSub[] = ["homeworld", "gcg", "role_combat"];
+  const FAMS: readonly du.QuestFamily[] = ["AQ", "LQ", "EQ", "WQ", "IQ"];
+  const MODES: readonly du.DialogueModeSub[] = ["homeworld", "gcg", "role_combat"];
   const LQ_STYLES = [
     "CHAPTER_STYLE_TYPE_PERSONALLINE",
     "CHAPTER_STYLE_TYPE_COOP_QUEST",
     "CHAPTER_STYLE_TYPE_TRIBAL",
   ] as const;
-  const STRETCHED_CARD_CLS =
-    "archival-card relative flex flex-col justify-between gap-3 p-4 transition-colors has-[[data-card-link]:focus-visible]:outline-2 has-[[data-card-link]:focus-visible]:outline-offset-2 has-[[data-card-link]:focus-visible]:outline-ring has-[[data-card-link]:hover]:border-primary/50 has-[[data-card-link]:hover]:bg-surface-subtle [&:has([data-card-link]:hover)_[data-card-arrow]]:translate-x-0.5 [&:has([data-card-link]:hover)_[data-card-arrow]]:text-primary [&:has([data-card-link]:hover)_[data-card-title]]:text-primary";
-  const LINK_CARD_CLS =
-    "archival-card group flex flex-col justify-between p-4 transition-colors hover:border-primary/50 hover:bg-surface-subtle focus-visible:outline-offset-2";
+  const TAB_CNT =
+    "rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground";
+  const HDR_ROW =
+    "flex min-h-8.5 flex-wrap items-center justify-between gap-2.5 sm:flex-nowrap sm:gap-3";
+  const CARD_A = "outline-none after:absolute after:inset-0 focus-visible:outline-none";
+  const FAM_A = {
+    "data-tone": "sec",
+    "data-size": "md",
+    lang: "en",
+    class: "ui-badge font-mono",
+  } as const;
+  const { count: cnt, fmt, num } = i18n;
 
   let p: DialogueIndexPageProps = $props();
   const s = $derived(p.state);
   const dt = $derived(i18n.t.dialogue);
   const bt = $derived(dt.browse);
+  const cm = $derived(i18n.t.common);
   const tab = $derived(s.tab);
-  const dataLang = $derived(localeToHtmlLang(s.locale));
-  const toVersion = $derived(s.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
-  const isSeriesMode = $derived(tab === "quests" && s.quests_view === "series");
-  const isServerTab = $derived((tab === "quests" && !isSeriesMode) || tab === "npc");
-  const isClientFilterTab = $derived(
-    tab === "chapters" ||
-      isSeriesMode ||
-      tab === "events" ||
-      tab === "anecdotes" ||
-      tab === "modes",
+  const dataLang = $derived(dui.localeToHtmlLang(s.locale));
+  const toVer = $derived(s.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
+  const isSeries = $derived(tab === "quests" && s.quests_view === "series");
+  const isServer = $derived((tab === "quests" && !isSeries) || tab === "npc");
+  const isClient = $derived(
+    tab === "chapters" || isSeries || tab === "events" || tab === "anecdotes" || tab === "modes",
   );
   const scopeKey = $derived(
     `${s.channel}:${tab}:${s.sub ?? ""}:${s.quests_view ?? ""}:${s.locale}`,
   );
 
-  let selectedModeSub = $derived.by<dlgUrl.DialogueModeSub | null>(
+  let selSub = $derived.by<du.DialogueModeSub | null>(
     () => (
       void scopeKey,
       tab === "modes" && (s.sub === "homeworld" || s.sub === "gcg" || s.sub === "role_combat")
@@ -106,214 +85,188 @@
         : null
     ),
   );
-  let localFilter = $derived.by(() => (void scopeKey, s.q));
-  let serverSearchInput = $derived.by(() => (void scopeKey, s.q));
-  let selectedChange = $derived.by<dlgUrl.DialogueChangeFilter>(
-    () => (void scopeKey, s.change ?? "all"),
-  );
-  let selectedFamily = $derived.by<dlgUrl.QuestFamily | null>(
-    () => (void scopeKey, s.quest_family),
-  );
-  let selectedArc = $derived<string | null>(s.arc);
-  let selectedStyle = $derived<string | null>(s.chapter_style);
-
-  let urlSyncTimer: ReturnType<typeof setTimeout> | null = null;
+  let localQ = $derived.by(() => (void scopeKey, s.q));
+  let serverQ = $derived.by(() => (void scopeKey, s.q));
+  let selChg = $derived.by<du.DialogueChangeFilter>(() => (void scopeKey, s.change ?? "all"));
+  let selFam = $derived.by<du.QuestFamily | null>(() => (void scopeKey, s.quest_family));
+  let selArc = $derived<string | null>(s.arc);
+  let selStyle = $derived<string | null>(s.chapter_style);
+  let timer: ReturnType<typeof setTimeout> | null = null;
   const clearTimer = () => {
-    if (urlSyncTimer !== null) clearTimeout(urlSyncTimer);
-    urlSyncTimer = null;
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
   };
-  const cleanupUrlSync: Attachment = () => (void scopeKey, clearTimer);
+  const cleanupUrl: Attachment = () => (void scopeKey, clearTimer);
 
   const aqArcs = $derived([
     ...new Set(
-      p.chapters
-        .filter((ch) => ch.quest_family === "AQ" && ch.image_title)
-        .map((ch) => ch.image_title!),
+      p.chapters.filter((c) => c.quest_family === "AQ" && c.image_title).map((c) => c.image_title!),
     ),
   ]);
-  const preparedFilter = $derived(dlgFilter.prepareFilterQuery(localFilter));
-
+  const prepQ = $derived(df.prepareFilterQuery(localQ));
   const baseItems = $derived.by(() => {
-    if (tab === "chapters") {
+    if (tab === "chapters")
       return p.chapters.filter(
-        (ch) =>
-          (!selectedFamily || ch.quest_family === selectedFamily) &&
-          (selectedFamily !== "AQ" || !selectedArc || ch.image_title === selectedArc) &&
-          (selectedFamily !== "LQ" || !selectedStyle || ch.chapter_style === selectedStyle) &&
-          dlgFilter.matchesChapterQuery(ch, preparedFilter),
+        (c) =>
+          (!selFam || c.quest_family === selFam) &&
+          (selFam !== "AQ" || !selArc || c.image_title === selArc) &&
+          (selFam !== "LQ" || !selStyle || c.chapter_style === selStyle) &&
+          df.matchesChapterQuery(c, prepQ),
       );
-    }
-    if (isSeriesMode) {
+    if (isSeries)
       return (p.quest_series ?? []).filter(
         (it) =>
-          (!selectedFamily || (it.quest_families ?? []).includes(selectedFamily)) &&
-          dlgFilter.matchesQuestSeriesQuery(it, preparedFilter),
+          (!selFam || (it.quest_families ?? []).includes(selFam)) &&
+          df.matchesQuestSeriesQuery(it, prepQ),
       );
-    }
-    if (tab === "events")
-      return p.activities.filter((a) => dlgFilter.matchesActivityQuery(a, preparedFilter));
-    if (tab === "anecdotes")
-      return p.anecdotes.filter((a) => dlgFilter.matchesAnecdoteQuery(a, preparedFilter));
-    if (tab === "modes")
-      return dlgFilter.filterModeCollections(p.collections ?? [], selectedModeSub, preparedFilter);
+    if (tab === "events") return p.activities.filter((a) => df.matchesActivityQuery(a, prepQ));
+    if (tab === "anecdotes") return p.anecdotes.filter((a) => df.matchesAnecdoteQuery(a, prepQ));
+    if (tab === "modes") return df.filterModeCollections(p.collections ?? [], selSub, prepQ);
     return tab === "tags" ? p.quest_tags : p.pools;
   });
-
-  const activeChangeCounts = $derived(
-    isServerTab
+  const chgCounts = $derived(
+    isServer
       ? { changed: p.filter_counts?.changed ?? 0, new: p.filter_counts?.new ?? 0 }
-      : dlgFilter.countDialogueChanges(baseItems),
+      : df.countDialogueChanges(baseItems),
   );
-  const effectiveChange = $derived<dlgUrl.DialogueChangeFilter>(
-    toVersion === null ? "all" : isServerTab ? (s.change ?? "all") : selectedChange,
+  const effChg = $derived<du.DialogueChangeFilter>(
+    toVer === null ? "all" : isServer ? (s.change ?? "all") : selChg,
   );
-  const showChangeGroup = $derived(
-    toVersion !== null &&
-      (activeChangeCounts.changed > 0 || activeChangeCounts.new > 0 || effectiveChange !== "all"),
+  const showChg = $derived(
+    toVer !== null && (chgCounts.changed > 0 || chgCounts.new > 0 || effChg !== "all"),
   );
-
-  const byChange = <T extends { readonly changelog_status?: "changed" | "new" | null }>(
-    items: readonly T[],
-  ) => items.filter((x) => dlgUrl.matchesDialogueChangeFilter(x.changelog_status, effectiveChange));
+  const byChg = <T extends { readonly changelog_status?: "changed" | "new" | null }>(
+    xs: readonly T[],
+  ) => xs.filter((x) => du.matchesDialogueChangeFilter(x.changelog_status, effChg));
   const famBadges = (fams?: readonly string[] | null): CardBadge[] =>
     (fams ?? []).map((label) => ({ label, mono: true, lang: "en" }));
-  const previewTitles = (titles?: readonly string[], skip?: string | null) => {
-    const list = (titles ?? []).map((x) => x.trim()).filter(Boolean);
-    return !list.length ||
-      (skip !== undefined && list.length === 1 && list[0] === (skip ?? "").trim())
+  const preview = (titles?: readonly string[], skip?: string | null) => {
+    const ls = (titles ?? []).map((x) => x.trim()).filter(Boolean);
+    return !ls.length || (skip !== undefined && ls.length === 1 && ls[0] === (skip ?? "").trim())
       ? null
-      : list.join(" · ");
+      : ls.join(" · ");
   };
   const colHref = (id: string) =>
-    dlgUrl.buildDialogueCollectionUrl(id, { channel: s.channel, locale: s.locale });
+    du.buildDialogueCollectionUrl(id, { channel: s.channel, locale: s.locale });
 
   const activeCards = $derived.by<readonly BrowseCard[]>(() => {
-    const cnt = (tpl: string, n?: number | null) => i18n.count(tpl, n ?? 0);
-    const titleOf = (raw: string | null | undefined, tpl: string, id: string | number) =>
-      raw?.trim()
-        ? { title: raw, titleLang: dataLang }
-        : { title: i18n.fmt(tpl, { id }), titleLang: undefined };
-    if (tab === "chapters") {
-      return byChange(baseItems as typeof p.chapters).map((ch) => {
-        const style = dlgUrl.getKnownChapterStyleBadge(ch.chapter_style, i18n.t);
+    const ln = i18n.t.search.filters.speakerLines;
+    const ttl = (raw: string | null | undefined, tpl: string, id: string | number) =>
+      raw?.trim() ? { title: raw, titleLang: dataLang } : { title: fmt(tpl, { id }) };
+    if (tab === "chapters")
+      return byChg(baseItems as typeof p.chapters).map((c) => {
+        const st = du.getKnownChapterStyleBadge(c.chapter_style, i18n.t);
+        const badges: CardBadge[] = [
+          { label: c.quest_family, mono: true, lang: "en" },
+          ...(c.image_title ? [{ label: c.image_title, outline: true, lang: dataLang }] : []),
+          ...(st ? [{ label: st, outline: true }] : []),
+        ];
         return {
-          key: ch.chapter_id,
-          href: dlgUrl.buildDialogueChapterUrl(ch.chapter_id, s.locale, s.channel),
-          ...titleOf(ch.title, bt.untitledChapter, ch.chapter_id),
-          badges: [
-            { label: ch.quest_family, mono: true, lang: "en" },
-            ...(ch.image_title ? [{ label: ch.image_title, outline: true, lang: dataLang }] : []),
-            ...(style ? [{ label: style, outline: true }] : []),
-          ],
-          status: ch.changelog_status,
-          eyebrow: ch.num,
-          desc: previewTitles(ch.quest_titles, ch.title),
-          seriesIds: ch.series_ids ?? [],
-          metrics: [cnt(bt.questsCount, ch.quest_count), cnt(bt.linesCount, ch.line_count)],
-          redacted: ch.redacted_line_count,
-          voiced: ch.redacted_voiced_line_count,
+          key: c.chapter_id,
+          href: du.buildDialogueChapterUrl(c.chapter_id, s.locale, s.channel),
+          ...ttl(c.title, bt.untitledChapter, c.chapter_id),
+          badges,
+          status: c.changelog_status,
+          eyebrow: c.num,
+          desc: preview(c.quest_titles, c.title),
+          seriesIds: c.series_ids ?? [],
+          metrics: [cnt(bt.questsCount, c.quest_count ?? 0), cnt(ln, c.line_count ?? 0)],
+          redacted: c.redacted_line_count,
+          voiced: c.redacted_voiced_line_count,
         };
       });
-    }
-    if (isSeriesMode) {
-      return byChange(baseItems as NonNullable<typeof p.quest_series>).map((item) => ({
-        key: item.series_id,
-        href: dlgUrl.buildDialogueSeriesUrl(item.series_id, s.locale, s.channel),
-        ...titleOf(item.title, bt.untitledSeries, item.series_id),
-        badges: famBadges(item.quest_families),
-        code: `series:${item.series_id}`,
+    if (isSeries)
+      return byChg(baseItems as NonNullable<typeof p.quest_series>).map((x) => ({
+        key: x.series_id,
+        href: du.buildDialogueSeriesUrl(x.series_id, s.locale, s.channel),
+        ...ttl(x.title, bt.untitledSeries, x.series_id),
+        badges: famBadges(x.quest_families),
+        code: `series:${x.series_id}`,
         codePos: "inline",
-        status: item.changelog_status,
-        desc: previewTitles(item.quest_titles),
+        status: x.changelog_status,
+        desc: preview(x.quest_titles),
         metrics: [
-          cnt(bt.questsCount, item.quest_count),
-          ...((item.chapter_count ?? 0) > 0 ? [cnt(bt.chaptersCount, item.chapter_count)] : []),
-          cnt(bt.linesCount, item.line_count),
+          cnt(bt.questsCount, x.quest_count ?? 0),
+          ...((x.chapter_count ?? 0) > 0 ? [cnt(bt.chaptersCount, x.chapter_count ?? 0)] : []),
+          cnt(ln, x.line_count ?? 0),
         ],
-        redacted: item.redacted_line_count,
-        voiced: item.redacted_voiced_line_count,
+        redacted: x.redacted_line_count,
+        voiced: x.redacted_voiced_line_count,
       }));
-    }
-    if (tab === "tags") {
-      return byChange(p.quest_tags).map((x) => ({
+    if (tab === "tags")
+      return byChg(p.quest_tags).map((x) => ({
         key: x.tag,
-        href: dlgUrl.buildDialogueTagUrl(x.tag, s.locale, s.channel),
-        title: dlgUrl.getQuestTagLabel(x.tag, i18n.t),
+        href: du.buildDialogueTagUrl(x.tag, s.locale, s.channel),
+        title: du.getQuestTagLabel(x.tag, i18n.t),
         tagIcon: true,
         badges: famBadges(x.quest_families),
         code: x.tag,
         codePos: "below",
         status: x.changelog_status,
-        metrics: [cnt(bt.questsCount, x.quest_count), cnt(bt.linesCount, x.line_count)],
+        metrics: [cnt(bt.questsCount, x.quest_count ?? 0), cnt(ln, x.line_count ?? 0)],
       }));
-    }
-    if (tab === "events") {
-      return byChange(baseItems as typeof p.activities).map((a) => ({
+    if (tab === "events")
+      return byChg(baseItems as typeof p.activities).map((a) => ({
         key: a.activity_id,
-        href: dlgUrl.buildDialogueActivityUrl(a.activity_id, s.locale, s.channel),
-        ...titleOf(a.title, bt.untitledActivity, a.activity_id),
+        href: du.buildDialogueActivityUrl(a.activity_id, s.locale, s.channel),
+        ...ttl(a.title, bt.untitledActivity, a.activity_id),
         code: `activity:${a.activity_id}`,
         codePos: "inline",
         status: a.changelog_status,
-        metrics: [cnt(bt.linksCount, a.link_count)],
+        metrics: [cnt(bt.linksCount, a.link_count ?? 0)],
         tight: true,
       }));
-    }
     if (tab === "anecdotes" || tab === "modes") {
-      const isModes = tab === "modes";
-      return byChange(baseItems as NonNullable<typeof p.collections>).map((x) => ({
+      const m = tab === "modes";
+      return byChg(baseItems as NonNullable<typeof p.collections>).map((x) => ({
         key: x.collection_id,
         href: colHref(x.collection_id),
-        ...titleOf(x.title, bt.untitledCollection, x.collection_id),
-        badges: [{ label: dlgUrl.getCollectionKindLabel(isModes ? x.kind : "anecdote", i18n.t) }],
+        ...ttl(x.title, bt.untitledCollection, x.collection_id),
+        badges: [{ label: du.getCollectionKindLabel(m ? x.kind : "anecdote", i18n.t) }],
         code: x.collection_id,
         codePos: "inline",
         status: x.changelog_status,
         metrics: [
-          ...(isModes ? [cnt(bt.conversationsCount, x.conversation_count)] : []),
-          cnt(bt.linesCount, x.line_count),
+          ...(m ? [cnt(bt.conversationsCount, x.conversation_count ?? 0)] : []),
+          cnt(ln, x.line_count ?? 0),
         ],
         redacted: x.redacted_line_count,
         tight: true,
       }));
     }
     return tab === "pools"
-      ? byChange(p.pools).map((pool) => ({
+      ? byChg(p.pools).map((pool) => ({
           key: pool.collection_id,
           href: colHref(pool.collection_id),
-          title: dlgUrl.getPoolLabel(pool.collection_id, i18n.t),
+          title: du.getPoolLabel(pool.collection_id, i18n.t),
           code: pool.collection_id,
           codePos: "pill",
           status: pool.changelog_status,
-          desc: dlgUrl.getPoolDescription(pool.collection_id, i18n.t),
+          desc: du.getPoolDescription(pool.collection_id, i18n.t),
           descMono: true,
           metrics: [
-            cnt(bt.conversationsCount, pool.conversation_count),
-            cnt(bt.linesCount, pool.line_count),
+            cnt(bt.conversationsCount, pool.conversation_count ?? 0),
+            cnt(ln, pool.line_count ?? 0),
           ],
           redacted: pool.redacted_line_count,
         }))
       : [];
   });
 
-  const hasActiveFilters = $derived(
-    effectiveChange !== "all" ||
-      (isServerTab
-        ? s.q.trim().length > 0 ||
-          serverSearchInput.trim().length > 0 ||
-          (tab === "quests" && s.quest_family !== null)
-        : (isClientFilterTab && localFilter.trim().length > 0) ||
-          (tab === "chapters" &&
-            (selectedFamily !== null || selectedArc !== null || selectedStyle !== null)) ||
-          (isSeriesMode && selectedFamily !== null) ||
-          (tab === "modes" && selectedModeSub !== null)),
+  const hasFilters = $derived(
+    effChg !== "all" ||
+      (isServer
+        ? Boolean(s.q.trim() || serverQ.trim() || (tab === "quests" && s.quest_family))
+        : (isClient && localQ.trim().length > 0) ||
+          (tab === "chapters" && Boolean(selFam || selArc || selStyle)) ||
+          (isSeries && selFam !== null) ||
+          (tab === "modes" && selSub !== null)),
   );
-
   const tabItems = $derived([
-    ["chapters", BookOpen, dt.tabs.chapters, p.counts.chapters],
-    ["quests", ListChecks, dt.tabs.quests, p.counts.quests],
-    ["tags", Tag, dt.tabs.tags, p.counts.quest_tags ?? p.quest_tags.length],
-    ["events", Calendar, dt.tabs.events, p.counts.activities],
+    ["chapters", Ic.BookOpen, dt.tabs.chapters, p.counts.chapters],
+    ["quests", Ic.ListChecks, dt.tabs.quests, p.counts.quests],
+    ["tags", Ic.Tag, dt.tabs.tags, p.counts.quest_tags ?? p.quest_tags.length],
+    ["events", Ic.Calendar, dt.tabs.events, p.counts.activities],
     ["anecdotes", Compass, dt.tabs.anecdotes, p.counts.anecdotes],
     [
       "modes",
@@ -321,116 +274,90 @@
       dt.tabs.modes,
       (p.counts.homeworld ?? 0) + (p.counts.gcg ?? 0) + (p.counts.role_combat ?? 0),
     ],
-    ["npc", Users, dt.tabs.npc, p.counts.npc ?? 0],
+    ["npc", Ic.Users, dt.tabs.npc, p.counts.npc ?? 0],
     ["pools", Archive, dt.tabs.pools, p.counts.pools],
   ] as const);
-
-  const changeOptions = $derived.by<readonly FilterPillOption<dlgUrl.DialogueChangeFilter>[]>(
-    () => {
-      const isBeta = s.channel === "BETA";
-      const mk = (
-        value: "changed" | "new",
-        n: number,
-        betaLbl: string,
-        relLbl: string,
-        tone: "mod" | "add",
-      ): FilterPillOption<dlgUrl.DialogueChangeFilter>[] =>
-        toVersion && (n > 0 || effectiveChange === value)
-          ? [
-              {
-                value,
-                label: isBeta ? betaLbl : i18n.fmt(relLbl, { to: toVersion }),
-                count: i18n.num(n),
-                tone,
-              },
-            ]
-          : [];
-      return [
-        { value: "all", label: bt.filterAll },
-        ...mk("changed", activeChangeCounts.changed, bt.filterBetaChanged, bt.filterChanged, "mod"),
-        ...mk("new", activeChangeCounts.new, bt.filterBetaNew, bt.filterNew, "add"),
-      ];
-    },
-  );
-
-  const questsViewOpts = $derived([
-    {
-      value: "quests" as dlgUrl.DialogueQuestsView,
-      label: bt.questsViewAll,
-      icon: ListChecks,
-      badge: i18n.num(p.counts.quests),
-    },
-    {
-      value: "series" as dlgUrl.DialogueQuestsView,
-      label: bt.questsViewSeries,
-      icon: Layers,
-      badge: i18n.num(p.counts.quest_series ?? (p.quest_series ?? []).length),
-    },
+  const chgOpts = $derived<readonly sh.FilterPillOption<du.DialogueChangeFilter>[]>([
+    { value: "all", label: dt.families.all },
+    ...(
+      [
+        ["changed", chgCounts.changed, cm.filterBetaChanged, cm.filterChanged, "mod"],
+        ["new", chgCounts.new, cm.filterBetaNew, cm.filterNew, "add"],
+      ] as const
+    )
+      .filter(([v, n]) => Boolean(toVer && (n > 0 || effChg === v)))
+      .map(([value, n, beta, rel, tone]) => ({
+        value,
+        label: s.channel === "BETA" ? beta : fmt(rel, { to: toVer! }),
+        count: num(n),
+        tone,
+      })),
   ]);
-
-  const familyOpts = $derived<readonly FilterPillOption<dlgUrl.QuestFamily | null>[]>([
+  const famOpts = $derived<readonly sh.FilterPillOption<du.QuestFamily | null>[]>([
     { value: null, label: dt.families.all },
-    ...(tab === "chapters" ? CHAPTER_FAMILIES : QUEST_FAMILIES).map((fam) => ({
-      value: fam,
-      label: dlgUrl.getQuestFamilyLabel(fam, i18n.t),
-      code: fam,
+    ...(tab === "chapters" ? FAMS.slice(0, 4) : FAMS).map((f) => ({
+      value: f,
+      label: du.getQuestFamilyLabel(f, i18n.t),
+      code: f,
     })),
   ]);
-
-  const modeSubOpts = $derived<readonly FilterPillOption<dlgUrl.DialogueModeSub | null>[]>([
-    { value: null, label: bt.filterAll },
-    ...MODE_SUBS.map((id) => ({
-      value: id,
-      label: dt.subTabs[id],
-      count: i18n.num(p.counts[id] ?? 0),
+  const questViewOpts = $derived([
+    {
+      value: "quests" as du.DialogueQuestsView,
+      label: bt.questsViewAll,
+      icon: Ic.ListChecks,
+      badge: num(p.counts.quests),
+    },
+    {
+      value: "series" as du.DialogueQuestsView,
+      label: bt.questsViewSeries,
+      icon: Ic.Layers,
+      badge: num(p.counts.quest_series ?? (p.quest_series ?? []).length),
+    },
+  ]);
+  const modeOpts = $derived([
+    { value: null as du.DialogueModeSub | null, label: dt.families.all },
+    ...MODES.map((id) => ({
+      value: id as du.DialogueModeSub | null,
+      label: du.getCollectionKindLabel(id, i18n.t),
+      count: num(p.counts[id] ?? 0),
     })),
   ]);
-
-  const chapterSubFilter = $derived(
+  const chapSub = $derived(
     tab !== "chapters"
       ? null
-      : selectedFamily === "AQ" && aqArcs.length > 0
+      : selFam === "AQ" && aqArcs.length > 0
         ? {
             items: [
               { value: null as string | null, label: bt.allArcs },
               ...aqArcs.map((v) => ({ value: v, label: v })),
             ],
-            selected: selectedArc,
+            selected: selArc,
             lang: dataLang as string | undefined,
-            onSelect: (v: string | null) => ((selectedArc = v), syncClientUrl()),
+            onSelect: (v: string | null) => ((selArc = v), syncUrl()),
           }
-        : selectedFamily === "LQ"
+        : selFam === "LQ"
           ? {
               items: [
                 { value: null as string | null, label: dt.chapterStyles.all },
-                ...LQ_STYLES.map((k) => ({
-                  value: k,
-                  label: dlgUrl.getChapterStyleLabel(k, i18n.t),
-                })),
+                ...LQ_STYLES.map((k) => ({ value: k, label: du.getChapterStyleLabel(k, i18n.t) })),
               ],
-              selected: selectedStyle,
+              selected: selStyle,
               lang: undefined,
-              onSelect: (v: string | null) => ((selectedStyle = v), syncClientUrl()),
+              onSelect: (v: string | null) => ((selStyle = v), syncUrl()),
             }
           : null,
   );
-
-  const clientPlaceholder = $derived(
-    isSeriesMode
+  const filterBy = (target: string) => fmt(bt.filterByNameOrId, { target });
+  const clientPh = $derived(
+    isSeries
       ? bt.filterSeriesPlaceholder
-      : tab === "modes" && selectedModeSub
-        ? {
-            homeworld: bt.filterHomeworldPlaceholder,
-            gcg: bt.filterGcgPlaceholder,
-            role_combat: bt.filterRoleCombatPlaceholder,
-          }[selectedModeSub]
-        : ({
-            chapters: bt.filterChaptersPlaceholder,
-            events: bt.filterEventsPlaceholder,
-            anecdotes: bt.filterAnecdotesPlaceholder,
-          }[tab as "chapters" | "events" | "anecdotes"] ?? bt.filterModesPlaceholder),
+      : tab === "chapters"
+        ? bt.filterChaptersPlaceholder
+        : tab === "modes" && selSub
+          ? filterBy(du.getCollectionKindLabel(selSub, i18n.t))
+          : filterBy(dt.tabs[tab === "events" || tab === "anecdotes" ? tab : "modes"]),
   );
-
   const serverRows = $derived(
     tab === "quests" ? (p.quests_page?.quests ?? []) : (p.collections_page?.items ?? []),
   );
@@ -438,125 +365,106 @@
     tab === "quests" ? (p.quests_page?.total ?? 0) : (p.collections_page?.total ?? 0),
   );
   const summaryText = $derived.by(() => {
-    if (!isServerTab) return i18n.count(bt.summaryCount, activeCards.length);
-    if (!serverTotal) return i18n.count(bt.summaryCount, 0);
-    const offset =
+    if (!isServer || !serverTotal) return cnt(bt.summaryCount, isServer ? 0 : activeCards.length);
+    const off =
       tab === "quests"
         ? (p.quests_page?.offset ?? 0)
         : p.collections_page
           ? (p.collections_page.page - 1) * p.collections_page.limit
           : 0;
-    return i18n.fmt(bt.summaryRange, {
-      start: i18n.num(offset + 1),
-      end: i18n.num(offset + serverRows.length),
-      total: i18n.num(serverTotal),
+    return fmt(bt.summaryRange, {
+      start: num(off + 1),
+      end: num(off + serverRows.length),
+      total: num(serverTotal),
     });
   });
-
-  const buildSnapshot = (
-    overrides: Partial<DialogueIndexQueryState> = {},
-  ): DialogueIndexQueryState => {
-    const fam = tab === "chapters" || isSeriesMode ? selectedFamily : s.quest_family;
+  const snap = (over: Partial<DialogueIndexQueryState> = {}): DialogueIndexQueryState => {
+    const fam = tab === "chapters" || isSeries ? selFam : s.quest_family;
     return {
       ...s,
-      sub: tab === "modes" ? selectedModeSub : null,
-      quests_view: tab === "quests" ? (isSeriesMode ? "series" : "quests") : "quests",
+      sub: tab === "modes" ? selSub : null,
+      quests_view: tab === "quests" ? (isSeries ? "series" : "quests") : "quests",
       quest_family: fam,
-      chapter_style: tab === "chapters" && fam === "LQ" ? selectedStyle : null,
-      arc: tab === "chapters" && fam === "AQ" ? selectedArc : null,
-      q: isServerTab ? serverSearchInput.trim() : isClientFilterTab ? localFilter.trim() : "",
-      change: effectiveChange,
-      ...overrides,
+      chapter_style: tab === "chapters" && fam === "LQ" ? selStyle : null,
+      arc: tab === "chapters" && fam === "AQ" ? selArc : null,
+      q: isServer ? serverQ.trim() : isClient ? localQ.trim() : "",
+      change: effChg,
+      ...over,
     };
   };
-  const visitIndex = (next: DialogueIndexQueryState) => {
-    clearTimer();
-    router.get(dlgUrl.buildDialogueIndexUrl(next));
-  };
-  const visitServer = (over: Partial<DialogueIndexQueryState>) =>
-    visitIndex({ ...s, tab, ...(tab === "npc" ? { sub: null } : {}), ...over });
-
-  function syncClientUrl(debounce = false, nextChange = selectedChange): void {
+  const visit = (next: DialogueIndexQueryState) => (
+    clearTimer(),
+    router.get(du.buildDialogueIndexUrl(next))
+  );
+  const visitSrv = (over: Partial<DialogueIndexQueryState>) =>
+    visit({ ...s, tab, ...(tab === "npc" ? { sub: null } : {}), ...over });
+  function syncUrl(debounce = false, nextChg = selChg): void {
     clearTimer();
     const run = () => {
-      if (typeof window === "undefined" || isServerTab) return;
-      const next = buildSnapshot({
-        quest_family: tab === "chapters" || isSeriesMode ? selectedFamily : null,
-        change: nextChange,
+      if (typeof window === "undefined" || isServer) return;
+      const next = snap({
+        quest_family: tab === "chapters" || isSeries ? selFam : null,
+        change: nextChg,
       });
-      replaceInertiaUrlState(dlgUrl.buildDialogueIndexUrl(next), next);
+      replaceInertiaUrlState(du.buildDialogueIndexUrl(next), next);
     };
-    if (debounce) urlSyncTimer = setTimeout(() => ((urlSyncTimer = null), run()), 250);
+    if (debounce) timer = setTimeout(() => ((timer = null), run()), 250);
     else run();
   }
-
-  function selectChangeFilter(next: dlgUrl.DialogueChangeFilter): void {
-    if (isServerTab) {
-      if (next !== (s.change ?? "all")) visitServer({ change: next, page: 1 });
-    } else {
-      selectedChange = next;
-      syncClientUrl(false, next);
-    }
-  }
-
-  function clearAllFilters(): void {
-    if (isServerTab) {
-      serverSearchInput = "";
-      visitServer({
+  const selectChg = (next: du.DialogueChangeFilter) =>
+    isServer
+      ? next !== (s.change ?? "all") && visitSrv({ change: next, page: 1 })
+      : ((selChg = next), syncUrl(false, next));
+  const clearAll = () => {
+    if (isServer) {
+      serverQ = "";
+      return visitSrv({
         q: "",
         ...(tab === "quests" ? { quest_family: null } : {}),
         change: "all",
         page: 1,
       });
-    } else {
-      localFilter = "";
-      selectedFamily = selectedArc = selectedStyle = selectedModeSub = null;
-      selectedChange = "all";
-      syncClientUrl(false, "all");
     }
-  }
+    localQ = "";
+    selFam = selArc = selStyle = selSub = null;
+    selChg = "all";
+    syncUrl(false, "all");
+  };
+  const subBtnA = (val: string | null, act: boolean, onSel: (v: string | null) => void) => ({
+    type: "button" as const,
+    "aria-pressed": act,
+    "data-variant": act ? "accent" : "subtle",
+    "data-size": "xs" as const,
+    onclick: () => onSel(val !== null && act ? null : val),
+    class: cn(
+      "ui-btn px-2 text-xs",
+      act ? "font-semibold" : "font-normal text-muted-foreground hover:text-foreground",
+    ),
+  });
 </script>
 
 {#snippet statusBadge(status?: "changed" | "new" | null)}
   {#if status === "new" || status === "changed"}
-    <StatusBadge tone={status === "new" ? "add" : "mod"} size="xs">
-      {status === "new" ? bt.statusNewBadge : bt.statusChangedBadge}
-    </StatusBadge>
+    <span class="ui-badge" data-tone={status === "new" ? "add" : "mod"} data-size="xs">
+      {status === "new" ? cm.newBadge : bt.statusChangedBadge}
+    </span>
   {/if}
 {/snippet}
-
-{#snippet redactedBadges(redacted?: number | null, voiced?: number | null, compact = true)}
-  {#if (redacted ?? 0) > 0}
-    <StatusBadge tone="warn">
-      <EyeOff class={cn("shrink-0", compact ? "size-2.5" : "size-3")} aria-hidden="true" />
-      <span>{i18n.count(bt.redactedLinesCount, redacted ?? 0)}</span>
-    </StatusBadge>
-  {/if}
-  {#if (voiced ?? 0) > 0}
-    <StatusBadge tone="primary">
-      <Volume2 class="size-2.5 shrink-0" aria-hidden="true" />
-      <span>{i18n.count(dt.redacted.voicedSummaryBadge, voiced ?? 0)}</span>
-    </StatusBadge>
-  {/if}
-{/snippet}
-
-{#snippet changePills()}
-  {#if showChangeGroup}
-    <FilterPillBar
-      options={changeOptions}
-      value={effectiveChange}
-      onSelect={selectChangeFilter}
-      ariaLabel={bt.changeFilterGroupLabel}
+{#snippet chgPills()}
+  {#if showChg}<sh.FilterPillBar
+      options={chgOpts}
+      value={effChg}
+      onSelect={selectChg}
+      ariaLabel={cm.filters}
       class="shrink-0 gap-1"
-    />
-  {/if}
+    />{/if}
 {/snippet}
 
 {#snippet cardInner(card: BrowseCard, stretched: boolean)}
   <div class={cn("flex flex-col", card.tight ? "gap-1" : "gap-1.5")}>
     {#if card.codePos === "pill"}
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex flex-wrap items-center gap-1.5">
+      <div class="ui-between">
+        <div class="ui-row-sm">
           <h2 class="text-base font-semibold text-foreground group-hover:text-primary">
             {card.title}
           </h2>
@@ -565,25 +473,26 @@
         <code lang="en" class="archival-code rounded-md px-2 py-0.5">{card.code}</code>
       </div>
     {:else}
-      <div class="flex flex-wrap items-center gap-1.5">
-        {#if card.tagIcon}<Tag class="size-3.5 text-primary" aria-hidden="true" />{/if}
+      <div class="ui-row-sm">
+        {#if card.tagIcon}<Ic.Tag class="size-3.5 text-primary" />{/if}
         {#each card.badges ?? [] as b, idx (`${idx}:${b.label}`)}
-          <Badge
-            variant={b.outline ? "outline" : "secondary"}
-            class={b.mono ? "font-mono" : undefined}
+          <span
+            class={cn("ui-badge", b.mono && "font-mono")}
+            data-tone={b.outline ? "outline" : "sec"}
+            data-size="md"
             lang={b.lang}
           >
             {b.label}
-          </Badge>
+          </span>
         {/each}
-        {#if card.code && card.codePos === "inline"}
-          <code lang="en" class="font-mono text-[11px] text-muted-foreground">{card.code}</code>
-        {/if}
+        {#if card.code && card.codePos === "inline"}<code lang="en" class="ui-meta-xs">
+            {card.code}
+          </code>{/if}
         {@render statusBadge(card.status)}
       </div>
-      {#if card.eyebrow}
-        <span lang={dataLang} class="text-xs text-muted-foreground">{card.eyebrow}</span>
-      {/if}
+      {#if card.eyebrow}<span lang={dataLang} class="text-xs text-muted-foreground">
+          {card.eyebrow}
+        </span>{/if}
       <h2
         data-card-title={stretched ? "" : undefined}
         lang={stretched ? undefined : card.titleLang}
@@ -593,24 +502,21 @@
         )}
       >
         {#if stretched}
-          <AppLink
+          <sh.AppLink
             href={card.href}
             prefetch
             data-card-link=""
             title={card.desc ?? undefined}
-            class="outline-none after:absolute after:inset-0 focus-visible:outline-none"
+            class={CARD_A}
           >
             <span lang={card.titleLang}>{card.title}</span>
-          </AppLink>
+          </sh.AppLink>
         {:else}{card.title}{/if}
       </h2>
-      {#if card.code && card.codePos === "below"}
-        <code lang="en" class="truncate font-mono text-[11px] text-muted-foreground">
+      {#if card.code && card.codePos === "below"}<code lang="en" class="ui-meta-xs truncate">
           {card.code}
-        </code>
-      {/if}
+        </code>{/if}
     {/if}
-
     {#if card.desc}
       <p
         lang={card.descMono ? "en" : dataLang}
@@ -623,39 +529,201 @@
         {card.desc}
       </p>
     {/if}
-
     {#if (card.seriesIds?.length ?? 0) > 0}
-      <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
-        {#each card.seriesIds ?? [] as sid (sid)}
-          <AppLink
-            href={dlgUrl.buildDialogueSeriesUrl(sid, s.locale, s.channel)}
-            class="archival-pill relative z-10 font-mono text-[10px]"
-          >
-            <Layers class="size-2.5 shrink-0" aria-hidden="true" />
-            <span lang="en">series:{sid}</span>
-          </AppLink>
-        {/each}
+      <div class="ui-row-sm pt-0.5">
+        {#each card.seriesIds ?? [] as sid (sid)}{@render dui.seriesPill(sid, s.locale, s.channel, {
+            compact: true,
+            class: "relative z-10",
+          })}{/each}
       </div>
     {/if}
   </div>
-
-  <div class="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-    <div class="flex flex-wrap items-center gap-2">
-      <span>{card.metrics.join(" · ")}</span>
-      {@render redactedBadges(card.redacted, card.voiced)}
+  <div class="ui-between text-xs text-muted-foreground">
+    <div class="ui-row">
+      <span>{card.metrics.join(" · ")}</span>{@render dui.redactedBadges(
+        card.redacted,
+        card.voiced,
+        { compact: true },
+      )}
     </div>
-    <ArrowRight
+    <Ic.ArrowRight
       data-card-arrow={stretched ? "" : undefined}
       class={cn(
         "size-3.5 shrink-0 text-muted-foreground transition-transform",
         !stretched && "group-hover:translate-x-0.5 group-hover:text-primary",
       )}
-      aria-hidden="true"
     />
   </div>
 {/snippet}
 
-<svelte:head><title>{dt.pageTitle} — {i18n.t.siteName}</title></svelte:head>
+{#snippet filterBar()}
+  {#if isClient || isServer}
+    <search class="ui-panel">
+      {#if tab === "quests"}
+        <div class="ui-between gap-2.5">
+          <sh.SegmentedToggle
+            options={questViewOpts}
+            value={isSeries ? "series" : "quests"}
+            ariaLabel={cm.viewsAria}
+            size="md"
+            onSelect={(next) =>
+              visitSrv({
+                quests_view: next,
+                quest_family: next === "quests" ? selFam : s.quest_family,
+                q: "",
+                change: effChg,
+                page: 1,
+              })}
+          />
+        </div>
+      {/if}
+      <div
+        class={cn(
+          "flex flex-col gap-2.5 lg:flex-row lg:items-center",
+          tab === "quests" && "border-t border-border-subtle pt-2.5",
+        )}
+      >
+        {#if isServer}
+          {const ph = $derived(
+            tab === "quests" ? bt.filterQuestsPlaceholder : filterBy(dt.tabs.npc),
+          )}
+          <form
+            onsubmit={(e) => (e.preventDefault(), visitSrv({ q: serverQ.trim(), page: 1 }))}
+            class="flex min-w-0 flex-1 items-center gap-2"
+          >
+            <sh.SearchInput
+              bind:value={serverQ}
+              onclear={() => ((serverQ = ""), s.q.length > 0 && visitSrv({ q: "", page: 1 }))}
+              placeholder={ph}
+              ariaLabel={ph}
+              surface="background"
+              class="flex-1"
+            />
+            <button type="submit" data-variant="primary" class="ui-btn text-sm">
+              <Ic.Search class="size-3.5" />{i18n.t.portal.searchSubmit}
+            </button>
+          </form>
+        {:else}
+          <sh.SearchInput
+            bind:value={localQ}
+            oninput={() => syncUrl(true)}
+            onclear={() => syncUrl()}
+            placeholder={clientPh}
+            ariaLabel={clientPh}
+            surface="background"
+            class="flex-1"
+          />
+        {/if}
+        {@render chgPills()}
+      </div>
+      {#if tab === "chapters" || tab === "quests"}
+        <sh.FilterPillBar
+          options={famOpts}
+          value={isServer ? s.quest_family : selFam}
+          onSelect={(f) =>
+            isServer
+              ? visitSrv({ quest_family: f, page: 1 })
+              : ((selFam = f), (selArc = selStyle = null), syncUrl())}
+          class="border-t border-border-subtle pt-2.5"
+        />
+      {/if}
+      {#if chapSub}
+        <div class="ui-row-sm border-t border-border-subtle pt-2.5">
+          {#each chapSub.items as opt (opt.value ?? "__all__")}
+            <button {...subBtnA(opt.value, chapSub.selected === opt.value, chapSub.onSelect)}>
+              <span lang={opt.value !== null ? chapSub.lang : undefined}>{opt.label}</span>
+            </button>
+          {/each}
+        </div>
+      {:else if tab === "modes"}
+        <sh.FilterPillBar
+          options={modeOpts}
+          value={selSub}
+          onSelect={(sub) => ((selSub = sub), syncUrl())}
+          ariaLabel={cm.viewsAria}
+          class="border-t border-border-subtle pt-2.5"
+        />
+      {/if}
+    </search>
+  {:else if showChg}
+    <div class="archival-card ui-between gap-3 p-3.5">{@render chgPills()}</div>
+  {/if}
+{/snippet}
+
+{#snippet serverList()}
+  {const isQuest = $derived(tab === "quests")}
+  {const openLbl = $derived(i18n.t.changelog.dialogue.openReader)}
+  <div class="archival-list">
+    {#each serverRows as row (row.collection_id)}
+      {const title = $derived(row.title || fmt(bt.untitledCollection, { id: row.collection_id }))}
+      {const href = $derived(colHref(row.collection_id))}
+      <div class="ui-list-row">
+        <div class="ui-stack-xs min-w-0">
+          <div class="ui-row-sm">
+            {#if "quest_family" in row && row.quest_family}<span {...FAM_A}>
+                {row.quest_family}
+              </span>{/if}
+            <sh.AppLink {href} class="ui-link text-sm font-semibold">
+              <span lang={row.title ? dataLang : undefined}>{title}</span>
+            </sh.AppLink>
+            <code lang="en" class="ui-meta-xs">{row.collection_id}</code>
+            {@render statusBadge(row.changelog_status)}
+          </div>
+          {#if isQuest && "chapter_id" in row}
+            <div class="ui-row text-xs text-muted-foreground">
+              {#if row.chapter_id != null}
+                <sh.AppLink
+                  href={du.buildDialogueChapterUrl(row.chapter_id, s.locale, s.channel)}
+                  class="ui-link text-muted-foreground"
+                >
+                  <span lang={dataLang}>
+                    {dui.buildChapterLabel(row.chapter_num, row.chapter_title)}
+                  </span>
+                </sh.AppLink>
+              {/if}
+              {#if row.series != null && (row.series_quest_count ?? 0) >= 2}{@render dui.seriesPill(
+                  row.series,
+                  s.locale,
+                  s.channel,
+                )}{/if}
+              {#if row.quest_tag}{@render dui.tagPill(row.quest_tag, s.locale, s.channel)}{/if}
+            </div>
+          {/if}
+        </div>
+        <div class="ui-row shrink-0 gap-2.5 text-xs text-muted-foreground">
+          <span>
+            {!isQuest && "conversation_count" in row
+              ? `${cnt(bt.conversationsCount, row.conversation_count ?? 0)} · `
+              : ""}{cnt(i18n.t.search.filters.speakerLines, row.line_count ?? 0)}
+          </span>
+          {@render dui.redactedBadges(row.redacted_line_count)}
+          {#if isQuest && "subtitle_count" in row && (row.subtitle_count ?? 0) > 0}
+            <span class="ui-badge font-normal">
+              {cnt(bt.subtitlesCount, row.subtitle_count ?? 0)}
+            </span>
+          {/if}
+          <sh.AppLink
+            {href}
+            title={`${openLbl} — ${title}`}
+            aria-label={`${openLbl}: ${title}`}
+            class="archival-action px-2 sm:px-2.5"
+          >
+            <Ic.BookOpen class="size-3.5 shrink-0" /><span class="hidden sm:inline">{openLbl}</span>
+          </sh.AppLink>
+        </div>
+      </div>
+    {/each}
+  </div>
+  <PaginationBar
+    page={s.page}
+    total={serverTotal}
+    limit={s.limit}
+    buildPageUrl={(page) =>
+      du.buildDialogueIndexUrl({ ...s, tab, ...(tab === "npc" ? { sub: null } : {}), page })}
+  />
+{/snippet}
+
+<svelte:head><title>{cm.dialogueBrowser} — {i18n.t.siteName}</title></svelte:head>
 
 <AppShell
   bundle={p.bundle}
@@ -663,16 +731,12 @@
   locale={s.locale}
   activeNav="dialogue"
   requiresDialogue
-  onChannelSwitch={(next: Channel) => {
-    if (next !== s.channel) visitIndex(buildSnapshot({ channel: next, page: 1 }));
-  }}
+  onChannelSwitch={(next: Channel) => next !== s.channel && visit(snap({ channel: next, page: 1 }))}
 >
-  <div {@attach cleanupUrlSync} class="flex flex-col gap-4">
+  <div {@attach cleanupUrl} class="ui-stack">
     <div class="flex flex-col gap-3">
-      <div
-        class="flex min-h-8.5 flex-wrap items-center justify-between gap-2.5 sm:flex-nowrap sm:gap-3"
-      >
-        <h1 class="shrink-0 text-xl font-semibold tracking-tight">{dt.heading}</h1>
+      <div class={HDR_ROW}>
+        <h1 class="ui-h1 shrink-0">{cm.dialogueBrowser}</h1>
         <div class="flex w-full items-center gap-2 sm:w-auto sm:justify-end">
           <DialogueQuickJump
             channel={s.channel}
@@ -680,298 +744,58 @@
             shortSha={p.bundle.short_sha}
             compact
             enableSlashShortcut
-            questTags={p.quest_tags.map((item) => item.tag)}
+            questTags={p.quest_tags.map((it) => it.tag)}
             class="min-w-0 flex-1 sm:w-72 sm:flex-none md:w-80 lg:w-96"
           />
-          <LocaleSwitcher
-            locales={p.supported_locales}
-            value={s.locale}
-            onSelect={(next: Locale) => {
-              if (next !== s.locale)
-                visitIndex(buildSnapshot({ locale: next, arc: null, page: 1 }));
-            }}
-          />
+          {@render sh.localeSwitcher(
+            s.locale,
+            (next: Locale) =>
+              next !== s.locale && visit(snap({ locale: next, arc: null, page: 1 })),
+            p.supported_locales,
+          )}
         </div>
       </div>
-
-      <nav
-        aria-label={dt.tabsAriaLabel}
-        class="-mb-px flex items-center gap-1 overflow-x-auto border-b border-border"
-      >
+      <nav aria-label={cm.viewsAria} class="ui-tab-bar">
         {#each tabItems as [id, Icon, label, count] (id)}
-          <AppLink
-            href={dlgUrl.buildDialogueIndexUrl({ channel: s.channel, tab: id, locale: s.locale })}
+          <sh.AppLink
+            href={du.buildDialogueIndexUrl({ channel: s.channel, tab: id, locale: s.locale })}
             prefetch
             aria-current={tab === id ? "page" : undefined}
-            class={cn(
-              "inline-flex shrink-0 items-center gap-2 border-b-2 px-3 py-2 text-sm transition-colors focus-visible:rounded-sm focus-visible:outline-offset-2",
-              tab === id
-                ? "border-primary font-semibold text-foreground"
-                : "border-transparent font-medium text-muted-foreground hover:text-foreground",
-            )}
+            data-active={tab === id ? "" : undefined}
+            class="ui-tab gap-2 px-3 py-2"
           >
-            <Icon class="size-4" aria-hidden="true" />
-            <span>{label}</span>
-            <span
-              class="rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground"
-            >
-              {i18n.num(count)}
-            </span>
-          </AppLink>
+            <Icon class="size-4" />{label}<span class={TAB_CNT}>{num(count)}</span>
+          </sh.AppLink>
         {/each}
       </nav>
     </div>
-
-    <section class="flex flex-col gap-4">
-      {#if isClientFilterTab || isServerTab}
-        <search class="archival-card flex flex-col gap-3 p-3.5">
-          {#if tab === "quests"}
-            <div class="flex flex-wrap items-center justify-between gap-2.5">
-              <SegmentedToggle
-                options={questsViewOpts}
-                value={isSeriesMode ? "series" : "quests"}
-                ariaLabel={bt.questsViewAriaLabel}
-                size="md"
-                onSelect={(next) =>
-                  visitServer({
-                    quests_view: next,
-                    quest_family: next === "quests" ? selectedFamily : s.quest_family,
-                    q: "",
-                    change: effectiveChange,
-                    page: 1,
-                  })}
-              />
-            </div>
-          {/if}
-
-          <div
-            class={cn(
-              "flex flex-col gap-2.5 lg:flex-row lg:items-center",
-              tab === "quests" && "border-t border-border-subtle pt-2.5",
-            )}
-          >
-            {#if isServerTab}
-              {const ph = $derived(
-                tab === "quests" ? bt.filterQuestsPlaceholder : bt.filterNpcPlaceholder,
-              )}
-              <form
-                onsubmit={(e) => (
-                  e.preventDefault(),
-                  visitServer({ q: serverSearchInput.trim(), page: 1 })
-                )}
-                class="flex min-w-0 flex-1 items-center gap-2"
-              >
-                <SearchInput
-                  bind:value={serverSearchInput}
-                  onclear={() => {
-                    serverSearchInput = "";
-                    if (s.q.length > 0) visitServer({ q: "", page: 1 });
-                  }}
-                  clearLabel={tab === "quests" ? bt.clearQuestSearch : bt.clearNpcSearch}
-                  placeholder={ph}
-                  ariaLabel={ph}
-                  surface="background"
-                  class="flex-1"
-                />
-                <Button type="submit" variant="default" size="default">
-                  <Search class="size-3.5" aria-hidden="true" />
-                  <span>{i18n.t.search.submit}</span>
-                </Button>
-              </form>
-            {:else}
-              <SearchInput
-                bind:value={localFilter}
-                oninput={() => syncClientUrl(true)}
-                onclear={() => syncClientUrl()}
-                placeholder={clientPlaceholder}
-                ariaLabel={clientPlaceholder}
-                surface="background"
-                class="flex-1"
-              />
-            {/if}
-            {@render changePills()}
-          </div>
-
-          {#if tab === "chapters" || tab === "quests"}
-            <FilterPillBar
-              options={familyOpts}
-              value={isServerTab ? s.quest_family : selectedFamily}
-              onSelect={(fam) => {
-                if (isServerTab) visitServer({ quest_family: fam, page: 1 });
-                else {
-                  selectedFamily = fam;
-                  selectedArc = selectedStyle = null;
-                  syncClientUrl();
-                }
-              }}
-              class="border-t border-border-subtle pt-2.5"
-            />
-          {/if}
-
-          {#if chapterSubFilter}
-            <div class="flex flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5">
-              {#each chapterSubFilter.items as opt (opt.value ?? "__all__")}
-                {const active = $derived(chapterSubFilter.selected === opt.value)}
-                <button
-                  type="button"
-                  aria-pressed={active}
-                  onclick={() =>
-                    chapterSubFilter.onSelect(opt.value !== null && active ? null : opt.value)}
-                  class={cn(
-                    "inline-flex h-6 items-center rounded-md border px-2 text-xs transition-colors",
-                    active
-                      ? "border-primary/50 bg-accent font-semibold text-accent-foreground"
-                      : "border-border-subtle bg-surface-subtle text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  <span lang={opt.value !== null ? chapterSubFilter.lang : undefined}>
-                    {opt.label}
-                  </span>
-                </button>
-              {/each}
-            </div>
-          {:else if tab === "modes"}
-            <FilterPillBar
-              options={modeSubOpts}
-              value={selectedModeSub}
-              onSelect={(sub) => ((selectedModeSub = sub), syncClientUrl())}
-              ariaLabel={dt.subTabs.modesAriaLabel}
-              class="border-t border-border-subtle pt-2.5"
-            />
-          {/if}
-        </search>
-      {:else if showChangeGroup}
-        <div class="archival-card flex flex-wrap items-center justify-between gap-3 p-3.5">
-          {@render changePills()}
-        </div>
-      {/if}
-
+    <section class="ui-stack">
+      {@render filterBar()}
       <div class="text-xs text-muted-foreground">{summaryText}</div>
-
-      {#if (isServerTab ? serverRows.length : activeCards.length) === 0}
-        <EmptyState
-          message={bt.emptyResults}
-          actionLabel={hasActiveFilters ? bt.clearFilters : undefined}
-          onAction={hasActiveFilters ? clearAllFilters : undefined}
-        />
-      {:else if isServerTab}
-        {const isQuestList = $derived(tab === "quests")}
-        <div class="archival-list">
-          {#each serverRows as row (row.collection_id)}
-            {const title = $derived(
-              row.title || i18n.fmt(bt.untitledCollection, { id: row.collection_id }),
-            )}
-            {const href = $derived(colHref(row.collection_id))}
-            <div
-              class="flex flex-col gap-2 px-4 py-3 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div class="flex min-w-0 flex-col gap-1">
-                <div class="flex flex-wrap items-center gap-1.5">
-                  {#if "quest_family" in row && row.quest_family}
-                    <Badge variant="secondary" class="font-mono" lang="en">
-                      {row.quest_family}
-                    </Badge>
-                  {/if}
-                  <AppLink
-                    {href}
-                    class="text-sm font-semibold text-foreground hover:text-primary hover:underline focus-visible:rounded-sm"
-                  >
-                    <span lang={row.title ? dataLang : undefined}>{title}</span>
-                  </AppLink>
-                  <code lang="en" class="font-mono text-[11px] text-muted-foreground">
-                    {row.collection_id}
-                  </code>
-                  {@render statusBadge(row.changelog_status)}
-                </div>
-                {#if isQuestList && "chapter_id" in row}
-                  <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    {#if row.chapter_id != null}
-                      <AppLink
-                        href={dlgUrl.buildDialogueChapterUrl(row.chapter_id, s.locale, s.channel)}
-                        class="hover:text-primary hover:underline focus-visible:rounded-sm"
-                      >
-                        <span lang={dataLang}>
-                          {buildChapterLabel(row.chapter_num, row.chapter_title)}
-                        </span>
-                      </AppLink>
-                    {/if}
-                    {#if row.series != null && (row.series_quest_count ?? 0) >= 2}
-                      <AppLink
-                        href={dlgUrl.buildDialogueSeriesUrl(row.series, s.locale, s.channel)}
-                        class="archival-pill font-mono"
-                      >
-                        <Layers class="size-3 shrink-0" aria-hidden="true" />
-                        <span lang="en">series:{row.series}</span>
-                      </AppLink>
-                    {/if}
-                    {#if row.quest_tag}
-                      <AppLink
-                        href={dlgUrl.buildDialogueTagUrl(row.quest_tag, s.locale, s.channel)}
-                        class="archival-pill"
-                      >
-                        <Tag class="size-3" aria-hidden="true" />
-                        <span>{dlgUrl.getQuestTagLabel(row.quest_tag, i18n.t)}</span>
-                        <span lang="en" class="font-mono text-[10px] opacity-75">
-                          {row.quest_tag}
-                        </span>
-                      </AppLink>
-                    {/if}
-                  </div>
-                {/if}
-              </div>
-
-              <div
-                class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground"
-              >
-                <span>
-                  {!isQuestList && "conversation_count" in row
-                    ? `${i18n.count(bt.conversationsCount, row.conversation_count ?? 0)} · `
-                    : ""}{i18n.count(bt.linesCount, row.line_count ?? 0)}
-                </span>
-                {@render redactedBadges(row.redacted_line_count, null, false)}
-                {#if isQuestList && "subtitle_count" in row && (row.subtitle_count ?? 0) > 0}
-                  <StatusBadge tone="neutral" class="font-normal">
-                    {i18n.count(bt.subtitlesCount, row.subtitle_count ?? 0)}
-                  </StatusBadge>
-                {/if}
-                <AppLink
-                  {href}
-                  title={`${i18n.t.changelog.dialogue.openReader} — ${title}`}
-                  aria-label={`${i18n.t.changelog.dialogue.openReader}: ${title}`}
-                  class="archival-action px-2 sm:px-2.5"
-                >
-                  <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
-                  <span class="hidden sm:inline">{i18n.t.changelog.dialogue.openReader}</span>
-                </AppLink>
-              </div>
-            </div>
-          {/each}
-        </div>
-        <PaginationBar
-          page={s.page}
-          total={serverTotal}
-          limit={s.limit}
-          buildPageUrl={(page) =>
-            dlgUrl.buildDialogueIndexUrl({
-              ...s,
-              tab,
-              ...(tab === "npc" ? { sub: null } : {}),
-              page,
-            })}
-        />
+      {#if (isServer ? serverRows.length : activeCards.length) === 0}
+        {@render sh.emptyState({
+          message: cm.emptyFiltered,
+          actionLabel: hasFilters ? cm.clearFilters : undefined,
+          onAction: hasFilters ? clearAll : undefined,
+        })}
+      {:else if isServer}
+        {@render serverList()}
       {:else}
         <div class={cn("grid gap-3 sm:grid-cols-2", tab !== "pools" && "lg:grid-cols-3")}>
           {#each activeCards as card (card.key)}
             {#if tab === "chapters"}
-              <div class={STRETCHED_CARD_CLS}>{@render cardInner(card, true)}</div>
+              <div class="ui-stretched-card">{@render cardInner(card, true)}</div>
             {:else}
-              <AppLink
+              <sh.AppLink
                 href={card.href}
                 prefetch
-                class={cn(LINK_CARD_CLS, card.tight ? "gap-2.5" : "gap-3")}
+                class={cn(
+                  "ui-link-card group focus-visible:outline-offset-2",
+                  card.tight ? "gap-2.5" : "gap-3",
+                )}
               >
                 {@render cardInner(card, false)}
-              </AppLink>
+              </sh.AppLink>
             {/if}
           {/each}
         </div>

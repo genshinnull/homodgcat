@@ -2,50 +2,45 @@
   import type { FlatScriptLine } from "@/lib/dialogue-script.ts";
 
   export type SpeakerToggleOrigin = "cast-sidebar" | "cast-drawer" | "inline-popover" | "chip";
-  export interface SpeakerMatchAnchor {
-    readonly convKey: string;
-    readonly nodeId: number;
-  }
-  export interface SpeakerToggleTransition {
+  export type SpeakerMatchAnchor = { readonly convKey: string; readonly nodeId: number };
+  export type SpeakerToggleTransition = {
     readonly nextSpeakers: readonly string[];
     readonly isFirstHighlight: boolean;
     readonly shouldAutoScroll: boolean;
     readonly shouldCloseMobileDrawer: boolean;
     readonly shouldSyncMatchToAnchor: boolean;
     readonly removedSpeaker: string | null;
-  }
+  };
   export type ChangeJumpTarget =
     | { readonly kind: "line"; readonly convKey: string; readonly nodeId: number }
     | { readonly kind: "subtitle"; readonly domId: string };
-  export interface SpeakerChangeLandingTarget {
+  export type SpeakerChangeLandingTarget = {
     readonly matchIdx: number;
     readonly changeIdx: number | null;
     readonly match: FlatScriptLine;
-  }
-
+  };
   export function resolveSpeakerToggleTransition(
     current: readonly string[],
     name: string,
     origin: SpeakerToggleOrigin,
   ): SpeakerToggleTransition {
-    const removing = current.includes(name);
-    const first = !removing && !current.length;
+    const rm = current.includes(name);
+    const first = !rm && !current.length;
     return {
-      nextSpeakers: removing ? current.filter((s) => s !== name) : [...current, name],
+      nextSpeakers: rm ? current.filter((s) => s !== name) : [...current, name],
       isFirstHighlight: first,
       shouldAutoScroll: first && (origin === "cast-sidebar" || origin === "cast-drawer"),
       shouldCloseMobileDrawer: first && origin === "cast-drawer",
       shouldSyncMatchToAnchor: first && origin === "inline-popover",
-      removedSpeaker: removing ? name : null,
+      removedSpeaker: rm ? name : null,
     };
   }
-
   export function resolveSpeakerChangeLandingTarget(
     matches: readonly FlatScriptLine[],
     changes: readonly ChangeJumpTarget[],
   ): SpeakerChangeLandingTarget | null {
     if (!matches.length) return null;
-    const ci = matches.findIndex((item) => item.changeKind !== null);
+    const ci = matches.findIndex((m) => m.changeKind !== null);
     const matchIdx = ci >= 0 ? ci : 0;
     const match = matches[matchIdx]!;
     const fi =
@@ -56,112 +51,88 @@
         : -1;
     return { matchIdx, changeIdx: fi >= 0 ? fi : null, match };
   }
-
-  export function resolveSpeakerMatchIndex(
-    matches: readonly Pick<FlatScriptLine, "convKey" | "nodeId">[],
-    anchor: SpeakerMatchAnchor | null | undefined,
-  ): number {
-    return anchor
+  export const resolveSpeakerMatchIndex = (
+    ms: readonly Pick<FlatScriptLine, "convKey" | "nodeId">[],
+    a: SpeakerMatchAnchor | null | undefined,
+  ): number =>
+    a
       ? Math.max(
           0,
-          matches.findIndex((m) => m.convKey === anchor.convKey && m.nodeId === anchor.nodeId),
+          ms.findIndex((m) => m.convKey === a.convKey && m.nodeId === a.nodeId),
         )
       : 0;
-  }
 </script>
 
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
-  import ArrowDown from "@lucide/svelte/icons/arrow-down";
-  import ArrowLeft from "@lucide/svelte/icons/arrow-left";
-  import ArrowRight from "@lucide/svelte/icons/arrow-right";
-  import Calendar from "@lucide/svelte/icons/calendar";
-  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
-  import ChevronRight from "@lucide/svelte/icons/chevron-right";
-  import EyeOff from "@lucide/svelte/icons/eye-off";
-  import FileDiff from "@lucide/svelte/icons/file-diff";
   import Film from "@lucide/svelte/icons/film";
-  import Hash from "@lucide/svelte/icons/hash";
-  import Layers from "@lucide/svelte/icons/layers";
   import PanelRightOpen from "@lucide/svelte/icons/panel-right-open";
-  import Search from "@lucide/svelte/icons/search";
-  import Tag from "@lucide/svelte/icons/tag";
-  import Volume2 from "@lucide/svelte/icons/volume-2";
-  import X from "@lucide/svelte/icons/x";
   import { onDestroy, tick, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
   import BoundedNavPanel from "@/components/dialogue/BoundedNavPanel.svelte";
-  import { buildChapterLabel, localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
-  import DialogueLineActions from "@/components/dialogue/DialogueLineActions.svelte";
+  import * as dui from "@/components/dialogue/dialogue-ui.svelte";
   import PlayscriptConversation from "@/components/dialogue/PlayscriptConversation.svelte";
-  import PoolSpeakersPanel from "@/components/dialogue/PoolSpeakersPanel.svelte";
   import RedactedTalksSection from "@/components/dialogue/RedactedTalksSection.svelte";
   import SpeakerActionPopover from "@/components/dialogue/SpeakerActionPopover.svelte";
   import VerticalMinimap from "@/components/dialogue/VerticalMinimap.svelte";
-  import VoicedCount from "@/components/dialogue/VoicedCount.svelte";
-  import VoiceRefsPopover, {
+  import VoiceRefsList, {
     type VoiceMenuController,
-  } from "@/components/dialogue/VoiceRefsPopover.svelte";
+  } from "@/components/dialogue/VoiceRefsList.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
   import KeyHistoryDrawer, {
     type HistoryTarget,
   } from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar from "@/components/search/PaginationBar.svelte";
-  import {
-    AppLink,
-    BreadcrumbNav,
-    DiffViewToggle,
-    EmptyState,
-    ErrorAlert,
-    LocaleSwitcher,
-    SecondaryLocaleToggle,
-    StatusBadge,
-    type BreadcrumbItem,
-    type DiffViewMode,
-  } from "@/components/shared";
-  import { Badge } from "@/components/ui/badge";
-  import { Button } from "@/components/ui/button";
-  import type {
-    ConversationView,
-    DialogueCollectionPageProps,
-    RedactedTalkView,
-    SubtitleView,
-  } from "@/generated/types";
-  import * as script from "@/lib/dialogue-script.ts";
-  import * as dlgUrl from "@/lib/dialogue-url.ts";
+  import * as sh from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
+  import type * as T from "@/generated/types";
+  import * as ds from "@/lib/dialogue-script.ts";
+  import * as du from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
-  import * as searchUrl from "@/lib/search-url.ts";
+  import * as su from "@/lib/search-url.ts";
   import type { DiffBlock } from "@/lib/text-render.ts";
   import { ClipboardCopy, SpotlightStepper } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
   import { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
 
-  type HighlightSource = "hash" | "speaker" | "change" | "jump" | null;
-  type ActiveHighlight =
-    | { kind: "line"; key: string; speaker: string | null; source: HighlightSource }
-    | { kind: "redacted"; key: string; cueKey: string | null; source: HighlightSource }
-    | { kind: "subtitle"; domId: string; source: HighlightSource }
+  type HlSrc = "hash" | "speaker" | "change" | "jump" | null;
+  type Hl =
+    | { kind: "line"; key: string; speaker: string | null; source: HlSrc }
+    | { kind: "redacted"; key: string; cueKey: string | null; source: HlSrc }
+    | { kind: "subtitle"; domId: string; source: HlSrc }
     | null;
-  interface ScrollOpts {
+  type ScrollOpts = {
     highlight?: boolean;
     focus?: boolean;
-    source?: HighlightSource;
+    source?: HlSrc;
     speakerName?: string | null;
     cueKey?: string | null;
     autoOpen?: boolean;
-  }
+  };
+  type NavOver = Partial<{
+    locale: su.Locale;
+    secondaryLocale: su.Locale | null;
+    view: du.DialogueCollectionView;
+    changes: boolean;
+    node: number | null;
+    page: number;
+  }>;
 
-  const STICKY_BAR =
-    "flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-card/95 px-3.5 text-xs shadow-sm backdrop-blur-md";
-  const SCROLL_ANCHOR = "scroll-mt-[calc(var(--sticky-header-offset)+5rem)] outline-none";
-  const SECTION_DIV =
-    "flex flex-wrap items-baseline justify-between gap-2 border-b border-border-subtle pb-1.5";
-  const TOOLBAR_BTN = "archival-action h-8 gap-1.5 rounded-lg";
-  const SUB_BODY = "text-sm leading-relaxed whitespace-pre-wrap text-foreground";
+  const BTN_XS = {
+    type: "button" as const,
+    "data-size": "xs" as const,
+    class: "ui-btn px-2 text-xs",
+  };
+  const ACT_LINK = "archival-action h-auto px-2 py-1";
+  const DESC_P = "max-w-3xl text-xs leading-relaxed text-muted-foreground";
+  const SUB_BASE =
+    "ui-scroll-target ui-stack-sm rounded-xl border bg-surface-subtle/80 p-3.5 transition-colors";
+  const POOL_TAB = "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transition-colors";
+  const { count: cnt, fmt, num } = i18n;
 
-  let p: DialogueCollectionPageProps = $props();
+  let p: T.DialogueCollectionPageProps = $props();
   const q = $derived(p.state);
   const d = $derived(p.detail);
   const col = $derived(d.collection);
@@ -170,73 +141,61 @@
   const rt = $derived(dt.reader);
   const rdt = $derived(dt.redacted);
   const bt = $derived(dt.browse);
-  const cdt = $derived(i18n.t.changelog.dialogue);
-
-  const ch = $derived(q.channel);
-  const loc = $derived(q.locale);
-  const secLoc = $derived(q.secondary_locale);
-  const counterpart = $derived<searchUrl.Locale>(loc === "CHS" ? "EN" : "CHS");
-  const primaryLang = $derived(localeToHtmlLang(loc));
-  const secondaryLang = $derived(secLoc ? localeToHtmlLang(secLoc) : "en");
-  const chVer = $derived(ch === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
-  const redactedLines = $derived(col.redacted_line_count ?? 0);
-  const activeView = $derived<dlgUrl.DialogueCollectionView>(
-    !d.is_bounded && q.view === "redacted" && redactedLines > 0 ? "redacted" : "conversations",
+  const cm = $derived(i18n.t.common);
+  const [ch, loc, secLoc] = $derived([q.channel, q.locale, q.secondary_locale]);
+  const counterpart = $derived<su.Locale>(loc === "CHS" ? "EN" : "CHS");
+  const priLang = $derived(dui.localeToHtmlLang(loc));
+  const secLang = $derived(secLoc ? dui.localeToHtmlLang(secLoc) : "en");
+  const redLines = $derived(col.redacted_line_count ?? 0);
+  const view = $derived<du.DialogueCollectionView>(
+    !d.is_bounded && q.view === "redacted" && redLines > 0 ? "redacted" : "conversations",
   );
-  const voiceCues = $derived(d.redacted_voice_cues ?? []);
-  const isFullyRedacted = $derived(redactedLines > 0 && (col.line_count ?? 0) === 0);
-  const hasVoiceCues = $derived(d.is_bounded && voiceCues.length > 0);
-  const isRedactedVoiceMode = $derived(hasVoiceCues && isFullyRedacted);
+  const cues = $derived(d.redacted_voice_cues ?? []);
+  const isFullRed = $derived(redLines > 0 && (col.line_count ?? 0) === 0);
+  const hasCues = $derived(d.is_bounded && cues.length > 0);
+  const isRedVoice = $derived(hasCues && isFullRed);
   const speakers = $derived(d.speakers ?? []);
-  const questContent = $derived(
-    p.bounded_content?.content_kind === "quest" ? p.bounded_content : null,
-  );
-  const flatContent = $derived(
+  const qCont = $derived(p.bounded_content?.content_kind === "quest" ? p.bounded_content : null);
+  const fCont = $derived(
     p.bounded_content && p.bounded_content.content_kind !== "quest" ? p.bounded_content : null,
   );
-
   const scopeKey = $derived(`${ch}:${cid}:${loc}`);
-  const changesScopeKey = $derived(`${ch}:${cid}:${q.changes}`);
-  const poolScopeKey = $derived(`${ch}:${cid}:${activeView}:${q.page}`);
+  const changesKey = $derived(`${ch}:${cid}:${q.changes}`);
+  const poolKey = $derived(`${ch}:${cid}:${view}:${q.page}`);
 
   let showTechIds = $state(false);
-  let diffDisplayMode = $state<DiffViewMode>("diff");
-  let desktopPanelOpen = $derived(secLoc === null);
-  let mobilePanelOpen = $state(false);
-
-  const speakerStepper = $derived.by(
+  let diffMode = $state<sh.DiffViewMode>("diff");
+  let deskOpen = $derived(secLoc === null);
+  let mobOpen = $state(false);
+  const spStep = $derived.by(
     () => (void scopeKey, new SpotlightStepper<string>(q.speaker ? [q.speaker] : [])),
   );
-  const cueStepper = $derived.by(() => {
-    void ch;
-    void cid;
-    const res = script.resolveVoiceCueParam(
-      untrack(() => voiceCues),
+  const cueStep = $derived.by(() => {
+    void `${ch}:${cid}`;
+    const res = ds.resolveVoiceCueParam(
+      untrack(() => cues),
       q.cue ?? null,
     );
     return new SpotlightStepper<string>(res !== null ? [res] : []);
   });
-  const changeStepper = $derived.by(() => (void changesScopeKey, new SpotlightStepper<string>()));
-
-  let filterMatchingConvs = $derived.by(() => (void scopeKey, false));
-  let filterChangedConvs = $derived.by(() => (void changesScopeKey, false));
-  let highlight = $derived.by<ActiveHighlight>(() => (void scopeKey, null));
+  const chgStep = $derived.by(() => (void changesKey, new SpotlightStepper<string>()));
+  let filterMatch = $derived.by(() => (void scopeKey, false));
+  let filterChg = $derived.by(() => (void changesKey, false));
+  let hl = $derived.by<Hl>(() => (void scopeKey, null));
   let historyTarget = $state<HistoryTarget | null>(null);
-  let liveAnnouncement = $state("");
+  let liveAnn = $state("");
   let poolJumpInput = $derived(q.node !== null ? String(q.node) : "");
-  let poolJumpError = $derived.by<string | null>(() => (void ch, void cid, void q.node, null));
-  let activeVoiceCueKey = $derived.by<string | null>(() => (void poolScopeKey, null));
-  let scriptContainer = $state<HTMLElement | null>(null);
-  let speakerPopover = $state<SpeakerActionPopover | null>(null);
-  let voicePopover = $state<VoiceRefsPopover | null>(null);
-
-  let scrollOpId = 0;
-  let speakerToggleOpId = 0;
-  let lastLandedKey: string | null = null;
-  let lastVoiceScopeKey: string | null = null;
+  let poolJumpErr = $derived.by<string | null>(() => (void `${ch}:${cid}:${q.node}`, null));
+  let activeCueKey = $derived.by<string | null>(() => (void poolKey, null));
+  let scriptEl = $state<HTMLElement | null>(null);
+  let speakerPop = $state<SpeakerActionPopover | null>(null);
+  let voicePop = $state<VoiceRefsList | null>(null);
+  let [scrollOp, spotOp] = [0, 0];
+  let lastLandKey: string | null = null;
+  let lastVoiceKey: string | null = null;
   let destroyed = false;
 
-  const clipboard = new ClipboardCopy();
+  const clip = new ClipboardCopy();
   const voicePlayer = new VoiceAudioController({
     getVoiceConfig: () => p.voice_config ?? null,
     getVoiceAudio: () => p.voice_audio ?? {},
@@ -248,81 +207,67 @@
     voicePlayer,
   });
   const panelProps = $derived({
-    desktopOpen: desktopPanelOpen,
-    mobileOpen: mobilePanelOpen,
-    onCloseDesktop: () => (desktopPanelOpen = false),
-    onCloseMobile: () => (mobilePanelOpen = false),
+    desktopOpen: deskOpen,
+    mobileOpen: mobOpen,
+    onCloseDesktop: () => (deskOpen = false),
+    onCloseMobile: () => (mobOpen = false),
   });
   const voiceMenu: VoiceMenuController = {
-    open: (t, target, kb) => voicePopover?.open(t, target, kb),
-    preview: (t, target) => voicePopover?.preview(t, target),
-    scheduleClose: (t, rel) => voicePopover?.scheduleClose(t, rel),
+    open: (t, target, kb) => voicePop?.open(t, target, kb),
+    preview: (t, target) => voicePop?.preview(t, target),
+    scheduleClose: (t, rel) => voicePop?.scheduleClose(t, rel),
   };
-
   $effect(() => {
-    const key = `${poolScopeKey}:${q.node ?? ""}`;
-    if (lastVoiceScopeKey !== null && lastVoiceScopeKey !== key) voicePlayer.stop();
-    lastVoiceScopeKey = key;
+    const k = `${poolKey}:${q.node ?? ""}`;
+    if (lastVoiceKey !== null && lastVoiceKey !== k) voicePlayer.stop();
+    lastVoiceKey = k;
   });
-  onDestroy(() => ((destroyed = true), voicePlayer.dispose(), clipboard.dispose()));
+  onDestroy(() => ((destroyed = true), voicePlayer.dispose(), clip.dispose()));
 
-  const colUrl = (opts: Parameters<typeof dlgUrl.buildDialogueCollectionUrl>[1] = {}, id = cid) =>
-    dlgUrl.buildDialogueCollectionUrl(id, {
+  const colUrl = (opts: Parameters<typeof du.buildDialogueCollectionUrl>[1] = {}, id = cid) =>
+    du.buildDialogueCollectionUrl(id, {
       channel: ch,
       locale: loc,
       secondaryLocale: secLoc,
       ...opts,
     });
-  const searchHref = (extra: Partial<Parameters<typeof searchUrl.createDefaultSearchState>[0]>) =>
-    searchUrl.buildTextSearchUrl(
-      searchUrl.createDefaultSearchState({ channel: ch, locale: loc, ...extra }),
-    );
+  const poolUrl = (opts: Parameters<typeof du.buildDialogueCollectionUrl>[1] = {}) =>
+    colUrl({ limit: q.limit, ...opts });
+  const searchHref = (extra: Partial<Parameters<typeof su.createDefaultSearchState>[0]>) =>
+    su.buildTextSearchUrl(su.createDefaultSearchState({ channel: ch, locale: loc, ...extra }));
   const copyAbs = (id: string, rel: string) =>
-    void clipboard.copy(
+    void clip.copy(
       id,
       typeof window !== "undefined" ? new URL(rel, window.location.origin).toString() : rel,
     );
-
-  const displayTitle = $derived(dlgUrl.getCollectionDisplayTitle(col, i18n.t));
-  const poolDesc = $derived(d.is_bounded ? null : dlgUrl.getPoolDescription(cid, i18n.t));
+  const displayTitle = $derived(du.getCollectionDisplayTitle(col, i18n.t));
   const pageReset = $derived(
-    dlgUrl.shouldResetPoolPageOnViewSwitch(
-      d.is_bounded,
-      activeView === "conversations" && q.changes,
-      q.node,
-    )
+    du.shouldResetPoolPageOnViewSwitch(d.is_bounded, view === "conversations" && q.changes, q.node)
       ? { page: 1 }
       : {},
   );
-  const anyFilter = $derived(filterMatchingConvs || filterChangedConvs);
-
-  const fmtChange = (tone: "add" | "mod", n: number, pre = "") => ({
+  const anyFilter = $derived(filterMatch || filterChg);
+  const fmtChg = (tone: "add" | "mod", n: number, pre = "") => ({
     tone,
-    text: `${pre}${i18n.count(tone === "add" ? cdt.addedLinesShort : cdt.modifiedLinesShort, n)}`,
+    text: `${pre}${cnt(tone === "add" ? i18n.t.changelog.dialogue.addedLinesShort : i18n.t.changelog.dialogue.modifiedLinesShort, n)}`,
   });
-  const changeBadgesFor = (isPool: boolean) => {
+  const chgBadges = (isPool: boolean) => {
     if (!isPool)
-      return flattened
-        ? [fmtChange("add", flattened.addedCount), fmtChange("mod", flattened.modifiedCount)]
-        : [];
-    const out: { tone: "add" | "mod"; text: string }[] = [];
-    const add = (tone: "add" | "mod", n?: number | null, pre = "") => {
-      if ((n ?? 0) > 0) out.push(fmtChange(tone, n!, pre));
-    };
-    if ((d.changelog_new_line_count ?? 0) > 0) add("add", d.changelog_new_line_count);
-    else if (secLoc) add("add", d.secondary_changelog_new_line_count, `${secLoc} `);
-    add("mod", d.changelog_modified_line_count);
-    if (secLoc) add("mod", d.secondary_changelog_modified_line_count, `${secLoc} `);
-    return out;
+      return flat ? [fmtChg("add", flat.addedCount), fmtChg("mod", flat.modifiedCount)] : [];
+    const pre = secLoc ? `${secLoc} ` : "";
+    const addRow =
+      (d.changelog_new_line_count ?? 0) > 0
+        ? (["add", d.changelog_new_line_count, ""] as const)
+        : (["add", secLoc ? d.secondary_changelog_new_line_count : 0, pre] as const);
+    return [
+      addRow,
+      ["mod", d.changelog_modified_line_count, ""] as const,
+      ["mod", secLoc ? d.secondary_changelog_modified_line_count : 0, pre] as const,
+    ]
+      .filter(([, n]) => (n ?? 0) > 0)
+      .map(([t, n, pr]) => fmtChg(t, n!, pr));
   };
-  const viewChangesSummary = $derived(
-    i18n.fmt(rt.viewChangesPill, {
-      summary: changeBadgesFor(true)
-        .map((b) => b.text)
-        .join(" · "),
-    }),
-  );
-  const counterpartSummary = $derived(
+  const counterSum = $derived(
     (
       [
         ["add", d.counterpart_changelog_new_line_count],
@@ -330,292 +275,294 @@
       ] as const
     )
       .filter(([, n]) => (n ?? 0) > 0)
-      .map(([t, n]) => fmtChange(t, n!).text)
+      .map(([t, n]) => fmtChg(t, n!).text)
       .join(" · "),
   );
 
-  const flattened = $derived(
-    p.bounded_content ? script.flattenBoundedScript(p.bounded_content) : null,
-  );
-  const flattenedRedacted = $derived(
-    p.bounded_content && redactedLines > 0
-      ? script.flattenRedactedScript(p.bounded_content, flattened?.steps ?? [])
+  const flat = $derived(p.bounded_content ? ds.flattenBoundedScript(p.bounded_content) : null);
+  const flatRed = $derived(
+    p.bounded_content && redLines > 0
+      ? ds.flattenRedactedScript(p.bounded_content, flat?.steps ?? [])
       : null,
   );
-  const allBoundedRedacted = $derived(
-    questContent
+  const allRed = $derived(
+    qCont
       ? [
-          ...(flattened?.steps ?? []).flatMap((s) => s.redactedTalks),
-          ...(questContent.unattached_redacted_talks ?? []),
+          ...(flat?.steps ?? []).flatMap((s) => s.redactedTalks),
+          ...(qCont.unattached_redacted_talks ?? []),
         ]
-      : (flatContent?.redacted_talks ?? []),
+      : (fCont?.redacted_talks ?? []),
   );
-  const redactedSig = $derived(allBoundedRedacted.map((t) => t.redacted_talk_id).join(","));
-  let openRedactedIds = $derived.by(
+  const redSig = $derived(allRed.map((t) => t.redacted_talk_id).join(","));
+  let openRedIds = $derived.by(
     () => (
-      void redactedSig,
+      void redSig,
       untrack(() =>
-        allBoundedRedacted
+        allRed
           .filter((t) =>
-            script.shouldInitiallyExpandRedactedTalk(
+            ds.shouldInitiallyExpandRedactedTalk(
               t,
-              allBoundedRedacted.length,
-              script.DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
+              allRed.length,
+              ds.DEFAULT_REDACTED_AUTO_EXPAND_LIMIT,
             ),
           )
           .map((t) => t.redacted_talk_id),
       )
     ),
   );
-  const openRedactedSet = $derived(new Set(openRedactedIds));
-  const cueLabelByKey = $derived(
-    new Map(voiceCues.map((c) => [script.voiceCueKey(c), script.formatVoiceCueLabel(c)] as const)),
+  const openRedSet = $derived(new Set(openRedIds));
+  const cueLabels = $derived(
+    new Map(cues.map((c) => [ds.voiceCueKey(c), ds.formatVoiceCueLabel(c)] as const)),
   );
-  const voiceCueColors = $derived(
-    script.assignVoiceCueColors(voiceCues, cueStepper.selected, cueStepper.hovered),
+  const cueColors = $derived(ds.assignVoiceCueColors(cues, cueStep.selected, cueStep.hovered));
+  const spColors = $derived(ds.assignSpeakerColors(speakers, spStep.selected, spStep.hovered));
+  const subOk = (sub: T.SubtitleView) =>
+    !(filterMatch && spStep.active) &&
+    (!filterChg || !q.changes || ds.resolveSubtitleChangeKind(sub) !== null);
+  const talks = $derived(
+    !isRedVoice && anyFilter
+      ? []
+      : allRed.filter(
+          (t) =>
+            !isRedVoice ||
+            !filterMatch ||
+            !cueStep.active ||
+            ds.redactedTalkMatchesAnyVoiceCue(t, cueStep.selectedSet),
+        ),
   );
-  const speakerColors = $derived(
-    script.assignSpeakerColors(speakers, speakerStepper.selected, speakerStepper.hovered),
+  const redIds = $derived(new Set(talks.map((t) => t.redacted_talk_id)));
+  const openRedCnt = $derived(talks.filter((t) => openRedSet.has(t.redacted_talk_id)).length);
+  const allRedOpen = $derived(talks.length > 0 && openRedCnt === talks.length);
+  const redLinesVis = $derived(
+    flatRed ? flatRed.lines.filter((l) => redIds.has(l.redactedTalkId)) : [],
   );
-
-  const redView = $derived.by(() => {
-    const talks =
-      !isRedactedVoiceMode && anyFilter
-        ? []
-        : allBoundedRedacted.filter(
-            (t) =>
-              !isRedactedVoiceMode ||
-              !filterMatchingConvs ||
-              !cueStepper.active ||
-              script.redactedTalkMatchesAnyVoiceCue(t, cueStepper.selectedSet),
-          );
-    const ids = new Set(talks.map((t) => t.redacted_talk_id));
-    const openCount = talks.filter((t) => openRedactedSet.has(t.redacted_talk_id)).length;
-    const lines = flattenedRedacted
-      ? flattenedRedacted.lines.filter((l) => ids.has(l.redactedTalkId))
-      : [];
-    const cueMatches = cueStepper.active
-      ? lines.filter((l) => l.cueKeys.some((k) => cueStepper.has(k)))
-      : [];
-    return {
-      talks,
-      ids,
-      openCount,
-      allOpen: talks.length > 0 && openCount === talks.length,
-      lines,
-      cueMatches,
-    };
-  });
-
-  const effHl = $derived.by(() => {
-    const h = highlight;
-    const lineKey =
-      h?.kind === "line" &&
-      (h.source !== "speaker" ||
-        (speakerStepper.active && (h.speaker === null || speakerStepper.has(h.speaker)))) &&
-      (h.source !== "change" || q.changes)
-        ? h.key
-        : null;
-    const redactedKey =
-      h?.kind === "redacted" &&
-      (h.source !== "speaker" ||
-        (cueStepper.active && (h.cueKey === null || cueStepper.has(h.cueKey))))
-        ? h.key
-        : null;
-    const subtitleId =
-      h?.kind === "subtitle" && (h.source !== "change" || q.changes) ? h.domId : null;
-    return { lineKey, redactedKey, subtitleId };
-  });
-
-  const visibleConvKeys = $derived.by(() => {
-    const all = questContent
-      ? [
-          ...(flattened?.steps ?? []).flatMap((s) => s.conversations),
-          ...(questContent.unattached_conversations ?? []),
-        ]
-      : (flatContent?.conversations ?? []);
+  const cueMatches = $derived(
+    cueStep.active ? redLinesVis.filter((l) => l.cueKeys.some((k) => cueStep.has(k))) : [],
+  );
+  const redOk = (ts: readonly T.RedactedTalkView[]) =>
+    isRedVoice ? ts.filter((t) => redIds.has(t.redacted_talk_id)) : !anyFilter ? ts : [];
+  const steps = $derived(flat?.steps ?? []);
+  const visConvKeys = $derived.by(() => {
+    const all = qCont
+      ? [...steps.flatMap((s) => s.conversations), ...(qCont.unattached_conversations ?? [])]
+      : (fCont?.conversations ?? []);
     return new Set(
       all
-        .filter((conv) => {
-          const lines = conv.lines ?? [];
+        .filter((c) => {
+          const ls = c.lines ?? [];
           return (
-            (!filterMatchingConvs ||
-              !speakerStepper.active ||
-              lines.some((l) => l.speaker_name != null && speakerStepper.has(l.speaker_name))) &&
-            (!filterChangedConvs ||
-              !q.changes ||
-              lines.some((l) => script.resolveLineChangeKind(l) !== null))
+            (!filterMatch ||
+              !spStep.active ||
+              ls.some((l) => l.speaker_name != null && spStep.has(l.speaker_name))) &&
+            (!filterChg || !q.changes || ls.some((l) => ds.resolveLineChangeKind(l) !== null))
           );
         })
         .map((c) => c.conversation_key),
     );
   });
-  const visibleLines = $derived(
-    flattened ? flattened.lines.filter((i) => visibleConvKeys.has(i.convKey)) : [],
-  );
-  const visibleSpeakerMatches = $derived(
-    speakerStepper.active
-      ? visibleLines.filter(
-          (i) => i.line.speaker_name != null && speakerStepper.has(i.line.speaker_name),
-        )
+  const convOk = (cs?: readonly T.ConversationView[]) =>
+    (cs ?? []).filter((c) => visConvKeys.has(c.conversation_key));
+  const visLines = $derived(flat ? flat.lines.filter((i) => visConvKeys.has(i.convKey)) : []);
+  const visSpMatches = $derived(
+    spStep.active
+      ? visLines.filter((i) => i.line.speaker_name != null && spStep.has(i.line.speaker_name))
       : [],
   );
-  const visibleChangeTargets = $derived<readonly ChangeJumpTarget[]>(
+  const visChgTargets = $derived<readonly ChangeJumpTarget[]>(
     !q.changes
       ? []
       : [
-          ...visibleLines
+          ...visLines
             .filter((i) => i.changeKind !== null)
             .map((i) => ({ kind: "line" as const, convKey: i.convKey, nodeId: i.nodeId })),
-          ...(!(filterMatchingConvs && speakerStepper.active)
-            ? (flattened?.changedSubtitles ?? []).map((s) => ({
+          ...(!(filterMatch && spStep.active)
+            ? (flat?.changedSubtitles ?? []).map((s) => ({
                 kind: "subtitle" as const,
                 domId: s.domId,
               }))
             : []),
         ],
   );
-
-  const hasBoundedNav = $derived(
-    speakers.length > 0 ||
-      isRedactedVoiceMode ||
-      (flattened?.outline.length ?? 0) > 0 ||
-      flattened?.unattachedSummary != null,
+  const uConvs = $derived(convOk(qCont?.unattached_conversations));
+  const uLines = $derived(uConvs.reduce((a, c) => a + (c.lines?.length ?? c.line_count ?? 0), 0));
+  const uSubs = $derived((qCont?.unattached_subtitles ?? []).filter(subOk));
+  const uRed = $derived(redOk(qCont?.unattached_redacted_talks ?? []));
+  const fConvs = $derived(convOk(fCont?.conversations));
+  const fRed = $derived(redOk(fCont?.redacted_talks ?? []));
+  const isBoundedEmpty = $derived(
+    !isFullRed &&
+      (!p.bounded_content ||
+        (qCont
+          ? !steps.some((st) =>
+              !st.hasContent
+                ? !anyFilter
+                : st.conversations.some((c) => visConvKeys.has(c.conversation_key)) ||
+                  st.subtitles.some(subOk) ||
+                  redOk(st.redactedTalks).length > 0,
+            ) &&
+            !uConvs.length &&
+            !uSubs.length &&
+            !uRed.length
+          : !fConvs.length && !fRed.length)),
   );
-  const navPanelLabel = $derived(
-    i18n.count(
-      isRedactedVoiceMode ? rt.navPanelOpenVoiceCues : rt.navPanelOpen,
-      isRedactedVoiceMode ? voiceCues.length : (d.speaker_count ?? speakers.length),
-    ),
+  const minimapLines = $derived<readonly ds.MinimapLineEntry[]>(
+    isRedVoice ? redLinesVis : visLines,
   );
-  const activeMinimapModel = $derived(
-    isRedactedVoiceMode
-      ? script.buildRedactedMinimapModel(
-          redView.lines,
-          voiceCueColors,
-          cueStepper.selectedSet,
-          cueStepper.hovered,
-        )
-      : script.buildMinimapModel(
-          visibleLines,
-          speakerColors,
-          speakerStepper.selectedSet,
-          speakerStepper.hovered,
-          q.changes,
-        ),
+  const minimapModel = $derived(
+    isRedVoice
+      ? ds.buildRedactedMinimapModel(redLinesVis, cueColors, cueStep.selectedSet, cueStep.hovered)
+      : ds.buildMinimapModel(visLines, spColors, spStep.selectedSet, spStep.hovered, q.changes),
   );
-  const activeMinimapLines = $derived<readonly script.MinimapLineEntry[]>(
-    isRedactedVoiceMode ? redView.lines : visibleLines,
-  );
-  const targetVisibleIndex = $derived.by(() => {
-    const idx = isRedactedVoiceMode
+  const effHl = $derived.by(() => {
+    const [h, okChg] = [hl, hl?.source !== "change" || q.changes];
+    return {
+      lineKey:
+        h?.kind === "line" &&
+        okChg &&
+        (h.source !== "speaker" || (spStep.active && (h.speaker === null || spStep.has(h.speaker))))
+          ? h.key
+          : null,
+      redactedKey:
+        h?.kind === "redacted" &&
+        (h.source !== "speaker" || (cueStep.active && (h.cueKey === null || cueStep.has(h.cueKey))))
+          ? h.key
+          : null,
+      subtitleId: h?.kind === "subtitle" && okChg ? h.domId : null,
+    };
+  });
+  const targetVisIdx = $derived.by(() => {
+    const i = isRedVoice
       ? effHl.redactedKey
-        ? redView.lines.findIndex((i) => i.domKey === effHl.redactedKey)
+        ? redLinesVis.findIndex((x) => x.domKey === effHl.redactedKey)
         : -1
       : effHl.lineKey
-        ? visibleLines.findIndex((i) => `${i.convKey}#${i.nodeId}` === effHl.lineKey)
+        ? visLines.findIndex((x) => `${x.convKey}#${x.nodeId}` === effHl.lineKey)
         : -1;
-    return idx >= 0 ? idx : null;
+    return i >= 0 ? i : null;
   });
-
+  const hasBoundedNav = $derived(
+    speakers.length > 0 ||
+      isRedVoice ||
+      (flat?.outline.length ?? 0) > 0 ||
+      flat?.unattachedSummary != null,
+  );
+  const navPanelLabel = $derived(
+    isRedVoice
+      ? cnt(rt.navPanelOpenVoiceCues, cues.length)
+      : sh.parenCount(rt.navPanelAriaLabel, d.speaker_count ?? speakers.length),
+  );
   const poolConvs = $derived(
     p.pool_window ? (p.pool_window.conversations ?? []) : (p.pool_page?.conversations ?? []),
   );
-  const activeVoiceCue = $derived(
-    activeVoiceCueKey
-      ? (voiceCues.find((c) => script.voiceCueKey(c) === activeVoiceCueKey) ?? null)
-      : null,
+  const activeCue = $derived(
+    activeCueKey ? (cues.find((c) => ds.voiceCueKey(c) === activeCueKey) ?? null) : null,
   );
-  const visiblePoolRedacted = $derived(
-    activeVoiceCue
-      ? (p.redacted_page?.talks ?? []).filter((t) =>
-          script.redactedTalkMatchesVoiceCue(t, activeVoiceCue),
-        )
+  const visPoolRed = $derived(
+    activeCue
+      ? (p.redacted_page?.talks ?? []).filter((t) => ds.redactedTalkMatchesVoiceCue(t, activeCue))
       : (p.redacted_page?.talks ?? []),
   );
-  const poolEmptyState = $derived(
-    dlgUrl.resolvePoolEmptyState({
-      visibleConversations: poolConvs.length,
-      poolPage: p.pool_page,
-      hasPoolWindow: p.pool_window !== null,
-      changes: q.changes,
-      page: q.page,
-    }),
-  );
-  const poolDuplicateNodeIds = $derived(script.findDuplicateConversationNodeIds(poolConvs));
-  const poolTabs = $derived.by(() => {
-    const tc = d.redacted_talk_count ?? p.redacted_page?.total_talks ?? 0;
-    const redCount =
-      tc > 0
-        ? i18n.fmt(rdt.talksSummary, { talks: i18n.num(tc), lines: i18n.num(redactedLines) })
-        : i18n.count(rt.redactedBadge, redactedLines);
-    return [
-      [
-        "conversations",
-        colUrl({ limit: q.limit }),
-        rdt.tabConversations,
-        i18n.num(col.conversation_count ?? 0),
-        "bg-primary font-semibold text-primary-foreground",
-      ],
-      [
-        "redacted",
-        colUrl({ view: "redacted", limit: q.limit }),
-        rdt.tabRedacted,
-        redCount,
-        "border border-warning-border bg-warning font-semibold text-warning-foreground",
-      ],
-    ] as const;
-  });
-
+  const poolDupes = $derived(ds.findDuplicateConversationNodeIds(poolConvs));
   const poolEmpty = $derived.by(() => {
-    const outTitle = i18n.fmt(rt.poolPageOutOfRangeTitle, { page: i18n.num(q.page) });
-    if (activeView === "redacted") {
+    const outTitle = fmt(cm.pageOutOfRange, { page: num(q.page) });
+    if (view === "redacted") {
       const rp = p.redacted_page;
       if (rp && !rp.talks?.length && rp.total_talks > 0 && q.page > 1)
         return {
           title: outTitle,
-          message: i18n.count(rdt.poolRedactedHeading, rp.total_talks),
-          actionLabel: rt.poolBackToFirstPage,
-          actionHref: colUrl({ view: "redacted", page: 1, limit: q.limit }),
+          message: cnt(rdt.poolRedactedHeading, rp.total_talks),
+          actionLabel: cm.backToFirstPage,
+          actionHref: poolUrl({ view: "redacted", page: 1 }),
         };
       if (!rp?.talks?.length)
         return {
           message: rdt.poolRedactedEmpty,
           actionLabel: rdt.backToConversations,
-          actionHref: colUrl({ limit: q.limit }),
+          actionHref: poolUrl(),
         };
-      return activeVoiceCue && !visiblePoolRedacted.length
+      return activeCue && !visPoolRed.length
         ? {
-            message: bt.emptyResults,
+            message: cm.emptyFiltered,
             actionLabel: rdt.clearCueFilter,
-            onAction: () => (activeVoiceCueKey = null),
+            onAction: () => (activeCueKey = null),
           }
         : null;
     }
-    if (poolEmptyState === "non_empty") return null;
-    if (poolEmptyState === "no_changes") return "no_changes" as const;
-    if (poolEmptyState === "out_of_range" && p.pool_page)
+    const st = du.resolvePoolEmptyState({
+      visibleConversations: poolConvs.length,
+      poolPage: p.pool_page,
+      hasPoolWindow: p.pool_window !== null,
+      changes: q.changes,
+      page: q.page,
+    });
+    if (st === "non_empty") return null;
+    if (st === "no_changes") return "no_changes" as const;
+    if (st === "out_of_range" && p.pool_page)
       return {
         title: outTitle,
-        message: i18n.fmt(rt.poolPageOutOfRangeBody, {
-          total: i18n.num(p.pool_page.total_conversations),
+        message: fmt(cm.viewHasTotal, {
+          items: cnt(bt.conversationsCount, p.pool_page.total_conversations),
         }),
-        actionLabel: rt.poolBackToFirstPage,
-        actionHref: colUrl({ changes: q.changes, page: 1, limit: q.limit }),
+        actionLabel: cm.backToFirstPage,
+        actionHref: poolUrl({ changes: q.changes, page: 1 }),
       };
-    return isFullyRedacted ? ("hidden" as const) : { message: rt.noDialogueContent };
+    return isFullRed ? ("hidden" as const) : { message: rt.noDialogueContent };
   });
-
+  const poolErr = $derived(
+    poolJumpErr ??
+      (p.error !== null && !d.is_bounded && q.node !== null && p.pool_window === null
+        ? fmt(rt.poolNodeNotFound, { node: q.node })
+        : p.error),
+  );
+  const crumbItems = $derived.by<readonly sh.BreadcrumbItem[]>(() => {
+    const root: sh.BreadcrumbItem = {
+      label: i18n.t.nav.dialogue,
+      href: du.buildDialogueIndexUrl({ channel: ch, locale: loc }),
+    };
+    if (d.chapter) {
+      const prim =
+        dui.buildChapterLabel(d.chapter.num, d.chapter.title) ||
+        fmt(bt.untitledChapter, { id: d.chapter.chapter_id });
+      const sec = secLoc
+        ? dui.buildChapterLabel(d.secondary_chapter_num, d.secondary_chapter_title)
+        : "";
+      return [
+        root,
+        {
+          label: sec ? `${prim} / ${sec}` : prim,
+          href: du.buildDialogueChapterUrl(d.chapter.chapter_id, loc, ch),
+          lang: !sec && (d.chapter.title || d.chapter.num) ? priLang : undefined,
+        },
+      ];
+    }
+    const { tab, sub } = du.getParentTabForCollection(cid, col.kind);
+    return [
+      root,
+      {
+        label: d.is_bounded ? du.getCollectionKindLabel(col.kind, i18n.t) : dt.tabs.pools,
+        href: du.buildDialogueIndexUrl({ channel: ch, tab, sub, locale: loc }),
+      },
+    ];
+  });
+  const adjNav = $derived.by(() => {
+    const src = d.chapter?.prev_quest_id || d.chapter?.next_quest_id ? d.chapter : d.series_ref;
+    if (!src || (!src.prev_quest_id && !src.next_quest_id)) return null;
+    const sr = src === d.series_ref ? d.series_ref : null;
+    return {
+      prevId: src.prev_quest_id ?? null,
+      nextId: src.next_quest_id ?? null,
+      seriesId: sr?.series_id ?? null,
+      counter: sr ? `${(sr.seq_idx ?? 0) + 1} / ${sr.quest_count ?? 0}` : null,
+    };
+  });
   function poolStepHref(dir: "earlier" | "later"): string | null {
-    const w = p.pool_window;
-    const isPrev = dir === "earlier";
-    if (!w || (isPrev ? w.start_seq_idx <= 0 : w.end_seq_idx + 1 >= w.total_conversations))
+    const [w, prev] = [p.pool_window, dir === "earlier"];
+    if (!w || (prev ? w.start_seq_idx <= 0 : w.end_seq_idx + 1 >= w.total_conversations))
       return null;
     const edge =
       col.kind !== "talk_type" && q.radius > 0
-        ? (isPrev ? w.conversations?.[0] : w.conversations?.at(-1))?.lines?.[0]
+        ? (prev ? w.conversations?.[0] : w.conversations?.at(-1))?.lines?.[0]
         : null;
-    const page = Math.floor((isPrev ? w.start_seq_idx - 1 : w.end_seq_idx + 1) / q.limit) + 1;
     return edge
       ? colUrl({
           changes: q.changes,
@@ -623,396 +570,267 @@
           radius: q.radius,
           hash: `node-${edge.dialog_node_id}`,
         })
-      : colUrl({ changes: q.changes, page, limit: q.limit });
+      : poolUrl({
+          changes: q.changes,
+          page: Math.floor((prev ? w.start_seq_idx - 1 : w.end_seq_idx + 1) / q.limit) + 1,
+        });
   }
-
-  const localizedPoolError = $derived(
-    poolJumpError ??
-      (p.error !== null && !d.is_bounded && q.node !== null && p.pool_window === null
-        ? i18n.fmt(rt.poolNodeNotFound, { node: q.node })
-        : p.error),
+  const clearHl = (exp?: HlSrc) => {
+    if (exp === undefined || hl?.source === exp) hl = null;
+  };
+  const clearSpot = (kind: "speaker" | "cue") => (
+    (spotOp += 1),
+    (kind === "speaker" ? spStep : cueStep).clear(),
+    (filterMatch = false),
+    clearHl("speaker")
   );
-
-  const breadcrumbs = $derived.by<readonly BreadcrumbItem[]>(() => {
-    const root: BreadcrumbItem = {
-      label: dt.chapterPage.breadcrumbRoot,
-      href: dlgUrl.buildDialogueIndexUrl({ channel: ch, locale: loc }),
-    };
-    if (d.chapter) {
-      const prim =
-        buildChapterLabel(d.chapter.num, d.chapter.title) ||
-        i18n.fmt(bt.untitledChapter, { id: d.chapter.chapter_id });
-      const sec = secLoc
-        ? buildChapterLabel(d.secondary_chapter_num, d.secondary_chapter_title)
-        : "";
-      return [
-        root,
-        {
-          label: sec ? `${prim} / ${sec}` : prim,
-          href: dlgUrl.buildDialogueChapterUrl(d.chapter.chapter_id, loc, ch),
-          lang: !sec && (d.chapter.title || d.chapter.num) ? primaryLang : undefined,
-        },
-      ];
-    }
-    const { tab, sub } = dlgUrl.getParentTabForCollection(cid, col.kind);
-    return [
-      root,
-      {
-        label: d.is_bounded ? dlgUrl.getCollectionKindLabel(col.kind, i18n.t) : dt.tabs.pools,
-        href: dlgUrl.buildDialogueIndexUrl({ channel: ch, tab, sub, locale: loc }),
-      },
-    ];
-  });
-
-  const adjacentNav = $derived.by(() => {
-    const src = d.chapter?.prev_quest_id || d.chapter?.next_quest_id ? d.chapter : d.series_ref;
-    if (!src || (!src.prev_quest_id && !src.next_quest_id)) return null;
-    const sr = src === d.series_ref ? d.series_ref : null;
-    return {
-      prevId: src.prev_quest_id ?? null,
-      nextId: src.next_quest_id ?? null,
-      prevLabel: sr ? rt.prevSeriesQuest : rt.prevQuest,
-      nextLabel: sr ? rt.nextSeriesQuest : rt.nextQuest,
-      seriesId: sr?.series_id ?? null,
-      counter: sr
-        ? i18n.fmt(rt.stepCounter, { current: (sr.seq_idx ?? 0) + 1, total: sr.quest_count ?? 0 })
-        : null,
-    };
-  });
-
-  const subtitleMatchesFilters = (sub: SubtitleView) =>
-    !(filterMatchingConvs && speakerStepper.active) &&
-    (!filterChangedConvs || !q.changes || script.resolveSubtitleChangeKind(sub) !== null);
-  const filterVisibleRedacted = (talks: readonly RedactedTalkView[]) =>
-    isRedactedVoiceMode
-      ? talks.filter((t) => redView.ids.has(t.redacted_talk_id))
-      : !anyFilter
-        ? talks
-        : [];
-
-  const boundedDisplay = $derived.by(() => {
-    const steps = flattened?.steps ?? [];
-    const unattachedConvs = (questContent?.unattached_conversations ?? []).filter((c) =>
-      visibleConvKeys.has(c.conversation_key),
-    );
-    const unattachedSubs = (questContent?.unattached_subtitles ?? []).filter(
-      subtitleMatchesFilters,
-    );
-    const unattachedRedacted = filterVisibleRedacted(questContent?.unattached_redacted_talks ?? []);
-    const hasStep = steps.some((step) =>
-      !step.hasContent
-        ? !anyFilter
-        : step.conversations.some((c) => visibleConvKeys.has(c.conversation_key)) ||
-          step.subtitles.some(subtitleMatchesFilters) ||
-          filterVisibleRedacted(step.redactedTalks).length > 0,
-    );
-    const flatConvs = (flatContent?.conversations ?? []).filter((c) =>
-      visibleConvKeys.has(c.conversation_key),
-    );
-    const flatRedacted = filterVisibleRedacted(flatContent?.redacted_talks ?? []);
-    const unattachedLines = unattachedConvs.reduce(
-      (a, c) => a + (c.lines?.length ?? c.line_count ?? 0),
-      0,
-    );
-    const isEmpty =
-      !isFullyRedacted &&
-      (!p.bounded_content ||
-        (questContent
-          ? !hasStep &&
-            !unattachedConvs.length &&
-            !unattachedSubs.length &&
-            !unattachedRedacted.length
-          : !flatConvs.length && !flatRedacted.length));
-    return {
-      steps,
-      unattachedConvs,
-      unattachedLines,
-      unattachedSubs,
-      unattachedRedacted,
-      flatConvs,
-      flatRedacted,
-      isEmpty,
-    };
-  });
-
-  const clearHighlight = (expected?: HighlightSource) => {
-    if (expected === undefined || highlight?.source === expected) highlight = null;
+  const toggleRed = (id: number, open: boolean) => {
+    if (openRedSet.has(id) !== open)
+      openRedIds = open ? [...openRedIds, id] : openRedIds.filter((x) => x !== id);
   };
-  const clearSpotlight = (kind: "speaker" | "cue") => {
-    speakerToggleOpId += 1;
-    (kind === "speaker" ? speakerStepper : cueStepper).clear();
-    filterMatchingConvs = false;
-    clearHighlight("speaker");
+  const toggleAllRed = () => {
+    const ids = talks.map((t) => t.redacted_talk_id);
+    openRedIds = allRedOpen
+      ? openRedIds.filter((x) => !new Set(ids).has(x))
+      : [...new Set([...openRedIds, ...ids])];
   };
-  const handleRedactedToggle = (talkId: number, isOpen: boolean) => {
-    if (openRedactedSet.has(talkId) !== isOpen) {
-      openRedactedIds = isOpen
-        ? [...openRedactedIds, talkId]
-        : openRedactedIds.filter((id) => id !== talkId);
-    }
+  const setHl = (next: Hl, nodeId?: number) => {
+    hl = next;
+    if (nodeId !== undefined) liveAnn = fmt(rt.targetNodeHighlighted, { node: nodeId });
   };
-  const toggleAllRedacted = () => {
-    const ids = redView.talks.map((t) => t.redacted_talk_id);
-    openRedactedIds = redView.allOpen
-      ? openRedactedIds.filter((id) => !new Set(ids).has(id))
-      : [...new Set([...openRedactedIds, ...ids])];
-  };
-
-  async function scrollToTarget(
+  async function scrollTo(
     find: () => HTMLElement | null,
-    opts: {
+    o: {
       block?: "center" | "start";
       focus?: boolean;
       unfilter?: boolean | "if-missing";
-      openRedactedId?: number;
+      openRedId?: number;
       waitTick?: boolean;
       onFound?: (el: HTMLElement) => void;
     } = {},
   ): Promise<boolean> {
-    const opId = ++scrollOpId;
-    let needTick = opts.waitTick ?? false;
-    if (opts.unfilter === true && anyFilter) {
-      filterMatchingConvs = filterChangedConvs = false;
-      needTick = true;
-    }
-    if (opts.openRedactedId !== undefined && !openRedactedSet.has(opts.openRedactedId)) {
-      openRedactedIds = [...openRedactedIds, opts.openRedactedId];
+    const op = ++scrollOp;
+    let needTick = o.waitTick ?? false;
+    if (o.unfilter === true && anyFilter) [filterMatch, filterChg, needTick] = [false, false, true];
+    if (o.openRedId !== undefined && !openRedSet.has(o.openRedId)) {
+      openRedIds = [...openRedIds, o.openRedId];
       needTick = true;
     }
     if (needTick) await tick();
-    if (typeof document === "undefined" || opId !== scrollOpId) return false;
+    if (typeof document === "undefined" || op !== scrollOp) return false;
     let el = find();
-    if (!el && opts.unfilter === "if-missing" && anyFilter) {
-      filterMatchingConvs = filterChangedConvs = false;
+    if (!el && o.unfilter === "if-missing" && anyFilter) {
+      filterMatch = filterChg = false;
       await tick();
-      if (opId !== scrollOpId) return false;
+      if (op !== scrollOp) return false;
       el = find();
     }
     if (!el) return false;
-    opts.onFound?.(el);
-    await script.scrollElementIntoViewAsync(el, {
-      behavior: "smooth",
-      block: opts.block ?? "center",
-    });
-    if (opId !== scrollOpId) return false;
-    if (opts.focus) el.focus({ preventScroll: true });
+    o.onFound?.(el);
+    await ds.scrollElementIntoViewAsync(el, { behavior: "smooth", block: o.block ?? "center" });
+    if (op !== scrollOp) return false;
+    if (o.focus) el.focus({ preventScroll: true });
     return true;
   }
-
-  function scrollToRedactedLine(line: script.FlatRedactedLine, opts: ScrollOpts = {}) {
-    const autoOpen = opts.autoOpen ?? true;
+  const scrollRedLine = (l: ds.FlatRedactedLine, o: ScrollOpts = {}) => {
+    const auto = o.autoOpen ?? true;
     const sel =
-      autoOpen || openRedactedSet.has(line.redactedTalkId)
-        ? `[data-redacted-dom-key="${CSS.escape(line.domKey)}"]`
-        : `[data-redacted-talk-details="${line.redactedTalkId}"]`;
-    return scrollToTarget(() => (scriptContainer ?? document).querySelector<HTMLElement>(sel), {
-      focus: opts.focus,
-      unfilter: !redView.ids.has(line.redactedTalkId),
-      openRedactedId: autoOpen ? line.redactedTalkId : undefined,
-      onFound: () => {
-        if (!(opts.highlight ?? true)) return;
-        highlight = {
-          kind: "redacted",
-          key: line.domKey,
-          cueKey: opts.cueKey ?? line.primaryCueKey,
-          source: opts.source ?? null,
-        };
-        liveAnnouncement = i18n.fmt(rt.targetNodeHighlighted, { node: line.nodeId });
-      },
+      auto || openRedSet.has(l.redactedTalkId)
+        ? `[data-redacted-dom-key="${CSS.escape(l.domKey)}"]`
+        : `[data-redacted-talk-details="${l.redactedTalkId}"]`;
+    return scrollTo(() => (scriptEl ?? document).querySelector<HTMLElement>(sel), {
+      focus: o.focus,
+      unfilter: !redIds.has(l.redactedTalkId),
+      openRedId: auto ? l.redactedTalkId : undefined,
+      onFound: () =>
+        (o.highlight ?? true) &&
+        setHl(
+          {
+            kind: "redacted",
+            key: l.domKey,
+            cueKey: o.cueKey ?? l.primaryCueKey,
+            source: o.source ?? null,
+          },
+          l.nodeId,
+        ),
     });
-  }
-
-  function scrollToLine(convKey: string | null, nodeId: number, opts: ScrollOpts = {}) {
-    const find = () => {
-      const root: HTMLElement | Document = scriptContainer ?? document;
-      const byConv = convKey
-        ? root.querySelector<HTMLElement>(
-            `[data-conv-key="${CSS.escape(convKey)}"][data-node-id="${nodeId}"]`,
-          )
-        : null;
-      return byConv ?? root.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`);
-    };
-    const hidden =
-      d.is_bounded &&
-      !visibleLines.some((i) => i.nodeId === nodeId && (!convKey || i.convKey === convKey));
-    return scrollToTarget(find, {
-      focus: opts.focus,
-      unfilter: hidden,
-      onFound: (el) => {
-        const resolved = el.dataset.convKey ?? convKey;
-        if (!(opts.highlight ?? true) || !resolved) return;
-        highlight = {
-          kind: "line",
-          key: `${resolved}#${nodeId}`,
-          speaker: opts.speakerName ?? null,
-          source: opts.source ?? null,
-        };
-        liveAnnouncement = i18n.fmt(rt.targetNodeHighlighted, { node: nodeId });
+  };
+  const scrollLine = (ck: string | null, nid: number, o: ScrollOpts = {}) =>
+    scrollTo(
+      () => {
+        const r: HTMLElement | Document = scriptEl ?? document;
+        return (
+          (ck
+            ? r.querySelector<HTMLElement>(
+                `[data-conv-key="${CSS.escape(ck)}"][data-node-id="${nid}"]`,
+              )
+            : null) ?? r.querySelector<HTMLElement>(`[data-node-id="${nid}"]`)
+        );
       },
-    });
-  }
-
-  const scrollToSubtitle = (domId: string, source: HighlightSource = "hash") =>
-    scrollToTarget(() => document.getElementById(domId), {
+      {
+        focus: o.focus,
+        unfilter:
+          d.is_bounded && !visLines.some((i) => i.nodeId === nid && (!ck || i.convKey === ck)),
+        onFound: (el) => {
+          const k = el.dataset.convKey ?? ck;
+          if ((o.highlight ?? true) && k)
+            setHl(
+              {
+                kind: "line",
+                key: `${k}#${nid}`,
+                speaker: o.speakerName ?? null,
+                source: o.source ?? null,
+              },
+              nid,
+            );
+        },
+      },
+    );
+  const scrollSub = (domId: string, source: HlSrc = "hash") =>
+    scrollTo(() => document.getElementById(domId), {
       focus: true,
-      onFound: () => (highlight = { kind: "subtitle", domId, source }),
+      onFound: () => setHl({ kind: "subtitle", domId, source }),
     });
-  const scrollToAnchorId = (id: string) =>
-    scrollToTarget(() => document.getElementById(id), {
+  const scrollAnchor = (id: string) =>
+    scrollTo(() => document.getElementById(id), {
       block: "start",
       focus: true,
       unfilter: "if-missing",
       waitTick: true,
     });
-  const scrollToSubquest = (id: number) => {
-    const tid = flattened?.subquestIdToAnchorId.get(id);
-    return tid === undefined ? Promise.resolve(false) : scrollToAnchorId(`subquest-${tid}`);
+  const scrollSubquest = (id: number) => {
+    const tid = flat?.subquestIdToAnchorId.get(id);
+    return tid === undefined ? Promise.resolve(false) : scrollAnchor(`subquest-${tid}`);
   };
-  const jumpToChange = (t: ChangeJumpTarget) =>
+  const jumpSp = (it: FlatScriptLine, fb?: string | null) =>
+    scrollLine(it.convKey, it.nodeId, {
+      source: "speaker",
+      speakerName: it.line.speaker_name ?? fb ?? null,
+    });
+  const jumpCue = (it: ds.FlatRedactedLine, key?: string) =>
+    scrollRedLine(it, {
+      source: "speaker",
+      cueKey: key ?? it.cueKeys.find((k) => cueStep.has(k)) ?? it.primaryCueKey,
+    });
+  const jumpChg = (t: ChangeJumpTarget) =>
     t.kind === "line"
-      ? scrollToLine(t.convKey, t.nodeId, { source: "change" })
-      : scrollToSubtitle(t.domId, "change");
-  const jumpToSpeakerHit = (item: FlatScriptLine, fallback?: string | null) =>
-    scrollToLine(item.convKey, item.nodeId, {
-      source: "speaker",
-      speakerName: item.line.speaker_name ?? fallback ?? null,
-    });
-  const jumpToCueHit = (item: script.FlatRedactedLine, explicitKey?: string) =>
-    scrollToRedactedLine(item, {
-      source: "speaker",
-      cueKey: explicitKey ?? item.cueKeys.find((k) => cueStepper.has(k)) ?? item.primaryCueKey,
-    });
-
-  async function applyHashTarget(): Promise<boolean> {
+      ? scrollLine(t.convKey, t.nodeId, { source: "change" })
+      : scrollSub(t.domId, "change");
+  async function applyHash(): Promise<boolean> {
     if (destroyed || typeof window === "undefined") return false;
     const raw = window.location.hash.replace(/^#/, "");
     const intAfter = (pfx: string) =>
       raw.startsWith(pfx) ? Number.parseInt(raw.slice(pfx.length), 10) : Number.NaN;
-    if (raw === "unattached-conversations") return scrollToAnchorId(raw);
-    if (raw.startsWith("subtitle-")) return (await scrollToSubtitle(raw, "hash"), true);
+    if (raw === "unattached-conversations") return scrollAnchor(raw);
+    if (raw.startsWith("subtitle-")) return (await scrollSub(raw, "hash"), true);
     const sq = intAfter("subquest-");
-    if (!Number.isNaN(sq)) return scrollToSubquest(sq);
+    if (!Number.isNaN(sq)) return scrollSubquest(sq);
     const nd = intAfter("node-");
-    if (!Number.isNaN(nd)) {
-      const targetConv =
-        p.pool_window && nd === p.pool_window.target_dialog_node_id
-          ? p.pool_window.target_conversation_key
-          : dlgUrl.resolveFullConvKey(cid, q.conv);
-      await scrollToLine(targetConv, nd, { focus: true, source: "hash" });
-      return true;
-    }
-    return false;
+    if (Number.isNaN(nd)) return false;
+    const ck =
+      p.pool_window && nd === p.pool_window.target_dialog_node_id
+        ? p.pool_window.target_conversation_key
+        : du.resolveFullConvKey(cid, q.conv);
+    await scrollLine(ck, nd, { focus: true, source: "hash" });
+    return true;
   }
-
-  const runInitialLanding: Attachment<HTMLElement> = (node) => {
-    scriptContainer = node;
-    const key = `${ch}:${cid}:${activeView}:${q.changes}:${q.speaker ?? ""}:${q.conv ?? ""}:${q.node ?? ""}:${q.cue ?? ""}`;
-    if (key !== lastLandedKey) {
-      lastLandedKey = key;
+  const runLanding: Attachment<HTMLElement> = (node) => {
+    scriptEl = node;
+    const key = [
+      ch,
+      cid,
+      view,
+      q.changes,
+      q.speaker ?? "",
+      q.conv ?? "",
+      q.node ?? "",
+      q.cue ?? "",
+    ].join(":");
+    if (key !== lastLandKey) {
+      lastLandKey = key;
       void tick().then(async () => {
-        if (destroyed || typeof window === "undefined" || (await applyHashTarget())) return;
-        const pw = p.pool_window;
-        if (pw) {
-          await scrollToLine(pw.target_conversation_key, pw.target_dialog_node_id, {
-            focus: true,
-            source: "hash",
-          });
-        } else if (q.changes && q.speaker && visibleSpeakerMatches.length) {
-          const hit = resolveSpeakerChangeLandingTarget(
-            visibleSpeakerMatches,
-            visibleChangeTargets,
+        if (destroyed || typeof window === "undefined" || (await applyHash())) return;
+        if (p.pool_window)
+          await scrollLine(
+            p.pool_window.target_conversation_key,
+            p.pool_window.target_dialog_node_id,
+            { focus: true, source: "hash" },
           );
+        else if (q.changes && q.speaker && visSpMatches.length) {
+          const hit = resolveSpeakerChangeLandingTarget(visSpMatches, visChgTargets);
           if (!hit) return;
-          speakerStepper.setIndex(hit.matchIdx);
-          if (hit.changeIdx !== null) changeStepper.setIndex(hit.changeIdx);
-          await jumpToSpeakerHit(hit.match, q.speaker);
-        } else if (q.changes && visibleChangeTargets.length) {
-          changeStepper.setIndex(0);
-          await jumpToChange(visibleChangeTargets[0]!);
-        } else if (q.speaker && visibleSpeakerMatches.length) {
-          speakerStepper.setIndex(0);
-          await jumpToSpeakerHit(visibleSpeakerMatches[0]!, q.speaker);
-        } else if (hasVoiceCues && q.cue && redView.cueMatches.length) {
-          cueStepper.setIndex(0);
-          await jumpToCueHit(redView.cueMatches[0]!);
+          spStep.setIndex(hit.matchIdx);
+          if (hit.changeIdx !== null) chgStep.setIndex(hit.changeIdx);
+          await jumpSp(hit.match, q.speaker);
+        } else if (q.changes && visChgTargets.length) {
+          chgStep.setIndex(0);
+          await jumpChg(visChgTargets[0]!);
+        } else if (q.speaker && visSpMatches.length) {
+          spStep.setIndex(0);
+          await jumpSp(visSpMatches[0]!, q.speaker);
+        } else if (hasCues && q.cue && cueMatches.length) {
+          cueStep.setIndex(0);
+          await jumpCue(cueMatches[0]!);
         }
       });
     }
     return () => {
-      if (scriptContainer === node) scriptContainer = null;
+      if (scriptEl === node) scriptEl = null;
     };
   };
-
-  async function toggleSpotlight(
+  async function toggleSpot(
     kind: "speaker" | "cue",
     key: string,
     origin: SpeakerToggleOrigin,
     anchor?: SpeakerMatchAnchor | string | null,
   ): Promise<void> {
-    const opId = ++speakerToggleOpId;
-    const stepper = kind === "speaker" ? speakerStepper : cueStepper;
-    const tr = resolveSpeakerToggleTransition(stepper.selected, key, origin);
-    stepper.setSelected([...tr.nextSpeakers]);
+    const op = ++spotOp;
+    const st = kind === "speaker" ? spStep : cueStep;
+    const tr = resolveSpeakerToggleTransition(st.selected, key, origin);
+    st.setSelected([...tr.nextSpeakers]);
     if (tr.removedSpeaker !== null) {
-      if (!stepper.active) filterMatchingConvs = false;
-      const cur =
-        highlight?.kind === "line"
-          ? highlight.speaker
-          : highlight?.kind === "redacted"
-            ? highlight.cueKey
-            : null;
-      if (highlight?.source === "speaker" && (!stepper.active || cur === tr.removedSpeaker))
-        clearHighlight("speaker");
+      if (!st.active) filterMatch = false;
+      const cur = hl?.kind === "line" ? hl.speaker : hl?.kind === "redacted" ? hl.cueKey : null;
+      if (hl?.source === "speaker" && (!st.active || cur === tr.removedSpeaker)) clearHl("speaker");
       return;
     }
     if (tr.shouldSyncMatchToAnchor) {
-      const idx =
+      st.setIndex(
         kind === "speaker"
-          ? resolveSpeakerMatchIndex(
-              visibleSpeakerMatches,
-              typeof anchor === "object" ? anchor : null,
-            )
+          ? resolveSpeakerMatchIndex(visSpMatches, typeof anchor === "object" ? anchor : null)
           : typeof anchor === "string"
             ? Math.max(
                 0,
-                redView.cueMatches.findIndex((i) => i.domKey === anchor),
+                cueMatches.findIndex((i) => i.domKey === anchor),
               )
-            : 0;
-      stepper.setIndex(idx);
+            : 0,
+      );
       return;
     }
-    if (tr.shouldCloseMobileDrawer) {
-      stepper.setHovered(null);
-      mobilePanelOpen = false;
-    }
+    if (tr.shouldCloseMobileDrawer) [st.hovered, mobOpen] = [null, false];
     if (!tr.shouldAutoScroll) return;
     await tick();
-    if (destroyed || opId !== speakerToggleOpId || !stepper.has(key)) return;
-    if (kind === "speaker" && visibleSpeakerMatches[0])
-      await jumpToSpeakerHit(visibleSpeakerMatches[0], key);
-    else if (kind === "cue" && redView.cueMatches[0])
-      await jumpToCueHit(redView.cueMatches[0], key);
+    if (destroyed || op !== spotOp || !st.has(key)) return;
+    if (kind === "speaker" && visSpMatches[0]) await jumpSp(visSpMatches[0], key);
+    else if (kind === "cue" && cueMatches[0]) await jumpCue(cueMatches[0], key);
   }
-
-  function stepSpotlight(kind: "speaker" | "cue" | "change", delta: -1 | 1): void {
-    if (kind === "speaker") {
-      const n = speakerStepper.step(delta, visibleSpeakerMatches.length);
-      if (n !== null) void jumpToSpeakerHit(visibleSpeakerMatches[n]!);
-    } else if (kind === "cue") {
-      const n = cueStepper.step(delta, redView.cueMatches.length);
-      if (n !== null) void jumpToCueHit(redView.cueMatches[n]!);
-    } else {
-      const n = changeStepper.step(delta, visibleChangeTargets.length);
-      if (n !== null) void jumpToChange(visibleChangeTargets[n]!);
-    }
+  function stepSpot(kind: "speaker" | "cue" | "change", delta: -1 | 1): void {
+    const n =
+      kind === "speaker"
+        ? spStep.step(delta, visSpMatches.length)
+        : kind === "cue"
+          ? cueStep.step(delta, cueMatches.length)
+          : chgStep.step(delta, visChgTargets.length);
+    if (n === null) return;
+    if (kind === "speaker") void jumpSp(visSpMatches[n]!);
+    else if (kind === "cue") void jumpCue(cueMatches[n]!);
+    else void jumpChg(visChgTargets[n]!);
   }
-
-  function handleCopyPermalink(convKey: string, nodeId: number): void {
-    const dupes = flattened?.duplicateNodeIds ?? new Set<number>();
+  function copyPermalink(convKey: string, nodeId: number): void {
     const hash = `node-${nodeId}`;
     const rel =
-      !d.is_bounded && (col.kind === "talk_type" || poolDuplicateNodeIds.has(nodeId))
-        ? dlgUrl.buildDialogueConversationUrl(convKey, {
+      !d.is_bounded && (col.kind === "talk_type" || poolDupes.has(nodeId))
+        ? du.buildDialogueConversationUrl(convKey, {
             channel: ch,
             locale: loc,
             secondaryLocale: secLoc,
@@ -1020,33 +838,16 @@
           })
         : colUrl({
             changes: q.changes,
-            conv: d.is_bounded && dupes.has(nodeId) ? convKey : null,
+            conv: d.is_bounded && flat?.duplicateNodeIds.has(nodeId) ? convKey : null,
             node: !d.is_bounded ? nodeId : null,
             hash,
           });
     copyAbs(`link:${convKey}:${nodeId}`, rel);
   }
-
-  const pickKey = (st: SpotlightStepper<string>, urlKey: string | null) =>
-    !st.active
-      ? null
-      : st.selected.length === 1
-        ? st.selected[0]!
-        : urlKey && st.has(urlKey)
-          ? urlKey
-          : null;
-
-  function navigateCollection(
-    over: Partial<{
-      locale: searchUrl.Locale;
-      secondaryLocale: searchUrl.Locale | null;
-      view: dlgUrl.DialogueCollectionView;
-      changes: boolean;
-      node: number | null;
-      page: number;
-    }>,
-  ): void {
-    if (over.changes === false) clearHighlight("change");
+  const pickKey = (st: SpotlightStepper<string>, u: string | null) =>
+    !st.active ? null : st.selected.length === 1 ? st.selected[0]! : u && st.has(u) ? u : null;
+  function navCol(over: NavOver): void {
+    if (over.changes === false) clearHl("change");
     const locale = over.locale ?? loc;
     const secondaryLocale =
       over.secondaryLocale !== undefined
@@ -1056,28 +857,37 @@
             ? "EN"
             : "CHS"
           : secLoc;
-    const view = over.view ?? activeView;
-    const viewChanged = view !== activeView;
-    const changes = view === "redacted" ? false : (over.changes ?? q.changes);
-    const node = view === "redacted" ? null : over.node !== undefined ? over.node : q.node;
-    const keepPos = !viewChanged && over.node === undefined && over.page === undefined;
-    const speaker = locale !== loc ? null : pickKey(speakerStepper, q.speaker);
-    const cueKey = pickKey(cueStepper, script.resolveVoiceCueParam(voiceCues, q.cue ?? null));
-    const cue = hasVoiceCues && cueKey ? (cueLabelByKey.get(cueKey) ?? q.cue ?? null) : null;
+    const nextView = over.view ?? view;
+    const viewChg = nextView !== view;
+    const changes = nextView === "redacted" ? false : (over.changes ?? q.changes);
+    const node = nextView === "redacted" ? null : over.node !== undefined ? over.node : q.node;
+    const keepPos = !viewChg && over.node === undefined && over.page === undefined;
+    const speaker = locale !== loc ? null : pickKey(spStep, q.speaker);
+    const ck = pickKey(cueStep, ds.resolveVoiceCueParam(cues, q.cue ?? null));
+    const cue = hasCues && ck ? (cueLabels.get(ck) ?? q.cue ?? null) : null;
     const conv = keepPos ? q.conv : null;
     const preserveScroll = keepPos && over.changes === undefined;
-    const page = viewChanged ? (over.page ?? 1) : (over.page ?? q.page);
+    const page = viewChg ? (over.page ?? 1) : (over.page ?? q.page);
     const hash =
       keepPos && typeof window !== "undefined" && window.location.hash.length > 1
         ? window.location.hash
         : null;
     if (preserveScroll)
-      lastLandedKey = `${ch}:${cid}:${view}:${changes}:${speaker ?? ""}:${conv ?? ""}:${node ?? ""}:${cue ?? ""}`;
+      lastLandKey = [
+        ch,
+        cid,
+        nextView,
+        changes,
+        speaker ?? "",
+        conv ?? "",
+        node ?? "",
+        cue ?? "",
+      ].join(":");
     router.get(
-      colUrl({
+      poolUrl({
         locale,
         secondaryLocale,
-        view,
+        view: nextView,
         changes,
         speaker,
         cue,
@@ -1085,77 +895,101 @@
         node,
         radius: q.radius,
         page,
-        limit: q.limit,
         hash,
       }),
       {},
       { preserveState: keepPos, preserveScroll },
     );
   }
-
-  function switchChannel(channel: searchUrl.Channel): void {
+  function switchChannel(channel: su.Channel): void {
     if (channel === ch) return;
-    const view: dlgUrl.DialogueCollectionView = channel === "BETA" ? activeView : "conversations";
+    const nextView: du.DialogueCollectionView = channel === "BETA" ? view : "conversations";
+    const changes =
+      nextView === "conversations" && q.changes && Boolean(d.other_channel_has_changelog);
+    const page = (!d.is_bounded && q.changes) || nextView !== view ? 1 : q.page;
     router.get(
-      colUrl({
+      poolUrl({
         channel,
-        view,
-        changes: view === "conversations" && q.changes && Boolean(d.other_channel_has_changelog),
+        view: nextView,
+        changes,
         speaker: q.speaker,
         conv: q.conv,
-        node: view === "redacted" ? null : q.node,
+        node: nextView === "redacted" ? null : q.node,
         radius: q.radius,
-        page: (!d.is_bounded && q.changes) || view !== activeView ? 1 : q.page,
-        limit: q.limit,
+        page,
       }),
     );
   }
-
-  function handlePoolJumpSubmit(event: SubmitEvent): void {
-    event.preventDefault();
+  function submitPoolJump(e: SubmitEvent): void {
+    e.preventDefault();
     const cleaned = poolJumpInput.trim();
     if (!cleaned) {
-      poolJumpError = null;
-      navigateCollection({ node: null, page: 1 });
-      return;
+      poolJumpErr = null;
+      return navCol({ node: null, page: 1 });
     }
     const node = /^\d+$/.test(cleaned) ? Number.parseInt(cleaned, 10) : Number.NaN;
     if (!Number.isSafeInteger(node) || node < 0) {
-      poolJumpError = rt.poolJumpInvalid;
+      poolJumpErr = rt.poolJumpInvalid;
       return;
     }
-    poolJumpError = null;
+    poolJumpErr = null;
     router.get(colUrl({ changes: q.changes, node, radius: q.radius, hash: `node-${node}` }));
   }
-
-  const toggleFromPanel = (kind: "speaker" | "cue") => (key: string, fromDrawer: boolean) =>
-    void toggleSpotlight(kind, key, fromDrawer ? "cast-drawer" : "cast-sidebar");
-  const enterChangesMode = () =>
-    navigateCollection(
-      d.is_bounded
-        ? { changes: true }
-        : { view: "conversations", changes: true, node: null, page: 1 },
+  const psBase = $derived({
+    channel: ch,
+    locale: loc,
+    secondaryLocale: secLoc,
+    showTechIds,
+    changesMode: q.changes,
+    diffDisplayMode: diffMode,
+    highlightedLineKey: effHl.lineKey,
+    onOpenHistory: (t: HistoryTarget) => (historyTarget = t),
+    onOpenSpeakerMenu: (tr: HTMLElement, tgt: Parameters<SpeakerActionPopover["open"]>[1]) =>
+      speakerPop?.open(tr, tgt),
+    voiceMenu,
+    ...voiceProps,
+    onJumpToNode: (k: string, id: number) =>
+      void scrollLine(k, id, { focus: true, source: "jump" }),
+    onCopyPermalink: copyPermalink,
+    onCopyLine: (id: string, text: string) => void clip.copy(id, text),
+    copiedId: clip.copiedId,
+  });
+  const bndNavProps = $derived({
+    locale: loc,
+    isCue: isRedVoice,
+    speakers,
+    voiceCues: isRedVoice ? cues : [],
+    outline: flat?.outline ?? [],
+    unattachedSummary: flat?.unattachedSummary ?? null,
+    sparklines: isRedVoice
+      ? flatRed
+        ? ds.buildSpeakerSparklines(flatRed.lines.length, flatRed.cueLineIndices)
+        : new Map<string, readonly number[]>()
+      : flat
+        ? ds.buildSpeakerSparklines(flat.lines.length, flat.speakerLineIndices)
+        : new Map<string, readonly number[]>(),
+    colors: isRedVoice ? cueColors : spColors,
+    selected: isRedVoice ? cueStep.selected : spStep.selected,
+    ...panelProps,
+    onToggle: (k: string, fr: boolean) =>
+      void toggleSpot(isRedVoice ? "cue" : "speaker", k, fr ? "cast-drawer" : "cast-sidebar"),
+    onClear: () => clearSpot(isRedVoice ? "cue" : "speaker"),
+    onHover: (k: string | null) => (isRedVoice ? cueStep : spStep).setHovered(k),
+    onJumpToSubquest: (id: number) => void scrollSubquest(id),
+    onJumpToUnattached: () => void scrollAnchor("unattached-conversations"),
+  });
+  const subCls = (sk: "added" | "modified" | null, tgt: boolean) =>
+    cn(
+      SUB_BASE,
+      q.changes && sk === "modified"
+        ? "border-diff-mod-border bg-diff-mod/25"
+        : q.changes && sk === "added"
+          ? "border-diff-add-border bg-diff-add/25"
+          : tgt
+            ? "border-primary bg-accent/45"
+            : "border-border-subtle",
+      tgt && "border-primary ring-2 ring-primary/60",
     );
-  const handleMinimapScrub = (item: script.MinimapLineEntry, opts?: { dragging?: boolean }) =>
-    "line" in item
-      ? void scrollToLine(item.convKey, item.nodeId, { highlight: false })
-      : void scrollToRedactedLine(item, {
-          highlight: false,
-          autoOpen: !(opts?.dragging ?? false),
-        });
-  const navSparklines = $derived(
-    flattened
-      ? script.buildSpeakerSparklines(flattened.lines.length, flattened.speakerLineIndices)
-      : new Map<string, readonly number[]>(),
-  );
-  const cueSparklines = $derived(
-    flattenedRedacted
-      ? script.buildSpeakerSparklines(
-          flattenedRedacted.lines.length,
-          flattenedRedacted.cueLineIndices,
-        )
-      : new Map<string, readonly number[]>(),
-  );
 </script>
 
 {#snippet filterCheck(checked: boolean, label: string, onChange: (v: boolean) => void)}
@@ -1165,199 +999,152 @@
       {checked}
       onchange={(e) => onChange(e.currentTarget.checked)}
       class="size-3.5 rounded border-input accent-primary"
-    />
-    <span>{label}</span>
+    />{label}
   </label>
 {/snippet}
 
 {#snippet noChangesBanner()}
-  <div
-    class="flex flex-col gap-2.5 rounded-xl border border-border-subtle bg-surface-subtle px-4 py-3 text-xs text-muted-foreground"
-  >
-    <div class="flex flex-col gap-1">
-      <p class="font-medium text-foreground">{i18n.fmt(rt.noChangesInLocale, { locale: loc })}</p>
-      {#if counterpartSummary && d.counterpart_locale}
+  <div data-tone="subtle" class="ui-banner flex-col items-stretch gap-2.5">
+    <div class="ui-stack-xs">
+      <p class="font-medium text-foreground">{fmt(rt.noChangesInLocale, { locale: loc })}</p>
+      {#if counterSum && d.counterpart_locale}
         <p>
-          {i18n.fmt(rt.noChangesCounterpartNotice, {
+          {fmt(rt.noChangesCounterpartNotice, {
             locale: d.counterpart_locale,
-            summary: counterpartSummary,
+            summary: counterSum,
           })}
         </p>
       {/if}
     </div>
-    {#if counterpartSummary && d.counterpart_locale}
-      {const targetLoc = $derived(d.counterpart_locale)}
-      {const pOpt = $derived(d.is_bounded ? {} : { page: 1 })}
-      <div class="flex flex-wrap items-center gap-2">
-        <Button
-          size="xs"
-          variant="default"
-          onclick={() => navigateCollection({ locale: targetLoc, ...pOpt })}
-        >
-          {i18n.fmt(rt.switchToCounterpartLocale, { locale: targetLoc })}
-        </Button>
+    {#if counterSum && d.counterpart_locale}
+      {const tl = $derived(d.counterpart_locale)}
+      {const po = $derived(d.is_bounded ? {} : { page: 1 })}
+      <div class="ui-row">
+        <button {...BTN_XS} data-variant="primary" onclick={() => navCol({ locale: tl, ...po })}>
+          {fmt(rt.switchToCounterpartLocale, { locale: tl })}
+        </button>
         {#if secLoc === null}
-          <Button
-            size="xs"
-            variant="outline"
-            onclick={() => navigateCollection({ secondaryLocale: targetLoc, ...pOpt })}
-          >
+          <button {...BTN_XS} onclick={() => navCol({ secondaryLocale: tl, ...po })}>
             {rt.enableBilingualView}
-          </Button>
+          </button>
         {/if}
       </div>
     {/if}
   </div>
 {/snippet}
 
-{#snippet stepControls(
-  idx: number,
-  total: number,
-  onStep: (d: -1 | 1) => void,
-  prevLabel: string,
-  nextLabel: string,
-  compact = false,
-)}
-  {const sides = $derived([
-    [-1, prevLabel],
-    [1, nextLabel],
-  ] as const)}
+{#snippet stepControls(idx: number, total: number, onStep: (d: -1 | 1) => void, compact = false)}
   <div class="inline-flex items-center gap-1">
-    {#each sides as [dl, lbl] (dl)}
-      {#if dl === 1}
-        <span class="min-w-12 text-center font-mono text-[11px] text-muted-foreground">
-          {total > 0 ? i18n.fmt(rt.stepCounter, { current: idx + 1, total }) : "0 / 0"}
-        </span>
-      {/if}
-      <Button
-        variant="outline"
-        size="xs"
+    {#each [[-1, rt.prevMatch], [1, rt.nextMatch]] as const as [dl, lbl] (dl)}
+      {#if dl === 1}<span class="ui-meta-xs min-w-12 text-center">
+          {total > 0 ? `${idx + 1} / ${total}` : "0 / 0"}
+        </span>{/if}
+      <button
+        {...BTN_XS}
         disabled={!total}
         onclick={() => onStep(dl)}
         aria-label={lbl}
         title={compact ? lbl : undefined}
       >
-        {#if dl === -1}<ChevronLeft class="size-3.5" aria-hidden="true" />{/if}
+        {#if dl === -1}<Ic.ChevronLeft class="size-3.5" />{/if}
         <span class={compact ? "hidden sm:inline" : undefined}>{lbl}</span>
-        {#if dl === 1}<ChevronRight class="size-3.5" aria-hidden="true" />{/if}
-      </Button>
+        {#if dl === 1}<Ic.ChevronRight class="size-3.5" />{/if}
+      </button>
     {/each}
   </div>
 {/snippet}
 
 {#snippet spotlightBar(kind: "speaker" | "cue")}
   {const isSp = $derived(kind === "speaker")}
-  {const st = $derived(isSp ? speakerStepper : cueStepper)}
-  {const colors = $derived(isSp ? speakerColors : voiceCueColors)}
-  {const total = $derived(isSp ? visibleSpeakerMatches.length : redView.cueMatches.length)}
-  <div class={cn(STICKY_BAR, "border-primary/30 py-2")}>
-    <div class="flex flex-wrap items-center gap-1.5">
+  {const st = $derived(isSp ? spStep : cueStep)}
+  {const colors = $derived(isSp ? spColors : cueColors)}
+  {const total = $derived(isSp ? visSpMatches.length : cueMatches.length)}
+  <div data-tone="accent" class="ui-banner">
+    <div class="ui-row-sm">
       {#each st.selected as key (key)}
-        {const label = $derived(isSp ? key : (cueLabelByKey.get(key) ?? key))}
+        {const label = $derived(isSp ? key : (cueLabels.get(key) ?? key))}
         <button
           type="button"
-          aria-label={i18n.fmt(i18n.t.search.filters.chipRemove, { label })}
-          onclick={() => void toggleSpotlight(kind, key, "chip")}
-          class={cn(
-            "inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-subtle px-2.5 py-0.5 font-medium text-foreground transition-colors hover:border-primary/50",
-            !isSp && "font-mono",
-          )}
+          aria-label={fmt(i18n.t.search.filters.chipRemove, { label })}
+          onclick={() => void toggleSpot(kind, key, "chip")}
+          class={cn("ui-pill h-auto py-0.5 hover:border-primary/50", !isSp && "font-mono")}
         >
           <span
             class="size-2 rounded-full bg-[var(--dot-color)]"
             style:--dot-color={colors.get(key) ?? "var(--primary)"}
             aria-hidden="true"
           ></span>
-          <svelte:element this={isSp ? "span" : "code"} lang={isSp ? primaryLang : "en"}>
+          <svelte:element this={isSp ? "span" : "code"} lang={isSp ? priLang : "en"}>
             {label}
           </svelte:element>
-          <X class="size-3 text-muted-foreground" aria-hidden="true" />
+          <Ic.X class="size-3 text-muted-foreground" />
         </button>
       {/each}
       {#if isSp && st.selected.length === 1}
-        <AppLink
+        {const sl = $derived(i18n.t.search.searchInAllText)}
+        <sh.AppLink
           href={searchHref({ secondary_locale: secLoc, speaker_name: st.selected[0]! })}
-          title={rt.speakerMenu.searchAllText}
-          aria-label={rt.speakerMenu.searchAllText}
-          class="inline-flex h-6 items-center gap-1 rounded-md border border-border-subtle bg-surface-subtle px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-primary"
+          title={sl}
+          aria-label={sl}
+          data-size="xs"
+          data-variant="subtle"
+          class="ui-btn px-2 text-muted-foreground hover:text-primary"
         >
-          <Search class="size-3" aria-hidden="true" />
-          <span class="hidden sm:inline">{rt.speakerMenu.searchAllText}</span>
-        </AppLink>
+          <Ic.Search class="size-3" /><span class="hidden sm:inline">{sl}</span>
+        </sh.AppLink>
       {/if}
     </div>
-    <div class="flex flex-wrap items-center gap-2">
-      {@render stepControls(
-        st.safeIndex(total),
-        total,
-        (dl) => stepSpotlight(kind, dl),
-        rt.prevMatch,
-        rt.nextMatch,
-      )}
-      {#if isSp || isRedactedVoiceMode}
-        {@render filterCheck(
-          filterMatchingConvs,
+    <div class="ui-row">
+      {@render stepControls(st.safeIndex(total), total, (dl) => stepSpot(kind, dl))}
+      {#if isSp || isRedVoice}{@render filterCheck(
+          filterMatch,
           rt.filterMatchingConvs,
-          (v) => (filterMatchingConvs = v),
-        )}
-      {/if}
+          (v) => (filterMatch = v),
+        )}{/if}
     </div>
   </div>
 {/snippet}
 
 {#snippet changesBar(isPool: boolean)}
   <div
-    class={cn(
-      STICKY_BAR,
-      "border-diff-mod-border py-2.5",
-      isPool && "sticky top-0 z-20 lg:top-[var(--sticky-header-offset)]",
-    )}
+    data-tone="mod"
+    class={cn("ui-banner", isPool && "sticky top-0 z-20 lg:top-[var(--sticky-header-offset)]")}
   >
-    <div class="flex flex-wrap items-center gap-2">
+    <div class="ui-row">
       <span class="inline-flex items-center gap-1.5 font-semibold text-foreground">
-        <FileDiff class="size-4 text-diff-mod-foreground" aria-hidden="true" />
-        <span>{rt.changesBarTitle}</span>
+        <Ic.FileDiff class="size-4 text-diff-mod-foreground" />{rt.changesBarTitle}
       </span>
-      {#each changeBadgesFor(isPool) as badge, idx (idx)}
-        <StatusBadge tone={badge.tone} class="py-0.5">{badge.text}</StatusBadge>
-      {/each}
+      {#each chgBadges(isPool) as b, i (i)}<span class="ui-badge py-0.5" data-tone={b.tone}>
+          {b.text}
+        </span>{/each}
       {#if isPool && p.pool_page?.changes_only}
-        <span class="font-mono text-[11px] text-muted-foreground tabular-nums">
-          {i18n.count(rt.poolChangedConvsCount, p.pool_page.total_conversations)}
+        <span class="ui-meta-xs">
+          {cnt(rt.poolChangedConvsCount, p.pool_page.total_conversations)}
         </span>
       {/if}
     </div>
-    <div class="flex flex-wrap items-center gap-2">
+    <div class="ui-row">
       {#if !isPool}
         {@render stepControls(
-          changeStepper.safeIndex(visibleChangeTargets.length),
-          visibleChangeTargets.length,
-          (dl) => stepSpotlight("change", dl),
-          rt.changesPrev,
-          rt.changesNext,
+          chgStep.safeIndex(visChgTargets.length),
+          visChgTargets.length,
+          (dl) => stepSpot("change", dl),
           true,
         )}
-        {@render filterCheck(
-          filterChangedConvs,
-          rt.changesFilterConvs,
-          (v) => (filterChangedConvs = v),
-        )}
+        {@render filterCheck(filterChg, rt.changesFilterConvs, (v) => (filterChg = v))}
       {/if}
-      <DiffViewToggle value={diffDisplayMode} onchange={(next) => (diffDisplayMode = next)} />
-      <Button
-        variant="outline"
-        size="xs"
-        onclick={() =>
-          navigateCollection(isPool ? { changes: false, page: 1 } : { changes: false })}
+      {@render sh.diffToggle(diffMode, (next) => (diffMode = next))}
+      <button
+        {...BTN_XS}
+        onclick={() => navCol(isPool ? { changes: false, page: 1 } : { changes: false })}
       >
-        <X class="size-3" aria-hidden="true" />
-        <span>{rt.exitChangesMode}</span>
-      </Button>
+        <Ic.X class="size-3" />{rt.exitChangesMode}
+      </button>
     </div>
   </div>
 {/snippet}
 
-{#snippet subquestHeader(step: script.CoalescedSubquestStep, idx: number, muted: boolean)}
+{#snippet subquestHdr(step: ds.CoalescedSubquestStep, idx: number, muted: boolean)}
   <div class="flex min-w-0 flex-wrap items-baseline gap-2">
     <span
       class={cn(
@@ -1368,7 +1155,7 @@
       {idx + 1}.
     </span>
     <h2
-      lang={primaryLang}
+      lang={priLang}
       class={cn(
         "text-sm",
         muted ? "font-medium text-muted-foreground" : "font-semibold text-foreground",
@@ -1378,7 +1165,7 @@
     </h2>
     {#if secLoc && step.secondaryLabel}
       <span
-        lang={secondaryLang}
+        lang={secLang}
         class={cn("text-xs", muted ? "text-muted-foreground/75" : "text-muted-foreground")}
       >
         {step.secondaryLabel}
@@ -1389,12 +1176,10 @@
     <code
       lang="en"
       class={cn(
-        "max-w-full min-w-0 font-mono text-[11px] break-words",
+        "ui-meta-xs max-w-full min-w-0 break-words",
         muted
           ? "text-muted-foreground/75"
-          : step.subquestIds.length === 1
-            ? "text-muted-foreground"
-            : "text-muted-foreground/80",
+          : step.subquestIds.length > 1 && "text-muted-foreground/80",
       )}
     >
       {#each step.subquestIds as id, i (id)}{i === 0 ? "subquest:" : ", "}<span
@@ -1413,139 +1198,601 @@
   change: { readonly kind?: string; readonly diff?: readonly DiffBlock[] } | null | undefined,
   lang: string,
 )}
-  {#if q.changes && diffDisplayMode === "diff" && change?.kind === "modified" && (change.diff?.length ?? 0) > 0}
+  {#if q.changes && diffMode === "diff" && change?.kind === "modified" && (change.diff?.length ?? 0) > 0}
     <DiffView blocks={change.diff ?? []} {text} {lang} />
   {:else}{text}{/if}
 {/snippet}
 
-{#snippet renderSubtitleBlock(sub: SubtitleView)}
+{#snippet subtitleCard(sub: T.SubtitleView)}
   {const domId = $derived(`subtitle-${sub.cutscene_id}-${sub.text_key}`)}
-  {const subKind = $derived(script.resolveSubtitleChangeKind(sub))}
-  {const isTarget = $derived(effHl.subtitleId === domId)}
-  <article
-    id={domId}
-    tabindex="-1"
-    class={cn(
-      "flex scroll-mt-[calc(var(--sticky-header-offset)+4.5rem)] flex-col gap-2 rounded-xl border bg-surface-subtle/80 p-3.5 transition-colors outline-none",
-      q.changes && subKind === "modified"
-        ? "border-diff-mod-border bg-diff-mod/25"
-        : q.changes && subKind === "added"
-          ? "border-diff-add-border bg-diff-add/25"
-          : isTarget
-            ? "border-primary bg-accent/45"
-            : "border-border-subtle",
-      isTarget && "border-primary ring-2 ring-primary/60",
-    )}
-  >
-    <header class="flex flex-wrap items-center justify-between gap-2">
-      <div class="flex flex-wrap items-center gap-1.5">
-        <Film class="size-3.5 text-primary" aria-hidden="true" />
+  {const sk = $derived(ds.resolveSubtitleChangeKind(sub))}
+  <article id={domId} tabindex="-1" class={subCls(sk, effHl.subtitleId === domId)}>
+    <header class="ui-between">
+      <div class="ui-row-sm">
+        <Film class="size-3.5 text-primary" />
         <span class="text-xs font-semibold text-foreground">{rt.cutsceneSubtitleBadge}</span>
-        {#if showTechIds}
-          <code lang="en" class="font-mono text-[11px] text-muted-foreground">
+        {#if showTechIds}<code lang="en" class="ui-meta-xs">
             cutscene:{sub.cutscene_id} · {sub.text_key}
-          </code>
-        {/if}
-        {#if q.changes && (subKind === "added" || subKind === "modified")}
-          <StatusBadge tone={subKind === "added" ? "add" : "mod"} size="xs">
-            {subKind === "added"
-              ? i18n.t.search.results.changeAdded
-              : i18n.t.search.results.changeModified}
-          </StatusBadge>
+          </code>{/if}
+        {#if q.changes && (sk === "added" || sk === "modified")}
+          <span class="ui-badge" data-tone={sk === "added" ? "add" : "mod"} data-size="xs">
+            {sk === "added" ? cm.added : cm.modified}
+          </span>
         {/if}
       </div>
-      <DialogueLineActions
-        copiedId={clipboard.copiedId}
-        copyLineId={`sub:${domId}`}
-        copyLinkId={`sublink:${domId}`}
-        onCopyLine={() => void clipboard.copy(`sub:${domId}`, sub.text ?? "")}
-        onCopyPermalink={() =>
-          copyAbs(`sublink:${domId}`, colUrl({ changes: q.changes, hash: domId }))}
-        onOpenHistory={() =>
+      {@render dui.lineActions({
+        copiedId: clip.copiedId,
+        copyLineId: `sub:${domId}`,
+        copyLinkId: `sublink:${domId}`,
+        onCopyLine: () => void clip.copy(`sub:${domId}`, sub.text ?? ""),
+        onCopyPermalink: () =>
+          copyAbs(`sublink:${domId}`, colUrl({ changes: q.changes, hash: domId })),
+        onOpenHistory: () =>
           (historyTarget = {
             textKey: sub.text_key,
             textSource: "Subtitle",
             locale: loc,
             secondaryLocale: secLoc,
             channel: ch,
-          })}
-      />
+          }),
+      })}
     </header>
     <div class={cn(secLoc !== null && "grid gap-3 md:grid-cols-2 md:gap-0")}>
-      <div lang={primaryLang} class={cn(SUB_BODY, secLoc && "md:pr-4")}>
-        {@render subText(sub.text ?? "", sub.change, primaryLang)}
+      <div lang={priLang} class={cn("ui-prose", secLoc && "md:pr-4")}>
+        {@render subText(sub.text ?? "", sub.change, priLang)}
       </div>
       {#if secLoc !== null}
-        <div
-          lang={secondaryLang}
-          class={cn(
-            SUB_BODY,
-            "border-t border-border-subtle pt-2 md:border-t-0 md:border-l md:pt-0 md:pl-4",
-          )}
-        >
-          {#if sub.secondary?.text}
-            {@render subText(sub.secondary.text, sub.secondary.change, secondaryLang)}
-          {:else}
-            <span class="text-xs text-muted-foreground italic">
-              {i18n.fmt(i18n.t.search.results.noSecondary, { locale: secLoc })}
-            </span>
-          {/if}
+        <div lang={secLang} class="ui-prose ui-bilingual-split">
+          {#if sub.secondary?.text}{@render subText(
+              sub.secondary.text,
+              sub.secondary.change,
+              secLang,
+            )}
+          {:else}<span class="ui-italic-note">
+              {fmt(i18n.t.search.results.noSecondary, { locale: secLoc })}
+            </span>{/if}
         </div>
       {/if}
     </div>
   </article>
 {/snippet}
 
-{#snippet playscript(conversation: ConversationView, isPool = false)}
+{#snippet playscript(conversation: T.ConversationView, isPool = false)}
   <PlayscriptConversation
-    channel={ch}
+    {...psBase}
     {conversation}
-    locale={loc}
-    secondaryLocale={secLoc}
-    {showTechIds}
-    changesMode={q.changes}
-    {diffDisplayMode}
     showConversationHeader={isPool}
-    selectedSpeakers={isPool ? undefined : speakerStepper.selectedSet}
-    speakerColors={isPool ? undefined : speakerColors}
-    highlightedLineKey={effHl.lineKey}
-    duplicateNodeIds={isPool ? poolDuplicateNodeIds : (flattened?.duplicateNodeIds ?? new Set())}
-    onOpenHistory={(target) => (historyTarget = target)}
-    onOpenSpeakerMenu={(trigger, target) => speakerPopover?.open(trigger, target)}
-    {voiceMenu}
-    {...voiceProps}
-    onJumpToNode={(k, nodeId) => void scrollToLine(k, nodeId, { focus: true, source: "jump" })}
-    onCopyPermalink={handleCopyPermalink}
-    onCopyLine={(id, text) => void clipboard.copy(id, text)}
-    copiedId={clipboard.copiedId}
+    selectedSpeakers={isPool ? undefined : spStep.selectedSet}
+    speakerColors={isPool ? undefined : spColors}
+    duplicateNodeIds={isPool ? poolDupes : (flat?.duplicateNodeIds ?? new Set())}
   />
 {/snippet}
 
-{#snippet redactedSection(talks: readonly RedactedTalkView[], heading?: string, bounded = true)}
+{#snippet redactedSec(list: readonly T.RedactedTalkView[], heading?: string, bounded = true)}
   <RedactedTalksSection
-    {talks}
+    talks={list}
     locale={loc}
     secondaryLocale={secLoc}
     {showTechIds}
-    copiedId={clipboard.copiedId}
+    copiedId={clip.copiedId}
     {heading}
     framed={bounded}
-    openTalkIds={bounded ? openRedactedSet : undefined}
-    onToggleTalk={bounded ? handleRedactedToggle : undefined}
+    openTalkIds={bounded ? openRedSet : undefined}
+    onToggleTalk={bounded ? toggleRed : undefined}
     hideHeaderExpandButton={bounded}
-    selectedVoiceCues={bounded && hasVoiceCues ? cueStepper.selectedSet : undefined}
-    voiceCueColors={bounded && hasVoiceCues ? voiceCueColors : undefined}
+    selectedVoiceCues={bounded && hasCues ? cueStep.selectedSet : undefined}
+    voiceCueColors={bounded && hasCues ? cueColors : undefined}
     highlightedRedactedKey={bounded ? effHl.redactedKey : undefined}
-    onToggleVoiceCue={bounded && hasVoiceCues
-      ? (cueKey, domKey) => void toggleSpotlight("cue", cueKey, "inline-popover", domKey)
+    onToggleVoiceCue={bounded && hasCues
+      ? (ck, dk) => void toggleSpot("cue", ck, "inline-popover", dk)
       : undefined}
     {...voiceProps}
-    onCopyText={(id, value) => void clipboard.copy(id, value)}
+    onCopyText={(id, val) => void clip.copy(id, val)}
   />
 {/snippet}
 
-<svelte:window onhashchange={() => void applyHashTarget()} />
-<svelte:head><title>{displayTitle} — {dt.pageTitle} — {i18n.t.siteName}</title></svelte:head>
+{#snippet collectionHeader()}
+  {const chVer = $derived(ch === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel)}
+  {const poolDesc = $derived(d.is_bounded ? null : du.getPoolDescription(cid, i18n.t))}
+  <header class="ui-page-hdr">
+    {@render sh.breadcrumbs(crumbItems)}
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="flex min-w-0 flex-col gap-1.5">
+        <div class="ui-row-sm">
+          <span
+            class={cn("ui-badge", col.quest_family && "font-mono")}
+            data-tone="sec"
+            data-size="md"
+            lang={col.quest_family ? "en" : undefined}
+          >
+            {col.quest_family || du.getCollectionKindLabel(col.kind, i18n.t)}
+          </span>
+          <code lang="en" class="ui-meta">{cid}</code>
+          {#if col.quest_tag}{@render dui.tagPill(col.quest_tag, loc, ch)}{/if}
+          {#if d.series_ref}{@render dui.seriesPill(d.series_ref.series_id, loc, ch, {
+              title: d.series_ref.title,
+            })}{/if}
+          {#if d.is_new_in_changelog && chVer}<span class="ui-badge py-0.5" data-tone="add">
+              {fmt(cm.filterNew, { to: chVer })}
+            </span>{/if}
+        </div>
+        <h1 lang={d.is_bounded ? priLang : undefined} class="ui-h1">{displayTitle}</h1>
+        {#if secLoc && d.is_bounded && d.secondary_title}
+          <p lang={secLang} class="text-sm font-medium text-muted-foreground">
+            {d.secondary_title}
+          </p>
+        {/if}
+        {#if d.is_bounded}
+          {#if col.desc}<p lang={priLang} class={DESC_P}>{col.desc}</p>{/if}
+          {#if secLoc && d.secondary_desc}<p
+              lang={secLang}
+              class={cn(DESC_P, "text-muted-foreground/85")}
+            >
+              {d.secondary_desc}
+            </p>{/if}
+        {:else if poolDesc}<p lang="en" class="ui-meta max-w-3xl">{poolDesc}</p>{/if}
+        <div class="ui-row text-xs text-muted-foreground">
+          <span>
+            {cnt(bt.conversationsCount, col.conversation_count ?? 0)} · {cnt(
+              i18n.t.search.filters.speakerLines,
+              col.line_count ?? 0,
+            )}
+          </span>
+          {#if d.is_bounded && (d.voiced_line_count ?? 0) > 0}
+            <span aria-hidden="true">·</span>{@render dui.voicedCount(
+              d.voiced_line_count ?? 0,
+              dt.voice.scriptedTooltip,
+            )}
+          {/if}
+          {#if (d.subtitle_count ?? 0) > 0}
+            <span aria-hidden="true">·</span><span>
+              {cnt(bt.subtitlesCount, d.subtitle_count ?? 0)}
+            </span>
+          {/if}
+          {#if redLines > 0}{@render dui.redactedBadges(redLines, d.redacted_voiced_line_count, {
+              voicedTone: "neutral",
+              voicedTitle: dt.voice.scriptedTooltip,
+            })}{/if}
+          {#if qCont && flat?.unattachedSummary}
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onclick={() => void scrollAnchor("unattached-conversations")}
+              class="ui-badge border-primary/35 bg-accent/45 text-accent-foreground transition-colors hover:border-primary/60 hover:bg-accent"
+            >
+              {flat.unattachedSummary.convCount > 0
+                ? cnt(rt.unattachedJumpLink, flat.unattachedSummary.convCount)
+                : rt.unattachedConversations}<Ic.ArrowDown class="size-3 shrink-0" />
+            </button>
+          {/if}
+        </div>
+      </div>
+      <div class="ui-row">
+        {@render sh.localeSwitcher(
+          loc,
+          (l) => navCol({ locale: l, ...pageReset }),
+          p.supported_locales,
+        )}
+        {@render sh.secondaryToggle(counterpart, secLoc !== null, () =>
+          navCol({ secondaryLocale: secLoc === null ? counterpart : null, ...pageReset }),
+        )}
+        <button
+          type="button"
+          aria-pressed={showTechIds}
+          data-variant={showTechIds ? "accent" : undefined}
+          onclick={() => (showTechIds = !showTechIds)}
+          class={cn("ui-btn", !showTechIds && "text-muted-foreground hover:text-foreground")}
+        >
+          <Ic.Hash class="size-3.5" />{rt.showTechIds}
+        </button>
+        {#if du.hasCollectionChangelogUpdates(d, secLoc !== null) && (!q.changes || view === "redacted")}
+          <button
+            type="button"
+            data-variant="mod"
+            onclick={() =>
+              navCol(
+                d.is_bounded
+                  ? { changes: true }
+                  : { view: "conversations", changes: true, node: null, page: 1 },
+              )}
+            class="ui-btn"
+          >
+            <Ic.FileDiff class="size-3.5" />{fmt(rt.viewChangesPill, {
+              summary: chgBadges(true)
+                .map((b) => b.text)
+                .join(" · "),
+            })}
+          </button>
+        {/if}
+        {#if (col.line_count ?? 0) > 0 || (d.subtitle_count ?? 0) > 0}
+          <sh.AppLink
+            href={searchHref({ collection_id: cid })}
+            class="ui-btn hover:border-primary/50 hover:bg-surface-subtle"
+          >
+            <Ic.Search class="size-3.5" />{rt.searchInCollection}
+          </sh.AppLink>
+        {/if}
+        {#if d.is_bounded ? hasBoundedNav : (d.speaker_count ?? 0) > 0}
+          {#each [true, false] as isDesk (isDesk)}
+            <button
+              type="button"
+              aria-expanded={isDesk ? deskOpen : mobOpen}
+              onclick={() => (isDesk ? (deskOpen = !deskOpen) : (mobOpen = true))}
+              class={cn(
+                "ui-btn hover:border-primary/50",
+                isDesk ? "hidden xl:inline-flex" : "inline-flex xl:hidden",
+              )}
+            >
+              <PanelRightOpen class="size-3.5" />{navPanelLabel}
+            </button>
+          {/each}
+        {/if}
+      </div>
+    </div>
+    {#if (d.activities?.length ?? 0) > 0 || adjNav}
+      <div class="ui-between pt-1 text-xs">
+        {@render dui.activityPills(d.activities ?? [], loc, ch)}
+        {#if adjNav}
+          <div class="flex items-center gap-2">
+            {#if adjNav.prevId}
+              <sh.AppLink href={colUrl({}, `quest:${adjNav.prevId}`)} class={ACT_LINK}>
+                <Ic.ArrowLeft class="size-3" />{rt.prevQuest}
+              </sh.AppLink>
+            {/if}
+            {#if adjNav.seriesId !== null && adjNav.counter}
+              <sh.AppLink
+                href={du.buildDialogueSeriesUrl(adjNav.seriesId, loc, ch)}
+                class="ui-link ui-meta-xs"
+              >
+                {adjNav.counter}
+              </sh.AppLink>
+            {/if}
+            {#if adjNav.nextId}
+              <sh.AppLink href={colUrl({}, `quest:${adjNav.nextId}`)} class={ACT_LINK}>
+                {rt.nextQuest}<Ic.ArrowRight class="size-3" />
+              </sh.AppLink>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </header>
+{/snippet}
+
+{#snippet boundedView()}
+  <div class="flex items-start gap-5">
+    <div class="ui-stack min-w-0 flex-1">
+      {#if q.changes || spStep.active || (hasCues && cueStep.active) || minimapLines.length > 0}
+        <div
+          class={cn(
+            "sticky top-0 z-20 flex flex-col gap-1.5 pt-1 lg:top-[var(--sticky-header-offset)]",
+            !q.changes && !spStep.active && !(hasCues && cueStep.active) && "lg:contents",
+          )}
+        >
+          {#if hasCues && cueStep.active}{@render spotlightBar("cue")}{/if}
+          {#if spStep.active}{@render spotlightBar("speaker")}{/if}
+          {#if q.changes}{@render changesBar(false)}{/if}
+          <VerticalMinimap
+            model={minimapModel}
+            visibleLines={minimapLines}
+            scriptContainer={scriptEl}
+            changesMode={isRedVoice ? false : q.changes}
+            targetLineIndex={targetVisIdx}
+            stickyMobile={false}
+            onScrubToLine={(it, o) =>
+              "line" in it
+                ? void scrollLine(it.convKey, it.nodeId, { highlight: false })
+                : void scrollRedLine(it, { highlight: false, autoOpen: !(o?.dragging ?? false) })}
+          />
+        </div>
+        {#if q.changes && flat && !flat.changedLineIndices.length && !flat.changedSubtitles.length}{@render noChangesBanner()}{/if}
+      {/if}
+      {#if redLines > 0}
+        <div data-tone="warn" class="ui-banner gap-3">
+          <div class="flex min-w-0 flex-1 items-start gap-2.5">
+            <Ic.EyeOff class="mt-0.5 size-4 shrink-0" />
+            <p class="min-w-0 flex-1">
+              {cnt(
+                isFullRed
+                  ? speakers.length > 0
+                    ? rt.redactedBannerFull
+                    : rt.redactedBannerFullNoCast
+                  : rt.redactedBannerPartial,
+                redLines,
+              )}
+            </p>
+          </div>
+          {#if talks.length > 0}
+            <div class="flex shrink-0 items-center gap-2">
+              <span class="font-mono text-[11px] tabular-nums opacity-85">
+                {fmt(rdt.openTalksCount, { open: num(openRedCnt), total: num(talks.length) })}
+              </span>
+              <button {...BTN_XS} aria-expanded={allRedOpen} onclick={toggleAllRed}>
+                {allRedOpen ? rdt.collapseAll : rdt.expandAll}
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
+      <div {@attach runLanding} class="ui-stack">
+        {#if isBoundedEmpty}
+          {@render sh.emptyState({ message: rt.noDialogueContent })}
+        {:else if qCont}
+          {#each steps as step, stepIdx (step.subquestId)}
+            {const sqConvs = $derived(convOk(step.conversations))}
+            {const sqSubs = $derived(step.subtitles.filter(subOk))}
+            {const sqRed = $derived(redOk(step.redactedTalks))}
+            {#if !step.hasContent}
+              {#if !anyFilter}
+                <div
+                  id={`subquest-${step.subquestId}`}
+                  tabindex="-1"
+                  class="ui-scroll-target flex flex-wrap items-baseline justify-between gap-2 pb-0.5 text-muted-foreground"
+                >
+                  {@render subquestHdr(step, stepIdx, true)}
+                </div>
+              {/if}
+            {:else if sqConvs.length || sqSubs.length || sqRed.length}
+              <section
+                id={`subquest-${step.subquestId}`}
+                tabindex="-1"
+                class="ui-scroll-target flex flex-col gap-2.5"
+              >
+                <div class="ui-section-div">{@render subquestHdr(step, stepIdx, false)}</div>
+                {#each ds.interleaveSubquestContent(sqConvs, sqSubs) as item (item.key)}
+                  {#if item.kind === "conversation"}{@render playscript(
+                      item.conversation,
+                    )}{:else}{@render subtitleCard(item.subtitle)}{/if}
+                {/each}
+                {#if sqRed.length > 0}{@render redactedSec(sqRed)}{/if}
+              </section>
+            {/if}
+          {/each}
+          {#if uConvs.length || uSubs.length || uRed.length}
+            <div id="unattached-conversations" tabindex="-1" class="ui-scroll-target ui-stack">
+              {#if uConvs.length > 0}
+                <section class="flex flex-col gap-2.5">
+                  <div class="ui-section-div">
+                    <h2 class="text-sm font-semibold text-foreground">
+                      {rt.unattachedConversations}
+                    </h2>
+                    <span class="ui-meta">
+                      {fmt(rt.unattachedSectionSummary, {
+                        convs: num(uConvs.length),
+                        lines: num(uLines),
+                      })}
+                    </span>
+                  </div>
+                  {#each uConvs as conv (conv.conversation_key)}{@render playscript(conv)}{/each}
+                </section>
+              {/if}
+              {#if uSubs.length > 0}
+                <section class="flex flex-col gap-2.5">
+                  <h2
+                    class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
+                  >
+                    {rt.unattachedSubtitles}
+                  </h2>
+                  {#each uSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}{@render subtitleCard(
+                      sub,
+                    )}{/each}
+                </section>
+              {/if}
+              {#if uRed.length > 0}{@render redactedSec(uRed, rdt.unattachedRedactedHeading)}{/if}
+            </div>
+          {/if}
+        {:else if fCont}
+          {#each fConvs as conv (conv.conversation_key)}{@render playscript(conv)}{/each}
+          {#if fRed.length > 0}{@render redactedSec(fRed)}{/if}
+        {/if}
+      </div>
+    </div>
+    {#if hasBoundedNav}<BoundedNavPanel {...bndNavProps} />{/if}
+  </div>
+{/snippet}
+
+{#snippet poolView()}
+  {const tc = $derived(d.redacted_talk_count ?? p.redacted_page?.total_talks ?? 0)}
+  {const redCount = $derived(
+    tc > 0
+      ? fmt(rdt.talksSummary, { talks: num(tc), lines: num(redLines) })
+      : cnt(cm.redactedLines, redLines),
+  )}
+  <div class="ui-stack">
+    {#if redLines > 0}
+      <nav aria-label={cm.viewsAria} class="ui-seg w-fit max-w-full flex-wrap">
+        {#each [["conversations", poolUrl(), rdt.tabConversations, num(col.conversation_count ?? 0), "bg-primary font-semibold text-primary-foreground"], ["redacted", poolUrl( { view: "redacted" } ), rdt.tabRedacted, redCount, "border border-warning-border bg-warning font-semibold text-warning-foreground"]] as const as [id, href, label, count, actCls] (id)}
+          <sh.AppLink
+            {href}
+            aria-current={view === id ? "page" : undefined}
+            class={cn(
+              POOL_TAB,
+              view === id ? actCls : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+          >
+            {#if id === "redacted"}<Ic.EyeOff class="size-3.5 shrink-0" />{/if}{label}<span
+              class="font-mono text-[11px] tabular-nums opacity-85"
+            >
+              {count}
+            </span>
+          </sh.AppLink>
+        {/each}
+      </nav>
+    {/if}
+    {#if view === "redacted"}
+      {#if cues.length > 0}
+        {const unvoiced = $derived(Math.max(0, redLines - (d.redacted_voiced_line_count ?? 0)))}
+        <section
+          aria-label={rdt.voiceCuesTitle}
+          class="archival-card ui-stack-sm px-4 py-3 text-xs"
+        >
+          <div class="ui-row-sm">
+            <Ic.Volume2 class="size-3.5 shrink-0 text-primary" />
+            <h2 class="text-xs font-semibold text-foreground">{rdt.voiceCuesTitle}</h2>
+            <span class="ui-badge font-mono">
+              {fmt(rdt.voicedRatio, {
+                voiced: num(d.redacted_voiced_line_count ?? 0),
+                total: num(redLines),
+              })}
+            </span>
+          </div>
+          <p class="text-[11px] leading-relaxed text-muted-foreground">{rdt.voiceCuesNote}</p>
+          <div class="ui-row-sm">
+            {#each cues as cue (ds.voiceCueKey(cue))}
+              {const ck = $derived(ds.voiceCueKey(cue))}
+              {const sel = $derived(activeCueKey === ck)}
+              <button
+                type="button"
+                aria-pressed={sel}
+                data-active={sel ? "" : undefined}
+                title={cue.sample_file}
+                onclick={() => (activeCueKey = sel ? null : ck)}
+                class={cn(
+                  "ui-pill h-auto py-0.5 font-mono text-[11px] tabular-nums",
+                  i18n.lang === "zh-Hans" ? "gap-0" : "gap-1",
+                )}
+              >
+                <code lang="en">{ds.formatVoiceCueLabel(cue)}</code>
+                <span class={sel ? "opacity-85" : "text-muted-foreground"}>
+                  {i18n.lang === "zh-Hans"
+                    ? `（${num(cue.voiced_line_count)}）`
+                    : `(${num(cue.voiced_line_count)})`}
+                </span>
+              </button>
+            {/each}
+            {#if unvoiced > 0}<span class="ui-badge bg-card px-2.5 py-0.5 font-normal">
+                {sh.parenCount(rt.unvoicedLineLabel, unvoiced)}
+              </span>{/if}
+          </div>
+          {#if activeCue}
+            <div class="ui-between border-t border-border-subtle pt-2 text-xs">
+              <span class="font-medium text-foreground">
+                {fmt(rdt.cueFilterActive, { cue: ds.formatVoiceCueLabel(activeCue) })}
+              </span>
+              <button {...BTN_XS} onclick={() => (activeCueKey = null)}>
+                <Ic.X class="size-3" />{rdt.clearCueFilter}
+              </button>
+            </div>
+          {/if}
+        </section>
+      {/if}
+    {:else}
+      {#if q.changes}{@render changesBar(true)}{/if}
+      {#if redLines > 0}
+        <div role="status" data-tone="warn" class="ui-banner gap-2.5 px-3.5 py-2.5">
+          <div class="flex min-w-0 flex-1 items-center gap-2">
+            <Ic.EyeOff class="size-4 shrink-0" />
+            <p class="min-w-0 leading-relaxed">{cnt(rt.redactedBannerPool, redLines)}</p>
+          </div>
+          <sh.AppLink
+            href={poolUrl({ view: "redacted" })}
+            data-size="sm"
+            class="ui-btn border-warning-border bg-card/85 px-2.5 text-warning-foreground hover:bg-card"
+          >
+            {rdt.viewRedactedCta}<Ic.ArrowRight class="size-3.5" />
+          </sh.AppLink>
+        </div>
+      {/if}
+      <div class="archival-card ui-between gap-3 p-3.5">
+        <form onsubmit={submitPoolJump} class="ui-row">
+          <label for="pool-node-jump" class="ui-kicker">{rt.poolJumpLabel}</label>
+          <input
+            id="pool-node-jump"
+            type="text"
+            inputmode="numeric"
+            bind:value={poolJumpInput}
+            placeholder={rt.poolJumpPlaceholder}
+            class="ui-input w-44 rounded-md bg-background font-mono placeholder:font-sans md:text-xs"
+          />
+          <button type="submit" data-variant="primary" class="ui-btn text-sm">{cm.jump}</button>
+        </form>
+        {#if p.pool_window}
+          <div class="ui-row-sm">
+            {#each [["earlier", rt.poolWindowEarlier], ["later", rt.poolWindowLater]] as const as [dir, lbl] (dir)}
+              {const href = $derived(poolStepHref(dir))}
+              <button {...BTN_XS} disabled={!href} onclick={() => href && router.get(href)}>
+                {#if dir === "earlier"}<Ic.ChevronLeft
+                    class="size-3.5"
+                  />{/if}{lbl}{#if dir === "later"}<Ic.ChevronRight class="size-3.5" />{/if}
+              </button>
+            {/each}
+            <sh.AppLink
+              href={colUrl({ changes: q.changes })}
+              class="archival-action bg-surface-subtle hover:border-border hover:text-foreground"
+            >
+              {rt.poolBackToPages}
+            </sh.AppLink>
+          </div>
+        {/if}
+      </div>
+      {#if poolErr !== null}{@render sh.errorAlert(poolErr, { compact: true })}{/if}
+      {#if p.pool_window}
+        {const pw = $derived(p.pool_window)}
+        <div
+          class="rounded-lg border border-primary/30 bg-accent/35 px-3.5 py-2 text-xs text-foreground"
+        >
+          {fmt(rt.poolWindowBanner, {
+            node: pw.target_dialog_node_id,
+            start: num(pw.start_seq_idx + 1),
+            end: num(pw.end_seq_idx + 1),
+            total: num(pw.total_conversations),
+          })}
+        </div>
+      {/if}
+    {/if}
+    <div class="flex items-start gap-5">
+      <div {@attach runLanding} class="flex min-w-0 flex-1 flex-col gap-3">
+        {#if poolEmpty === "no_changes"}{@render noChangesBanner()}
+        {:else if poolEmpty && poolEmpty !== "hidden"}{@render sh.emptyState(poolEmpty)}
+        {:else if view === "redacted"}
+          <section
+            id="redacted-talks"
+            class="flex scroll-mt-[calc(var(--sticky-header-offset)+2rem)] flex-col gap-2.5"
+          >
+            {@render redactedSec(
+              visPoolRed,
+              cnt(
+                rdt.poolRedactedHeading,
+                activeCue ? visPoolRed.length : (p.redacted_page?.total_talks ?? visPoolRed.length),
+              ),
+              false,
+            )}
+          </section>
+        {:else if poolEmpty !== "hidden"}
+          {#each poolConvs as conv (conv.conversation_key)}{@render playscript(conv, true)}{/each}
+        {/if}
+        {#if view === "redacted" ? p.redacted_page !== null : p.pool_page !== null}
+          <PaginationBar
+            page={q.page}
+            total={view === "redacted"
+              ? p.redacted_page!.total_talks
+              : p.pool_page!.total_conversations}
+            limit={q.limit}
+            buildPageUrl={(page) =>
+              poolUrl(
+                view === "redacted" ? { view: "redacted", page } : { changes: q.changes, page },
+              )}
+          />
+        {/if}
+      </div>
+      {#if (d.speaker_count ?? 0) > 0}
+        <BoundedNavPanel
+          locale={loc}
+          pool={{
+            channel: ch,
+            collectionId: cid,
+            shortSha: p.bundle.short_sha,
+            totalSpeakerCount: d.speaker_count ?? 0,
+          }}
+          {...panelProps}
+        />
+      {/if}
+    </div>
+  </div>
+{/snippet}
+
+<svelte:window onhashchange={() => void applyHash()} />
+<svelte:head><title>{displayTitle} — {cm.dialogueBrowser} — {i18n.t.siteName}</title></svelte:head>
 
 <AppShell
   bundle={p.bundle}
@@ -1555,680 +1802,13 @@
   requiresDialogue
   onChannelSwitch={switchChannel}
 >
-  <span class="sr-only" role="status" aria-live="polite">{liveAnnouncement}</span>
-
+  <span class="sr-only" role="status" aria-live="polite">{liveAnn}</span>
   <div
-    class={cn(
-      "flex flex-col gap-5",
-      d.is_bounded && activeMinimapLines.length > 0 && "lg:pr-8 2xl:pr-0",
-    )}
+    class={cn("flex flex-col gap-5", d.is_bounded && minimapLines.length > 0 && "lg:pr-8 2xl:pr-0")}
   >
-    <header class="flex flex-col gap-3 border-b border-border pb-4">
-      <BreadcrumbNav items={breadcrumbs} />
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div class="flex min-w-0 flex-col gap-1.5">
-          <div class="flex flex-wrap items-center gap-1.5">
-            <Badge
-              variant="secondary"
-              class={col.quest_family ? "font-mono" : undefined}
-              lang={col.quest_family ? "en" : undefined}
-            >
-              {col.quest_family || dlgUrl.getCollectionKindLabel(col.kind, i18n.t)}
-            </Badge>
-            <code lang="en" class="font-mono text-xs text-muted-foreground">{cid}</code>
-            {#if col.quest_tag}
-              <AppLink
-                href={dlgUrl.buildDialogueTagUrl(col.quest_tag, loc, ch)}
-                class="archival-pill"
-              >
-                <Tag class="size-3" aria-hidden="true" />
-                <span>{dlgUrl.getQuestTagLabel(col.quest_tag, i18n.t)}</span>
-                <span lang="en" class="font-mono text-[10px] opacity-75">{col.quest_tag}</span>
-              </AppLink>
-            {/if}
-            {#if d.series_ref}
-              <AppLink
-                href={dlgUrl.buildDialogueSeriesUrl(d.series_ref.series_id, loc, ch)}
-                class="archival-pill"
-              >
-                <Layers class="size-3 shrink-0" aria-hidden="true" />
-                <span lang="en" class="font-mono text-[10px]">series:{d.series_ref.series_id}</span>
-                {#if d.series_ref.title}
-                  <span lang={primaryLang} class="max-w-44 truncate">{d.series_ref.title}</span>
-                {/if}
-              </AppLink>
-            {/if}
-            {#if d.is_new_in_changelog && chVer}
-              <StatusBadge tone="add" class="py-0.5">
-                {i18n.fmt(rt.newInPatchBadge, { version: chVer })}
-              </StatusBadge>
-            {/if}
-          </div>
-
-          <h1
-            lang={d.is_bounded ? primaryLang : undefined}
-            class="text-xl font-semibold tracking-tight"
-          >
-            {displayTitle}
-          </h1>
-          {#if secLoc && d.is_bounded && d.secondary_title}
-            <p lang={secondaryLang} class="text-sm font-medium text-muted-foreground">
-              {d.secondary_title}
-            </p>
-          {/if}
-          {#if d.is_bounded}
-            {#if col.desc}
-              <p lang={primaryLang} class="max-w-3xl text-xs leading-relaxed text-muted-foreground">
-                {col.desc}
-              </p>
-            {/if}
-            {#if secLoc && d.secondary_desc}
-              <p
-                lang={secondaryLang}
-                class="max-w-3xl text-xs leading-relaxed text-muted-foreground/85"
-              >
-                {d.secondary_desc}
-              </p>
-            {/if}
-          {:else if poolDesc}
-            <p lang="en" class="max-w-3xl font-mono text-xs text-muted-foreground">{poolDesc}</p>
-          {/if}
-
-          <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-            <span>
-              {i18n.count(bt.conversationsCount, col.conversation_count ?? 0)} · {i18n.count(
-                bt.linesCount,
-                col.line_count ?? 0,
-              )}
-            </span>
-            {#if d.is_bounded && (d.voiced_line_count ?? 0) > 0}
-              <span aria-hidden="true">·</span>
-              <VoicedCount count={d.voiced_line_count ?? 0} title={dt.voice.voicedBadgeTooltip} />
-            {/if}
-            {#if (d.subtitle_count ?? 0) > 0}
-              <span aria-hidden="true">·</span>
-              <span>{i18n.count(bt.subtitlesCount, d.subtitle_count ?? 0)}</span>
-            {/if}
-            {#if redactedLines > 0}
-              <StatusBadge tone="warn">
-                <EyeOff class="size-3 shrink-0" aria-hidden="true" />
-                <span>{i18n.count(rt.redactedBadge, redactedLines)}</span>
-              </StatusBadge>
-              {#if (d.redacted_voiced_line_count ?? 0) > 0}
-                <StatusBadge
-                  tone="neutral"
-                  mono
-                  title={dt.voice.voicedBadgeTooltip}
-                  class="text-foreground"
-                >
-                  <Volume2 class="size-3 shrink-0 text-primary" aria-hidden="true" />
-                  <span>
-                    {i18n.count(rdt.voicedSummaryBadge, d.redacted_voiced_line_count ?? 0)}
-                  </span>
-                </StatusBadge>
-              {/if}
-            {/if}
-            {#if questContent && flattened?.unattachedSummary}
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                onclick={() => void scrollToAnchorId("unattached-conversations")}
-                class="inline-flex items-center gap-1 rounded-full border border-primary/35 bg-accent/45 px-2 py-px text-[11px] font-medium text-accent-foreground transition-colors hover:border-primary/60 hover:bg-accent"
-              >
-                <span>
-                  {flattened.unattachedSummary.convCount > 0
-                    ? i18n.count(rt.unattachedJumpLink, flattened.unattachedSummary.convCount)
-                    : rt.unattachedConversations}
-                </span>
-                <ArrowDown class="size-3 shrink-0" aria-hidden="true" />
-              </button>
-            {/if}
-          </div>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <LocaleSwitcher
-            locales={p.supported_locales}
-            value={loc}
-            onSelect={(l) => navigateCollection({ locale: l, ...pageReset })}
-          />
-          <SecondaryLocaleToggle
-            counterpartLocale={counterpart}
-            active={secLoc !== null}
-            onclick={() =>
-              navigateCollection({
-                secondaryLocale: secLoc === null ? counterpart : null,
-                ...pageReset,
-              })}
-          />
-          <button
-            type="button"
-            aria-pressed={showTechIds}
-            onclick={() => (showTechIds = !showTechIds)}
-            class={cn(
-              TOOLBAR_BTN,
-              showTechIds
-                ? "border-primary/50 bg-accent text-accent-foreground"
-                : "text-muted-foreground hover:text-foreground",
-            )}
-          >
-            <Hash class="size-3.5" aria-hidden="true" />
-            <span>{rt.showTechIds}</span>
-          </button>
-          {#if dlgUrl.hasCollectionChangelogUpdates(d, secLoc !== null) && (!q.changes || activeView === "redacted")}
-            <button
-              type="button"
-              onclick={enterChangesMode}
-              class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-diff-mod-border bg-diff-mod px-2.5 text-xs font-medium text-diff-mod-foreground transition-colors hover:opacity-90"
-            >
-              <FileDiff class="size-3.5" aria-hidden="true" />
-              <span>{viewChangesSummary}</span>
-            </button>
-          {/if}
-          {#if (col.line_count ?? 0) > 0 || (d.subtitle_count ?? 0) > 0}
-            <AppLink
-              href={searchHref({ collection_id: cid })}
-              class={cn(TOOLBAR_BTN, "hover:bg-surface-subtle hover:text-foreground")}
-            >
-              <Search class="size-3.5" aria-hidden="true" />
-              <span>{rt.searchInCollection}</span>
-            </AppLink>
-          {/if}
-          {#if d.is_bounded ? hasBoundedNav : (d.speaker_count ?? 0) > 0}
-            {#each [true, false] as isDesktop (isDesktop)}
-              <button
-                type="button"
-                aria-expanded={isDesktop ? desktopPanelOpen : mobilePanelOpen}
-                onclick={() =>
-                  isDesktop ? (desktopPanelOpen = !desktopPanelOpen) : (mobilePanelOpen = true)}
-                class={cn(
-                  TOOLBAR_BTN,
-                  "hover:text-foreground",
-                  isDesktop ? "hidden xl:inline-flex" : "inline-flex xl:hidden",
-                )}
-              >
-                <PanelRightOpen class="size-3.5" aria-hidden="true" />
-                <span>{navPanelLabel}</span>
-              </button>
-            {/each}
-          {/if}
-        </div>
-      </div>
-
-      {#if (d.activities?.length ?? 0) > 0 || adjacentNav}
-        <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
-          <div class="flex flex-wrap items-center gap-2">
-            {#each d.activities ?? [] as act (act.activity_id)}
-              <AppLink
-                href={dlgUrl.buildDialogueActivityUrl(act.activity_id, loc, ch)}
-                class="archival-pill border-border px-2.5 py-0.5 text-xs text-foreground"
-              >
-                <Calendar class="size-3" aria-hidden="true" />
-                <span lang={act.title ? primaryLang : undefined}>
-                  {act.title || i18n.fmt(bt.untitledActivity, { id: act.activity_id })}
-                </span>
-              </AppLink>
-            {/each}
-          </div>
-          {#if adjacentNav}
-            <div class="flex items-center gap-2">
-              {#if adjacentNav.prevId}
-                <AppLink
-                  href={colUrl({}, `quest:${adjacentNav.prevId}`)}
-                  class="archival-action h-auto px-2 py-1"
-                >
-                  <ArrowLeft class="size-3" aria-hidden="true" />
-                  <span>{adjacentNav.prevLabel}</span>
-                </AppLink>
-              {/if}
-              {#if adjacentNav.seriesId !== null && adjacentNav.counter}
-                <AppLink
-                  href={dlgUrl.buildDialogueSeriesUrl(adjacentNav.seriesId, loc, ch)}
-                  class="font-mono text-[11px] text-muted-foreground tabular-nums hover:text-primary hover:underline"
-                >
-                  {adjacentNav.counter}
-                </AppLink>
-              {/if}
-              {#if adjacentNav.nextId}
-                <AppLink
-                  href={colUrl({}, `quest:${adjacentNav.nextId}`)}
-                  class="archival-action h-auto px-2 py-1"
-                >
-                  <span>{adjacentNav.nextLabel}</span>
-                  <ArrowRight class="size-3" aria-hidden="true" />
-                </AppLink>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      {/if}
-    </header>
-
-    {#if d.is_bounded}
-      <div class="flex items-start gap-5">
-        <div class="flex min-w-0 flex-1 flex-col gap-4">
-          {#if q.changes || speakerStepper.active || (hasVoiceCues && cueStepper.active) || activeMinimapLines.length > 0}
-            <div
-              class={cn(
-                "sticky top-0 z-20 flex flex-col gap-1.5 pt-1 lg:top-[var(--sticky-header-offset)]",
-                !q.changes &&
-                  !speakerStepper.active &&
-                  !(hasVoiceCues && cueStepper.active) &&
-                  "lg:contents",
-              )}
-            >
-              {#if hasVoiceCues && cueStepper.active}{@render spotlightBar("cue")}{/if}
-              {#if speakerStepper.active}{@render spotlightBar("speaker")}{/if}
-              {#if q.changes}{@render changesBar(false)}{/if}
-              <VerticalMinimap
-                model={activeMinimapModel}
-                visibleLines={activeMinimapLines}
-                {scriptContainer}
-                changesMode={isRedactedVoiceMode ? false : q.changes}
-                targetLineIndex={targetVisibleIndex}
-                stickyMobile={false}
-                onScrubToLine={handleMinimapScrub}
-              />
-            </div>
-            {#if q.changes && flattened && !flattened.changedLineIndices.length && !flattened.changedSubtitles.length}
-              {@render noChangesBanner()}
-            {/if}
-          {/if}
-
-          {#if redactedLines > 0}
-            <div
-              class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-warning-border bg-warning/70 px-4 py-3 text-xs leading-relaxed text-warning-foreground"
-            >
-              <div class="flex min-w-0 flex-1 items-start gap-2.5">
-                <EyeOff class="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                <p class="min-w-0 flex-1">
-                  {i18n.count(
-                    isFullyRedacted
-                      ? speakers.length > 0
-                        ? rt.redactedBannerFull
-                        : rt.redactedBannerFullNoCast
-                      : rt.redactedBannerPartial,
-                    redactedLines,
-                  )}
-                </p>
-              </div>
-              {#if redView.talks.length > 0}
-                <div class="flex shrink-0 items-center gap-2">
-                  <span class="font-mono text-[11px] tabular-nums opacity-85">
-                    {i18n.fmt(rdt.openTalksCount, {
-                      open: i18n.num(redView.openCount),
-                      total: i18n.num(redView.talks.length),
-                    })}
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    aria-expanded={redView.allOpen}
-                    onclick={toggleAllRedacted}
-                  >
-                    {redView.allOpen ? rdt.collapseAll : rdt.expandAll}
-                  </Button>
-                </div>
-              {/if}
-            </div>
-          {/if}
-
-          <div {@attach runInitialLanding} class="flex flex-col gap-4">
-            {#if boundedDisplay.isEmpty}
-              <EmptyState message={rt.noDialogueContent} />
-            {:else if questContent}
-              {#each boundedDisplay.steps as step, stepIdx (step.subquestId)}
-                {const sqConvs = $derived(
-                  step.conversations.filter((c) => visibleConvKeys.has(c.conversation_key)),
-                )}
-                {const sqSubs = $derived(step.subtitles.filter(subtitleMatchesFilters))}
-                {const sqRedacted = $derived(filterVisibleRedacted(step.redactedTalks))}
-                {#if !step.hasContent}
-                  {#if !anyFilter}
-                    <div
-                      id={`subquest-${step.subquestId}`}
-                      tabindex="-1"
-                      class={cn(
-                        "flex flex-wrap items-baseline justify-between gap-2 pb-0.5 text-muted-foreground",
-                        SCROLL_ANCHOR,
-                      )}
-                    >
-                      {@render subquestHeader(step, stepIdx, true)}
-                    </div>
-                  {/if}
-                {:else if sqConvs.length || sqSubs.length || sqRedacted.length}
-                  <section
-                    id={`subquest-${step.subquestId}`}
-                    tabindex="-1"
-                    class={cn("flex flex-col gap-2.5", SCROLL_ANCHOR)}
-                  >
-                    <div class={SECTION_DIV}>{@render subquestHeader(step, stepIdx, false)}</div>
-                    {#each script.interleaveSubquestContent(sqConvs, sqSubs) as item (item.key)}
-                      {#if item.kind === "conversation"}{@render playscript(item.conversation)}
-                      {:else}{@render renderSubtitleBlock(item.subtitle)}{/if}
-                    {/each}
-                    {#if sqRedacted.length > 0}{@render redactedSection(sqRedacted)}{/if}
-                  </section>
-                {/if}
-              {/each}
-              {#if boundedDisplay.unattachedConvs.length || boundedDisplay.unattachedSubs.length || boundedDisplay.unattachedRedacted.length}
-                <div
-                  id="unattached-conversations"
-                  tabindex="-1"
-                  class={cn("flex flex-col gap-4", SCROLL_ANCHOR)}
-                >
-                  {#if boundedDisplay.unattachedConvs.length > 0}
-                    <section class="flex flex-col gap-2.5">
-                      <div class={SECTION_DIV}>
-                        <h2 class="text-sm font-semibold text-foreground">
-                          {rt.unattachedConversations}
-                        </h2>
-                        <span class="font-mono text-xs text-muted-foreground tabular-nums">
-                          {i18n.fmt(rt.unattachedSectionSummary, {
-                            convs: i18n.num(boundedDisplay.unattachedConvs.length),
-                            lines: i18n.num(boundedDisplay.unattachedLines),
-                          })}
-                        </span>
-                      </div>
-                      {#each boundedDisplay.unattachedConvs as conv (conv.conversation_key)}
-                        {@render playscript(conv)}
-                      {/each}
-                    </section>
-                  {/if}
-                  {#if boundedDisplay.unattachedSubs.length > 0}
-                    <section class="flex flex-col gap-2.5">
-                      <h2
-                        class="border-b border-border-subtle pb-1.5 text-sm font-semibold text-foreground"
-                      >
-                        {rt.unattachedSubtitles}
-                      </h2>
-                      {#each boundedDisplay.unattachedSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}
-                        {@render renderSubtitleBlock(sub)}
-                      {/each}
-                    </section>
-                  {/if}
-                  {#if boundedDisplay.unattachedRedacted.length > 0}
-                    {@render redactedSection(
-                      boundedDisplay.unattachedRedacted,
-                      rdt.unattachedRedactedHeading,
-                    )}
-                  {/if}
-                </div>
-              {/if}
-            {:else if flatContent}
-              {#each boundedDisplay.flatConvs as conv (conv.conversation_key)}
-                {@render playscript(conv)}
-              {/each}
-              {#if boundedDisplay.flatRedacted.length > 0}
-                {@render redactedSection(boundedDisplay.flatRedacted)}
-              {/if}
-            {/if}
-          </div>
-        </div>
-
-        {#if hasBoundedNav}
-          <BoundedNavPanel
-            locale={loc}
-            {speakers}
-            voiceCues={isRedactedVoiceMode ? voiceCues : []}
-            outline={flattened?.outline ?? []}
-            unattachedSummary={flattened?.unattachedSummary ?? null}
-            sparklines={navSparklines}
-            {speakerColors}
-            selectedSpeakers={speakerStepper.selected}
-            voiceCueSparklines={cueSparklines}
-            {voiceCueColors}
-            selectedVoiceCues={cueStepper.selected}
-            {...panelProps}
-            onToggleSpeaker={toggleFromPanel("speaker")}
-            onClearSpeakers={() => clearSpotlight("speaker")}
-            onHoverSpeaker={(name) => speakerStepper.setHovered(name)}
-            onToggleVoiceCue={isRedactedVoiceMode ? toggleFromPanel("cue") : undefined}
-            onClearVoiceCues={() => clearSpotlight("cue")}
-            onHoverVoiceCue={(cueKey) => cueStepper.setHovered(cueKey)}
-            onJumpToSubquest={(id) => void scrollToSubquest(id)}
-            onJumpToUnattached={() => void scrollToAnchorId("unattached-conversations")}
-          />
-        {/if}
-      </div>
-    {:else}
-      <div class="flex flex-col gap-4">
-        {#if redactedLines > 0}
-          <nav
-            aria-label={rdt.tabsAriaLabel}
-            class="inline-flex w-fit max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-border bg-surface-subtle p-0.5"
-          >
-            {#each poolTabs as [id, href, label, count, activeCls] (id)}
-              <AppLink
-                {href}
-                aria-current={activeView === id ? "page" : undefined}
-                class={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs transition-colors",
-                  activeView === id
-                    ? activeCls
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground",
-                )}
-              >
-                {#if id === "redacted"}<EyeOff class="size-3.5 shrink-0" aria-hidden="true" />{/if}
-                <span>{label}</span>
-                <span class="font-mono text-[11px] tabular-nums opacity-85">{count}</span>
-              </AppLink>
-            {/each}
-          </nav>
-        {/if}
-
-        {#if activeView === "redacted"}
-          {#if voiceCues.length > 0}
-            {const unvoiced = $derived(
-              Math.max(0, redactedLines - (d.redacted_voiced_line_count ?? 0)),
-            )}
-            <section
-              aria-label={rdt.voiceCuesTitle}
-              class="archival-card flex flex-col gap-2 px-4 py-3 text-xs"
-            >
-              <div class="flex flex-wrap items-center gap-1.5">
-                <Volume2 class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-                <h2 class="text-xs font-semibold text-foreground">{rdt.voiceCuesTitle}</h2>
-                <StatusBadge tone="neutral" mono>
-                  {i18n.fmt(rdt.voicedRatio, {
-                    voiced: i18n.num(d.redacted_voiced_line_count ?? 0),
-                    total: i18n.num(redactedLines),
-                  })}
-                </StatusBadge>
-              </div>
-              <p class="text-[11px] leading-relaxed text-muted-foreground">{rdt.voiceCuesNote}</p>
-              <div class="flex flex-wrap items-center gap-1.5">
-                {#each voiceCues as cue (script.voiceCueKey(cue))}
-                  {const ck = $derived(script.voiceCueKey(cue))}
-                  {const sel = $derived(activeVoiceCueKey === ck)}
-                  <button
-                    type="button"
-                    aria-pressed={sel}
-                    title={cue.sample_file}
-                    onclick={() => (activeVoiceCueKey = sel ? null : ck)}
-                    class={cn(
-                      "inline-flex items-center rounded-full border px-2.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors",
-                      i18n.lang === "zh-Hans" ? "gap-0" : "gap-1",
-                      sel
-                        ? "border-primary bg-primary text-primary-foreground"
-                        : "border-border bg-surface-subtle text-foreground hover:border-primary/50 hover:bg-muted",
-                    )}
-                  >
-                    <code lang="en">{script.formatVoiceCueLabel(cue)}</code>
-                    <span class={sel ? "opacity-85" : "text-muted-foreground"}>
-                      {i18n.lang === "zh-Hans"
-                        ? `（${i18n.num(cue.voiced_line_count)}）`
-                        : `(${i18n.num(cue.voiced_line_count)})`}
-                    </span>
-                  </button>
-                {/each}
-                {#if unvoiced > 0}
-                  <span
-                    class="inline-flex items-center rounded-full border border-border-subtle bg-card px-2.5 py-0.5 text-[11px] text-muted-foreground tabular-nums"
-                  >
-                    {i18n.count(rdt.unvoicedCuePill, unvoiced)}
-                  </span>
-                {/if}
-              </div>
-              {#if activeVoiceCue}
-                <div
-                  class="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-2 text-xs"
-                >
-                  <span class="font-medium text-foreground">
-                    {i18n.fmt(rdt.cueFilterActive, {
-                      cue: script.formatVoiceCueLabel(activeVoiceCue),
-                    })}
-                  </span>
-                  <Button variant="outline" size="xs" onclick={() => (activeVoiceCueKey = null)}>
-                    <X class="size-3" aria-hidden="true" />
-                    <span>{rdt.clearCueFilter}</span>
-                  </Button>
-                </div>
-              {/if}
-            </section>
-          {/if}
-        {:else}
-          {#if q.changes}{@render changesBar(true)}{/if}
-          {#if redactedLines > 0}
-            <div
-              role="status"
-              class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-warning-border bg-warning/65 px-3.5 py-2.5 text-xs text-warning-foreground"
-            >
-              <div class="flex min-w-0 flex-1 items-center gap-2">
-                <EyeOff class="size-4 shrink-0" aria-hidden="true" />
-                <p class="min-w-0 leading-relaxed">
-                  {i18n.count(rt.redactedBannerPool, redactedLines)}
-                </p>
-              </div>
-              <AppLink
-                href={colUrl({ view: "redacted", limit: q.limit })}
-                class="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-warning-border bg-card/85 px-2.5 text-xs font-medium text-warning-foreground transition-colors hover:bg-card"
-              >
-                <span>{rdt.viewRedactedCta}</span>
-                <ArrowRight class="size-3.5" aria-hidden="true" />
-              </AppLink>
-            </div>
-          {/if}
-
-          <div class="archival-card flex flex-wrap items-center justify-between gap-3 p-3.5">
-            <form onsubmit={handlePoolJumpSubmit} class="flex flex-wrap items-center gap-2">
-              <label for="pool-node-jump" class="text-xs font-medium text-muted-foreground">
-                {rt.poolJumpLabel}
-              </label>
-              <input
-                id="pool-node-jump"
-                type="text"
-                inputmode="numeric"
-                bind:value={poolJumpInput}
-                placeholder={rt.poolJumpPlaceholder}
-                class="h-8 w-44 rounded-md border border-input bg-background px-2.5 font-mono text-base text-foreground outline-none placeholder:font-sans placeholder:text-xs placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 md:text-xs"
-              />
-              <Button type="submit" variant="default">{rt.poolJumpSubmit}</Button>
-            </form>
-            {#if p.pool_window}
-              {const dirs = $derived([
-                ["earlier", rt.poolWindowEarlier],
-                ["later", rt.poolWindowLater],
-              ] as const)}
-              <div class="flex flex-wrap items-center gap-1.5">
-                {#each dirs as [dir, lbl] (dir)}
-                  {const href = $derived(poolStepHref(dir))}
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    disabled={!href}
-                    onclick={() => href && router.get(href)}
-                  >
-                    {#if dir === "earlier"}<ChevronLeft class="size-3.5" aria-hidden="true" />{/if}
-                    <span>{lbl}</span>
-                    {#if dir === "later"}<ChevronRight class="size-3.5" aria-hidden="true" />{/if}
-                  </Button>
-                {/each}
-                <AppLink
-                  href={colUrl({ changes: q.changes })}
-                  class="archival-action bg-surface-subtle hover:border-border hover:text-foreground"
-                >
-                  {rt.poolBackToPages}
-                </AppLink>
-              </div>
-            {/if}
-          </div>
-
-          {#if localizedPoolError !== null}<ErrorAlert message={localizedPoolError} compact />{/if}
-          {#if p.pool_window}
-            <div
-              class="rounded-lg border border-primary/30 bg-accent/35 px-3.5 py-2 text-xs text-foreground"
-            >
-              {i18n.fmt(rt.poolWindowBanner, {
-                node: p.pool_window.target_dialog_node_id,
-                start: i18n.num(p.pool_window.start_seq_idx + 1),
-                end: i18n.num(p.pool_window.end_seq_idx + 1),
-                total: i18n.num(p.pool_window.total_conversations),
-              })}
-            </div>
-          {/if}
-        {/if}
-
-        <div class="flex items-start gap-5">
-          <div {@attach runInitialLanding} class="flex min-w-0 flex-1 flex-col gap-3">
-            {#if poolEmpty === "no_changes"}
-              {@render noChangesBanner()}
-            {:else if poolEmpty && poolEmpty !== "hidden"}
-              <EmptyState {...poolEmpty} />
-            {:else if activeView === "redacted"}
-              <section
-                id="redacted-talks"
-                class="flex scroll-mt-[calc(var(--sticky-header-offset)+2rem)] flex-col gap-2.5"
-              >
-                {@render redactedSection(
-                  visiblePoolRedacted,
-                  i18n.count(
-                    rdt.poolRedactedHeading,
-                    activeVoiceCue
-                      ? visiblePoolRedacted.length
-                      : (p.redacted_page?.total_talks ?? visiblePoolRedacted.length),
-                  ),
-                  false,
-                )}
-              </section>
-            {:else if poolEmpty !== "hidden"}
-              {#each poolConvs as conv (conv.conversation_key)}
-                {@render playscript(conv, true)}
-              {/each}
-            {/if}
-
-            {#if activeView === "redacted" ? p.redacted_page !== null : p.pool_page !== null}
-              <PaginationBar
-                page={q.page}
-                total={activeView === "redacted"
-                  ? p.redacted_page!.total_talks
-                  : p.pool_page!.total_conversations}
-                limit={q.limit}
-                buildPageUrl={(page) =>
-                  colUrl(
-                    activeView === "redacted"
-                      ? { view: "redacted", page, limit: q.limit }
-                      : { changes: q.changes, page, limit: q.limit },
-                  )}
-              />
-            {/if}
-          </div>
-
-          {#if (d.speaker_count ?? 0) > 0}
-            <PoolSpeakersPanel
-              channel={ch}
-              collectionId={cid}
-              locale={loc}
-              shortSha={p.bundle.short_sha}
-              totalSpeakerCount={d.speaker_count ?? 0}
-              {...panelProps}
-            />
-          {/if}
-        </div>
-      </div>
-    {/if}
+    {@render collectionHeader()}
+    {#if d.is_bounded}{@render boundedView()}{:else}{@render poolView()}{/if}
   </div>
-
   <KeyHistoryDrawer
     target={historyTarget}
     versions={p.versions}
@@ -2236,23 +1816,24 @@
     onClose={() => (historyTarget = null)}
   />
   <SpeakerActionPopover
-    bind:this={speakerPopover}
+    bind:this={speakerPop}
     isBounded={d.is_bounded}
-    selectedSpeakers={speakerStepper.selectedSet}
-    onToggleSpotlight={(name, target) =>
-      void toggleSpotlight(
+    selectedSpeakers={spStep.selectedSet}
+    onToggleSpotlight={(name, t) =>
+      void toggleSpot(
         "speaker",
         name,
         "inline-popover",
-        target.convKey !== undefined && target.nodeId !== undefined
-          ? { convKey: target.convKey, nodeId: target.nodeId }
+        t.convKey !== undefined && t.nodeId !== undefined
+          ? { convKey: t.convKey, nodeId: t.nodeId }
           : null,
       )}
   />
-  <VoiceRefsPopover
-    bind:this={voicePopover}
-    copiedId={clipboard.copiedId}
-    onCopyPath={(id, value) => void clipboard.copy(id, value)}
+  <VoiceRefsList
+    asPopover
+    bind:this={voicePop}
+    copiedId={clip.copiedId}
+    onCopyPath={(id, val) => void clip.copy(id, val)}
     {...voiceProps}
   />
 </AppShell>

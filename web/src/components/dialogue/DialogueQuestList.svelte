@@ -23,44 +23,19 @@
 </script>
 
 <script lang="ts">
-  import BookOpen from "@lucide/svelte/icons/book-open";
-  import Calendar from "@lucide/svelte/icons/calendar";
-  import EyeOff from "@lucide/svelte/icons/eye-off";
-  import Layers from "@lucide/svelte/icons/layers";
-  import Tag from "@lucide/svelte/icons/tag";
-  import Volume2 from "@lucide/svelte/icons/volume-2";
-  import type { Component } from "svelte";
-
-  import { buildChapterLabel, localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
-  import VoiceCueChip from "@/components/dialogue/VoiceCueChip.svelte";
-  import { AppLink, StatusBadge } from "@/components/shared";
-  import { Badge } from "@/components/ui/badge";
-  import { formatVoiceCueLabel, voiceCueKey } from "@/lib/dialogue-script.ts";
-  import {
-    buildDialogueActivityUrl,
-    buildDialogueChapterUrl,
-    buildDialogueCollectionUrl,
-    buildDialogueSeriesUrl,
-    buildDialogueTagUrl,
-    getQuestTagLabel,
-  } from "@/lib/dialogue-url.ts";
+  import * as dui from "@/components/dialogue/dialogue-ui.svelte";
+  import { AppLink } from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
+  import { voiceCueKey } from "@/lib/dialogue-script.ts";
+  import * as du from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
-  import { cn } from "@/lib/utils.ts";
 
-  type IconComp = Component<{ class?: string; "aria-hidden"?: "true" | boolean }>;
-  interface MetaPill {
-    readonly key: string;
-    readonly href: string;
-    readonly icon: IconComp;
-    readonly label: string;
-    readonly lang?: string;
-    readonly mono?: boolean;
-    readonly code?: string;
-  }
-
-  interface Props {
-    quests: readonly DialogueQuestListItem[];
+  type Q = DialogueQuestListItem;
+  const CH_L = "ui-link w-fit text-xs text-muted-foreground";
+  const FAM_A = { "data-tone": "sec", lang: "en", class: "ui-badge font-mono" } as const;
+  let p: {
+    quests: readonly Q[];
     channel: Channel;
     locale: Locale;
     showIndex?: boolean;
@@ -73,175 +48,86 @@
     showChapterLink?: boolean;
     showActivityPill?: boolean;
     showVoiceCues?: boolean;
-  }
-
-  let p: Props = $props();
-  const dataLang = $derived(localeToHtmlLang(p.locale));
+  } = $props();
+  const lang = $derived(dui.localeToHtmlLang(p.locale));
   const bt = $derived(i18n.t.dialogue.browse);
-
-  function questPills(q: DialogueQuestListItem): readonly MetaPill[] {
-    const out: MetaPill[] = [];
-    if (p.showChapterPill && q.chapter_id != null) {
-      out.push({
-        key: "ch",
-        href: buildDialogueChapterUrl(q.chapter_id, p.locale, p.channel),
-        icon: BookOpen,
-        label:
-          buildChapterLabel(q.chapter_num, q.chapter_title) ||
-          i18n.fmt(bt.untitledChapter, { id: q.chapter_id }),
-        lang: q.chapter_num || q.chapter_title ? dataLang : undefined,
-      });
-    }
-    if (p.showSeriesPill && q.series != null && (q.series_quest_count ?? 0) >= 2) {
-      out.push({
-        key: "ser",
-        href: buildDialogueSeriesUrl(q.series, p.locale, p.channel),
-        icon: Layers,
-        label: `series:${q.series}`,
-        lang: "en",
-        mono: true,
-      });
-    }
-    if (p.showTagPill && q.quest_tag) {
-      out.push({
-        key: "tag",
-        href: buildDialogueTagUrl(q.quest_tag, p.locale, p.channel),
-        icon: Tag,
-        label: getQuestTagLabel(q.quest_tag, i18n.t),
-        code: p.showTagCode ? q.quest_tag : undefined,
-      });
-    }
-    if (p.showActivityPill && q.activity_id != null) {
-      out.push({
-        key: "act",
-        href: buildDialogueActivityUrl(q.activity_id, p.locale, p.channel),
-        icon: Calendar,
-        label: q.activity_title || i18n.fmt(bt.untitledActivity, { id: q.activity_id }),
-        lang: q.activity_title ? dataLang : undefined,
-      });
-    }
-    return out;
-  }
+  const openLbl = $derived(i18n.t.changelog.dialogue.openReader);
+  const unchLbl = $derived(bt.unchapteredBadge);
+  const scope = $derived({ channel: p.channel, locale: p.locale });
+  const chUrl = (id: number) => du.buildDialogueChapterUrl(id, p.locale, p.channel);
+  const actUrl = (id: number) => du.buildDialogueActivityUrl(id, p.locale, p.channel);
+  const unt = (tpl: string, id: number | string) => i18n.fmt(tpl, { id });
+  const openA = (t: string) => ({ title: `${openLbl} — ${t}`, "aria-label": `${openLbl}: ${t}` });
+  const hasCh = (q: Q) => p.showChapterPill && q.chapter_id != null;
+  const hasTag = (q: Q) => Boolean(p.showTagPill && q.quest_tag);
+  const hasAct = (q: Q) => p.showActivityPill && q.activity_id != null;
+  const hasSer = (q: Q) =>
+    !!(p.showSeriesPill && q.series != null && (q.series_quest_count ?? 0) > 1);
+  const isUnch = (q: Q) => !!(p.showChapterPill && p.showUnchapteredBadge && q.chapter_id == null);
+  const hasPills = (q: Q) => Boolean(isUnch(q) || hasSer(q) || hasCh(q) || hasTag(q) || hasAct(q));
 </script>
 
+{#snippet pillRow(q: Q, chLbl: string)}
+  <div class="ui-row-sm text-[11px] text-muted-foreground">
+    {#if isUnch(q)}<span class="ui-badge font-normal">{unchLbl}</span>{/if}
+    {#if hasCh(q)}
+      {const ct = $derived(chLbl || unt(bt.untitledChapter, q.chapter_id!))}
+      <AppLink href={chUrl(q.chapter_id!)} class="archival-pill">
+        <Ic.BookOpen class="size-3 shrink-0" />
+        <span lang={chLbl ? lang : undefined}>{ct}</span>
+      </AppLink>
+    {/if}
+    {#if hasSer(q)}{@render dui.seriesPill(q.series!, p.locale, p.channel)}{/if}
+    {#if hasTag(q)}{@render dui.tagPill(q.quest_tag!, p.locale, p.channel, !!p.showTagCode)}{/if}
+    {#if hasAct(q)}
+      {const at = $derived(q.activity_title || unt(bt.untitledActivity, q.activity_id!))}
+      <AppLink href={actUrl(q.activity_id!)} class="archival-pill">
+        <Ic.Calendar class="size-3 shrink-0" />
+        <span lang={q.activity_title ? lang : undefined}>{at}</span>
+      </AppLink>
+    {/if}
+  </div>
+{/snippet}
 <div class="archival-list">
   {#each p.quests as q, idx (q.collection_id)}
-    {const title = $derived(q.title || i18n.fmt(bt.untitledCollection, { id: q.collection_id }))}
-    {const href = $derived(
-      buildDialogueCollectionUrl(q.collection_id, { channel: p.channel, locale: p.locale }),
-    )}
-    {const pills = $derived(questPills(q))}
-    {const showUnchap = $derived(
-      Boolean(p.showChapterPill && p.showUnchapteredBadge && q.chapter_id == null),
-    )}
-    {const qCues = $derived(q.redacted_voice_cues ?? [])}
-    <div
-      class="flex flex-col gap-2 px-4 py-3.5 transition-colors hover:bg-surface-subtle/60 sm:flex-row sm:items-center sm:justify-between"
-    >
-      <div class="flex min-w-0 flex-col gap-1">
-        <div class="flex flex-wrap items-center gap-2">
+    {const cid = $derived(q.collection_id)}
+    {const title = $derived(q.title || unt(bt.untitledCollection, cid))}
+    {const href = $derived(du.buildDialogueCollectionUrl(cid, scope))}
+    {const chLbl = $derived(dui.buildChapterLabel(q.chapter_num, q.chapter_title))}
+    {const cues = $derived(q.redacted_voice_cues ?? [])}
+    {const extra = $derived(cues.length - 6)}
+    {const subT = $derived(q.subtitle_count ? i18n.count(bt.subtitlesCount, q.subtitle_count) : "")}
+    <div class="ui-list-row py-3.5">
+      <div class="ui-stack-xs min-w-0">
+        <div class="ui-row">
           {#if p.showIndex}<span class="ui-meta">{idx + 1}.</span>{/if}
-          {#if p.showFamily && q.quest_family}<Badge
-              variant="secondary"
-              class="font-mono"
-              lang="en"
-            >
-              {q.quest_family}
-            </Badge>{/if}
+          {#if p.showFamily && q.quest_family}<span {...FAM_A}>{q.quest_family}</span>{/if}
           <AppLink {href} class="ui-link text-sm font-semibold">
-            <span lang={q.title ? dataLang : undefined}>{title}</span>
+            <span lang={q.title ? lang : undefined}>{title}</span>
           </AppLink>
-          <code lang="en" class="ui-meta-xs">{q.collection_id}</code>
+          <code lang="en" class="ui-meta-xs">{cid}</code>
         </div>
-        {#if q.desc}<p lang={dataLang} class="line-clamp-2 text-xs text-muted-foreground">
-            {q.desc}
-          </p>{/if}
+        {#if q.desc}<p {lang} class="line-clamp-2 text-xs text-muted-foreground">{q.desc}</p>{/if}
         {#if p.showChapterLink && q.chapter_id != null}
-          <AppLink
-            href={buildDialogueChapterUrl(q.chapter_id, p.locale, p.channel)}
-            class="ui-link w-fit text-xs text-muted-foreground"
-          >
-            <span lang={dataLang}>{buildChapterLabel(q.chapter_num, q.chapter_title)}</span>
-          </AppLink>
+          <AppLink href={chUrl(q.chapter_id)} class={CH_L}><span {lang}>{chLbl}</span></AppLink>
         {/if}
-
-        {#if pills.length > 0 || showUnchap}
-          <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-            {#if showUnchap}
-              <StatusBadge
-                tone="neutral"
-                class="bg-surface-subtle/60 font-normal text-muted-foreground/85"
-              >
-                {i18n.t.dialogue.seriesPage.unchapteredBadge}
-              </StatusBadge>
-            {/if}
-            {#each pills as pill (pill.key)}
-              {const Icon = $derived(pill.icon)}
-              <AppLink href={pill.href} class={cn("archival-pill", pill.mono && "font-mono")}>
-                <Icon class="size-3 shrink-0" aria-hidden="true" />
-                <span lang={pill.lang}>{pill.label}</span>
-                {#if pill.code}<span lang="en" class="font-mono text-[10px] opacity-75">
-                    {pill.code}
-                  </span>{/if}
-              </AppLink>
+        {#if hasPills(q)}{@render pillRow(q, chLbl)}{/if}
+        {#if p.showVoiceCues && !(q.line_count ?? 0) && cues.length > 0}
+          <div class="ui-row-sm pt-0.5 text-[11px]">
+            {#each cues.slice(0, 6) as cue (voiceCueKey(cue))}
+              {@render dui.cueChip(cue, cid, p.locale, p.channel)}
             {/each}
-          </div>
-        {/if}
-
-        {#if p.showVoiceCues && (q.line_count ?? 0) === 0 && qCues.length > 0}
-          <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
-            {#each qCues.slice(0, 6) as cue (voiceCueKey(cue))}
-              {const label = $derived(formatVoiceCueLabel(cue))}
-              <VoiceCueChip
-                href={buildDialogueCollectionUrl(q.collection_id, {
-                  channel: p.channel,
-                  locale: p.locale,
-                  cue: label,
-                })}
-                {label}
-                count={cue.voiced_line_count}
-                title={cue.sample_file}
-              />
-            {/each}
-            {#if qCues.length > 6}<span class="ui-meta-xs text-[10px]">
-                +{i18n.num(qCues.length - 6)}
-              </span>{/if}
+            {#if extra > 0}<span class="ui-meta-xs text-[10px]">+{i18n.num(extra)}</span>{/if}
           </div>
         {/if}
       </div>
-
-      <div class="flex shrink-0 flex-wrap items-center gap-2.5 text-xs text-muted-foreground">
-        <span>{i18n.count(bt.linesCount, q.line_count ?? 0)}</span>
-        {#if (q.redacted_line_count ?? 0) > 0}
-          <StatusBadge tone="warn">
-            <EyeOff class="size-3 shrink-0" aria-hidden="true" /><span>
-              {i18n.count(bt.redactedLinesCount, q.redacted_line_count!)}
-            </span>
-          </StatusBadge>
-        {/if}
-        {#if (q.redacted_voiced_line_count ?? 0) > 0}
-          <StatusBadge tone="primary">
-            <Volume2 class="size-3 shrink-0" aria-hidden="true" /><span>
-              {i18n.count(
-                i18n.t.dialogue.redacted.voicedSummaryBadge,
-                q.redacted_voiced_line_count!,
-              )}
-            </span>
-          </StatusBadge>
-        {/if}
-        {#if (q.subtitle_count ?? 0) > 0}
-          <StatusBadge tone="neutral" class="font-normal">
-            {i18n.count(bt.subtitlesCount, q.subtitle_count!)}
-          </StatusBadge>
-        {/if}
-        <AppLink
-          {href}
-          title={`${i18n.t.changelog.dialogue.openReader} — ${title}`}
-          aria-label={`${i18n.t.changelog.dialogue.openReader}: ${title}`}
-          class="archival-action px-2 sm:px-2.5"
-        >
-          <BookOpen class="size-3.5 shrink-0" aria-hidden="true" />
-          <span class="hidden sm:inline">{i18n.t.changelog.dialogue.openReader}</span>
+      <div class="ui-row shrink-0 gap-2.5 text-xs text-muted-foreground">
+        <span>{i18n.count(i18n.t.search.filters.speakerLines, q.line_count ?? 0)}</span>
+        {@render dui.redactedBadges(q.redacted_line_count, q.redacted_voiced_line_count)}
+        {#if subT}<span class="ui-badge font-normal">{subT}</span>{/if}
+        <AppLink {href} {...openA(title)} class="archival-action px-2 sm:px-2.5">
+          <Ic.BookOpen class="size-3.5 shrink-0" />
+          <span class="hidden sm:inline">{openLbl}</span>
         </AppLink>
       </div>
     </div>

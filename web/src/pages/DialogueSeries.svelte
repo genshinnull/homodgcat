@@ -1,18 +1,17 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
-  import Calendar from "@lucide/svelte/icons/calendar";
-  import EyeOff from "@lucide/svelte/icons/eye-off";
   import Layers from "@lucide/svelte/icons/layers";
-  import Volume2 from "@lucide/svelte/icons/volume-2";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { localeToHtmlLang } from "@/components/dialogue/dialogue-ui.ts";
+  import {
+    activityPills,
+    localeToHtmlLang,
+    redactedBadges,
+  } from "@/components/dialogue/dialogue-ui.svelte";
   import DialogueCastSidebar from "@/components/dialogue/DialogueCastSidebar.svelte";
   import DialogueQuestList from "@/components/dialogue/DialogueQuestList.svelte";
-  import { AppLink, BreadcrumbNav, LocaleSwitcher, StatusBadge } from "@/components/shared";
-  import { Badge } from "@/components/ui/badge";
-  import type { DialogueSeriesPageProps, RedactedVoiceCueView } from "@/generated/types";
-  import { voiceCueKey } from "@/lib/dialogue-script.ts";
+  import { breadcrumbs, localeSwitcher } from "@/components/shared";
+  import type { DialogueSeriesPageProps } from "@/generated/types";
   import * as dlgUrl from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import {
@@ -34,34 +33,20 @@
       i18n.count(bt.questsCount, s.quest_count ?? quests.length),
       (s.chapter_count ?? 0) > 0 && i18n.count(bt.chaptersCount, s.chapter_count ?? 0),
       i18n.count(bt.conversationsCount, s.conversation_count ?? 0),
-      i18n.count(bt.linesCount, s.line_count ?? 0),
+      i18n.count(i18n.t.search.filters.speakerLines, s.line_count ?? 0),
     ]
       .filter(Boolean)
       .join(" · "),
   );
-
-  const resolveCueCollectionId = (cue: RedactedVoiceCueView): string | null => {
-    const k = voiceCueKey(cue);
-    const hits = quests.filter((q) => q.redacted_voice_cues?.some((c) => voiceCueKey(c) === k));
-    return (
-      hits.find((q) => (q.line_count ?? 0) === 0)?.collection_id ??
-      hits[0]?.collection_id ??
-      quests[0]?.collection_id ??
-      null
-    );
-  };
-
   const idxHref = (extra: Parameters<typeof dlgUrl.buildDialogueIndexUrl>[0]) =>
     dlgUrl.buildDialogueIndexUrl({ channel: p.channel, locale: p.locale, ...extra });
-  const navigate = (locale: Locale, channel: Channel) => {
-    if (locale !== p.locale || channel !== p.channel) {
-      router.get(dlgUrl.buildDialogueSeriesUrl(s.series_id, locale, channel));
-    }
-  };
+  const nav = (locale: Locale, channel: Channel) =>
+    (locale !== p.locale || channel !== p.channel) &&
+    router.get(dlgUrl.buildDialogueSeriesUrl(s.series_id, locale, channel));
 </script>
 
 <svelte:head>
-  <title>{heading} — {i18n.t.dialogue.pageTitle} — {i18n.t.siteName}</title>
+  <title>{heading} — {i18n.t.common.dialogueBrowser} — {i18n.t.siteName}</title>
 </svelte:head>
 
 <AppShell
@@ -70,89 +55,44 @@
   locale={p.locale}
   activeNav="dialogue"
   requiresDialogue
-  onChannelSwitch={(next) => navigate(p.locale, next)}
+  onChannelSwitch={(next) => nav(p.locale, next)}
 >
   <div class="flex flex-col gap-6">
-    <div class="flex flex-col gap-3 border-b border-border pb-4">
-      <BreadcrumbNav
-        items={[
-          { label: i18n.t.dialogue.chapterPage.breadcrumbRoot, href: idxHref({ tab: "chapters" }) },
-          {
-            label: i18n.t.dialogue.seriesPage.breadcrumbSeries,
-            href: idxHref({ tab: "quests", quests_view: "series" }),
-          },
-        ]}
-      />
+    <div class="ui-page-hdr">
+      {@render breadcrumbs([
+        { label: i18n.t.nav.dialogue, href: idxHref({ tab: "chapters" }) },
+        {
+          label: i18n.t.search.filters.matchKinds.series,
+          href: idxHref({ tab: "quests", quests_view: "series" }),
+        },
+      ])}
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="flex min-w-0 flex-col gap-1.5">
-          <div class="flex flex-wrap items-center gap-1.5">
-            <Layers class="size-4 text-primary" aria-hidden="true" />
+          <div class="ui-row-sm">
+            <Layers class="size-4 text-primary" />
             {#each s.quest_families ?? [] as fam (fam)}
-              <Badge variant="secondary" class="font-mono" lang="en">{fam}</Badge>
+              <span class="ui-badge font-mono" data-tone="sec" data-size="md" lang="en">{fam}</span>
             {/each}
-            <code lang="en" class="font-mono text-xs text-muted-foreground">
-              series:{s.series_id}
-            </code>
+            <code lang="en" class="ui-meta">series:{s.series_id}</code>
           </div>
-          <h1
-            lang={s.title?.trim() ? dataLang : undefined}
-            class="text-xl font-semibold tracking-tight"
-          >
-            {heading}
-          </h1>
-          <div class="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <h1 lang={s.title?.trim() ? dataLang : undefined} class="ui-h1">{heading}</h1>
+          <div class="ui-row text-xs text-muted-foreground">
             <span>{stats}</span>
-            {#if (s.redacted_line_count ?? 0) > 0}
-              <StatusBadge tone="warn">
-                <EyeOff class="size-3 shrink-0" aria-hidden="true" />
-                <span>{i18n.count(bt.redactedLinesCount, s.redacted_line_count ?? 0)}</span>
-              </StatusBadge>
-            {/if}
-            {#if (s.redacted_voiced_line_count ?? 0) > 0}
-              <StatusBadge tone="primary">
-                <Volume2 class="size-3 shrink-0" aria-hidden="true" />
-                <span>
-                  {i18n.count(
-                    i18n.t.dialogue.redacted.voicedSummaryBadge,
-                    s.redacted_voiced_line_count ?? 0,
-                  )}
-                </span>
-              </StatusBadge>
-            {/if}
+            {@render redactedBadges(s.redacted_line_count, s.redacted_voiced_line_count)}
           </div>
         </div>
-        <LocaleSwitcher
-          locales={p.supported_locales}
-          value={p.locale}
-          onSelect={(next) => navigate(next, p.channel)}
-        />
+        {@render localeSwitcher(p.locale, (next) => nav(next, p.channel), p.supported_locales)}
       </div>
-
-      {#if (p.series.activities?.length ?? 0) > 0}
-        <div class="flex flex-wrap items-center gap-2 pt-1 text-xs">
-          <span class="font-medium text-muted-foreground">
-            {i18n.t.dialogue.chapterPage.linkedActivities}{i18n.lang === "zh-Hans" ? "：" : ":"}
-          </span>
-          {#each p.series.activities ?? [] as act (act.activity_id)}
-            <AppLink
-              href={dlgUrl.buildDialogueActivityUrl(act.activity_id, p.locale, p.channel)}
-              class="archival-pill gap-1.5 border-border px-2.5 py-0.5 text-xs font-medium text-foreground"
-            >
-              <Calendar class="size-3" aria-hidden="true" />
-              <span lang={act.title ? dataLang : undefined}>
-                {act.title || i18n.fmt(bt.untitledActivity, { id: act.activity_id })}
-              </span>
-            </AppLink>
-          {/each}
-        </div>
-      {/if}
+      {@render activityPills(
+        p.series.activities ?? [],
+        p.locale,
+        p.channel,
+        i18n.t.dialogue.chapterPage.linkedActivities,
+      )}
     </div>
-
     <div class="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <section class="flex flex-col gap-3">
-        <h2 class="text-base font-semibold tracking-tight">
-          {i18n.count(i18n.t.dialogue.seriesPage.questsSection, quests.length)}
-        </h2>
+        <h2 class="ui-h2">{i18n.count(bt.seriesQuestsSection, quests.length)}</h2>
         <DialogueQuestList
           {quests}
           channel={p.channel}
@@ -177,7 +117,8 @@
           buildTextSearchUrl(
             createDefaultSearchState({ channel: p.channel, locale: p.locale, speaker_name }),
           )}
-        {resolveCueCollectionId}
+        {quests}
+        preferZeroLines
         showSecondaryVoiceCues
       />
     </div>

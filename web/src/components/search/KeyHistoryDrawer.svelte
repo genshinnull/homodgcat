@@ -1,12 +1,14 @@
 <script lang="ts" module>
-  import X from "@lucide/svelte/icons/x";
+  import type { Component } from "svelte";
 
-  import StatusBadge from "@/components/shared/StatusBadge.svelte";
-  import { Badge } from "@/components/ui/badge";
+  import * as Ic from "@/components/shared/icons.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale, TextSource } from "@/lib/search-url.ts";
+  import type { ClipboardCopy } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
+  export type IconComp = Component<{ class?: string; "aria-hidden"?: "true" | boolean }>;
+  type Fn = () => void;
   export interface HistoryTarget {
     readonly textKey: string;
     readonly textSource: TextSource;
@@ -14,523 +16,360 @@
     readonly secondaryLocale: Locale | null;
     readonly channel: Channel;
   }
-
-  export { changeBadge, channelBadge, drawerCloseBtn, sourceBadges };
+  export async function fetchJson<R>(url: string, signal: AbortSignal): Promise<R> {
+    const r = await fetch(url, { headers: { Accept: "application/json" }, signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return (await r.json()) as R;
+  }
+  const B_MD = { class: "ui-badge", "data-size": "md" } as const;
+  const B_MONO = { class: "ui-badge font-mono", "data-size": "md" } as const;
+  const GHOST_B = { type: "button", "data-variant": "ghost" } as const;
+  const GHOST_S = { type: "submit", "data-variant": "ghost" } as const;
+  const ibA = (l: string, cls: string, size?: "md") => ({
+    ...GHOST_B,
+    "aria-label": l,
+    title: l,
+    "data-size": size,
+    class: cn("ui-icon-btn", cls),
+  });
+  export {
+    changeBadge,
+    channelBadge,
+    copyLive,
+    drawerCloseBtn,
+    firstSeenBadge,
+    historyBtn,
+    iconBtn,
+    sourceBadges,
+  };
 </script>
 
 <script lang="ts">
-  import Clock from "@lucide/svelte/icons/clock";
-  import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import { onDestroy } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
-  import BilingualDiff from "@/components/search/BilingualDiff.svelte";
-  import BilingualText from "@/components/search/BilingualText.svelte";
-  import DiffView from "@/components/search/DiffView.svelte";
+  import BilingualText, * as BT from "@/components/search/BilingualText.svelte";
+  import DiffView, { computeRubyDiff } from "@/components/search/DiffView.svelte";
+  import * as UI from "@/components/shared";
+  import type * as T from "@/generated/types";
   import {
-    CopyButton,
-    DiffViewToggle,
-    DrawerDialog,
-    EmptyState,
-    ErrorAlert,
-    SecondaryLocaleToggle,
-    type DiffViewMode,
-  } from "@/components/shared";
-  import type {
-    KeyHistoryEntry,
-    KeyHistoryResponse,
-    SecondaryText,
-    VersionOption,
-  } from "@/generated/types";
-  import {
-    buildHistoryTimelineBands,
-    type AlignedHistoryBand,
-    type StaggeredHistoryBand,
+    buildHistoryTimelineBands as buildBands,
+    type AlignedHistoryBand as AlignedBand,
+    type StaggeredHistoryBand as StaggeredBand,
   } from "@/lib/history-timeline.ts";
   import { buildHelperUrl } from "@/lib/search-url.ts";
-  import { buildRubyChanges, type DiffBlock } from "@/lib/text-render.ts";
-  import { AsyncResource, ClipboardCopy } from "@/lib/ui.svelte.ts";
+  import { AsyncResource, ClipboardCopy as Clip } from "@/lib/ui.svelte.ts";
 
-  interface Props {
+  type Entry = T.KeyHistoryEntry;
+  const DEBUT_C =
+    "ui-chip rounded-md border-primary/30 bg-accent/50 font-mono text-xs font-semibold text-accent-foreground";
+  const TIME_C = "inline-flex items-center gap-1 font-mono text-xs";
+  const LOAD_C = "flex items-center gap-2 py-8 text-sm text-muted-foreground";
+  const BAND_EX = "ui-panel-subtle flex flex-col gap-2.5 p-4";
+  const BAND_SP = "ui-panel-subtle hidden p-4 md:flex md:flex-col md:gap-2.5";
+  const STAG_G = "hidden md:grid md:grid-cols-2 md:items-start md:gap-3";
+  const resolveDiff = (e: Entry, prev: Entry | null) => {
+    const raw = e.diff_from_prev ?? [];
+    const ruby =
+      prev !== null && computeRubyDiff(prev.rubies, e.rubies, prev.text, e.text, raw).length > 0;
+    const eq = ruby ? e.text.split("\n").map((text) => ({ kind: "equal" as const, text })) : [];
+    return { hasDiff: raw.some((b) => b.kind !== "equal") || ruby, blocks: raw.length ? raw : eq };
+  };
+
+  let p: {
     target: HistoryTarget | null;
-    versions: readonly VersionOption[];
+    versions: readonly T.VersionOption[];
     shortSha: string;
     stacked?: boolean;
     onClose: () => void;
-  }
-
-  let { target, versions, shortSha, stacked = false, onClose }: Props = $props();
-  const history = new AsyncResource<KeyHistoryResponse>();
-  const clipboard = new ClipboardCopy();
-  onDestroy(() => {
-    history.dispose();
-    clipboard.dispose();
-  });
-
+  } = $props();
+  const history = new AsyncResource<T.KeyHistoryResponse>();
+  const cb = new Clip();
+  onDestroy(() => (history.dispose(), cb.dispose()));
+  const { fmt } = i18n;
+  const cm = $derived(i18n.t.common);
   const d = $derived(i18n.t.search.historyDrawer);
-  const r = $derived(i18n.t.search.results);
-  const targetKey = $derived(
-    target === null
-      ? null
-      : `${target.channel}:${target.textSource}:${target.locale}:${target.textKey}`,
+  const tgt = $derived(p.target);
+  const tKey = $derived(
+    tgt ? `${tgt.channel}:${tgt.textSource}:${tgt.locale}:${tgt.textKey}` : null,
   );
-  const counterpartLocale = $derived<Locale | null>(
-    target === null ? null : target.locale === "CHS" ? "EN" : "CHS",
-  );
-  let showSecondary = $derived(target !== null && target.secondaryLocale !== null);
-  let viewMode = $derived.by<DiffViewMode>(() => (void targetKey, "diff"));
-
-  const reqKey = $derived(targetKey === null ? null : `${targetKey}:${showSecondary ? "2" : "1"}`);
-  const cacheSatisfied = $derived(
-    targetKey !== null &&
-      (history.loadedKey === `${targetKey}:2` ||
-        (!showSecondary && history.loadedKey === `${targetKey}:1`)),
-  );
-  const activeData = $derived(
-    targetKey !== null && history.loadedKey?.startsWith(`${targetKey}:`) ? history.data : null,
-  );
-  const isBilingualReady = $derived(
-    showSecondary && activeData !== null && history.loadedKey === `${targetKey}:2`,
-  );
-  const isError = $derived(!cacheSatisfied && reqKey !== null && history.isError(reqKey));
-  const isLoading = $derived(!cacheSatisfied && reqKey !== null && !isError);
-  const resolvedSecLocale = $derived<Locale>(
-    activeData?.secondary_locale ?? counterpartLocale ?? "EN",
-  );
+  const counterpart = $derived(tgt ? BT.flipLocale(tgt.locale) : null);
+  let showSec = $derived(Boolean(tgt?.secondaryLocale));
+  let viewMode = $derived.by<UI.DiffViewMode>(() => (void tKey, "diff"));
+  const reqKey = $derived(tKey ? `${tKey}:${showSec ? "2" : "1"}` : null);
+  const lk = $derived(history.loadedKey);
+  const cached = $derived(!!tKey && (lk === `${tKey}:2` || (!showSec && lk === `${tKey}:1`)));
+  const data = $derived(tKey && lk?.startsWith(`${tKey}:`) ? history.data : null);
+  const secEntries = $derived(data?.secondary_entries ?? []);
+  const biReady = $derived(!!(showSec && data && lk === `${tKey}:2`));
+  const isError = $derived(!cached && reqKey !== null && history.isError(reqKey));
+  const isLoading = $derived(!cached && reqKey !== null && !isError);
+  const priLoc = $derived<Locale>(data?.locale ?? tgt?.locale ?? "CHS");
+  const secLoc = $derived<Locale>(data?.secondary_locale ?? counterpart ?? "EN");
   const bands = $derived(
-    isBilingualReady && activeData !== null
-      ? buildHistoryTimelineBands(
-          activeData.entries,
-          activeData.secondary_entries ?? [],
-          versions,
-          activeData.channel,
-        )
-      : [],
+    biReady && data ? buildBands(data.entries, secEntries, p.versions, data.channel) : [],
   );
-
-  function resolveDiff(
-    entry: KeyHistoryEntry,
-    prev: KeyHistoryEntry | null,
-  ): { readonly hasDiff: boolean; readonly blocks: readonly DiffBlock[] } {
-    const raw = entry.diff_from_prev ?? [];
-    const baseChanged = raw.some((b) => b.kind !== "equal");
-    const hasRuby =
-      prev !== null &&
-      buildRubyChanges(prev.rubies, entry.rubies, {
-        oldText: prev.text,
-        newText: entry.text,
-        baseTextChanged: baseChanged,
-      }).length > 0;
-    const blocks =
-      raw.length > 0
-        ? raw
-        : hasRuby
-          ? entry.text.split("\n").map((text) => ({ kind: "equal" as const, text }))
-          : [];
-    return { hasDiff: baseChanged || hasRuby, blocks };
-  }
-
-  const toSecondaryText = (e: KeyHistoryEntry): SecondaryText => ({
-    doc_id: e.doc_id,
-    text: e.text,
-    rubies: e.rubies,
-    version_spans: e.version_spans,
-    pair_first_seen: e.pair_first_seen,
-  });
-
-  const hasAnyDiff = $derived.by(() => {
-    if (activeData === null) return false;
-    const lists = isBilingualReady
-      ? [activeData.entries, activeData.secondary_entries ?? []]
-      : [activeData.entries];
-    return lists.some((list) => list.some((e, i) => resolveDiff(e, list[i + 1] ?? null).hasDiff));
-  });
-
+  const hasAnyDiff = $derived(
+    !!data &&
+      (biReady ? [data.entries, secEntries] : [data.entries]).some((ls) =>
+        ls.some((e, i) => resolveDiff(e, ls[i + 1] ?? null).hasDiff),
+      ),
+  );
+  const loadErr = $derived(fmt(cm.loadError, { target: d.title }));
   const attachHistory = history.attach(() => {
-    if (target === null || reqKey === null || cacheSatisfied) return null;
-    const url = buildHelperUrl(
-      "/_internal/text/key-history",
-      {
-        text_key: target.textKey,
-        text_source: target.textSource,
-        locale: target.locale,
-        channel: target.channel,
-        secondary: showSecondary ? "1" : undefined,
-      },
-      shortSha,
-    );
-    return {
-      key: reqKey,
-      fetch: async (signal) => {
-        const res = await fetch(url, { headers: { Accept: "application/json" }, signal });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return (await res.json()) as KeyHistoryResponse;
-      },
-    };
+    if (!tgt || !reqKey || cached) return null;
+    const { textKey: text_key, textSource: text_source, locale, channel } = tgt;
+    const q = { text_key, text_source, locale, channel, secondary: showSec ? "1" : undefined };
+    const url = buildHelperUrl("/_internal/text/key-history", q, p.shortSha);
+    return { key: reqKey, fetch: (sig) => fetchJson<T.KeyHistoryResponse>(url, sig) };
   });
-
-  const resetScroll: Attachment<HTMLDivElement> = (el) => {
-    if (targetKey !== null) {
-      el.scrollTop = 0;
-      clipboard.reset();
-    }
-  };
-
-  function handleClose(): void {
+  const resetScroll: Attachment<HTMLDivElement> = (el) =>
+    void (tKey && ((el.scrollTop = 0), cb.reset()));
+  const handleClose = () => {
     history.errorKey = null;
     history.abort();
-    clipboard.reset();
-    if (target !== null) onClose();
-  }
+    cb.reset();
+    if (tgt) p.onClose();
+  };
+  const togSec = () => ((history.errorKey = null), (showSec = !showSec));
+  const setMode = (v: UI.DiffViewMode) => (viewMode = v);
+  const prevAt = (i: number) => data?.entries[i + 1] ?? null;
+  const emptyO = (loc: Locale, compact: boolean) => ({
+    compact: true,
+    message: fmt(d.notPresentInLocale, { locale: loc }),
+    class: cn("min-w-0 border-border-subtle italic", compact && "px-3.5 py-2.5"),
+  });
+  const hdrCls = (isSec: boolean) =>
+    cn("min-w-0", isSec ? "border-l border-border-subtle pl-4" : "pr-4 pl-2");
+  const alignedMeta = (b: AlignedBand) => {
+    const { primary: pr, secondary: sc, primaryPrev: pp, secondaryPrev: sp } = b;
+    const exact =
+      b.exactSpanMatch && (pr.value_first_seen ?? null) === (sc.value_first_seen ?? null);
+    const [pD, sD] = [resolveDiff(pr, pp), resolveDiff(sc, sp)];
+    const sides = [
+      [pr, pp, priLoc, "primary", false],
+      [sc, sp, secLoc, "secondary", true],
+    ] as const;
+    const a = { primaryLocale: priLoc, primaryText: pr.text, primaryRubies: pr.rubies };
+    const s2 = { secondaryLocale: secLoc, secondary: BT.makeSecondary(sc.text, sc) };
+    const c = { showLocaleHeaders: exact, copy: [cb, b.id] as const };
+    const diffOn = viewMode === "diff" && (pD.hasDiff || sD.hasDiff);
+    const d1 = { primaryOldRubies: pp?.rubies, primaryOldText: pp?.text, primaryDiff: pD.blocks };
+    const [secondaryOldRubies, secondaryOldText] = [sp?.rubies, sp?.text];
+    const d2 = { secondaryDiffOverride: sD.blocks, secondaryOldRubies, secondaryOldText };
+    const bi = diffOn
+      ? { ...a, ...s2, ...c, ...d1, ...d2 }
+      : { ...a, ...s2, ...c, collapsible: false };
+    return { exact, sides, bi };
+  };
+  const stagCols = (b: StaggeredBand) =>
+    [
+      [b.primaryItems, b.secondaryItems.length, priLoc, "p"],
+      [b.secondaryItems, b.primaryItems.length, secLoc, "s"],
+    ] as const;
+  const colCls = (n: number, other: number) =>
+    n === 1 && other > 1 ? "min-w-0 md:sticky md:top-0" : "flex min-w-0 flex-col gap-2.5";
+  const dlgA = { onClose: handleClose, ariaLabelledBy: "key-history-drawer-title" };
+  const dlgC = $derived(showSec ? "max-w-5xl xl:max-w-6xl" : "max-w-2xl");
 </script>
 
-{#snippet channelBadge(channel: Channel)}
-  {#if channel === "BETA"}
-    <StatusBadge
-      tone="beta"
-      mono={i18n.lang === "en"}
-      lang={i18n.lang === "en" ? "en" : undefined}
-      class="py-0.5 text-xs"
+{#snippet channelBadge(ch: Channel)}
+  <span
+    {...B_MD}
+    class={cn("ui-badge", i18n.lang === "en" && "font-mono")}
+    data-tone={ch === "BETA" ? "beta" : "solid"}
+    lang={i18n.lang === "en" ? "en" : undefined}
+  >
+    {i18n.t.channels[ch]}
+  </span>
+{/snippet}
+{#snippet changeBadge(k: string | null | undefined, cls?: string)}
+  {#if k === "added" || k === "modified"}
+    <span
+      class={cn("ui-badge", cls)}
+      data-tone={k === "added" ? "add" : "mod"}
+      data-size={cls ? undefined : "md"}
     >
-      {i18n.t.channels.BETA}
-    </StatusBadge>
-  {:else}
-    <Badge
-      variant="default"
-      class={i18n.lang === "en" ? "font-mono" : undefined}
-      lang={i18n.lang === "en" ? "en" : undefined}
-    >
-      {i18n.t.channels.REL}
-    </Badge>
+      {i18n.t.common[k]}
+    </span>
   {/if}
 {/snippet}
-
-{#snippet changeBadge(kind: string | undefined, className = "py-0.5 text-xs")}
-  {#if kind === "added" || kind === "modified"}
-    <StatusBadge tone={kind === "added" ? "add" : "mod"} class={className}>
-      {kind === "added" ? i18n.t.search.results.changeAdded : i18n.t.search.results.changeModified}
-    </StatusBadge>
-  {/if}
+{#snippet sourceBadges(src: TextSource, loc: Locale, ch: Channel)}
+  <span {...B_MONO} data-tone="sec" lang="en">{src}</span>
+  <span {...B_MONO} data-tone="outline" lang="en">{loc}</span>
+  {@render channelBadge(ch)}
 {/snippet}
-
-{#snippet sourceBadges(textSource: TextSource, locale: Locale, channel: Channel)}
-  <Badge variant="secondary" class="font-mono" lang="en">{textSource}</Badge>
-  <Badge variant="outline" class="font-mono" lang="en">{locale}</Badge>
-  {@render channelBadge(channel)}
+{#snippet firstSeenBadge(version: string)}
+  <span {...B_MONO} data-tone="outline" title={i18n.t.search.results.firstSeenTooltip}>
+    {i18n.fmt(i18n.t.common.textDebut, { version })}
+  </span>
 {/snippet}
-
-{#snippet drawerCloseBtn(label: string, cls = "size-8")}
+{#snippet copyLive(c: ClipboardCopy)}
+  <span class="sr-only" role="status" aria-live="polite">
+    {c.copiedId !== null ? i18n.t.common.copied : ""}
+  </span>
+{/snippet}
+{#snippet historyBtn(onclick: Fn)}
+  <button type="button" data-size="xs" {onclick} class="ui-btn">
+    <Ic.Clock class="size-3" />{i18n.t.search.results.historyButton}
+  </button>
+{/snippet}
+{#snippet iconBtn(I: IconComp, lbl: string, onclick: Fn, cls = "", disabled = false, size?: "md")}
+  <button {...ibA(lbl, cls, size)} {disabled} {onclick}><I class="size-3.5" /></button>
+{/snippet}
+{#snippet drawerCloseBtn(lbl: string, cls = "size-8")}
   <form method="dialog" class="shrink-0">
-    <button
-      type="submit"
-      data-variant="ghost"
-      aria-label={label}
-      title={label}
-      class={cn("ui-icon-btn", cls)}
-    >
-      <X class="size-4" aria-hidden="true" />
+    <button {...GHOST_S} aria-label={lbl} title={lbl} class={cn("ui-icon-btn", cls)}>
+      <Ic.X class="size-4" />
     </button>
   </form>
 {/snippet}
-
-{#snippet copyBtn(copyId: string, locale: Locale, textToCopy: string)}
-  <CopyButton
-    copied={clipboard.isCopied(copyId)}
-    onclick={() => void clipboard.copy(copyId, textToCopy)}
-    label={i18n.fmt(r.copyLocaleText, { locale })}
-    copiedLabel={r.copiedText}
-    variant="ghost"
-    class="rounded-sm"
-  />
-{/snippet}
-
-{#snippet versionMeta(entry: KeyHistoryEntry, localeBadge: Locale | null)}
-  {const diffFirstSeen = $derived(
-    Boolean(entry.value_first_seen && entry.value_first_seen !== entry.pair_first_seen),
+{#snippet notPresent(loc: Locale, compact = false)}{@render UI.emptyState(
+    emptyO(loc, compact),
+  )}{/snippet}
+{#snippet entryHdr(e: Entry, loc: Locale | null, cid?: string, cls?: string, showLoc = true)}
+  {const diff = $derived(!!(e.value_first_seen && e.value_first_seen !== e.pair_first_seen))}
+  {const tc = $derived(
+    cn(TIME_C, diff ? "text-muted-foreground" : "font-semibold text-foreground"),
   )}
-  <div class="flex flex-wrap items-center gap-2">
-    {#if localeBadge !== null}<span lang="en" class="ui-meta font-medium">{localeBadge}</span>{/if}
-    {#if diffFirstSeen}
-      <span
-        class="ui-chip rounded-md border-primary/30 bg-accent/50 font-mono text-xs font-semibold text-accent-foreground"
-      >
-        {i18n.fmt(d.textFirstSeen, { version: entry.value_first_seen ?? "" })}
+  <div class={cn("ui-between", cls)}>
+    <div class="ui-row">
+      {#if loc && showLoc}<span lang="en" class="ui-meta font-medium">{loc}</span>{/if}
+      {#if diff}<span class={DEBUT_C}>
+          {fmt(cm.textDebut, { version: e.value_first_seen ?? "" })}
+        </span>{/if}
+      <span class={tc}>
+        <Ic.Clock class={cn("size-3", !diff && "text-muted-foreground")} />
+        {diff ? fmt(d.keyFirstSeen, { version: e.pair_first_seen }) : e.pair_first_seen}
       </span>
-    {/if}
-    <span
-      class={cn(
-        "inline-flex items-center gap-1 font-mono text-xs",
-        diffFirstSeen ? "text-muted-foreground" : "font-semibold text-foreground",
-      )}
-    >
-      <Clock class={cn("size-3", !diffFirstSeen && "text-muted-foreground")} aria-hidden="true" />
-      <span>
-        {diffFirstSeen
-          ? i18n.fmt(d.keyFirstSeen, { version: entry.pair_first_seen })
-          : entry.pair_first_seen}
-      </span>
-    </span>
-    {#if entry.version_spans.trim() && entry.version_spans !== entry.pair_first_seen}
-      <span class="ui-meta">{i18n.fmt(d.spansLabel, { spans: entry.version_spans })}</span>
-    {/if}
+      {#if e.version_spans.trim() && e.version_spans !== e.pair_first_seen}
+        <span class="ui-meta">{fmt(d.spansLabel, { spans: e.version_spans })}</span>
+      {/if}
+    </div>
+    <div class="ui-row-sm">
+      {#if e.in_latest_rel}<span {...B_MD} data-tone="sec">{d.latestRel}</span>{/if}
+      {#if e.in_latest_beta}<span {...B_MD} data-tone="beta">{d.latestBeta}</span>{/if}
+      {#if cid && loc}{@render UI.copyBtn(BT.localeCopy(cb, cid, loc, e.text))}{/if}
+    </div>
   </div>
 {/snippet}
-
-{#snippet latestBadges(entry: KeyHistoryEntry)}
-  {#if entry.in_latest_rel}<Badge variant="secondary">{d.latestRel}</Badge>{/if}
-  {#if entry.in_latest_beta}<StatusBadge tone="beta" class="py-0.5 text-xs">
-      {d.latestBeta}
-    </StatusBadge>{/if}
-{/snippet}
-
-{#snippet notPresentNotice(locale: Locale, compact = false)}
-  <EmptyState
-    compact
-    message={i18n.fmt(d.notPresentInLocale, { locale })}
-    class={cn("min-w-0 border-border-subtle italic", compact && "px-3.5 py-2.5")}
-  />
-{/snippet}
-
-{#snippet timelineEntry(
-  entry: KeyHistoryEntry,
-  prev: KeyHistoryEntry | null,
-  locale: Locale,
-  copyId: string,
-  showLocale: boolean,
-)}
-  {const diffInfo = $derived(resolveDiff(entry, prev))}
-  {const lang = $derived(locale === "CHS" ? "zh-Hans" : "en")}
+{#snippet card(e: Entry, prev: Entry | null, loc: Locale, cid: string, showLoc = true)}
+  {const { hasDiff, blocks } = $derived(resolveDiff(e, prev))}
+  {const { text, rubies } = $derived(e)}
+  {const lang = $derived(BT.localeLang(loc))}
   <article class="ui-panel-subtle flex flex-col gap-2.5 p-3.5">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      {@render versionMeta(entry, showLocale ? locale : null)}
-      <div class="flex flex-wrap items-center gap-1.5">
-        {@render latestBadges(entry)}
-        {@render copyBtn(copyId, locale, entry.text)}
-      </div>
-    </div>
-    {#if viewMode === "diff" && diffInfo.hasDiff}
-      <DiffView
-        blocks={diffInfo.blocks}
-        text={entry.text}
-        rubies={entry.rubies}
-        oldRubies={prev?.rubies}
-        oldText={prev?.text}
-        {lang}
-      />
+    {@render entryHdr(e, loc, cid, undefined, showLoc)}
+    {#if viewMode === "diff" && hasDiff}
+      <DiffView {blocks} {text} {rubies} oldRubies={prev?.rubies} oldText={prev?.text} {lang} />
     {:else}
       <div {lang} class="text-sm leading-relaxed text-foreground">
-        <AnnotatedText text={entry.text} rubies={entry.rubies} />
+        <AnnotatedText {text} {rubies} />
       </div>
     {/if}
   </article>
 {/snippet}
-
-{#snippet alignedBand(band: AlignedHistoryBand, priLoc: Locale, secLoc: Locale)}
-  {const exact = $derived(
-    band.exactSpanMatch &&
-      (band.primary.value_first_seen ?? null) === (band.secondary.value_first_seen ?? null),
-  )}
-  {const pDiff = $derived(resolveDiff(band.primary, band.primaryPrev))}
-  {const sDiff = $derived(resolveDiff(band.secondary, band.secondaryPrev))}
-  {const sides = $derived([
-    [band.primary, band.primaryPrev, priLoc, "primary", false],
-    [band.secondary, band.secondaryPrev, secLoc, "secondary", true],
-  ] as const)}
-  {const sharedProps = $derived({
-    primaryLocale: priLoc,
-    primaryText: band.primary.text,
-    primaryRubies: band.primary.rubies,
-    secondaryLocale: secLoc,
-    secondary: toSecondaryText(band.secondary),
-    showLocaleHeaders: exact,
-    copiedSlot: (clipboard.isCopied(`${band.id}:primary`)
-      ? "primary"
-      : clipboard.isCopied(`${band.id}:secondary`)
-        ? "secondary"
-        : null) as "primary" | "secondary" | null,
-    onCopyText: (slot: "primary" | "secondary", text: string) =>
-      void clipboard.copy(`${band.id}:${slot}`, text),
-  })}
-  <article
-    class={cn(
-      "ui-panel-subtle p-4",
-      exact ? "flex flex-col gap-2.5" : "hidden md:flex md:flex-col md:gap-2.5",
-    )}
-  >
-    {#if exact}
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        {@render versionMeta(band.primary, null)}
-        <div class="flex flex-wrap items-center gap-1.5">{@render latestBadges(band.primary)}</div>
-      </div>
+{#snippet alignedBand(b: AlignedBand)}
+  {const m = $derived(alignedMeta(b))}
+  <article class={m.exact ? BAND_EX : BAND_SP}>
+    {#if m.exact}
+      {@render entryHdr(b.primary, null)}
     {:else}
       <div class="grid grid-cols-2 border-b border-border-subtle pb-2.5">
-        {#each sides as [entry, , loc, slot, isSec] (slot)}
-          <div
-            class={cn(
-              "flex min-w-0 flex-wrap items-center justify-between gap-2",
-              isSec ? "border-l border-border-subtle pl-4" : "pr-4 pl-2",
-            )}
-          >
-            {@render versionMeta(entry, loc)}
-            <div class="flex flex-wrap items-center gap-1.5">
-              {@render latestBadges(entry)}{@render copyBtn(`${band.id}:${slot}`, loc, entry.text)}
-            </div>
-          </div>
+        {#each m.sides as [e, , loc, slot, isSec] (slot)}
+          {@render entryHdr(e, loc, `${b.id}:${slot}`, hdrCls(isSec))}
         {/each}
       </div>
     {/if}
-    {#if viewMode === "diff" && (pDiff.hasDiff || sDiff.hasDiff)}
-      <BilingualDiff
-        {...sharedProps}
-        primaryOldRubies={band.primaryPrev?.rubies}
-        primaryOldText={band.primaryPrev?.text}
-        primaryDiff={pDiff.blocks}
-        secondaryDiffOverride={sDiff.blocks}
-        secondaryOldRubies={band.secondaryPrev?.rubies}
-        secondaryOldText={band.secondaryPrev?.text}
-      />
-    {:else}
-      <BilingualText {...sharedProps} collapsible={false} />
-    {/if}
+    <BilingualText {...m.bi} />
   </article>
-  {#if !exact}
+  {#if !m.exact}
     <div class="flex flex-col gap-2.5 md:hidden">
-      {#each sides as [entry, prev, loc, slot] (slot)}{@render timelineEntry(
-          entry,
-          prev,
-          loc,
-          `${band.id}:m:${slot}`,
-          true,
-        )}{/each}
+      {#each m.sides as [e, prev, loc, slot] (slot)}
+        {@render card(e, prev, loc, `${b.id}:m:${slot}`)}
+      {/each}
     </div>
   {/if}
 {/snippet}
-
-{#snippet staggeredBand(band: StaggeredHistoryBand, priLoc: Locale, secLoc: Locale)}
-  <div class="hidden md:grid md:grid-cols-2 md:items-start md:gap-3">
-    {#each [[band.primaryItems, band.secondaryItems.length, priLoc, "p"], [band.secondaryItems, band.primaryItems.length, secLoc, "s"]] as const as [items, otherCount, loc, tag] (tag)}
-      {#if items.length === 0}
-        {@render notPresentNotice(loc)}
+{#snippet staggeredBand(b: StaggeredBand)}
+  <div class={STAG_G}>
+    {#each stagCols(b) as [items, other, loc, tag] (tag)}
+      {#if !items.length}
+        {@render notPresent(loc)}
       {:else}
-        <div
-          class={items.length === 1 && otherCount > 1
-            ? "min-w-0 md:sticky md:top-0"
-            : "flex min-w-0 flex-col gap-2.5"}
-        >
-          {#each items as item (`${tag}-${item.sourceIndex}-${item.entry.doc_id}`)}
-            {@render timelineEntry(
-              item.entry,
-              item.prevEntry,
-              loc,
-              `${band.id}:${tag}:${item.sourceIndex}`,
-              true,
-            )}
+        <div class={colCls(items.length, other)}>
+          {#each items as it (`${tag}-${it.sourceIndex}-${it.entry.doc_id}`)}
+            {@render card(it.entry, it.prevEntry, loc, `${b.id}:${tag}:${it.sourceIndex}`)}
           {/each}
         </div>
       {/if}
     {/each}
   </div>
   <div class="flex flex-col gap-2.5 md:hidden">
-    {#each band.chronological as item (`m-${item.side}-${item.sourceIndex}-${item.entry.doc_id}`)}
-      {@render timelineEntry(
-        item.entry,
-        item.prevEntry,
-        item.side === "primary" ? priLoc : secLoc,
-        `${band.id}:m:${item.side}:${item.sourceIndex}`,
-        true,
-      )}
+    {#each b.chronological as it (`m-${it.side}-${it.sourceIndex}-${it.entry.doc_id}`)}
+      {const loc = $derived(it.side === "primary" ? priLoc : secLoc)}
+      {@render card(it.entry, it.prevEntry, loc, `${b.id}:m:${it.side}:${it.sourceIndex}`)}
     {/each}
-    {#if band.primaryItems.length === 0 || band.secondaryItems.length === 0}
-      {@render notPresentNotice(band.primaryItems.length === 0 ? priLoc : secLoc, true)}
+    {#if !b.primaryItems.length || !b.secondaryItems.length}
+      {@render notPresent(!b.primaryItems.length ? priLoc : secLoc, true)}
     {/if}
   </div>
 {/snippet}
 
-<DrawerDialog
-  open={target !== null}
-  onClose={handleClose}
-  ariaLabelledBy="key-history-drawer-title"
-  {stacked}
-  class={showSecondary ? "max-w-5xl xl:max-w-6xl" : "max-w-2xl"}
->
-  <span class="sr-only" role="status" aria-live="polite">
-    {clipboard.copiedId !== null ? r.copiedText : ""}
-  </span>
-
+<UI.DrawerDialog open={tgt !== null} {...dlgA} stacked={!!p.stacked} class={dlgC}>
+  {@render copyLive(cb)}
   <div class="ui-drawer-hdr">
     <div class="flex min-w-0 flex-col gap-1.5">
-      <h2 id="key-history-drawer-title" class="text-base font-semibold tracking-tight">
-        {d.title}
-      </h2>
-      {#if target !== null}
-        <div class="flex flex-wrap items-center gap-1.5">
-          {@render sourceBadges(target.textSource, target.locale, target.channel)}
-          <code lang="en" title={target.textKey} class="ui-meta truncate">{target.textKey}</code>
+      <h2 id="key-history-drawer-title" class="ui-h2">{d.title}</h2>
+      {#if tgt}
+        <div class="ui-row-sm">
+          {@render sourceBadges(tgt.textSource, tgt.locale, tgt.channel)}
+          <code lang="en" title={tgt.textKey} class="ui-meta truncate">{tgt.textKey}</code>
         </div>
       {/if}
     </div>
-    <div class="flex shrink-0 flex-wrap items-center gap-2">
-      {#if counterpartLocale !== null}
-        <SecondaryLocaleToggle
-          {counterpartLocale}
-          active={showSecondary}
-          size="sm"
-          loading={showSecondary && isLoading && activeData !== null}
-          onclick={() => {
-            history.errorKey = null;
-            showSecondary = !showSecondary;
-          }}
-        />
+    <div class="ui-row shrink-0">
+      {#if counterpart}
+        {const secO = $derived({
+          size: "sm" as const,
+          loading: showSec && isLoading && data !== null,
+        })}
+        {@render UI.secondaryToggle(counterpart, showSec, togSec, secO)}
       {/if}
-      {#if hasAnyDiff}<DiffViewToggle
-          value={viewMode}
-          latestLabel={d.snapshotText}
-          onchange={(next) => (viewMode = next)}
-        />{/if}
-      {@render drawerCloseBtn(d.close)}
+      {#if hasAnyDiff}{@render UI.diffToggle(viewMode, setMode, {
+          latestLabel: d.snapshotText,
+        })}{/if}
+      {@render drawerCloseBtn(cm.close)}
     </div>
   </div>
-
   <div {@attach attachHistory} {@attach resetScroll} class="ui-drawer-body">
-    {#if isLoading && activeData === null}
-      <div class="flex items-center gap-2 py-8 text-sm text-muted-foreground">
-        <LoaderCircle class="size-4 animate-spin" aria-hidden="true" /><span>{d.loading}</span>
-      </div>
-    {:else if isError && activeData === null}
-      <ErrorAlert message={d.error} onRetry={history.retry} />
-    {:else if activeData !== null}
-      {#if isError}<ErrorAlert
-          compact
-          message={d.error}
-          onRetry={history.retry}
-          class="mb-3"
-        />{/if}
-      {#if isBilingualReady ? bands.length === 0 : activeData.entries.length === 0}
+    {#if isLoading && !data}
+      <div class={LOAD_C}><Ic.LoaderCircle class="size-4 animate-spin" />{cm.loading}</div>
+    {:else if isError && !data}
+      {@render UI.errorAlert(loadErr, { onRetry: history.retry })}
+    {:else if data}
+      {#if isError}{@render UI.errorAlert(loadErr, {
+          compact: true,
+          onRetry: history.retry,
+          class: "mb-3",
+        })}{/if}
+      {#if biReady ? !bands.length : !data.entries.length}
         <p class="py-8 text-sm text-muted-foreground">{d.empty}</p>
-      {:else if isBilingualReady}
-        <div class="flex flex-col gap-3">
-          {#each bands as band (band.id)}
-            {#if band.kind === "aligned"}
-              {@render alignedBand(band, activeData.locale, resolvedSecLocale)}
-            {:else}
-              {@render staggeredBand(band, activeData.locale, resolvedSecLocale)}
-            {/if}
-          {/each}
-        </div>
       {:else}
         <div class="flex flex-col gap-3">
-          {#each activeData.entries as entry, idx (`${entry.doc_id}-${idx}`)}
-            {@render timelineEntry(
-              entry,
-              activeData.entries[idx + 1] ?? null,
-              activeData.locale,
-              `single:${idx}:${entry.doc_id}`,
-              false,
-            )}
-          {/each}
+          {#if biReady}
+            {#each bands as band (band.id)}
+              {#if band.kind === "aligned"}{@render alignedBand(band)}{:else}{@render staggeredBand(
+                  band,
+                )}{/if}
+            {/each}
+          {:else}
+            {#each data.entries as e, i (`${e.doc_id}-${i}`)}
+              {@render card(e, prevAt(i), priLoc, `single:${i}:${e.doc_id}`, false)}
+            {/each}
+          {/if}
         </div>
       {/if}
     {/if}
   </div>
-</DrawerDialog>
+</UI.DrawerDialog>

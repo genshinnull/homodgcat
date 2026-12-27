@@ -1,468 +1,442 @@
 <script lang="ts">
-  import EyeOff from "@lucide/svelte/icons/eye-off";
   import ListTree from "@lucide/svelte/icons/list-tree";
-  import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
-  import Users from "@lucide/svelte/icons/users";
-  import Volume2 from "@lucide/svelte/icons/volume-2";
-  import X from "@lucide/svelte/icons/x";
+  import { onDestroy } from "svelte";
+  import type { Attachment } from "svelte/attachments";
 
-  import { localeToHtmlLang, matchesVoiceCueQuery } from "@/components/dialogue/dialogue-ui.ts";
-  import SpeakerVariants from "@/components/dialogue/SpeakerVariants.svelte";
-  import VoicedCount from "@/components/dialogue/VoicedCount.svelte";
-  import {
-    ResponsiveSidePanel,
-    SearchInput,
-    SegmentedToggle,
-    StatusBadge,
-    type SegmentedOption,
-  } from "@/components/shared";
-  import type {
-    CollectionSpeakerBreakdown,
-    RedactedVoiceCueView,
-    SpeakerLineCount,
-  } from "@/generated/types";
-  import {
-    formatVoiceCueLabel,
-    matchesSpeakerQuery,
-    voiceCueKey,
-    type SubquestOutlineItem,
-    type UnattachedOutlineSummary,
-  } from "@/lib/dialogue-script.ts";
+  import * as dui from "@/components/dialogue/dialogue-ui.svelte";
+  import * as sh from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
+  import type * as T from "@/generated/types";
+  import * as ds from "@/lib/dialogue-script.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
-  import type { Locale } from "@/lib/search-url.ts";
+  import * as su from "@/lib/search-url.ts";
+  import { AsyncResource } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
-  interface Props {
-    locale: Locale;
-    speakers: readonly CollectionSpeakerBreakdown[];
-    voiceCues?: readonly RedactedVoiceCueView[];
-    outline: readonly SubquestOutlineItem[];
-    unattachedSummary?: UnattachedOutlineSummary | null;
-    sparklines: ReadonlyMap<string, readonly number[]>;
-    speakerColors: ReadonlyMap<string, string>;
-    selectedSpeakers: readonly string[];
-    voiceCueSparklines?: ReadonlyMap<string, readonly number[]>;
-    voiceCueColors?: ReadonlyMap<string, string>;
-    selectedVoiceCues?: readonly string[];
+  type OutR = { lineCount: number; subtitleCount: number; redactedLineCount: number };
+  type Sp = T.CollectionSpeakerBreakdown;
+  const ASIDE_C =
+    "sticky top-[calc(var(--sticky-header-offset)+0.75rem)] hidden max-h-[calc(100dvh-var(--sticky-header-offset)-1.5rem)] w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs xl:flex";
+  const CAST_BTN = "ui-row-btn flex-col items-stretch gap-1 py-2 hover:border-border-subtle";
+  const POOL_ROW =
+    "ui-row-btn group flex-col items-stretch gap-0.5 py-2 hover:border-border-subtle focus-visible:-outline-offset-2";
+  const DOT_A = {
+    class: "size-2 shrink-0 rounded-full bg-[var(--dot-color)] opacity-[var(--dot-op)]",
+    "aria-hidden": "true",
+  } as const;
+  const SPARK_C =
+    "mt-0.5 flex h-2.5 w-full items-end gap-px overflow-hidden rounded-xs bg-surface-subtle/90 px-0.5 pt-0.5";
+  const BAR_C =
+    "h-[var(--bar-h)] flex-1 rounded-t-[1px] bg-[var(--bar-bg)] opacity-[var(--bar-op)]";
+  const V_CLS = "gap-0.5 text-[10px] text-muted-foreground/80";
+  const RED_C =
+    "inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-warning-foreground tabular-nums";
+  const SEL_BAR =
+    "flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/35 px-2.5 py-1.5 text-xs";
+  const CLR_BTN =
+    "shrink-0 text-[11px] font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-offset-2";
+  const POOL_N = "min-w-0 truncate text-xs font-medium text-foreground group-hover:text-primary";
+  const ARR_C = "size-3 opacity-60 group-hover:text-primary group-hover:opacity-100";
+  let p: {
+    locale: su.Locale;
     desktopOpen: boolean;
     mobileOpen: boolean;
     onCloseDesktop: () => void;
     onCloseMobile: () => void;
-    onToggleSpeaker: (name: string, fromDrawer: boolean) => void;
-    onClearSpeakers: () => void;
-    onHoverSpeaker: (name: string | null) => void;
-    onToggleVoiceCue?: (cueKey: string, fromDrawer: boolean) => void;
-    onClearVoiceCues?: () => void;
-    onHoverVoiceCue?: (cueKey: string | null) => void;
-    onJumpToSubquest: (subquestId: number) => void;
+    pool?: {
+      channel: su.Channel;
+      collectionId: string;
+      shortSha: string;
+      totalSpeakerCount: number;
+    };
+    isCue?: boolean;
+    speakers?: readonly Sp[];
+    voiceCues?: readonly T.RedactedVoiceCueView[];
+    outline?: readonly ds.SubquestOutlineItem[];
+    unattachedSummary?: ds.UnattachedOutlineSummary | null;
+    sparklines?: ReadonlyMap<string, readonly number[]>;
+    colors?: ReadonlyMap<string, string>;
+    selected?: readonly string[];
+    onToggle?: (key: string, fromDrawer: boolean) => void;
+    onClear?: () => void;
+    onHover?: (key: string | null) => void;
+    onJumpToSubquest?: (subquestId: number) => void;
     onJumpToUnattached?: () => void;
-  }
-
-  interface CastRow {
-    readonly key: string;
-    readonly label: string;
-    readonly mono?: boolean;
-    readonly title?: string;
-    readonly isMeta?: boolean;
-    readonly selected: boolean;
-    readonly color: string | null;
-    readonly count: number;
-    readonly voiced?: number;
-    readonly bins: readonly number[];
-    readonly overrides?: readonly SpeakerLineCount[];
-    readonly titles?: readonly SpeakerLineCount[];
-  }
-
-  let p: Props = $props();
-  let activeTab = $state<"cast" | "outline">("cast");
-  let filterQuery = $derived.by(() => (void p.locale, ""));
-
+  } = $props();
   const rt = $derived(i18n.t.dialogue.reader);
+  const cm = $derived(i18n.t.common);
+  const poolKey = $derived(p.pool ? `${p.pool.channel}:${p.pool.collectionId}:${p.locale}` : "");
+  let activeTab = $state<"cast" | "outline">("cast");
+  let query = $derived.by(() => (void (p.pool ? poolKey : p.locale), ""));
+  let showAll = $derived.by(() => (void poolKey, void query, false));
+  let isWide = $state(false);
+  const poolRes = new AsyncResource<readonly Sp[]>();
+  onDestroy(poolRes.dispose);
+
+  const isCue = $derived(Boolean(!p.pool && p.isCue));
+  const speakers = $derived(p.speakers ?? []);
   const cues = $derived(p.voiceCues ?? []);
-  const selectedCues = $derived(p.selectedVoiceCues ?? []);
-  const primaryLang = $derived(localeToHtmlLang(p.locale));
-  const isCueMode = $derived(cues.length > 0 && p.onToggleVoiceCue !== undefined);
-  const selectedSet = $derived(new Set(isCueMode ? selectedCues : p.selectedSpeakers));
-  const hasOutline = $derived(p.outline.length > 0 || p.unattachedSummary != null);
-  const hasCast = $derived(isCueMode ? cues.length > 0 : p.speakers.length > 0);
-  const effectiveTab = $derived<"cast" | "outline">(
-    !hasCast && hasOutline
-      ? "outline"
-      : activeTab === "outline" && !hasOutline
-        ? "cast"
-        : activeTab,
+  const outline = $derived(p.outline ?? []);
+  const selList = $derived(p.selected ?? []);
+  const selSet = $derived(new Set(selList));
+  const lang = $derived(dui.localeToHtmlLang(p.locale));
+  const hasOutline = $derived(!p.pool && (outline.length > 0 || p.unattachedSummary != null));
+  const hasCast = $derived((isCue ? cues : speakers).length > 0);
+  const tab = $derived<"cast" | "outline">(
+    p.pool ? "cast" : !hasCast && hasOutline ? "outline" : hasOutline ? activeTab : "cast",
   );
-  const fallbackSpeakers = $derived(p.speakers.filter((sp) => Boolean(sp.is_metadata_fallback)));
-
-  const castRows = $derived.by<readonly CastRow[]>(() =>
-    isCueMode
-      ? cues.flatMap((c) => {
-          if (!matchesVoiceCueQuery(c, filterQuery)) return [];
-          const key = voiceCueKey(c);
-          return [
-            {
-              key,
-              label: formatVoiceCueLabel(c),
-              mono: true,
-              title: c.sample_file,
-              selected: selectedSet.has(key),
-              color: p.voiceCueColors?.get(key) ?? null,
-              count: c.voiced_line_count,
-              bins: p.voiceCueSparklines?.get(key) ?? [],
-            },
-          ];
-        })
-      : p.speakers.flatMap((sp) =>
-          matchesSpeakerQuery(sp, filterQuery)
-            ? [
-                {
-                  key: sp.name,
-                  label: sp.name,
-                  isMeta: Boolean(sp.is_metadata_fallback),
-                  selected: selectedSet.has(sp.name),
-                  color: p.speakerColors.get(sp.name) ?? null,
-                  count: sp.line_count,
-                  voiced: sp.voiced_line_count,
-                  bins: p.sparklines.get(sp.name) ?? [],
-                  overrides: sp.override_variants,
-                  titles: sp.title_variants,
-                },
-              ]
-            : [],
+  const fallbacks = $derived(speakers.filter((sp) => Boolean(sp.is_metadata_fallback)));
+  const fCues = $derived(isCue ? cues.filter((c) => dui.matchesVoiceCueQuery(c, query)) : []);
+  const fSp = $derived(
+    !p.pool && !isCue ? speakers.filter((sp) => ds.matchesSpeakerQuery(sp, query)) : [],
+  );
+  const selTotal = $derived(
+    isCue
+      ? cues.reduce((a, c) => a + (selSet.has(ds.voiceCueKey(c)) ? c.voiced_line_count : 0), 0)
+      : speakers.reduce((a, sp) => a + (selSet.has(sp.name) ? sp.line_count : 0), 0),
+  );
+  const tabOptions = $derived<readonly sh.SegmentedOption<"cast" | "outline">[]>([
+    ...(hasCast || !hasOutline
+      ? [
+          {
+            value: "cast" as const,
+            label: sh.parenCount(
+              isCue ? cm.voiceCues : cm.allSpeakers,
+              (isCue ? cues : speakers).length,
+            ),
+            icon: isCue ? Ic.Volume2 : Ic.Users,
+          },
+        ]
+      : []),
+    ...(hasOutline ? [{ value: "outline" as const, label: rt.navTabOutline, icon: ListTree }] : []),
+  ]);
+  const ph = $derived(isCue ? rt.filterVoiceCuesPlaceholder : rt.filterSpeakersPlaceholder);
+  const shouldLoadPool = $derived(Boolean(p.pool && (p.mobileOpen || (p.desktopOpen && isWide))));
+  const poolLoaded = $derived(Boolean(p.pool && poolRes.isLoaded(poolKey)));
+  const poolItems = $derived(poolLoaded ? (poolRes.data ?? []) : []);
+  const poolFiltered = $derived(poolItems.filter((sp) => ds.matchesSpeakerQuery(sp, query)));
+  const poolVisible = $derived(showAll || query.trim() ? poolFiltered : poolFiltered.slice(0, 120));
+  const emptyList = $derived(p.pool ? !poolVisible.length : isCue ? !fCues.length : !fSp.length);
+  const syncWide: Attachment = () => {
+    const mq = typeof window !== "undefined" ? window.matchMedia?.("(min-width: 1280px)") : null;
+    if (!mq) return;
+    isWide = mq.matches;
+    const fn = (e: MediaQueryListEvent) => (isWide = e.matches);
+    mq.addEventListener("change", fn);
+    return () => mq.removeEventListener("change", fn);
+  };
+  const syncPool = poolRes.attach(() => {
+    if (!shouldLoadPool || !p.pool) return null;
+    const { channel, collectionId: collection, shortSha: sha } = p.pool;
+    return {
+      key: poolKey,
+      fetch: (sig) =>
+        dui.fetchJsonItems<Sp>(
+          "/_internal/dialogue/collection-speakers",
+          { collection, channel, locale: p.locale },
+          sha,
+          sig,
         ),
-  );
-
-  const selectedCount = $derived(isCueMode ? selectedCues.length : p.selectedSpeakers.length);
-  const selectedTotal = $derived(
-    isCueMode
-      ? cues.reduce((a, c) => a + (selectedSet.has(voiceCueKey(c)) ? c.voiced_line_count : 0), 0)
-      : p.speakers.reduce((a, sp) => a + (selectedSet.has(sp.name) ? sp.line_count : 0), 0),
-  );
-  const tabOptions = $derived.by<readonly SegmentedOption<"cast" | "outline">[]>(() => {
-    const out: SegmentedOption<"cast" | "outline">[] = [];
-    if (hasCast || !hasOutline) {
-      out.push({
-        value: "cast",
-        label: isCueMode
-          ? i18n.count(rt.navTabVoiceCues, cues.length)
-          : i18n.count(rt.navTabCast, p.speakers.length),
-        icon: isCueMode ? Volume2 : Users,
-      });
-    }
-    if (hasOutline) out.push({ value: "outline", label: rt.navTabOutline, icon: ListTree });
-    return out;
+    };
   });
-
-  const clearHover = (): void => {
-    p.onHoverSpeaker(null);
-    p.onHoverVoiceCue?.(null);
-  };
-  const onCastHover = (key: string | null): void => {
-    if (isCueMode) p.onHoverVoiceCue?.(key);
-    else p.onHoverSpeaker(key);
-  };
-  const onCastToggle = (key: string, isDrawer: boolean): void => {
-    if (isCueMode) p.onToggleVoiceCue?.(key, isDrawer);
-    else p.onToggleSpeaker(key, isDrawer);
-  };
-  const barOpacity = (lv: number, item: CastRow): string =>
-    lv <= 0 ? "0" : item.selected ? "0.95" : item.color ? "0.75" : "0.42";
+  const poolHref = (speaker_name: string) =>
+    su.buildTextSearchUrl(
+      su.createDefaultSearchState({
+        channel: p.pool!.channel,
+        locale: p.locale,
+        collection_id: p.pool!.collectionId,
+        speaker_name,
+      }),
+    );
+  const close = (d: boolean) => () => (
+    p.onHover?.(null),
+    d ? p.onCloseMobile() : p.onCloseDesktop()
+  );
+  const jump = (d: boolean, fn?: () => void) => () => (d && p.onCloseMobile(), fn?.());
+  const barOp = (lv: number, sel: boolean, col: string | null) =>
+    lv <= 0 ? "0" : sel ? "0.95" : col ? "0.75" : "0.42";
 </script>
 
-{#snippet outlineRow(
-  label: string,
-  lineCount: number,
-  subtitleCount: number,
-  redactedCount: number,
-  onclick: () => void,
-  opts: { idx?: number; muted?: boolean; bold?: boolean; isData?: boolean } = {},
-)}
+{#snippet castItem(k: string, lbl: string, n: number, d: boolean, title?: string, sp?: Sp)}
+  {const col = $derived(p.colors?.get(k) ?? null)}
+  {const bg = $derived(col ?? "var(--muted-foreground)")}
+  {const bins = $derived(p.sparklines?.get(k) ?? [])}
+  {#if sp?.is_metadata_fallback}
+    <li
+      title={rt.metadataFallbackTooltip}
+      class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"
+    >
+      <span class="flex min-w-0 items-center gap-1.5">
+        <span class="size-2 shrink-0 rounded-full bg-muted-foreground/35" aria-hidden="true"></span>
+        <span {lang} class="truncate text-xs font-medium text-foreground">{lbl}</span>
+      </span>
+      <span data-tone="warn" data-size="xs" class="ui-badge">{cm.metadata}</span>
+    </li>
+  {:else}
+    {const sel = $derived(selSet.has(k))}
+    {const vc = $derived(sp?.voiced_line_count ?? 0)}
+    <li>
+      <button
+        type="button"
+        aria-pressed={sel}
+        {title}
+        data-active={sel ? "" : undefined}
+        onclick={() => p.onToggle?.(k, d)}
+        onpointerenter={(e) => e.pointerType === "mouse" && p.onHover?.(k)}
+        onpointerleave={() => p.onHover?.(null)}
+        class={CAST_BTN}
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="flex min-w-0 items-center gap-1.5">
+            <span {...DOT_A} style:--dot-color={bg} style:--dot-op={col ? "1" : "0.4"}></span>
+            <svelte:element
+              this={isCue ? "code" : "span"}
+              lang={isCue ? "en" : lang}
+              class={cn("truncate text-xs font-medium text-foreground", isCue && "font-mono")}
+            >
+              {lbl}
+            </svelte:element>
+          </span>
+          <span class="ui-meta-xs flex shrink-0 items-center gap-1.5">
+            {#if isCue}<Ic.Volume2 class="size-2.5 shrink-0 opacity-80" />{/if}{i18n.num(n)}
+            {#if vc > 0}{@render dui.voicedCount(vc, undefined, V_CLS, "size-2.5 shrink-0")}{/if}
+          </span>
+        </div>
+        {@render dui.speakerVariants(
+          p.locale,
+          sp?.override_variants,
+          sp?.title_variants,
+          false,
+          "pl-3.5",
+        )}
+        {#if bins.length > 0}
+          <div class={SPARK_C} aria-hidden="true">
+            {#each bins as lv, bIdx (`${k}-${bIdx}`)}
+              <span
+                class={BAR_C}
+                style:--bar-h={lv > 0 ? `${Math.round(lv * 100)}%` : "0%"}
+                style:--bar-bg={bg}
+                style:--bar-op={barOp(lv, sel, col)}
+              ></span>
+            {/each}
+          </div>
+        {/if}
+      </button>
+    </li>
+  {/if}
+{/snippet}
+{#snippet outlineRow(label: string, r: OutR, onclick: () => void, idx?: number, muted = false)}
   <button
     type="button"
     {onclick}
-    class={cn(
-      "ui-row-btn items-start",
-      opts.muted ? "text-muted-foreground/75" : "text-foreground",
-    )}
+    class={cn("ui-row-btn items-start", muted ? "text-muted-foreground/75" : "text-foreground")}
   >
     <span class="flex min-w-0 items-start gap-1.5">
-      {#if opts.idx !== undefined}
-        <span
-          class={cn(
-            "shrink-0 font-mono text-[11px]",
-            opts.muted ? "text-muted-foreground/65" : "text-muted-foreground",
-          )}
-        >
-          {opts.idx}.
-        </span>
-      {/if}
+      {#if idx !== undefined}<span class={cn("ui-meta-xs shrink-0", muted && "opacity-65")}>
+          {idx}.
+        </span>{/if}
       <span
-        lang={opts.isData ? primaryLang : undefined}
-        class={cn("min-w-0 break-words", opts.bold && "font-medium")}
+        lang={idx !== undefined ? lang : undefined}
+        class={cn("min-w-0 break-words", idx === undefined && "font-medium")}
       >
         {label}
       </span>
     </span>
-    {#if lineCount > 0}
-      <span class="ui-meta-xs shrink-0">{i18n.num(lineCount)}</span>
-    {:else if subtitleCount > 0}
-      <span class="ui-meta-xs shrink-0">
-        {i18n.fmt(i18n.t.dialogue.browse.subtitlesCount, { count: subtitleCount })}
+    {#if r.lineCount > 0}<span class="ui-meta-xs shrink-0">{i18n.num(r.lineCount)}</span>
+    {:else if r.subtitleCount > 0}<span class="ui-meta-xs shrink-0">
+        {i18n.fmt(i18n.t.dialogue.browse.subtitlesCount, { count: r.subtitleCount })}
       </span>
-    {:else if redactedCount > 0}
-      <span
-        class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-warning-foreground tabular-nums"
-      >
-        <EyeOff class="size-3 shrink-0" aria-hidden="true" /><span>{i18n.num(redactedCount)}</span>
-      </span>
-    {/if}
+    {:else if r.redactedLineCount > 0}<span class={RED_C}>
+        <Ic.EyeOff class="size-3 shrink-0" />{i18n.num(r.redactedLineCount)}
+      </span>{/if}
   </button>
 {/snippet}
-
-<ResponsiveSidePanel
-  desktopOpen={p.desktopOpen}
-  mobileOpen={p.mobileOpen}
-  ariaLabel={rt.navPanelAriaLabel}
-  onCloseMobile={() => {
-    clearHover();
-    p.onCloseMobile();
-  }}
->
-  {#snippet children(isDrawer)}
-    {const idPrefix = $derived(isDrawer ? "bounded-drawer" : "bounded-aside")}
-    {const placeholder = $derived(
-      isCueMode ? rt.filterVoiceCuesPlaceholder : rt.filterSpeakersPlaceholder,
-    )}
-    <div class="ui-subhdr">
-      <SegmentedToggle
-        role="tablist"
-        {idPrefix}
-        options={tabOptions}
-        value={effectiveTab}
-        onSelect={(tab) => (activeTab = tab)}
-        ariaLabel={rt.navPanelAriaLabel}
-      />
-      <button
-        type="button"
-        onclick={() => {
-          clearHover();
-          if (isDrawer) p.onCloseMobile();
-          else p.onCloseDesktop();
-        }}
-        aria-label={rt.navPanelClose}
-        title={rt.navPanelClose}
-        data-size="md"
-        data-variant="ghost"
-        class="ui-icon-btn"
-      >
-        {#if isDrawer}<X class="size-4" aria-hidden="true" />{:else}<PanelRightClose
-            class="size-4"
-            aria-hidden="true"
-          />{/if}
-      </button>
-    </div>
-
-    {#if effectiveTab === "cast"}
-      <div
-        id={`${idPrefix}-panel-cast`}
-        role="tabpanel"
-        aria-labelledby={`${idPrefix}-tab-cast`}
-        class="flex min-h-0 flex-1 flex-col"
-      >
-        <div class="flex flex-col gap-2 border-b border-border-subtle px-3 py-2.5">
-          <SearchInput bind:value={filterQuery} ariaLabel={placeholder} {placeholder} />
-          {#if selectedCount > 0}
-            <div
-              class="flex items-center justify-between gap-2 rounded-lg border border-primary/25 bg-accent/35 px-2.5 py-1.5 text-xs"
-            >
-              <span class="font-medium text-foreground">
-                {i18n.fmt(isCueMode ? rt.selectedVoiceCuesCount : rt.selectedSpeakersCount, {
-                  count: selectedCount,
-                  lines: i18n.num(selectedTotal),
-                })}
-              </span>
-              <button
-                type="button"
-                onclick={() => (isCueMode ? p.onClearVoiceCues?.() : p.onClearSpeakers())}
-                class="shrink-0 text-[11px] font-medium text-primary hover:underline focus-visible:rounded-sm focus-visible:outline-offset-2"
-              >
-                {i18n.fmt(rt.clearSpeakerSelection, { count: selectedCount })}
-              </button>
-            </div>
-          {/if}
-        </div>
-
-        <div class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-          {#if castRows.length === 0}
-            <p class="px-2 py-6 text-center text-xs text-muted-foreground">
-              {i18n.t.dialogue.browse.emptyResults}
-            </p>
-          {:else}
-            <ul class="flex flex-col gap-1">
-              {#each castRows as item (item.key)}
-                {#if item.isMeta}
-                  <li
-                    title={rt.metadataFallbackTooltip}
-                    class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2"
-                  >
-                    <span class="flex min-w-0 items-center gap-1.5">
-                      <span
-                        class="size-2 shrink-0 rounded-full bg-muted-foreground/35"
-                        aria-hidden="true"
-                      ></span>
-                      <span lang={primaryLang} class="truncate text-xs font-medium text-foreground">
-                        {item.label}
-                      </span>
-                    </span>
-                    <StatusBadge
-                      tone="warn"
-                      size="xs"
-                      class="border-warning-border/80 bg-warning/70"
-                    >
-                      {rt.metadataFallbackBadge}
-                    </StatusBadge>
-                  </li>
-                {:else}
-                  <li>
-                    <button
-                      type="button"
-                      aria-pressed={item.selected}
-                      title={item.title}
-                      data-active={item.selected ? "" : undefined}
-                      onclick={() => onCastToggle(item.key, isDrawer)}
-                      onpointerenter={(e) => e.pointerType === "mouse" && onCastHover(item.key)}
-                      onpointerleave={() => onCastHover(null)}
-                      class="ui-row-btn flex-col items-stretch gap-1 py-2 hover:border-border-subtle"
-                    >
-                      <div class="flex items-center justify-between gap-2">
-                        <span class="flex min-w-0 items-center gap-1.5">
-                          <span
-                            class="size-2 shrink-0 rounded-full bg-[var(--dot-color)] opacity-[var(--dot-op)]"
-                            style:--dot-color={item.color ?? "var(--muted-foreground)"}
-                            style:--dot-op={item.color ? "1" : "0.4"}
-                            aria-hidden="true"
-                          ></span>
-                          <svelte:element
-                            this={item.mono ? "code" : "span"}
-                            lang={item.mono ? "en" : primaryLang}
-                            class={cn(
-                              "truncate text-xs font-medium text-foreground",
-                              item.mono && "font-mono",
-                            )}
-                          >
-                            {item.label}
-                          </svelte:element>
-                        </span>
-                        <span class="ui-meta-xs flex shrink-0 items-center gap-1.5">
-                          {#if item.mono}<Volume2
-                              class="size-2.5 shrink-0 opacity-80"
-                              aria-hidden="true"
-                            />{/if}
-                          <span>{i18n.num(item.count)}</span>
-                          {#if (item.voiced ?? 0) > 0}
-                            <VoicedCount
-                              count={item.voiced!}
-                              title={i18n.t.dialogue.voice.voicedBadgeTooltip}
-                              iconClass="size-2.5 shrink-0"
-                              class="gap-0.5 text-[10px] text-muted-foreground/80"
-                            />
-                          {/if}
-                        </span>
-                      </div>
-                      <SpeakerVariants
-                        locale={p.locale}
-                        overrides={item.overrides}
-                        titles={item.titles}
-                        class="pl-3.5"
-                      />
-                      {#if item.bins.length > 0}
-                        <div
-                          class="mt-0.5 flex h-2.5 w-full items-end gap-px overflow-hidden rounded-xs bg-surface-subtle/90 px-0.5 pt-0.5"
-                          aria-hidden="true"
-                        >
-                          {#each item.bins as lv, bIdx (`${item.key}-${bIdx}`)}
-                            <span
-                              class="h-[var(--bar-h)] flex-1 rounded-t-[1px] bg-[var(--bar-bg)] opacity-[var(--bar-op)]"
-                              style:--bar-h={lv > 0 ? `${Math.round(lv * 100)}%` : "0%"}
-                              style:--bar-bg={item.color ?? "var(--muted-foreground)"}
-                              style:--bar-op={barOpacity(lv, item)}
-                            ></span>
-                          {/each}
-                        </div>
-                      {/if}
-                    </button>
-                  </li>
-                {/if}
-              {/each}
-            </ul>
-          {/if}
-
-          {#if isCueMode && fallbackSpeakers.length > 0}
-            <div class="mt-3 border-t border-border-subtle px-1 pt-2.5">
-              <div class="mb-1.5 flex items-center justify-between gap-2 px-1">
-                <span class="text-[11px] font-medium text-muted-foreground">
-                  {rt.metadataFallbackSection}
+{#snippet castBody(isDrawer: boolean)}
+  <div class="ui-stack-sm border-b border-border-subtle px-3 py-2.5">
+    <sh.SearchInput bind:value={query} ariaLabel={ph} placeholder={ph} />
+    {#if !p.pool && selList.length > 0}
+      <div class={SEL_BAR}>
+        <span class="font-medium text-foreground">
+          {i18n.fmt(isCue ? rt.selectedVoiceCuesCount : rt.selectedSpeakersCount, {
+            count: selList.length,
+            lines: i18n.num(selTotal),
+          })}
+        </span>
+        <button type="button" onclick={p.onClear} class={CLR_BTN}>
+          {i18n.fmt(rt.clearSpeakerSelection, { count: selList.length })}
+        </button>
+      </div>
+    {/if}
+  </div>
+  <div class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
+    {#if p.pool && shouldLoadPool && !poolLoaded && !poolRes.isError(poolKey)}
+      <div class="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+        <Ic.LoaderCircle class="size-4 animate-spin" />{cm.loading}
+      </div>
+    {:else if p.pool && poolRes.isError(poolKey)}
+      <div class="px-1 py-4">
+        {@render sh.errorAlert(i18n.fmt(cm.loadError, { target: cm.allSpeakers }), {
+          compact: true,
+          onRetry: poolRes.retry,
+        })}
+      </div>
+    {:else if emptyList}
+      <p class="px-2 py-6 text-center text-xs text-muted-foreground">{cm.emptyFiltered}</p>
+    {:else if p.pool}
+      <ul class="ui-stack-xs">
+        {#each poolVisible as sp, idx (sp.name)}
+          <li
+            class={idx >= 24 ? "deferred-row" : undefined}
+            style:--deferred-h={idx >= 24 ? "52px" : undefined}
+          >
+            <sh.AppLink href={poolHref(sp.name)} title={rt.poolSpeakersOpenSearch} class={POOL_ROW}>
+              <div class="flex items-center justify-between gap-2">
+                <span {lang} class={POOL_N}>{sp.name}</span>
+                <span class="ui-meta-xs inline-flex shrink-0 items-center gap-1">
+                  {i18n.num(sp.line_count)}<Ic.ArrowUpRight class={ARR_C} />
                 </span>
-                <span class="ui-meta-xs text-[10px]">{i18n.num(fallbackSpeakers.length)}</span>
               </div>
-              <div class="flex flex-wrap gap-1 px-1">
-                {#each fallbackSpeakers as sp (sp.name)}
-                  <StatusBadge
-                    tone="warn"
-                    lang={primaryLang}
-                    title={rt.metadataFallbackTooltip}
-                    class="border-warning-border/75 bg-warning/35 py-0.5 font-normal"
-                  >
-                    {sp.name}
-                  </StatusBadge>
-                {/each}
-              </div>
-            </div>
-          {/if}
+              {@render dui.speakerVariants(p.locale, sp.override_variants, sp.title_variants)}
+            </sh.AppLink>
+          </li>
+        {/each}
+      </ul>
+      {#if poolFiltered.length > poolVisible.length}
+        <button
+          type="button"
+          data-size="sm"
+          onclick={() => (showAll = true)}
+          class="ui-btn mt-2 min-h-11 w-full sm:min-h-9"
+        >
+          {i18n.count(rt.poolSpeakersShowMore, poolFiltered.length - poolVisible.length)}
+        </button>
+      {/if}
+    {:else}
+      <ul class="ui-stack-xs">
+        {#if isCue}
+          {#each fCues as c (ds.voiceCueKey(c))}
+            {@render castItem(
+              ds.voiceCueKey(c),
+              ds.formatVoiceCueLabel(c),
+              c.voiced_line_count,
+              isDrawer,
+              c.sample_file,
+            )}
+          {/each}
+        {:else}
+          {#each fSp as sp (sp.name)}{@render castItem(
+              sp.name,
+              sp.name,
+              sp.line_count,
+              isDrawer,
+              undefined,
+              sp,
+            )}{/each}
+        {/if}
+      </ul>
+    {/if}
+    {#if isCue && fallbacks.length > 0}
+      <div class="mt-3 border-t border-border-subtle px-1 pt-2.5">
+        <div class="mb-1.5 flex items-center justify-between gap-2 px-1">
+          <span class="text-[11px] font-medium text-muted-foreground">
+            {rt.metadataFallbackSection}
+          </span>
+          <span class="ui-meta-xs text-[10px]">{i18n.num(fallbacks.length)}</span>
+        </div>
+        <div class="flex flex-wrap gap-1 px-1">
+          {#each fallbacks as sp (sp.name)}
+            <span
+              data-tone="warn"
+              {lang}
+              title={rt.metadataFallbackTooltip}
+              class="ui-badge font-normal"
+            >
+              {sp.name}
+            </span>
+          {/each}
         </div>
       </div>
+    {/if}
+  </div>
+{/snippet}
+{#snippet panelBody(isDrawer: boolean)}
+  {const idPfx = $derived(isDrawer ? "bounded-drawer" : "bounded-aside")}
+  <div class="ui-subhdr">
+    {#if p.pool}
+      <div class="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+        <Ic.Users class="size-3.5 text-primary" />
+        {sh.parenCount(cm.allSpeakers, poolLoaded ? poolItems.length : p.pool.totalSpeakerCount)}
+      </div>
     {:else}
-      <div
-        id={`${idPrefix}-panel-outline`}
-        role="tabpanel"
-        aria-labelledby={`${idPrefix}-tab-outline`}
-        class="min-h-0 flex-1 overflow-y-auto px-2 py-2"
-      >
-        {#if p.outline.length > 0}
-          <ol class="flex flex-col gap-1">
-            {#each p.outline as step, idx (step.subquestId)}
+      <sh.SegmentedToggle
+        role="tablist"
+        idPrefix={idPfx}
+        options={tabOptions}
+        value={tab}
+        onSelect={(t) => (activeTab = t)}
+        ariaLabel={rt.navPanelAriaLabel}
+      />
+    {/if}
+    {@render dui.panelCloseBtn(
+      isDrawer,
+      close(isDrawer),
+      p.pool && isDrawer ? "size-11" : "size-7",
+    )}
+  </div>
+  {#if p.pool}
+    {@render castBody(isDrawer)}
+  {:else}
+    <div
+      id={`${idPfx}-panel-${tab}`}
+      role="tabpanel"
+      aria-labelledby={`${idPfx}-tab-${tab}`}
+      class={tab === "cast"
+        ? "flex min-h-0 flex-1 flex-col"
+        : "min-h-0 flex-1 overflow-y-auto px-2 py-2"}
+    >
+      {#if tab === "cast"}
+        {@render castBody(isDrawer)}
+      {:else}
+        {#if outline.length > 0}
+          <ol class="ui-stack-xs">
+            {#each outline as st, idx (st.subquestId)}
               <li>
                 {@render outlineRow(
-                  step.label,
-                  step.lineCount,
-                  step.subtitleCount,
-                  step.redactedLineCount,
-                  () => {
-                    if (isDrawer) p.onCloseMobile();
-                    p.onJumpToSubquest(step.subquestId);
-                  },
-                  { idx: idx + 1, muted: !step.hasDialogue, isData: true },
+                  st.label,
+                  st,
+                  jump(isDrawer, () => p.onJumpToSubquest?.(st.subquestId)),
+                  idx + 1,
+                  !st.hasDialogue,
                 )}
               </li>
             {/each}
           </ol>
         {/if}
         {#if p.unattachedSummary != null && p.onJumpToUnattached !== undefined}
-          <div class={cn(p.outline.length > 0 && "mt-1.5 border-t border-border-subtle pt-1.5")}>
+          <div class={cn(outline.length > 0 && "mt-1.5 border-t border-border-subtle pt-1.5")}>
             {@render outlineRow(
               rt.unattachedConversations,
-              p.unattachedSummary.lineCount,
-              p.unattachedSummary.subtitleCount,
-              p.unattachedSummary.redactedLineCount,
-              () => {
-                if (isDrawer) p.onCloseMobile();
-                p.onJumpToUnattached?.();
-              },
-              { bold: true },
+              p.unattachedSummary,
+              jump(isDrawer, p.onJumpToUnattached),
             )}
           </div>
         {/if}
-      </div>
-    {/if}
-  {/snippet}
-</ResponsiveSidePanel>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
+<div {@attach syncWide} {@attach syncPool} class="contents">
+  {#if p.desktopOpen}<aside aria-label={rt.navPanelAriaLabel} class={ASIDE_C}>
+      {@render panelBody(false)}
+    </aside>{/if}
+  <sh.DrawerDialog
+    open={p.mobileOpen}
+    onClose={close(true)}
+    ariaLabel={rt.navPanelAriaLabel}
+    closeAboveMedia="(min-width: 1280px)"
+    class="max-w-sm xl:hidden"
+  >
+    {@render panelBody(true)}
+  </sh.DrawerDialog>
+</div>

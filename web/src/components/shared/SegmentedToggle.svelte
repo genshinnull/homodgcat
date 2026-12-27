@@ -32,8 +32,8 @@
     renderLabel?: Snippet<[SegmentedOption<T>, boolean]>;
   }
 
-  const WRAP_SZ = { xs: "rounded-md", sm: "h-7", md: "h-8", responsive: "" } as const;
-  const ITEM_SZ = {
+  const WRAP = { xs: "rounded-md", sm: "h-7", md: "h-8", responsive: "" } as const;
+  const ITEM = {
     xs: "h-5 rounded px-1.5 text-[11px]",
     sm: "h-full px-2",
     md: "h-full px-2.5",
@@ -41,51 +41,51 @@
   } as const;
 
   let p: Props = $props();
-  const isTablist = $derived(p.role === "tablist");
-  const size = $derived(p.size ?? "sm");
-  const selectOpt = (opt: SegmentedOption<T>): void => {
-    if (!opt.disabled && (p.allowReselect || opt.value !== p.value)) p.onSelect(opt.value);
-  };
+  const tab = $derived(p.role === "tablist");
+  const sz = $derived(p.size ?? "sm");
+  const pick = (opt: SegmentedOption<T>) =>
+    !opt.disabled && (p.allowReselect || opt.value !== p.value) && p.onSelect(opt.value);
 
-  function handleKeydown(event: KeyboardEvent, idx: number): void {
-    const enabled = p.options.filter((o) => !o.disabled);
-    const cur = enabled.findIndex((o) => o.value === p.options[idx]?.value);
-    if (enabled.length < 2 || cur < 0) return;
-    const nextIdx: Record<string, number> = {
-      ArrowRight: (cur + 1) % enabled.length,
-      ArrowLeft: (cur - 1 + enabled.length) % enabled.length,
-      Home: 0,
-      End: enabled.length - 1,
-    };
-    const next = enabled[nextIdx[event.key] ?? -1];
+  function onKey(e: KeyboardEvent, idx: number): void {
+    const en = p.options.filter((o) => !o.disabled);
+    const cur = en.findIndex((o) => o.value === p.options[idx]?.value);
+    if (en.length < 2 || cur < 0) return;
+    const next =
+      en[
+        {
+          ArrowRight: (cur + 1) % en.length,
+          ArrowLeft: (cur - 1 + en.length) % en.length,
+          Home: 0,
+          End: en.length - 1,
+        }[e.key] ?? -1
+      ];
     if (!next) return;
-    event.preventDefault();
-    selectOpt(next);
-    if (p.idPrefix && typeof document !== "undefined") {
+    e.preventDefault();
+    pick(next);
+    if (p.idPrefix && typeof document !== "undefined")
       void tick().then(() => document.getElementById(`${p.idPrefix}-tab-${next.value}`)?.focus());
-    }
   }
 </script>
 
-<div role={p.role ?? "group"} aria-label={p.ariaLabel} class={cn("ui-seg", WRAP_SZ[size], p.class)}>
+<div role={p.role ?? "group"} aria-label={p.ariaLabel} class={cn("ui-seg", WRAP[sz], p.class)}>
   {#each p.options as opt, idx (opt.value)}
     {const active = $derived(p.value === opt.value)}
     {const Icon = $derived(opt.icon)}
     <button
-      id={isTablist && p.idPrefix ? `${p.idPrefix}-tab-${opt.value}` : undefined}
+      id={tab && p.idPrefix ? `${p.idPrefix}-tab-${opt.value}` : undefined}
       type="button"
-      role={isTablist ? "tab" : undefined}
-      tabindex={isTablist ? (active ? 0 : -1) : undefined}
-      aria-pressed={isTablist ? undefined : active}
-      aria-selected={isTablist ? active : undefined}
-      aria-controls={isTablist && p.idPrefix ? `${p.idPrefix}-panel-${opt.value}` : undefined}
+      role={tab ? "tab" : undefined}
+      tabindex={tab ? (active ? 0 : -1) : undefined}
+      aria-pressed={tab ? undefined : active}
+      aria-selected={tab ? active : undefined}
+      aria-controls={tab && p.idPrefix ? `${p.idPrefix}-panel-${opt.value}` : undefined}
       disabled={opt.disabled}
       title={opt.title}
-      onclick={() => selectOpt(opt)}
-      onkeydown={isTablist ? (e) => handleKeydown(e, idx) : undefined}
+      onclick={() => pick(opt)}
+      onkeydown={tab ? (e) => onKey(e, idx) : undefined}
       class={cn(
         "inline-flex items-center gap-1.5 rounded-md text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40",
-        ITEM_SZ[size],
+        ITEM[sz],
         p.mono && "font-mono",
         active
           ? "bg-primary font-semibold text-primary-foreground"
@@ -93,14 +93,12 @@
         p.buttonClass,
       )}
     >
-      {#if p.renderLabel}
-        {@render p.renderLabel(opt, active)}
-      {:else}
-        {#if Icon}<Icon class="size-3.5 shrink-0" aria-hidden="true" />{/if}
+      {#if p.renderLabel}{@render p.renderLabel(opt, active)}{:else}
+        {#if Icon}<Icon class="size-3.5 shrink-0" />{/if}
         <span lang={opt.lang}>{opt.label}</span>
-        {#if opt.badge !== undefined}
-          <span class="font-mono text-[10px] tabular-nums opacity-80">{opt.badge}</span>
-        {/if}
+        {#if opt.badge !== undefined}<span class="font-mono text-[10px] tabular-nums opacity-80">
+            {opt.badge}
+          </span>{/if}
       {/if}
     </button>
   {/each}

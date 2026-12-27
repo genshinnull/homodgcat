@@ -1,108 +1,285 @@
 <script lang="ts" module>
-  import type { ExcelDiffCounts } from "@/generated/types";
+  import Crosshair from "@lucide/svelte/icons/crosshair";
 
-  export interface ExcelPageMeta {
-    readonly first_seen?: string | null;
-    readonly total_lines?: number;
-    readonly record_count?: number;
-    readonly total_records?: number;
-    readonly hash_count?: number;
-    readonly byte_size?: number;
-    readonly diff?: ExcelDiffCounts | null;
-  }
+  import { historyBtn } from "@/components/search/KeyHistoryDrawer.svelte";
+  import * as UI from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
+  import type * as T from "@/generated/types";
+  import { splitExcelFilename } from "@/lib/excel-format.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
+  import { cn } from "@/lib/utils.ts";
+
+  type MetaF = "first_seen" | "total_lines" | "record_count" | "hash_count" | "byte_size" | "diff";
+  export type ExcelPageMeta = Partial<
+    Pick<T.ExcelFileMeta, MetaF> & Pick<T.ExcelRecordsResponse, "total_records">
+  >;
+  type DiffObj = Partial<T.ExcelDiffCounts & T.ExcelFieldDiffSummary>;
+  type RecId = string | number | null | undefined;
+  type StrFn = (v: string) => void;
+  type SubFn = (e: SubmitEvent) => void;
+  type Fn = () => void;
+  const JUMP_A = { type: "text", class: "ui-input w-40 bg-transparent dark:bg-input/30" } as const;
+  const CLR_SM = {
+    type: "button",
+    "data-variant": "outline",
+    class: "ui-icon-btn size-8 rounded-lg",
+  } as const;
+  const REC_WRAP = "inline-flex min-w-0 flex-wrap items-baseline gap-1 font-mono text-sm";
+  const FORM_ROW = "flex flex-col gap-2 sm:flex-row sm:items-center";
+  const onVal = (fn: StrFn) => (e: Event & { currentTarget: HTMLInputElement }) =>
+    fn(e.currentTarget.value);
+  const siA = (ph: string) => ({ ariaLabel: ph, placeholder: ph, class: "min-w-0 flex-1" });
+  const jLbl = () => i18n.t.excel.file.jumpLabel;
+  export const diffCounts = (a: number, m: number, d: number, modFirst = false) => {
+    const A = ["+", a, "text-diff-add-foreground"] as const;
+    const M = ["~", m, "text-diff-mod-foreground"] as const;
+    const D = ["-", d, "text-diff-del-foreground"] as const;
+    return modFirst ? ([M, A, D] as const) : ([A, M, D] as const);
+  };
+  const fromDiff = (c: DiffObj, modFirst = false) =>
+    diffCounts(
+      c.added_records ?? c.added ?? 0,
+      c.modified_records ?? c.modified ?? 0,
+      c.removed_records ?? c.removed ?? 0,
+      modFirst,
+    );
+  const clrA = (onclick: Fn, sm: boolean) => {
+    const t = i18n.t.common.clearFilters;
+    return sm
+      ? { ...CLR_SM, onclick, "aria-label": t, title: t }
+      : { type: "button" as const, onclick, class: "ui-btn" };
+  };
+  export { diffCountRow, excelFilterForm, historyBtn, jumpBar, recordHeading, splitName };
 </script>
 
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { router } from "@inertiajs/svelte";
+  import { onDestroy, type Snippet } from "svelte";
 
   import AppShell from "@/components/AppShell.svelte";
-  import ExcelFileHeader from "@/components/excel/ExcelFileHeader.svelte";
-  import KeyHistoryDrawer, {
-    type HistoryTarget,
-  } from "@/components/search/KeyHistoryDrawer.svelte";
-  import type { BundleInfo, VersionOption } from "@/generated/types";
-  import { buildExcelDiffUrl, buildExcelFileUrl } from "@/lib/excel-url.ts";
-  import { i18n } from "@/lib/i18n.svelte.ts";
-  import type { Channel, Locale } from "@/lib/search-url.ts";
+  import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
+  import * as BT from "@/components/search/BilingualText.svelte";
+  import KeyHistoryDrawer, * as KH from "@/components/search/KeyHistoryDrawer.svelte";
+  import { formatByteSize } from "@/lib/excel-format.ts";
+  import * as exUrl from "@/lib/excel-url.ts";
+  import * as S from "@/lib/search-url.ts";
+  import { ClipboardCopy } from "@/lib/ui.svelte.ts";
 
-  interface Props {
-    bundle: BundleInfo;
-    versions: readonly VersionOption[];
-    supportedLocales: readonly Locale[];
-    filename: string;
-    channel: Channel;
-    locale: Locale;
-    secondaryLocale: Locale | null;
+  const TITLE_C = "min-w-0 font-mono text-lg font-semibold tracking-tight break-all sm:text-xl";
+  const DEBUT_C = "archival-code rounded-md px-2 py-0.5 text-xs text-foreground";
+  const SEARCH_C =
+    "ui-btn gap-1 hover:border-primary/50 hover:bg-surface-subtle hover:text-primary";
+  const AC_S = { id: "excel-file-switcher", value: "", optionLang: "en" } as const;
+
+  let p: {
+    page: Pick<T.ExcelFilePageProps, "bundle" | "versions" | "supported_locales" | "filename"> & {
+      readonly state: Pick<T.ExcelFileQueryState, "channel" | "locale" | "secondary_locale">;
+    };
     activeTab: "records" | "json" | "diff";
     meta: ExcelPageMeta | null;
-    diffCounts?: ExcelDiffCounts | null;
+    diffCounts?: T.ExcelDiffCounts | null;
     highlightLine?: number | null;
     recordsLimit?: number;
     searchQuery?: string;
     stacked?: boolean;
-    onChannelSwitch: (nextChannel: Channel) => void;
-    onLocaleSwitch: (nextLocale: Locale) => void;
+    onChannelSwitch: (nextChannel: S.Channel) => void;
+    onLocaleSwitch: (nextLocale: S.Locale) => void;
     onSecondaryToggle: () => void;
     children: Snippet<[openHistory: (textKey: string) => void, historyOpen: boolean]>;
-  }
-
-  let p: Props = $props();
-  let historyTarget = $derived.by<HistoryTarget | null>(() => (void p.filename, null));
-  const base = $derived({
-    channel: p.channel,
-    locale: p.locale,
-    secondaryLocale: p.secondaryLocale,
-  });
+  } = $props();
+  const cb = new ClipboardCopy();
+  onDestroy(cb.dispose);
+  const { fmt, count } = i18n;
+  const { bundle, filename, versions, supported_locales: locales, state: st } = $derived(p.page);
+  const { channel, locale, secondary_locale: secLoc } = $derived(st);
+  let hist = $derived.by<KH.HistoryTarget | null>(() => (void filename, null));
+  const f = $derived(i18n.t.excel.file);
+  const base = $derived({ channel, locale, secondaryLocale: secLoc });
+  const diff = $derived(p.diffCounts !== undefined ? p.diffCounts : (p.meta?.diff ?? null));
   const hl = $derived(p.highlightLine ?? null);
-  const tabUrl = (view: "records" | "json", extra?: { line?: number | null; limit?: number }) =>
-    buildExcelFileUrl(p.filename, { ...base, view, ...extra });
-  const pageTitle = $derived(
-    `${p.activeTab === "diff" ? `${p.filename} ${i18n.t.excel.file.tabDiff}` : p.filename} — ${i18n.t.nav.excel} — ${i18n.t.siteName}`,
-  );
-  const openHistory = (textKey: string): void => {
-    historyTarget = { textKey, textSource: "TextMap", ...base };
+  const fileUrl = (view: "records" | "json", line?: number | null, limit?: number) =>
+    exUrl.buildExcelFileUrl(filename, { ...base, view, line, limit });
+  const metaItems = $derived([
+    [count(f.metaRecords, p.meta?.total_records ?? p.meta?.record_count ?? 0)],
+    [count(f.metaHashes, p.meta?.hash_count ?? 0)],
+    [count(f.metaLines, p.meta?.total_lines ?? 0)],
+    ...((p.meta?.byte_size ?? 0) > 0 ? [[formatByteSize(p.meta!.byte_size!), "en"] as const] : []),
+  ]);
+  const recHref = $derived(fileUrl("records", p.activeTab === "json" ? hl : null, p.recordsLimit));
+  const tabs = $derived([
+    ["records", recHref, f.tabRecords, Ic.LayoutList] as const,
+    ["json", fileUrl("json", hl), f.tabJson, Ic.Braces] as const,
+    ...(diff !== null || p.activeTab === "diff"
+      ? [["diff", exUrl.buildExcelDiffUrl(filename, base), f.tabDiff, Ic.FileDiff] as const]
+      : []),
+  ]);
+  const searchHref = $derived.by(() => {
+    const q = (p.searchQuery ?? "").trim();
+    const s = S.createDefaultSearchState({
+      ...base,
+      secondary_locale: secLoc,
+      excel_filename: filename,
+      q,
+    });
+    return S.buildTextSearchUrl(s);
+  });
+  const openH = (textKey: string) => (hist = { textKey, textSource: "TextMap", ...base });
+  const closeH = () => (hist = null);
+  const fetchTables = (q: string, sig: AbortSignal) => {
+    const qP = { q, channel: channel !== "REL" ? channel : undefined, limit: 12 };
+    const u = S.buildHelperUrl("/_internal/autocomplete/excel-files", qP, bundle.short_sha);
+    return KH.fetchJson<T.ExcelFileAutocompleteResponse>(u, sig).then((d) => d.items ?? []);
   };
+  const selectTable = (picked: string) => {
+    if (picked === filename) return;
+    const view = p.activeTab === "json" ? ("json" as const) : undefined;
+    const url =
+      p.activeTab === "diff"
+        ? exUrl.buildExcelDiffUrl(picked, base)
+        : exUrl.buildExcelFileUrl(picked, { ...base, view });
+    router.get(url);
+  };
+  const pageTitle = $derived(
+    `${p.activeTab === "diff" ? `${filename} ${f.tabDiff}` : filename} — ${i18n.t.nav.excel} — ${i18n.t.siteName}`,
+  );
+  const crumbs = $derived([
+    { label: i18n.t.nav.excel, href: exUrl.buildExcelIndexUrl({ channel, locale }) },
+    { label: filename, lang: "en", mono: true },
+  ]);
+  const nameCopy = $derived(
+    BT.copyProps(cb, "name", filename, f.copyTableName, { size: "md", ms: 1600 }),
+  );
+  const acL = $derived({ label: f.switcherLabel, placeholder: f.switcherPlaceholder });
+  const flip = $derived(BT.flipLocale(locale));
+  const sha = $derived(bundle.short_sha);
+  const actA = (act: boolean) => ({
+    "aria-current": act ? ("page" as const) : undefined,
+    "data-active": act ? "" : undefined,
+  });
+  const tabC = (id: string) => cn("ui-tab px-3 py-2", id === "diff" && "gap-2");
 </script>
 
-<svelte:head><title>{pageTitle}</title></svelte:head>
+{#snippet splitName(fn: string, hov = false)}
+  <span lang="en" class={cn("text-foreground", hov && "group-hover:text-primary")}>
+    {splitExcelFilename(fn)[0]}
+  </span>{#if splitExcelFilename(fn)[1]}<span lang="en" class="font-normal text-muted-foreground">
+      {splitExcelFilename(fn)[1]}
+    </span>{/if}
+{/snippet}
+{#snippet diffCountRow(c: DiffObj, cls = "text-xs", fmtN = true, modFirst = false)}
+  {#if fromDiff(c, modFirst).some(([, n]) => n > 0)}
+    <span class={cn("inline-flex items-center gap-1 font-mono tabular-nums", cls)}>
+      {#each fromDiff(c, modFirst) as [pfx, n, t] (pfx)}{#if n > 0}<span class={t}>
+            {pfx}{fmtN ? i18n.num(n) : n}
+          </span>{/if}{/each}
+    </span>
+  {/if}
+{/snippet}
+{#snippet recordHeading(id: RecId, field: string, idx: number, showIdx = false)}
+  {#if id != null}
+    <span class={REC_WRAP}>
+      <span lang="en" class="shrink-0 text-xs text-muted-foreground">
+        {field}{i18n.lang === "zh-Hans" ? "：" : ":"}
+      </span>
+      <span lang="en" class="font-semibold break-all text-foreground">{id}</span>
+    </span>
+    {#if showIdx}<span lang="en" class="ui-meta">#{i18n.num(idx)}</span>{/if}
+  {:else}
+    <span class="font-mono text-sm font-semibold text-foreground">
+      {i18n.fmt(i18n.t.excel.file.recordFallbackTitle, { index: i18n.num(idx) })}
+    </span>
+  {/if}
+{/snippet}
+{#snippet jumpBar(value: string, ph: string, onIn: StrFn, onsubmit: SubFn, disabled = false)}
+  <form {onsubmit} class="flex shrink-0 items-center gap-1.5">
+    <input {...JUMP_A} {value} oninput={onVal(onIn)} aria-label={jLbl()} placeholder={ph} />
+    <button type="submit" {disabled} class="ui-btn">
+      <Crosshair class="size-3.5" />{i18n.t.common.jump}
+    </button>
+  </form>
+{/snippet}
+{#snippet excelFilterForm(v: string, set: StrFn, ph: string, sub: Fn, clr: Fn | null, sm = false)}
+  <search class={sm ? "w-full lg:w-80" : "min-w-0 flex-1"}>
+    <form
+      onsubmit={(e) => (e.preventDefault(), sub())}
+      class={sm ? "flex items-center gap-1.5" : FORM_ROW}
+    >
+      <UI.SearchInput {...siA(ph)} value={v} oninput={onVal(set)} onclear={() => set("")} />
+      <div class={sm ? "contents" : "flex shrink-0 items-center gap-1.5"}>
+        <button type="submit" data-variant="primary" class="ui-btn">
+          <Ic.Search class="size-3.5" />{i18n.t.excel.file.filterSubmit}
+        </button>
+        {#if clr}
+          <button {...clrA(clr, sm)}>
+            <Ic.X class="size-3.5" />{#if !sm}{i18n.t.excel.file.filterClear}{/if}
+          </button>
+        {/if}
+      </div>
+    </form>
+  </search>
+{/snippet}
 
-<AppShell
-  bundle={p.bundle}
-  channel={p.channel}
-  locale={p.locale}
-  activeNav="excel"
-  onChannelSwitch={p.onChannelSwitch}
->
-  <div class="flex flex-col gap-4">
-    <ExcelFileHeader
-      filename={p.filename}
-      {...base}
-      supportedLocales={p.supportedLocales}
-      shortSha={p.bundle.short_sha}
-      activeTab={p.activeTab}
-      firstSeen={p.meta?.first_seen ?? null}
-      totalLines={p.meta?.total_lines ?? 0}
-      recordCount={p.meta?.total_records ?? p.meta?.record_count ?? 0}
-      hashCount={p.meta?.hash_count ?? 0}
-      byteSize={p.meta?.byte_size ?? 0}
-      diffCounts={p.diffCounts !== undefined ? p.diffCounts : (p.meta?.diff ?? null)}
-      recordsHref={tabUrl("records", {
-        line: p.activeTab === "json" ? hl : null,
-        limit: p.recordsLimit,
-      })}
-      jsonHref={tabUrl("json", { line: hl })}
-      diffHref={buildExcelDiffUrl(p.filename, base)}
-      searchQuery={p.searchQuery ?? ""}
-      onLocaleSwitch={p.onLocaleSwitch}
-      onSecondaryToggle={p.onSecondaryToggle}
-    />
-    {@render p.children(openHistory, historyTarget !== null)}
+<svelte:head><title>{pageTitle}</title></svelte:head>
+<AppShell {bundle} {channel} {locale} activeNav="excel" onChannelSwitch={p.onChannelSwitch}>
+  <div class="ui-stack">
+    <header class="ui-stack border-b border-border">
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        {@render UI.breadcrumbs(crumbs)}
+        <div class="w-full sm:w-72">
+          {#key filename}
+            <AutocompleteInput {...AC_S} {...acL} fetchItems={fetchTables} onSelect={selectTable} />
+          {/key}
+        </div>
+      </div>
+      <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+        <div class="flex min-w-0 flex-col gap-1.5">
+          <div class="ui-row">
+            <h1 lang="en" class={TITLE_C}>{@render splitName(filename)}</h1>
+            {@render UI.copyBtn(nameCopy)}
+          </div>
+          <div class="ui-meta ui-row gap-y-1 font-sans">
+            {#if p.meta?.first_seen}
+              <span title={i18n.t.excel.directory.debutTooltip} class={DEBUT_C}>
+                {fmt(f.metaDebut, { version: p.meta.first_seen })}
+              </span>
+            {/if}
+            {#each metaItems as [text, lang], i (i)}
+              {#if i > 0}<span aria-hidden="true">·</span>{/if}<span
+                {lang}
+                class="font-mono tabular-nums"
+              >
+                {text}
+              </span>
+            {/each}
+          </div>
+        </div>
+        <div class="ui-row shrink-0">
+          {@render UI.localeSwitcher(locale, p.onLocaleSwitch, locales)}
+          {@render UI.secondaryToggle(flip, secLoc !== null, p.onSecondaryToggle)}
+          <UI.AppLink href={searchHref} prefetch class={SEARCH_C}>
+            <Ic.Search class="size-3.5" />{f.searchInTextSlice}<Ic.ArrowUpRight
+              class="size-3.5 text-muted-foreground"
+            />
+          </UI.AppLink>
+        </div>
+      </div>
+      <nav aria-label={i18n.t.common.viewsAria} class="ui-tab-bar border-b-0">
+        {#each tabs as [id, href, label, Icon] (id)}
+          <UI.AppLink {href} prefetch {...actA(p.activeTab === id)} class={tabC(id)}>
+            <Icon class="size-4" />{label}{#if id === "diff" && diff}{@render diffCountRow(
+                diff,
+              )}{/if}
+          </UI.AppLink>
+        {/each}
+      </nav>
+    </header>
+    {@render p.children(openH, hist !== null)}
   </div>
   <KeyHistoryDrawer
-    target={historyTarget}
-    versions={p.versions}
-    shortSha={p.bundle.short_sha}
-    stacked={p.stacked ?? false}
-    onClose={() => (historyTarget = null)}
+    target={hist}
+    {versions}
+    shortSha={sha}
+    stacked={!!p.stacked}
+    onClose={closeH}
   />
 </AppShell>

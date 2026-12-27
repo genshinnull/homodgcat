@@ -1,17 +1,10 @@
 <script lang="ts" module>
-  export interface FilterPillOption<T extends string | number | null = string | null> {
-    readonly value: T;
-    readonly label: string;
-    readonly code?: string;
-    readonly count?: string | number;
-    readonly href?: string;
-    readonly disabled?: boolean;
-    readonly tone?: "default" | "add" | "mod" | "del" | "warn";
-  }
+  export type { FilterPillOption } from "@/components/shared/ui.svelte";
 </script>
 
 <script lang="ts" generics="T extends string | number | null">
   import AppLink from "@/components/shared/AppLink.svelte";
+  import type { FilterPillOption } from "@/components/shared/ui.svelte";
   import { cn } from "@/lib/utils.ts";
 
   interface Props {
@@ -23,21 +16,10 @@
     class?: string;
   }
 
-  const ACTIVE_TONES = {
-    default:
-      "border-primary bg-primary text-primary-foreground hover:border-primary hover:bg-primary",
-    add: "border-diff-add-border bg-diff-add text-diff-add-foreground",
-    mod: "border-diff-mod-border bg-diff-mod text-diff-mod-foreground",
-    del: "border-diff-del-border bg-diff-del text-diff-del-foreground",
-    warn: "border-warning-border bg-warning text-warning-foreground",
-  } as const;
-
   let p: Props = $props();
-  const pillCls = (opt: FilterPillOption<T>, active: boolean): string =>
-    cn("ui-pill", p.size === "md" && "h-8", active && ACTIVE_TONES[opt.tone ?? "default"]);
 </script>
 
-{#snippet pillContent(opt: FilterPillOption<string | number | null>)}
+{#snippet inner(opt: FilterPillOption<string | number | null>)}
   <span>{opt.label}</span>
   {#if opt.code !== undefined}<span lang="en" class="font-mono text-[10px] opacity-75">
       {opt.code}
@@ -47,30 +29,32 @@
     </span>{/if}
 {/snippet}
 
-<div
-  role="group"
-  aria-label={p.ariaLabel}
-  class={cn("flex flex-wrap items-center gap-1.5", p.class)}
->
+<div role="group" aria-label={p.ariaLabel} class={cn("ui-row-sm", p.class)}>
   {#each p.options as opt (opt.value ?? "__all__")}
     {const active = $derived(p.value === opt.value)}
+    {const activeAttr = $derived(
+      active ? (!opt.tone || opt.tone === "default" ? "" : opt.tone) : undefined,
+    )}
+    {const cls = $derived(cn("ui-pill", p.size === "md" && "h-8"))}
     {#if opt.href !== undefined}
       <AppLink
         href={opt.href}
         aria-current={active ? "page" : undefined}
-        class={pillCls(opt, active)}
+        data-active={activeAttr}
+        class={cls}
       >
-        {@render pillContent(opt)}
+        {@render inner(opt)}
       </AppLink>
     {:else}
       <button
         type="button"
         disabled={opt.disabled}
         aria-pressed={active}
+        data-active={activeAttr}
         onclick={() => !opt.disabled && opt.value !== p.value && p.onSelect?.(opt.value)}
-        class={pillCls(opt, active)}
+        class={cls}
       >
-        {@render pillContent(opt)}
+        {@render inner(opt)}
       </button>
     {/if}
   {/each}

@@ -5,11 +5,7 @@
   import TextSearchWorkspace from "@/components/search/TextSearchWorkspace.svelte";
   import type { TextSearchPageProps } from "@/generated/types";
   import { i18n } from "@/lib/i18n.svelte.ts";
-  import {
-    buildTextSearchUrl,
-    channelHasDialogue,
-    switchTextSearchChannel,
-  } from "@/lib/search-url.ts";
+  import * as S from "@/lib/search-url.ts";
 
   let p: TextSearchPageProps = $props();
   const s = $derived(p.state);
@@ -26,6 +22,16 @@
       .filter(Boolean)
       .join(" — "),
   );
+  const onChannelSwitch = (next: S.Channel) =>
+    router.get(
+      S.buildTextSearchUrl(
+        S.switchTextSearchChannel(s, next, { versions: p.versions, bundle: p.bundle }),
+        {
+          changelogMode: false,
+          hasChannelDialogue: S.channelHasDialogue(p.bundle, next),
+        },
+      ),
+    );
 </script>
 
 <svelte:head><title>{pageTitle}</title></svelte:head>
@@ -35,18 +41,10 @@
   channel={s.channel}
   locale={s.locale}
   activeNav="text"
-  onChannelSwitch={(next) =>
-    router.get(
-      buildTextSearchUrl(
-        switchTextSearchChannel(s, next, { versions: p.versions, bundle: p.bundle }),
-        { changelogMode: false, hasChannelDialogue: channelHasDialogue(p.bundle, next) },
-      ),
-    )}
+  {onChannelSwitch}
 >
-  <div class="flex flex-col gap-4">
-    <div class="flex min-h-8.5 flex-wrap items-center justify-between gap-3">
-      <h1 class="text-xl font-semibold tracking-tight">{i18n.t.search.pageTitle}</h1>
-    </div>
+  <div class="ui-stack">
+    <div class="ui-between min-h-8.5"><h1 class="ui-h1">{i18n.t.search.pageTitle}</h1></div>
     <TextSearchWorkspace
       bundle={p.bundle}
       versions={p.versions}

@@ -1,54 +1,56 @@
+<script lang="ts" module>
+  import * as UI from "@/components/shared";
+  import { i18n } from "@/lib/i18n.svelte.ts";
+  export { pageSizeToggle };
+</script>
+
 <script lang="ts">
   import { config, router } from "@inertiajs/svelte";
-  import ChevronLeft from "@lucide/svelte/icons/chevron-left";
-  import ChevronRight from "@lucide/svelte/icons/chevron-right";
   import type { Attachment } from "svelte/attachments";
 
-  import { AppLink } from "@/components/shared";
-  import { i18n } from "@/lib/i18n.svelte.ts";
+  import * as Ic from "@/components/shared/icons.ts";
   import { cn } from "@/lib/utils.ts";
 
-  interface Props {
+  const NAV =
+    "ui-btn h-auto min-h-11 min-w-11 gap-1 min-[420px]:px-3 sm:h-9 sm:min-h-0 sm:min-w-0 sm:rounded-md sm:px-2.5";
+  const DIS =
+    "border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground select-none hover:bg-disabled-pill";
+  const JBTN =
+    "ui-btn h-auto min-h-11 border-primary bg-primary font-semibold text-primary-foreground hover:bg-primary/90 sm:h-9 sm:min-h-0 sm:rounded-md sm:border-border sm:bg-surface-subtle sm:font-medium sm:text-foreground sm:hover:bg-muted";
+  let p: {
     page: number;
     total: number;
     limit: number;
     maxOffset?: number | null;
-    buildPageUrl: (targetPage: number) => string;
-  }
-
-  let { page, total, limit, maxOffset = null, buildPageUrl }: Props = $props();
+    buildPageUrl: (page: number) => string;
+  } = $props();
   const uid = $props.id();
-  const p = $derived(i18n.t.search.pagination);
-  const currentUrl = $derived(buildPageUrl(page));
-  let jumpDraft = $derived.by(() => (void currentUrl, String(page)));
-
-  const rawPages = $derived(limit > 0 ? Math.ceil(total / limit) : 0);
-  const maxPages = $derived(
-    maxOffset !== null && limit > 0 ? Math.max(1, Math.ceil(maxOffset / limit)) : null,
-  );
-  const totalPages = $derived(maxPages !== null ? Math.min(rawPages, maxPages) : rawPages);
-  const nextHref = $derived(page < totalPages ? buildPageUrl(page + 1) : null);
-  const fmtTotal = $derived(i18n.num(totalPages));
-  const jumpDirty = $derived(/^\d+$/.test(jumpDraft.trim()) && jumpDraft.trim() !== String(page));
-
+  const { fmt, num } = i18n;
+  const msg = $derived(i18n.t.search.pagination);
+  let jumpDraft = $derived.by(() => (void p.buildPageUrl(p.page), String(p.page)));
+  const totalPages = $derived.by(() => {
+    if (p.limit <= 0) return 0;
+    const raw = Math.ceil(p.total / p.limit);
+    return p.maxOffset != null ? Math.min(raw, Math.max(1, Math.ceil(p.maxOffset / p.limit))) : raw;
+  });
+  const fmtTotal = $derived(num(totalPages));
+  const jumpDirty = $derived(/^\d+$/.test(jumpDraft.trim()) && jumpDraft.trim() !== String(p.page));
   const pageTokens = $derived.by(() => {
     if (totalPages <= 1) return [];
-    const nums = [...new Set([1, page - 1, page, page + 1, totalPages])]
+    const ns = [...new Set([1, p.page - 1, p.page, p.page + 1, totalPages])]
       .filter((n) => n >= 1 && n <= totalPages)
       .toSorted((a, b) => a - b);
-    return nums.flatMap((n, i) => (i > 0 && n - nums[i - 1]! > 1 ? [-nums[i - 1]!, n] : [n]));
+    return ns.flatMap((n, i) => (i && n - ns[i - 1]! > 1 ? [-ns[i - 1]!, n] : [n]));
   });
-
   const prefetchNext: Attachment<HTMLElement> = (nav) => {
-    const href = nextHref;
-    const saveData =
+    const href = p.page < totalPages ? p.buildPageUrl(p.page + 1) : null;
+    const save =
       typeof navigator !== "undefined" &&
-      (navigator as Navigator & { readonly connection?: { readonly saveData?: boolean } })
-        .connection?.saveData;
-    if (href === null || typeof IntersectionObserver === "undefined" || saveData) return;
+      (navigator as { connection?: { saveData?: boolean } }).connection?.saveData;
+    if (!href || typeof IntersectionObserver === "undefined" || save) return;
     const obs = new IntersectionObserver(
-      (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
+      (es) => {
+        if (!es.some((e) => e.isIntersecting)) return;
         obs.disconnect();
         router.prefetch(href, { method: "get" }, { cacheFor: config.get("prefetch.cacheFor") });
       },
@@ -57,113 +59,97 @@
     obs.observe(nav);
     return () => obs.disconnect();
   };
-
-  function submitJump(e: SubmitEvent): void {
+  const submitJump = (e: SubmitEvent) => {
     e.preventDefault();
-    const n = /^\d+$/.test(jumpDraft.trim()) ? Number.parseInt(jumpDraft.trim(), 10) : Number.NaN;
-    const target = Number.isSafeInteger(n) ? Math.max(1, Math.min(totalPages, n)) : page;
-    if (target === page) jumpDraft = String(page);
-    else router.visit(buildPageUrl(target), { method: "get" });
-  }
+    const raw = jumpDraft.trim();
+    const n = /^\d+$/.test(raw) ? Number.parseInt(raw, 10) : NaN;
+    const target = Number.isSafeInteger(n) ? Math.max(1, Math.min(totalPages, n)) : p.page;
+    if (target === p.page) jumpDraft = String(p.page);
+    else router.visit(p.buildPageUrl(target), { method: "get" });
+  };
 </script>
 
-{#snippet navBtn(dir: "prev" | "next", mobile: boolean)}
-  {const ok = $derived(dir === "prev" ? page > 1 : page < totalPages)}
-  {const label = $derived(dir === "prev" ? p.previous : p.next)}
+{#snippet pageSizeToggle(sizes: readonly number[], value: number, onSelect: (n: number) => void)}
+  <UI.SegmentedToggle
+    options={sizes.map((v) => ({ value: v, label: i18n.fmt(i18n.t.common.perPage, { count: v }) }))}
+    {value}
+    {onSelect}
+    ariaLabel={i18n.t.common.pageSizeLabel}
+    size="responsive"
+    mono
+  />
+{/snippet}
+{#snippet navBtn(prev: boolean)}
+  {const ok = $derived(prev ? p.page > 1 : p.page < totalPages)}
+  {const label = $derived(prev ? msg.previous : msg.next)}
+  {const Icon = $derived(prev ? Ic.ChevronLeft : Ic.ChevronRight)}
   {const cls = $derived(
-    cn(
-      "ui-btn gap-1",
-      mobile ? "h-auto min-h-11 min-w-11 min-[420px]:px-3" : "h-9 rounded-md",
-      !ok &&
-        "border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground select-none hover:bg-disabled-pill",
-    ),
+    cn(NAV, prev ? "order-1 sm:order-none" : "order-3 flex-row-reverse sm:order-none", !ok && DIS),
   )}
-  {#snippet body()}
-    {#if dir === "prev"}<ChevronLeft class="size-4" aria-hidden="true" />{/if}
-    <span class={mobile ? "hidden min-[420px]:inline" : undefined}>{label}</span>
-    {#if dir === "next"}<ChevronRight class="size-4" aria-hidden="true" />{/if}
-  {/snippet}
-  {#if ok}
-    <AppLink
-      href={buildPageUrl(dir === "prev" ? page - 1 : page + 1)}
+  {#snippet inner()}<Icon class="size-4" /><span class="hidden min-[420px]:inline">
+      {label}
+    </span>{/snippet}
+  {#if ok}<UI.AppLink
+      href={p.buildPageUrl(p.page + (prev ? -1 : 1))}
       prefetch
-      aria-label={mobile ? label : undefined}
+      aria-label={label}
       class={cls}
     >
-      {@render body()}
-    </AppLink>
-  {:else}
-    <a role="link" aria-disabled="true" aria-label={mobile ? label : undefined} class={cls}>
-      {@render body()}
-    </a>
-  {/if}
-{/snippet}
-
-{#snippet jumpForm(mobile: boolean)}
-  {const id = $derived(`${uid}-jump-${mobile ? "m" : "d"}`)}
-  <form onsubmit={submitJump} class={cn("flex items-center gap-1.5", mobile && "min-w-0")}>
-    <label class="sr-only" for={id}>{p.jumpLabel}</label>
-    <input
-      {id}
-      type="text"
-      inputmode="numeric"
-      pattern="[0-9]*"
-      autocomplete="off"
-      bind:value={jumpDraft}
-      class={cn(
-        "ui-input text-center font-mono tabular-nums",
-        mobile ? "h-11 w-12 px-1.5 text-sm font-medium" : "h-9 w-16 rounded-md px-2 text-xs",
-      )}
-    />
-    {#if mobile}<span class="ui-meta shrink-0">{i18n.fmt(p.jumpOf, { total: fmtTotal })}</span>{/if}
-    {#if !mobile || jumpDirty}
-      <button
-        type="submit"
-        data-variant={mobile ? "primary" : "subtle"}
-        class={cn(
-          "ui-btn",
-          mobile ? "h-auto min-h-11 font-semibold" : "h-9 rounded-md border-border",
-        )}
-      >
-        {p.jumpButton}
-      </button>
-    {/if}
-  </form>
+      {@render inner()}
+    </UI.AppLink>{:else}<a role="link" aria-disabled="true" aria-label={label} class={cls}>
+      {@render inner()}
+    </a>{/if}
 {/snippet}
 
 {#if totalPages > 1}
-  <nav {@attach prefetchNext} aria-label={p.ariaLabel} class="border-t border-border-subtle pt-4">
-    <div class="flex items-center justify-between gap-1.5 sm:hidden">
-      {@render navBtn("prev", true)}{@render jumpForm(true)}{@render navBtn("next", true)}
-    </div>
-    <div class="hidden sm:flex sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
-      <div class="flex flex-wrap items-center gap-1">
-        {@render navBtn("prev", false)}
+  <nav {@attach prefetchNext} aria-label={msg.ariaLabel} class="border-t border-border-subtle pt-4">
+    <div class="ui-between gap-1.5 sm:gap-3">
+      <div class="contents sm:flex sm:flex-wrap sm:items-center sm:gap-1">
+        {@render navBtn(true)}
         {#each pageTokens as tok (tok)}
-          {#if tok < 0}
-            <span
+          {#if tok < 0}<span
               aria-hidden="true"
-              class="ui-meta inline-flex h-9 items-center px-1.5 select-none"
+              class="ui-meta hidden h-9 items-center px-1.5 select-none sm:inline-flex"
             >
               …
-            </span>
-          {:else}
-            <AppLink
-              href={buildPageUrl(tok)}
+            </span>{:else}<UI.AppLink
+              href={p.buildPageUrl(tok)}
               prefetch
-              aria-current={tok === page ? "page" : undefined}
-              data-active={tok === page ? "" : undefined}
-              class="ui-btn h-9 min-w-9 rounded-md font-mono tabular-nums"
+              aria-current={tok === p.page ? "page" : undefined}
+              data-active={tok === p.page ? "" : undefined}
+              class="ui-btn hidden h-9 min-w-9 rounded-md font-mono tabular-nums sm:inline-flex"
             >
-              {i18n.num(tok)}
-            </AppLink>
-          {/if}
+              {num(tok)}
+            </UI.AppLink>{/if}
         {/each}
-        {@render navBtn("next", false)}
+        {@render navBtn(false)}
       </div>
-      <div class="flex items-center gap-2.5">
-        <span class="ui-meta">{i18n.fmt(p.pageOf, { page: i18n.num(page), total: fmtTotal })}</span>
-        {#if totalPages > 5}{@render jumpForm(false)}{/if}
+      <div class="contents sm:flex sm:items-center sm:gap-2.5">
+        <span class="ui-meta hidden sm:inline">
+          {fmt(msg.pageOf, { page: num(p.page), total: fmtTotal })}
+        </span>
+        <form
+          onsubmit={submitJump}
+          class={cn(
+            "order-2 flex min-w-0 items-center gap-1.5 sm:order-none",
+            totalPages <= 5 && "sm:hidden",
+          )}
+        >
+          <label class="sr-only" for={`${uid}-jump`}>{msg.jumpLabel}</label>
+          <input
+            id={`${uid}-jump`}
+            type="text"
+            inputmode="numeric"
+            pattern="[0-9]*"
+            autocomplete="off"
+            bind:value={jumpDraft}
+            class="ui-input h-11 w-12 px-1.5 text-center font-mono text-sm font-medium tabular-nums sm:h-9 sm:w-16 sm:rounded-md sm:px-2 sm:text-xs sm:font-normal"
+          />
+          <span class="ui-meta shrink-0 sm:hidden">/ {fmtTotal}</span>
+          <button type="submit" class={cn(JBTN, !jumpDirty && "hidden sm:inline-flex")}>
+            {i18n.t.common.jump}
+          </button>
+        </form>
       </div>
     </div>
   </nav>
