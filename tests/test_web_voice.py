@@ -1,1106 +1,349 @@
 from __future__ import annotations
 
 import http.server
-import importlib
 import json
-import sqlite3
+import sys
 import threading
-from collections.abc import Generator
+from collections.abc import Sequence
 from compression import zstd
-from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from contextlib import closing
 from pathlib import Path
 from typing import override
 
 import anyio
 import pytest
 from click.testing import CliRunner
-from litestar import Litestar
 from litestar.testing import AsyncTestClient
 
-from homodgcat.bundle.manifest import build_manifest, write_manifest
-from homodgcat.bundle.models import (
-    LOCALE_CHS,
-    LOCALE_EN,
-    REF_KIND_DIALOGUE,
-    SQLITE_FILENAME,
-    TEXT_SOURCE_TEXTMAP,
-    EffectiveLatest,
-    EffectiveLatestChannel,
-)
+from homodgcat.bundle.models import REF_KIND_DIALOGUE
 from homodgcat.cli import main as cli_group
-from homodgcat.core.tokenize import normalize_for_search
 from homodgcat.core.version import encode_version
-from homodgcat.pipeline.schema_sql import INDEXES_DDL, TABLES_DDL
-from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
-from homodgcat.web.app import create_app
-from homodgcat.web.models import WEB_EXPORTED_TYPES
-from homodgcat.web.runner import (
-    DevOptions,
-    ServeOptions,
-    WebBuildOptions,
-    build_dev_env,
-    build_serve_env,
-    build_web_build_env,
-)
-from homodgcat.web.settings import WebSettings, load_web_settings, normalize_voice_url
-from homodgcat.web.state import WebRuntime
-from homodgcat.web.typegen import render_typescript_types
-from homodgcat.web.voice import (
-    LOCAL_VOICE_BASE_URL,
-    VOICE_INDEX_FILENAME,
-    ByteRange,
-    VoiceIndex,
-    VoiceManager,
-    etag_matches,
-    parse_byte_range,
-)
+from homodgcat.web import runner, settings, state, voice
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-WEB_ROOT = REPO_ROOT / "web"
+from ._fixtures import assert_raises
+from ._sql_fixtures import SqliteBundleBuilder
+from ._web_helpers import WEB_ROOT, build_test_app, get_inertia
+
+_PAQ, _VURL, _L2 = "vo_aq/vo_npc", "https://storage.homodgcat.wiki/voice", ["zh-cn", "en-us"]
+_S1, _S2A, _S2B = (f"{_PAQ}/vo_lyaq001_6_changshun_{s}" for s in ("01", "02a", "02b"))
+_EU, _ED, _ER = "HOMODGCAT_VOICE_URL", "HOMODGCAT_VOICE_DIR", "HOMODGCAT_VOICE_REFRESH_SECONDS"
+_Q1, _T1 = "/dialogue/collections/quest:1000", "/dialogue/conversations/talk:10001"
+_IDX, _VM = voice.VOICE_INDEX_FILENAME, {"7": "7.3", "5": "5.0", "-": "-", "": ""}
+_CFG = {"base_url": "/_voice", "ext": ".m4a", "mime_type": "audio/mp4", "languages": _L2}
+_PFX = {"A": "VO_AQ/VO_NPC/vo_", "E": "VO_EQ/vo_", "F": "VO_FREETALK/vo_"}
+_V0 = "10002101,0,A,LYAQ001_6_changshun_01,0,7,7 10002102,0,A,LYAQ001_6_changshun_02a,2,7,7"
+_V1 = "10002102,1,A,LYAQ001_6_changshun_02b,1,7, 10002103,0,A,MISSING_beta_only,0,-,"
+_V2 = "10002201,0,A,UNATTACHED_01,0,7,7 20001001,0,E,ANECDOTE_01,0,7,7 30001001,0,F,LISA_cn,0,5,"
+_V3 = "30002001,0,F,POOL_p2,0,7,7 9000101,0,A,R_sub,0,7,7 9000201,0,A,R_u,0,7, 9000301,0,E,R_a,0,7,"
+_V4 = "9000401,0,F,RED_p1,0,7, 9000501,0,F,RED_p2,0,,7"
+_SPECS = [x.split(",") for x in f"{_V0} {_V1} {_V2} {_V3} {_V4}".split()]
 
 
-def _make_voice_index_bytes(
-    rows: list[tuple[str, ...]],
-    *,
-    languages: list[str] | None = None,
-    revision: str = "rev000000001",
-    ext: str = ".m4a",
-    mime_type: str = "audio/mp4",
-    fmt: str = "m4a",
-    schema_version: int = 1,
-) -> bytes:
-    langs = ["zh-cn", "en-us"] if languages is None else languages
-    meta = {
-        "schema_version": schema_version,
-        "format": fmt,
-        "ext": ext,
-        "mime_type": mime_type,
-        "languages": langs,
-        "revision": revision,
-        "generated_at_utc": "2026-12-24T00:00:00Z",
-    }
-    lines = [
-        "# " + json.dumps(meta, separators=(",", ":")),
-        "\t".join(["stem", *langs]),
-        *("\t".join(row) for row in sorted(rows, key=lambda r: r[0])),
-    ]
-    payload = ("\n".join(lines) + "\n").encode("utf-8")
-    return zstd.compress(payload)
+def _mk_idx(rows: Sequence[tuple[str, ...]], langs: Sequence[str] = _L2, **kw: object) -> bytes:
+    m0 = {"schema_version": 1, "format": "m4a", "ext": ".m4a", "mime_type": "audio/mp4"}
+    m1 = {"languages": list(langs), "revision": "rev000000001", "generated_at_utc": "2026-12-24"}
+    hdr = "# " + json.dumps(m0 | m1 | kw, separators=(",", ":"))
+    txt = "\n".join((hdr, "\t".join(["stem", *langs]), *("\t".join(r) for r in sorted(rows))))
+    return zstd.compress(f"{txt}\n".encode())
 
 
-def _make_stub_web_env(tmp_path: Path) -> tuple[Path, Path]:
-    web_root = tmp_path / "web"
-    templates_dir = web_root / "templates"
-    templates_dir.mkdir(parents=True, exist_ok=True)
-    (templates_dir / "base.html.j2").write_text(
-        (WEB_ROOT / "templates" / "base.html.j2").read_text(encoding="utf-8"),
-        encoding="utf-8",
-    )
-    public_dir = web_root / "public"
-    public_dir.mkdir(exist_ok=True)
-    (public_dir / "favicon.ico").write_bytes(b"\x00\x00\x01\x00ico-stub")
-    assets_dir = web_root / "dist"
-    (assets_dir / "assets").mkdir(parents=True, exist_ok=True)
-    (assets_dir / "favicon.ico").write_bytes(b"\x00\x00\x01\x00ico-stub")
-    (assets_dir / "assets" / "main-test1234.js").write_text("console.log('ok');", encoding="utf-8")
-    (assets_dir / "assets" / "main-test1234.css").write_text("body {}", encoding="utf-8")
-    manifest = {
-        "src/main.ts": {
-            "file": "assets/main-test1234.js",
-            "css": ["assets/main-test1234.css"],
-            "isEntry": True,
-            "src": "src/main.ts",
-        }
-    }
-    (assets_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    return web_root, assets_dir
-
-
-def _build_voice_dialogue_bundle(bundle_dir: Path) -> Path:
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-    db_path = bundle_dir / SQLITE_FILENAME
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
-        for ddl in (*TABLES_DDL, *INDEXES_DDL):
-            conn.execute(ddl)
-        v_rel = encode_version("7.3")
-        conn.execute("INSERT INTO versions VALUES (?, '7.3', 'REL', 0, 1, 1, 1)", (v_rel,))
-        conn.execute("INSERT INTO version_spans VALUES (1, '7.3', '7.3')")
-        text_rows = [
-            (1, LOCALE_CHS, TEXT_SOURCE_TEXTMAP, "长顺台词一", "k1"),
-            (2, LOCALE_EN, TEXT_SOURCE_TEXTMAP, "Changshun line one", "k1"),
-            (3, LOCALE_CHS, TEXT_SOURCE_TEXTMAP, "长顺双性别台词", "k2"),
-            (4, LOCALE_EN, TEXT_SOURCE_TEXTMAP, "Changshun twin line", "k2"),
-            (5, LOCALE_CHS, TEXT_SOURCE_TEXTMAP, "测试服无音频台词", "k3"),
-            (6, LOCALE_EN, TEXT_SOURCE_TEXTMAP, "Unindexed beta line", "k3"),
-            (7, LOCALE_CHS, TEXT_SOURCE_TEXTMAP, "未挂接对话台词", "k4"),
-            (8, LOCALE_EN, TEXT_SOURCE_TEXTMAP, "Unattached talk line", "k4"),
-            (9, LOCALE_CHS, TEXT_SOURCE_TEXTMAP, "逸闻台词", "k5"),
-            (10, LOCALE_EN, TEXT_SOURCE_TEXTMAP, "Anecdote line", "k5"),
-            (11, LOCALE_CHS, TEXT_SOURCE_TEXTMAP, "自由池第一页", "k6"),
-            (12, LOCALE_EN, TEXT_SOURCE_TEXTMAP, "Pool page one", "k6"),
-            (13, LOCALE_CHS, TEXT_SOURCE_TEXTMAP, "自由池第二页", "k7"),
-            (14, LOCALE_EN, TEXT_SOURCE_TEXTMAP, "Pool page two", "k7"),
-        ]
-        conn.executemany(
-            "INSERT INTO distinct_texts VALUES (?, ?, ?, ?, '', ?, 1, 0, 1)",
-            [(doc_id, loc, src, txt, v_rel) for doc_id, loc, src, txt, _ in text_rows],
-        )
-        conn.executemany(
-            "INSERT INTO text_records VALUES (?, ?, ?, ?, ?, 1, 1, 0, 1, ?, 0)",
-            [
-                (doc_id, loc, src, key, v_rel, REF_KIND_DIALOGUE)
-                for doc_id, loc, src, _, key in text_rows
-            ],
-        )
-        conn.execute("INSERT INTO talk_role_types VALUES (1, 'TALK_ROLE_NPC')")
-        conn.execute(
-            "INSERT INTO speakers VALUES "
-            "(1, '长顺', 'Changshun', ?, ?, 1, 0, '[\"TALK_ROLE_NPC\"]', '[]', '[100]', '[]', "
-            "7, 0, 0, 0, 0, 0)",
-            (normalize_for_search("长顺"), normalize_for_search("Changshun")),
-        )
-        conn.executemany(
-            "INSERT INTO dialogue_collections VALUES "
-            "('REL', ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?)",
-            [
-                (
-                    "quest:1000",
-                    "quest",
-                    "AQ",
-                    1000,
-                    1000,
-                    "测试任务",
-                    "Voice Test Quest",
-                    normalize_for_search("测试任务"),
-                    normalize_for_search("Voice Test Quest"),
-                    4,
-                    2,
-                    2,
-                    4,
-                ),
-                (
-                    "anecdote:1",
-                    "anecdote",
-                    None,
-                    1,
-                    1,
-                    "测试逸闻",
-                    "Voice Test Anecdote",
-                    normalize_for_search("测试逸闻"),
-                    normalize_for_search("Voice Test Anecdote"),
-                    1,
-                    1,
-                    1,
-                    1,
-                ),
-                (
-                    "talk_type:FREE",
-                    "talk_type",
-                    None,
-                    10,
-                    None,
-                    "自由对话",
-                    "Free Talk",
-                    normalize_for_search("自由对话"),
-                    normalize_for_search("Free Talk"),
-                    2,
-                    2,
-                    2,
-                    2,
-                ),
-            ],
-        )
-        conn.execute(
-            "INSERT INTO quests VALUES ('REL', 1000, 'quest:1000', NULL, 0, NULL, NULL, NULL)"
-        )
-        conn.execute(
-            "INSERT INTO subquests VALUES ('REL', 100001, 1000, 1, '子任务', 'Subquest', '', '')"
-        )
-        conn.executemany(
-            "INSERT INTO conversations VALUES "
-            "(?, ?, ?, ?, 'talk', ?, 'FREE', ?, ?, 1, 0, NULL, '', '', 0, '')",
-            [
-                (1, "talk:10001", "quest:1000", 100001, 10001, 0, 3),
-                (2, "talk:10002", "quest:1000", None, 10002, 1, 1),
-                (3, "talk:20001", "anecdote:1", None, 20001, 0, 1),
-                (4, "talk:30001", "talk_type:FREE", None, 30001, 0, 1),
-                (5, "talk:30002", "talk_type:FREE", None, 30002, 1, 1),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO dialogue_lines VALUES "
-            "(?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, NULL, 1, '100', 0, '', 1, 0)",
-            [
-                (1, 1, "quest:1000", 0, 10002101, "k1", 1, 2),
-                (2, 1, "quest:1000", 1, 10002102, "k2", 3, 4),
-                (3, 1, "quest:1000", 2, 10002103, "k3", 5, 6),
-                (4, 2, "quest:1000", 0, 10002201, "k4", 7, 8),
-                (5, 3, "anecdote:1", 0, 20001001, "k5", 9, 10),
-                (6, 4, "talk_type:FREE", 0, 30001001, "k6", 11, 12),
-                (7, 5, "talk_type:FREE", 0, 30002001, "k7", 13, 14),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO redacted_talks VALUES (?, 'REL', ?, ?, ?, 'talk', ?, 1, 1, 0, '[]', '[]')",
-            [
-                (1, "quest:1000", 0, 100001, 90001),
-                (2, "quest:1000", 1, None, 90002),
-                (3, "anecdote:1", 0, None, 90003),
-                (4, "talk_type:FREE", 0, None, 90004),
-                (5, "talk_type:FREE", 1, None, 90005),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO redacted_lines VALUES (?, 0, 0, ?, ?, '', '', '')",
-            [
-                (1, 9000101, "rk1"),
-                (2, 9000201, "rk2"),
-                (3, 9000301, "rk3"),
-                (4, 9000401, "rk4"),
-                (5, 9000501, "rk5"),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO dialogue_voice_refs VALUES (0, ?, ?, ?, ?, 1, 0)",
-            [
-                (10002101, 0, "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_01", 0),
-                (10002102, 0, "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a", 2),
-                (10002102, 1, "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02b", 1),
-                (10002103, 0, "VO_AQ/VO_NPC/vo_MISSING_beta_only", 0),
-                (10002201, 0, "VO_AQ/VO_NPC/vo_UNATTACHED_01", 0),
-                (20001001, 0, "VO_EQ/vo_ANECDOTE_01", 0),
-                (30001001, 0, "VO_FREETALK/vo_LISA_cn_only", 0),
-                (30002001, 0, "VO_FREETALK/vo_POOL_page2", 0),
-                (9000101, 0, "VO_AQ/VO_NPC/vo_REDACTED_subquest", 0),
-                (9000201, 0, "VO_AQ/VO_NPC/vo_REDACTED_unattached", 0),
-                (9000301, 0, "VO_EQ/vo_REDACTED_anecdote", 0),
-                (9000401, 0, "VO_FREETALK/vo_REDACTED_pool_p1", 0),
-                (9000501, 0, "VO_FREETALK/vo_REDACTED_pool_p2", 0),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO collection_speaker_counts VALUES ('REL', ?, 1, ?, ?, 0, '[]', '[]')",
-            [
-                ("quest:1000", 4, 4),
-                ("anecdote:1", 1, 1),
-                ("talk_type:FREE", 2, 2),
-            ],
-        )
-        conn.commit()
-    build_tantivy_indexes(bundle_dir, db_path, heap_size=15_000_000, num_threads=1, max_workers=1)
-    manifest = build_manifest(
-        bundle_dir=bundle_dir,
-        latest_rel="7.3",
-        previous_rel=None,
-        latest_beta=None,
-        previous_beta_base=None,
-        effective_latest=EffectiveLatest(
-            rel=EffectiveLatestChannel(
-                textmap="7.3", readable="7.3", subtitle="7.3", dialogue="7.3"
-            ),
-            beta=None,
-        ),
-    )
-    write_manifest(bundle_dir, manifest)
-    return bundle_dir
-
-
-def _build_voice_app(
-    bundle_dir: Path,
-    tmp_path: Path,
-    *,
-    voice_url: str | None = None,
-    voice_dir: Path | None = None,
-    voice_refresh_seconds: int = 0,
-) -> Litestar:
-    web_root, assets_dir = _make_stub_web_env(tmp_path)
-    settings = WebSettings(
-        bundle_dir=bundle_dir,
-        web_root=web_root,
-        bundle_output_dir=assets_dir,
-        asset_url="/static/",
-        dev_mode=False,
-        debug=False,
-        log_json=False,
-        cache_max_entries=32,
-        voice_url=voice_url,
-        voice_dir=voice_dir,
-        voice_refresh_seconds=voice_refresh_seconds,
-    )
-    return create_app(settings=settings, enable_vite=True)
-
-
-@dataclass(slots=True)
-class _RemoteServerState:
-    status_code: int = 200
-    payload: bytes = b""
-    etag: str | None = '"etag-v1"'
-    requests: list[tuple[str, str | None]] = field(default_factory=list)
-
-
-@contextmanager
-def _remote_voice_server(
-    state: _RemoteServerState,
-) -> Generator[str]:
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            _ = (format, args)
-
-        def do_GET(self) -> None:
-            inm = self.headers.get("If-None-Match")
-            state.requests.append((self.path, inm))
-            if self.path != f"/{VOICE_INDEX_FILENAME}":
-                self.send_response(404)
-                self.end_headers()
-                return
-            if state.status_code != 200:
-                self.send_response(state.status_code)
-                self.end_headers()
-                return
-            if state.etag is not None and inm == state.etag:
-                self.send_response(304)
-                self.send_header("ETag", state.etag)
-                self.end_headers()
-                return
-            body = state.payload
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zstd")
-            self.send_header("Content-Length", str(len(body)))
-            if state.etag is not None:
-                self.send_header("ETag", state.etag)
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        host, port = server.server_address[:2]
-        yield f"http://{host}:{port}"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5.0)
-
-
-def test_voice_index_parsing_lookup_memory_and_validation() -> None:
-    raw = _make_voice_index_bytes(
-        [
-            ("vo_aq/vo_npc/vo_lyaq001_6_changshun_01", "7.3", "7.3"),
-            ("vo_aq/vo_npc/vo_lyaq001_6_changshun_02a", "7.3-2", "7.3"),
-            ("vo_freetalk/vo_lisa/vo_dialog_mdaq025_lisa_01", "5.0", ""),
-            ("vo_aq/popcorn _01", "6.1", "6.1"),
-            ("vo_aq/mu'izz_02", "", "6.2"),
-        ],
-        revision="abc123def456",
-    )
-    index = VoiceIndex.from_zst_bytes(raw)
-    assert index.revision == "abc123def456"
-    assert index.languages == ("zh-cn", "en-us")
-    assert index.ext == ".m4a"
-    assert index.mime_type == "audio/mp4"
-    assert index.stem_count == 5
-    assert index.memory_bytes == 5 * (8 + 2)
-
-    assert index.lookup("VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_02a") == {
-        "zh-cn": "7.3-2",
-        "en-us": "7.3",
-    }
-    assert index.lookup("vo_freetalk/vo_lisa/vo_dialog_mdaq025_lisa_01") == {"zh-cn": "5.0"}
-    assert index.lookup("VO_AQ/popcorn _01") == {"zh-cn": "6.1", "en-us": "6.1"}
-    assert index.lookup("VO_AQ/Mu'izz_02") == {"en-us": "6.2"}
-    assert index.lookup("vo_aq/missing") is None
-    assert index.lookup("") is None
-
-    resolved = index.resolve_stems(
-        [
-            "VO_AQ/VO_NPC/vo_LYAQ001_6_changshun_01",
-            "vo_aq/vo_npc/vo_lyaq001_6_changshun_01",
-            "vo_aq/missing",
-            "VO_FREETALK/VO_LISA/vo_dialog_mdaq025_lisa_01",
-        ]
-    )
-    assert resolved == {
-        "vo_aq/vo_npc/vo_lyaq001_6_changshun_01": {"zh-cn": "7.3", "en-us": "7.3"},
-        "vo_freetalk/vo_lisa/vo_dialog_mdaq025_lisa_01": {"zh-cn": "5.0"},
-    }
-
-    cfg = index.to_config_view(LOCAL_VOICE_BASE_URL)
-    assert cfg.base_url == "/_voice"
-    assert cfg.ext == ".m4a"
-    assert cfg.mime_type == "audio/mp4"
-    assert cfg.languages == ["zh-cn", "en-us"]
-
-    empty_idx = VoiceIndex.from_zst_bytes(_make_voice_index_bytes([], revision="empty000"))
-    assert empty_idx.stem_count == 0
-    assert empty_idx.lookup("vo_aq/anything") is None
-    assert empty_idx.resolve_stems(["vo_aq/anything"]) == {}
-
-    many_revs = _make_voice_index_bytes(
-        [(f"vo_test/line_{i:04d}", f"r{i}", f"e{i}") for i in range(260)],
-        revision="manyrevs",
-    )
-    wide_idx = VoiceIndex.from_zst_bytes(many_revs)
-    assert wide_idx.stem_count == 260
-    assert wide_idx.memory_bytes == 260 * (8 + 2 * 2)
-    assert wide_idx.lookup("vo_test/line_0259") == {"zh-cn": "r259", "en-us": "e259"}
-
-    four_lang = VoiceIndex.from_zst_bytes(
-        _make_voice_index_bytes(
-            [("vo_aq/a", "7.3", "7.3", "7.3", "")],
-            languages=["zh-cn", "en-us", "ja-jp", "ko-kr"],
-            revision="fourlang",
-        )
-    )
-    assert four_lang.lookup("vo_aq/a") == {"zh-cn": "7.3", "en-us": "7.3", "ja-jp": "7.3"}
-
-    for bad_bytes in (
-        b"",
-        b"not-zstd",
-        zstd.compress(b"no-meta-line\nstem\tzh-cn\n"),
-        _make_voice_index_bytes([], schema_version=2),
-        _make_voice_index_bytes([], ext="m4a"),
-        _make_voice_index_bytes([], languages=[]),
-        _make_voice_index_bytes([], languages=["zh-cn", "zh-cn"]),
-        _make_voice_index_bytes([], languages=["../bad"]),
-        zstd.compress(
-            b'# {"schema_version":1,"format":"m4a","ext":".m4a","mime_type":"audio/mp4",'
-            b'"languages":["zh-cn"],"revision":"r1","generated_at_utc":"2026-01-01T00:00:00Z"}\n'
-            b"stem\ten-us\n"
-        ),
-        zstd.compress(
-            b'# {"schema_version":1,"format":"m4a","ext":".m4a","mime_type":"audio/mp4",'
-            b'"languages":["zh-cn","en-us"],"revision":"r1",'
-            b'"generated_at_utc":"2026-01-01T00:00:00Z"}\n'
-            b"stem\tzh-cn\ten-us\n"
-            b"vo_aq/bad_cols\t7.3\n"
-        ),
-        _make_voice_index_bytes([("vo_aq/dup", "7.3", "7.3"), ("vo_aq/dup", "7.4", "7.4")]),
+@pytest.fixture(scope="module")
+def voice_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    b, rn = SqliteBundleBuilder(tmp_path_factory.mktemp("voice_bundle")), "TALK_ROLE_NPC"
+    b.versions(("7.3", "REL")).spans((1, "7.3", "7.3")).role_types((1, rn))
+    b.speaker(1, "长顺", "Changshun", roles_rel=(rn,), role_ids_rel=(100,), lines_rel=7)
+    for cid, kd, t, f, o, sid, ln, cv in (
+        ("quest:1000", "quest", "Q", "AQ", 1000, 1000, 4, 2),
+        ("anecdote:1", "anecdote", "A", None, 1, 1, 1, 1),
+        ("talk_type:FREE", "talk_type", "F", None, 10, None, 2, 2),
     ):
-        with pytest.raises((ValueError, zstd.ZstdError)):
-            VoiceIndex.from_zst_bytes(bad_bytes)
+        kw = {"fam": f, "order": o, "src_id": sid, "lines": ln, "convs": cv, "redacted": cv}
+        b.collection("REL", cid, kd, (t, t), voiced=ln, **kw).speaker_count("REL", cid, 1, ln)
+    b.quest("REL", 1000).subquest("REL", 100001, 1000, 1, ("S", "S"))
+    cm = {"q": "quest:1000", "a": "anecdote:1", "f": "talk_type:FREE"}
+    cv_s = "q:10001:0:3 q:10002:1:1 a:20001:0:1 f:30001:0:1 f:30002:1:1"
+    for cid, (ck, t_s, sq_s, n_s) in enumerate([x.split(":") for x in cv_s.split()], 1):
+        col, tid, sq, r, sub = cm[ck], int(t_s), int(sq_s), 90000 + cid, 100001 if cid == 1 else 0
+        s_id = sub or None
+        b.conv(cid, f"talk:{tid}", col, sub_id=s_id, talk_id=tid, seq=sq, lines=int(n_s))
+        rt_b = b.redacted_talk(cid, "REL", col, sq, sub_id=s_id, talk_id=r, voiced=1)
+        rt_b.redacted_line(cid, 0, r * 100 + 1, f"rk{cid}")
+    nids = list(dict.fromkeys(int(r[0]) for r in _SPECS if int(r[0]) >= 10_000_000))
+    vr, l_s = encode_version("7.3"), "1q0 1q1 1q2 2q0 3a0 4f0 5f0"
+    for i, (n, t) in enumerate(zip(nids, l_s.split(), strict=True), 1):
+        c, e, k = 2 * i - 1, 2 * i, f"k{i}"
+        b.text_pair(c, e, f"台词{i}", f"L{i}", vr, key=k, in_beta=0, rel_ref=REF_KIND_DIALOGUE)
+        b.line(i, int(t[0]), cm[t[1]], int(t[2]), n, k, chs=c, en=e, spk=1, rt_id=1, role_id="100")
+    for a, tk, p, s, g, _, _ in _SPECS:
+        b.voice_ref(int(a), _PFX[p] + s, take=int(tk), gender=int(g))
+    return b.finalize(latest_rel="7.3")[0]
 
 
-def test_parse_byte_range_and_etag_matches() -> None:
-    assert parse_byte_range("bytes=0-15", 100) == ByteRange(start=0, end=15)
-    assert parse_byte_range("BYTES=10-200", 100) == ByteRange(start=10, end=99)
-    assert parse_byte_range("bytes=90-", 100) == ByteRange(start=90, end=99)
-    assert parse_byte_range("bytes=-10", 100) == ByteRange(start=90, end=99)
-    assert parse_byte_range("bytes=-500", 100) == ByteRange(start=0, end=99)
+class _Rem:
+    def __init__(self, code: int, body: bytes, etag: str | None) -> None:
+        st, self.code, self.body, self.etag, idx_p = self, code, body, etag, f"/{_IDX}"
+        self.reqs: list[tuple[str, str | None]] = []
 
-    for unsat in (
-        "bytes=100-105",
-        "bytes=100-",
-        "bytes=50-10",
-        "bytes=-0",
-        "bytes=-",
-        "bytes=abc-10",
-        "bytes=0-def",
-        "bytes=0",
-    ):
-        assert parse_byte_range(unsat, 100) == "unsatisfiable", unsat
-    assert parse_byte_range("bytes=0-0", 0) == "unsatisfiable"
+        class _H(http.server.BaseHTTPRequestHandler):
+            @override
+            def log_message(self, format: str, *args: object) -> None:
+                _ = (format, args)
 
-    for ignored in ("", "items=0-5", "bytes=0-5, 10-15"):
-        assert parse_byte_range(ignored, 100) == "ignore", ignored
+            def do_GET(self) -> None:
+                st.reqs.append((self.path, inm := self.headers.get("If-None-Match")))
+                ok = self.path == idx_p and st.code == 200
+                hit = ok and st.etag is not None and inm == st.etag
+                c = (304 if hit else 200) if ok else (404 if self.path != idx_p else st.code)
+                self.send_response(c)
+                if ok and st.etag:
+                    self.send_header("ETag", st.etag)
+                if c == 200:
+                    self.send_header("Content-Type", "application/zstd")
+                    self.send_header("Content-Length", str(len(st.body)))
+                self.end_headers()
+                if c == 200:
+                    self.wfile.write(st.body)
 
-    assert etag_matches('"abc"', '"abc"') is True
-    assert etag_matches('W/"abc"', '"abc"') is True
-    assert etag_matches('"other", W/"abc"', '"abc"') is True
-    assert etag_matches("*", '"abc"') is True
-    assert etag_matches('"nope"', '"abc"') is False
-    assert etag_matches(None, '"abc"') is False
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
+        self.th = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.th.start()
+
+    def close(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.th.join(timeout=5.0)
 
 
-def test_voice_settings_runner_and_cli_validation(
-    compiled_bundle_rel_only: tuple[Path, object],
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_voice_index_and_byte_ranges() -> None:
+    ls, parse = "vo_freetalk/vo_lisa/vo_dialog_mdaq025_lisa_01", voice.VoiceIndex.from_zst_bytes
+    z, dc, v73 = zstd.compress, zstd.decompress, {"zh-cn": "7.3", "en-us": "7.3"}
+    r1 = [(_S1, "7.3", "7.3"), (_S2A, "7.3-2", "7.3"), (ls, "5.0", "")]
+    r2 = [("vo_aq/popcorn _01", "6.1", "6.1"), ("vo_aq/mu'izz_02", "", "6.2")]
+    idx = parse(_mk_idx([*r1, *r2], revision="abc123def456"))
+    li, rs = idx.lookup, idx.resolve_stems
+    assert (idx.revision, idx.languages, idx.ext) == ("abc123def456", ("zh-cn", "en-us"), ".m4a")
+    assert (idx.mime_type, idx.stem_count, idx.memory_bytes) == ("audio/mp4", 5, 50)
+    assert li(_S2A.upper()) == {"zh-cn": "7.3-2", "en-us": "7.3"} and li(ls) == {"zh-cn": "5.0"}
+    assert (li("vo_aq/missing"), li(""), li("VO_AQ/Mu'izz_02")) == (None, None, {"en-us": "6.2"})
+    assert li("VO_AQ/popcorn _01") == {"zh-cn": "6.1", "en-us": "6.1"}
+    assert rs([_S1.upper(), _S1, "vo_aq/missing", ls.upper()]) == {_S1: v73, ls: {"zh-cn": "5.0"}}
+    c = idx.to_config_view(voice.LOCAL_VOICE_BASE_URL)
+    assert (c.base_url, c.ext, c.mime_type, c.languages) == ("/_voice", ".m4a", "audio/mp4", _L2)
+    e = parse(_mk_idx([], revision="empty000"))
+    assert (e.stem_count, e.lookup("vo_aq/x"), e.resolve_stems(["vo_aq/x"])) == (0, None, {})
+    w = parse(_mk_idx([(f"vo_test/line_{i:04d}", f"r{i}", f"e{i}") for i in range(260)]))
+    assert (w.stem_count, w.memory_bytes) == (260, 260 * 12)
+    assert w.lookup("vo_test/line_0259") == {"zh-cn": "r259", "en-us": "e259"}
+    f4 = parse(_mk_idx([("vo_aq/a", "7.3", "7.3", "7.3", "")], langs=[*_L2, "ja-jp", "ko-kr"]))
+    assert f4.lookup("vo_aq/a") == {**v73, "ja-jp": "7.3"}
+    m1, m2 = (dc(_mk_idx([], x)).decode().splitlines()[0] for x in (["zh-cn"], _L2))
+    b0 = (b"", b"not-zstd", z(b"x\nstem\tzh-cn\n"), z(f"{m1}\nstem\ten-us\n".encode()))
+    b1 = (z(f"{m2}\nstem\tzh-cn\ten-us\nvo_aq/x\t7.3\n".encode()), _mk_idx([("a/d", "7", "7")] * 2))
+    b_ls = [_mk_idx([], x) for x in ([], ["zh-cn", "zh-cn"], ["../bad"])]
+    for bad in (*b0, *b1, _mk_idx([], schema_version=2), _mk_idx([], ext="m4a"), *b_ls):
+        assert_raises((ValueError, zstd.ZstdError), parse, bad)
+    br, pbr, em = voice.ByteRange, voice.parse_byte_range, voice.etag_matches
+    os = "bytes=0-15:0:15 BYTES=10-200:10:99 bytes=90-:90:99 bytes=-10:90:99 bytes=-500:0:99"
+    assert all(pbr(h, 100) == br(int(a), int(b)) for h, a, b in (x.split(":") for x in os.split()))
+    uns = "bytes=100-105 bytes=100- bytes=50-10 bytes=-0 bytes=- bytes=abc-10 bytes=0-def bytes=0"
+    assert pbr("bytes=0-0", 0) == "unsatisfiable"
+    assert all(pbr(u, 100) == "unsatisfiable" for u in uns.split())
+    assert all(pbr(g, 100) == "ignore" for g in ("", "items=0-5", "bytes=0-5, 10-15"))
+    assert all(em(h, '"abc"') for h in ('"abc"', 'W/"abc"', '"other", W/"abc"', "*"))
+    assert not any(em(h, '"abc"') for h in ('"nope"', None))
+
+
+def test_voice_settings_and_cli(
+    compiled_bundle_rel_only: tuple[Path, object], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bundle_dir, _ = compiled_bundle_rel_only
-    voice_dir = tmp_path / "voice_archive"
-    voice_dir.mkdir()
+    wr, ws, bdir = runner, settings, compiled_bundle_rel_only[0]
+    (vdir := tmp_path / "voice_archive").mkdir()
+    vr, nv = vdir.resolve(), ws.normalize_voice_url
 
-    monkeypatch.delenv("HOMODGCAT_VOICE_URL", raising=False)
-    monkeypatch.delenv("HOMODGCAT_VOICE_DIR", raising=False)
-    monkeypatch.delenv("HOMODGCAT_VOICE_REFRESH_SECONDS", raising=False)
-    default_settings = load_web_settings()
-    assert default_settings.voice_url is None
-    assert default_settings.voice_dir is None
-    assert default_settings.voice_refresh_seconds == 900
+    def _cfg(**kw: str) -> settings.WebSettings:
+        for k in (_EU, _ED, _ER):
+            monkeypatch.setenv(k, kw[k]) if k in kw else monkeypatch.delenv(k, raising=False)
+        return ws.load_web_settings()
 
-    assert (
-        normalize_voice_url("https://storage.homodgcat.wiki/voice///")
-        == "https://storage.homodgcat.wiki/voice"
-    )
-    assert normalize_voice_url("http://127.0.0.1:9000/") == "http://127.0.0.1:9000"
-
-    monkeypatch.setenv("HOMODGCAT_VOICE_URL", "https://storage.homodgcat.wiki/voice/")
-    monkeypatch.setenv("HOMODGCAT_VOICE_REFRESH_SECONDS", "0")
-    url_settings = load_web_settings()
-    assert url_settings.voice_url == "https://storage.homodgcat.wiki/voice"
-    assert url_settings.voice_dir is None
-    assert url_settings.voice_refresh_seconds == 0
-
-    monkeypatch.setenv("HOMODGCAT_VOICE_DIR", str(voice_dir))
-    with pytest.raises(ValueError, match="HOMODGCAT_VOICE_URL"):
-        load_web_settings()
-
-    monkeypatch.delenv("HOMODGCAT_VOICE_URL", raising=False)
-    dir_settings = load_web_settings()
-    assert dir_settings.voice_dir == voice_dir.resolve()
-    assert dir_settings.voice_url is None
-
-    monkeypatch.setenv("HOMODGCAT_VOICE_DIR", str(tmp_path / "missing_voice_dir"))
-    with pytest.raises(ValueError, match="HOMODGCAT_VOICE_DIR"):
-        load_web_settings()
-    monkeypatch.delenv("HOMODGCAT_VOICE_DIR", raising=False)
-
-    for bad_url in (
-        "ftp://storage.homodgcat.wiki/voice",
-        "not-a-url",
-        "https://storage.homodgcat.wiki/voice?x=1",
-        "https://storage.homodgcat.wiki/voice#frag",
-        "https://storage.homodgcat.wiki/bad path",
+    d, u, ds = _cfg(), _cfg(**{_EU: f"{_VURL}/", _ER: "0"}), _cfg(**{_ED: str(vdir)})
+    assert (d.voice_url, d.voice_dir, d.voice_refresh_seconds) == (None, None, 900)
+    assert (u.voice_url, u.voice_dir, u.voice_refresh_seconds) == (_VURL, None, 0)
+    assert (ds.voice_dir, ds.voice_url) == (vr, None)
+    assert nv(f"{_VURL}///") == _VURL and nv("http://127.0.0.1:9000/") == "http://127.0.0.1:9000"
+    bad_u = ("ftp://x/v", "not-a-url", f"{_VURL}?x=1", f"{_VURL}#frag", "https://x/bad path")
+    e0 = [({_EU: _VURL, _ED: str(vdir)}, _EU), ({_ED: str(tmp_path / "m")}, _ED)]
+    for env, m in (*e0, ({_ER: "-1"}, _ER), *(({_EU: bu}, _EU) for bu in bad_u)):
+        assert_raises(ValueError, _cfg, match=m, **env)
+    _cfg()
+    se = wr.build_serve_env(wr.ServeOptions(bundle_dir=bdir, voice_url=_VURL))
+    de = wr.build_dev_env(wr.DevOptions(bundle_dir=bdir, voice_dir=vdir))
+    we = wr.build_web_build_env(wr.WebBuildOptions(), web_root=WEB_ROOT, bundle_output_dir=WEB_ROOT)
+    assert (se[_EU], se[_ED], de[_ED]) == (_VURL, None, str(vr))
+    assert (de[_EU], we[_EU], we[_ED]) == (None, None, None)
+    cm = sys.modules["homodgcat.cli.main"]
+    cs, cd, inv = list[runner.ServeOptions](), list[runner.DevOptions](), CliRunner().invoke
+    monkeypatch.setattr(cm, "run_web_server", cs.append)
+    monkeypatch.setattr(cm, "run_dev_server", cd.append)
+    for sub in ("serve", "dev"):
+        out = inv(cli_group, [sub, "--help"]).stdout
+        assert all(t in out for t in ("--voice-url", _EU, "--voice-dir", _ED))
+    sb, sv, nope = str(bdir), str(vdir), str(tmp_path / "nope")
+    assert inv(cli_group, ["serve", sb, "--voice-url", f"{_VURL}/"]).exit_code == 0
+    assert inv(cli_group, ["dev", sb, "--voice-dir", sv]).exit_code == 0
+    s0, d0 = cs[-1], cd[-1]
+    assert (s0.voice_url, s0.voice_dir, d0.voice_dir, d0.voice_url) == (_VURL, None, vr, None)
+    for args, env, code, err in (
+        (["serve", sb, "--voice-url", _VURL, "--voice-dir", sv, "--json"], None, 2, "UsageError"),
+        (["dev", sb, "--voice-dir", sv, "--json"], {_EU: _VURL}, 2, "UsageError"),
+        (["serve", sb, "--voice-url", "ftp://bad", "--json"], None, 2, "BadParameter"),
+        (["serve", sb, "--voice-dir", nope, "--json"], None, 1, "FileNotFoundError"),
     ):
-        monkeypatch.setenv("HOMODGCAT_VOICE_URL", bad_url)
-        with pytest.raises(ValueError, match="HOMODGCAT_VOICE_URL"):
-            load_web_settings()
-    monkeypatch.delenv("HOMODGCAT_VOICE_URL", raising=False)
-
-    monkeypatch.setenv("HOMODGCAT_VOICE_REFRESH_SECONDS", "-1")
-    with pytest.raises(ValueError, match="HOMODGCAT_VOICE_REFRESH_SECONDS"):
-        load_web_settings()
-    monkeypatch.delenv("HOMODGCAT_VOICE_REFRESH_SECONDS", raising=False)
-
-    serve_env_url = build_serve_env(
-        ServeOptions(bundle_dir=bundle_dir, voice_url="https://storage.homodgcat.wiki/voice")
-    )
-    assert serve_env_url["HOMODGCAT_VOICE_URL"] == "https://storage.homodgcat.wiki/voice"
-    assert serve_env_url["HOMODGCAT_VOICE_DIR"] is None
-
-    dev_env_dir = build_dev_env(DevOptions(bundle_dir=bundle_dir, voice_dir=voice_dir))
-    assert dev_env_dir["HOMODGCAT_VOICE_DIR"] == str(voice_dir.resolve())
-    assert dev_env_dir["HOMODGCAT_VOICE_URL"] is None
-
-    web_build_env = build_web_build_env(
-        WebBuildOptions(),
-        web_root=WEB_ROOT,
-        bundle_output_dir=WEB_ROOT / "dist",
-    )
-    assert web_build_env["HOMODGCAT_VOICE_URL"] is None
-    assert web_build_env["HOMODGCAT_VOICE_DIR"] is None
-
-    cli_main_module = importlib.import_module("homodgcat.cli.main")
-    captured_serve: list[ServeOptions] = []
-    captured_dev: list[DevOptions] = []
-    monkeypatch.setattr(cli_main_module, "run_web_server", captured_serve.append)
-    monkeypatch.setattr(cli_main_module, "run_dev_server", captured_dev.append)
-    runner = CliRunner()
-
-    for subcmd in ("serve", "dev"):
-        help_out = runner.invoke(cli_group, [subcmd, "--help"]).stdout
-        assert "--voice-url" in help_out and "HOMODGCAT_VOICE_URL" in help_out
-        assert "--voice-dir" in help_out and "HOMODGCAT_VOICE_DIR" in help_out
-
-    res_serve_url = runner.invoke(
-        cli_group,
-        ["serve", str(bundle_dir), "--voice-url", "https://storage.homodgcat.wiki/voice/"],
-    )
-    assert res_serve_url.exit_code == 0, res_serve_url.output
-    assert captured_serve[-1].voice_url == "https://storage.homodgcat.wiki/voice"
-    assert captured_serve[-1].voice_dir is None
-
-    res_dev_dir = runner.invoke(
-        cli_group,
-        ["dev", str(bundle_dir), "--voice-dir", str(voice_dir)],
-    )
-    assert res_dev_dir.exit_code == 0, res_dev_dir.output
-    assert captured_dev[-1].voice_dir == voice_dir.resolve()
-    assert captured_dev[-1].voice_url is None
-
-    conflict_res = runner.invoke(
-        cli_group,
-        [
-            "serve",
-            str(bundle_dir),
-            "--voice-url",
-            "https://storage.homodgcat.wiki/voice",
-            "--voice-dir",
-            str(voice_dir),
-            "--json",
-        ],
-    )
-    assert conflict_res.exit_code == 2
-    assert json.loads(conflict_res.stdout)["error_type"] == "UsageError"
-
-    env_conflict = runner.invoke(
-        cli_group,
-        ["dev", str(bundle_dir), "--voice-dir", str(voice_dir), "--json"],
-        env={"HOMODGCAT_VOICE_URL": "https://storage.homodgcat.wiki/voice"},
-    )
-    assert env_conflict.exit_code == 2
-    assert json.loads(env_conflict.stdout)["error_type"] == "UsageError"
-
-    bad_url_res = runner.invoke(
-        cli_group,
-        ["serve", str(bundle_dir), "--voice-url", "ftp://bad", "--json"],
-    )
-    assert bad_url_res.exit_code == 2
-    assert json.loads(bad_url_res.stdout)["error_type"] == "BadParameter"
-
-    missing_dir_res = runner.invoke(
-        cli_group,
-        ["serve", str(bundle_dir), "--voice-dir", str(tmp_path / "nope"), "--json"],
-    )
-    assert missing_dir_res.exit_code == 1
-    assert json.loads(missing_dir_res.stdout)["error_type"] == "FileNotFoundError"
-
-    ts = render_typescript_types(WEB_EXPORTED_TYPES)
-    assert "export interface VoiceConfigView {" in ts
-    assert "voice_config?: VoiceConfigView | null;" in ts
-    assert "voice_audio?: Record<string, Record<string, string>>;" in ts
+        res = inv(cli_group, args, env=env)
+        assert res.exit_code == code and json.loads(res.stdout)["error_type"] == err
 
 
 @pytest.mark.anyio
-async def test_disabled_by_default_voice_parity(tmp_path: Path) -> None:
-    bundle_dir = _build_voice_dialogue_bundle(tmp_path / "bundle")
-    app = _build_voice_app(bundle_dir, tmp_path / "web_disabled")
-    inertia = {"X-Inertia": "true"}
-
+async def test_local_and_disabled_voice_serving(voice_bundle: Path, tmp_path: Path) -> None:
+    rob, cc = "noindex, nofollow", "public, max-age=31536000, immutable"
+    async with AsyncTestClient(app=build_test_app(voice_bundle, tmp_path / "off")) as c0:
+        h = (await c0.get("/health")).json()
+        assert (h["status"], h["voice_enabled"], h["voice_revision"]) == ("ok", False, None)
+        for p in (_Q1, _T1):
+            pr = (await get_inertia(c0, p)).json()["props"]
+            assert pr["voice_config"] is None and pr["voice_audio"] == {}
+        for m in ("GET", "HEAD"):
+            r = await c0.request(m, "/_voice/zh-cn/vo_aq/foo.m4a")
+            h = r.headers
+            assert (r.status_code, h["cache-control"], h["x-robots-tag"]) == (404, "no-store", rob)
+            assert "text/plain" in h["content-type"] and (m != "HEAD" or r.content == b"")
+    (miss := tmp_path / "missing_idx").mkdir()
+    assert_raises(FileNotFoundError, voice.VoiceManager.from_local_dir, miss, match=_IDX)
+    vdir, out, z = tmp_path / "voice_dir", tmp_path / "outside", tmp_path / "voice_dir/zh-cn"
+    sample, large, space, apos = bytes(range(256)) * 16, b"M4A-LARGE-CHUNK-" * 40_000, b"sp", b"ap"
+    s0 = f"en-us/{_S1}.m4a zh-cn/.fetched.tsv zh-cn/.hidden.m4a zh-cn/.hidden/inside.m4a"
+    f0 = [(z / f"{_S1}.m4a", sample), (z / "vo_aq/vo_large.m4a", large), (out / "secret.m4a", b"o")]
+    f1 = [(z / "vo_aq/popcorn _01.m4a", space), (z / "vo_aq/mu'izz_02.m4a", apos)]
+    files = [*f0, *f1, (z / "vo_aq/notes.txt", b"t"), *((vdir / r, b"x") for r in s0.split())]
+    for p, data in files:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (z / "vo_aq/escape_file.m4a").symlink_to(out / "secret.m4a")
+    (z / "escape_dir").symlink_to(out)
+    (z / "vo_aq/cross_lang.m4a").symlink_to(vdir / f"en-us/{_S1}.m4a")
+    (z / "vo_aq/to_hidden.m4a").symlink_to(z / ".hidden.m4a")
+    rs = [((_PFX[p] + s).lower(), _VM[c], _VM[e]) for _, _, p, s, _, c, e in _SPECS if c != "-"]
+    (vdir / _IDX).write_bytes(_mk_idx(rs, revision="localrev0001"))
+    app = build_test_app(voice_bundle, tmp_path / "web_local", cache_max_entries=32, voice_dir=vdir)
+    url, n, p_aq = f"/_voice/zh-cn/{_S1}.m4a", len(sample), "/_voice/zh-cn/vo_aq"
     async with AsyncTestClient(app=app) as client:
-        health = (await client.get("/health")).json()
-        assert health["status"] == "ok"
-        assert health["voice_enabled"] is False
-        assert health["voice_revision"] is None
-
-        coll_resp = await client.get("/dialogue/collections/quest:1000", headers=inertia)
-        assert coll_resp.status_code == 200
-        coll_props = coll_resp.json()["props"]
-        assert coll_props["voice_config"] is None
-        assert coll_props["voice_audio"] == {}
-
-        conv_resp = await client.get("/dialogue/conversations/talk:10001", headers=inertia)
-        assert conv_resp.status_code == 200
-        conv_props = conv_resp.json()["props"]
-        assert conv_props["voice_config"] is None
-        assert conv_props["voice_audio"] == {}
-
-        for method in ("GET", "HEAD"):
-            voice_404 = await client.request(method, "/_voice/zh-cn/vo_aq/foo.m4a")
-            assert voice_404.status_code == 404
-            assert voice_404.headers.get("cache-control") == "no-store"
-            assert voice_404.headers.get("x-robots-tag") == "noindex, nofollow"
-            assert "text/plain" in voice_404.headers["content-type"]
-            if method == "HEAD":
-                assert voice_404.content == b""
-
-
-@pytest.mark.anyio
-async def test_local_voice_serving_range_head_security_and_hydration(tmp_path: Path) -> None:
-    bundle_dir = _build_voice_dialogue_bundle(tmp_path / "bundle")
-    voice_dir = tmp_path / "voice_dir"
-    (voice_dir / "zh-cn" / "vo_aq" / "vo_npc").mkdir(parents=True)
-    (voice_dir / "en-us" / "vo_aq" / "vo_npc").mkdir(parents=True)
-    (voice_dir / "zh-cn" / "vo_aq").mkdir(parents=True, exist_ok=True)
-    (voice_dir / "zh-cn" / ".hidden").mkdir(parents=True)
-
-    missing_idx_dir = tmp_path / "missing_idx_voice"
-    missing_idx_dir.mkdir()
-    with pytest.raises(FileNotFoundError, match=VOICE_INDEX_FILENAME):
-        VoiceManager.from_local_dir(missing_idx_dir)
-
-    sample_audio = bytes(range(256)) * 16
-    large_audio = b"M4A-LARGE-CHUNK-" * 40_000
-    space_audio = b"space-audio-bytes"
-    apos_audio = b"apostrophe-audio-bytes"
-    (voice_dir / "zh-cn" / "vo_aq" / "vo_npc" / "vo_lyaq001_6_changshun_01.m4a").write_bytes(
-        sample_audio
-    )
-    (voice_dir / "en-us" / "vo_aq" / "vo_npc" / "vo_lyaq001_6_changshun_01.m4a").write_bytes(
-        b"en-audio"
-    )
-    (voice_dir / "zh-cn" / "vo_aq" / "vo_large.m4a").write_bytes(large_audio)
-    (voice_dir / "zh-cn" / "vo_aq" / "popcorn _01.m4a").write_bytes(space_audio)
-    (voice_dir / "zh-cn" / "vo_aq" / "mu'izz_02.m4a").write_bytes(apos_audio)
-    (voice_dir / "zh-cn" / ".fetched.tsv").write_text("secret\n", encoding="utf-8")
-    (voice_dir / "zh-cn" / ".hidden.m4a").write_bytes(b"hidden")
-    (voice_dir / "zh-cn" / ".hidden" / "inside.m4a").write_bytes(b"hidden-dir")
-    (voice_dir / "zh-cn" / "vo_aq" / "notes.txt").write_text("not-audio", encoding="utf-8")
-
-    outside_dir = tmp_path / "outside"
-    outside_dir.mkdir()
-    outside_file = outside_dir / "secret.m4a"
-    outside_file.write_bytes(b"outside-secret")
-    (voice_dir / "zh-cn" / "vo_aq" / "escape_file.m4a").symlink_to(outside_file)
-    (voice_dir / "zh-cn" / "escape_dir").symlink_to(outside_dir)
-    (voice_dir / "zh-cn" / "vo_aq" / "cross_lang.m4a").symlink_to(
-        voice_dir / "en-us" / "vo_aq" / "vo_npc" / "vo_lyaq001_6_changshun_01.m4a"
-    )
-    (voice_dir / "zh-cn" / "vo_aq" / "to_hidden.m4a").symlink_to(
-        voice_dir / "zh-cn" / ".hidden.m4a"
-    )
-
-    index_bytes = _make_voice_index_bytes(
-        [
-            ("vo_aq/vo_npc/vo_lyaq001_6_changshun_01", "7.3", "7.3"),
-            ("vo_aq/vo_npc/vo_lyaq001_6_changshun_02a", "7.3", "7.3"),
-            ("vo_aq/vo_npc/vo_lyaq001_6_changshun_02b", "7.3", ""),
-            ("vo_aq/vo_npc/vo_unattached_01", "7.3", "7.3"),
-            ("vo_aq/vo_npc/vo_redacted_subquest", "7.3", "7.3"),
-            ("vo_aq/vo_npc/vo_redacted_unattached", "7.3", ""),
-            ("vo_eq/vo_anecdote_01", "7.3", "7.3"),
-            ("vo_eq/vo_redacted_anecdote", "7.3", ""),
-            ("vo_freetalk/vo_lisa_cn_only", "5.0", ""),
-            ("vo_freetalk/vo_pool_page2", "7.3", "7.3"),
-            ("vo_freetalk/vo_redacted_pool_p1", "7.3", ""),
-            ("vo_freetalk/vo_redacted_pool_p2", "", "7.3"),
-        ],
-        revision="localrev0001",
-    )
-    (voice_dir / VOICE_INDEX_FILENAME).write_bytes(index_bytes)
-
-    app = _build_voice_app(bundle_dir, tmp_path / "web_local", voice_dir=voice_dir)
-    inertia = {"X-Inertia": "true"}
-
-    async with AsyncTestClient(app=app) as client:
-        health = (await client.get("/health")).json()
-        assert health["voice_enabled"] is True
-        assert health["voice_revision"] == "localrev0001"
-
-        audio_url = "/_voice/zh-cn/vo_aq/vo_npc/vo_lyaq001_6_changshun_01.m4a"
-        full_resp = await client.get(
-            audio_url,
-            params={"v": "7.3"},
-            headers={"Accept-Encoding": "gzip"},
-        )
-        assert full_resp.status_code == 200
-        assert full_resp.content == sample_audio
-        assert full_resp.headers["content-type"] == "audio/mp4"
-        assert full_resp.headers["accept-ranges"] == "bytes"
-        assert full_resp.headers["content-length"] == str(len(sample_audio))
-        assert full_resp.headers["cache-control"] == "public, max-age=31536000, immutable"
-        assert full_resp.headers["x-robots-tag"] == "noindex, nofollow"
-        assert full_resp.headers["access-control-allow-origin"] == "*"
-        assert "Content-Range" in full_resp.headers["access-control-expose-headers"]
-        assert full_resp.headers.get("content-encoding") is None
-        etag = full_resp.headers["etag"]
-        assert etag
-
-        no_v_resp = await client.get(audio_url)
-        assert no_v_resp.status_code == 200
-        assert no_v_resp.headers["cache-control"] == "no-cache"
-
-        not_mod = await client.get(audio_url, headers={"If-None-Match": etag})
-        assert not_mod.status_code == 304
-        assert not_mod.content == b""
-
-        head_resp = await client.head(audio_url, params={"v": "7.3"})
-        assert head_resp.status_code == 200
-        assert head_resp.content == b""
-        assert head_resp.headers["content-length"] == str(len(sample_audio))
-        assert head_resp.headers["etag"] == etag
-        assert head_resp.headers["accept-ranges"] == "bytes"
-
-        head_range = await client.head(audio_url, headers={"Range": "bytes=0-15"})
-        assert head_range.status_code == 206
-        assert head_range.content == b""
-        assert head_range.headers["content-length"] == "16"
-        assert head_range.headers["content-range"] == f"bytes 0-15/{len(sample_audio)}"
-
-        r_single = await client.get(audio_url, headers={"Range": "bytes=4-19"})
-        assert r_single.status_code == 206
-        assert r_single.headers["content-range"] == f"bytes 4-19/{len(sample_audio)}"
-        assert r_single.headers["content-length"] == "16"
-        assert r_single.content == sample_audio[4:20]
-
-        r_open = await client.get(audio_url, headers={"Range": f"bytes={len(sample_audio) - 12}-"})
-        assert r_open.status_code == 206
-        assert r_open.content == sample_audio[-12:]
-
-        r_suffix = await client.get(audio_url, headers={"Range": "bytes=-24"})
-        assert r_suffix.status_code == 206
-        assert r_suffix.headers["content-range"] == (
-            f"bytes {len(sample_audio) - 24}-{len(sample_audio) - 1}/{len(sample_audio)}"
-        )
-        assert r_suffix.content == sample_audio[-24:]
-
-        r_if_range_miss = await client.get(
-            audio_url,
-            headers={"Range": "bytes=0-15", "If-Range": '"stale-etag"'},
-        )
-        assert r_if_range_miss.status_code == 200
-        assert r_if_range_miss.content == sample_audio
-
-        for bad_range in ("bytes=999999-", "bytes=20-10", "bytes=-0", "bytes=bad-range"):
-            r_416 = await client.get(audio_url, headers={"Range": bad_range})
-            assert r_416.status_code == 416, bad_range
-            assert r_416.headers["content-range"] == f"bytes */{len(sample_audio)}"
-            assert r_416.headers["x-robots-tag"] == "noindex, nofollow"
-
-        large_full = await client.get("/_voice/zh-cn/vo_aq/vo_large.m4a")
-        assert large_full.status_code == 200
-        assert large_full.headers["content-length"] == str(len(large_audio))
-        assert large_full.content == large_audio
-
-        large_part = await client.get(
-            "/_voice/zh-cn/vo_aq/vo_large.m4a",
-            headers={"Range": "bytes=1000-70999"},
-        )
-        assert large_part.status_code == 206
-        assert large_part.headers["content-length"] == "70000"
-        assert large_part.content == large_audio[1000:71000]
-
-        sp_resp = await client.get("/_voice/zh-cn/vo_aq/popcorn%20_01.m4a")
-        assert sp_resp.status_code == 200 and sp_resp.content == space_audio
-
-        ap_resp = await client.get("/_voice/zh-cn/vo_aq/mu'izz_02.m4a")
-        assert ap_resp.status_code == 200 and ap_resp.content == apos_audio
-
-        assert (await client.post(audio_url)).status_code == 405
-
-        for forbidden_path in (
-            "/_voice/zh-cn/%2e%2e/outside/secret.m4a",
-            "/_voice/zh-cn/vo_aq/%2e%2e/%2e%2e/outside/secret.m4a",
-            "/_voice/zh-cn/.fetched.tsv",
-            "/_voice/zh-cn/.hidden.m4a",
-            "/_voice/zh-cn/.hidden/inside.m4a",
-            "/_voice/zh-cn/vo_aq/notes.txt",
-            "/_voice/zh-cn/voice-index.tsv.zst",
-            "/_voice/fr-fr/vo_aq/vo_npc/vo_lyaq001_6_changshun_01.m4a",
-            "/_voice/zh-cn/vo_aq%5cvo_npc%5cvo_lyaq001_6_changshun_01.m4a",
-            "/_voice/zh-cn/vo_aq/escape_file.m4a",
-            "/_voice/zh-cn/escape_dir/secret.m4a",
-            "/_voice/zh-cn/vo_aq/cross_lang.m4a",
-            "/_voice/zh-cn/vo_aq/to_hidden.m4a",
+        g, hd = client.get, client.head
+        h = (await g("/health")).json()
+        assert (h["voice_enabled"], h["voice_revision"]) == (True, "localrev0001")
+        r = await g(f"{url}?v=7.3", headers={"Accept-Encoding": "gzip"})
+        etag, rh = r.headers["etag"], r.headers
+        assert r.status_code == 200 and r.content == sample and rh.get("content-encoding") is None
+        assert etag and "Content-Range" in rh["access-control-expose-headers"]
+        hk = "content-type accept-ranges content-length access-control-allow-origin x-robots-tag"
+        assert [rh[k] for k in hk.split()] == ["audio/mp4", "bytes", str(n), "*", rob]
+        assert rh["cache-control"] == cc
+        nv, nm = await g(url), await g(url, headers={"If-None-Match": etag})
+        assert (nv.status_code, nv.headers["cache-control"]) == (200, "no-cache")
+        assert (nm.status_code, nm.content) == (304, b"")
+        hf, hr = await hd(f"{url}?v=7.3"), await hd(url, headers={"Range": "bytes=0-15"})
+        assert (hf.status_code, hf.content, hf.headers["etag"]) == (200, b"", etag)
+        assert (hf.headers["content-length"], hf.headers["accept-ranges"]) == (str(n), "bytes")
+        assert (hr.status_code, hr.content, hr.headers["content-length"]) == (206, b"", "16")
+        assert hr.headers["content-range"] == f"bytes 0-15/{n}"
+        lg, lg_cr = f"{p_aq}/vo_large.m4a", f"bytes 1000-70999/{len(large)}"
+        for u_p, hdrs, code, cr, body in (
+            (url, {"Range": "bytes=4-19"}, 206, f"bytes 4-19/{n}", sample[4:20]),
+            (url, {"Range": f"bytes={n - 12}-"}, 206, f"bytes {n - 12}-{n - 1}/{n}", sample[-12:]),
+            (url, {"Range": "bytes=-24"}, 206, f"bytes {n - 24}-{n - 1}/{n}", sample[-24:]),
+            (url, {"Range": "bytes=0-15", "If-Range": '"stale-etag"'}, 200, None, sample),
+            (lg, {}, 200, None, large),
+            (lg, {"Range": "bytes=1000-70999"}, 206, lg_cr, large[1000:71000]),
+            (f"{p_aq}/popcorn%20_01.m4a", {}, 200, None, space),
+            (f"{p_aq}/mu'izz_02.m4a", {}, 200, None, apos),
         ):
-            blocked = await client.get(forbidden_path)
-            assert blocked.status_code == 404, forbidden_path
-            assert blocked.headers["x-robots-tag"] == "noindex, nofollow"
-            assert "NotFound" not in blocked.text
-
-        expected_cfg = {
-            "base_url": "/_voice",
-            "ext": ".m4a",
-            "mime_type": "audio/mp4",
-            "languages": ["zh-cn", "en-us"],
-        }
-
-        quest_props = (
-            await client.get("/dialogue/collections/quest:1000", headers=inertia)
-        ).json()["props"]
-        assert quest_props["voice_config"] == expected_cfg
-        assert quest_props["voice_audio"] == {
-            "vo_aq/vo_npc/vo_lyaq001_6_changshun_01": {"zh-cn": "7.3", "en-us": "7.3"},
-            "vo_aq/vo_npc/vo_lyaq001_6_changshun_02a": {"zh-cn": "7.3", "en-us": "7.3"},
-            "vo_aq/vo_npc/vo_lyaq001_6_changshun_02b": {"zh-cn": "7.3"},
-            "vo_aq/vo_npc/vo_unattached_01": {"zh-cn": "7.3", "en-us": "7.3"},
-            "vo_aq/vo_npc/vo_redacted_subquest": {"zh-cn": "7.3", "en-us": "7.3"},
-            "vo_aq/vo_npc/vo_redacted_unattached": {"zh-cn": "7.3"},
-        }
-        assert "vo_aq/vo_npc/vo_missing_beta_only" not in quest_props["voice_audio"]
-        assert "vo_eq/vo_anecdote_01" not in quest_props["voice_audio"]
-
-        flat_props = (await client.get("/dialogue/collections/anecdote:1", headers=inertia)).json()[
-            "props"
-        ]
-        assert flat_props["voice_config"] == expected_cfg
-        assert flat_props["voice_audio"] == {
-            "vo_eq/vo_anecdote_01": {"zh-cn": "7.3", "en-us": "7.3"},
-            "vo_eq/vo_redacted_anecdote": {"zh-cn": "7.3"},
-        }
-
-        pool_p1 = (
-            await client.get(
-                "/dialogue/collections/talk_type:FREE",
-                params={"limit": "1", "page": "1"},
-                headers=inertia,
-            )
-        ).json()["props"]
-        assert pool_p1["voice_audio"] == {"vo_freetalk/vo_lisa_cn_only": {"zh-cn": "5.0"}}
-
-        pool_win = (
-            await client.get(
-                "/dialogue/collections/talk_type:FREE",
-                params={"node": "30002001", "radius": "0"},
-                headers=inertia,
-            )
-        ).json()["props"]
-        assert pool_win["pool_window"] is not None
-        assert pool_win["voice_audio"] == {
-            "vo_freetalk/vo_pool_page2": {"zh-cn": "7.3", "en-us": "7.3"}
-        }
-
-        redacted_p1 = (
-            await client.get(
-                "/dialogue/collections/talk_type:FREE",
-                params={"view": "redacted", "limit": "1", "page": "1"},
-                headers=inertia,
-            )
-        ).json()["props"]
-        assert redacted_p1["redacted_page"] is not None
-        assert redacted_p1["voice_audio"] == {"vo_freetalk/vo_redacted_pool_p1": {"zh-cn": "7.3"}}
-
-        redacted_p2 = (
-            await client.get(
-                "/dialogue/collections/talk_type:FREE",
-                params={"view": "redacted", "limit": "1", "page": "2"},
-                headers=inertia,
-            )
-        ).json()["props"]
-        assert redacted_p2["voice_audio"] == {"vo_freetalk/vo_redacted_pool_p2": {"en-us": "7.3"}}
-
-        conv_props = (
-            await client.get("/dialogue/conversations/talk:10001", headers=inertia)
-        ).json()["props"]
-        assert conv_props["voice_config"] == expected_cfg
-        assert conv_props["voice_audio"] == {
-            "vo_aq/vo_npc/vo_lyaq001_6_changshun_01": {"zh-cn": "7.3", "en-us": "7.3"},
-            "vo_aq/vo_npc/vo_lyaq001_6_changshun_02a": {"zh-cn": "7.3", "en-us": "7.3"},
-            "vo_aq/vo_npc/vo_lyaq001_6_changshun_02b": {"zh-cn": "7.3"},
-        }
+            rr = await g(u_p, headers=hdrs)
+            assert (rr.status_code, rr.headers["content-length"]) == (code, str(len(body)))
+            assert rr.content == body and (cr is None or rr.headers["content-range"] == cr)
+        for bad in ("bytes=999999-", "bytes=20-10", "bytes=-0", "bytes=bad-range"):
+            r4 = await g(url, headers={"Range": bad})
+            assert r4.status_code == 416 and r4.headers["content-range"] == f"bytes */{n}"
+            assert r4.headers["x-robots-tag"] == rob
+        assert (await client.post(url)).status_code == 405
+        z1 = "%2e%2e/outside/secret.m4a vo_aq/%2e%2e/%2e%2e/outside/secret.m4a .fetched.tsv"
+        z2 = ".hidden.m4a .hidden/inside.m4a vo_aq/notes.txt voice-index.tsv.zst"
+        z3 = "escape_dir/secret.m4a vo_aq/escape_file.m4a vo_aq/cross_lang.m4a vo_aq/to_hidden.m4a"
+        bad_s = (*f"{z1} {z2} {z3}".split(), f"{_S1.replace('/', '%5c')}.m4a")
+        for suf in (*(f"zh-cn/{s}" for s in bad_s), f"fr-fr/{_S1}.m4a"):
+            bl = await g(f"/_voice/{suf}")
+            assert (bl.status_code, bl.headers["x-robots-tag"]) == (404, rob)
+            assert "NotFound" not in bl.text
+        vm = {s: {k: v for k, v in (("zh-cn", zh), ("en-us", en)) if v} for s, zh, en in rs}
+        dc, vf = "/dialogue/collections/", "vo_freetalk/vo_"
+        fp, q_k = f"{dc}talk_type:FREE?", [k for k in vm if k.startswith(_PAQ)]
+        lc, rp = f"{vf}lisa_cn", f"{vf}red_p2"
+        assert (vm[lc], vm[rp]) == ({"zh-cn": "5.0"}, {"en-us": "7.3"})
+        for path, cfg_ok, extra, keys in (
+            (_Q1, True, None, q_k),
+            (f"{dc}anecdote:1", True, None, [k for k in vm if k.startswith("vo_eq/")]),
+            (_T1, True, None, [_S1, _S2A, _S2B]),
+            (f"{fp}limit=1&page=1", False, None, [lc]),
+            (f"{fp}node=30002001&radius=0", False, "pool_window", [f"{vf}pool_p2"]),
+            (f"{fp}view=redacted&limit=1&page=1", False, "redacted_page", [f"{vf}red_p1"]),
+            (f"{fp}view=redacted&limit=1&page=2", False, None, [rp]),
+        ):
+            pr = (await get_inertia(client, path)).json()["props"]
+            assert pr["voice_audio"] == {k: vm[k] for k in keys}
+            assert (not cfg_ok or pr["voice_config"] == _CFG) and (extra is None or pr[extra])
+        assert f"{_PAQ}/vo_missing_beta_only" not in vm and "vo_eq/vo_anecdote_01" not in q_k
 
 
 @pytest.mark.anyio
-async def test_remote_voice_fallback_refresh_etag_304_and_cache_invalidation(
-    tmp_path: Path,
-) -> None:
-    bundle_dir = _build_voice_dialogue_bundle(tmp_path / "bundle")
-    rev1_bytes = _make_voice_index_bytes(
-        [("vo_aq/vo_npc/vo_lyaq001_6_changshun_01", "7.3", "")],
-        revision="remoterev001",
-    )
-    rev2_bytes = _make_voice_index_bytes(
-        [
-            ("vo_aq/vo_npc/vo_lyaq001_6_changshun_01", "7.4", "7.4"),
-            ("vo_aq/vo_npc/vo_lyaq001_6_changshun_02a", "7.4", "7.4"),
-        ],
-        revision="remoterev002",
-    )
-    server_state = _RemoteServerState(status_code=503, payload=rev1_bytes, etag='"etag-1"')
-    inertia = {"X-Inertia": "true"}
-
-    with _remote_voice_server(server_state) as base_url:
-        app = _build_voice_app(
-            bundle_dir,
-            tmp_path / "web_remote",
-            voice_url=base_url,
-            voice_refresh_seconds=0,
-        )
+async def test_remote_voice_refresh_and_backoff(voice_bundle: Path, tmp_path: Path) -> None:
+    rv1, rv2 = "remoterev001", "remoterev002"
+    rev2 = _mk_idx([(_S1, "7.4", "7.4"), (_S2A, "7.4", "7.4")], revision=rv2)
+    with closing(_Rem(503, _mk_idx([(_S1, "7.3", "")], revision=rv1), '"etag-1"')) as st:
+        app = build_test_app(voice_bundle, tmp_path / "rem", voice_url=st.url)
         async with AsyncTestClient(app=app) as client:
-            health_down = (await client.get("/health")).json()
-            assert health_down["status"] == "ok"
-            assert health_down["voice_enabled"] is False
-            assert health_down["voice_revision"] is None
-
-            page_down = (
-                await client.get("/dialogue/conversations/talk:10001", headers=inertia)
-            ).json()["props"]
-            assert page_down["voice_config"] is None
-            assert page_down["voice_audio"] == {}
-
-            assert (await client.get("/_voice/zh-cn/vo_aq/foo.m4a")).status_code == 404
-
-            runtime = app.state.web_runtime
-            assert isinstance(runtime, WebRuntime)
-            assert runtime.voice is not None
-            assert runtime.voice.should_poll is False
-
-            server_state.status_code = 200
-            load_res = runtime.voice.refresh_once()
-            assert load_res.status == "loaded"
-            assert load_res.revision == "remoterev001"
-            assert load_res.etag == '"etag-1"'
-
-            health_r1 = (await client.get("/health")).json()
-            assert health_r1["voice_enabled"] is True
-            assert health_r1["voice_revision"] == "remoterev001"
-
-            page_r1 = (
-                await client.get("/dialogue/conversations/talk:10001", headers=inertia)
-            ).json()["props"]
-            assert page_r1["voice_config"] == {
-                "base_url": base_url,
-                "ext": ".m4a",
-                "mime_type": "audio/mp4",
-                "languages": ["zh-cn", "en-us"],
-            }
-            assert page_r1["voice_audio"] == {
-                "vo_aq/vo_npc/vo_lyaq001_6_changshun_01": {"zh-cn": "7.3"}
-            }
-
-            not_mod_res = runtime.voice.refresh_once()
-            assert not_mod_res.status == "not_modified"
-            assert not_mod_res.revision == "remoterev001"
-            assert server_state.requests[-1] == (f"/{VOICE_INDEX_FILENAME}", '"etag-1"')
-
-            server_state.status_code = 500
-            err_res = runtime.voice.refresh_once()
-            assert err_res.status == "error"
-            assert runtime.voice_revision == "remoterev001"
-
-            server_state.status_code = 200
-            server_state.payload = rev2_bytes
-            server_state.etag = '"etag-2"'
-            upd_res = runtime.voice.refresh_once()
-            assert upd_res.status == "updated"
-            assert upd_res.revision == "remoterev002"
-            assert upd_res.etag == '"etag-2"'
-
-            health_r2 = (await client.get("/health")).json()
-            assert health_r2["voice_enabled"] is True
-            assert health_r2["voice_revision"] == "remoterev002"
-
-            page_r2 = (
-                await client.get("/dialogue/conversations/talk:10001", headers=inertia)
-            ).json()["props"]
-            assert page_r2["voice_audio"] == {
-                "vo_aq/vo_npc/vo_lyaq001_6_changshun_01": {"zh-cn": "7.4", "en-us": "7.4"},
-                "vo_aq/vo_npc/vo_lyaq001_6_changshun_02a": {"zh-cn": "7.4", "en-us": "7.4"},
-            }
-
-            coll_r2 = (
-                await client.get("/dialogue/collections/quest:1000", headers=inertia)
-            ).json()["props"]
-            assert coll_r2["voice_audio"] == {
-                "vo_aq/vo_npc/vo_lyaq001_6_changshun_01": {"zh-cn": "7.4", "en-us": "7.4"},
-                "vo_aq/vo_npc/vo_lyaq001_6_changshun_02a": {"zh-cn": "7.4", "en-us": "7.4"},
-            }
-
-
-@pytest.mark.anyio
-async def test_remote_voice_background_retry_backoff_and_recovery() -> None:
-    rev_bytes = _make_voice_index_bytes(
-        [("vo_aq/vo_npc/vo_lyaq001_6_changshun_01", "7.3", "7.3")],
-        revision="bgrev001",
-    )
-    server_state = _RemoteServerState(status_code=503, payload=rev_bytes, etag='"bg-1"')
-
-    with _remote_voice_server(server_state) as base_url:
-        manager = VoiceManager.for_remote_url(
-            base_url,
-            refresh_seconds=1,
-            fetch_timeout=2.0,
-            initial_retry_seconds=0.02,
-            max_retry_seconds=0.05,
-        )
-        assert manager.should_poll is True
-        assert manager.refresh_once().status == "error"
-        assert manager.enabled is False
-
-        async with anyio.create_task_group() as task_group:
-            task_group.start_soon(manager.run_refresh_loop)
+            g, hp = client.get, "/health"
+            h = (await g(hp)).json()
+            assert (h["status"], h["voice_enabled"], h["voice_revision"]) == ("ok", False, None)
+            p0 = (await get_inertia(client, _T1)).json()["props"]
+            assert (p0["voice_config"], p0["voice_audio"]) == (None, {})
+            assert (await g("/_voice/zh-cn/vo_aq/foo.m4a")).status_code == 404
+            rt = app.state.web_runtime
+            assert isinstance(rt, state.WebRuntime) and rt.voice and not rt.voice.should_poll
+            rf, st.code = rt.voice.refresh_once, 200
+            assert (r1 := rf()).status == "loaded" and (r1.revision, r1.etag) == (rv1, '"etag-1"')
+            assert (h := (await g(hp)).json())["voice_enabled"] and h["voice_revision"] == rv1
+            p1 = (await get_inertia(client, _T1)).json()["props"]
+            assert p1["voice_config"] == {**_CFG, "base_url": st.url}
+            assert p1["voice_audio"] == {_S1: {"zh-cn": "7.3"}}
+            assert (nm := rf()).status == "not_modified" and nm.revision == rv1
+            assert st.reqs[-1] == (f"/{_IDX}", '"etag-1"')
+            st.code = 500
+            assert (rf().status, rt.voice_revision) == ("error", rv1)
+            st.code, st.body, st.etag = 200, rev2, '"etag-2"'
+            assert (r2 := rf()).status == "updated" and (r2.revision, r2.etag) == (rv2, '"etag-2"')
+            assert (h := (await g(hp)).json())["voice_enabled"] and h["voice_revision"] == rv2
+            exp2 = {_S1: (v74 := {"zh-cn": "7.4", "en-us": "7.4"}), _S2A: v74}
+            for p in (_T1, _Q1):
+                assert (await get_inertia(client, p)).json()["props"]["voice_audio"] == exp2
+    with closing(_Rem(503, _mk_idx([(_S1, "7.3", "7.3")], revision="bgrev001"), '"bg-1"')) as st2:
+        kw = {"refresh_seconds": 1, "fetch_timeout": 2.0, "initial_retry_seconds": 0.02}
+        mgr = voice.VoiceManager.for_remote_url(st2.url, max_retry_seconds=0.05, **kw)
+        assert (mgr.should_poll, mgr.refresh_once().status, mgr.enabled) == (True, "error", False)
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(mgr.run_refresh_loop)
             await anyio.sleep(0.06)
-            assert len(server_state.requests) >= 2
-            server_state.status_code = 200
-            for _ in range(40):
-                if manager.enabled:
-                    break
-                await anyio.sleep(0.02)
-            task_group.cancel_scope.cancel()
-
-        assert manager.enabled is True
-        assert manager.revision == "bgrev001"
+            assert len(st2.reqs) >= 2
+            st2.code = 200
+            with anyio.fail_after(1.0):
+                while not mgr.enabled:
+                    await anyio.sleep(0.02)
+            tg.cancel_scope.cancel()
+        assert (mgr.enabled, mgr.revision) == (True, "bgrev001")

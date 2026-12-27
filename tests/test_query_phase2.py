@@ -1,760 +1,220 @@
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
+from typing import cast
 
 import pytest
 
+from homodgcat import query as qm
 from homodgcat.bundle import models as bm
-from homodgcat.bundle.manifest import build_manifest, compute_file_sha256, write_manifest
-from homodgcat.core.tokenize import normalize_for_search
-from homodgcat.core.version import encode_version
-from homodgcat.pipeline.schema_sql import INDEXES_DDL, TABLES_DDL
-from homodgcat.pipeline.tantivy_writer import build_tantivy_indexes
-from homodgcat.query import (
-    BundleSearcher,
-    ConditionBadgeView,
-    FlatCollectionContent,
-    QuestCollectionContent,
-)
+from homodgcat.core.types import Channel, CollectionKind, Locale, QuestFamily
+from tests._fixtures import V72, V73
+from tests._sql_fixtures import SqliteBundleBuilder
+
+_P2_COLS = """\
+REL\tquest:101\tAQ\t101\t101\t蒙德之风\tWinds of Mondstadt\t2\t1\t0
+REL\tquest:200\tWQ\t200\t200\t序幕之后\tAfter the Prologue\t0\t0\t0
+REL\tanecdote:10\t\t10\t10\t蒙德逸闻\tMondstadt Tale\t0\t0\t0
+REL\tactivity_talk:5365\t\t5365\t5365\t风花节对话\tWindblume Talks\t0\t0\t0
+REL\thomeworld:9047\t\t9147\t9047\t枫原万叶\tKazuha\t1\t1\t0
+REL\thomeworld:furniture:373175\t\t1373175\t373175\t奇妙摆设\tCurious Furnishing\t0\t0\t0
+REL\tgcg:9501\t\t9501\t9501\t小王子\tPrince\t0\t0\t0
+REL\trole_combat:9500\t\t0\t9500\t小狼\tWolfy\t0\t0\t0
+REL\tnpc:1417\t\t1417\t1417\t瓦格纳\tWagner\t5\t5\t0||REL\tnpc:1567\t\t1567\t1567\t提米\tTimmie\t0\t0\t0
+REL\tnpc:3159\t\t3159\t3159\t五百藏\tIoroi\t0\t0\t0
+REL\tnpc:4001\t\t4001\t4001\t蒙德卫兵\tMondstadt Guard\t0\t0\t0
+REL\tnpc:4002\t\t4002\t4002\t凯瑟琳\tKatheryne\t0\t0\t0||REL\ttalk_type:GADGET\t\t0\t\t\t\t1\t1\t0
+REL\ttalk_type:FREE\t\t1\t\t\t\t1\t1\t0||REL\ttalk_type:NARRATOR\t\t2\t\t\t\t0\t0\t0
+REL\tglobal_dialog\t\t0\t\t\t\t0\t0\t0||REL\treminder\t\t0\t\t\t\t0\t0\t0
+BETA\tactivity_talk:5365\t\t5365\t5365\t风花节对话\tWindblume Talks\t0\t0\t4"""
+_P2_CONVS = """\
+1\ttalk:npc:1417:1001\tnpc:1417\t\t1001\tFREE\t0\t1\t\t\t\t0\tN
+2\ttalk:npc:1417:1002\tnpc:1417\t\t1002\tFREE\t1\t2\tblossom\t\t\t0\t
+3\ttalk:npc:1417:1003\tnpc:1417\t\t1003\tFREE\t2\t2\t\t\t\t0\t
+4\ttalk:npc:1417:1004\tnpc:1417\t\t1004\tFREE\t3\t1\t\t\t\t0\t
+5\ttalk:npc:1417:1005\tnpc:1417\t\t1005\tFREE\t4\t1\tnpc_other\t\t\t0\t
+6\ttalk:quest:101:narrator\tquest:101\t10101\t10101\tNARRATOR\t0\t2\tnarrator\t\t\t1\t
+7\ttalk:homeworld:9047:gift\thomeworld:9047\t\t904701\tFREE\t0\t1\t\
+gift_set\t花鸟喷泉\tBird and Blossom Park\t0\tG
+8\ttalk:free:statue\ttalk_type:FREE\t\t30306\tFREE\t0\t1\t\t七天神像\tStatue of The Seven\t0\t
+9\ttalk:gadget:tubby\ttalk_type:GADGET\t\t70001\tGADGET\t0\t1\t\t阿圆\tTubby\t0\t"""
+_P2_LINES = """\
+1\t1\tnpc:1417\t0\t100101\t1\t2\t1\t1\t1417\t0\t||2\t2\tnpc:1417\t0\t100201\t5\t6\t1\t1\t1417\t0\t
+3\t2\tnpc:1417\t1\t100202\t3\t4\t\t2\t\t1\t||4\t3\tnpc:1417\t0\t100301\t5\t6\t1\t1\t1417\t0\t
+5\t3\tnpc:1417\t1\t100302\t3\t4\t\t2\t\t1\t||6\t4\tnpc:1417\t0\t100401\t7\t8\t1\t1\t1417\t0\t
+7\t5\tnpc:1417\t0\t100501\t17\t18\t1\t1\t1417\t0\t||8\t6\tquest:101\t0\t1010101\t9\t10\t\t\t\t0\t[1010102]
+9\t6\tquest:101\t1\t1010102\t11\t12\t\t\t\t0\t||10\t7\thomeworld:9047\t0\t90470101\t13\t14\t2\t1\t9047\t0\t
+11\t8\ttalk_type:FREE\t0\t3030601\t15\t16\t\t1\t30306\t0\t||12\t9\ttalk_type:GADGET\t0\t7000101\t13\t14\t2\t1\t10212\t0\t"""
+
+
+_P2_TXT = """\
+你好，旅行者。\tHello, Traveler.\t0||关于锻造\tAbout forging\t0
+你想打造什么武器？\tWhat weapon would you like?\t0||旁白第一句\tNarrator line one\t1
+旁白第二句\tNarrator line two\t1||欢迎来到尘歌壶！\tWelcome to the Serenitea Pot!\t1
+七天神像散发出温和的光芒。\tThe Statue of The Seven emits a gentle glow.\t0||   \t   \t0"""
+
+
+def _oi(s: str) -> int | None:
+    return int(s) if s else None
 
 
 def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-    sqlite_path = bundle_dir / bm.SQLITE_FILENAME
-    conn = sqlite3.connect(sqlite_path)
-    try:
-        for ddl in (*TABLES_DDL, *INDEXES_DDL):
-            conn.execute(ddl)
-
-        v72 = encode_version("7.2")
-        v73 = encode_version("7.3")
-        v7350 = encode_version("7.3.50")
-        conn.executemany(
-            "INSERT INTO versions VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [
-                (v72, "7.2", "REL", 0, 1, 0, 0),
-                (v73, "7.3", "REL", 1, 1, 0, 0),
-                (v7350, "7.3.50", "BETA", 2, 1, 0, 0),
-            ],
-        )
-
-        long_chs = (
-            "这是一段非常长的中文对话开场白，用来测试在三十六个字符之后是否会被正确截断并添加省略号"
-        )
-        long_en = (
-            "This is a deliberately verbose English opening line used to verify truncation "
-            "beyond forty-eight characters"
-        )
-        distinct_rows = [
-            (1, 0, 0, "你好，旅行者。", "", v72, 1, 1, 1),
-            (2, 1, 0, "Hello, Traveler.", "", v72, 1, 1, 1),
-            (3, 0, 0, "关于锻造", "", v72, 1, 1, 1),
-            (4, 1, 0, "About forging", "", v72, 1, 1, 1),
-            (5, 0, 0, "你想打造什么武器？", "", v72, 1, 1, 1),
-            (6, 1, 0, "What weapon would you like?", "", v72, 1, 1, 1),
-            (7, 0, 0, f"换行\n   {long_chs}", "", v72, 1, 1, 1),
-            (8, 1, 0, f"Line\n   {long_en}", "", v72, 1, 1, 1),
-            (9, 0, 0, "旁白第一句", "", v73, 1, 1, 1),
-            (10, 1, 0, "Narrator line one", "", v73, 1, 1, 1),
-            (11, 0, 0, "旁白第二句", "", v73, 1, 1, 1),
-            (12, 1, 0, "Narrator line two", "", v73, 1, 1, 1),
-            (13, 0, 0, "欢迎来到尘歌壶！", "", v73, 1, 1, 1),
-            (14, 1, 0, "Welcome to the Serenitea Pot!", "", v73, 1, 1, 1),
-            (15, 0, 0, "七天神像散发出温和的光芒。", "", v72, 1, 1, 1),
-            (16, 1, 0, "The Statue of The Seven emits a gentle glow.", "", v72, 1, 1, 1),
-            (17, 0, 0, "   ", "", v72, 1, 1, 1),
-            (18, 1, 0, "   ", "", v72, 1, 1, 1),
-        ]
-        conn.executemany(
-            "INSERT INTO distinct_texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            distinct_rows,
-        )
-
-        conn.execute("INSERT INTO talk_role_types VALUES (1, 'TALK_ROLE_NPC')")
-        conn.execute("INSERT INTO talk_role_types VALUES (2, 'TALK_ROLE_PLAYER')")
-
-        speakers = [
-            (1, "瓦格纳", "Wagner"),
-            (2, "阿圆", "Tubby"),
-            (3, "迪奥娜", "Diona"),
-        ]
-        for sid, chs, en in speakers:
-            conn.execute(
-                "INSERT INTO speakers "
-                "(speaker_id, name_chs, name_en, name_chs_norm, name_en_norm, "
-                "in_rel, in_beta, line_count_rel, line_count_beta) "
-                "VALUES (?, ?, ?, ?, ?, 1, 1, 5, 5)",
-                (sid, chs, en, normalize_for_search(chs), normalize_for_search(en)),
-            )
-
-        conn.execute(
-            "INSERT INTO activities VALUES ('REL', 5365, '风花节', 'Windblume', ?, ?, 0)",
-            (normalize_for_search("风花节"), normalize_for_search("Windblume")),
-        )
-        conn.execute(
-            "INSERT INTO activities VALUES ('BETA', 5365, '风花节', 'Windblume', ?, ?, 1)",
-            (normalize_for_search("风花节"), normalize_for_search("Windblume")),
-        )
-
-        collections = [
-            (
-                "REL",
-                "quest:101",
-                "quest",
-                "AQ",
-                101,
-                101,
-                "蒙德之风",
-                "Winds of Mondstadt",
-                2,
-                1,
-                0,
-            ),
-            (
-                "REL",
-                "quest:200",
-                "quest",
-                "WQ",
-                200,
-                200,
-                "序幕之后",
-                "After the Prologue",
-                0,
-                0,
-                0,
-            ),
-            ("REL", "anecdote:10", "anecdote", None, 10, 10, "蒙德逸闻", "Mondstadt Tale", 0, 0, 0),
-            (
-                "REL",
-                "activity_talk:5365",
-                "activity_talk",
-                None,
-                5365,
-                5365,
-                "风花节对话",
-                "Windblume Talks",
-                0,
-                0,
-                0,
-            ),
-            ("REL", "homeworld:9047", "homeworld", None, 9147, 9047, "枫原万叶", "Kazuha", 1, 1, 0),
-            (
-                "REL",
-                "homeworld:furniture:373175",
-                "homeworld",
-                None,
-                1373175,
-                373175,
-                "奇妙摆设",
-                "Curious Furnishing",
-                0,
-                0,
-                0,
-            ),
-            ("REL", "gcg:9501", "gcg", None, 9501, 9501, "小王子", "Prince", 0, 0, 0),
-            ("REL", "role_combat:9500", "role_combat", None, 0, 9500, "小狼", "Wolfy", 0, 0, 0),
-            ("REL", "npc:1417", "npc", None, 1417, 1417, "瓦格纳", "Wagner", 5, 5, 0),
-            ("REL", "npc:1567", "npc", None, 1567, 1567, "提米", "Timmie", 0, 0, 0),
-            ("REL", "npc:3159", "npc", None, 3159, 3159, "五百藏", "Ioroi", 0, 0, 0),
-            ("REL", "npc:4001", "npc", None, 4001, 4001, "蒙德卫兵", "Mondstadt Guard", 0, 0, 0),
-            ("REL", "npc:4002", "npc", None, 4002, 4002, "凯瑟琳", "Katheryne", 0, 0, 0),
-            ("REL", "talk_type:GADGET", "talk_type", None, 0, None, "", "", 1, 1, 0),
-            ("REL", "talk_type:FREE", "talk_type", None, 1, None, "", "", 1, 1, 0),
-            ("REL", "talk_type:NARRATOR", "talk_type", None, 2, None, "", "", 0, 0, 0),
-            ("REL", "global_dialog", "global_dialog", None, 0, None, "", "", 0, 0, 0),
-            ("REL", "reminder", "reminder", None, 0, None, "", "", 0, 0, 0),
-            (
-                "BETA",
-                "activity_talk:5365",
-                "activity_talk",
-                None,
-                5365,
-                5365,
-                "风花节对话",
-                "Windblume Talks",
-                0,
-                0,
-                4,
-            ),
-        ]
-        for (
-            channel,
-            cid,
-            kind,
-            qfam,
-            sort_order,
-            source_id,
-            t_chs,
-            t_en,
-            line_cnt,
-            conv_cnt,
-            red_cnt,
-        ) in collections:
-            conn.execute(
-                "INSERT INTO dialogue_collections VALUES "
-                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, 0)",
-                (
-                    channel,
-                    cid,
-                    kind,
-                    qfam,
-                    sort_order,
-                    source_id,
-                    t_chs,
-                    t_en,
-                    normalize_for_search(t_chs),
-                    normalize_for_search(t_en),
-                    line_cnt,
-                    conv_cnt,
-                    red_cnt,
-                ),
-            )
-
-        conn.execute(
-            "INSERT INTO quests VALUES ('REL', 101, 'quest:101', NULL, 0, NULL, NULL, NULL)"
-        )
-        conn.execute(
-            "INSERT INTO quests VALUES ('REL', 200, 'quest:200', NULL, 0, NULL, NULL, NULL)"
-        )
-        conn.execute(
-            "INSERT INTO subquests VALUES ('REL', 10101, 101, 0, '第一步', 'Step 1', '', '')"
-        )
-
-        conn.executemany(
-            "INSERT INTO dialogue_changelog_collections VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                ("REL", "npc:1417", 0, 1, 1, 0, 0, 0),
-                ("REL", "npc:3159", 1, 2, 2, 0, 0, 0),
-                ("REL", "homeworld:9047", 1, 1, 1, 0, 0, 0),
-            ],
-        )
-
-        conn.execute(
-            "INSERT INTO collection_speaker_counts VALUES ('REL', 'npc:1417', 1, 5, 0, 0, '', '')"
-        )
-        conn.execute(
-            "INSERT INTO collection_speaker_counts "
-            "VALUES ('REL', 'homeworld:9047', 2, 1, 0, 0, '', '')"
-        )
-
-        conds_npc_main = bm.encode_condition_badges(
-            [
-                bm.StoredConditionBadge(kind="quest_complete", quest_id=101),
-                bm.StoredConditionBadge(kind="quest_active", quest_id=200),
-                bm.StoredConditionBadge(kind="time_day"),
-                bm.StoredConditionBadge(kind="fetter_level", level=4),
-                bm.StoredConditionBadge(kind="active_avatar", label_chs="琴", label_en="Jean"),
-                bm.StoredConditionBadge(kind="active_avatar"),
-            ]
-        )
-
-        conversations = [
-            (
-                1,
-                "talk:npc:1417:1001",
-                "npc:1417",
-                None,
-                "talk",
-                1001,
-                "FREE",
-                0,
-                1,
-                1,
-                0,
-                None,
-                "",
-                "",
-                0,
-                conds_npc_main,
-            ),
-            (
-                2,
-                "talk:npc:1417:1002",
-                "npc:1417",
-                None,
-                "talk",
-                1002,
-                "FREE",
-                1,
-                2,
-                1,
-                0,
-                "blossom",
-                "",
-                "",
-                0,
-                "",
-            ),
-            (
-                3,
-                "talk:npc:1417:1003",
-                "npc:1417",
-                None,
-                "talk",
-                1003,
-                "FREE",
-                2,
-                2,
-                1,
-                0,
-                None,
-                "",
-                "",
-                0,
-                "",
-            ),
-            (
-                4,
-                "talk:npc:1417:1004",
-                "npc:1417",
-                None,
-                "talk",
-                1004,
-                "FREE",
-                3,
-                1,
-                1,
-                0,
-                None,
-                "",
-                "",
-                0,
-                "",
-            ),
-            (
-                5,
-                "talk:npc:1417:1005",
-                "npc:1417",
-                None,
-                "talk",
-                1005,
-                "FREE",
-                4,
-                1,
-                1,
-                0,
-                "npc_other",
-                "",
-                "",
-                0,
-                "",
-            ),
-            (
-                6,
-                "talk:quest:101:narrator",
-                "quest:101",
-                10101,
-                "talk",
-                10101,
-                "NARRATOR",
-                0,
-                2,
-                1,
-                0,
-                "narrator",
-                "",
-                "",
-                1,
-                "",
-            ),
-            (
-                7,
-                "talk:homeworld:9047:gift",
-                "homeworld:9047",
-                None,
-                "talk",
-                904701,
-                "FREE",
-                0,
-                1,
-                1,
-                0,
-                "gift_set",
-                "花鸟喷泉",
-                "Bird and Blossom Park",
-                0,
-                bm.encode_condition_badges([bm.StoredConditionBadge(kind="time_night")]),
-            ),
-            (
-                8,
-                "talk:free:statue",
-                "talk_type:FREE",
-                None,
-                "talk",
-                30306,
-                "FREE",
-                0,
-                1,
-                1,
-                0,
-                None,
-                "七天神像",
-                "Statue of The Seven",
-                0,
-                "",
-            ),
-            (
-                9,
-                "talk:gadget:tubby",
-                "talk_type:GADGET",
-                None,
-                "talk",
-                70001,
-                "GADGET",
-                0,
-                1,
-                1,
-                0,
-                None,
-                "阿圆",
-                "Tubby",
-                0,
-                "",
-            ),
-        ]
-        conn.executemany(
-            "INSERT INTO conversations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            conversations,
-        )
-
-        dialogue_lines = [
-            (1, 1, "npc:1417", 0, 100101, "100101", 1, 2, 1, None, None, 1, "1417", 0, "", 1, 0),
-            (2, 2, "npc:1417", 0, 100201, "100201", 5, 6, 1, None, None, 1, "1417", 0, "", 1, 0),
-            (3, 2, "npc:1417", 1, 100202, "100202", 3, 4, None, None, None, 2, None, 1, "", 1, 0),
-            (4, 3, "npc:1417", 0, 100301, "100301", 5, 6, 1, None, None, 1, "1417", 0, "", 1, 0),
-            (5, 3, "npc:1417", 1, 100302, "100302", 3, 4, None, None, None, 2, None, 1, "", 1, 0),
-            (6, 4, "npc:1417", 0, 100401, "100401", 7, 8, 1, None, None, 1, "1417", 0, "", 1, 0),
-            (7, 5, "npc:1417", 0, 100501, "100501", 17, 18, 1, None, None, 1, "1417", 0, "", 1, 0),
-            (
-                8,
-                6,
-                "quest:101",
-                0,
-                1010101,
-                "1010101",
-                9,
-                10,
-                None,
-                None,
-                None,
-                None,
-                None,
-                0,
-                "[1010102]",
-                1,
-                0,
-            ),
-            (
-                9,
-                6,
-                "quest:101",
-                1,
-                1010102,
-                "1010102",
-                11,
-                12,
-                None,
-                None,
-                None,
-                None,
-                None,
-                0,
-                "",
-                1,
-                0,
-            ),
-            (
-                10,
-                7,
-                "homeworld:9047",
-                0,
-                90470101,
-                "90470101",
-                13,
-                14,
-                2,
-                None,
-                None,
-                1,
-                "9047",
-                0,
-                "",
-                1,
-                0,
-            ),
-            (
-                11,
-                8,
-                "talk_type:FREE",
-                0,
-                3030601,
-                "3030601",
-                15,
-                16,
-                None,
-                None,
-                None,
-                1,
-                "30306",
-                0,
-                "",
-                1,
-                0,
-            ),
-            (
-                12,
-                9,
-                "talk_type:GADGET",
-                0,
-                7000101,
-                "7000101",
-                13,
-                14,
-                2,
-                None,
-                None,
-                1,
-                "10212",
-                0,
-                "",
-                1,
-                0,
-            ),
-        ]
-        conn.executemany(
-            "INSERT INTO dialogue_lines VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            dialogue_lines,
-        )
-
-        conn.executemany(
-            "INSERT INTO redacted_talks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (
-                    1,
-                    "BETA",
-                    "activity_talk:5365",
-                    0,
-                    None,
-                    "talk",
-                    536501,
-                    2,
-                    0,
-                    0,
-                    bm.encode_str_list(["班尼特", "迪奥娜"]),
-                    bm.encode_str_list(["Bennett", "Diona"]),
-                ),
-                (
-                    2,
-                    "BETA",
-                    "activity_talk:5365",
-                    1,
-                    None,
-                    "talk",
-                    536502,
-                    2,
-                    0,
-                    1,
-                    bm.encode_str_list(["迪奥娜"]),
-                    bm.encode_str_list(["Diona"]),
-                ),
-            ],
-        )
-        conn.executemany(
-            "INSERT INTO redacted_lines VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (1, 0, 0, 800001, "800001", "", "", ""),
-                (1, 1, 0, 800002, "800002", "", "", ""),
-                (2, 0, 0, 800003, "800003", "", "迪奥娜", "Diona"),
-                (2, 1, 0, 800004, "800004", "", "迪奥娜", "Diona"),
-            ],
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    build_tantivy_indexes(bundle_dir, sqlite_path, heap_size=15_000_000, num_threads=1)
-    manifest = build_manifest(
-        bundle_dir=bundle_dir,
-        latest_rel="7.3",
-        previous_rel="7.2",
-        latest_beta="7.3.50",
-        previous_beta_base="7.3",
-        effective_latest=bm.EffectiveLatest(
-            rel=bm.EffectiveLatestChannel(textmap="7.3", dialogue="7.3"),
-            beta=bm.EffectiveLatestChannel(textmap="7.3.50", dialogue="7.3.50"),
-        ),
+    b = SqliteBundleBuilder(bundle_dir)
+    b.versions(("7.2", "REL", 1, 0, 0), ("7.3", "REL", 1, 0, 0), ("7.3.50", "BETA", 1, 0, 0))
+    lc = "这是一段非常长的中文对话开场白，用来测试在三十六个字符之后是否会被正确截断并添加省略号"
+    le = "This is a deliberately verbose English opening line used to verify truncation "
+    le += "beyond forty-eight characters"
+    rows_t = [p.split("\t") for ln in _P2_TXT.splitlines() for p in ln.split("||")]
+    rows_t.insert(3, [f"换行\n   {lc}", f"Line\n   {le}", "0"])
+    for i, (ct, et, vf) in enumerate(rows_t):
+        b.text_pair(2 * i + 1, 2 * i + 2, ct, et, V73 if vf == "1" else V72)
+    b.role_types((1, "TALK_ROLE_NPC"), (2, "TALK_ROLE_PLAYER"))
+    for sid, chs, en in ((1, "瓦格纳", "Wagner"), (2, "阿圆", "Tubby"), (3, "迪奥娜", "Diona")):
+        b.speaker(sid, chs, en, in_beta=1, lines_rel=5, lines_beta=5)
+    b.activity("REL", 5365, "风花节", "Windblume")
+    b.activity("BETA", 5365, "风花节", "Windblume", is_new=1)
+    for row in (p.split("\t") for ln in _P2_COLS.splitlines() for p in ln.split("||")):
+        ch, cid, fam, o, sid_, tc, te, lns, cvs, red = row
+        kd, ch_t = cast(CollectionKind, cid.partition(":")[0]), cast(Channel, ch)
+        kw: dict[str, object] = {"fam": cast(QuestFamily, fam) if fam else None, "order": int(o)}
+        kw |= {"src_id": _oi(sid_), "lines": int(lns), "convs": int(cvs), "redacted": int(red)}
+        b.collection(ch_t, cid, kd, (tc, te), **kw)
+    b.quest("REL", 101).quest("REL", 200).subquest("REL", 10101, 101, 0, ("第一步", "Step 1"))
+    for cid, is_n, n in (("npc:1417", 0, 1), ("npc:3159", 1, 2), ("homeworld:9047", 1, 1)):
+        b.cl_coll("REL", cid, is_n, new_chs=n, new_en=n)
+    b.speaker_count("REL", "npc:1417", 1, 5).speaker_count("REL", "homeworld:9047", 2, 1)
+    sb, enc = bm.StoredConditionBadge, bm.encode_condition_badges
+    n_b = [sb(kind="quest_complete", quest_id=101), sb(kind="quest_active", quest_id=200)]
+    n_b += [sb(kind="time_day"), sb(kind="fetter_level", level=4)]
+    n_b += [sb(kind="active_avatar", label_chs="琴", label_en="Jean"), sb(kind="active_avatar")]
+    c_map = {"N": enc(n_b), "G": enc([sb(kind="time_night")])}
+    for ci, key, col, sq, tid, tt, seq, lns, ok, oc, oe, chn, ck in (
+        ln.split("\t") for ln in _P2_CONVS.splitlines()
+    ):
+        ckw: dict[str, object] = {"sub_id": _oi(sq), "talk_id": int(tid), "talk_type": tt}
+        ckw |= {"seq": int(seq), "lines": int(lns), "origin_kind": ok or None, "chains": int(chn)}
+        b.conv(int(ci), key, col, origin_label=(oc, oe), conds_json=c_map.get(ck, ""), **ckw)
+    for lid, cv, col, sq, nid, c, e, spk, rt, rid, ch_, nxt in (
+        p.split("\t") for ln in _P2_LINES.splitlines() for p in ln.split("||")
+    ):
+        lkw: dict[str, object] = {"chs": int(c), "en": int(e), "spk": _oi(spk), "rt_id": _oi(rt)}
+        lkw |= {"role_id": rid or None, "is_choice": int(ch_), "next_json": nxt}
+        b.line(int(lid), int(cv), col, int(sq), int(nid), nid, **lkw)
+    for rtid, sq, tid, ur, mc, me in (
+        (1, 0, 536501, 0, ["班尼特", "迪奥娜"], ["Bennett", "Diona"]),
+        (2, 1, 536502, 1, ["迪奥娜"], ["Diona"]),
+    ):
+        kw_r: dict[str, object] = {"talk_id": tid, "lines": 2, "unredacted": ur}
+        b.redacted_talk(rtid, "BETA", "activity_talk:5365", sq, meta_chs=mc, meta_en=me, **kw_r)
+    for rt, sq, nid, sc, se in ((1, 0, 800001, "", ""), (1, 1, 800002, "", "")):
+        b.redacted_line(rt, sq, nid, str(nid), spk_chs=sc, spk_en=se)
+    for sq, nid in ((0, 800003), (1, 800004)):
+        b.redacted_line(2, sq, nid, str(nid), spk_chs="迪奥娜", spk_en="Diona")
+    return b.finalize(
+        latest_rel="7.3", previous_rel="7.2", latest_beta="7.3.50", previous_beta_base="7.3"
     )
-    write_manifest(bundle_dir, manifest)
-    assert manifest.latest_rel == "7.3"
-    pin = compute_file_sha256(bundle_dir / bm.MANIFEST_FILENAME)
-    return bundle_dir, pin
 
 
-def test_browse_counts_and_list_collections_page(tmp_path: Path) -> None:
-    bundle_dir, pin = build_phase2_query_bundle(tmp_path / "bundle")
-    with BundleSearcher(bundle_dir, manifest_sha256=pin) as searcher:
-        counts = searcher.dialogue.browse_counts()
-        assert counts.quests == 2
-        assert counts.anecdotes == 1
-        assert counts.homeworld == 2
-        assert counts.gcg == 1
-        assert counts.role_combat == 1
-        assert counts.npc == 5
-        assert counts.pools == 5
-        assert not hasattr(counts, "interactable")
+@pytest.fixture(scope="module")
+def p2(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    return build_phase2_query_bundle(tmp_path_factory.mktemp("p2") / "bundle")
 
-        page1 = searcher.dialogue.list_collections_page("npc", locale="CHS", page=1, limit=2)
-        assert page1.kind == "npc"
-        assert page1.total == 5
-        assert page1.page == 1
-        assert page1.limit == 2
-        assert [c.collection_id for c in page1.items] == ["npc:1417", "npc:1567"]
-        assert page1.change_counts is not None
-        assert page1.change_counts.all == 5
-        assert page1.change_counts.changed == 2
-        assert page1.change_counts.new == 1
 
-        page2 = searcher.dialogue.list_collections_page("npc", locale="CHS", page=2, limit=2)
-        assert [c.collection_id for c in page2.items] == ["npc:3159", "npc:4001"]
-
-        page3 = searcher.dialogue.list_collections_page("npc", locale="CHS", page=3, limit=2)
-        assert [c.collection_id for c in page3.items] == ["npc:4002"]
-
-        by_name = searcher.dialogue.list_collections_page("npc", locale="EN", query="wagn")
-        assert [c.collection_id for c in by_name.items] == ["npc:1417"]
-        assert by_name.total == 1
-
-        by_prefixed = searcher.dialogue.list_collections_page("npc", locale="CHS", query="NPC:3159")
-        assert [c.collection_id for c in by_prefixed.items] == ["npc:3159"]
-
-        by_numeric = searcher.dialogue.list_collections_page("npc", locale="CHS", query="1567")
-        assert [c.collection_id for c in by_numeric.items] == ["npc:1567"]
-
-        changed_only = searcher.dialogue.list_collections_page(
-            "npc", locale="CHS", change="changed"
+def test_browse_counts_and_list_collections_page(p2: tuple[Path, str]) -> None:
+    with qm.BundleSearcher(p2[0], manifest_sha256=p2[1]) as s:
+        c, lp = s.dialogue.browse_counts(), s.dialogue.list_collections_page
+        vals = (c.quests, c.anecdotes, c.homeworld, c.gcg, c.role_combat, c.npc, c.pools)
+        assert vals == (2, 1, 2, 1, 1, 5, 5) and not hasattr(c, "interactable")
+        p1 = lp("npc", locale="CHS", page=1, limit=2)
+        assert (p1.kind, p1.total, p1.page, p1.limit) == ("npc", 5, 1, 2)
+        assert [x.collection_id for x in p1.items] == ["npc:1417", "npc:1567"]
+        assert p1.change_counts is not None
+        assert (p1.change_counts.all, p1.change_counts.changed, p1.change_counts.new) == (5, 2, 1)
+        for pg, exp in ((2, ["npc:3159", "npc:4001"]), (3, ["npc:4002"])):
+            assert [x.collection_id for x in lp("npc", locale="CHS", page=pg, limit=2).items] == exp
+        qcs: tuple[tuple[Locale, str, list[str]], ...] = (
+            ("EN", "wagn", ["npc:1417"]),
+            ("CHS", "NPC:3159", ["npc:3159"]),
+            ("CHS", "1567", ["npc:1567"]),
         )
-        assert changed_only.total == 2
-        assert [c.collection_id for c in changed_only.items] == ["npc:1417", "npc:3159"]
-        assert changed_only.change_counts is not None
-        assert changed_only.change_counts.all == 5
-
-        new_only = searcher.dialogue.list_collections_page("npc", locale="CHS", change="new")
-        assert new_only.total == 1
-        assert [c.collection_id for c in new_only.items] == ["npc:3159"]
-        assert new_only.items[0].changelog_status == "new"
-
+        for loc, q, exp in qcs:
+            r = lp("npc", locale=loc, query=q)
+            assert (r.total, [x.collection_id for x in r.items]) == (len(exp), exp)
+        chg, np_ = lp("npc", locale="CHS", change="changed"), lp("npc", locale="CHS", change="new")
+        assert (chg.total, [x.collection_id for x in chg.items]) == (2, ["npc:1417", "npc:3159"])
+        assert chg.change_counts is not None and chg.change_counts.all == 5
+        assert (np_.total, [x.collection_id for x in np_.items]) == (1, ["npc:3159"])
+        assert np_.items[0].changelog_status == "new"
         with pytest.raises(ValueError, match="page"):
-            searcher.dialogue.list_collections_page("npc", page=0)
+            lp("npc", page=0)
 
 
-def test_conversation_metadata_conditions_and_origin_labels(tmp_path: Path) -> None:
-    bundle_dir, pin = build_phase2_query_bundle(tmp_path / "bundle")
-    with BundleSearcher(bundle_dir, manifest_sha256=pin) as searcher:
-        npc_chs = searcher.dialogue.get_collection_content("npc:1417", locale="CHS")
-        assert isinstance(npc_chs, FlatCollectionContent)
-        assert len(npc_chs.conversations) == 5
-
-        c0, c1, _c2, _c3, c4 = npc_chs.conversations
+def test_conversation_metadata_conditions_and_origin_labels(p2: tuple[Path, str]) -> None:
+    with qm.BundleSearcher(p2[0], manifest_sha256=p2[1]) as s:
+        dlg, fcc = s.dialogue, qm.FlatCollectionContent
+        gc, gp, cb = dlg.get_collection_content, dlg.get_pool_page, qm.ConditionBadgeView
+        npc_c = gc("npc:1417", locale="CHS")
+        assert isinstance(npc_c, fcc) and len(npc_c.conversations) == 5
+        c0, c1, _, _, c4 = npc_c.conversations
         assert not hasattr(c0, "next_talks")
-        assert c0.origin_kind is None
-        assert c0.origin_label is None
-        assert c0.has_dialog_chains is False
-        assert c0.conditions == [
-            ConditionBadgeView(kind="quest_complete", quest_id=101, quest_title="蒙德之风"),
-            ConditionBadgeView(kind="quest_active", quest_id=200, quest_title="序幕之后"),
-            ConditionBadgeView(kind="time_day"),
-            ConditionBadgeView(kind="fetter_level", level=4),
-            ConditionBadgeView(kind="active_avatar", label="琴"),
-            ConditionBadgeView(kind="active_avatar", label=None),
-        ]
-        assert c1.origin_kind == "blossom"
-        assert c4.origin_kind == "npc_other"
-
-        npc_en = searcher.dialogue.get_collection_content("npc:1417", locale="EN")
-        assert isinstance(npc_en, FlatCollectionContent)
-        assert npc_en.conversations[0].conditions[0].quest_title == "Winds of Mondstadt"
-        assert npc_en.conversations[0].conditions[1].quest_title == "After the Prologue"
-        assert npc_en.conversations[0].conditions[4].label == "Jean"
-
-        single_c0 = searcher.dialogue.get_conversation("talk:npc:1417:1001", locale="EN")
-        assert single_c0.conversation.conditions == npc_en.conversations[0].conditions
-        assert not hasattr(single_c0.conversation, "next_talks")
-
-        single_c1 = searcher.dialogue.get_conversation("talk:npc:1417:1002", locale="EN")
-        assert single_c1.conversation.origin_kind == "blossom"
-
-        quest_content = searcher.dialogue.get_collection_content("quest:101", locale="CHS")
-        assert isinstance(quest_content, QuestCollectionContent)
-        narrator_conv = quest_content.subquests[0].conversations[0]
-        assert narrator_conv.origin_kind == "narrator"
-        assert narrator_conv.has_dialog_chains is True
-
-        hw_chs = searcher.dialogue.get_collection_content("homeworld:9047", locale="CHS")
-        hw_en = searcher.dialogue.get_collection_content("homeworld:9047", locale="EN")
-        assert isinstance(hw_chs, FlatCollectionContent)
-        assert isinstance(hw_en, FlatCollectionContent)
-        assert hw_chs.conversations[0].origin_kind == "gift_set"
-        assert hw_chs.conversations[0].origin_label == "花鸟喷泉"
-        assert hw_en.conversations[0].origin_label == "Bird and Blossom Park"
-        assert hw_chs.conversations[0].conditions == [ConditionBadgeView(kind="time_night")]
-
-        statue_chs = searcher.dialogue.get_pool_page("talk_type:FREE", locale="CHS")
-        statue_en = searcher.dialogue.get_pool_page("talk_type:FREE", locale="EN")
-        assert statue_chs.conversations[0].origin_kind is None
-        assert statue_chs.conversations[0].origin_label == "七天神像"
-        assert statue_en.conversations[0].origin_label == "Statue of The Seven"
-
-        tubby_chs = searcher.dialogue.get_pool_page("talk_type:GADGET", locale="CHS")
-        tubby_en = searcher.dialogue.get_pool_page("talk_type:GADGET", locale="EN")
-        assert tubby_chs.conversations[0].origin_label == "阿圆"
-        assert tubby_en.conversations[0].origin_label == "Tubby"
-
-
-def test_redacted_talk_metadata_speakers_gating(tmp_path: Path) -> None:
-    bundle_dir, pin = build_phase2_query_bundle(tmp_path / "bundle")
-    with BundleSearcher(bundle_dir, manifest_sha256=pin) as searcher:
-        content_chs = searcher.dialogue.get_collection_content(
-            "activity_talk:5365", channel="BETA", locale="CHS"
+        assert (c0.origin_kind, c0.origin_label, c0.has_dialog_chains) == (None, None, False)
+        exp_cb = [cb(kind="quest_complete", quest_id=101, quest_title="蒙德之风")]
+        exp_cb += [cb(kind="quest_active", quest_id=200, quest_title="序幕之后")]
+        exp_cb += [cb(kind="time_day"), cb(kind="fetter_level", level=4)]
+        exp_cb += [cb(kind="active_avatar", label="琴"), cb(kind="active_avatar", label=None)]
+        assert c0.conditions == exp_cb
+        assert (c1.origin_kind, c4.origin_kind) == ("blossom", "npc_other")
+        npc_e = gc("npc:1417", locale="EN")
+        assert isinstance(npc_e, fcc)
+        ec = npc_e.conversations[0].conditions
+        assert (ec[0].quest_title, ec[1].quest_title, ec[4].label) == (
+            "Winds of Mondstadt",
+            "After the Prologue",
+            "Jean",
         )
-        assert isinstance(content_chs, FlatCollectionContent)
-        assert len(content_chs.redacted_talks) == 2
-        assert content_chs.redacted_talks[0].has_unredacted_speakers is False
-        assert content_chs.redacted_talks[0].metadata_speakers == ["班尼特", "迪奥娜"]
-        assert content_chs.redacted_talks[1].has_unredacted_speakers is True
-        assert content_chs.redacted_talks[1].metadata_speakers == []
-
-        page_en = searcher.dialogue.get_redacted_talks_page(
-            "activity_talk:5365", channel="BETA", locale="EN"
-        )
-        assert len(page_en.talks) == 2
-        assert page_en.talks[0].has_unredacted_speakers is False
-        assert page_en.talks[0].metadata_speakers == ["Bennett", "Diona"]
-        assert page_en.talks[1].has_unredacted_speakers is True
-        assert page_en.talks[1].metadata_speakers == []
-
-
-def test_autocomplete_recognizes_phase2_prefixes_and_ranks_above_npc(tmp_path: Path) -> None:
-    bundle_dir, pin = build_phase2_query_bundle(tmp_path / "bundle")
-    with BundleSearcher(bundle_dir, manifest_sha256=pin) as searcher:
-        ac = searcher.dialogue.autocomplete_collections
-        for raw_query, expected_cid in (
-            ("npc:1417", "npc:1417"),
-            ("npc: 1417", "npc:1417"),
-            ("homeworld:9047", "homeworld:9047"),
-            ("homeworld:furniture:373175", "homeworld:furniture:373175"),
-            ("homeworld:373175", "homeworld:furniture:373175"),
-            ("gcg:9501", "gcg:9501"),
-            ("role_combat:9500", "role_combat:9500"),
+        s0 = dlg.get_conversation("talk:npc:1417:1001", locale="EN").conversation
+        assert s0.conditions == ec and not hasattr(s0, "next_talks")
+        s1 = dlg.get_conversation("talk:npc:1417:1002", locale="EN").conversation
+        assert s1.origin_kind == "blossom"
+        qc = gc("quest:101", locale="CHS")
+        assert isinstance(qc, qm.QuestCollectionContent)
+        nc = qc.subquests[0].conversations[0]
+        assert (nc.origin_kind, nc.has_dialog_chains) == ("narrator", True)
+        hw_c, hw_e = gc("homeworld:9047", locale="CHS"), gc("homeworld:9047", locale="EN")
+        assert isinstance(hw_c, fcc) and isinstance(hw_e, fcc)
+        hc0, he0 = hw_c.conversations[0], hw_e.conversations[0]
+        assert (hc0.origin_kind, hc0.origin_label) == ("gift_set", "花鸟喷泉")
+        assert he0.origin_label == "Bird and Blossom Park"
+        assert hc0.conditions == [cb(kind="time_night")]
+        for pid, ok, oc, oe in (
+            ("talk_type:FREE", None, "七天神像", "Statue of The Seven"),
+            ("talk_type:GADGET", None, "阿圆", "Tubby"),
         ):
-            hits = ac(raw_query, locale="CHS")
-            assert hits, raw_query
-            assert hits[0].collection_id == expected_cid, raw_query
+            pc, pe = gp(pid, locale="CHS").conversations[0], gp(pid, locale="EN").conversations[0]
+            assert (pc.origin_kind, pc.origin_label, pe.origin_label) == (ok, oc, oe)
 
-        ranked = ac("蒙德", locale="CHS")
-        ranked_ids = [h.collection_id for h in ranked]
-        assert "quest:101" in ranked_ids
-        assert "anecdote:10" in ranked_ids
-        assert "npc:4001" in ranked_ids
-        assert ranked_ids.index("quest:101") < ranked_ids.index("npc:4001")
-        assert ranked_ids.index("anecdote:10") < ranked_ids.index("npc:4001")
+
+def test_redacted_speakers_and_phase2_autocomplete(p2: tuple[Path, str]) -> None:
+    with qm.BundleSearcher(p2[0], manifest_sha256=p2[1]) as s:
+        dlg = s.dialogue
+        cc = dlg.get_collection_content("activity_talk:5365", channel="BETA", locale="CHS")
+        assert isinstance(cc, qm.FlatCollectionContent)
+        got_c = [(t.has_unredacted_speakers, t.metadata_speakers) for t in cc.redacted_talks]
+        assert got_c == [(False, ["班尼特", "迪奥娜"]), (True, [])]
+        pe = dlg.get_redacted_talks_page("activity_talk:5365", channel="BETA", locale="EN")
+        got_e = [(t.has_unredacted_speakers, t.metadata_speakers) for t in pe.talks]
+        assert got_e == [(False, ["Bennett", "Diona"]), (True, [])]
+        ac = dlg.autocomplete_collections
+        pairs = (
+            "npc:1417=npc:1417||npc: 1417=npc:1417||homeworld:9047=homeworld:9047||"
+            "homeworld:furniture:373175=homeworld:furniture:373175||"
+            "homeworld:373175=homeworld:furniture:373175||gcg:9501=gcg:9501||"
+            "role_combat:9500=role_combat:9500"
+        )
+        for pair in pairs.split("||"):
+            q, exp = pair.split("=")
+            hits = ac(q, locale="CHS")
+            assert hits and hits[0].collection_id == exp, q
+        ids = [h.collection_id for h in ac("蒙德", locale="CHS")]
+        assert {"quest:101", "anecdote:10", "npc:4001"} <= set(ids)
+        assert max(ids.index("quest:101"), ids.index("anecdote:10")) < ids.index("npc:4001")
