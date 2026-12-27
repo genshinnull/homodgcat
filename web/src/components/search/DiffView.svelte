@@ -154,12 +154,7 @@
   </button>
 {/snippet}
 
-<div
-  class={cn(
-    "ui-stack-xs leading-relaxed text-foreground",
-    p.textSize === "xs" ? "text-xs" : "text-sm",
-  )}
->
+<div class={cn("ui-stack-xs leading-relaxed", p.textSize === "xs" ? "text-xs" : "text-sm")}>
   {#each entries as e (e.kind === "collapsed" ? e.id : `b-${e.index}`)}
     {#if e.kind === "collapsed" && !expanded[e.id]}
       {@render expandDiffBtn(e.count, () => (expanded = { ...expanded, [e.id]: true }))}

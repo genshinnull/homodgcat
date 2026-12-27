@@ -38,7 +38,7 @@
   const LM = "ui-link ui-meta ui-hit-expand inline-flex items-center justify-center";
   const ROW_C = "ui-stack-sm px-4 py-3";
   const ROW_HL = `${ROW_C} border-l-2 border-l-primary bg-excel-highlight/55`;
-  const SEC_COL = "ui-stack-xs min-w-0 md:border-l md:border-border-subtle md:pl-4";
+  const SEC_COL = "ui-bilingual-split flex min-w-0 flex-col gap-0.5 md:gap-1";
 
   let p: T.ExcelFilePageProps = $props();
   const cb = new ClipboardCopy();
@@ -215,8 +215,13 @@
   const ph = $derived(phLoc ? fmt(f.filterPlaceholderText, { locale: phLoc }) : "");
 </script>
 
-{#snippet textOrUnresolved(text: string | null | undefined, lang: string, loc: string)}
-  {#if text != null}<div {lang} class="ui-prose">{text}</div>
+{#snippet textOrUnresolved(
+  text: string | null | undefined,
+  lang: string,
+  loc: string,
+  inheritColor = false,
+)}
+  {#if text != null}<div {lang} class={cn("ui-prose", inheritColor && "text-inherit")}>{text}</div>
   {:else}<p class="ui-italic-note">{fmt(f.unresolvedHash, { locale: loc })}</p>{/if}
 {/snippet}
 {#snippet fieldRow(rec: T.ExcelRecordView, fld: T.ExcelRecordTextField, openH: OpenH)}
@@ -246,11 +251,11 @@
     {#if secLocale && fld.text != null && data}
       <BilingualText {...biP(fld, scope)} />
     {:else if secLocale && data}
-      <div class="grid gap-3 md:grid-cols-2">
+      <div class="grid gap-2 md:grid-cols-2 md:gap-0">
         {#each [[data.locale, priLang, null, false], [secLocale, BT.localeLang(secLocale), fld.secondary_text, true]] as const as [loc, lang, txt, isSec] (loc)}
-          <div class={isSec ? SEC_COL : "ui-stack-xs min-w-0"}>
+          <div class={isSec ? SEC_COL : "flex min-w-0 flex-col gap-0.5 md:gap-1 md:pr-4"}>
             <span lang="en" class="ui-meta font-medium">{loc}</span>
-            {@render textOrUnresolved(txt, lang, loc)}
+            {@render textOrUnresolved(txt, lang, loc, isSec)}
           </div>
         {/each}
       </div>

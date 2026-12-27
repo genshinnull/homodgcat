@@ -1615,7 +1615,7 @@
           }),
       })}
     </header>
-    <div class={cn(secLoc !== null && "grid gap-3 md:grid-cols-2 md:gap-0")}>
+    <div class={cn(secLoc !== null && "grid gap-2 md:grid-cols-2 md:gap-0")}>
       <div lang={priLang} class={cn("ui-prose", secLoc && "md:pr-4")}>
         {@render subText(sub.text ?? "", sub.change, priLang)}
       </div>

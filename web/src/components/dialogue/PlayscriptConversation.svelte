@@ -93,15 +93,16 @@
   ] as const;
   const SPOT_BG =
     "border-l-[3px] border-l-[var(--spot-color)] bg-[color-mix(in_oklch,var(--spot-color)_10%,transparent)] dark:bg-[color-mix(in_oklch,var(--spot-color)_16%,transparent)]";
-  const SEC_CELL =
-    "ui-stack-xs min-w-0 rounded-md border border-border-subtle bg-surface-subtle/70 px-2.5 py-1.5 md:rounded-none md:border-0 md:border-l md:border-border-subtle md:bg-transparent md:px-0 md:py-0 md:pl-4";
+  const SEC_CELL = "ui-stack-xs ui-bilingual-split min-w-0";
   const ART_C =
     "ui-scroll-target ui-stack-sm rounded-xl border border-border-subtle bg-card/70 px-3.5 py-3 transition-colors sm:px-4";
   const LINE_BASE =
     "ui-scroll-target group/line relative rounded-lg border-l-2 px-2.5 py-1.5 transition-colors";
   const DOT_C = "mt-1 inline-block size-2 shrink-0 self-start rounded-full";
   const MUTED_XS = "text-xs break-words text-muted-foreground";
-  const SPK_NAME = "text-sm font-semibold break-words text-foreground";
+  const SPK_NAME_PRI = "text-sm font-semibold break-words text-foreground";
+  const SPK_NAME_SEC =
+    "text-[0.8125rem] font-medium break-words text-foreground/80 md:text-sm md:font-semibold md:text-foreground";
   const SPK_LINK =
     "underline decoration-muted-foreground/45 decoration-dotted underline-offset-4 group-hover/spk:text-primary group-hover/spk:decoration-primary/60 group-hover/spk:decoration-solid";
   const MORE_C =
@@ -113,7 +114,7 @@
   const EXIT_C =
     "ui-chip rounded-md px-2 py-0.5 text-muted-foreground hover:border-primary/40 hover:text-primary";
   const SEC_LOC_C = "font-mono text-[10px] font-medium text-muted-foreground md:hidden";
-  const SEC_SPK_C = "min-w-0 opacity-80 md:border-l md:border-border-subtle md:pl-4 md:opacity-100";
+  const SEC_SPK_C = "min-w-0 md:border-l md:border-border-subtle md:pl-4";
   const OPEN_C = "ui-icon-btn hover:border-primary/40 hover:text-primary";
   const HR_C = "my-1.5 border-0 border-t border-dashed border-border-subtle";
   const HOV_BG = "bg-accent/25";
@@ -131,12 +132,6 @@
   const noSecT = $derived(sec ? i18n.fmt(i18n.t.search.results.noSecondary, { locale: sec }) : "");
   const hasCols = $derived(Boolean(p.speakerColors?.size));
   const priSpkC = $derived(hasSec ? "min-w-0 md:pr-4" : undefined);
-  const spkHdrC = $derived(
-    cn(
-      "border-l-2 border-transparent px-2.5",
-      hasSec && "ui-stack-xs md:grid md:grid-cols-2 md:gap-0",
-    ),
-  );
   const vr = $derived.by(() => {
     const { voiceConfig, voicePlayer, copiedId, onCopyLine: onCopyPath, locale } = p;
     const variant = "inline" as const;
@@ -489,7 +484,9 @@
           <span {lang} class={cn("font-medium", MUTED_XS)}>{sig.rolePrefix}</span>
           <span class="shrink-0 text-xs text-muted-foreground" aria-hidden="true">→</span>
         {/if}
-        <span {lang} class={cn(SPK_NAME, isBtn && SPK_LINK)}>{sig.displayName}</span>
+        <span {lang} class={cn(isPri ? SPK_NAME_PRI : SPK_NAME_SEC, isBtn && SPK_LINK)}>
+          {sig.displayName}
+        </span>
         {#if isBtn}
           <Ic.ChevronDown
             class="size-3 shrink-0 self-center text-muted-foreground/55 transition-colors group-hover/spk:text-primary"
@@ -570,7 +567,7 @@
     {#if chg?.kind === "modified" && p.diffDisplayMode !== "latest" && (chg.diff?.length ?? 0) > 0}
       <DiffView blocks={chg.diff!} {text} {rubies} oldRubies={chg.old_rubies} {lang} />
     {:else}
-      <div {lang} class="text-sm leading-relaxed text-foreground">
+      <div {lang} class={cn("text-sm leading-relaxed", isPri && "text-foreground")}>
         <AnnotatedText {text} {rubies} />
       </div>
     {/if}
@@ -665,7 +662,7 @@
       </div>
     {/if}
     {#if sec !== null}
-      <div class="flex flex-col gap-1.5 md:grid md:grid-cols-2 md:gap-0">
+      <div class="flex flex-col gap-1 md:grid md:grid-cols-2 md:gap-0">
         <div class="ui-stack-xs min-w-0 md:pr-4">
           {#if showC && st.priChg}<div>{@render chgBadge(st.priChg)}</div>{/if}
           <div class="flex items-start justify-between gap-2">
@@ -681,14 +678,21 @@
           <div class="hidden md:block">{@render edges(line, g.exitHints, true)}</div>
         </div>
         <div class={SEC_CELL}>
-          <div class={cn("items-center gap-1.5", showC && st.secChg ? "flex" : "flex md:hidden")}>
-            <span lang="en" class={SEC_LOC_C}>{sec}</span>
-            {#if showC && st.secChg}{@render chgBadge(st.secChg)}{/if}
-          </div>
+          {#if showC && st.secChg}
+            <div class="flex items-center gap-1.5">
+              <span lang="en" class={SEC_LOC_C}>{sec}</span>
+              {@render chgBadge(st.secChg)}
+            </div>
+          {/if}
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">{@render lineBody(line, false)}</div>
             {#if secBtn}
-              <div class="flex shrink-0 items-start">{@render vBtn(secBtn)}</div>
+              <div class="flex shrink-0 items-start gap-0.5">
+                {@render vBtn(secBtn)}
+                {#if !g.isChoice && p.onOpenLineMenu !== undefined}
+                  <span class="size-6 shrink-0 sm:hidden" aria-hidden="true"></span>
+                {/if}
+              </div>
             {/if}
           </div>
           {#if secV?.kind === "twins"}{@render twinBtns(secV.items)}{/if}
@@ -755,17 +759,38 @@
       {#if gIdx > 0 && isDiv(g.lines[0]?.dialog_node_id)}<hr class={HR_C} />{/if}
       <div class={grpCls(g.branchDepth)}>
         {#if !g.isChoice}
-          {const secSpk = $derived(hasSec && speakerOf(g, false) !== null)}
-          <div class={spkHdrC}>
+          {const priSig = $derived(speakerOf(g, true))}
+          {const secSig = $derived(hasSec ? speakerOf(g, false) : null)}
+          {const secSpk = $derived(secSig !== null)}
+          {const inlineSpk = $derived(
+            secSpk && priSig !== null && priSig.title === null && secSig!.title === null,
+          )}
+          {const priDot = $derived(
+            spotC(g.speakerName) !== null || (hasCols && g.speakerName !== null),
+          )}
+          <div
+            class={cn(
+              "border-l-2 border-transparent px-2.5",
+              hasSec &&
+                (inlineSpk
+                  ? "flex flex-wrap items-baseline gap-x-2 gap-y-0.5 md:grid md:grid-cols-2 md:gap-0"
+                  : "flex flex-col gap-0.5 md:grid md:grid-cols-2 md:gap-0"),
+            )}
+          >
             <div class={priSpkC}>{@render spkBlk(g, true, secSpk)}</div>
+            {#if inlineSpk}
+              <span class="text-xs text-border md:hidden" aria-hidden="true">/</span>
+            {/if}
             {#if hasSec}
-              <div class={secSpk ? SEC_SPK_C : "hidden md:block"}>
+              <div
+                class={secSpk ? cn(SEC_SPK_C, !inlineSpk && priDot && "pl-3.5") : "hidden md:block"}
+              >
                 {#if secSpk}{@render spkBlk(g, false, true)}{/if}
               </div>
             {/if}
           </div>
         {/if}
-        <div class="ui-stack-xs">
+        <div class={cn("flex flex-col", hasSec ? "gap-2.5 md:gap-1" : "gap-1")}>
           {#each g.lines as l, i (`${cKey}:${l.dialog_node_id}:${l.seq_idx}`)}
             {@render lineItem(g, l, i)}
           {/each}

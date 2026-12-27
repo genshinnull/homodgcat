@@ -185,19 +185,19 @@
   {const notice = $derived(
     sec.removed ? d.removedSecondaryNotice : i18n.t.search.results.noSecondary,
   )}
-  <div class="grid gap-3 md:grid-cols-2 md:gap-0">
-    <div class="ui-stack-xs min-w-0 md:pr-4">
+  <div class="grid gap-2 md:grid-cols-2 md:gap-0">
+    <div class="flex min-w-0 flex-col gap-0.5 md:gap-1 md:pr-4">
       <span lang="en" class="ui-meta font-medium">{qs.locale}</span>
       <div lang={priLang} class="ui-prose">{priTxt}</div>
     </div>
-    <div class="ui-stack-xs ui-bilingual-split min-w-0">
+    <div class="ui-bilingual-split flex min-w-0 flex-col gap-0.5 md:gap-1">
       <span lang="en" class="ui-meta font-medium">{secLoc}</span>
       {#if showDiff}
         <DiffView blocks={sec.diff} text={sec.text?.text} lang={secLang} />
       {:else if sec.removed || !sec.text}
         <p class="ui-italic-note">{fmt(notice, { locale: secLoc })}</p>
       {:else}
-        <div lang={secLang} class="ui-prose">{sec.text.text}</div>
+        <div lang={secLang} class="ui-prose text-inherit">{sec.text.text}</div>
       {/if}
     </div>
   </div>
@@ -296,7 +296,7 @@
                 <span class="hidden text-border sm:inline" aria-hidden="true">|</span>
                 <span
                   lang={secLang}
-                  class="border-l-2 border-border-subtle pl-2 text-sm leading-relaxed break-words text-muted-foreground sm:border-l-0 sm:pl-0 md:text-xs md:leading-normal"
+                  class="border-l-2 border-border pl-2.5 text-sm leading-relaxed break-words text-foreground/80 sm:border-l-0 sm:pl-0 md:text-xs md:leading-normal md:text-muted-foreground"
                 >
                   {sec.text.text}
                 </span>

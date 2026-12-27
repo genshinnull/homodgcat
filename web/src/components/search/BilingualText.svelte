@@ -22,14 +22,13 @@
     ms?: number;
   };
   const isMd = new MediaQuery("(min-width: 48rem)", false);
-  const SEC_UNALIGNED =
-    "md:rounded-none md:border-0 md:border-l md:bg-transparent md:p-0 md:pr-2 md:pl-4";
   const TEXT_GRID_C = "grid grid-cols-2 gap-x-0 gap-y-0.5 text-sm leading-relaxed text-foreground";
   const DIFF_GRID_C =
     "flex flex-col gap-2 text-sm leading-relaxed text-foreground md:grid md:grid-cols-2 md:gap-x-0 md:gap-y-0.5";
-  const DIFF_PRI_CELL = "px-1 py-0.5 md:py-1 md:pr-4 md:pl-2";
+  const DIFF_PRI_CELL =
+    "rounded-none border-l-0 px-0 py-0.5 md:rounded-l-md md:border-l-2 md:py-1 md:pr-4 md:pl-2";
   const DIFF_SEC_CELL =
-    "rounded-md border border-border-subtle bg-surface-subtle/75 px-2.5 py-1.5 md:rounded-none md:rounded-r-md md:border-0 md:border-l md:bg-transparent md:py-1 md:pr-2 md:pl-4";
+    "rounded-none border-l-2 border-border py-0.5 pr-0 pl-2.5 text-foreground/80 md:rounded-r-md md:border-l md:border-border-subtle md:py-1 md:pr-2 md:pl-4 md:text-foreground";
   export const localeLang = (loc: Locale | null): "zh-Hans" | "en" =>
     loc === "CHS" ? "zh-Hans" : "en";
   export const flipLocale = (loc: Locale): Locale => (loc === "CHS" ? "EN" : "CHS");
@@ -221,9 +220,8 @@
   };
   const sideCls = (pri: boolean) =>
     cn(
-      "flex min-w-0 flex-col gap-1.5",
-      !pri && "ui-panel-subtle bg-card/80 p-3",
-      !aligned && (pri ? "md:pr-4 md:pl-2" : SEC_UNALIGNED),
+      "flex min-w-0 flex-col gap-0.5 md:gap-1.5",
+      pri ? "md:pr-4 md:pl-2" : "ui-bilingual-split md:pr-2",
     );
   const textSideProps = (pri: boolean) => {
     const ex = collapsed ? (pri ? priEx : secEx) : null;
@@ -290,7 +288,7 @@
       {@render gridFn()}
     </div>
   {:else}
-    <div class="grid gap-3 md:grid-cols-2 md:gap-0">
+    <div class="grid gap-2 md:grid-cols-2 md:gap-0">
       {#each [true, false] as pri (pri)}
         <div class={sideCls(pri)}>
           {#if p.showLocaleHeaders ?? true}{@render hdr(pri)}{/if}
@@ -383,7 +381,6 @@
             {const hasContent = $derived(
               cell.kind === "diff" ? cell.blocks.length > 0 : Boolean(cell.text),
             )}
-            {const cellLoc = $derived(pri ? p.primaryLocale : p.secondaryLocale)}
             {const cellExtra = $derived(
               cn(pri ? DIFF_PRI_CELL : DIFF_SEC_CELL, !hasContent && "hidden md:flex"),
             )}
@@ -395,9 +392,6 @@
                 cellExtra,
               )}
             >
-              {#if hasContent && cellLoc}
-                <span lang="en" class="ui-meta-xs font-medium md:hidden">{cellLoc}</span>
-              {/if}
               {#if cell.kind === "diff"}
                 {#each cell.blocks as block, idx (`${pri ? "p" : "s"}-${row.index}-${idx}`)}{@render DV.diffBlockLine(
                     block,
