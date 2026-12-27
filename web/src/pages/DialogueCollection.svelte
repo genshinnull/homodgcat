@@ -133,7 +133,7 @@
   const POOL_TAB =
     "inline-flex min-h-9 flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5 rounded-md px-2.5 py-1 text-center text-xs transition-colors sm:min-h-7 sm:flex-nowrap sm:px-3";
   const POP_ROW =
-    "ui-row-btn justify-start px-2 font-medium text-foreground hover:bg-accent hover:text-accent-foreground";
+    "ui-row-btn justify-start border-0 px-2 font-medium text-foreground hover:bg-accent hover:text-accent-foreground";
   const { count: cnt, fmt, num } = i18n;
 
   let p: T.DialogueCollectionPageProps = $props();
@@ -2165,6 +2165,7 @@
     showClose
     title={cm.filtersAndTools}
     ariaLabel={cm.filtersAndTools}
+    headerClass="px-2"
     class="w-56 max-w-[calc(100dvw-1rem)] p-1.5"
   >
     {#snippet children(_t: "tools", { close })}

@@ -419,7 +419,29 @@
 {/snippet}
 
 {#snippet selectField(o: SelectOpts)}
-  <div class={cn("relative inline-flex items-center", o.class)}>
+  {const sel = o.options?.find((opt) => opt.value === o.value) ?? o.options?.[0]}
+  {const hasVisual = o.options !== undefined}
+  <div
+    class={cn(
+      "relative inline-flex max-w-full min-w-0 items-center",
+      hasVisual &&
+        "ui-select-wrap rounded-lg border border-input bg-card transition-colors has-[select:disabled]:cursor-not-allowed has-[select:disabled]:opacity-50 has-[select:focus-visible]:border-ring has-[select:focus-visible]:ring-3 has-[select:focus-visible]:ring-ring/50 md:min-h-0 md:rounded-none md:border-0 md:bg-transparent md:has-[select:disabled]:opacity-100 md:has-[select:focus-visible]:ring-0",
+      hasVisual && (o.size === "md" ? "h-9 md:h-auto" : "h-8 md:h-auto"),
+      o.class,
+    )}
+  >
+    {#if hasVisual}
+      <span
+        aria-hidden="true"
+        lang={sel?.lang}
+        class={cn(
+          "pointer-events-none block w-full truncate py-1 pr-7 pl-2.5 text-[0.8125rem] leading-tight font-medium text-foreground md:hidden",
+          o.mono && "font-mono",
+        )}
+      >
+        {sel?.label ?? ""}
+      </span>
+    {/if}
     <select
       id={o.id}
       name={o.name}
@@ -428,8 +450,12 @@
       aria-label={o.ariaLabel}
       onchange={(e) => o.onchange(e.currentTarget.value)}
       class={cn(
-        "archival-select w-full rounded-lg border border-input bg-card pr-7 pl-2.5 text-base font-medium text-foreground transition-colors outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 md:text-xs",
-        o.size === "md" ? "h-9" : "h-8",
+        "archival-select w-full cursor-pointer text-base font-medium text-foreground transition-colors outline-none md:w-full md:rounded-lg md:border md:border-input md:bg-card md:pr-7 md:pl-2.5 md:text-xs md:focus-visible:border-ring md:focus-visible:ring-3 md:focus-visible:ring-ring/50",
+        hasVisual
+          ? "absolute inset-0 size-full opacity-0 md:static md:opacity-100"
+          : "rounded-lg border border-input bg-card pr-7 pl-2.5 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
+        o.size === "md" ? "md:h-9" : "md:h-8",
+        !hasVisual && (o.size === "md" ? "h-9" : "h-8"),
         o.mono && "font-mono",
         o.selectClass,
       )}

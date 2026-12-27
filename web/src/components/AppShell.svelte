@@ -439,7 +439,7 @@
                 type="button"
                 onclick={toggleTheme}
                 aria-label={isDark ? ct.themeSwitchToLight : ct.themeSwitchToDark}
-                class="ui-btn min-h-10 px-3"
+                class="ui-btn px-3"
               >
                 <ThemeIcon class="size-4" />
                 <span>{isDark ? nt.themeDark : nt.themeLight}</span>

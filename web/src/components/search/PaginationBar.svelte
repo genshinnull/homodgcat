@@ -12,11 +12,11 @@
   import { cn } from "@/lib/utils.ts";
 
   const NAV =
-    "ui-btn h-auto min-h-11 min-w-11 gap-1 min-[420px]:px-3 sm:h-9 sm:min-h-0 sm:min-w-0 sm:rounded-md sm:px-2.5";
+    "ui-btn h-auto min-h-9 min-w-9 gap-1 min-[420px]:px-3 sm:h-9 sm:min-h-0 sm:min-w-0 sm:rounded-md sm:px-2.5";
   const DIS =
     "border-disabled-pill-border bg-disabled-pill text-disabled-pill-foreground select-none hover:bg-disabled-pill";
   const JBTN =
-    "ui-btn h-auto min-h-11 border-primary bg-primary font-semibold text-primary-foreground hover:bg-primary/90 sm:h-9 sm:min-h-0 sm:rounded-md sm:border-border sm:bg-surface-subtle sm:font-medium sm:text-foreground sm:hover:bg-muted";
+    "ui-btn h-auto min-h-9 border-primary bg-primary font-semibold text-primary-foreground hover:bg-primary/90 sm:h-9 sm:min-h-0 sm:rounded-md sm:border-border sm:bg-surface-subtle sm:font-medium sm:text-foreground sm:hover:bg-muted";
   let p: {
     page: number;
     total: number;
@@ -143,7 +143,7 @@
             pattern="[0-9]*"
             autocomplete="off"
             bind:value={jumpDraft}
-            class="ui-input h-11 w-14 px-1.5 text-center font-mono text-base font-medium tabular-nums sm:h-9 sm:w-16 sm:rounded-md sm:px-2 sm:text-xs sm:font-normal"
+            class="ui-input h-9 w-14 px-1.5 text-center font-mono text-base font-medium tabular-nums sm:w-16 sm:rounded-md sm:px-2 sm:text-xs sm:font-normal"
           />
           <span class="ui-meta shrink-0 sm:hidden">/ {fmtTotal}</span>
           <button type="submit" class={cn(JBTN, !jumpDirty && "hidden sm:inline-flex")}>

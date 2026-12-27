@@ -815,7 +815,7 @@
           ariaLabel={cm.viewsAria}
           size="md"
           class="w-max"
-          buttonClass="shrink-0 gap-1 px-2 text-[11px] whitespace-nowrap sm:gap-1.5 sm:px-3 sm:text-xs"
+          buttonClass="shrink-0 gap-1 px-2 text-xs whitespace-nowrap sm:gap-1.5 sm:px-3"
         >
           {#snippet renderLabel(opt)}
             {const Icon = $derived(opt.icon)}
@@ -831,14 +831,24 @@
       </div>
       {@render sh.localeSwitcher(s.locale, (locale) => nav({ locale }), p.supportedLocales)}
     </div>
-    <div class="ui-row border-t border-border-subtle pt-2.5">
-      {@render sh.selectField(sf(clT.allKinds, s.kind, kindOpts, onKindChange))}
-      {#if s.kind === null || s.kind === "quest"}
-        {@render sh.selectField(sf(clT.allFamilies, s.quest_family, famOpts, onFamChange))}
-        {#if tags.length > 0 || s.quest_tag}
-          {@render sh.selectField(sf(clT.allTags, s.quest_tag, tagOpts, onTagChange, "max-w-full"))}
+    <div
+      class="flex flex-col gap-2 border-t border-border-subtle pt-2.5 sm:flex-row sm:flex-wrap sm:items-center"
+    >
+      <div class="grid grid-cols-1 gap-2 sm:contents">
+        {@render sh.selectField(
+          sf(clT.allKinds, s.kind, kindOpts, onKindChange, "w-full sm:w-auto"),
+        )}
+        {#if s.kind === null || s.kind === "quest"}
+          {@render sh.selectField(
+            sf(clT.allFamilies, s.quest_family, famOpts, onFamChange, "w-full sm:w-auto"),
+          )}
+          {#if tags.length > 0 || s.quest_tag}
+            {@render sh.selectField(
+              sf(clT.allTags, s.quest_tag, tagOpts, onTagChange, "w-full max-w-full sm:w-auto"),
+            )}
+          {/if}
         {/if}
-      {/if}
+      </div>
       {#if activeView === "collections" && activeTabDataLoaded && secOpts.length > 2}
         <sh.FilterPillBar
           options={secOpts}

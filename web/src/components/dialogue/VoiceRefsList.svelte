@@ -200,7 +200,7 @@
   {const hasA = $derived(audioOn && vp !== undefined && langOpts.length > 0)}
   {const lang = $derived(hasA ? (vp?.resolveLineLang(lk, ordered) ?? null) : null)}
   {const tap = () => onInt?.()}
-  <div class="flex flex-col gap-1.5">
+  <div data-voice-cluster={isPop ? "" : undefined} class="flex flex-col gap-1.5">
     {#if hasA && !p.hideLanguageSwitcher && vp !== undefined}
       <div class="ui-between">
         {@render voiceLangToggle(langOpts, lang, (l) => (tap(), vp?.selectLanguage(l, lk)))}

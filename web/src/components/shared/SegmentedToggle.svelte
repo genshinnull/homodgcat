@@ -42,7 +42,7 @@
     xs: "h-auto min-h-5 rounded px-1.5 py-0.5 text-[11px]",
     sm: "h-auto min-h-6 px-2 py-0.5",
     md: "h-auto min-h-7 px-2.5 py-1",
-    responsive: "h-auto min-h-10 px-2.5 py-1 sm:min-h-7 sm:px-2",
+    responsive: "h-auto min-h-7 px-2.5 py-1 sm:px-2",
   } as const;
 
   let p: Props = $props();
@@ -94,7 +94,7 @@
       onclick={() => pick(opt)}
       onkeydown={tab ? (e) => onKey(e, idx) : undefined}
       class={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-md text-center text-xs leading-tight transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+        "inline-flex items-center justify-center gap-1.5 rounded-md text-center text-[0.8125rem] leading-tight transition-colors disabled:cursor-not-allowed disabled:opacity-40 md:text-xs",
         ITEM[sz],
         p.mono && "font-mono",
         active

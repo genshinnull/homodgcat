@@ -24,7 +24,8 @@
   import { i18n } from "@/lib/i18n.svelte.ts";
   import { buildTextSearchUrl, createDefaultSearchState } from "@/lib/search-url.ts";
 
-  const BASE = "ui-row-btn justify-start px-2 hover:bg-accent hover:text-accent-foreground";
+  const BASE =
+    "ui-row-btn justify-start border-0 px-2 hover:bg-accent hover:text-accent-foreground";
   const ROW = `${BASE} font-medium text-foreground`;
   const EXTRA = `${BASE} min-w-0 gap-1.5 py-1 text-[11px] text-muted-foreground`;
   const CLOSE_A = { type: "button", "data-variant": "ghost" } as const;
@@ -71,13 +72,7 @@
           <span lang={m.lang} class="truncate text-[11px] text-muted-foreground">{sub}</span>
         {/each}
       </div>
-      <button
-        {...CLOSE_A}
-        onclick={onX}
-        aria-label={cl}
-        title={cl}
-        class="ui-icon-btn size-9 rounded-sm sm:size-6"
-      >
+      <button {...CLOSE_A} onclick={onX} aria-label={cl} title={cl} class="ui-icon-btn rounded-sm">
         <Ic.X class="size-3.5" />
       </button>
     </div>

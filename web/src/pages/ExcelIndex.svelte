@@ -177,7 +177,7 @@
   const setPill = (v: FilterPill) => (activePill = v);
   const setMobSort = (v: string) => setSort(v as SortCol, false);
   const fpA = $derived({ options: fOpts, value: effPill, onSelect: setPill });
-  const msO = $derived({ id: "excel-directory-sort", size: "md" as const, value: sortCol });
+  const msO = $derived({ id: "excel-directory-sort", value: sortCol });
   const em1 = $derived({ title: cm.emptyTitle, message: dt.emptyBody });
   const mobDirLbl = $derived(sortDir === "asc" ? cm.sortDesc : cm.sortAsc);
   const mobDirTxt = $derived(sortDir === "asc" ? dt.sortAscending : dt.sortDescending);
@@ -222,7 +222,7 @@
           onclick={toggleSortDir}
           aria-label={mobDirLbl}
           title={mobDirLbl}
-          class="ui-btn h-9 border-control-border px-2.5"
+          class="ui-btn border-control-border px-2.5"
         >
           <Ic.ArrowUpDown class="size-3.5 shrink-0 text-primary" /><span>{mobDirTxt}</span>
         </button>

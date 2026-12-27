@@ -166,7 +166,7 @@
               <AppLink
                 href={opt.href}
                 data-variant={opt.channel === "BETA" ? "beta" : "primary"}
-                class="ui-btn h-auto min-h-10 w-full max-w-full py-1.5 text-center text-sm whitespace-normal sm:min-h-8 sm:w-auto sm:whitespace-nowrap"
+                class="ui-btn h-auto min-h-9 w-full max-w-full py-1.5 text-center text-sm whitespace-normal sm:min-h-8 sm:w-auto sm:whitespace-nowrap"
               >
                 {opt.label}<Ic.ArrowRight class="size-4 shrink-0" />
               </AppLink>
@@ -205,7 +205,7 @@
                 href={item.href}
                 prefetch
                 data-variant="subtle"
-                class="ui-btn h-auto min-h-10 justify-start px-3 py-2 text-xs sm:min-h-9"
+                class="ui-btn h-auto min-h-9 justify-start px-3 py-2 text-[0.8125rem] md:text-xs"
               >
                 <Icon class="size-3.5 shrink-0 text-primary" />
                 <span class="truncate">{i18n.t.nav[item.section]}</span>
@@ -251,7 +251,11 @@
               placeholder={i18n.fmt(i18n.t.portal.searchPlaceholder, { locale: effectiveLocale })}
               class="min-w-0 flex-1"
             />
-            <button type="submit" data-variant="secondary" class="ui-btn text-sm">
+            <button
+              type="submit"
+              data-variant="secondary"
+              class="ui-btn min-h-10 text-sm sm:min-h-0"
+            >
               <Ic.Search class="size-4" />{i18n.t.portal.searchSubmit}
             </button>
           </form>

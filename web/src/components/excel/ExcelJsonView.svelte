@@ -44,7 +44,7 @@
     "ui-hit-expand inline-flex items-center rounded-sm bg-accent/70 px-0.5 font-mono font-medium text-accent-foreground underline decoration-primary/40 underline-offset-2 transition-colors hover:bg-accent hover:text-primary";
   const HASH_B = { ...BTN, class: HASH_BTN } as const;
   const INLINE_ANN =
-    "ui-panel-subtle ml-2.5 inline-flex items-baseline gap-x-1.5 rounded-md px-2 py-0.5 align-baseline font-sans text-xs leading-snug whitespace-nowrap";
+    "ui-panel-subtle ml-1.5 inline-flex items-baseline gap-x-1.5 rounded-md px-1.5 py-0.5 align-baseline font-sans text-xs leading-snug whitespace-nowrap sm:ml-2.5 sm:px-2";
   const GAP_ROW =
     "ui-meta-xs flex items-center gap-2 border-y border-border-subtle bg-surface-subtle/80 px-3 py-1.5 select-none";
   const ROW_NUM =
@@ -55,9 +55,9 @@
   const ROW_HL = `${ROW_C} border-l-primary bg-excel-highlight`;
   const ROW_DEF = `${ROW_C} border-l-transparent hover:bg-surface-subtle/60`;
   const ROW_LN =
-    "flex items-baseline gap-1.5 px-1.5 font-mono text-xs leading-snug sm:gap-2.5 sm:px-2.5";
+    "flex items-baseline gap-1 px-1 font-mono text-xs leading-snug sm:gap-2.5 sm:px-2.5";
   const ANN_BOX =
-    "json-ann-box ui-panel-subtle sticky left-2 mr-2 mb-1 self-start rounded-md px-2.5 py-1.5 font-mono text-xs sm:mr-3";
+    "json-ann-box sticky left-2 mr-2 mb-1 self-start rounded-r-md border-l-2 border-primary/40 bg-surface-subtle/75 px-2.5 py-1.5 font-mono text-xs sm:mr-3 sm:rounded-md sm:border sm:border-border-subtle sm:bg-surface-subtle";
   const ANN_BTXT = "font-sans text-xs leading-snug break-words whitespace-pre-wrap text-foreground";
   const S_COL = "flex min-w-0 flex-col gap-0.5";
   const S_SEC = `${S_COL} ui-bilingual-split pt-1.5 md:pl-3`;
@@ -74,7 +74,7 @@
   const FIND_ROW1 =
     "flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border bg-surface-subtle px-2.5 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30 sm:contents";
   const FIND_IN =
-    "h-full min-w-0 flex-1 bg-transparent font-mono text-base text-foreground placeholder:font-sans placeholder:text-xs placeholder:text-muted-foreground focus:outline-none md:text-xs";
+    "h-full min-w-0 flex-1 bg-transparent font-mono text-base text-foreground placeholder:font-sans placeholder:text-[0.8125rem] placeholder:text-muted-foreground focus:outline-none md:text-xs md:placeholder:text-xs";
   const FIND_A = { type: "text", spellcheck: false, autocomplete: "off", class: FIND_IN } as const;
   const ERR_ID = "excel-json-regex-error";
   const FIND_ERR = { "aria-invalid": "true", "aria-describedby": ERR_ID } as const;
@@ -235,12 +235,15 @@
   const heightModel = $derived.by(() => {
     const model = new VirtualHeightModel(proj.rowCount, narrowVp ? 26 : 20);
     if (!proj.rowCount) return model;
-    const estVpW = narrowVp ? 360 : 960;
+    const estVpW = Math.max(240, Math.floor(vp.w));
     const [pCols, sCols] = narrowVp ? [34, 34] : [56, 44];
     const est = (r: number, ln: number) => {
       const ann = annAt(ln);
       if (!ann) return;
-      if (ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec, estVpW))
+      const lineChars = activeContent ? idx.getExcelLine(activeContent.index, ln - 1).length : 24;
+      if (
+        ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec, estVpW, lineChars, lnDigits)
+      )
         return model.setEstimatedHeight(r, 24);
       const ls = Math.max(
         countLines(ann.text, pCols),
@@ -588,7 +591,14 @@
     const inlineAnn =
       showAnn &&
       ann !== null &&
-      ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec, vp.w);
+      ej.shouldInlineAnnotation(
+        ann.text,
+        ann.secondaryText,
+        hasSec,
+        vp.w,
+        rawLine.length,
+        lnDigits,
+      );
     const onclick = () => land(lineNo, { rec: null, exit: isLines, url: true });
     const [title, cls] = [isLines ? f.jsonRevealInContext : undefined, isLines ? RN_ACT : RN_DEF];
     const lnBtn = { ...BTN, onclick, title, class: cls };
@@ -687,7 +697,11 @@
         {@render jsonTokens(r.pr, r.spans, r.ann, r.inlineAnn)}
       </div>
       {#if showAnn && r.ann !== null && !r.inlineAnn}
-        <div data-expanded={exp ? "true" : undefined} class={ANN_BOX}>
+        <div
+          data-expanded={exp ? "true" : undefined}
+          style:--ann-indent={Math.min(r.pr.indent.length, 8)}
+          class={ANN_BOX}
+        >
           {@render annContent(r.ann, true)}
         </div>
       {/if}
@@ -916,11 +930,13 @@
 
 <style>
   .json-ln {
-    min-width: calc(var(--ln-digits, 3) * 1ch + 0.5ch);
+    min-width: calc(var(--ln-digits, 3) * 1ch + 0.25ch);
   }
   .json-ann-box {
-    margin-left: calc(var(--ln-digits, 3) * 1ch + 0.5ch + 0.75rem);
-    max-width: calc(var(--vp-w, 320px) - var(--ln-digits, 3) * 1ch - 0.5ch - 1.5rem);
+    --ann-left: calc(var(--ln-digits, 3) * 1ch + 0.25ch + var(--ann-indent, 0) * 1ch + 0.5rem);
+    margin-left: var(--ann-left);
+    width: calc(var(--vp-w, 320px) - var(--ann-left) - 0.75rem);
+    max-width: calc(var(--vp-w, 320px) - 1rem);
   }
   .json-dlg-hdr {
     padding-top: calc(0.5rem + env(safe-area-inset-top, 0px));
@@ -934,11 +950,13 @@
   }
   @media (min-width: 40rem) {
     .json-ann-box {
-      margin-left: calc(var(--ln-digits, 3) * 1ch + 0.5ch + 1.25rem);
-      max-width: min(48rem, calc(var(--vp-w, 640px) - var(--ln-digits, 3) * 1ch - 0.5ch - 2.25rem));
+      --ann-left: calc(var(--ln-digits, 3) * 1ch + 0.25ch + var(--ann-indent, 0) * 1ch + 1.25rem);
+      margin-left: var(--ann-left);
+      width: auto;
+      max-width: min(48rem, calc(var(--vp-w, 640px) - var(--ann-left) - 1rem));
     }
     .json-ann-box[data-expanded="true"] {
-      max-width: min(64rem, calc(var(--vp-w, 640px) - var(--ln-digits, 3) * 1ch - 0.5ch - 2.25rem));
+      max-width: min(64rem, calc(var(--vp-w, 640px) - var(--ann-left) - 1rem));
     }
   }
 </style>

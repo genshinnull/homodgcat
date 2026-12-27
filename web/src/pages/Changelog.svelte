@@ -40,7 +40,7 @@
     "rounded-full border border-disabled-pill-border bg-disabled-pill px-1.5 py-0.5 text-[11px] font-medium text-disabled-pill-foreground sm:px-2 sm:text-xs";
   const TAB_A = {
     prefetch: true,
-    class: "ui-tab gap-1.5 px-2 py-1.5 text-xs sm:gap-2 sm:px-3 sm:py-2 sm:text-sm",
+    class: "ui-tab gap-1.5 px-2 py-1.5 text-[0.8125rem] sm:gap-2 sm:px-3 sm:py-2 sm:text-sm",
   } as const;
   const exTot = (e: ExEntry) => e.added_records + e.modified_records + e.removed_records;
   const byName = (a: ExEntry, b: ExEntry) => a.filename.localeCompare(b.filename);

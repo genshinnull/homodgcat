@@ -193,7 +193,7 @@
   });
   const tabC = (id: string) =>
     cn(
-      "ui-tab px-2 py-1.5 text-xs sm:px-3 sm:py-2 sm:text-sm",
+      "ui-tab px-2 py-1.5 text-[0.8125rem] sm:px-3 sm:py-2 sm:text-sm",
       id === "diff" && "gap-1.5 sm:gap-2",
     );
 </script>

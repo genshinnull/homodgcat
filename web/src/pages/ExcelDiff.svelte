@@ -24,7 +24,7 @@
   const TONES: Record<CK, UI.BadgeTone> = { added: "add", modified: "mod", removed: "del" };
   const FLD_CODE = "archival-code rounded-md py-0.5 text-xs font-medium break-words text-code-key";
   const CTX_STRIP =
-    "flex flex-col gap-1.5 border-b border-border-subtle bg-surface-subtle/50 px-4 py-2 text-xs";
+    "flex flex-col gap-1.5 border-b border-border-subtle bg-surface-subtle/50 px-4 py-2.5 text-xs md:py-2";
   const ACT_REC = "archival-action border-border-subtle";
   const ACT_MONO = `${ACT_REC} font-mono font-normal text-muted-foreground`;
   const FLD_CHIP =
@@ -274,7 +274,7 @@
     {#if ctxFields.length}
       <div class={CTX_STRIP}>
         <span class="ui-kicker">{d.contextStripLabel}</span>
-        <div class="ui-stack-xs">
+        <div class="ui-stack-xs gap-1.5 md:gap-1">
           {#each ctxFields as ctx (`ctx-${idx}-${ctx.field}-${ctx.text_key}`)}
             {const sec = $derived(secOf(ctx))}
             <div
@@ -286,12 +286,17 @@
                   <span lang="en">#{ctx.text_key}</span>
                 </button>
               </div>
-              <span lang={priLang} class="font-medium break-words text-foreground">{ctx.text}</span>
+              <span
+                lang={priLang}
+                class="text-sm leading-relaxed break-words text-foreground/85 md:text-xs md:leading-normal md:font-medium md:text-foreground"
+              >
+                {ctx.text}
+              </span>
               {#if secLocale && sec.text}
                 <span class="hidden text-border sm:inline" aria-hidden="true">|</span>
                 <span
                   lang={secLang}
-                  class="border-l-2 border-border-subtle pl-2 break-words text-muted-foreground sm:border-l-0 sm:pl-0"
+                  class="border-l-2 border-border-subtle pl-2 text-sm leading-relaxed break-words text-muted-foreground sm:border-l-0 sm:pl-0 md:text-xs md:leading-normal"
                 >
                   {sec.text.text}
                 </span>

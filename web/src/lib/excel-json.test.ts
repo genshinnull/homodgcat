@@ -18,11 +18,29 @@ it.each(rows(INL))("shouldInlineAnnotation #%#", (row) => {
   is(ej.shouldInlineAnnotation(p || null, s || null, bi === "1"), exp === "1");
 });
 
-it("forces stacked annotations when vpWidth is below 640", () => {
-  is(ej.shouldInlineAnnotation("化种匣", "Seed Dispensary", true, 360), false);
-  is(ej.shouldInlineAnnotation("化种匣", null, false, 639), false);
-  is(ej.shouldInlineAnnotation("化种匣", "Seed Dispensary", true, 640), true);
-  is(ej.shouldInlineAnnotation("化种匣", null, false, 1024), true);
+it("inlines short CJK/ASCII annotations that fit viewport and stacks overflowing or bilingual ones", () => {
+  is(ej.shouldInlineAnnotation("聪慧的", null, false, 406, 30, 4), true);
+  is(ej.shouldInlineAnnotation("聪慧的", null, false, 356, 30, 4), true);
+  is(ej.shouldInlineAnnotation("聪慧的", null, false, 326, 30, 4), true);
+  is(ej.shouldInlineAnnotation("聪慧的旅人", null, false, 326, 30, 4), false);
+  is(ej.shouldInlineAnnotation("聪慧的旅人", null, false, 406, 30, 4), true);
+  is(ej.shouldInlineAnnotation("聪慧的", null, false, 360), true);
+  is(
+    ej.shouldInlineAnnotation(
+      "在靖妖傩舞状态下，魈造成的所有伤害提高5%。",
+      null,
+      false,
+      406,
+      30,
+      4,
+    ),
+    false,
+  );
+  is(ej.shouldInlineAnnotation("化种匣", "Seed Dispensary", true, 360, 24, 3), false);
+  is(ej.shouldInlineAnnotation("化种匣", "Seed Dispensary", true, 406, 24, 3), false);
+  is(ej.shouldInlineAnnotation("空", "Aether", true, 406, 17, 3), true);
+  is(ej.shouldInlineAnnotation("化种匣", "Seed Dispensary", true, 640, 24, 3), true);
+  is(ej.shouldInlineAnnotation("化种匣", null, false, 1024, 30, 4), true);
 });
 
 it("reconstructs diff text and splits syntax tokens against match spans", () => {

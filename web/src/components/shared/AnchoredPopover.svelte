@@ -26,6 +26,7 @@
     showClose?: boolean;
     closeLabel?: string;
     preventHoverClose?: (target: T | null) => boolean;
+    headerClass?: string;
     class?: string;
     children: Snippet<[target: T, controls: PopoverControls]>;
   }
@@ -285,7 +286,10 @@
   {#if target !== null}
     {#if p.showClose || headerTitle}
       <div
-        class="mb-1.5 flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5"
+        class={cn(
+          "mb-1.5 flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5",
+          p.headerClass,
+        )}
       >
         {#if headerTitle}<span class="text-xs font-semibold text-foreground">
             {headerTitle}

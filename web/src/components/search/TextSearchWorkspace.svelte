@@ -99,7 +99,7 @@
   const HIDE_A = {
     ...GHOST_B,
     popovertargetaction: "hide",
-    class: "ui-icon-btn size-9 sm:size-6",
+    class: "ui-icon-btn rounded-sm",
   } as const;
   const CHIP_LINK =
     "group ui-chip max-w-full flex-nowrap items-start gap-1.5 rounded-md bg-card px-2 py-1 text-xs leading-snug text-muted-foreground hover:border-primary/50 hover:bg-accent/40 hover:text-foreground sm:py-0.5";
@@ -122,8 +122,8 @@
     "inline-flex shrink-0 items-center rounded-sm px-2 py-0.5 font-mono text-xs font-semibold";
   const NOT_B = `${EX_B} border border-diff-del-border bg-diff-del text-diff-del-foreground`;
   const MAT_B = `${EX_B} bg-accent text-accent-foreground`;
-  const DEL_C = "size-9 hover:bg-destructive/10 hover:text-destructive sm:size-7";
-  const RM_TERM_C = "size-9 sm:size-7";
+  const DEL_C = "size-8 hover:bg-destructive/10 hover:text-destructive sm:size-7";
+  const RM_TERM_C = "size-8 sm:size-7";
   const CS_IN =
     "size-3.5 rounded-xs border border-input accent-primary disabled:cursor-not-allowed";
   const CS_LBL = "inline-flex items-center gap-1.5 select-none";
@@ -133,8 +133,8 @@
   const HIST_LBL = "ui-btn cursor-pointer gap-2 hover:bg-surface-subtle";
   const PAGE_BTN = "ui-btn h-auto min-h-10 rounded-md px-3.5 sm:min-h-8";
   const PAGE_LAST = `${PAGE_BTN} font-semibold`;
-  const BROWSE_B = "ui-btn h-auto min-h-10 sm:min-h-8";
-  const MORE_BTN = "ui-btn h-auto min-h-11 w-full sm:min-h-9 sm:w-auto";
+  const BROWSE_B = "ui-btn";
+  const MORE_BTN = "ui-btn h-auto min-h-9 w-full sm:w-auto";
   const TTL_PRI = "min-w-0 text-sm font-semibold break-words text-foreground sm:truncate";
   const TTL_SEC = "min-w-0 text-sm break-words text-muted-foreground sm:truncate";
   const KEY_C = "font-mono text-xs font-semibold break-all text-foreground";
@@ -683,7 +683,11 @@
     name: effMode === "fuzzy" ? "q" : "key",
     value: effMode === "fuzzy" ? qDraft : keyDraft,
   });
-  const Q_IN_H = { oninput: onQIn, onclear: onQClr, class: "min-w-0 flex-1" };
+  const Q_IN_H = {
+    oninput: onQIn,
+    onclear: onQClr,
+    class: "min-w-0 flex-1 [&_input]:h-10 sm:[&_input]:h-8",
+  };
   const HIST_A = {
     id: "filter-include-history",
     type: "checkbox",
@@ -909,14 +913,17 @@
 {/snippet}
 {#snippet exactBuilder()}
   {#if exactDraft.unsupportedCustomExpr !== null}
-    <div class="ui-panel-subtle ui-between gap-3 border-border p-3 text-xs">
-      <div class="flex min-w-0 items-start gap-2">
-        <Ic.Info class="mt-0.5 size-4 shrink-0 text-primary" />
-        <p class="leading-relaxed text-foreground">{ex.customExprBanner}</p>
+    <div class="flex flex-col gap-2.5">
+      <div class="ui-panel-subtle ui-between gap-3 border-border p-3 text-xs">
+        <div class="flex min-w-0 items-start gap-2">
+          <Ic.Info class="mt-0.5 size-4 shrink-0 text-primary" />
+          <p class="leading-relaxed text-foreground">{ex.customExprBanner}</p>
+        </div>
+        <button {...BTN} data-size="sm" onclick={resetEx} class="ui-btn">
+          <RotateCcw class="size-3.5" />{ex.resetBuilder}
+        </button>
       </div>
-      <button {...BTN} data-size="sm" onclick={resetEx} class="ui-btn">
-        <RotateCcw class="size-3.5" />{ex.resetBuilder}
-      </button>
+      <div class="flex justify-end">{@render submitBtn()}</div>
     </div>
   {:else}
     {const csDis = $derived(qs.locale === "CHS")}
@@ -929,7 +936,7 @@
           ariaLabel={ex.matchBadge}
           size="md"
           class="w-full max-w-full sm:w-fit"
-          buttonClass="h-auto min-h-9 flex-1 py-1.5 sm:min-h-7 sm:flex-none sm:py-1"
+          buttonClass="h-auto min-h-7 flex-1 py-1 sm:flex-none"
         />
       {/if}
       <div class="ui-panel-subtle divide-y divide-border-subtle border-border">
@@ -940,8 +947,11 @@
           {@render termRow(true, exactDraft.exclude)}
         {/if}
       </div>
-      <div class="ui-between text-xs">
-        <div class="ui-row">
+      {#if exactErr}{@render UI.errorAlert(exactErr, { compact: true })}{/if}
+      <div
+        class="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
+      >
+        <div class="ui-row text-[0.8125rem] md:text-xs">
           {@render plusBtn(ex.addGroup, addGroup)}
           {#if !exactDraft.exclude.length}{@render plusBtn(ex.addExclude, addExclude)}{/if}
           <label class={csDis ? CS_DIS : CS_EN}>
@@ -949,11 +959,13 @@
             {ex.caseSensitive}
           </label>
         </div>
-        <span class="ui-badge py-0.5 font-mono text-xs" data-tone={tcTone}>
-          {fmt(ex.termCount, { count: termCount, max: p.maxExactTerms })}
-        </span>
+        <div class="flex items-center justify-between gap-2 sm:justify-end">
+          <span class="ui-badge py-0.5 font-mono text-xs" data-tone={tcTone}>
+            {fmt(ex.termCount, { count: termCount, max: p.maxExactTerms })}
+          </span>
+          {@render submitBtn()}
+        </div>
       </div>
-      {#if exactErr}{@render UI.errorAlert(exactErr, { compact: true })}{/if}
     </div>
   {/if}
 {/snippet}
@@ -979,7 +991,6 @@
       {#each hiddenInputs as [name, value] (name)}<input type="hidden" {name} {value} />{/each}
       {#if effMode === "exact"}
         {@render exactBuilder()}
-        <div class="flex justify-end">{@render submitBtn()}</div>
       {:else}
         <div class="flex items-center gap-2">
           <UI.SearchInput
@@ -1049,7 +1060,9 @@
     {/if}
     <div class="ui-stack-sm">
       <div class="ui-between">
-        <span class="text-xs font-semibold text-foreground">{f.textSources}</span>
+        <span class="text-[0.8125rem] font-semibold text-foreground md:text-xs">
+          {f.textSources}
+        </span>
         {#if isKeyMode}<span class="text-xs text-muted-foreground">
             {f.textSourcesSingleHint}
           </span>{/if}
@@ -1071,7 +1084,9 @@
     {#if !isKeyMode}
       <div class="grid gap-4 md:grid-cols-2">
         <div class="ui-stack-sm">
-          <span class="text-xs font-semibold text-foreground">{f.refKinds}</span>
+          <span class="text-[0.8125rem] font-semibold text-foreground md:text-xs">
+            {f.refKinds}
+          </span>
           <div class="ui-row-sm">
             {#each REF_KINDS as kind (kind)}
               <button {...refBtnA(kind)}>{f.refKindLabels[kind]}</button>
@@ -1080,8 +1095,10 @@
         </div>
         <div class="ui-stack-sm">
           <div class="ui-between">
-            <span class="text-xs font-semibold text-foreground">{f.firstSeen}</span>
-            <div class="ui-row gap-3 text-xs text-foreground">
+            <span class="text-[0.8125rem] font-semibold text-foreground md:text-xs">
+              {f.firstSeen}
+            </span>
+            <div class="ui-row gap-3 text-[0.8125rem] text-foreground md:text-xs">
               {#each [["value", f.firstSeenValue], ["pair", f.firstSeenPair]] as const as [kind, label] (kind)}
                 <label class="inline-flex cursor-pointer items-center gap-1.5">
                   <input {...fsRadioA(kind)} />{label}
@@ -1091,8 +1108,8 @@
           </div>
           <div class="grid grid-cols-2 gap-2">
             {#each [["min", f.versionMin, qs.first_seen_min], ["max", f.versionMax, qs.first_seen_max]] as const as [b, label, val] (b)}
-              <div class="ui-stack-xs text-xs">
-                <label for={`filter-version-${b}`} class="text-muted-foreground">{label}</label>
+              <div class="ui-stack-xs">
+                <label for={`filter-version-${b}`} class="ui-kicker">{label}</label>
                 {@render UI.selectField(verSel(b, val))}
               </div>
             {/each}

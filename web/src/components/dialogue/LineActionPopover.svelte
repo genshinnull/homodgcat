@@ -16,7 +16,7 @@
   import { i18n } from "@/lib/i18n.svelte.ts";
 
   const ROW =
-    "ui-row-btn justify-start px-2 font-medium text-foreground hover:bg-accent hover:text-accent-foreground";
+    "ui-row-btn justify-start border-0 px-2 font-medium text-foreground hover:bg-accent hover:text-accent-foreground";
 
   let p: {
     copiedId: string | null;
@@ -34,6 +34,7 @@
   showClose
   title={rt.lineActions}
   ariaLabel={rt.lineActions}
+  headerClass="px-2"
   class="w-52 max-w-[calc(100dvw-1rem)] p-1.5"
 >
   {#snippet children(t: LineActionTarget, { close })}
