@@ -46,7 +46,7 @@
     class={cn(
       "ui-input pl-8",
       p.surface === "card" ? "bg-card" : "bg-background",
-      showClear && "pr-8",
+      showClear && "pr-9",
     )}
   />
   {#if showClear}

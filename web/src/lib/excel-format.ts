@@ -11,6 +11,12 @@ export function splitExcelFilename(filename: string): readonly [stem: string, su
   const s = FILENAME_SUFFIXES.find((x) => filename.endsWith(x) && filename.length > x.length);
   return s ? [filename.slice(0, -s.length), s] : [filename, ""];
 }
+export const splitCamelCaseSegments = (text: string): readonly string[] =>
+  text
+    ? text.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[/_-])(?=.)/).filter(Boolean)
+    : [];
+export const splitPathSegments = (text: string): readonly string[] =>
+  text ? text.split(/(?<=[/_-])(?=.)/).filter(Boolean) : [];
 export const matchesExcelFilenameQuery = (filename: string, rawQuery: string) => {
   const [q, hay] = [rawQuery.trim().toLowerCase(), filename.toLowerCase()];
   return !q || q.split(/\s+/).every((tok) => hay.includes(tok));

@@ -115,7 +115,6 @@ export class VoiceAudioController {
     if (this.#disposed || (!this.#opts.createAudio && typeof Audio === "undefined")) return null;
     if (this.#audio) return this.#audio;
     const a = this.#opts.createAudio ? this.#opts.createAudio() : new Audio();
-    a.crossOrigin = "anonymous";
     a.preload = "metadata";
     const onDur = () => (this.duration = posDur(a));
     const on = (type: string, fn: () => void) => {
@@ -185,7 +184,6 @@ export class VoiceAudioController {
       a.getAttribute("src") !== res.url || this.status === "error",
     ];
     a.pause();
-    a.crossOrigin = "anonymous";
     this.#target = target;
     this.activeLang = res.lang;
     this.status = "loading";
@@ -253,7 +251,7 @@ export class VoiceAudioController {
       a.click();
       a.remove();
       const revoke = () => (delete this.#revokeTimers[url], URL.revokeObjectURL(url));
-      this.#revokeTimers[url] = setTimeout(revoke, this.#opts.revokeDelayMs ?? 1000);
+      this.#revokeTimers[url] = setTimeout(revoke, this.#opts.revokeDelayMs ?? 60_000);
       this.#setDl(dlKey, "idle");
       return true;
     } catch {

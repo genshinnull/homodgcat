@@ -32,12 +32,17 @@
     renderLabel?: Snippet<[SegmentedOption<T>, boolean]>;
   }
 
-  const WRAP = { xs: "rounded-md", sm: "h-7", md: "h-8", responsive: "" } as const;
+  const WRAP = {
+    xs: "rounded-md",
+    sm: "h-auto min-h-7",
+    md: "h-auto min-h-8",
+    responsive: "h-auto",
+  } as const;
   const ITEM = {
-    xs: "h-5 rounded px-1.5 text-[11px]",
-    sm: "h-full px-2",
-    md: "h-full px-2.5",
-    responsive: "h-auto min-h-10 px-2.5 sm:min-h-7 sm:px-2",
+    xs: "h-auto min-h-5 rounded px-1.5 py-0.5 text-[11px]",
+    sm: "h-auto min-h-6 px-2 py-0.5",
+    md: "h-auto min-h-7 px-2.5 py-1",
+    responsive: "h-auto min-h-10 px-2.5 py-1 sm:min-h-7 sm:px-2",
   } as const;
 
   let p: Props = $props();
@@ -67,7 +72,12 @@
   }
 </script>
 
-<div role={p.role ?? "group"} aria-label={p.ariaLabel} class={cn("ui-seg", WRAP[sz], p.class)}>
+<div
+  role={p.role ?? "group"}
+  aria-label={p.ariaLabel}
+  data-seg-size={sz}
+  class={cn("ui-seg items-stretch", WRAP[sz], p.class)}
+>
   {#each p.options as opt, idx (opt.value)}
     {const active = $derived(p.value === opt.value)}
     {const Icon = $derived(opt.icon)}
@@ -84,7 +94,7 @@
       onclick={() => pick(opt)}
       onkeydown={tab ? (e) => onKey(e, idx) : undefined}
       class={cn(
-        "inline-flex items-center gap-1.5 rounded-md text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+        "inline-flex items-center justify-center gap-1.5 rounded-md text-center text-xs leading-tight transition-colors disabled:cursor-not-allowed disabled:opacity-40",
         ITEM[sz],
         p.mono && "font-mono",
         active

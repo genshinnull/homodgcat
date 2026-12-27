@@ -24,3 +24,37 @@ it("formats byte sizes and orders version sort keys", () => {
   ok(k[0]! < k[1]! && k[1]! < k[2]! && k[2]! < k[3]!);
   is(ef.versionSortKey(null), -1);
 });
+
+it("splits CamelCase filenames and slash/underscore paths for wbr wrapping", () => {
+  same(ef.splitCamelCaseSegments(""), []);
+  same(ef.splitCamelCaseSegments("GCGCharExcelConfigData"), [
+    "GCG",
+    "Char",
+    "Excel",
+    "Config",
+    "Data",
+  ]);
+  same(ef.splitCamelCaseSegments("WeaponPromote1ExcelConfigData"), [
+    "Weapon",
+    "Promote1",
+    "Excel",
+    "Config",
+    "Data",
+  ]);
+  const longName = "ActivityRankedMatchSnowBallLevelDifficultDataExcelConfigData";
+  is(ef.splitCamelCaseSegments(longName).join(""), longName);
+  same(ef.splitPathSegments(""), []);
+  same(ef.splitPathSegments("VO_AQ/VO_NPC/vo_ayaka_mimitomo_hello_01"), [
+    "VO_",
+    "AQ/",
+    "VO_",
+    "NPC/",
+    "vo_",
+    "ayaka_",
+    "mimitomo_",
+    "hello_",
+    "01",
+  ]);
+  const voicePath = "VO_Freetalk/VO_Lisa/vo_dialog_MDAQ025_lisa_01";
+  is(ef.splitPathSegments(voicePath).join(""), voicePath);
+});

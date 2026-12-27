@@ -18,6 +18,13 @@ it.each(rows(INL))("shouldInlineAnnotation #%#", (row) => {
   is(ej.shouldInlineAnnotation(p || null, s || null, bi === "1"), exp === "1");
 });
 
+it("forces stacked annotations when vpWidth is below 640", () => {
+  is(ej.shouldInlineAnnotation("化种匣", "Seed Dispensary", true, 360), false);
+  is(ej.shouldInlineAnnotation("化种匣", null, false, 639), false);
+  is(ej.shouldInlineAnnotation("化种匣", "Seed Dispensary", true, 640), true);
+  is(ej.shouldInlineAnnotation("化种匣", null, false, 1024), true);
+});
+
 it("reconstructs diff text and splits syntax tokens against match spans", () => {
   const r = rep(["equal", "ATK +"], ["delete", "10%"], ["insert", "15%"]);
   const blks = [eq("Line 1"), r, del("Removed line"), ins("Added line")];

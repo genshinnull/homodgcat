@@ -4,20 +4,36 @@ export { default as DrawerDialog } from "./DrawerDialog.svelte";
 export { default as FilterPillBar } from "./FilterPillBar.svelte";
 export { default as SearchInput } from "./SearchInput.svelte";
 export { default as SegmentedToggle, type SegmentedOption } from "./SegmentedToggle.svelte";
+export { default as TouchHint } from "./TouchHint.svelte";
 export {
   breadcrumbs,
+  camelWbr,
+  changeBadge,
+  channelBadge,
   copyBtn,
+  copyLive,
   diffToggle,
+  drawerCloseBtn,
   emptyState,
   errorAlert,
+  fetchJson,
+  firstSeenBadge,
+  historyBtn,
+  iconBtn,
+  infoPopover,
   localeSwitcher,
   paren,
   parenCount,
+  pathWbr,
   secondaryToggle,
   selectField,
+  sourceBadges,
+  tabBarScroll,
   type BadgeTone,
   type BreadcrumbItem,
   type DiffViewMode,
   type FilterPillOption,
+  type HistoryTarget,
+  type IconComp,
   type SelectOption,
 } from "./ui.svelte";

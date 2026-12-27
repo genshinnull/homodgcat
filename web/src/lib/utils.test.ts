@@ -2,14 +2,21 @@ import { it } from "vitest";
 
 import { is, same } from "@/test-helpers.ts";
 
-import { formatMessage, getMessages, i18n, messages, toggleUiLang } from "./i18n.svelte.ts";
+import {
+  formatMessage,
+  getMessages,
+  i18n,
+  initI18n,
+  loadMessages,
+  toggleUiLang,
+} from "./i18n.svelte.ts";
 import { PROJECT_LINKS as L } from "./project.ts";
 import { ThemeState } from "./theme.svelte.ts";
 import { cn } from "./utils.ts";
 
-it("merges Tailwind classes, projects i18n catalogs, formats attribution, and toggles theme", () => {
+it("merges Tailwind classes, loads split i18n catalogs, formats attribution, and toggles theme", async () => {
   is(cn("px-2 py-1", "px-4"), "py-1 px-4");
-  const { en, "zh-Hans": zh } = messages;
+  const [en, zh] = await Promise.all([loadMessages("en"), loadMessages("zh-Hans")]);
   same(Object.keys(en), Object.keys(zh));
   const names = [en.siteName, zh.siteName, en.footer.githubLabel, zh.footer.githubLabel];
   same(names, ["HomoDGCat", "HomoDGCat", "GitHub", "GitHub"]);
@@ -17,11 +24,13 @@ it("merges Tailwind classes, projects i18n catalogs, formats attribution, and to
   same(subs, ["Genshin Impact in-game text archive", "原神游戏内文本归档"]);
   const nav = [en.nav.excel, en.nav.text, en.nav.dialogue, en.nav.changelog, zh.nav.changelog];
   same(nav, ["Excel", "Text", "Dialogue", "Changelog", "改动"]);
-  i18n.setLang("en");
+  await initI18n("en");
+  is(i18n.t.portal.searchSubmit, "Search");
   is(getMessages().portal.searchSubmit, "Search");
-  toggleUiLang();
+  await toggleUiLang();
+  is(i18n.t.portal.searchSubmit, "搜索");
   is(getMessages().portal.searchSubmit, "搜索");
-  i18n.setLang("en");
+  await i18n.setLang("en");
   const p = { project: L.leakflowHandle };
   is(formatMessage(en.footer.projectAttribution, p), "A @GenshinLeakflow project");
   is(formatMessage(zh.footer.projectAttribution, p), "@GenshinLeakflow 出品");

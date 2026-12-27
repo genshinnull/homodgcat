@@ -23,6 +23,7 @@
     onclick,
     onmouseenter,
     onmouseleave,
+    onpointerdown,
     children,
     ...rest
   }: Props = $props();
@@ -30,6 +31,8 @@
   let timer: ReturnType<typeof setTimeout> | undefined;
   const clear = () => (clearTimeout(timer), (timer = undefined));
   const visitOpts = () => ({ method: "get" as const, replace, preserveScroll, preserveState });
+  const firePrefetch = () =>
+    router.prefetch(href, visitOpts(), { cacheFor: config.get("prefetch.cacheFor") });
   $effect(() => (void href, void prefetch, clear));
 </script>
 
@@ -42,10 +45,16 @@
     clear();
     timer = setTimeout(() => {
       timer = undefined;
-      router.prefetch(href, visitOpts(), { cacheFor: config.get("prefetch.cacheFor") });
+      firePrefetch();
     }, config.get("prefetch.hoverDelay"));
   }}
   onmouseleave={(e) => (clear(), onmouseleave?.(e))}
+  onpointerdown={(e) => {
+    onpointerdown?.(e);
+    if (!prefetch || e.pointerType === "mouse" || e.button !== 0 || e.isPrimary === false) return;
+    clear();
+    firePrefetch();
+  }}
   onclick={(e) => {
     clear();
     onclick?.(e);

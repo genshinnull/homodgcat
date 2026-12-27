@@ -2,7 +2,7 @@ import { it } from "vitest";
 
 import type { CollectionDetail, DialogueLineRef } from "@/generated/types";
 import * as du from "@/lib/dialogue-url.ts";
-import { getMessages } from "@/lib/i18n.svelte.ts";
+import { loadMessages } from "@/lib/i18n.svelte.ts";
 import { buildChannelNavUrl } from "@/lib/search-url.ts";
 import { is, mkRef, ok, rows, same } from "@/test-helpers.ts";
 
@@ -103,7 +103,7 @@ it("serializes nav, collection, changelog, chapter, series, activity, tag, and c
   is(g2, `${D}conversations/global_dialog/1000?channel=BETA#node-1000`);
 });
 
-it("checks change filters, bilingual updates, pool reset, empty states, and terminology", () => {
+it("checks change filters, bilingual updates, pool reset, empty states, and terminology", async () => {
   const ss = ["new", "changed", null, undefined] as const;
   const cf = (f: "all" | "changed" | "new") =>
     ss.map((s) => +du.matchesDialogueChangeFilter(s, f)).join("");
@@ -131,7 +131,7 @@ it("checks change filters, bilingual updates, pool reset, empty states, and term
     const st = { visibleConversations: vis, poolPage, hasPoolWindow: false, changes: !!ch, page };
     is(du.resolvePoolEmptyState(st), exp);
   }
-  const [zh, en] = [getMessages("zh-Hans"), getMessages("en")];
+  const [zh, en] = await Promise.all([loadMessages("zh-Hans"), loadMessages("en")]);
   const [zt, et] = [zh.dialogue.tabs, en.dialogue.tabs];
   is(Object.keys(zt).join(" "), "chapters quests tags events anecdotes modes npc pools");
   const zL = [zt.anecdotes, et.anecdotes, zt.modes, zt.npc, et.npc, zt.pools, et.pools];

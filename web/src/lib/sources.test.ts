@@ -1,6 +1,6 @@
 import { it } from "vitest";
 
-import { getMessages } from "@/lib/i18n.svelte.ts";
+import { loadMessages } from "@/lib/i18n.svelte.ts";
 import { formatLaggingTextSource, laggingTextSources, visibleDataSources } from "@/lib/sources.ts";
 import { same } from "@/test-helpers.ts";
 
@@ -15,7 +15,7 @@ const mkB = (lr: string, lb: string | null, rel: string, beta: string | null) =>
     effective_latest: { rel: eff(rel), beta: beta ? eff(beta) : null },
   });
 
-it("filters credits and reports/formats lagging text sources", () => {
+it("filters credits and reports/formats lagging text sources", async () => {
   same([visibleDataSources(true).length, visibleDataSources(false).length], [4, 2]);
   const b1 = mkB("7.3", "7.3.50", "7.3 7.3 7.2", "7.3.50 7.3 7.2");
   const [relLag, betaLag] = [laggingTextSources(b1, "REL"), laggingTextSources(b1, "BETA")];
@@ -30,7 +30,8 @@ it("filters credits and reports/formats lagging text sources", () => {
     { source: "Readable", version: "7.3.50" },
     { source: "Subtitle", version: "7.3" },
   ]);
-  const [en, zh] = [getMessages("en").search.filters, getMessages("zh-Hans").search.filters];
+  const [enM, zhM] = await Promise.all([loadMessages("en"), loadMessages("zh-Hans")]);
+  const [en, zh] = [enM.search.filters, zhM.search.filters];
   const fmt = (x: (typeof relLag)[0], m: typeof en) =>
     formatLaggingTextSource(x, m.textSourceLabels, m.sourceLagItem);
   same([fmt(relLag[0]!, en), fmt(betaLag[0]!, en)], ["Subtitle at 7.2", "Readable at 7.3"]);

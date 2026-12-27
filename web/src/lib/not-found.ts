@@ -15,6 +15,14 @@ const SIMPLE_PATHS: Readonly<Partial<Record<NotFoundSection, string>>> = {
   changelog: "/changelog",
 };
 
+export function safeDecodePath(rawPath: string): string {
+  try {
+    return decodeURIComponent(rawPath);
+  } catch {
+    return rawPath;
+  }
+}
+
 function splitUrlParts(rawUrl: string) {
   const [, rawPath = "", query = "", hash = ""] =
     /^([^?#]*)(?:\?([^#]*))?(#.*)?$/.exec(rawUrl) ?? [];

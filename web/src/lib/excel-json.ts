@@ -20,7 +20,13 @@ export function parseCanonicalJsonLine(line: string) {
 }
 
 const inlineLen = (t?: string | null) => (t == null ? 24 : t.includes("\n") ? null : t.length);
-export function shouldInlineAnnotation(p?: string | null, s?: string | null, hasSec = false) {
+export function shouldInlineAnnotation(
+  p?: string | null,
+  s?: string | null,
+  hasSec = false,
+  vpWidth?: number,
+) {
+  if (vpWidth !== undefined && vpWidth < 640) return false;
   const [pl, sl] = [inlineLen(p), hasSec ? inlineLen(s) : 0];
   return pl !== null && sl !== null && pl + sl <= (hasSec ? 72 : 64);
 }

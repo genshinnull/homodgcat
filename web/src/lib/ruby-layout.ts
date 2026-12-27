@@ -63,125 +63,253 @@ function measureAnchor(wrap: HTMLElement) {
   return { anchorX: p ? r.right : u ? r.left : r.left + r.width / 2, baseY: r.bottom };
 }
 
-function layoutContainerRubies(container: HTMLElement): void {
-  const cRect = rect(container);
-  const wraps =
-    cRect.width > 0 ? [...container.querySelectorAll<HTMLElement>("[data-ruby-wrap]")] : [];
-  if (!wraps.length) return;
-  const cs = getComputedStyle(container);
-  const minX = cRect.left + px(cs.paddingLeft) + px(cs.borderLeftWidth);
-  const maxX = cRect.right - px(cs.paddingRight) - px(cs.borderRightWidth);
-  const availW = maxX - minX;
-  if (availW <= 0) return;
-  const measured = wraps.flatMap((wrap) => {
-    const floatEl = wrap.querySelector<HTMLElement>("[data-ruby-float]");
-    const strutEl = wrap.querySelector<HTMLElement>("[data-ruby-strut]");
-    if (!floatEl || !strutEl) return [];
-    css(floatEl, "--ruby-dx", "0px");
-    css(floatEl, "--ruby-ws", "nowrap");
-    css(floatEl, "--ruby-max-w", "none");
-    delete floatEl.dataset.checkSide;
-    const { anchorX, baseY } = measureAnchor(wrap);
-    const fp = parseFloat(getComputedStyle(wrap).fontSize) || 14;
-    const [natW, maxSolo] = [rect(floatEl).width, Math.min(availW, fp * 15.5)];
-    if (natW > maxSolo) {
-      const twoLine = Math.min(
-        availW,
-        Math.max(Math.min(availW, fp * 8.5), Math.ceil(natW / 2) + fp * 1.4),
-      );
-      setWrap(floatEl, natW <= availW * 1.9 ? twoLine : maxSolo);
+interface RawItem {
+  readonly wrap: HTMLElement;
+  readonly floatEl: HTMLElement;
+  readonly strutEl: HTMLElement;
+}
+interface MeasuredItem extends RawItem {
+  readonly anchorX: number;
+  readonly baseY: number;
+  readonly fp: number;
+  readonly natW: number;
+}
+interface LineGroup {
+  readonly y: number;
+  readonly tol: number;
+  readonly items: MeasuredItem[];
+}
+interface ContainerState {
+  readonly container: HTMLElement;
+  readonly minX: number;
+  readonly maxX: number;
+  readonly availW: number;
+  readonly lines: readonly LineGroup[];
+  readonly allItems: readonly MeasuredItem[];
+}
+
+export function layoutContainersBatch(containers: readonly HTMLElement[]): void {
+  const collected: Array<{ container: HTMLElement; raw: RawItem[] }> = [];
+  for (const container of containers) {
+    const wraps = [...container.querySelectorAll<HTMLElement>("[data-ruby-wrap]")];
+    const raw: RawItem[] = [];
+    for (const wrap of wraps) {
+      const floatEl = wrap.querySelector<HTMLElement>("[data-ruby-float]");
+      const strutEl = wrap.querySelector<HTMLElement>("[data-ruby-strut]");
+      if (floatEl && strutEl) raw.push({ wrap, floatEl, strutEl });
     }
-    return [{ floatEl, strutEl, anchorX, baseY, fp, natW }];
-  });
-  const lines: Array<{ y: number; tol: number; items: typeof measured }> = [];
-  for (const item of measured) {
-    let line = lines.find((c) => Math.abs(c.y - item.baseY) <= c.tol);
-    if (!line) lines.push((line = { y: item.baseY, tol: item.fp * 0.75, items: [] }));
-    line.items.push(item);
+    if (raw.length) collected.push({ container, raw });
   }
-  for (const { items } of lines) {
-    items.sort((a, b) => a.anchorX - b.anchorX);
-    const [fp, n] = [items[0]!.fp, items.length];
+  if (!collected.length) return;
+
+  for (const { raw } of collected) {
+    for (const { floatEl } of raw) {
+      css(floatEl, "--ruby-dx", "0px");
+      css(floatEl, "--ruby-ws", "nowrap");
+      css(floatEl, "--ruby-max-w", "none");
+      delete floatEl.dataset.checkSide;
+    }
+  }
+
+  const states: ContainerState[] = [];
+  const soloWraps: Array<{ floatEl: HTMLElement; width: number }> = [];
+  for (const { container, raw } of collected) {
+    const cRect = rect(container);
+    if (cRect.width <= 0) continue;
+    const cs = getComputedStyle(container);
+    const minX = cRect.left + px(cs.paddingLeft) + px(cs.borderLeftWidth);
+    const maxX = cRect.right - px(cs.paddingRight) - px(cs.borderRightWidth);
+    const availW = maxX - minX;
+    if (availW <= 0) continue;
+    const measured: MeasuredItem[] = raw.map((r) => {
+      const { anchorX, baseY } = measureAnchor(r.wrap);
+      const fp = parseFloat(getComputedStyle(r.wrap).fontSize) || 14;
+      const natW = rect(r.floatEl).width;
+      const maxSolo = Math.min(availW, fp * 15.5);
+      if (natW > maxSolo) {
+        const twoLine = Math.min(
+          availW,
+          Math.max(Math.min(availW, fp * 8.5), Math.ceil(natW / 2) + fp * 1.4),
+        );
+        soloWraps.push({ floatEl: r.floatEl, width: natW <= availW * 1.9 ? twoLine : maxSolo });
+      }
+      return { ...r, anchorX, baseY, fp, natW };
+    });
+    const lines: LineGroup[] = [];
+    for (const item of measured) {
+      let line = lines.find((c) => Math.abs(c.y - item.baseY) <= c.tol);
+      if (!line) lines.push((line = { y: item.baseY, tol: item.fp * 0.75, items: [] }));
+      line.items.push(item);
+    }
+    for (const line of lines) line.items.sort((a, b) => a.anchorX - b.anchorX);
+    states.push({ container, minX, maxX, availW, lines, allItems: measured });
+  }
+  if (!states.length) return;
+
+  for (const w of soloWraps) setWrap(w.floatEl, w.width);
+
+  const multiLines: Array<{ state: ContainerState; items: MeasuredItem[]; ws: number[] }> = [];
+  for (const state of states) {
+    for (const { items } of state.lines) {
+      if (items.length <= 1) continue;
+      const ws = soloWraps.length
+        ? items.map((it) => rect(it.floatEl).width)
+        : items.map((it) => it.natW);
+      multiLines.push({ state, items, ws });
+    }
+  }
+
+  const recheckLines: Array<{ state: ContainerState; items: MeasuredItem[] }> = [];
+  const multiWraps: Array<{ floatEl: HTMLElement; width: number }> = [];
+  for (const { state, items, ws } of multiLines) {
+    const [fp, n, availW] = [items[0]!.fp, items.length, state.availW];
     const gaps = RUBY_HORIZONTAL_GAP * (n - 1);
-    if (n > 1) {
-      const widthsOf = () => items.map((it) => rect(it.floatEl).width);
-      const ws = widthsOf();
-      const totalW = sum(ws) + gaps;
-      const overlap = (it: (typeof items)[number], i: number) =>
-        i + 1 < n &&
-        (ws[i]! + ws[i + 1]!) / 2 + RUBY_HORIZONTAL_GAP - (items[i + 1]!.anchorX - it.anchorX) >
-          fp * 1.75;
-      if (totalW > availW || items.some(overlap)) {
-        const cap = (m: number) => Math.min(availW, fp * m);
-        const slot = Math.max(cap(3.5), Math.floor((availW - gaps) / n));
-        items.forEach((it, i) => {
-          const cur = ws[i]!;
-          const dist = Math.min(
-            i > 0 ? it.anchorX - items[i - 1]!.anchorX : Infinity,
-            i + 1 < n ? items[i + 1]!.anchorX - it.anchorX : Infinity,
-          );
-          const nb = Math.max(cap(4), Math.floor(dist - RUBY_HORIZONTAL_GAP));
-          const half = Math.min(cur, Math.ceil(it.natW / 2) + fp);
-          if (cur > nb || totalW > availW)
-            setWrap(
-              it.floatEl,
+    const totalW = sum(ws) + gaps;
+    const overlap = (it: MeasuredItem, i: number) =>
+      i + 1 < n &&
+      (ws[i]! + ws[i + 1]!) / 2 + RUBY_HORIZONTAL_GAP - (items[i + 1]!.anchorX - it.anchorX) >
+        fp * 1.75;
+    if (totalW > availW || items.some(overlap)) {
+      const cap = (m: number) => Math.min(availW, fp * m);
+      const slot = Math.max(cap(3.5), Math.floor((availW - gaps) / n));
+      items.forEach((it, i) => {
+        const cur = ws[i]!;
+        const dist = Math.min(
+          i > 0 ? it.anchorX - items[i - 1]!.anchorX : Infinity,
+          i + 1 < n ? items[i + 1]!.anchorX - it.anchorX : Infinity,
+        );
+        const nb = Math.max(cap(4), Math.floor(dist - RUBY_HORIZONTAL_GAP));
+        const half = Math.min(cur, Math.ceil(it.natW / 2) + fp);
+        if (cur > nb || totalW > availW) {
+          multiWraps.push({
+            floatEl: it.floatEl,
+            width:
               totalW > availW
                 ? Math.min(cur, slot, Math.max(cap(3.5), half))
                 : Math.min(cur, availW, Math.max(nb, half)),
-            );
-        });
-        const rw = widthsOf();
-        const rSum = sum(rw);
-        if (rSum > 0 && rSum + gaps > availW) {
-          const scale = Math.max(cap(3.2 * n), availW - gaps) / rSum;
-          items.forEach((it, i) =>
-            setWrap(it.floatEl, Math.max(cap(3.2), Math.floor(rw[i]! * scale))),
-          );
+          });
         }
+      });
+      recheckLines.push({ state, items });
+    }
+  }
+  for (const w of multiWraps) setWrap(w.floatEl, w.width);
+
+  if (recheckLines.length) {
+    const scaleWraps: Array<{ floatEl: HTMLElement; width: number }> = [];
+    for (const { state, items } of recheckLines) {
+      const [fp, n, availW] = [items[0]!.fp, items.length, state.availW];
+      const gaps = RUBY_HORIZONTAL_GAP * (n - 1);
+      const rw = items.map((it) => rect(it.floatEl).width);
+      const rSum = sum(rw);
+      if (rSum > 0 && rSum + gaps > availW) {
+        const cap = (m: number) => Math.min(availW, fp * m);
+        const scale = Math.max(cap(3.2 * n), availW - gaps) / rSum;
+        items.forEach((it, i) =>
+          scaleWraps.push({
+            floatEl: it.floatEl,
+            width: Math.max(cap(3.2), Math.floor(rw[i]! * scale)),
+          }),
+        );
       }
     }
-    const rects = items.map((it) => rect(it.floatEl));
-    const solved = solveSinglePlaneIntervals(
-      items.map((it, i) => ({ anchorX: it.anchorX, width: rects[i]!.width })),
-      minX,
-      maxX,
-    );
-    items.forEach((it, i) => {
-      const [r, p] = [rects[i]!, solved[i]!];
-      const dx = Math.round(((p.left + p.right) / 2 - (r.left + r.width / 2)) * 10) / 10;
-      css(it.floatEl, "--ruby-dx", `${dx}px`);
-      if (p.checkSide === "left") it.floatEl.dataset.checkSide = "left";
-      css(it.strutEl, "--ruby-strut-h", `${Math.ceil(it.fp * 1.14 + r.height + 3)}px`);
+    for (const w of scaleWraps) setWrap(w.floatEl, w.width);
+  }
+
+  const finalPlacements: Array<{
+    floatEl: HTMLElement;
+    strutEl: HTMLElement;
+    dx: number;
+    checkSide: "left" | "right";
+    strutH: number;
+  }> = [];
+  for (const state of states) {
+    const lineRects = state.lines.map(({ items }) => items.map((it) => rect(it.floatEl)));
+    state.lines.forEach(({ items }, li) => {
+      const rects = lineRects[li]!;
+      const solved = solveSinglePlaneIntervals(
+        items.map((it, i) => ({ anchorX: it.anchorX, width: rects[i]!.width })),
+        state.minX,
+        state.maxX,
+      );
+      items.forEach((it, i) => {
+        const [r, p] = [rects[i]!, solved[i]!];
+        const dx = Math.round(((p.left + p.right) / 2 - (r.left + r.width / 2)) * 10) / 10;
+        finalPlacements.push({
+          floatEl: it.floatEl,
+          strutEl: it.strutEl,
+          dx,
+          checkSide: p.checkSide,
+          strutH: Math.ceil(it.fp * 1.14 + r.height + 3),
+        });
+      });
     });
+  }
+
+  for (const pl of finalPlacements) {
+    css(pl.floatEl, "--ruby-dx", `${pl.dx}px`);
+    if (pl.checkSide === "left") pl.floatEl.dataset.checkSide = "left";
+    css(pl.strutEl, "--ruby-strut-h", `${pl.strutH}px`);
   }
 }
 
-function createCoordinator(container: HTMLElement) {
-  const c = {
-    refCount: 1,
-    lastWidth: -1,
-    rafId: null as number | null,
-    observer: null as ResizeObserver | null,
-    run: () => {
-      if (c.refCount <= 0) return;
-      const w = rect(container).width;
-      c.lastWidth = Math.max(0, w);
-      if (w > 0) layoutContainerRubies(container);
-    },
-    schedule: () => {
-      if (c.refCount <= 0 || c.rafId !== null) return;
-      c.rafId = requestAnimationFrame(() => ((c.rafId = null), c.run()));
-    },
-  };
+interface Coordinator {
+  refCount: number;
+  lastWidth: number;
+  observer: ResizeObserver | null;
+  container: HTMLElement;
+}
+const coordinators = new WeakMap<HTMLElement, Coordinator>();
+const microQueue = new Set<Coordinator>();
+let microScheduled = false;
+const rafQueue = new Set<Coordinator>();
+let rafId: number | null = null;
+
+function flushCoords(queue: Set<Coordinator>): void {
+  const active = [...queue].filter((c) => c.refCount > 0 && c.container.isConnected);
+  queue.clear();
+  if (!active.length) return;
+  const widths = active.map((c) => rect(c.container).width);
+  const valid: HTMLElement[] = [];
+  active.forEach((c, i) => {
+    const w = widths[i]!;
+    c.lastWidth = Math.max(0, w);
+    if (w > 0) valid.push(c.container);
+  });
+  if (valid.length) layoutContainersBatch(valid);
+}
+
+function enqueueMicro(coord: Coordinator): void {
+  microQueue.add(coord);
+  if (microScheduled) return;
+  microScheduled = true;
+  queueMicrotask(() => {
+    microScheduled = false;
+    flushCoords(microQueue);
+  });
+}
+
+function enqueueRaf(coord: Coordinator): void {
+  rafQueue.add(coord);
+  if (rafId !== null) return;
+  rafId = requestAnimationFrame(() => {
+    rafId = null;
+    flushCoords(rafQueue);
+  });
+}
+
+function createCoordinator(container: HTMLElement): Coordinator {
+  const c: Coordinator = { refCount: 1, lastWidth: -1, observer: null, container };
   if (typeof ResizeObserver !== "undefined") {
-    c.observer = new ResizeObserver(
-      () => Math.abs(rect(container).width - c.lastWidth) > 0.5 && c.schedule(),
-    );
+    c.observer = new ResizeObserver((entries) => {
+      const e = entries.at(-1);
+      const w = e?.borderBoxSize?.[0]?.inlineSize ?? e?.contentRect.width ?? rect(container).width;
+      if (Math.abs(w - c.lastWidth) > 0.5) enqueueRaf(c);
+    });
     c.observer.observe(container);
   }
   return c;
 }
-const coordinators = new WeakMap<HTMLElement, ReturnType<typeof createCoordinator>>();
 
 export function createRubyLayoutAttachment(
   _r: unknown,
@@ -198,10 +326,11 @@ export function createRubyLayoutAttachment(
     let coord = coordinators.get(container);
     if (coord) coord.refCount += 1;
     else coordinators.set(container, (coord = createCoordinator(container)));
-    coord.run();
+    enqueueMicro(coord);
     return () => {
-      if (--coord.refCount > 0) return coord.schedule();
-      if (coord.rafId !== null) cancelAnimationFrame(coord.rafId);
+      if (--coord.refCount > 0) return enqueueRaf(coord);
+      microQueue.delete(coord);
+      rafQueue.delete(coord);
       coord.observer?.disconnect();
       coordinators.delete(container);
     };

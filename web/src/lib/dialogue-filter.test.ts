@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 
 import * as df from "@/lib/dialogue-filter.ts";
-import { getMessages } from "@/lib/i18n.svelte.ts";
+import { loadMessages } from "@/lib/i18n.svelte.ts";
 import { is, no, ok, rows, same } from "@/test-helpers.ts";
 
 const c = <T>(fn: (x: T, q: string) => boolean, item: T, hits: string, misses = "") => {
@@ -63,7 +63,7 @@ it("matches chapters, series, activities, anecdotes, tagged quests, and change c
   same(df.countDialogueChanges([]), { changed: 0, new: 0 });
 });
 
-it("matches mode/npc collections, filters mode sub-categories, and matches quick-jump tags/pools", () => {
+it("matches mode/npc collections, filters mode sub-categories, and matches quick-jump tags/pools", async () => {
   type MK = "homeworld" | "gcg" | "role_combat" | "npc";
   const mc = <K extends MK>(
     kind: K,
@@ -96,7 +96,7 @@ it("matches mode/npc collections, filters mode sub-categories, and matches quick
     const got = df.filterModeCollections(modes, (sub || null) as Sub, q, (ch || undefined) as Ch);
     is(got.map((i) => i.collection_id).join(" "), exp);
   }
-  const [en, zh] = [getMessages("en"), getMessages("zh-Hans")];
+  const [en, zh] = await Promise.all([loadMessages("en"), loadMessages("zh-Hans")]);
   const pools =
     "talk_type:GADGET talk_type:FREE reminder global_dialog talk_type:NARRATOR talk_type:OTHER";
   is(df.KNOWN_POOL_IDS.join(" "), pools);
@@ -124,4 +124,24 @@ it("matches mode/npc collections, filters mode sub-categories, and matches quick
     (q) => df.matchQuickJumpPools(q, en)[0]?.collectionId,
   );
   same(enIds, ["talk_type:GADGET", "talk_type:FREE", "talk_type:NARRATOR"]);
+  const idx = df.createNormalizedSearchIndex<{ id: number; title: string }>(
+    (it) => [it.title],
+    (it, q) => q.digitsOnly === String(it.id),
+  );
+  const rowsData = [
+    { id: 10, title: "Lépine-Pauline" },
+    { id: 20, title: "「虚空鼓动」" },
+  ];
+  same(
+    idx.filter(rowsData, "lepine pauline").map((x) => x.id),
+    [10],
+  );
+  same(
+    idx.filter(rowsData, "20").map((x) => x.id),
+    [20],
+  );
+  same(
+    idx.filter(rowsData, "   ").map((x) => x.id),
+    [10, 20],
+  );
 });

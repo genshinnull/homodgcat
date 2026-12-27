@@ -62,3 +62,9 @@ it.each(rows(MSGS))("format msg #%#", (r) => {
   const p = id ? { id } : undefined;
   is(nf.formatNotFoundChannelMessage(tpl, lang as "en" | "zh-Hans", lbl, ver || null, p), exp);
 });
+
+it("safely decodes valid percent-encoded paths and preserves malformed ones", () => {
+  is(nf.safeDecodePath("/CHS/%E6%97%85%E8%A1%8C%E8%80%85"), "/CHS/旅行者");
+  is(nf.safeDecodePath("/excel/Avatar%20Skill"), "/excel/Avatar Skill");
+  is(nf.safeDecodePath("/bad/%E0%A4%A"), "/bad/%E0%A4%A");
+});

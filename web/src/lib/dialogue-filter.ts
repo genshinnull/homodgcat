@@ -56,17 +56,49 @@ export function prepareFilterQuery(raw: string) {
 }
 
 const prep = (q: Q): Prepared => (typeof q === "string" ? prepareFilterQuery(q) : q);
-function matchRank(cand: string, q: Prepared): 0 | 1 | 2 | null {
-  const b = normalizeFilterText(cand);
-  if (!b) return null;
+type NormCandidate = Readonly<{ base: string; withoutPunct: string; spacedPunct: string }>;
+const toCandidate = (raw: string): NormCandidate | null => {
+  const b = normalizeFilterText(raw);
+  return b ? { base: b, withoutPunct: cleanPunct(b, ""), spacedPunct: cleanPunct(b, " ") } : null;
+};
+function matchCandidateRank(cand: NormCandidate, q: Prepared): 0 | 1 | 2 | null {
   const p = [
-    [b, q.base],
-    [cleanPunct(b, ""), q.withoutPunct],
-    [cleanPunct(b, " "), q.spacedPunct],
+    [cand.base, q.base],
+    [cand.withoutPunct, q.withoutPunct],
+    [cand.spacedPunct, q.spacedPunct],
   ] as const;
   if (p.some(([a, x]) => x && a === x)) return 0;
   if (p.some(([a, x]) => x && a.startsWith(x))) return 1;
   return p.some(([a, x]) => x && a.includes(x)) ? 2 : null;
+}
+function matchRank(cand: string, q: Prepared): 0 | 1 | 2 | null {
+  const c = toCandidate(cand);
+  return c ? matchCandidateRank(c, q) : null;
+}
+function buildCandidates(fields: readonly OptStr[]): readonly NormCandidate[] {
+  const vals = fields.filter((f): f is string => Boolean(f?.trim()));
+  const out: NormCandidate[] = [];
+  for (const v of vals) {
+    const c = toCandidate(v);
+    if (c) out.push(c);
+  }
+  if (vals.length > 1) {
+    const joined = toCandidate(vals.join(" "));
+    if (joined) out.push(joined);
+  }
+  return out;
+}
+const entityCandidateCache = new WeakMap<object, readonly NormCandidate[]>();
+function getCachedCandidates(
+  owner: object,
+  getFields: () => readonly OptStr[],
+): readonly NormCandidate[] {
+  let cached = entityCandidateCache.get(owner);
+  if (!cached) {
+    cached = buildCandidates(getFields());
+    entityCandidateCache.set(owner, cached);
+  }
+  return cached;
 }
 
 export function matchesNormalizedFields(fields: readonly OptStr[], query: Q): boolean {
@@ -75,6 +107,38 @@ export function matchesNormalizedFields(fields: readonly OptStr[], query: Q): bo
   const vals = fields.filter((f): f is string => Boolean(f?.trim()));
   const hit = (s: string) => matchRank(s, q) !== null;
   return vals.some(hit) || (vals.length > 1 && hit(vals.join(" ")));
+}
+
+export type SearchCandidateIndex<T> = Readonly<{
+  matches: (item: T, query: Q) => boolean;
+  filter: (items: readonly T[], query: Q) => T[];
+}>;
+export function createNormalizedSearchIndex<T extends object>(
+  getFields: (item: T) => readonly OptStr[],
+  matchExtra?: (item: T, q: Prepared) => boolean,
+): SearchCandidateIndex<T> {
+  const cache = new WeakMap<T, readonly NormCandidate[]>();
+  const get = (item: T) => {
+    let cached = cache.get(item);
+    if (!cached) {
+      cached = buildCandidates(getFields(item));
+      cache.set(item, cached);
+    }
+    return cached;
+  };
+  const matches = (item: T, query: Q): boolean => {
+    const q = prep(query);
+    if (!q.base) return true;
+    if (matchExtra?.(item, q)) return true;
+    return get(item).some((c) => matchCandidateRank(c, q) !== null);
+  };
+  return {
+    matches,
+    filter: (items, query) => {
+      const q = prep(query);
+      return !q.base ? [...items] : items.filter((item) => matches(item, q));
+    },
+  };
 }
 
 function matchesId(prefix: string, id: number | null | undefined, cid: OptStr, q: Prepared) {
@@ -90,39 +154,63 @@ function matchesId(prefix: string, id: number | null | undefined, cid: OptStr, q
   return Boolean(low && (low.startsWith(colon) ? low.slice(colon.length) : low).includes(d));
 }
 
-const matchEnt = (query: Q, idHit: (q: Prepared) => boolean, fields: readonly OptStr[]) => {
+const matchEnt = (
+  owner: object,
+  query: Q,
+  idHit: (q: Prepared) => boolean,
+  getFields: () => readonly OptStr[],
+) => {
   const q = prep(query);
-  return !q.base || idHit(q) || matchesNormalizedFields(fields, q);
+  return (
+    !q.base ||
+    idHit(q) ||
+    getCachedCandidates(owner, getFields).some((c) => matchCandidateRank(c, q) !== null)
+  );
 };
 export const matchesChapterQuery = (c: Chapter, q: Q) =>
   matchEnt(
+    c,
     q,
     (p) =>
       matchesId("chapter", c.chapter_id, null, p) ||
       (c.series_ids ?? []).some((id) => matchesId("series", id, null, p)),
-    [c.num, c.title, c.image_title, ...(c.quest_titles ?? [])],
+    () => [c.num, c.title, c.image_title, ...(c.quest_titles ?? [])],
   );
 export const matchesQuestSeriesQuery = (s: Series, q: Q) =>
-  matchEnt(q, (p) => matchesId("series", s.series_id, null, p), [
-    s.title,
-    ...(s.quest_titles ?? []),
-  ]);
+  matchEnt(
+    s,
+    q,
+    (p) => matchesId("series", s.series_id, null, p),
+    () => [s.title, ...(s.quest_titles ?? [])],
+  );
 export const matchesActivityQuery = (a: Activity, q: Q) =>
-  matchEnt(q, (p) => matchesId("activity", a.activity_id, null, p), [a.title]);
+  matchEnt(
+    a,
+    q,
+    (p) => matchesId("activity", a.activity_id, null, p),
+    () => [a.title],
+  );
 export const matchesAnecdoteQuery = (a: Anecdote, q: Q) =>
-  matchEnt(q, (p) => matchesId("anecdote", a.source_id, a.collection_id, p), [a.title]);
+  matchEnt(
+    a,
+    q,
+    (p) => matchesId("anecdote", a.source_id, a.collection_id, p),
+    () => [a.title],
+  );
 export const matchesCollectionQuery = (it: Coll, q: Q) =>
   matchEnt(
+    it,
     q,
     (p) => COLL_PREFIXES.has(it.kind) && matchesId(it.kind, it.source_id, it.collection_id, p),
-    [it.title, it.collection_id],
+    () => [it.title, it.collection_id],
   );
 export const matchesTagQuestQuery = (t: TagQuest, q: Q) =>
-  matchEnt(q, (p) => matchesId("quest", t.quest_id, t.collection_id, p), [
-    t.title,
-    t.chapter_num,
-    t.chapter_title,
-  ]);
+  matchEnt(
+    t,
+    q,
+    (p) => matchesId("quest", t.quest_id, t.collection_id, p),
+    () => [t.title, t.chapter_num, t.chapter_title],
+  );
 export function filterModeCollections<
   T extends Coll & Pick<G.CollectionSummary, "changelog_status">,
 >(

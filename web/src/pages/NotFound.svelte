@@ -3,7 +3,7 @@
   import HomeIcon from "@lucide/svelte/icons/home";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { AppLink, SearchInput } from "@/components/shared";
+  import { AppLink, localeSwitcher, pathWbr, SearchInput } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type { NotFoundPageProps } from "@/generated/types";
   import { i18n } from "@/lib/i18n.svelte.ts";
@@ -17,6 +17,12 @@
     dialogue: Ic.MessagesSquare,
     changelog: Ic.FileDiff,
   };
+  const QUICK_SECTIONS: readonly nfLib.NotFoundSection[] = [
+    "text",
+    "dialogue",
+    "excel",
+    "changelog",
+  ];
 
   let p: NotFoundPageProps = $props();
   const currentUrl = $derived(
@@ -27,10 +33,14 @@
   );
   const resetKey = $derived(`${currentUrl}:${p.channel}`);
   let channelOverride = $derived.by<su.Channel | null>(() => (void resetKey, null));
+  let searchLocaleOverride = $derived.by<su.Locale | null>(() => (void resetKey, null));
   let searchQuery = $derived.by(() => (void resetKey, ""));
   const nf = $derived(i18n.t.notFound);
   const activeChannel = $derived<su.Channel>(channelOverride ?? p.channel);
-  const effectiveLocale = $derived<su.Locale>(p.locale ?? (i18n.lang === "zh-Hans" ? "CHS" : "EN"));
+  const effectiveLocale = $derived<su.Locale>(
+    searchLocaleOverride ?? p.locale ?? (i18n.lang === "zh-Hans" ? "CHS" : "EN"),
+  );
+  const decodedPath = $derived(nfLib.safeDecodePath(p.requested_path));
   const copy = $derived(nfLib.formatNotFoundCopy({ ...p, currentUrl }, i18n.lang, i18n.t));
   const callout = $derived(
     p.other_channel_match && copy.otherChannel
@@ -59,6 +69,17 @@
   );
   const sectionLink = $derived(
     nfLib.buildNotFoundSectionLink(p.section, activeChannel, effectiveLocale, p.bundle),
+  );
+  const quickSections = $derived(
+    p.section === null
+      ? QUICK_SECTIONS.filter(
+          (sec) => sec !== "dialogue" || p.bundle.has_rel_dialogue || p.bundle.has_beta_dialogue,
+        )
+          .map((sec) =>
+            nfLib.buildNotFoundSectionLink(sec, activeChannel, effectiveLocale, p.bundle),
+          )
+          .filter((item): item is NonNullable<typeof item> => item !== null)
+      : [],
   );
   const navActions = $derived([
     ...(sectionLink
@@ -121,7 +142,7 @@
         <p class="text-sm leading-relaxed text-muted-foreground">{copy.description}</p>
         <div class="ui-panel-subtle ui-stack-xs mt-1 px-3 py-2 text-xs">
           <span class="ui-kicker">{nf.requestedPathLabel}</span>
-          <code class="font-mono break-all text-foreground">{p.requested_path}</code>
+          <code class="font-mono break-words text-foreground">{@render pathWbr(decodedPath)}</code>
         </div>
       </div>
       {#if callout}
@@ -140,12 +161,12 @@
                 {callout.description}
               </p>{/if}
           </div>
-          <div class="ui-row">
+          <div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
             {#each callout.options as opt (opt.channel)}
               <AppLink
                 href={opt.href}
                 data-variant={opt.channel === "BETA" ? "beta" : "primary"}
-                class="ui-btn h-auto min-h-8 max-w-full py-1.5 text-center text-sm whitespace-normal sm:whitespace-nowrap"
+                class="ui-btn h-auto min-h-10 w-full max-w-full py-1.5 text-center text-sm whitespace-normal sm:min-h-8 sm:w-auto sm:whitespace-nowrap"
               >
                 {opt.label}<Ic.ArrowRight class="size-4 shrink-0" />
               </AppLink>
@@ -174,9 +195,36 @@
           </AppLink>
         {/each}
       </div>
+      {#if quickSections.length > 0}
+        <div class="ui-stack-sm border-t border-border-subtle pt-4">
+          <span class="ui-kicker">{nf.quickSectionsHeading}</span>
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            {#each quickSections as item (item.section)}
+              {const Icon = $derived(ICONS[item.section])}
+              <AppLink
+                href={item.href}
+                prefetch
+                data-variant="subtle"
+                class="ui-btn h-auto min-h-10 justify-start px-3 py-2 text-xs sm:min-h-9"
+              >
+                <Icon class="size-3.5 shrink-0 text-primary" />
+                <span class="truncate">{i18n.t.nav[item.section]}</span>
+              </AppLink>
+            {/each}
+          </div>
+        </div>
+      {/if}
       <div class="border-t border-border-subtle pt-4">
         <search class="ui-stack-sm">
-          <label for="not-found-search" class="ui-kicker">{nf.searchHeading}</label>
+          <div class="ui-between">
+            <label for="not-found-search" class="ui-kicker">{nf.searchHeading}</label>
+            {@render localeSwitcher(
+              effectiveLocale,
+              (loc) => (searchLocaleOverride = loc),
+              undefined,
+              { size: "sm" },
+            )}
+          </div>
           <form
             action="/text"
             method="GET"

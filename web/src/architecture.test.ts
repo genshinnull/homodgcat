@@ -5,7 +5,8 @@ import { parse as parseSvelte } from "svelte/compiler";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
-import messageCatalog from "@/i18n/messages.json";
+import enCatalog from "@/i18n/en.json";
+import zhHansCatalog from "@/i18n/zh-Hans.json";
 
 const WEB_ROOT = path.resolve(import.meta.dirname, "..");
 const SRC_ROOT = path.join(WEB_ROOT, "src");
@@ -247,55 +248,53 @@ interface LocalizedPair {
   readonly zhHans: string;
 }
 
-function collectLocalizedPairs(value: unknown, prefix = ""): Map<string, LocalizedPair> {
-  if (!isRecord(value)) {
-    throw new Error(`Expected object in messages.json at ${prefix || "<root>"}`);
+function collectLocalizedPairs(
+  enVal: unknown,
+  zhVal: unknown,
+  prefix = "",
+): Map<string, LocalizedPair> {
+  const at = prefix || "<root>";
+  if (typeof enVal === "string" && typeof zhVal === "string") {
+    return new Map([[at, { en: enVal, zhHans: zhVal }]]);
   }
-  const entries = Object.entries(value);
-  if (entries.length === 0) {
-    throw new Error(`Empty object in messages.json at ${prefix || "<root>"}`);
-  }
-  const hasLocaleKey = Object.hasOwn(value, "en") || Object.hasOwn(value, "zh-Hans");
-  if (hasLocaleKey) {
-    const keys = Object.keys(value).toSorted();
-    if (keys.length !== 2 || keys[0] !== "en" || keys[1] !== "zh-Hans") {
+  if (Array.isArray(enVal) && Array.isArray(zhVal)) {
+    if (enVal.length === 0 || enVal.length !== zhVal.length) {
       throw new Error(
-        `Localized leaf at ${prefix || "<root>"} must have exact keys ["en", "zh-Hans"], got ${JSON.stringify(keys)}`,
+        `Localized list at ${at} must be non-empty with equal length (en=${enVal.length}, zh-Hans=${zhVal.length})`,
       );
     }
-    const enVal = value["en"];
-    const zhVal = value["zh-Hans"];
     const out = new Map<string, LocalizedPair>();
-    if (typeof enVal === "string" && typeof zhVal === "string") {
-      out.set(prefix, { en: enVal, zhHans: zhVal });
-      return out;
-    }
-    if (Array.isArray(enVal) && Array.isArray(zhVal)) {
-      if (enVal.length === 0 || enVal.length !== zhVal.length) {
-        throw new Error(
-          `Localized list at ${prefix} must be non-empty with equal length (en=${enVal.length}, zh-Hans=${zhVal.length})`,
-        );
+    for (let i = 0; i < enVal.length; i += 1) {
+      const enItem: unknown = enVal[i];
+      const zhItem: unknown = zhVal[i];
+      if (typeof enItem !== "string" || typeof zhItem !== "string") {
+        throw new Error(`Localized list item must be string at ${at}[${i}]`);
       }
-      for (let i = 0; i < enVal.length; i += 1) {
-        const enItem: unknown = enVal[i];
-        const zhItem: unknown = zhVal[i];
-        if (typeof enItem !== "string" || typeof zhItem !== "string") {
-          throw new Error(`Localized list item must be string at ${prefix}[${i}]`);
-        }
-        out.set(`${prefix}[${i}]`, { en: enItem, zhHans: zhItem });
+      out.set(`${at}[${i}]`, { en: enItem, zhHans: zhItem });
+    }
+    return out;
+  }
+  if (isRecord(enVal) && isRecord(zhVal)) {
+    const enKeys = Object.keys(enVal).toSorted();
+    const zhKeys = Object.keys(zhVal).toSorted();
+    if (enKeys.length === 0) {
+      throw new Error(`Empty object in i18n catalog at ${at}`);
+    }
+    if (enKeys.length !== zhKeys.length || enKeys.some((k, i) => k !== zhKeys[i])) {
+      throw new Error(
+        `Mismatched i18n keys at ${at}: en=${JSON.stringify(enKeys)}, zh-Hans=${JSON.stringify(zhKeys)}`,
+      );
+    }
+    const out = new Map<string, LocalizedPair>();
+    for (const key of enKeys) {
+      const nextPrefix = prefix ? `${prefix}.${key}` : key;
+      for (const [leafKey, pair] of collectLocalizedPairs(enVal[key], zhVal[key], nextPrefix)) {
+        out.set(leafKey, pair);
       }
-      return out;
     }
-    throw new Error(`Mismatched or unsupported localized leaf types at ${prefix}`);
+    return out;
   }
-  const out = new Map<string, LocalizedPair>();
-  for (const [key, nested] of entries) {
-    const nextPrefix = prefix ? `${prefix}.${key}` : key;
-    for (const [leafKey, pair] of collectLocalizedPairs(nested, nextPrefix)) {
-      out.set(leafKey, pair);
-    }
-  }
-  return out;
+  throw new Error(`Mismatched or unsupported localized leaf types at ${at}`);
 }
 
 describe("web architecture", () => {
@@ -361,8 +360,8 @@ describe("web architecture", () => {
     ).toHaveLength(3);
   });
 
-  it("keeps messages.json localized leaves non-empty with matching placeholders", () => {
-    const pairs = collectLocalizedPairs(messageCatalog);
+  it("keeps en.json and zh-Hans.json structurally identical, non-empty, with matching placeholders", () => {
+    const pairs = collectLocalizedPairs(enCatalog, zhHansCatalog);
     expect(pairs.size).toBeGreaterThan(0);
 
     for (const [key, pair] of pairs) {

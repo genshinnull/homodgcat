@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { VoiceConfigView } from "@/generated/types";
-import { getMessages } from "@/lib/i18n.svelte.ts";
+import { loadMessages } from "@/lib/i18n.svelte.ts";
 import type { Locale } from "@/lib/search-url.ts";
 import { VoiceAudioController } from "@/lib/voice-audio.svelte.ts";
 import * as va from "@/lib/voice-audio.ts";
@@ -83,7 +83,7 @@ it.each(rows(FN_ROWS))("filename #%#", (row) => {
   is(va.buildVoiceDownloadFilename(s, l, e), exp);
 });
 
-it("resolves languages, defaults, fallbacks, times, and labels", () => {
+it("resolves languages, defaults, fallbacks, times, and labels", async () => {
   is(va.normalizeVoiceStem("  VO_AQ/VO_NPC/vo_Test_01 "), "vo_aq/vo_npc/vo_test_01");
   is(va.voiceTakeKey("quest:1000#10002102", CHANG), `quest:1000#10002102::${CL}`);
   const rev = va.getVoiceAudioRev;
@@ -106,7 +106,8 @@ it("resolves languages, defaults, fallbacks, times, and labels", () => {
   const ts = [0, -5, Number.NaN, 2.9, 65.2].map(va.formatVoiceTime);
   is(ts.join(","), "0:00,0:00,0:00,0:02,1:05");
   same([0, Number.NaN, 5.4].map(va.formatVoiceDuration), ["--:--", "--:--", "0:05"]);
-  const [enV, zhV] = [getMessages("en").dialogue.voice, getMessages("zh-Hans").dialogue.voice];
+  const [enM, zhM] = await Promise.all([loadMessages("en"), loadMessages("zh-Hans")]);
+  const [enV, zhV] = [enM.dialogue.voice, zhM.dialogue.voice];
   const lOut = "zh-cn en-us ja-jp ko-kr fr-fr"
     .split(" ")
     .map((l) => va.getVoiceLanguageLabel(l, enV));
@@ -161,7 +162,7 @@ describe("VoiceAudioController", () => {
     ctrl.togglePlay(tA);
     same(
       [audio.crossOrigin, ctrl.status, ctrl.isLinePlayingOrLoading(tA.lineKey)],
-      ["anonymous", "loading", true],
+      [null, "loading", true],
     );
     is(audio.src, `${BASE}/zh-cn/${CL}.m4a?v=7.3`);
     await Promise.resolve();
@@ -256,6 +257,14 @@ describe("VoiceAudioController", () => {
     is(ctrl.getDownloadStatus(tk, "zh-cn"), "idle");
     vi.advanceTimersByTime(500);
     expect(rvU).toHaveBeenCalledWith("blob:mock-audio");
+    rvU.mockClear();
+    const ctrlDefRevoke = mkCtrl({ createAudio: undefined, fetchImpl: fetchMock });
+    is(await ctrlDefRevoke.download(tk, CHANG, "zh-cn"), true);
+    vi.advanceTimersByTime(1000);
+    expect(rvU).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(59_000);
+    expect(rvU).toHaveBeenCalledWith("blob:mock-audio");
+    ctrlDefRevoke.dispose();
     fetchMock.mockResolvedValueOnce({ ok: false, status: 404 } as Response);
     is(await ctrl.download(tk, CHANG, "en-us"), false);
     is(ctrl.getDownloadStatus(tk, "en-us"), "error");

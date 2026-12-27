@@ -120,3 +120,116 @@ export class SpotlightStepper<K = string> {
   step = (delta: -1 | 1, total: number): number | null =>
     total <= 0 ? null : (this.index = (this.safeIndex(total) + delta + total) % total);
 }
+
+type SchedulerWithYield = { yield?: () => Promise<void> };
+export function yieldToMain(): Promise<void> {
+  const sched = (globalThis as { scheduler?: SchedulerWithYield }).scheduler;
+  if (typeof sched?.yield === "function") return sched.yield();
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+export class DebouncedValue<T> {
+  value = $state.raw<T>(undefined as T);
+  #timer: ReturnType<typeof setTimeout> | undefined;
+  readonly #delayMs: number;
+  constructor(initial: T, delayMs = 135) {
+    this.value = initial;
+    this.#delayMs = delayMs;
+  }
+  set = (next: T): void => {
+    clearTimeout(this.#timer);
+    if (next === this.value) {
+      this.#timer = undefined;
+      return;
+    }
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.value = next;
+    }, this.#delayMs);
+  };
+  flush = (next: T): void => {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+    this.value = next;
+  };
+  dispose = (): void => {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+  };
+}
+
+export class ChunkedListController {
+  limit = $state(80);
+  #streaming = $state(false);
+  streaming = $derived(this.#streaming);
+  readonly #initialCount: number;
+  readonly #batchSize: number;
+  #gen = 0;
+  #rafId: number | null = null;
+  #lastTotal = -1;
+  #lastKey: string | number | undefined;
+  #disposed = false;
+
+  constructor(initialCount = 80, batchSize = 80) {
+    this.#initialCount = Math.max(1, initialCount);
+    this.#batchSize = Math.max(1, batchSize);
+    this.limit = this.#initialCount;
+  }
+  #clearFrame(): void {
+    if (this.#rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.#rafId);
+    }
+    this.#rafId = null;
+  }
+  #nextFrame(): Promise<void> {
+    if (typeof requestAnimationFrame !== "function") return yieldToMain();
+    return new Promise((resolve) => {
+      this.#rafId = requestAnimationFrame(() => {
+        this.#rafId = null;
+        resolve();
+      });
+    });
+  }
+  cancel = (): void => {
+    this.#gen += 1;
+    this.#clearFrame();
+    this.#streaming = false;
+  };
+  dispose = (): void => {
+    this.#disposed = true;
+    this.cancel();
+  };
+  sync = (total: number, resetKey?: string | number): void => {
+    const safeTotal = Math.max(0, total);
+    if (safeTotal === this.#lastTotal && resetKey === this.#lastKey) return;
+    this.#lastTotal = safeTotal;
+    this.#lastKey = resetKey;
+    this.cancel();
+    const initial = Math.min(safeTotal, this.#initialCount);
+    this.limit = initial;
+    if (safeTotal <= initial || this.#disposed) return;
+    const gen = this.#gen;
+    this.#streaming = true;
+    const run = async (): Promise<void> => {
+      let cur = initial;
+      while (!this.#disposed && this.#gen === gen && cur < safeTotal) {
+        await this.#nextFrame();
+        if (this.#disposed || this.#gen !== gen) return;
+        await yieldToMain();
+        if (this.#disposed || this.#gen !== gen) return;
+        cur = Math.min(safeTotal, cur + this.#batchSize);
+        this.limit = cur;
+      }
+      if (this.#gen === gen) this.#streaming = false;
+    };
+    void run();
+  };
+  slice = <T>(items: readonly T[]): readonly T[] =>
+    items.length <= this.limit ? items : items.slice(0, this.limit);
+  attach =
+    (getTotal: () => number, getResetKey?: () => string | number): Attachment =>
+    () => {
+      this.sync(getTotal(), getResetKey?.());
+      return () => this.cancel();
+    };
+}

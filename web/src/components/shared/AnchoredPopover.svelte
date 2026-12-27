@@ -8,6 +8,8 @@
 <script lang="ts" generics="T">
   import { onDestroy, tick, type Snippet } from "svelte";
 
+  import * as Ic from "@/components/shared/icons.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   interface AnchorablePopoverElement extends HTMLElement {
@@ -20,6 +22,9 @@
     fallbackWidth?: number;
     fallbackHeight?: number;
     ariaLabel?: string | ((target: T) => string);
+    title?: string | ((target: T) => string);
+    showClose?: boolean;
+    closeLabel?: string;
     preventHoverClose?: (target: T | null) => boolean;
     class?: string;
     children: Snippet<[target: T, controls: PopoverControls]>;
@@ -65,16 +70,21 @@
   function placeFallback(tr: HTMLElement, node: HTMLElement): void {
     if (typeof window === "undefined") return;
     const r = tr.getBoundingClientRect();
-    const w = node.offsetWidth || (p.fallbackWidth ?? 256);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const m = vw < 640 ? 12 : 8;
+    const w = Math.min(node.offsetWidth || (p.fallbackWidth ?? 256), vw - m * 2);
     const h = node.offsetHeight || (p.fallbackHeight ?? 168);
-    const m = 8;
-    const clamp = (v: number, hi: number) => Math.max(m, Math.min(v, Math.max(m, hi)));
-    left = clamp(p.align === "end" ? r.right - w : r.left, window.innerWidth - w - m);
+    const clampVal = (v: number, hi: number) => Math.max(m, Math.min(v, Math.max(m, hi)));
+    left =
+      vw < 640 && w >= vw - 48
+        ? Math.max(m, Math.round((vw - w) / 2))
+        : clampVal(p.align === "end" ? r.right - w : r.left, vw - w - m);
     const below = r.bottom + 6;
     top =
-      below + h + m > window.innerHeight && r.top - h - 6 >= m
+      below + h + m > vh && r.top - h - 6 >= m
         ? Math.max(m, r.top - h - 6)
-        : clamp(below, window.innerHeight - h - m);
+        : clampVal(below, vh - h - m);
   }
 
   export function pin(): void {
@@ -96,7 +106,7 @@
     }
   }
 
-  function show(tr: HTMLElement, next: T, focus: boolean, isPin: boolean): void {
+  function show(tr: HTMLElement, next: T, focusKb: boolean, isPin: boolean): void {
     if (!el || !tr.isConnected) return;
     stop("dismiss");
     if (el.matches(":popover-open")) {
@@ -135,7 +145,8 @@
         placeFallback(tr, el);
       }
       setExp(tr, true);
-      if (focus) focusFirst(el);
+      if (focusKb) focusFirst(el);
+      else if (isPin) el.focus({ preventScroll: true });
     });
   }
 
@@ -187,7 +198,7 @@
       return;
     }
     stop("dismiss");
-    show(tr, next, true, true);
+    show(tr, next, kb, true);
   }
 
   function onBeforeToggle(e: ToggleEvent): void {
@@ -235,6 +246,10 @@
   }
 
   const controls: PopoverControls = { close, pin };
+  const headerTitle = $derived(
+    typeof p.title === "function" ? (target !== null ? p.title(target) : undefined) : p.title,
+  );
+  const closeLbl = $derived(p.closeLabel ?? i18n.t.common.close);
 </script>
 
 <svelte:window onscroll={onViewport} onresize={onViewport} />
@@ -251,6 +266,7 @@
   data-anchored={anchored ? "true" : "false"}
   data-align={p.align === "end" ? "end" : undefined}
   data-hover-bridge={p.hoverBridge ? "true" : undefined}
+  data-pinned={pinned ? "true" : undefined}
   onbeforetoggle={onBeforeToggle}
   onfocusout={onFocusOut}
   onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), close(true))}
@@ -262,9 +278,32 @@
   style:--pop-top={`${top}px`}
   style:--pop-left={`${left}px`}
   class={cn(
-    "anchored-popover rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none",
+    "anchored-popover max-w-[calc(100dvw-1rem)] rounded-xl border border-border bg-popover text-popover-foreground shadow-lg outline-none",
     p.class,
   )}
 >
-  {#if target !== null}{@render p.children(target, controls)}{/if}
+  {#if target !== null}
+    {#if p.showClose || headerTitle}
+      <div
+        class="mb-1.5 flex items-center justify-between gap-2 border-b border-border-subtle pb-1.5"
+      >
+        {#if headerTitle}<span class="text-xs font-semibold text-foreground">
+            {headerTitle}
+          </span>{/if}
+        {#if p.showClose}
+          <button
+            type="button"
+            data-variant="ghost"
+            onclick={() => close(true)}
+            aria-label={closeLbl}
+            title={closeLbl}
+            class="ui-icon-btn ms-auto rounded-sm"
+          >
+            <Ic.X class="size-3.5" />
+          </button>
+        {/if}
+      </div>
+    {/if}
+    {@render p.children(target, controls)}
+  {/if}
 </div>
