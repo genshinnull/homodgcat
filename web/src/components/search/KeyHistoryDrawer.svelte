@@ -2,19 +2,6 @@
   import { MediaQuery } from "svelte/reactivity";
 
   const isMd = new MediaQuery("(min-width: 48rem)", false);
-  export {
-    changeBadge,
-    channelBadge,
-    copyLive,
-    drawerCloseBtn,
-    fetchJson,
-    firstSeenBadge,
-    historyBtn,
-    iconBtn,
-    sourceBadges,
-    type HistoryTarget,
-    type IconComp,
-  } from "@/components/shared";
 </script>
 
 <script lang="ts">

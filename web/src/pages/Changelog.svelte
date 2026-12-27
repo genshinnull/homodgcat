@@ -402,14 +402,15 @@
       <TextSearchWorkspace {...tsw1} {...tsw2} {...tsw3} />
     {:else if tab === "excel" && p.excel_state && p.excel_changelog}
       {@render excelChangelog(p.excel_state)}
-    {:else if tab === "dialogue" && p.dialogue_state && p.dialogue_changelog}
+    {:else if tab === "dialogue" && p.dialogue_state && p.dialogue_tab_counts}
       <DialogueChangelogView
         shortSha={bundle.short_sha}
         supportedLocales={p.supported_locales}
         state={p.dialogue_state}
-        changelog={p.dialogue_changelog}
-        addedSpeakers={p.dialogue_added_speakers ?? []}
-        redactedVoiceCues={p.dialogue_redacted_voice_cues ?? []}
+        tabCounts={p.dialogue_tab_counts}
+        changelog={p.dialogue_changelog ?? null}
+        addedSpeakers={p.dialogue_added_speakers ?? null}
+        redactedVoiceCues={p.dialogue_redacted_voice_cues ?? null}
         hasRedactedVoiceCues={Boolean(p.dialogue_has_redacted_voice_cues)}
         questTags={p.dialogue_quest_tags ?? []}
       />
