@@ -1,5 +1,6 @@
 <script lang="ts" module>
   import type { Snippet } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
 
   import { copyBtn } from "@/components/shared";
   import type * as T from "@/generated/types";
@@ -20,10 +21,15 @@
   export type CopyExtra = Omit<Parameters<typeof copyBtn>[0], "copied" | "onclick" | "label"> & {
     ms?: number;
   };
+  const isMd = new MediaQuery("(min-width: 48rem)", false);
   const SEC_UNALIGNED =
     "md:rounded-none md:border-0 md:border-l md:bg-transparent md:p-0 md:pr-2 md:pl-4";
-  const GRID_C =
-    "hidden text-sm leading-relaxed text-foreground md:grid md:grid-cols-2 md:gap-x-0 md:gap-y-0.5";
+  const TEXT_GRID_C = "grid grid-cols-2 gap-x-0 gap-y-0.5 text-sm leading-relaxed text-foreground";
+  const DIFF_GRID_C =
+    "flex flex-col gap-2 text-sm leading-relaxed text-foreground md:grid md:grid-cols-2 md:gap-x-0 md:gap-y-0.5";
+  const DIFF_PRI_CELL = "px-1 py-0.5 md:py-1 md:pr-4 md:pl-2";
+  const DIFF_SEC_CELL =
+    "rounded-md border border-border-subtle bg-surface-subtle/75 px-2.5 py-1.5 md:rounded-none md:rounded-r-md md:border-0 md:border-l md:bg-transparent md:py-1 md:pr-2 md:pl-4";
   export const localeLang = (loc: Locale | null): "zh-Hans" | "en" =>
     loc === "CHS" ? "zh-Hans" : "en";
   export const flipLocale = (loc: Locale): Locale => (loc === "CHS" ? "EN" : "CHS");
@@ -70,14 +76,14 @@
       onHover: (r) => (this.h = r),
       onTogglePin: (r) => (this.p = this.p === r ? null : r),
     });
-    cell(pri: boolean, lang: string, i: number | null) {
+    cell(pri: boolean, lang: string, i: number | null, extra?: string) {
       return {
         lang,
         "data-side": pri ? "primary" : "secondary",
         "data-bilingual-row": i ?? undefined,
         "data-hovered": i !== null && this.p !== i && this.h === i ? "" : undefined,
         "data-pinned": i !== null && this.p === i ? "true" : undefined,
-        class: "ui-bilingual-cell",
+        class: cn("ui-bilingual-cell", extra),
       };
     }
   }
@@ -261,20 +267,30 @@
     </div>
   {/if}
 {/snippet}
-{#snippet layout(sideFn: Snippet<[pri: boolean]>, gridFn: Snippet)}
+{#snippet layout(sideFn: Snippet<[pri: boolean]>, gridFn: Snippet, interleaveMobile = false)}
   {#if !p.secondaryLocale}
     {@render sideFn(true)}
-  {:else}
-    {#if aligned}
-      <div {@attach sync.attach} class={GRID_C}>
-        {#if p.showLocaleHeaders ?? true}
+  {:else if aligned && (interleaveMobile || isMd.current)}
+    <div {@attach sync.attach} class={interleaveMobile ? DIFF_GRID_C : TEXT_GRID_C}>
+      {#if p.showLocaleHeaders ?? true}
+        {#if interleaveMobile}
+          <div
+            class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle pb-1.5 md:contents"
+          >
+            <div class="md:pr-4 md:pb-1 md:pl-2">{@render hdr(true)}</div>
+            <div class="md:border-l md:border-border-subtle md:pb-1 md:pl-4">
+              {@render hdr(false)}
+            </div>
+          </div>
+        {:else}
           <div class="pr-4 pb-1 pl-2">{@render hdr(true)}</div>
           <div class="border-l border-border-subtle pb-1 pl-4">{@render hdr(false)}</div>
         {/if}
-        {@render gridFn()}
-      </div>
-    {/if}
-    <div class={aligned ? "flex flex-col gap-3 md:hidden" : "grid gap-3 md:grid-cols-2 md:gap-0"}>
+      {/if}
+      {@render gridFn()}
+    </div>
+  {:else}
+    <div class="grid gap-3 md:grid-cols-2 md:gap-0">
       {#each [true, false] as pri (pri)}
         <div class={sideCls(pri)}>
           {#if p.showLocaleHeaders ?? true}{@render hdr(pri)}{/if}
@@ -353,42 +369,74 @@
       {@render DV.expandDiffBtn(
         e.count,
         () => (expDiff = { ...expDiff, [e.id]: true }),
-        "col-span-2",
+        "md:col-span-2",
       )}
     {:else}
       {#each e.kind === "collapsed" ? e.rows : [e.row] as row (row.index)}
-        {#each [true, false] as pri (pri)}
-          {const cell = $derived(pri ? row.primary : row.secondary)}
-          <div {...sync.cell(pri, pri ? priLang : secLang, row.isBlank ? null : row.index)}>
-            {#if cell.kind === "diff"}
-              {#each cell.blocks as block, idx (`${pri ? "p" : "s"}-${row.index}-${idx}`)}{@render DV.diffBlockLine(
-                  block,
-                )}{/each}
-            {:else if cell.text}
-              <AnnotatedText
-                text={cell.text}
-                rubies={cell.rubies}
-                highlights={pri && row.primary.kind === "plain" ? row.primary.highlights : []}
-                rubyHighlights={pri && row.primary.kind === "plain"
-                  ? row.primary.rubyHighlights
-                  : []}
-              />
-            {:else}<span class="block min-h-4" aria-hidden="true">&nbsp;</span>{/if}
-          </div>
-        {/each}
+        <div
+          class={row.isBlank
+            ? "hidden md:contents"
+            : "flex flex-col gap-1 border-b border-border-subtle/60 pb-2 last:border-b-0 last:pb-0 md:contents"}
+        >
+          {#each [true, false] as pri (pri)}
+            {const cell = $derived(pri ? row.primary : row.secondary)}
+            {const hasContent = $derived(
+              cell.kind === "diff" ? cell.blocks.length > 0 : Boolean(cell.text),
+            )}
+            {const cellLoc = $derived(pri ? p.primaryLocale : p.secondaryLocale)}
+            {const cellExtra = $derived(
+              cn(pri ? DIFF_PRI_CELL : DIFF_SEC_CELL, !hasContent && "hidden md:flex"),
+            )}
+            <div
+              {...sync.cell(
+                pri,
+                pri ? priLang : secLang,
+                row.isBlank ? null : row.index,
+                cellExtra,
+              )}
+            >
+              {#if hasContent && cellLoc}
+                <span lang="en" class="ui-meta-xs font-medium md:hidden">{cellLoc}</span>
+              {/if}
+              {#if cell.kind === "diff"}
+                {#each cell.blocks as block, idx (`${pri ? "p" : "s"}-${row.index}-${idx}`)}{@render DV.diffBlockLine(
+                    block,
+                  )}{/each}
+              {:else if cell.text}
+                <AnnotatedText
+                  text={cell.text}
+                  rubies={cell.rubies}
+                  highlights={pri && row.primary.kind === "plain" ? row.primary.highlights : []}
+                  rubyHighlights={pri && row.primary.kind === "plain"
+                    ? row.primary.rubyHighlights
+                    : []}
+                />
+              {:else}<span class="block min-h-4" aria-hidden="true">&nbsp;</span>{/if}
+            </div>
+          {/each}
+        </div>
       {/each}
     {/if}
   {/each}
   {#if priRC.length || secRC.length}
-    <div class="pr-4 pl-2">{@render DV.rubyChangesNotice(priRC, priLang)}</div>
-    <div class="border-l border-border-subtle pr-2 pl-4">
-      {@render DV.rubyChangesNotice(secRC, secLang)}
+    <div class="flex flex-col gap-1.5 md:contents">
+      <div class={cn("md:pr-4 md:pl-2", !priRC.length && "hidden md:block")}>
+        {@render DV.rubyChangesNotice(priRC, priLang)}
+      </div>
+      <div
+        class={cn(
+          "md:border-l md:border-border-subtle md:pr-2 md:pl-4",
+          !secRC.length && "hidden md:block",
+        )}
+      >
+        {@render DV.rubyChangesNotice(secRC, secLang)}
+      </div>
     </div>
   {/if}
 {/snippet}
 
 {#if isDiff}
-  {@render layout(diffSide, diffGrid)}
+  {@render layout(diffSide, diffGrid, true)}
 {:else}
   <div class="ui-stack-sm text-sm leading-relaxed text-foreground">
     {@render layout(textSide, textGrid)}

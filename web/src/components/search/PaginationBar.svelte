@@ -143,7 +143,7 @@
             pattern="[0-9]*"
             autocomplete="off"
             bind:value={jumpDraft}
-            class="ui-input h-11 w-12 px-1.5 text-center font-mono text-sm font-medium tabular-nums sm:h-9 sm:w-16 sm:rounded-md sm:px-2 sm:text-xs sm:font-normal"
+            class="ui-input h-11 w-14 px-1.5 text-center font-mono text-base font-medium tabular-nums sm:h-9 sm:w-16 sm:rounded-md sm:px-2 sm:text-xs sm:font-normal"
           />
           <span class="ui-meta shrink-0 sm:hidden">/ {fmtTotal}</span>
           <button type="submit" class={cn(JBTN, !jumpDirty && "hidden sm:inline-flex")}>

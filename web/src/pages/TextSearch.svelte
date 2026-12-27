@@ -43,8 +43,12 @@
   activeNav="text"
   {onChannelSwitch}
 >
-  <div class="ui-stack">
-    <div class="ui-between min-h-8.5"><h1 class="ui-h1">{i18n.t.search.pageTitle}</h1></div>
+  <div class="ui-stack gap-2.5 sm:gap-4">
+    <div class="ui-between sm:min-h-8.5">
+      <h1 class="text-lg leading-tight font-semibold tracking-tight sm:text-xl">
+        {i18n.t.search.pageTitle}
+      </h1>
+    </div>
     <TextSearchWorkspace
       bundle={p.bundle}
       versions={p.versions}

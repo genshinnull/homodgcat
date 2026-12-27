@@ -1,10 +1,15 @@
+<script lang="ts" module>
+  import { MediaQuery } from "svelte/reactivity";
+
+  const isSm = new MediaQuery("(min-width: 40rem)", false);
+</script>
+
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
   import CircleQuestionMark from "@lucide/svelte/icons/circle-question-mark";
   import Plus from "@lucide/svelte/icons/plus";
   import RotateCcw from "@lucide/svelte/icons/rotate-ccw";
   import SearchX from "@lucide/svelte/icons/search-x";
-  import SlidersHorizontal from "@lucide/svelte/icons/sliders-horizontal";
   import Trash from "@lucide/svelte/icons/trash";
   import { onDestroy, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
@@ -14,7 +19,6 @@
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
   import BilingualText, * as BT from "@/components/search/BilingualText.svelte";
   import DiffView from "@/components/search/DiffView.svelte";
-  import KeyHistoryDrawer, * as KH from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar, { pageSizeToggle } from "@/components/search/PaginationBar.svelte";
   import * as UI from "@/components/shared";
   import { isImeKey } from "@/components/shared/combobox.svelte.ts";
@@ -43,10 +47,20 @@
   type Alt = T.SecondaryText;
   type Dm = UI.DiffViewMode;
   type InEv = Event & { currentTarget: HTMLInputElement };
-  type PatchTerms = (fn: (ts: readonly string[]) => readonly string[]) => void;
   type Chip = readonly [string, string, string, Partial<T.TextSearchQueryState>, string?];
   type RefChip = ReturnType<typeof buildRefChips>[number];
   type VoidFn = () => void;
+  type KeyHistoryComp = typeof import("@/components/search/KeyHistoryDrawer.svelte").default;
+  interface MutableExactGroup {
+    id: string;
+    terms: string[];
+  }
+  interface MutableExactDraft {
+    outerOp: EQ.ExactOuterOp;
+    groups: MutableExactGroup[];
+    exclude: string[];
+    unsupportedCustomExpr: EQ.ExactExpr | null;
+  }
   type LoadedKeys = {
     key: string;
     extra: readonly HKey[];
@@ -54,6 +68,13 @@
     exhausted: boolean;
     status: "idle" | "loading" | "error";
   };
+
+  const toMutableDraft = (st: EQ.ExactBuilderState): MutableExactDraft => ({
+    outerOp: st.outerOp,
+    groups: st.groups.map((g) => ({ id: g.id, terms: [...g.terms] })),
+    exclude: [...st.exclude],
+    unsupportedCustomExpr: st.unsupportedCustomExpr,
+  });
 
   const TEXT_SOURCES: readonly S.TextSource[] = ["TextMap", "Readable", "Subtitle"];
   const REF_KINDS: readonly S.RefKind[] = ["dialogue", "excel", "none"];
@@ -71,15 +92,19 @@
   const CLEAR: Partial<T.TextSearchQueryState> = { ...NO_SPK, ...NO_CON, ...NO_VER, ...NO_ARR };
   const EM_ICO = "order-first size-6 text-muted-foreground";
   const HELP_POP =
-    "search-help-popover w-80 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-lg sm:w-88";
+    "search-help-popover w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-lg sm:w-88";
   const HELP_TRIG = "ui-btn border-border text-muted-foreground hover:text-foreground";
   const HELP_UL =
     "mt-2.5 flex list-disc flex-col gap-1.5 pl-4 leading-relaxed text-muted-foreground";
-  const HIDE_A = { ...GHOST_B, popovertargetaction: "hide", class: "ui-icon-btn" } as const;
+  const HIDE_A = {
+    ...GHOST_B,
+    popovertargetaction: "hide",
+    class: "ui-icon-btn size-9 sm:size-6",
+  } as const;
   const CHIP_LINK =
-    "group ui-chip max-w-full flex-wrap gap-x-1 gap-y-0.5 rounded-md bg-card px-2 py-0.5 text-xs text-muted-foreground hover:border-primary/50 hover:bg-accent/40 hover:text-foreground";
+    "group ui-chip max-w-full flex-nowrap items-start gap-1.5 rounded-md bg-card px-2 py-1 text-xs leading-snug text-muted-foreground hover:border-primary/50 hover:bg-accent/40 hover:text-foreground sm:py-0.5";
   const CHIP_MORE =
-    "ui-chip rounded-md bg-card px-2 py-0.5 text-xs font-medium text-primary hover:bg-accent hover:text-accent-foreground";
+    "ui-chip rounded-md bg-card px-2 py-1 text-xs font-medium text-primary hover:bg-accent hover:text-accent-foreground sm:py-0.5";
   const CHIP_RM =
     "ui-pill h-auto gap-1 py-0.5 hover:border-primary/50 hover:bg-accent hover:text-accent-foreground";
   const CHIP_CNT = "shrink-0 rounded-sm bg-surface-subtle px-1 py-px font-mono text-[10px]";
@@ -91,13 +116,14 @@
   const MODE_BTN =
     "ui-btn border-border hover:border-primary/50 hover:bg-accent hover:text-accent-foreground";
   const ARR_ICO =
-    "size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary";
-  const TERM_IN = "ui-input w-44 max-w-full rounded-md sm:w-52";
+    "mt-0.5 size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary";
+  const TERM_IN = "ui-input w-full min-w-0 flex-1 rounded-md sm:w-52 sm:flex-none";
   const EX_B =
     "inline-flex shrink-0 items-center rounded-sm px-2 py-0.5 font-mono text-xs font-semibold";
   const NOT_B = `${EX_B} border border-diff-del-border bg-diff-del text-diff-del-foreground`;
   const MAT_B = `${EX_B} bg-accent text-accent-foreground`;
-  const DEL_C = "hover:bg-destructive/10 hover:text-destructive";
+  const DEL_C = "size-9 hover:bg-destructive/10 hover:text-destructive sm:size-7";
+  const RM_TERM_C = "size-9 sm:size-7";
   const CS_IN =
     "size-3.5 rounded-xs border border-input accent-primary disabled:cursor-not-allowed";
   const CS_LBL = "inline-flex items-center gap-1.5 select-none";
@@ -109,8 +135,8 @@
   const PAGE_LAST = `${PAGE_BTN} font-semibold`;
   const BROWSE_B = "ui-btn h-auto min-h-10 sm:min-h-8";
   const MORE_BTN = "ui-btn h-auto min-h-11 w-full sm:min-h-9 sm:w-auto";
-  const TTL_PRI = "min-w-0 truncate text-sm font-semibold text-foreground";
-  const TTL_SEC = "min-w-0 truncate text-sm text-muted-foreground";
+  const TTL_PRI = "min-w-0 text-sm font-semibold break-words text-foreground sm:truncate";
+  const TTL_SEC = "min-w-0 text-sm break-words text-muted-foreground sm:truncate";
   const KEY_C = "font-mono text-xs font-semibold break-all text-foreground";
   const DRW_TTL = "truncate text-xs font-semibold text-foreground";
   const PLUS_M = "ui-btn font-mono";
@@ -118,7 +144,7 @@
   const PRI_CP = { size: "md", variant: "subtle", class: undefined } as const;
   const DRW_PREV = "line-clamp-1 text-xs leading-relaxed text-muted-foreground sm:line-clamp-2";
   const SPK_WRAP = "inline-flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5";
-  const EX_LBL = "min-w-0 font-mono font-medium break-all text-foreground";
+  const EX_LBL = "min-w-0 font-mono font-medium break-words text-foreground";
   const R_C = "size-3.5 accent-primary";
   const R_BASE = { type: "radio" as const, name: "filter-first-seen-kind", class: R_C };
   const V_BASE = { mono: true, class: "w-full" } as const;
@@ -168,6 +194,22 @@
   let composing = false;
   let keysAc: AbortController | null = null;
   let destroyed = false;
+  let modeReqSeq = 0;
+  let secReqSeq = 0;
+  let KeyHistoryDrawerComp = $state.raw<KeyHistoryComp | null>(null);
+  let historyDrawerPromise: Promise<KeyHistoryComp> | null = null;
+  const loadHistoryDrawer = () => {
+    if (KeyHistoryDrawerComp || historyDrawerPromise) return;
+    historyDrawerPromise = import("@/components/search/KeyHistoryDrawer.svelte")
+      .then((m) => {
+        KeyHistoryDrawerComp = m.default;
+        return m.default;
+      })
+      .catch((err) => {
+        historyDrawerPromise = null;
+        throw err;
+      });
+  };
   const abortKeys = () => (keysAc?.abort(), (keysAc = null));
   onDestroy(() => ((destroyed = true), cb.dispose(), abortKeys()));
 
@@ -178,9 +220,11 @@
   let qDraft = $derived(qs.q);
   let opDraft = $derived<T.TextSearchQueryState["operator"]>(qs.operator);
   let keyDraft = $derived(qs.key);
-  let exactDraft = $derived.by<EQ.ExactBuilderState>(
-    () => (void serverExactKey, EQ.exactExprToBuilderState(untrack(() => qs.exact))),
-  );
+  let exactDraft = $derived.by<MutableExactDraft>(() => {
+    void serverExactKey;
+    const draft = $state(toMutableDraft(EQ.exactExprToBuilderState(untrack(() => qs.exact))));
+    return draft;
+  });
   let csDraft = $derived.by(() => (void qs.locale, qs.case_sensitive));
   const hasDlg = $derived(S.channelHasDialogue(bundle, qs.channel));
   const buildUrl = (st: T.TextSearchQueryState, cl = isCl) =>
@@ -189,8 +233,21 @@
       hasChannelDialogue: S.channelHasDialogue(bundle, st.channel),
     });
   const keyPfx = $derived(buildUrl(qs));
+  let pendingMode = $derived.by<S.SearchMode | null>(() => (void qs.mode, void keyPfx, null));
+  let pendingSecondary = $derived.by(() => (void qs.secondary_locale, void keyPfx, false));
+  const effMode = $derived<S.SearchMode>(pendingMode ?? qs.mode);
+  const effQs = $derived<T.TextSearchQueryState>(
+    pendingMode
+      ? {
+          ...qs,
+          mode: pendingMode,
+          text_sources: pendingMode === "key" ? qs.text_sources.slice(0, 1) : qs.text_sources,
+        }
+      : qs,
+  );
+  const modeLoading = $derived(pendingMode !== null);
   let keysHit = $derived.by<T.SearchHit | null>(() => (void keyPfx, null));
-  let historyTarget = $derived.by<KH.HistoryTarget | null>(() => (void keyPfx, null));
+  let historyTarget = $derived.by<UI.HistoryTarget | null>(() => (void keyPfx, null));
   const latestHits = $derived.by(() => (void keyPfx, new SvelteSet<string>()));
   const expandedRefs = $derived.by(() => (void keyPfx, new SvelteSet<string>()));
   let loadedKeys = $state.raw<LoadedKeys | null>(null);
@@ -203,8 +260,8 @@
     i18n.lang === "zh-Hans" ? "：" : ": ",
     BT.flipLocale(qs.locale),
   ]);
-  const [isKeyMode, hasQuery] = $derived([qs.mode === "key", S.hasActiveQuery(qs)]);
-  const activeCount = $derived(S.countActiveAdvancedFilters(qs));
+  const [isKeyMode, hasQuery] = $derived([effQs.mode === "key", S.hasActiveQuery(effQs)]);
+  const activeCount = $derived(S.countActiveAdvancedFilters(effQs));
   const [dlgActive, excelActive] = $derived([S.hasDialogueFilters(qs), qs.excel_filename !== null]);
   const dlgDisabled = $derived(!hasDlg || excelActive);
   const chName = $derived(i18n.t.channels[qs.channel]);
@@ -256,17 +313,18 @@
   const hiddenInputs = $derived(
     (
       [
-        ["channel", qs.channel !== "REL" ? qs.channel : ""],
-        ["locale", qs.locale !== "CHS" ? qs.locale : ""],
-        ["secondary", qs.secondary_locale ? "1" : ""],
-        ["mode", qs.mode !== "fuzzy" ? qs.mode : ""],
-        ["change", isCl && qs.changelog && qs.changelog !== "all" ? qs.changelog : ""],
-        ["history", !isCl && qs.include_history ? "1" : ""],
+        ["channel", effQs.channel !== "REL" ? effQs.channel : ""],
+        ["locale", effQs.locale !== "CHS" ? effQs.locale : ""],
+        ["secondary", effQs.secondary_locale ? "1" : ""],
+        ["mode", effQs.mode !== "fuzzy" ? effQs.mode : ""],
+        ["op", !isSm.current && effQs.mode === "fuzzy" && opDraft !== "and" ? opDraft : ""],
+        ["change", isCl && effQs.changelog && effQs.changelog !== "all" ? effQs.changelog : ""],
+        ["history", !isCl && effQs.include_history ? "1" : ""],
       ] as const
     ).filter(([, v]) => v),
   );
   const help = $derived.by<readonly [string, readonly string[]]>(() => {
-    const [h, v, fz] = [s.syntaxHelp, { locale: qs.locale, otherLocale }, qs.mode === "fuzzy"];
+    const [h, v, fz] = [s.syntaxHelp, { locale: qs.locale, otherLocale }, effMode === "fuzzy"];
     const map = (xs: readonly string[]) => xs.map((it) => fmt(it, v));
     if (isKeyMode) return [fmt(h.keyTitle, v), map(h.keyItems)];
     const tails = [h.exactBrowse, h.fuzzyBrowse, h.exactBrowseChangelog, h.fuzzyBrowseChangelog];
@@ -274,7 +332,7 @@
     return [fmt(fz ? h.fuzzyTitle : h.exactTitle, v), items];
   });
   const activeChips = $derived.by<readonly Chip[]>(() => {
-    const { text_sources: ts, ref_kinds: rks, first_seen_min: mn, first_seen_max: mx } = qs;
+    const { text_sources: ts, ref_kinds: rks, first_seen_min: mn, first_seen_max: mx } = effQs;
     const out: Chip[] = (isKeyMode ? ts.slice(0, 1) : ts).map((src) => [
       `source-${src}`,
       f.textSources,
@@ -379,7 +437,7 @@
     try {
       const off = hit.keys.length + extra.length;
       const url = S.buildDocKeysHelperUrl(hit, qs, bundle.short_sha, off, w.nextBatchSize, hasDlg);
-      const data = await KH.fetchJson<T.DocKeysResponse>(url, ac.signal);
+      const data = await UI.fetchJson<T.DocKeysResponse>(url, ac.signal);
       if (ac.signal.aborted || destroyed || drawerKey !== key) return;
       const seen = new Set([...hit.keys, ...extra].map((k) => k.text_key));
       const fresh = data.keys.filter((k) => !seen.has(k.text_key));
@@ -402,38 +460,30 @@
   };
   const closeKeysDrawer = () => (abortKeys(), (loadedKeys = null), cb.reset(), (keysHit = null));
   const patch = (ov: Partial<T.TextSearchQueryState>, preserveScroll = false, resetPage = true) => {
-    const next: T.TextSearchQueryState = { ...qs, ...(resetPage ? { page: 1 } : {}), ...ov };
+    const next: T.TextSearchQueryState = { ...effQs, ...(resetPage ? { page: 1 } : {}), ...ov };
     historyTarget = keysHit = null;
     router.get(buildUrl(next), undefined, { preserveState: true, preserveScroll });
   };
   const fPatch = (ov: Partial<T.TextSearchQueryState>, reset = true) => patch(ov, true, reset);
   const onlyRef = (k: S.RefKind) => qs.ref_kinds.filter((rk) => rk === k);
   const openHistory = (h: Hit, textKey: string) => {
+    loadHistoryDrawer();
     const { text_source: textSource, locale } = h;
     const [secondaryLocale, channel] = [qs.secondary_locale, qs.channel];
     historyTarget = { textKey, textSource, locale, secondaryLocale, channel };
   };
-  const patchGroups = (
-    fn: (gs: EQ.ExactBuilderState["groups"]) => EQ.ExactBuilderState["groups"],
-  ) => (exactDraft = { ...exactDraft, groups: fn(exactDraft.groups) });
-  const patchExclude: PatchTerms = (fn) =>
-    (exactDraft = { ...exactDraft, exclude: [...fn(exactDraft.exclude)] });
-  const mapGroup =
-    (id: string): PatchTerms =>
-    (fn) =>
-      patchGroups((gs) => gs.map((g) => (g.id === id ? { ...g, terms: [...fn(g.terms)] } : g)));
-  const setTerm = (op: PatchTerms, idx: number, val: string) =>
-    op((ts) => ts.map((t, i) => (i === idx ? val : t)));
-  const rmTerm = (op: PatchTerms, idx: number, min: number) => () =>
-    op((ts) => (ts.length > min ? ts.filter((_, i) => i !== idx) : ts));
   const rmGroup = (id: string) =>
     exactDraft.groups.length > 1
-      ? () => patchGroups((gs) => gs.filter((x) => x.id !== id))
+      ? () => {
+          const i = exactDraft.groups.findIndex((x) => x.id === id);
+          if (i >= 0 && exactDraft.groups.length > 1) exactDraft.groups.splice(i, 1);
+        }
       : undefined;
-  const addGroup = () => patchGroups((gs) => [...gs, { id: EQ.createGroupId(), terms: [""] }]);
-  const addExclude = () => patchExclude((ts) => [...ts, ""]);
-  const resetEx = () => (exactDraft = EQ.createEmptyExactBuilderState());
-  const onOuter = (outerOp: EQ.ExactOuterOp) => (exactDraft = { ...exactDraft, outerOp });
+  const addGroup = () => exactDraft.groups.push({ id: EQ.createGroupId(), terms: [""] });
+  const addExclude = () => exactDraft.exclude.push("");
+  const resetEx = () =>
+    Object.assign(exactDraft, toMutableDraft(EQ.createEmptyExactBuilderState()));
+  const onOuter = (outerOp: EQ.ExactOuterOp) => (exactDraft.outerOp = outerOp);
   const clearRel = (empty: boolean) => (empty && qs.sort === "relevance" ? null : qs.sort);
   function submitExact(): void {
     if (exactErr !== null) return;
@@ -452,9 +502,9 @@
   };
   function handleSubmit(ev: SubmitEvent): void {
     ev.preventDefault();
-    if (qs.mode === "fuzzy")
+    if (effMode === "fuzzy")
       patch({ q: qDraft, operator: opDraft, sort: clearRel(!qDraft.trim()) });
-    else if (qs.mode === "exact") submitExact();
+    else if (effMode === "exact") submitExact();
     else patch({ key: keyDraft.trim() });
   }
   const buildPageUrl = (pg: number) => buildUrl({ ...qs, page: pg });
@@ -470,7 +520,7 @@
     (q: string, sig: AbortSignal) => {
       const params = { q, channel: qs.channel, limit: 10, ...extra };
       const url = S.buildHelperUrl(`/_internal/autocomplete/${ep}`, params, bundle.short_sha);
-      return KH.fetchJson<{ readonly items: readonly V[] }>(url, sig).then((d) => d.items);
+      return UI.fetchJson<{ readonly items: readonly V[] }>(url, sig).then((d) => d.items);
     };
   const mapCol = (it: T.CollectionSearchHit) =>
     DF.mapCollectionHit(it, i18n.t, { channel: qs.channel, locale: qs.locale });
@@ -530,25 +580,65 @@
     const case_sensitive = locale === "CHS" ? false : qs.case_sensitive;
     fPatch({ locale, secondary_locale, case_sensitive });
   };
-  const onSecTog = () =>
-    fPatch({ secondary_locale: qs.secondary_locale ? null : otherLocale }, false);
-  const onMode = (mode: S.SearchMode) =>
-    patch({ mode, text_sources: mode === "key" ? qs.text_sources.slice(0, 1) : qs.text_sources });
+  const onSecTog = () => {
+    const req = ++secReqSeq;
+    pendingSecondary = true;
+    const next: T.TextSearchQueryState = {
+      ...effQs,
+      secondary_locale: qs.secondary_locale ? null : otherLocale,
+    };
+    historyTarget = keysHit = null;
+    const clearPending = () => {
+      if (req === secReqSeq) pendingSecondary = false;
+    };
+    router.get(buildUrl(next), undefined, {
+      preserveState: true,
+      preserveScroll: true,
+      onFinish: clearPending,
+      onCancel: clearPending,
+      onError: clearPending,
+    });
+  };
+  const onMode = (mode: S.SearchMode) => {
+    const req = ++modeReqSeq;
+    pendingMode = mode;
+    historyTarget = keysHit = null;
+    const next: T.TextSearchQueryState = {
+      ...qs,
+      page: 1,
+      mode,
+      text_sources: mode === "key" ? qs.text_sources.slice(0, 1) : qs.text_sources,
+    };
+    const clearPending = () => {
+      if (req === modeReqSeq) pendingMode = null;
+    };
+    router.get(buildUrl(next), undefined, {
+      preserveState: true,
+      preserveScroll: false,
+      onFinish: clearPending,
+      onCancel: clearPending,
+      onError: clearPending,
+    });
+  };
   const onCl = (changelog: S.ChangelogFilter) => fPatch({ changelog });
   const onSort = (v: string) => fPatch({ sort: v as S.SearchSort });
-  const onOp = (v: string) => (opDraft = v as T.TextSearchQueryState["operator"]);
+  const onOp = (v: string) => {
+    const next = v as T.TextSearchQueryState["operator"];
+    opDraft = next;
+    if (!isSm.current && qs.q.trim() && qDraft === qs.q) fPatch({ operator: next });
+  };
   const onCs = (e: InEv) => (csDraft = e.currentTarget.checked);
   const togHist = () => fPatch({ include_history: !qs.include_history });
   const togTray = () => (trayOpen = !trayOpen);
   const onQIn = (ev: InEv) =>
-    qs.mode === "fuzzy" ? (qDraft = ev.currentTarget.value) : (keyDraft = ev.currentTarget.value);
-  const onQClr = () => (qs.mode === "fuzzy" ? (qDraft = "") : (keyDraft = ""));
+    effMode === "fuzzy" ? (qDraft = ev.currentTarget.value) : (keyDraft = ev.currentTarget.value);
+  const onQClr = () => (effMode === "fuzzy" ? (qDraft = "") : (keyDraft = ""));
   const modeHref = $derived.by(() => {
     const [include_history, changelog] = [
-      isCl && qs.include_history,
+      isCl && effQs.include_history,
       isCl ? null : ("all" as const),
     ];
-    return buildUrl({ ...qs, include_history, changelog, page: 1 }, !isCl);
+    return buildUrl({ ...effQs, include_history, changelog, page: 1 }, !isCl);
   });
   const spkFetch = $derived(acFetch<T.SpeakerSummary>("speakers", { locale: qs.locale }));
   const colFetch = $derived(
@@ -565,15 +655,6 @@
   const clrCol = () => containerVal && fPatch(NO_CON);
   const clrEx = () => excelActive && fPatch({ excel_filename: null });
   const setComp = (v: boolean) => () => (composing = v);
-  const setT = (op: PatchTerms, i: number) => (e: InEv) => setTerm(op, i, e.currentTarget.value);
-  const termEv = (op: PatchTerms, i: number) => {
-    const oninput = setT(op, i);
-    const oncompositionend = (e: CompositionEvent & { currentTarget: HTMLInputElement }) => (
-      (composing = false),
-      setTerm(op, i, e.currentTarget.value)
-    );
-    return { oninput, oncompositionend };
-  };
   const [oncompositionstart, onblur] = [setComp(true), setComp(false)];
   const TERM_H = { type: "text", class: TERM_IN, oncompositionstart, onblur } as const;
   const H_OUT = { onfocusout: onHelpOut };
@@ -583,7 +664,7 @@
   const hIdA = { popovertarget: helpId, "aria-controls": helpId };
   const hPopA = { ...HELP_POPA, id: helpId, "aria-labelledby": helpTtlId, ontoggle: onHelpTog };
   const formAct = $derived(isCl ? "/changelog/text" : "/text");
-  const modeSegA = $derived({ options: modeOpts, value: qs.mode, onSelect: onMode });
+  const modeSegA = $derived({ options: modeOpts, value: effMode, onSelect: onMode });
   const outSegA = $derived({ options: outerOpts, value: exactDraft.outerOp, onSelect: onOuter });
   const clSegA = $derived({ options: clOpts, value: qs.changelog ?? "all", onSelect: onCl });
   const sortSel = $derived({ id: "filter-sort", value: sortVal, options: sortOpts });
@@ -591,7 +672,7 @@
   const opAria = $derived(`${s.fuzzyOpAnd} / ${s.fuzzyOpOr}`);
   const qPh = $derived.by(() => {
     const k =
-      qs.mode === "fuzzy"
+      effMode === "fuzzy"
         ? isCl
           ? s.fuzzyChangelogPlaceholder
           : s.fuzzyPlaceholder
@@ -599,8 +680,8 @@
     return fmt(k, { locale: qs.locale });
   });
   const qInA = $derived({
-    name: qs.mode === "fuzzy" ? "q" : "key",
-    value: qs.mode === "fuzzy" ? qDraft : keyDraft,
+    name: effMode === "fuzzy" ? "q" : "key",
+    value: effMode === "fuzzy" ? qDraft : keyDraft,
   });
   const Q_IN_H = { oninput: onQIn, onclear: onQClr, class: "min-w-0 flex-1" };
   const HIST_A = {
@@ -609,9 +690,20 @@
     onchange: togHist,
     class: HIST_IN,
   } as const;
+  const mobileToolsCount = $derived(
+    activeCount +
+      Number(qs.secondary_locale !== null) +
+      Number(!isCl && qs.include_history) +
+      Number(isCl && Boolean(qs.changelog) && qs.changelog !== "all") +
+      Number(!isKeyMode && qs.sort !== null && qs.sort !== (hasQuery ? "relevance" : "newest")) +
+      Number(effMode === "fuzzy" && opDraft !== "and") +
+      Number(!isKeyMode && limit !== 50),
+  );
+  const badgeCount = $derived(isSm.current ? activeCount : mobileToolsCount);
+  const trayTitle = $derived(isSm.current ? cm.filters : cm.filtersAndTools);
   const trayC = $derived(trayOpen ? "search-filter-tray" : undefined);
-  const trayV = $derived(trayOpen || activeCount > 0 ? "accent" : undefined);
-  const trayLbl = $derived(activeCount > 0 ? UI.parenCount(cm.filters, activeCount) : cm.filters);
+  const trayV = $derived(trayOpen || badgeCount > 0 ? "accent" : undefined);
+  const trayLbl = $derived(badgeCount > 0 ? UI.parenCount(trayTitle, badgeCount) : trayTitle);
   const trayA = $derived({ ...BTN, "aria-expanded": trayOpen, "aria-controls": trayC });
   const chipBtn = (on: boolean, onclick: VoidFn, cls: string, act = on) => {
     const d = act ? "" : undefined;
@@ -723,7 +815,8 @@
   });
   const drwA = $derived({ open: keysHit !== null, onClose: closeKeysDrawer });
   const khA = $derived({ target: historyTarget, versions, shortSha: bundle.short_sha });
-  const capOver = $derived(error !== null && !isKeyMode && maxPages !== null && page > maxPages);
+  const effError = $derived(modeLoading ? null : error);
+  const capOver = $derived(effError !== null && !isKeyMode && maxPages !== null && page > maxPages);
   const capMsg = $derived(
     maxPages !== null && p.maxSearchOffset !== null
       ? ([
@@ -742,11 +835,19 @@
       : []),
     [1, cm.backToFirstPage, false] as const,
   ];
+  const showKeyPrompt = $derived(
+    effError === null &&
+      isKeyMode &&
+      (response === null || (pendingMode === "key" && !keyDraft.trim())),
+  );
+  const showModeLoading = $derived(
+    effError === null && !isKeyMode && response === null && modeLoading,
+  );
   const closeHist = () => (historyTarget = null);
 </script>
 
 {#snippet submitBtn()}
-  <button type="submit" data-variant="primary" class="ui-btn h-8 px-3">
+  <button type="submit" data-variant="primary" class="ui-btn h-10 px-3 sm:h-8">
     <Ic.Search class="size-4" />{i18n.t.portal.searchSubmit}
   </button>
 {/snippet}
@@ -755,33 +856,55 @@
     <Plus class={mono ? "size-3" : "size-3.5"} />{label}
   </button>
 {/snippet}
-{#snippet termRow(isNot: boolean, terms: readonly string[], op: PatchTerms, onRemove?: VoidFn)}
+{#snippet termRow(isNot: boolean, terms: string[], onRemove?: VoidFn)}
   {const ph = $derived(
     fmt(isNot ? ex.excludePlaceholder : ex.termPlaceholder, { locale: qs.locale }),
   )}
   {const mk = $derived(isNot ? 0 : 1)}
-  <div class="ui-row p-2.5">
-    <span class={isNot ? NOT_B : MAT_B}>{isNot ? ex.notBadge : ex.matchBadge}</span>
-    <div class="ui-row-sm min-w-0 flex-1">
+  <div class="flex flex-col gap-3 p-2.5 sm:flex-row sm:items-start sm:gap-2">
+    <div class="flex items-center justify-between gap-2 sm:contents">
+      <span class={cn(isNot ? NOT_B : MAT_B, "sm:order-1 sm:mt-1")}>
+        {isNot ? ex.notBadge : ex.matchBadge}
+      </span>
+      {#if onRemove}
+        <div class="shrink-0 sm:order-3 sm:mt-0.5">
+          {@render UI.iconBtn(Trash, ex.removeGroup, onRemove, DEL_C, false, "md")}
+        </div>
+      {/if}
+    </div>
+    <div
+      class="flex min-w-0 flex-1 flex-col gap-2 sm:order-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-1.5"
+    >
       {#each terms as term, idx (idx)}
         {#if !isNot && idx > 0}<span class="ui-meta font-medium select-none">{joinLabel}</span>{/if}
-        <div class="inline-flex min-w-0 items-center gap-1">
+        <div class="flex w-full min-w-0 items-center gap-1.5 sm:inline-flex sm:w-auto sm:gap-1">
           <input
             {...TERM_H}
             onkeydown={onTermKey}
             value={term}
             placeholder={ph}
             aria-label={ph}
-            {...termEv(op, idx)}
+            oninput={(e) => (terms[idx] = e.currentTarget.value)}
+            oncompositionend={(e) => ((composing = false), (terms[idx] = e.currentTarget.value))}
           />
           {#if terms.length > mk}
-            {@render KH.iconBtn(Ic.X, ex.removeTerm, rmTerm(op, idx, mk), "", false, "md")}
+            {@render UI.iconBtn(
+              Ic.X,
+              ex.removeTerm,
+              () => {
+                if (terms.length > mk) terms.splice(idx, 1);
+              },
+              RM_TERM_C,
+              false,
+              "md",
+            )}
           {/if}
         </div>
       {/each}
-      {@render plusBtn(isNot ? ex.notBadge : joinLabel, () => op((ts) => [...ts, ""]), true)}
+      <div class="self-start sm:self-auto">
+        {@render plusBtn(isNot ? ex.notBadge : joinLabel, () => terms.push(""), true)}
+      </div>
     </div>
-    {#if onRemove}{@render KH.iconBtn(Trash, ex.removeGroup, onRemove, DEL_C, false, "md")}{/if}
   </div>
 {/snippet}
 {#snippet exactBuilder()}
@@ -801,14 +924,20 @@
     {const tcTone = $derived(termCount > p.maxExactTerms ? "del" : undefined)}
     <div class="flex flex-col gap-2.5">
       {#if exactDraft.groups.length >= 2 || exactDraft.outerOp === "or"}
-        <UI.SegmentedToggle {...outSegA} ariaLabel={ex.matchBadge} size="md" class="w-fit" />
+        <UI.SegmentedToggle
+          {...outSegA}
+          ariaLabel={ex.matchBadge}
+          size="md"
+          class="w-full max-w-full sm:w-fit"
+          buttonClass="h-auto min-h-9 flex-1 py-1.5 sm:min-h-7 sm:flex-none sm:py-1"
+        />
       {/if}
       <div class="ui-panel-subtle divide-y divide-border-subtle border-border">
         {#each exactDraft.groups as g (g.id)}
-          {@render termRow(false, g.terms, mapGroup(g.id), rmGroup(g.id))}
+          {@render termRow(false, g.terms, rmGroup(g.id))}
         {/each}
         {#if exactDraft.exclude.length}
-          {@render termRow(true, exactDraft.exclude, patchExclude)}
+          {@render termRow(true, exactDraft.exclude)}
         {/if}
       </div>
       <div class="ui-between text-xs">
@@ -836,7 +965,7 @@
     <div class="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
       <span id={helpTtlId} class="font-semibold text-foreground">{help[0]}</span>
       <button {...HIDE_A} popovertarget={helpId} aria-label={cm.close} title={cm.close}>
-        <Ic.X class="size-3.5" />
+        <Ic.X class="size-4 sm:size-3.5" />
       </button>
     </div>
     <ul class={HELP_UL}>
@@ -848,11 +977,11 @@
   <search>
     <form action={formAct} method="GET" onsubmit={handleSubmit} class="flex flex-col gap-3">
       {#each hiddenInputs as [name, value] (name)}<input type="hidden" {name} {value} />{/each}
-      {#if qs.mode === "exact"}
+      {#if effMode === "exact"}
         {@render exactBuilder()}
         <div class="flex justify-end">{@render submitBtn()}</div>
       {:else}
-        <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div class="flex items-center gap-2">
           <UI.SearchInput
             {...qInA}
             {...Q_IN_H}
@@ -860,7 +989,7 @@
             ariaLabel={qPh}
             placeholder={qPh}
           />
-          {#if qs.mode === "fuzzy"}
+          {#if isSm.current && effMode === "fuzzy"}
             {@render UI.selectField({ ...opSel, ariaLabel: opAria, onchange: onOp })}
           {/if}
           {@render submitBtn()}
@@ -869,8 +998,55 @@
     </form>
   </search>
 {/snippet}
+{#snippet secondaryControls()}
+  {@render UI.secondaryToggle(otherLocale, qs.secondary_locale !== null, onSecTog, {
+    loading: pendingSecondary,
+  })}
+  {#if isCl}
+    <UI.SegmentedToggle {...clSegA} ariaLabel={cm.filters} size="md" />
+  {:else}
+    <label for="filter-include-history" class={HIST_LBL}>
+      <input {...HIST_A} checked={qs.include_history} />{s.includeHistory}
+    </label>
+  {/if}
+  {#if isCl || !isKeyMode}
+    {const ModeIcon = $derived(isCl ? Ic.Search : Ic.FileDiff)}
+    <UI.AppLink href={modeHref} prefetch data-variant="subtle" class={MODE_BTN}>
+      <ModeIcon class="size-3.5" />{isCl ? s.searchInAllText : s.searchInChangelog}
+    </UI.AppLink>
+  {/if}
+{/snippet}
 {#snippet filterTray()}
-  <div id="search-filter-tray" class="ui-panel-subtle ui-stack rounded-xl border-border p-4">
+  <div
+    id="search-filter-tray"
+    class="ui-panel-subtle ui-stack rounded-xl border-border p-3.5 sm:p-4"
+  >
+    {#if !isSm.current}
+      <div class="ui-stack-sm border-b border-border-subtle pb-3">
+        <div class="ui-row">
+          {@render secondaryControls()}
+        </div>
+        {#if !isKeyMode}
+          <div class="grid grid-cols-1 gap-2 min-[360px]:grid-cols-2">
+            {#if effMode === "fuzzy"}
+              {@render UI.selectField({
+                ...opSel,
+                ariaLabel: opAria,
+                onchange: onOp,
+                class: "w-full",
+              })}
+            {/if}
+            <div class="flex items-center gap-1.5">
+              <label for="filter-sort" class="ui-kicker shrink-0">{cm.sortLabel}</label>
+              {@render UI.selectField({ ...sortSel, onchange: onSort, class: "min-w-0 flex-1" })}
+            </div>
+          </div>
+          {#if total > 0}
+            {@render pageSizeToggle([25, 50, 100], limit, (l) => patch({ limit: l }))}
+          {/if}
+        {/if}
+      </div>
+    {/if}
     <div class="ui-stack-sm">
       <div class="ui-between">
         <span class="text-xs font-semibold text-foreground">{f.textSources}</span>
@@ -881,7 +1057,7 @@
       <div class="ui-row-sm">
         {#each TEXT_SOURCES as src (src)}
           {const lag = $derived(lagMap.get(src) ?? null)}
-          <button {...srcBtnA(src, qs.text_sources.includes(src), lag)}>
+          <button {...srcBtnA(src, effQs.text_sources.includes(src), lag)}>
             <span lang="en">{src}</span>
             {#if lag}
               <span class="ui-badge leading-tight" data-tone="warn" data-size="xs" lang="en">
@@ -932,34 +1108,27 @@
   </div>
 {/snippet}
 {#snippet filterBar()}
-  <div class="flex flex-col gap-2.5 border-t border-border-subtle pt-3">
-    <div class="ui-row">
+  <div class="flex flex-col gap-2.5 border-t border-border-subtle pt-2.5 sm:pt-3">
+    <div class={isSm.current ? "ui-row" : "flex items-center justify-between gap-2"}>
       {@render UI.localeSwitcher(qs.locale, onLoc)}
-      {@render UI.secondaryToggle(otherLocale, qs.secondary_locale !== null, onSecTog)}
-      {#if isCl}
-        <UI.SegmentedToggle {...clSegA} ariaLabel={cm.filters} size="md" />
+      {#if isSm.current}
+        {@render secondaryControls()}
+        <div class="ui-row ml-auto">
+          {#if !isKeyMode}
+            <div class="inline-flex items-center gap-1.5">
+              <label for="filter-sort" class="ui-kicker">{cm.sortLabel}</label>
+              {@render UI.selectField({ ...sortSel, onchange: onSort })}
+            </div>
+          {/if}
+          <button {...trayA} data-variant={trayV} onclick={togTray} class="ui-btn">
+            <Ic.SlidersHorizontal class="size-3.5" />{trayLbl}
+          </button>
+        </div>
       {:else}
-        <label for="filter-include-history" class={HIST_LBL}>
-          <input {...HIST_A} checked={qs.include_history} />{s.includeHistory}
-        </label>
-      {/if}
-      {#if isCl || !isKeyMode}
-        {const ModeIcon = $derived(isCl ? Ic.Search : Ic.FileDiff)}
-        <UI.AppLink href={modeHref} prefetch data-variant="subtle" class={MODE_BTN}>
-          <ModeIcon class="size-3.5" />{isCl ? s.searchInAllText : s.searchInChangelog}
-        </UI.AppLink>
-      {/if}
-      <div class="ui-row ml-auto">
-        {#if !isKeyMode}
-          <div class="inline-flex items-center gap-1.5">
-            <label for="filter-sort" class="ui-kicker">{cm.sortLabel}</label>
-            {@render UI.selectField({ ...sortSel, onchange: onSort })}
-          </div>
-        {/if}
         <button {...trayA} data-variant={trayV} onclick={togTray} class="ui-btn">
-          <SlidersHorizontal class="size-3.5" />{trayLbl}
+          <Ic.SlidersHorizontal class="size-3.5" />{trayLbl}
         </button>
-      </div>
+      {/if}
     </div>
     {#if trayOpen}{@render filterTray()}{/if}
     {#if activeCount > 0}
@@ -980,27 +1149,33 @@
 {#snippet refChip(chip: RefChip, priLang: string)}
   {const ChipIcon = $derived(chip.kind === "excel" ? Ic.Table2 : Ic.MessagesSquare)}
   <UI.AppLink href={chip.href} prefetch={chip.kind === "excel"} class={CHIP_LINK}>
-    <ChipIcon class="size-3 shrink-0 transition-colors group-hover:text-primary" />
+    <ChipIcon class="mt-0.5 size-3 shrink-0 transition-colors group-hover:text-primary" />
     {#if chip.kind === "excel"}
-      <span lang="en" class={EX_LBL}>{chip.label}</span>
-      {#if chip.matchCount > 1}<span lang="en" class={CHIP_CNT}>×{chip.matchCount}</span>{/if}
+      <span class="inline-flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1 gap-y-0.5">
+        <span lang="en" class={EX_LBL}>{@render UI.camelWbr(chip.label)}</span>
+        {#if chip.matchCount > 1}<span lang="en" class={CHIP_CNT}>×{chip.matchCount}</span>{/if}
+      </span>
     {:else}
-      {#if chip.speaker}
-        {const sp = $derived(chip.speaker)}
-        <span class={SPK_WRAP} title={chip.speakerTooltip}>
-          {#if sp.rolePrefix !== null}
-            <span lang={priLang} class="break-words">{sp.rolePrefix}</span>
-            <span class="shrink-0" aria-hidden="true">→</span>
-          {/if}
-          <span lang={priLang} class="font-medium break-words text-foreground">
-            {sp.displayName}
+      <span
+        class="flex min-w-0 flex-1 flex-col gap-0.5 sm:inline-flex sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-1 sm:gap-y-0.5"
+      >
+        {#if chip.speaker}
+          {const sp = $derived(chip.speaker)}
+          <span class={SPK_WRAP} title={chip.speakerTooltip}>
+            {#if sp.rolePrefix !== null}
+              <span lang={priLang} class="break-words">{sp.rolePrefix}</span>
+              <span class="shrink-0" aria-hidden="true">→</span>
+            {/if}
+            <span lang={priLang} class="font-medium break-words text-foreground">
+              {sp.displayName}
+            </span>
+            {#if sp.title !== null}<span lang={priLang} class={CHIP_TTL}>{sp.title}</span>{/if}
           </span>
-          {#if sp.title !== null}<span lang={priLang} class={CHIP_TTL}>{sp.title}</span>{/if}
+          <span class="hidden shrink-0 text-border sm:inline" aria-hidden="true">|</span>
+        {/if}
+        <span lang={chip.isUi ? undefined : priLang} class="min-w-0 break-words">
+          {chip.container}
         </span>
-        <span class="shrink-0 text-border" aria-hidden="true">|</span>
-      {/if}
-      <span lang={chip.isUi ? undefined : priLang} class="min-w-0 break-words">
-        {chip.container}
       </span>
     {/if}
     <Ic.ArrowUpRight class={ARR_ICO} />
@@ -1017,17 +1192,23 @@
 )}
   {const ki = $derived(keyInfo(hit, k, dupes, scope, altSec, dm))}
   <li class={cn("ui-panel-subtle flex flex-col gap-1.5 px-3 py-2", deferred && "deferred-row")}>
-    <div class="ui-between">
-      <div class="ui-row min-w-0">
-        <code lang="en" class={KEY_C}>{k.text_key}</code>
-        {@render UI.copyBtn(BT.copyProps(cb, `key:${ki.expKey}`, k.text_key, r.copyKey))}
+    <div class="flex flex-nowrap items-start justify-between gap-2">
+      <div
+        class="flex min-w-0 flex-1 flex-col gap-0.5 sm:flex-row sm:flex-wrap sm:items-center sm:gap-x-2 sm:gap-y-1"
+      >
+        <div class="flex min-w-0 items-center gap-1.5">
+          <code lang="en" class={KEY_C}>{k.text_key}</code>
+          {@render UI.copyBtn(BT.copyProps(cb, `key:${ki.expKey}`, k.text_key, r.copyKey))}
+        </div>
         {#if shouldShowKeyVersionSpan(k, hit.value_first_seen, qs.channel)}
           <span class="ui-meta" title={fmt(r.keySpanTooltip, { version: k.pair_first_seen })}>
             {fmt(r.keySpan, { spans: k.version_spans })}
           </span>
         {/if}
       </div>
-      {@render KH.historyBtn(() => openHistory(hit, k.text_key))}
+      <div class="shrink-0">
+        {@render UI.historyBtn(() => openHistory(hit, k.text_key))}
+      </div>
     </div>
     {#if altSec && ki.secLoc}
       <div class={ALT_BOX}>
@@ -1035,7 +1216,7 @@
           <div class="min-w-0 flex-1">
             <span class={ALT_LBL}>
               {fmt(r.altSecondaryLabel, { locale: ki.secLoc })}
-              {@render KH.changeBadge(altSec.change?.kind, "px-1.5 font-sans")}
+              {@render UI.changeBadge(altSec.change?.kind, "px-1.5 font-sans")}
             </span>
             {#if !ki.showAltDiff}
               <span lang={secLang}>
@@ -1064,19 +1245,29 @@
 {/snippet}
 {#snippet hitCard(hit: Hit, hitKey: string, deferred: boolean)}
   {const hi = $derived(hitInfo(hit, hitKey))}
-  <article class={cn("ui-panel p-4", deferred && "deferred-card")}>
-    <header class="ui-between">
-      <div class="ui-row min-w-0">
+  <article class={cn("ui-panel p-3.5 sm:p-4", deferred && "deferred-card")}>
+    <header class="flex flex-nowrap items-start justify-between gap-2">
+      <div class="ui-row min-w-0 flex-1">
         <span class="ui-badge font-mono" data-tone="sec" data-size="md" lang="en">
           {hit.text_source}
         </span>
-        {#if hi.title}<span lang={hi.lang} title={hi.title} class={TTL_PRI}>{hi.title}</span>{/if}
-        {#if hi.secTitle && hi.secTitle !== hi.title}
-          {#if hi.title}<span class="text-border" aria-hidden="true">/</span>{/if}
-          <span lang={secLang} title={hi.secTitle} class={TTL_SEC}>{hi.secTitle}</span>
+        {#if hi.title || (hi.secTitle && hi.secTitle !== hi.title)}
+          <span
+            class="order-last flex min-w-0 basis-full flex-col gap-0.5 sm:order-none sm:inline-flex sm:basis-auto sm:flex-row sm:items-center sm:gap-1.5"
+          >
+            {#if hi.title}<span lang={hi.lang} title={hi.title} class={TTL_PRI}>
+                {hi.title}
+              </span>{/if}
+            {#if hi.secTitle && hi.secTitle !== hi.title}
+              {#if hi.title}<span class="hidden text-border sm:inline" aria-hidden="true">
+                  /
+                </span>{/if}
+              <span lang={secLang} title={hi.secTitle} class={TTL_SEC}>{hi.secTitle}</span>
+            {/if}
+          </span>
         {/if}
-        {@render KH.changeBadge(hit.change?.kind)}
-        {@render KH.firstSeenBadge(hit.value_first_seen)}
+        {@render UI.changeBadge(hit.change?.kind)}
+        {@render UI.firstSeenBadge(hit.value_first_seen)}
       </div>
       {#if hi.anyD || !qs.secondary_locale}
         <div class="flex shrink-0 items-center gap-1.5">
@@ -1144,26 +1335,32 @@
   {@render UI.emptyState({ role: isAlert ? "alert" : undefined, title, message, children: body })}
 {/snippet}
 {#snippet keysDrawer()}
-  <UI.DrawerDialog {...drwA} ariaLabelledBy="doc-keys-drawer-title" class="max-w-2xl">
-    {@render KH.copyLive(cb)}
-    <div class="ui-drawer-hdr gap-2 px-4 py-3 sm:gap-3 sm:px-5 sm:py-4">
+  <UI.DrawerDialog {...drwA} ariaLabelledBy="doc-keys-drawer-title" class="sm:max-w-2xl">
+    {@render UI.copyLive(cb)}
+    <div
+      class="ui-drawer-hdr gap-2 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pr-[calc(1rem+env(safe-area-inset-right,0px))] pb-3 pl-[calc(1rem+env(safe-area-inset-left,0px))] sm:gap-3 sm:pt-[calc(1rem+env(safe-area-inset-top,0px))] sm:pr-[calc(1.25rem+env(safe-area-inset-right,0px))] sm:pb-4 sm:pl-[calc(1.25rem+env(safe-area-inset-left,0px))]"
+    >
       <div class="ui-stack-xs min-w-0 flex-1 sm:gap-1.5">
-        <h2 id="doc-keys-drawer-title" class="text-sm font-semibold tracking-tight sm:text-base">
+        <h2
+          id="doc-keys-drawer-title"
+          tabindex="-1"
+          class="text-sm font-semibold tracking-tight outline-none sm:text-base"
+        >
           {kd.title}
         </h2>
         {#if keysHit && drawerInfo}
           {const d = $derived(drawerInfo)}
           <div class="ui-row-sm gap-1 sm:gap-1.5">
-            {@render KH.sourceBadges(keysHit.text_source, keysHit.locale, qs.channel)}
-            {@render KH.changeBadge(keysHit.change?.kind)}
-            {@render KH.firstSeenBadge(keysHit.value_first_seen)}
+            {@render UI.sourceBadges(keysHit.text_source, keysHit.locale, qs.channel)}
+            {@render UI.changeBadge(keysHit.change?.kind)}
+            {@render UI.firstSeenBadge(keysHit.value_first_seen)}
           </div>
           {#if d.dTitle}<p lang={d.dLang} title={d.dTitle} class={DRW_TTL}>{d.dTitle}</p>{/if}
           {#if d.dPreview}<p lang={d.dLang} class={DRW_PREV}>{d.dPreview}</p>{/if}
           <span class="ui-meta pt-0.5">{d.countText}</span>
         {/if}
       </div>
-      {@render KH.drawerCloseBtn(cm.close, "size-11 sm:size-8")}
+      {@render UI.drawerCloseBtn(cm.close)}
     </div>
     <div {@attach syncKeysDrawer} class="ui-drawer-body">
       {#if keysHit && drawerInfo}
@@ -1199,12 +1396,29 @@
 {/snippet}
 {#snippet keyIcon()}<Ic.Hash class={EM_ICO} />{/snippet}
 {#snippet emptyIcon()}<SearchX class={EM_ICO} />{/snippet}
+{#snippet loadingIcon()}<Ic.LoaderCircle
+    class="order-first size-5 animate-spin text-muted-foreground"
+  />{/snippet}
 
-<div class="ui-stack">
-  {@render KH.copyLive(cb)}
-  <section class="ui-panel p-4">
+<div class="ui-stack gap-3 sm:gap-4" aria-busy={modeLoading || pendingSecondary || undefined}>
+  {@render UI.copyLive(cb)}
+  <span class="sr-only" role="status" aria-live="polite">{modeLoading ? cm.loading : ""}</span>
+  <section class="ui-panel relative gap-2.5 p-3 sm:gap-3 sm:p-4">
+    {#if modeLoading}
+      <div
+        aria-hidden="true"
+        class="pointer-events-none absolute inset-x-3 top-0 h-0.5 overflow-hidden rounded-full bg-primary/15"
+      >
+        <div class="h-full w-full animate-pulse bg-primary"></div>
+      </div>
+    {/if}
     <div class="ui-between">
-      <UI.SegmentedToggle {...modeSegA} ariaLabel={cm.viewsAria} size="md" buttonClass="px-3" />
+      <UI.SegmentedToggle
+        {...modeSegA}
+        ariaLabel={cm.viewsAria}
+        size="md"
+        buttonClass="px-2.5 sm:px-3"
+      />
       {@render helpPopover()}
     </div>
     {@render searchForm()}
@@ -1212,44 +1426,55 @@
   </section>
   {#if capOver && maxPages !== null && capMsg}
     {@render pageRangeEmpty(capMsg[0], capMsg[1], maxPages, true)}
-  {:else if error !== null}
-    {@render UI.errorAlert(error, { class: "rounded-xl px-4 py-3" })}
+  {:else if effError !== null}
+    {@render UI.errorAlert(effError, { class: "rounded-xl px-4 py-3" })}
   {/if}
-  {#if error === null && response === null && isKeyMode}
+  {#if showKeyPrompt}
     {@render UI.emptyState({
       message: fmt(s.keyEmptyPrompt, { locale: qs.locale }),
       children: keyIcon,
     })}
+  {:else if showModeLoading}
+    {@render UI.emptyState({
+      role: "status",
+      message: cm.loading,
+      class: "min-h-[40dvh]",
+      children: loadingIcon,
+    })}
   {:else if response !== null}
-    <div class="ui-between text-xs text-muted-foreground">
-      <span class="ui-meta">{summaryText}</span>
-      {#if !isKeyMode && total > 0}
-        {@render pageSizeToggle([25, 50, 100], limit, (l) => patch({ limit: l }))}
+    <div class={cn("ui-stack gap-3 transition-opacity sm:gap-4", modeLoading && "opacity-60")}>
+      <div class="ui-between text-xs text-muted-foreground">
+        <span class="ui-meta">{summaryText}</span>
+        {#if isSm.current && !isKeyMode && total > 0}
+          {@render pageSizeToggle([25, 50, 100], limit, (l) => patch({ limit: l }))}
+        {/if}
+      </div>
+      {#if !shownHits.length}
+        {#if !isKeyMode && total > 0 && page > 1}
+          {@render pageRangeEmpty(oorMsg[0], oorMsg[1], matchedPages, false)}
+        {:else}
+          {@render UI.emptyState({
+            title: cm.emptyTitle,
+            message: r.emptyHint,
+            actionLabel: activeCount > 0 ? cm.clearFilters : undefined,
+            onAction: () => patch(CLEAR),
+            children: emptyIcon,
+          })}
+        {/if}
+      {:else}
+        <div class="flex flex-col gap-3">
+          {#each shownHits as hit, idx (`${keyPfx}:${hitUid(hit)}`)}
+            {@render hitCard(hit, hitUid(hit), idx >= 8)}
+          {/each}
+        </div>
+        {#if !isKeyMode && total > 0}
+          <PaginationBar {page} {total} {limit} maxOffset={p.maxSearchOffset} {buildPageUrl} />
+        {/if}
       {/if}
     </div>
-    {#if !shownHits.length}
-      {#if !isKeyMode && total > 0 && page > 1}
-        {@render pageRangeEmpty(oorMsg[0], oorMsg[1], matchedPages, false)}
-      {:else}
-        {@render UI.emptyState({
-          title: cm.emptyTitle,
-          message: r.emptyHint,
-          actionLabel: activeCount > 0 ? cm.clearFilters : undefined,
-          onAction: () => patch(CLEAR),
-          children: emptyIcon,
-        })}
-      {/if}
-    {:else}
-      <div class="flex flex-col gap-3">
-        {#each shownHits as hit, idx (`${keyPfx}:${hitUid(hit)}`)}
-          {@render hitCard(hit, hitUid(hit), idx >= 8)}
-        {/each}
-      </div>
-      {#if !isKeyMode && total > 0}
-        <PaginationBar {page} {total} {limit} maxOffset={p.maxSearchOffset} {buildPageUrl} />
-      {/if}
-    {/if}
   {/if}
 </div>
 {@render keysDrawer()}
-<KeyHistoryDrawer {...khA} stacked={keysHit !== null} onClose={closeHist} />
+{#if KeyHistoryDrawerComp}
+  <KeyHistoryDrawerComp {...khA} stacked={keysHit !== null} onClose={closeHist} />
+{/if}

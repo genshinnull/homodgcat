@@ -1,47 +1,20 @@
 <script lang="ts" module>
-  import type { Component } from "svelte";
+  import { MediaQuery } from "svelte/reactivity";
 
-  import * as Ic from "@/components/shared/icons.ts";
-  import { i18n } from "@/lib/i18n.svelte.ts";
-  import type { Channel, Locale, TextSource } from "@/lib/search-url.ts";
-  import type { ClipboardCopy } from "@/lib/ui.svelte.ts";
-  import { cn } from "@/lib/utils.ts";
-
-  export type IconComp = Component<{ class?: string; "aria-hidden"?: "true" | boolean }>;
-  type Fn = () => void;
-  export interface HistoryTarget {
-    readonly textKey: string;
-    readonly textSource: TextSource;
-    readonly locale: Locale;
-    readonly secondaryLocale: Locale | null;
-    readonly channel: Channel;
-  }
-  export async function fetchJson<R>(url: string, signal: AbortSignal): Promise<R> {
-    const r = await fetch(url, { headers: { Accept: "application/json" }, signal });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return (await r.json()) as R;
-  }
-  const B_MD = { class: "ui-badge", "data-size": "md" } as const;
-  const B_MONO = { class: "ui-badge font-mono", "data-size": "md" } as const;
-  const GHOST_B = { type: "button", "data-variant": "ghost" } as const;
-  const GHOST_S = { type: "submit", "data-variant": "ghost" } as const;
-  const ibA = (l: string, cls: string, size?: "md") => ({
-    ...GHOST_B,
-    "aria-label": l,
-    title: l,
-    "data-size": size,
-    class: cn("ui-icon-btn", cls),
-  });
+  const isMd = new MediaQuery("(min-width: 48rem)", false);
   export {
     changeBadge,
     channelBadge,
     copyLive,
     drawerCloseBtn,
+    fetchJson,
     firstSeenBadge,
     historyBtn,
     iconBtn,
     sourceBadges,
-  };
+    type HistoryTarget,
+    type IconComp,
+  } from "@/components/shared";
 </script>
 
 <script lang="ts">
@@ -52,23 +25,26 @@
   import BilingualText, * as BT from "@/components/search/BilingualText.svelte";
   import DiffView, { computeRubyDiff } from "@/components/search/DiffView.svelte";
   import * as UI from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
   import type * as T from "@/generated/types";
   import {
     buildHistoryTimelineBands as buildBands,
     type AlignedHistoryBand as AlignedBand,
     type StaggeredHistoryBand as StaggeredBand,
   } from "@/lib/history-timeline.ts";
-  import { buildHelperUrl } from "@/lib/search-url.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
+  import { buildHelperUrl, type Locale } from "@/lib/search-url.ts";
   import { AsyncResource, ClipboardCopy as Clip } from "@/lib/ui.svelte.ts";
+  import { cn } from "@/lib/utils.ts";
 
   type Entry = T.KeyHistoryEntry;
+  const B_MD = { class: "ui-badge", "data-size": "md" } as const;
   const DEBUT_C =
     "ui-chip rounded-md border-primary/30 bg-accent/50 font-mono text-xs font-semibold text-accent-foreground";
   const TIME_C = "inline-flex items-center gap-1 font-mono text-xs";
   const LOAD_C = "flex items-center gap-2 py-8 text-sm text-muted-foreground";
   const BAND_EX = "ui-panel-subtle flex flex-col gap-2.5 p-4";
-  const BAND_SP = "ui-panel-subtle hidden p-4 md:flex md:flex-col md:gap-2.5";
-  const STAG_G = "hidden md:grid md:grid-cols-2 md:items-start md:gap-3";
+  const STAG_G = "grid grid-cols-2 items-start gap-3";
   const resolveDiff = (e: Entry, prev: Entry | null) => {
     const raw = e.diff_from_prev ?? [];
     const ruby =
@@ -78,7 +54,7 @@
   };
 
   let p: {
-    target: HistoryTarget | null;
+    target: UI.HistoryTarget | null;
     versions: readonly T.VersionOption[];
     shortSha: string;
     stacked?: boolean;
@@ -122,7 +98,7 @@
     const { textKey: text_key, textSource: text_source, locale, channel } = tgt;
     const q = { text_key, text_source, locale, channel, secondary: showSec ? "1" : undefined };
     const url = buildHelperUrl("/_internal/text/key-history", q, p.shortSha);
-    return { key: reqKey, fetch: (sig) => fetchJson<T.KeyHistoryResponse>(url, sig) };
+    return { key: reqKey, fetch: (sig) => UI.fetchJson<T.KeyHistoryResponse>(url, sig) };
   });
   const resetScroll: Attachment<HTMLDivElement> = (el) =>
     void (tKey && ((el.scrollTop = 0), cb.reset()));
@@ -171,60 +147,9 @@
   const colCls = (n: number, other: number) =>
     n === 1 && other > 1 ? "min-w-0 md:sticky md:top-0" : "flex min-w-0 flex-col gap-2.5";
   const dlgA = { onClose: handleClose, ariaLabelledBy: "key-history-drawer-title" };
-  const dlgC = $derived(showSec ? "max-w-5xl xl:max-w-6xl" : "max-w-2xl");
+  const dlgC = $derived(showSec ? "sm:max-w-5xl xl:max-w-6xl" : "sm:max-w-2xl");
 </script>
 
-{#snippet channelBadge(ch: Channel)}
-  <span
-    {...B_MD}
-    class={cn("ui-badge", i18n.lang === "en" && "font-mono")}
-    data-tone={ch === "BETA" ? "beta" : "solid"}
-    lang={i18n.lang === "en" ? "en" : undefined}
-  >
-    {i18n.t.channels[ch]}
-  </span>
-{/snippet}
-{#snippet changeBadge(k: string | null | undefined, cls?: string)}
-  {#if k === "added" || k === "modified"}
-    <span
-      class={cn("ui-badge", cls)}
-      data-tone={k === "added" ? "add" : "mod"}
-      data-size={cls ? undefined : "md"}
-    >
-      {i18n.t.common[k]}
-    </span>
-  {/if}
-{/snippet}
-{#snippet sourceBadges(src: TextSource, loc: Locale, ch: Channel)}
-  <span {...B_MONO} data-tone="sec" lang="en">{src}</span>
-  <span {...B_MONO} data-tone="outline" lang="en">{loc}</span>
-  {@render channelBadge(ch)}
-{/snippet}
-{#snippet firstSeenBadge(version: string)}
-  <span {...B_MONO} data-tone="outline" title={i18n.t.search.results.firstSeenTooltip}>
-    {i18n.fmt(i18n.t.common.textDebut, { version })}
-  </span>
-{/snippet}
-{#snippet copyLive(c: ClipboardCopy)}
-  <span class="sr-only" role="status" aria-live="polite">
-    {c.copiedId !== null ? i18n.t.common.copied : ""}
-  </span>
-{/snippet}
-{#snippet historyBtn(onclick: Fn)}
-  <button type="button" data-size="xs" {onclick} class="ui-btn">
-    <Ic.Clock class="size-3" />{i18n.t.search.results.historyButton}
-  </button>
-{/snippet}
-{#snippet iconBtn(I: IconComp, lbl: string, onclick: Fn, cls = "", disabled = false, size?: "md")}
-  <button {...ibA(lbl, cls, size)} {disabled} {onclick}><I class="size-3.5" /></button>
-{/snippet}
-{#snippet drawerCloseBtn(lbl: string, cls = "size-8")}
-  <form method="dialog" class="shrink-0">
-    <button {...GHOST_S} aria-label={lbl} title={lbl} class={cn("ui-icon-btn", cls)}>
-      <Ic.X class="size-4" />
-    </button>
-  </form>
-{/snippet}
 {#snippet notPresent(loc: Locale, compact = false)}{@render UI.emptyState(
     emptyO(loc, compact),
   )}{/snippet}
@@ -271,20 +196,21 @@
 {/snippet}
 {#snippet alignedBand(b: AlignedBand)}
   {const m = $derived(alignedMeta(b))}
-  <article class={m.exact ? BAND_EX : BAND_SP}>
-    {#if m.exact}
-      {@render entryHdr(b.primary, null)}
-    {:else}
-      <div class="grid grid-cols-2 border-b border-border-subtle pb-2.5">
-        {#each m.sides as [e, , loc, slot, isSec] (slot)}
-          {@render entryHdr(e, loc, `${b.id}:${slot}`, hdrCls(isSec))}
-        {/each}
-      </div>
-    {/if}
-    <BilingualText {...m.bi} />
-  </article>
-  {#if !m.exact}
-    <div class="flex flex-col gap-2.5 md:hidden">
+  {#if m.exact || isMd.current}
+    <article class={BAND_EX}>
+      {#if m.exact}
+        {@render entryHdr(b.primary, null)}
+      {:else}
+        <div class="grid grid-cols-2 border-b border-border-subtle pb-2.5">
+          {#each m.sides as [e, , loc, slot, isSec] (slot)}
+            {@render entryHdr(e, loc, `${b.id}:${slot}`, hdrCls(isSec))}
+          {/each}
+        </div>
+      {/if}
+      <BilingualText {...m.bi} />
+    </article>
+  {:else}
+    <div class="flex flex-col gap-2.5">
       {#each m.sides as [e, prev, loc, slot] (slot)}
         {@render card(e, prev, loc, `${b.id}:m:${slot}`)}
       {/each}
@@ -292,55 +218,79 @@
   {/if}
 {/snippet}
 {#snippet staggeredBand(b: StaggeredBand)}
-  <div class={STAG_G}>
-    {#each stagCols(b) as [items, other, loc, tag] (tag)}
-      {#if !items.length}
-        {@render notPresent(loc)}
-      {:else}
-        <div class={colCls(items.length, other)}>
-          {#each items as it (`${tag}-${it.sourceIndex}-${it.entry.doc_id}`)}
-            {@render card(it.entry, it.prevEntry, loc, `${b.id}:${tag}:${it.sourceIndex}`)}
-          {/each}
-        </div>
+  {#if isMd.current}
+    <div class={STAG_G}>
+      {#each stagCols(b) as [items, other, loc, tag] (tag)}
+        {#if !items.length}
+          {@render notPresent(loc)}
+        {:else}
+          <div class={colCls(items.length, other)}>
+            {#each items as it (`${tag}-${it.sourceIndex}-${it.entry.doc_id}`)}
+              {@render card(it.entry, it.prevEntry, loc, `${b.id}:${tag}:${it.sourceIndex}`)}
+            {/each}
+          </div>
+        {/if}
+      {/each}
+    </div>
+  {:else}
+    <div class="flex flex-col gap-2.5">
+      {#each b.chronological as it (`m-${it.side}-${it.sourceIndex}-${it.entry.doc_id}`)}
+        {const loc = $derived(it.side === "primary" ? priLoc : secLoc)}
+        {@render card(it.entry, it.prevEntry, loc, `${b.id}:m:${it.side}:${it.sourceIndex}`)}
+      {/each}
+      {#if !b.primaryItems.length || !b.secondaryItems.length}
+        {@render notPresent(!b.primaryItems.length ? priLoc : secLoc, true)}
       {/if}
-    {/each}
-  </div>
-  <div class="flex flex-col gap-2.5 md:hidden">
-    {#each b.chronological as it (`m-${it.side}-${it.sourceIndex}-${it.entry.doc_id}`)}
-      {const loc = $derived(it.side === "primary" ? priLoc : secLoc)}
-      {@render card(it.entry, it.prevEntry, loc, `${b.id}:m:${it.side}:${it.sourceIndex}`)}
-    {/each}
-    {#if !b.primaryItems.length || !b.secondaryItems.length}
-      {@render notPresent(!b.primaryItems.length ? priLoc : secLoc, true)}
-    {/if}
-  </div>
+    </div>
+  {/if}
 {/snippet}
 
 <UI.DrawerDialog open={tgt !== null} {...dlgA} stacked={!!p.stacked} class={dlgC}>
-  {@render copyLive(cb)}
-  <div class="ui-drawer-hdr">
-    <div class="flex min-w-0 flex-col gap-1.5">
-      <h2 id="key-history-drawer-title" class="ui-h2">{d.title}</h2>
+  {@render UI.copyLive(cb)}
+  <div
+    class="ui-drawer-hdr grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-2 gap-y-2.5 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pr-[calc(1rem+env(safe-area-inset-right,0px))] pb-3 pl-[calc(1rem+env(safe-area-inset-left,0px))] sm:flex sm:flex-nowrap sm:items-start sm:justify-between sm:gap-3 sm:pt-[calc(1rem+env(safe-area-inset-top,0px))] sm:pr-[calc(1.25rem+env(safe-area-inset-right,0px))] sm:pb-4 sm:pl-[calc(1.25rem+env(safe-area-inset-left,0px))]"
+  >
+    <div class="flex min-w-0 flex-1 flex-col gap-1.5">
+      <div class="flex items-center gap-1.5">
+        {#if p.stacked}
+          <button
+            type="button"
+            data-size="sm"
+            data-variant="subtle"
+            onclick={handleClose}
+            class="ui-btn shrink-0 px-2"
+          >
+            <Ic.ArrowLeft class="size-3.5" />{cm.back}
+          </button>
+        {/if}
+        <h2 id="key-history-drawer-title" tabindex="-1" class="ui-h2 min-w-0 truncate outline-none">
+          {d.title}
+        </h2>
+      </div>
       {#if tgt}
         <div class="ui-row-sm">
-          {@render sourceBadges(tgt.textSource, tgt.locale, tgt.channel)}
-          <code lang="en" title={tgt.textKey} class="ui-meta truncate">{tgt.textKey}</code>
+          {@render UI.sourceBadges(tgt.textSource, tgt.locale, tgt.channel)}
+          <code lang="en" title={tgt.textKey} class="ui-meta min-w-0 truncate">{tgt.textKey}</code>
         </div>
       {/if}
     </div>
-    <div class="ui-row shrink-0">
-      {#if counterpart}
-        {const secO = $derived({
-          size: "sm" as const,
-          loading: showSec && isLoading && data !== null,
-        })}
-        {@render UI.secondaryToggle(counterpart, showSec, togSec, secO)}
-      {/if}
-      {#if hasAnyDiff}{@render UI.diffToggle(viewMode, setMode, {
-          latestLabel: d.snapshotText,
-        })}{/if}
-      {@render drawerCloseBtn(cm.close)}
+    <div class="col-start-2 row-start-1 shrink-0 sm:order-3">
+      {@render UI.drawerCloseBtn(cm.close)}
     </div>
+    {#if counterpart || hasAnyDiff}
+      <div class="ui-row col-span-2 row-start-2 sm:order-2 sm:shrink-0">
+        {#if counterpart}
+          {const secO = $derived({
+            size: "sm" as const,
+            loading: showSec && isLoading && data !== null,
+          })}
+          {@render UI.secondaryToggle(counterpart, showSec, togSec, secO)}
+        {/if}
+        {#if hasAnyDiff}{@render UI.diffToggle(viewMode, setMode, {
+            latestLabel: d.snapshotText,
+          })}{/if}
+      </div>
+    {/if}
   </div>
   <div {@attach attachHistory} {@attach resetScroll} class="ui-drawer-body">
     {#if isLoading && !data}

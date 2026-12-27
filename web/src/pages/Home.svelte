@@ -125,10 +125,18 @@
   activeNav="home"
   onChannelSwitch={(next) => router.get(su.buildChannelNavUrl("/", next))}
 >
-  <div class="my-auto flex flex-col gap-5">
-    <section aria-labelledby="home-heading" class="archival-card flex flex-col gap-3.5 p-4">
-      <div class="ui-between">
-        <h1 id="home-heading" class="ui-h1 sm:text-2xl">{i18n.t.siteSubtitle}</h1>
+  <div class="my-auto flex flex-col gap-4 sm:gap-5">
+    <section
+      aria-labelledby="home-heading"
+      class="archival-card flex flex-col gap-2.5 p-3.5 sm:gap-3.5 sm:p-4"
+    >
+      <div class="ui-between gap-y-1">
+        <h1
+          id="home-heading"
+          class="text-lg leading-tight font-semibold tracking-tight sm:text-2xl"
+        >
+          {i18n.t.siteSubtitle}
+        </h1>
         <span class="ui-badge font-mono" data-tone="sec" data-size="md">{versionBadge}</span>
       </div>
       <search>
@@ -140,35 +148,37 @@
         >
           <input type="hidden" name="locale" value={loc} />
           {#if p.channel === "BETA"}<input type="hidden" name="channel" value="BETA" />{/if}
-          {@render localeSwitcher(loc, (next) => (manualLocale = next), p.supported_locales, {
-            class: "self-start sm:self-auto",
-          })}
-          <SearchInput
-            name="q"
-            bind:value={queryText}
-            ariaLabel={searchPh}
-            placeholder={searchPh}
-            class="min-w-0 flex-1"
-          />
-          <button type="submit" data-variant="primary" class="ui-btn text-sm">
+          <div class="flex min-w-0 flex-1 items-center gap-2">
+            {@render localeSwitcher(loc, (next) => (manualLocale = next), p.supported_locales, {
+              class: "shrink-0",
+            })}
+            <SearchInput
+              name="q"
+              bind:value={queryText}
+              ariaLabel={searchPh}
+              placeholder={searchPh}
+              class="min-w-0 flex-1"
+            />
+          </div>
+          <button type="submit" data-variant="primary" class="ui-btn min-h-10 text-sm sm:min-h-0">
             <Ic.Search class="size-4" />{pt.searchSubmit}
           </button>
         </form>
       </search>
-      <div class="ui-row text-xs">
+      <div class="ui-row-sm text-xs sm:gap-2">
         <span class="ui-kicker">{pt.quickJumpsLabel}</span>
         {#each [[pt.quickJumps[0]!, Blocks, toSearch( { mode: "exact" } )], [pt.quickJumps[1]!, Ic.Hash, toSearch( { mode: "key" } )], [pt.quickJumps[2]!, FileClock, toSearch()]] as const as [label, Icon, href] (label)}
           <AppLink
             {href}
             prefetch
-            class="archival-pill gap-1.5 border-border px-2.5 py-1 text-xs font-medium text-foreground hover:border-primary/50 hover:bg-accent hover:text-accent-foreground"
+            class="archival-pill ui-hit-expand min-h-7 gap-1.5 border-border px-2.5 py-1 text-xs font-medium text-foreground hover:border-primary/50 hover:bg-accent hover:text-accent-foreground sm:min-h-0"
           >
             <Icon class="size-3.5" />{label}
           </AppLink>
         {/each}
       </div>
     </section>
-    <section aria-labelledby="patch-changes-heading" class="flex flex-col gap-3">
+    <section aria-labelledby="patch-changes-heading" class="flex flex-col gap-2.5 sm:gap-3">
       <div class="ui-between">
         <h2 id="patch-changes-heading" class="text-lg font-semibold tracking-tight">
           {pt.patchSectionTitle}
@@ -176,14 +186,18 @@
         <AppLink
           href={navUrl("/changelog")}
           prefetch
-          class="inline-flex items-center gap-1 text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:rounded-sm"
+          class="ui-hit-expand inline-flex min-h-8 items-center gap-1 text-sm font-medium text-primary underline-offset-4 hover:underline focus-visible:rounded-sm sm:min-h-0"
         >
           {pt.openFullChangelog}<Ic.ArrowRight class="size-4" />
         </AppLink>
       </div>
-      <div class="grid gap-4 md:grid-cols-3">
+      <div class="grid gap-3 sm:gap-4 md:grid-cols-3">
         {#each patchCards as card (card.key)}
-          <AppLink href={card.href} prefetch class="ui-link-card group gap-3">
+          <AppLink
+            href={card.href}
+            prefetch
+            class="ui-link-card group gap-2.5 p-3.5 sm:gap-3 sm:p-4"
+          >
             <div class="flex items-start justify-between gap-2">
               <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
                 <span class="ui-kicker">{card.title}</span>

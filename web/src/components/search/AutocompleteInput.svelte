@@ -1,6 +1,25 @@
+<script lang="ts" module>
+  export function computeDropdownPlacement(
+    rectTop: number,
+    rectBottom: number,
+    vpTop: number,
+    vpBottom: number,
+    pad = 12,
+    cap = 240,
+    flipThreshold = 260,
+  ): Readonly<{ dropUp: boolean; maxHeight: number }> {
+    const spaceBelow = Math.max(0, vpBottom - rectBottom - pad);
+    const spaceAbove = Math.max(0, rectTop - vpTop - pad);
+    const dropUp = spaceBelow < flipThreshold && spaceAbove > spaceBelow;
+    const avail = dropUp ? spaceAbove : spaceBelow;
+    return { dropUp, maxHeight: Math.min(cap, Math.floor(avail)) };
+  }
+</script>
+
 <script lang="ts" generics="T">
   import type { Attachment } from "svelte/attachments";
 
+  import { camelWbr } from "@/components/shared";
   import { DebouncedAbort, handleComboboxKeydown } from "@/components/shared/combobox.svelte.ts";
   import * as Ic from "@/components/shared/icons.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
@@ -33,6 +52,9 @@
     return s;
   });
   let items = $state.raw<readonly T[]>([]);
+  let anchorEl: HTMLDivElement | null = null;
+  let dropUp = $state(false);
+  let dropMaxH = $state<number | null>(null);
   let composing = false;
   const isOpen = $derived(ui.open && !p.disabled);
   const showClear = $derived(!p.disabled && (p.value.length > 0 || inputText.length > 0));
@@ -42,6 +64,53 @@
     ui.idx = -1;
     if (clear) items = [];
   };
+  function updatePlacement(): void {
+    if (typeof window === "undefined" || !anchorEl) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const vv = window.visualViewport;
+    const vpTop = vv ? vv.offsetTop : 0;
+    const vpBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+    const placed = computeDropdownPlacement(rect.top, rect.bottom, vpTop, vpBottom);
+    dropUp = placed.dropUp;
+    dropMaxH = placed.maxHeight;
+  }
+  const placeDropdown: Attachment<HTMLDivElement> = () => {
+    void items;
+    void ui.loading;
+    updatePlacement();
+    if (typeof window === "undefined") return;
+    const vv = window.visualViewport;
+    window.addEventListener("resize", updatePlacement, { passive: true });
+    window.addEventListener("scroll", updatePlacement, { passive: true, capture: true });
+    vv?.addEventListener("resize", updatePlacement);
+    vv?.addEventListener("scroll", updatePlacement);
+    return () => {
+      window.removeEventListener("resize", updatePlacement);
+      window.removeEventListener("scroll", updatePlacement, true);
+      vv?.removeEventListener("resize", updatePlacement);
+      vv?.removeEventListener("scroll", updatePlacement);
+    };
+  };
+  function onFocus(e: FocusEvent & { currentTarget: HTMLInputElement }): void {
+    if (p.disabled) return;
+    if (typeof window !== "undefined") {
+      const mobile = window.matchMedia?.("(max-width: 40rem), (pointer: coarse)")?.matches ?? false;
+      if (mobile) {
+        const vv = window.visualViewport;
+        const vpTop = vv ? vv.offsetTop : 0;
+        const vpBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (rect.bottom > vpBottom - 180 || rect.top < vpTop + 60) {
+          const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+          e.currentTarget.scrollIntoView({
+            block: "center",
+            behavior: reduced ? "auto" : "smooth",
+          });
+        }
+      }
+    }
+    if (inputText.trim()) scheduleFetch(inputText, 0);
+  }
   const managePending: Attachment = () => {
     if (p.disabled) {
       composing = false;
@@ -54,6 +123,7 @@
     const q = raw.trim();
     if (p.disabled) return;
     if (!q) return reset(true);
+    updatePlacement();
     ui.open = ui.loading = true;
     items = [];
     ui.idx = -1;
@@ -88,7 +158,7 @@
 
 <div {@attach managePending} class="ui-stack-xs relative">
   <label for={p.id} class="ui-kicker">{p.label}</label>
-  <div class="relative flex items-center">
+  <div bind:this={anchorEl} class="relative flex items-center">
     <input
       id={p.id}
       type="text"
@@ -115,7 +185,7 @@
         (composing = false),
         scheduleFetch((inputText = e.currentTarget.value))
       )}
-      onfocus={() => !p.disabled && inputText.trim() && scheduleFetch(inputText, 0)}
+      onfocus={onFocus}
       onblur={() => (reset(), inputText !== p.value && (inputText = p.value))}
       onkeydown={onKeydown}
       class={cn(
@@ -134,45 +204,59 @@
         <Ic.X class="size-3.5" />
       </button>
     {/if}
+    {#if isOpen}
+      <div
+        {@attach placeDropdown}
+        style:--ac-max-h={dropMaxH !== null ? `${dropMaxH}px` : undefined}
+        class={cn(
+          "ui-popover-list max-h-(--ac-max-h,15rem)",
+          dropUp && "top-auto bottom-full mt-0 mb-1",
+        )}
+      >
+        {#if ui.loading || !items.length}
+          <div
+            role="status"
+            class="flex items-center gap-2 px-2.5 py-2 text-xs text-muted-foreground"
+          >
+            {#if ui.loading}<Ic.LoaderCircle class="size-3.5 animate-spin" />{/if}<span>
+              {ui.loading ? f.loadingSuggestions : i18n.t.common.noMatches}
+            </span>
+          </div>
+        {:else}
+          <ul id={`${p.id}-listbox`} role="listbox" aria-label={p.label}>
+            {#each items as item, idx (keyOf(item))}
+              {const meta = $derived(p.getItemMeta?.(item))}
+              <li role="none">
+                <button
+                  type="button"
+                  id={`${p.id}-option-${idx}`}
+                  role="option"
+                  aria-selected={idx === ui.idx}
+                  data-active={idx === ui.idx ? "" : undefined}
+                  tabindex={-1}
+                  onpointerdown={(e) => e.preventDefault()}
+                  onclick={() => pick(item)}
+                  onpointerenter={() => (ui.idx = idx)}
+                  class={cn(
+                    "ui-option min-h-11 py-2 sm:min-h-0 sm:py-1.5",
+                    meta &&
+                      "flex-col items-start justify-center gap-0.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2",
+                  )}
+                >
+                  <span
+                    lang={p.optionLang}
+                    class="min-w-0 flex-1 leading-snug font-medium break-words"
+                  >
+                    {@render camelWbr(labelOf(item))}
+                  </span>
+                  {#if meta}<span class="ui-meta max-w-full shrink-0 truncate">{meta}</span>{/if}
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/if}
   </div>
   {#if p.hint}<p class="text-xs text-muted-foreground">{p.hint}</p>{/if}
-  {#if isOpen}
-    <div class="ui-popover-list">
-      {#if ui.loading || !items.length}
-        <div
-          role="status"
-          class="flex items-center gap-2 px-2.5 py-2 text-xs text-muted-foreground"
-        >
-          {#if ui.loading}<Ic.LoaderCircle class="size-3.5 animate-spin" />{/if}<span>
-            {ui.loading ? f.loadingSuggestions : i18n.t.common.noMatches}
-          </span>
-        </div>
-      {:else}
-        <ul id={`${p.id}-listbox`} role="listbox" aria-label={p.label}>
-          {#each items as item, idx (keyOf(item))}
-            {const meta = $derived(p.getItemMeta?.(item))}
-            <li role="none">
-              <button
-                type="button"
-                id={`${p.id}-option-${idx}`}
-                role="option"
-                aria-selected={idx === ui.idx}
-                data-active={idx === ui.idx ? "" : undefined}
-                tabindex={-1}
-                onpointerdown={(e) => e.preventDefault()}
-                onclick={() => pick(item)}
-                onpointerenter={() => (ui.idx = idx)}
-                class="ui-option"
-              >
-                <span lang={p.optionLang} class="min-w-0 truncate font-medium">
-                  {labelOf(item)}
-                </span>
-                {#if meta}<span class="ui-meta shrink-0">{meta}</span>{/if}
-              </button>
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </div>
-  {/if}
 </div>
