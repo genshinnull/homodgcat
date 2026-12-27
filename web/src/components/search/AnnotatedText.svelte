@@ -43,28 +43,31 @@
   </span>{/if}<span {@attach attachRuby} class={cn("break-words whitespace-pre-wrap", p.class)}>
   {#each runs as run, idx (idx)}{#if run.kind === "text"}{@render rs(run.slices)}{:else}{const id =
         $derived(`${scope}${idx}`)}{const ok = $derived(cb.isCopied(id))}<span
-        class="ruby-anchor-wrap"
+        class="ruby-unit"
         data-ruby-wrap
       >
-        <span class="ruby-strut" data-ruby-strut aria-hidden="true"
-        ></span>{#if run.prefixSlices.length}<span data-ruby-prefix>
-            {@render rs(run.prefixSlices)}
-          </span>{/if}{#if run.anchorMode === "single"}<span data-ruby-anchor="single">
-            {@render rs(run.baseSlices)}
-          </span>{/if}{#if run.suffixSlices.length}<span data-ruby-suffix>
-            {@render rs(run.suffixSlices)}
-          </span>{/if}<button
-          type="button"
-          class="ruby-float"
-          data-ruby-float
-          data-copied={ok ? "true" : undefined}
-          onclick={() => void cb.copy(id, run.rubyText, 1500)}
-          aria-label={`${i18n.t.search.results.copyRuby}: ${run.rubyText}`}
-          title={ok ? i18n.t.common.copied : i18n.t.search.results.copyRuby}
+        <span class="ruby-strut" data-ruby-strut aria-hidden="true"></span><span
+          class="ruby-anchor-wrap"
         >
-          {@render rs(run.rubySlices)}<span class="ruby-copied-check" aria-hidden="true">
-            <Check class="size-2.5" />
-          </span>
-        </button>
+          {#if run.prefixSlices.length}<span data-ruby-prefix>
+              {@render rs(run.prefixSlices)}
+            </span>{/if}{#if run.anchorMode === "single"}<span data-ruby-anchor="single">
+              {@render rs(run.baseSlices)}
+            </span>{/if}{#if run.suffixSlices.length}<span data-ruby-suffix>
+              {@render rs(run.suffixSlices)}
+            </span>{/if}<button
+            type="button"
+            class="ruby-float"
+            data-ruby-float
+            data-copied={ok ? "true" : undefined}
+            onclick={() => void cb.copy(id, run.rubyText, 1500)}
+            aria-label={`${i18n.t.search.results.copyRuby}: ${run.rubyText}`}
+            title={ok ? i18n.t.common.copied : i18n.t.search.results.copyRuby}
+          >
+            {@render rs(run.rubySlices)}<span class="ruby-copied-check" aria-hidden="true">
+              <Check class="size-2.5" />
+            </span>
+          </button>
+        </span>
       </span>{/if}{/each}
 </span>

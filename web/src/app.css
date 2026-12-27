@@ -531,10 +531,16 @@
       }
     }
   }
+  .ruby-unit {
+    display: inline-block;
+    vertical-align: baseline;
+    white-space: nowrap;
+  }
   .ruby-anchor-wrap {
     position: relative;
     display: inline-block;
     vertical-align: baseline;
+    line-height: normal;
     white-space: nowrap;
   }
   .ruby-strut {
