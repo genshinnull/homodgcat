@@ -378,6 +378,9 @@ async def test_web_routes_series_and_redacted_voice(tmp_path: Path) -> None:
             False,
             "collections",
         )
+        assert clr["dialogue_changelog"] is not None
+        assert (clr["dialogue_added_speakers"], clr["dialogue_redacted_voice_cues"]) == (None, None)
+        assert clr["dialogue_tab_counts"]["redacted_voice"] == 0
         clb = (await g("/changelog/dialogue", channel="BETA", view="redacted_voice")).json()[
             "props"
         ]
@@ -385,7 +388,25 @@ async def test_web_routes_series_and_redacted_voice(tmp_path: Path) -> None:
             True,
             "redacted_voice",
         )
+        assert (clb["dialogue_changelog"], clb["dialogue_added_speakers"]) == (None, None)
         assert len(clb["dialogue_redacted_voice_cues"]) == 2
+        assert clb["dialogue_tab_counts"]["redacted_voice"] == 2
+        p_vc = (
+            await get_inertia(
+                client,
+                "/changelog/dialogue",
+                params={"channel": "BETA", "view": "redacted_voice"},
+                headers={
+                    "X-Inertia-Partial-Component": "Changelog",
+                    "X-Inertia-Partial-Data": "dialogue_state,dialogue_redacted_voice_cues",
+                },
+            )
+        ).json()["props"]
+        assert set(p_vc) - {"csrf_token", "errors"} == {
+            "dialogue_state",
+            "dialogue_redacted_voice_cues",
+        }
+        assert len(p_vc["dialogue_redacted_voice_cues"]) == 2
         ep = "/_internal/dialogue/changelog-redacted-voice-collections"
         bp = {"channel": "BETA", "voice_dir": "VO_pingmo", "voice_token": "pingmo"}
         rh = await client.get(ep, params=bp)

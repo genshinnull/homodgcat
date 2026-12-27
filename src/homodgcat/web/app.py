@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import html
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import override
 from urllib.parse import quote
 
+import markupsafe
 from litestar import Litestar, MediaType, Request, Response
 from litestar.config.compression import CompressionConfig
 from litestar.datastructures import MutableScopeHeaders, State
@@ -35,9 +37,12 @@ from homodgcat.web.state import RUNTIME_STATE_KEY, WebRuntime, build_runtime_lif
 _ONCE_META = build_once_props_metadata(("bundle", "supported_locales", "versions"))
 _SECTIONS: tuple[wm.NotFoundSection, ...] = ("excel", "text", "dialogue", "changelog")
 _SAFE_CHARS = "/:@!$&'()*+,;=-._~"
+_STATIC_ROOT_CC = "public, max-age=604800, stale-while-revalidate=86400"
+_PAGE_404_CC = "public, max-age=300"
+_I18N_MANIFEST_KEYS = (("en", "src/i18n/en.json"), ("zh-Hans", "src/i18n/zh-Hans.json"))
 _FALLBACK_404_HTML = (
     '<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8" />'
-    '<meta name="viewport" content="width=device-width, initial-scale=1.0" />'
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />'
     '<link rel="icon" href="{pfx}/favicon.ico" sizes="16x16 24x24 32x32 48x48" />'
     '<link rel="icon" type="image/png" sizes="192x192" href="{pfx}/favicon.png" />'
     '<link rel="apple-touch-icon" sizes="180x180" href="{pfx}/apple-touch-icon.png" />'
@@ -55,6 +60,12 @@ def _is_static_path(path: str, pfx: str | None) -> bool:
     if path in {"/favicon.ico", "/static"} or path.startswith("/static/"):
         return True
     return pfx is not None and (path == pfx.rstrip("/") or path.startswith(pfx))
+
+
+def _is_hashed_asset_path(path: str, pfx: str | None) -> bool:
+    if path.startswith("/static/assets/"):
+        return True
+    return pfx is not None and path.startswith(f"{pfx}assets/")
 
 
 def _no_store(*, robots: bool = True, **extra: str) -> dict[str, str]:
@@ -78,13 +89,17 @@ class ResponseHeadersMiddleware(ASGIMiddleware):
         if not bypass and pfx is not None:
             bypass = path.startswith(pfx)
         is_static = _is_static_path(path, pfx)
+        is_unhashed_static = is_static and not _is_hashed_asset_path(path, pfx)
 
         async def send_wrapper(message: Message) -> None:
             if message["type"] == "http.response.start":
                 h = MutableScopeHeaders.from_message(message=message)
+                status = message["status"]
                 if not bypass:
                     h.setdefault("X-Robots-Tag", "noindex, nofollow")
-                if message.get("status") == 404:
+                if is_unhashed_static and status in {200, 304}:
+                    h.setdefault("Cache-Control", _STATIC_ROOT_CC)
+                if status == 404:
                     h.setdefault("Cache-Control", "no-store")
                     ct, cl = h.get("content-type", "").lower(), h.get("content-length")
                     if is_static and ct.startswith("application/json") and cl == "0":
@@ -100,6 +115,106 @@ class ResponseHeadersMiddleware(ASGIMiddleware):
         await next_app(scope, receive, send_wrapper)
 
 
+def _manifest_for_context(ctx: Mapping[str, object]) -> Mapping[str, object]:
+    req = ctx.get("request")
+    if not isinstance(req, Request):
+        return {}
+    with suppress(KeyError):
+        vite = req.app.plugins.get(VitePlugin)
+        if vite.config.is_dev_mode:
+            return {}
+        raw = vite.asset_loader.manifest
+        if isinstance(raw, Mapping):
+            return raw
+    return {}
+
+
+def _component_for_context(ctx: Mapping[str, object]) -> str | None:
+    req = ctx.get("request")
+    if not isinstance(req, Request):
+        return None
+    meta = req.state.get("page_meta")
+    if isinstance(meta, Mapping) and meta.get("not_found"):
+        return "NotFound"
+    return InertiaDetails(req).route_component
+
+
+def _collect_preload_files(
+    manifest: Mapping[str, object], start_keys: Sequence[str], *, skip_files: set[str]
+) -> list[str]:
+    visited: set[str] = set()
+    files: list[str] = []
+    seen_files: set[str] = set(skip_files)
+
+    def _visit(key: str) -> None:
+        if key in visited:
+            return
+        visited.add(key)
+        entry = manifest.get(key)
+        if not isinstance(entry, Mapping):
+            return
+        fp = entry.get("file")
+        if isinstance(fp, str) and fp and not fp.endswith(".css") and fp not in seen_files:
+            seen_files.add(fp)
+            files.append(fp)
+        imports = entry.get("imports")
+        if isinstance(imports, list):
+            for imp in imports:
+                if isinstance(imp, str):
+                    _visit(imp)
+
+    for root_key in start_keys:
+        _visit(root_key)
+    return files
+
+
+def _render_modulepreloads(ctx: Mapping[str, object], pfx: str) -> markupsafe.Markup:
+    manifest = _manifest_for_context(ctx)
+    if not manifest:
+        return markupsafe.Markup("")
+    main_entry = manifest.get("src/main.ts")
+    main_file = (
+        fp
+        if isinstance(main_entry, Mapping) and isinstance(fp := main_entry.get("file"), str)
+        else ""
+    )
+    main_imports = (
+        [i for i in imps if isinstance(i, str)]
+        if isinstance(main_entry, Mapping) and isinstance(imps := main_entry.get("imports"), list)
+        else []
+    )
+    skip = (
+        set(_collect_preload_files(manifest, main_imports, skip_files={main_file})) - {main_file}
+        if main_imports
+        else set()
+    )
+    comp = _component_for_context(ctx)
+    roots = ["src/main.ts", f"src/pages/{comp}.svelte"] if comp else ["src/main.ts"]
+    files = _collect_preload_files(manifest, roots, skip_files=skip)
+    tags = [
+        f'<link rel="modulepreload" crossorigin href="{html.escape(url, quote=True)}" />'
+        for fp in files
+        for url in (f"{pfx}/{fp.lstrip('/')}",)
+    ]
+    return markupsafe.Markup("\n    ".join(tags))
+
+
+def _render_i18n_preload_json(ctx: Mapping[str, object], pfx: str) -> markupsafe.Markup:
+    manifest = _manifest_for_context(ctx)
+    if not manifest:
+        return markupsafe.Markup("")
+    urls: dict[str, str] = {}
+    for lang, key in _I18N_MANIFEST_KEYS:
+        entry = manifest.get(key)
+        if isinstance(entry, Mapping) and isinstance(fp := entry.get("file"), str) and fp:
+            urls[lang] = f"{pfx}/{fp.lstrip('/')}"
+    if not urls:
+        return markupsafe.Markup("")
+    raw = json.dumps(urls, separators=(",", ":"))
+    safe = raw.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    return markupsafe.Markup(safe)
+
+
 def _build_jinja_callback(asset_url: str) -> Callable[[JinjaTemplateEngine], None]:
     pfx = asset_url.rstrip("/")
 
@@ -113,6 +228,8 @@ def _build_jinja_callback(asset_url: str) -> Callable[[JinjaTemplateEngine], Non
         ):
             reg(name, lambda _ctx, v=val: v)
         reg("static_asset_url", lambda _ctx, p: f"{pfx}/{str(p).lstrip('/')}")
+        reg("vite_modulepreloads", lambda ctx: _render_modulepreloads(ctx, pfx))
+        reg("vite_i18n_preload_json", lambda ctx: _render_i18n_preload_json(ctx, pfx))
 
     return _configure
 
@@ -221,10 +338,11 @@ def _handle_not_found(
     raw_skip = request.headers.get("x-inertia-except-once-props", "") if is_inertia else ""
     skip = {t.strip() for t in raw_skip.split(",") if t.strip()}
     rid = st.resource_id if st else None
+    reason: wm.NotFoundReason = st.reason if st else "page"
     props: dict[str, object] = {
         "channel": ch,
         "locale": codec.parse_optional_locale(qp.get("locale")),
-        "reason": st.reason if st else "page",
+        "reason": reason,
         "requested_path": full if len(full) <= 256 else f"{full[:256]}…",
         "resource_id": rid if rid is None or len(rid) <= 128 else f"{rid[:128]}…",
         "requested_channel": st.requested_channel if st else None,
@@ -235,7 +353,13 @@ def _handle_not_found(
     once = (("bundle", b_info), ("supported_locales", locs), ("versions", vers))
     props |= {k: v for k, v in once if k not in skip}
     pp = PageProps("NotFound", url, ver, props, once_props=_ONCE_META)
-    hdrs = _no_store(Vary="X-Inertia") | {"X-Inertia-Version": ver}
+    cc = _PAGE_404_CC if "x-inertia" not in request.headers and reason == "page" else "no-store"
+    hdrs = {
+        "Cache-Control": cc,
+        "X-Robots-Tag": "noindex, nofollow",
+        "Vary": "X-Inertia",
+        "X-Inertia-Version": ver,
+    }
     if is_inertia:
         return _resp(pp.to_dict(), MediaType.JSON, hdrs | {"X-Inertia": "true"})
     if is_head:
@@ -245,6 +369,12 @@ def _handle_not_found(
     ctx = ir.create_template_context(request, pp)
     tpl = inertia.config.root_template
     return Template(tpl, context=ctx, status_code=404, media_type=MediaType.HTML, headers=hdrs)
+
+
+def _isolate_inertia_headers(response: Response[object]) -> Response[object]:
+    if isinstance(response, InertiaResponse):
+        response.headers.setdefault("Vary", "X-Inertia")
+    return response
 
 
 def create_app(settings: WebSettings | None = None, *, enable_vite: bool | None = None) -> Litestar:
@@ -263,6 +393,7 @@ def create_app(settings: WebSettings | None = None, *, enable_vite: bool | None 
         },
         lifespan=[build_runtime_lifespan(s, sync_types=s.dev_mode and enable_vite is not False)],
         middleware=[ResponseHeadersMiddleware(pfx)],
+        after_request=_isolate_inertia_headers,
         compression_config=CompressionConfig(
             backend="gzip", minimum_size=1024, gzip_compress_level=5, exclude=ex
         ),

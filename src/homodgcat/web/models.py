@@ -241,6 +241,12 @@ class DialogueChangelogQueryState(_ChannelLocaleQuery, frozen=True, kw_only=True
     quest_tag: str | None = None
 
 
+class DialogueChangelogTabCounts(Struct, frozen=True, kw_only=True, gc=False):
+    collections: int
+    speakers: int
+    redacted_voice: int
+
+
 class ExcelChangelogQueryState(_ChannelLocaleQuery, frozen=True, kw_only=True):
     pass
 
@@ -258,9 +264,10 @@ class ChangelogPageProps(_PagePropsBase, frozen=True, kw_only=True):
     max_doc_keys_offset: int | None
     dialogue_state: DialogueChangelogQueryState | None = None
     dialogue_changelog: qm.DialogueChangelogResponse | None = None
-    dialogue_added_speakers: list[qm.ChangelogSpeakerBreakdown] = field(default_factory=list)
-    dialogue_redacted_voice_cues: list[qm.ChangelogRedactedVoiceCue] = field(default_factory=list)
+    dialogue_added_speakers: list[qm.ChangelogSpeakerBreakdown] | None = None
+    dialogue_redacted_voice_cues: list[qm.ChangelogRedactedVoiceCue] | None = None
     dialogue_has_redacted_voice_cues: bool = False
+    dialogue_tab_counts: DialogueChangelogTabCounts | None = None
     dialogue_quest_tags: list[qm.QuestTagSummary] = field(default_factory=list)
     excel_state: ExcelChangelogQueryState | None = None
     excel_changelog: qm.ExcelChangelogResponse | None = None

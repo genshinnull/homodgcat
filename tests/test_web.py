@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -38,6 +39,7 @@ _CE, _AE = "content-encoding", "Accept-Encoding"
 
 
 def _count_calls[**P, T](fn: Callable[P, T], log: list[int]) -> Callable[P, T]:
+    @functools.wraps(fn)
     def _wrapped(*args: P.args, **kwargs: P.kwargs) -> T:
         log.append(1)
         return fn(*args, **kwargs)
@@ -98,6 +100,7 @@ async def test_health_home_shell_dev_custom_assets_and_readonly_prod(
         ar = await c.get(f"{a_js}.js")
         assert ar.status_code == 200 and "immutable" in ar.headers[_CC]
         ico = b"\x00\x00\x01\x00ico-stub"
+        wk_cc = "public, max-age=604800, stale-while-revalidate=86400"
         for fp, raw in (
             ("/static/favicon.ico", ico),
             ("/static/favicon.png", b"\x89PNG\r\n\x1a\npng-stub"),
@@ -105,9 +108,11 @@ async def test_health_home_shell_dev_custom_assets_and_readonly_prod(
         ):
             fr = await c.get(fp)
             assert fr.status_code == 200 and fr.content == raw and f'href="{fp}"' in h_resp.text
+            assert fr.headers[_CC] == wk_cc
         rf = await c.get("/favicon.ico")
-        assert (rf.status_code, rf.content) == (200, ico) and "max-age=86400" in rf.headers[_CC]
+        assert (rf.status_code, rf.content, rf.headers[_CC]) == (200, ico, wk_cc)
         assert rf.headers[_CT].startswith("image/x-icon")
+        assert "viewport-fit=cover" in h_resp.text
         assert (await c.get("/static/manifest.json")).status_code == 404
         assert wapp.template_engine is not None
         tpl = "{{ default_site_title() }}|{{ default_site_description() }}"
@@ -127,7 +132,7 @@ async def test_health_home_shell_dev_custom_assets_and_readonly_prod(
     cdn_app = wh.build_test_app(rdir, tmp_path / "cdn", asset_url="/cdn-assets/")
     async with AsyncTestClient(app=cdn_app) as cc:
         ch, nf = await cc.get("/"), await cc.get("/missing-page")
-        assert (ch.status_code, nf.status_code, *_h(nf, _CC)) == (200, 404, "no-store")
+        assert (ch.status_code, nf.status_code, *_h(nf, _CC)) == (200, 404, "public, max-age=300")
         for fn_ in ("favicon.ico", "favicon.png", "apple-touch-icon.png"):
             assert f'href="/cdn-assets/{fn_}"' in ch.text and f'href="/cdn-assets/{fn_}"' in nf.text
         assert "<title>404 — HomoDGCat</title>" in nf.text and '"component":"NotFound"' in nf.text
@@ -139,6 +144,7 @@ async def test_health_home_shell_dev_custom_assets_and_readonly_prod(
         cr, cf = await cc.get("/robots.txt"), await cc.get("/cdn-assets/favicon.png")
         assert cr.status_code == 200 and "Allow: /$\nAllow: /cdn-assets/\nDisallow: /\n" in cr.text
         assert cf.status_code == 200 and _XR not in cf.headers
+        assert cf.headers[_CC] == "public, max-age=604800, stale-while-revalidate=86400"
     rw, ra = wh.make_stub_web_env(tmp_path / "prod_ro")
     ev1 = f"HOMODGCAT_BUNDLE={rdir} HOMODGCAT_WEB_ROOT={rw} HOMODGCAT_ASSETS_DIR={ra}"
     for k, v in _pm(f"{ev1} HOMODGCAT_DEV_MODE=0 HOMODGCAT_LOG_JSON=0").items():
@@ -661,7 +667,7 @@ async def test_text_dialogue_changelog_internal_once_props_and_robots(
         assert (await _GI(c, "/changelog/excel")).json()["props"]["active_tab"] == "excel"
         await _N4(c, "/changelog/unknown", reason="page", section="changelog")
         umh = await g("/changelog/unknown")
-        assert (umh.status_code, *_h(umh, _CC)) == (404, "no-store")
+        assert (umh.status_code, *_h(umh, _CC)) == (404, "public, max-age=300")
         assert '"component":"Changelog"' not in umh.text and '"component":"NotFound"' in umh.text
         xss = await g("/text", params={"q": "</title><script>alert(1)</script>"})
         assert xss.status_code == 200 and "<script>alert(1)</script>" not in xss.text
@@ -761,9 +767,17 @@ async def test_text_dialogue_changelog_internal_once_props_and_robots(
         ds_, dcl = cdp["dialogue_state"], cdp["dialogue_changelog"]
         assert (cdp["active_tab"], cdp["state"]["channel"]) == ("dialogue", "REL")
         assert (ds_["locale"], ds_["view"]) == ("EN", "speakers")
-        assert "change_kind" not in ds_ and dcl is not None and dcl["change_kind"] is None
+        assert "change_kind" not in ds_ and dcl is None
+        assert isinstance(cdp["dialogue_added_speakers"], list)
+        assert cdp["dialogue_redacted_voice_cues"] is None
+        assert isinstance(cdp["dialogue_tab_counts"], dict)
         assert isinstance(cdp["dialogue_quest_tags"], list)
         d_def = (await _GI(c, cl_d)).json()["props"]
+        assert d_def["dialogue_added_speakers"] is None
+        assert d_def["dialogue_redacted_voice_cues"] is None
+        assert d_def["dialogue_tab_counts"]["collections"] == len(
+            d_def["dialogue_changelog"]["entries"]
+        )
         d_leg = (await _GI(c, f"{cl_d}?change=modified")).json()["props"]
         dl_c = d_leg["dialogue_changelog"]
         assert "change_kind" not in d_leg["dialogue_state"] and dl_c["change_kind"] is None
@@ -960,10 +974,23 @@ async def test_not_found_consistency_channel_policy_and_strict_routes(
     async with AsyncTestClient(app=wapp) as c:
         g, ms = c.get, monkeypatch.setattr
         h4 = await g("/missing-page")
-        assert (h4.status_code, *_h(h4, _CC, _XR)) == (404, "no-store", _ROB)
+        assert (h4.status_code, *_h(h4, _CC, _XR)) == (404, "public, max-age=300", _ROB)
         assert "text/html" in h4.headers[_CT] and "x-inertia" in h4.headers.get("vary", "").lower()
         t4 = ("<title>404 — HomoDGCat</title>", "404 — Page not found", '"component":"NotFound"')
         assert all(t in h4.text for t in t4)
+        for legacy in ("/CHS", "/EN", "/CHS/q/traveler"):
+            lr_h = await g(legacy)
+            assert (lr_h.status_code, *_h(lr_h, _CC, _XR)) == (404, "public, max-age=300", _ROB)
+            await _N4(c, legacy, reason="page", requested_path=legacy)
+        for data_404 in (
+            f"/excel/{ns}",
+            f"/excel/{ns}/diff",
+            "/dialogue/chapters/99999999",
+            "/dialogue/collections/quest:999999999",
+            "/text?channel=bogus",
+        ):
+            dr_h = await g(data_404)
+            assert (dr_h.status_code, *_h(dr_h, _CC, _XR)) == (404, "no-store", _ROB)
         i4 = (await _N4(c, "/missing-page", reason="page", requested_path="/missing-page")).json()
         ip4 = i4["props"]
         assert set(i4["onceProps"]) == _ONCE and (ip4["locale"], ip4["channel"]) == (None, "REL")
@@ -979,17 +1006,39 @@ async def test_not_found_consistency_channel_policy_and_strict_routes(
         assert set(p4["onceProps"]) == _ONCE and set(p4["props"]) >= _ONCE
         for up in ("/missing-page", f"/excel/{ns}"):
             ur = await g(up, headers={"X-Inertia": "TRUE"})
-            assert ur.status_code == 404 and "text/html" in ur.headers[_CT]
-            assert '"component":"NotFound"' in ur.text
+            assert (ur.status_code, *_h(ur, _CC)) == (404, "no-store")
+            assert "text/html" in ur.headers[_CT] and '"component":"NotFound"' in ur.text
         st_h = {**_IH, "X-Inertia-Version": "stale-version-id"}
         st4 = await g("/missing-page?locale=EN", headers=st_h)
         assert (st4.status_code, *_h(st4, "x-inertia-location")) == (409, "/missing-page?locale=EN")
         assert _h(st4, _CC, _XR) == ("no-store", _ROB)
         assert "x-inertia" in st4.headers.get("vary", "").lower()
         hm, hi = await c.head("/missing-page"), await c.head("/_internal/missing")
-        assert (hm.status_code, hm.content, *_h(hm, _CC, _XR)) == (404, b"", "no-store", _ROB)
+        assert (hm.status_code, hm.content, *_h(hm, _CC, _XR)) == (
+            404,
+            b"",
+            "public, max-age=300",
+            _ROB,
+        )
         assert (hi.status_code, hi.content, *_h(hi, _CC)) == (404, b"", "no-store")
         assert "application/json" in hi.headers[_CT]
+        assert (await g("/")).status_code == 200
+        assert (await _GI(c, "/")).status_code == 200
+        for ep_, exp_cc in (
+            ("/favicon.ico", "public, max-age=604800, stale-while-revalidate=86400"),
+            ("/robots.txt", "public, max-age=86400"),
+            ("/health", "no-store"),
+        ):
+            rg, rh = await g(ep_), await c.head(ep_)
+            assert (rg.status_code, rh.status_code, rh.content) == (200, 200, b"")
+            assert (rg.headers[_CC], rh.headers[_CC]) == (exp_cc, exp_cc)
+            assert rh.headers.get("content-length") == str(len(rg.content))
+            if ep_ in {"/favicon.ico", "/robots.txt"}:
+                for hdrs in (None, _IH):
+                    ri = await g(ep_, headers=hdrs)
+                    assert ri.status_code == 200 and "x-inertia" not in ri.headers
+                    assert "x-inertia-version" not in ri.headers
+                    assert "x-inertia" not in ri.headers.get("vary", "").lower()
         p405, h405 = await c.post("/text"), await c.head("/")
         for r405 in (p405, h405):
             assert (r405.status_code, *_h(r405, _CC, _XR)) == (405, "no-store", _ROB)
@@ -1093,5 +1142,184 @@ async def test_not_found_consistency_channel_policy_and_strict_routes(
             assert val == "REL" and pr.get("error") is None
         ms(rapp.state.web_runtime, "favicon_ico", None)
         mf_r = await rc.get("/favicon.ico")
+        mf_h = await rc.head("/favicon.ico")
         assert (mf_r.status_code, *_h(mf_r, _CC), mf_r.text) == (404, "no-store", "404 Not Found")
+        assert (mf_h.status_code, mf_h.content, *_h(mf_h, _CC)) == (404, b"", "no-store")
         assert "text/plain" in mf_r.headers[_CT]
+
+
+@pytest.mark.anyio
+async def test_favicons_size_budget_and_html_modulepreloads_and_i18n_preload(
+    compiled_bundle_rel_only: tuple[Path, Manifest], tmp_path: Path
+) -> None:
+    pub = wh.WEB_ROOT / "public"
+    assert (pub / "favicon.png").stat().st_size <= 15_000
+    assert (pub / "apple-touch-icon.png").stat().st_size <= 15_000
+    assert 0 < (pub / "favicon.ico").stat().st_size <= 15_000
+
+    bdir = compiled_bundle_rel_only[0]
+    root, assets = wh.make_stub_web_env(tmp_path / "preload")
+    rich_manifest = {
+        "src/main.ts": {
+            "file": "assets/main-abc.js",
+            "css": ["assets/main-abc.css"],
+            "isEntry": True,
+            "imports": ["_shared-111.js"],
+        },
+        "_shared-111.js": {"file": "assets/shared-111.js", "imports": ["src/main.ts"]},
+        "_AppShell-222.js": {
+            "file": "assets/AppShell-222.js",
+            "imports": ["src/main.ts", "_icons-333.js"],
+        },
+        "_icons-333.js": {"file": "assets/icons-333.js", "imports": ["src/main.ts"]},
+        "_TextSearchWorkspace-444.js": {
+            "file": "assets/TextSearchWorkspace-444.js",
+            "imports": ["src/main.ts", "_AppShell-222.js"],
+        },
+        "src/pages/Home.svelte": {
+            "file": "assets/Home-555.js",
+            "isDynamicEntry": True,
+            "imports": ["src/main.ts", "_AppShell-222.js", "_icons-333.js"],
+        },
+        "src/pages/TextSearch.svelte": {
+            "file": "assets/TextSearch-666.js",
+            "isDynamicEntry": True,
+            "imports": ["src/main.ts", "_AppShell-222.js", "_TextSearchWorkspace-444.js"],
+        },
+        "src/pages/NotFound.svelte": {
+            "file": "assets/NotFound-777.js",
+            "isDynamicEntry": True,
+            "imports": ["src/main.ts", "_AppShell-222.js"],
+        },
+        "src/i18n/en.json": {"file": "assets/en-888.js", "isDynamicEntry": True},
+        "src/i18n/zh-Hans.json": {"file": "assets/zh-Hans-999.js", "isDynamicEntry": True},
+    }
+    (assets / "manifest.json").write_text(json.dumps(rich_manifest), encoding="utf-8")
+    cfg = settings.WebSettings(
+        bundle_dir=bdir,
+        web_root=root,
+        bundle_output_dir=assets,
+        asset_url="/cdn/",
+        dev_mode=False,
+        debug=False,
+        log_json=False,
+    )
+    async with AsyncTestClient(app=app.create_app(cfg, enable_vite=True)) as c:
+        home_html = (await c.get("/")).text
+        assert 'content="width=device-width, initial-scale=1.0, viewport-fit=cover"' in home_html
+        home_chunks = (
+            "main-abc.js",
+            "shared-111.js",
+            "Home-555.js",
+            "AppShell-222.js",
+            "icons-333.js",
+        )
+        for chunk in home_chunks:
+            href = f'href="/cdn/assets/{chunk}"'
+            assert home_html.count(f'rel="modulepreload" crossorigin {href}') == 1
+        assert "TextSearch-666.js" not in home_html
+        assert "TextSearchWorkspace-444.js" not in home_html
+        i18n_json = '{"en":"/cdn/assets/en-888.js","zh-Hans":"/cdn/assets/zh-Hans-999.js"}'
+        assert i18n_json in home_html
+        assert home_html.index('localStorage.getItem("color-scheme")') < home_html.index(i18n_json)
+        assert 'localStorage.getItem("ui-lang")' in home_html
+        assert "navigator.language" in home_html
+
+        ts_html = (await c.get("/text")).text
+        for chunk in (
+            "main-abc.js",
+            "shared-111.js",
+            "TextSearch-666.js",
+            "AppShell-222.js",
+            "TextSearchWorkspace-444.js",
+            "icons-333.js",
+        ):
+            assert f'rel="modulepreload" crossorigin href="/cdn/assets/{chunk}"' in ts_html
+        assert "Home-555.js" not in ts_html
+
+        for nf_path in ("/missing-page", f"/excel/{_NO_SUCH}"):
+            nf_html = (await c.get(nf_path)).text
+            assert 'rel="modulepreload" crossorigin href="/cdn/assets/NotFound-777.js"' in nf_html
+            assert 'rel="modulepreload" crossorigin href="/cdn/assets/AppShell-222.js"' in nf_html
+            assert "Home-555.js" not in nf_html
+
+    dev_app = wh.build_test_app(bdir, tmp_path / "dev_preload", dev_mode=True)
+    async with AsyncTestClient(app=dev_app) as dc:
+        dh = (await dc.get("/")).text
+        assert 'rel="modulepreload"' not in dh
+        assert 'localStorage.getItem("ui-lang")' not in dh
+
+    min_app = wh.build_test_app(bdir, tmp_path / "min_preload")
+    async with AsyncTestClient(app=min_app) as mc:
+        mh = (await mc.get("/")).text
+        assert 'rel="modulepreload" crossorigin href="/static/assets/main-test1234.js"' in mh
+        assert 'localStorage.getItem("ui-lang")' not in mh
+
+
+@pytest.mark.anyio
+async def test_dialogue_changelog_partial_reload_skips_inactive_queries(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bdir = compiled_bundle_rel_beta[0]
+    wapp = wh.build_test_app(bdir, tmp_path / "cl_partial", cache_max_entries=16)
+    async with AsyncTestClient(app=wapp) as c:
+        rt = wapp.state.web_runtime
+        assert isinstance(rt, state.WebRuntime)
+        dlg = rt.searcher.dialogue
+        cl_calls, sp_calls, tag_calls = list[int](), list[int](), list[int]()
+        monkeypatch.setattr(dlg, "changelog", _count_calls(dlg.changelog, cl_calls))
+        monkeypatch.setattr(
+            dlg,
+            "changelog_added_speakers",
+            _count_calls(dlg.changelog_added_speakers, sp_calls),
+        )
+        monkeypatch.setattr(
+            dlg, "changelog_quest_tags", _count_calls(dlg.changelog_quest_tags, tag_calls)
+        )
+        p_sp = (
+            await _GI(
+                c,
+                "/changelog/dialogue?view=speakers",
+                headers={
+                    "X-Inertia-Partial-Component": "Changelog",
+                    "X-Inertia-Partial-Data": "dialogue_state,dialogue_added_speakers",
+                },
+            )
+        ).json()["props"]
+        assert set(p_sp) - {"csrf_token", "errors"} == {
+            "dialogue_state",
+            "dialogue_added_speakers",
+        }
+        assert isinstance(p_sp["dialogue_added_speakers"], list)
+        assert (len(cl_calls), len(sp_calls), len(tag_calls)) == (0, 1, 0)
+
+        p_cl = (
+            await _GI(
+                c,
+                "/changelog/dialogue?view=collections",
+                headers={
+                    "X-Inertia-Partial-Component": "Changelog",
+                    "X-Inertia-Partial-Data": "dialogue_state,dialogue_changelog",
+                },
+            )
+        ).json()["props"]
+        assert set(p_cl) - {"csrf_token", "errors"} == {"dialogue_state", "dialogue_changelog"}
+        assert isinstance(p_cl["dialogue_changelog"], dict)
+        assert (len(cl_calls), len(sp_calls), len(tag_calls)) == (1, 1, 0)
+
+        rt.cache.clear()
+        p_exc = (
+            await _GI(
+                c,
+                "/changelog/dialogue?view=collections",
+                headers={
+                    "X-Inertia-Partial-Component": "Changelog",
+                    "X-Inertia-Partial-Except": "dialogue_quest_tags",
+                },
+            )
+        ).json()["props"]
+        assert "dialogue_quest_tags" not in p_exc
+        assert p_exc["dialogue_changelog"] is not None and p_exc["dialogue_tab_counts"] is not None
+        assert len(tag_calls) == 0

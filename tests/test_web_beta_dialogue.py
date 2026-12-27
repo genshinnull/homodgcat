@@ -51,7 +51,9 @@ def test_generated_typescript_types_match_web_models(tmp_path: Path) -> None:
     snips = (
         "has_rel_dialogue: boolean;||has_beta_dialogue: boolean;||redacted_talk_count?: number;||"
         "secondary_speaker_name?: string | null;||export interface RedactedTalksPageResponse||"
-        'redacted_page?: RedactedTalksPageResponse | null;||view?: "conversations" | "redacted";'
+        'redacted_page?: RedactedTalksPageResponse | null;||view?: "conversations" | "redacted";||'
+        "export interface DialogueChangelogTabCounts||"
+        "dialogue_tab_counts?: DialogueChangelogTabCounts | null;"
     )
     assert all(s in actual for s in snips.split("||"))
 
@@ -268,8 +270,67 @@ async def test_dual_channel_dialogue_routes_cache_isolation_and_helpers(tmp_path
             "quest:201",
             "global_dialog",
         }
-        bspk = {s["name"]: s["is_metadata_fallback"] for s in clb["dialogue_added_speakers"]}
+        assert (clb["dialogue_added_speakers"], clb["dialogue_redacted_voice_cues"]) == (None, None)
+        assert clb["dialogue_tab_counts"] == {
+            "collections": 3,
+            "speakers": 2,
+            "redacted_voice": 0,
+        }
+        clb_sp = (await _g(c, _CL, channel="BETA", locale="EN", view="speakers")).json()["props"]
+        assert (clb_sp["dialogue_changelog"], clb_sp["dialogue_redacted_voice_cues"]) == (
+            None,
+            None,
+        )
+        assert clb_sp["dialogue_tab_counts"] == {
+            "collections": 3,
+            "speakers": 2,
+            "redacted_voice": 0,
+        }
+        bspk = {s["name"]: s["is_metadata_fallback"] for s in clb_sp["dialogue_added_speakers"]}
         assert (bspk["BetaHero"], bspk["MetaGhost"]) == (False, True)
+        p_sp = (
+            await get_inertia(
+                c,
+                _CL,
+                params={"channel": "BETA", "locale": "EN", "view": "speakers"},
+                headers={
+                    "X-Inertia-Partial-Component": "Changelog",
+                    "X-Inertia-Partial-Data": "dialogue_state,dialogue_added_speakers",
+                },
+            )
+        ).json()["props"]
+        assert set(p_sp) - {"csrf_token", "errors"} == {
+            "dialogue_state",
+            "dialogue_added_speakers",
+        }
+        assert p_sp["dialogue_state"]["view"] == "speakers"
+        assert {s["name"] for s in p_sp["dialogue_added_speakers"]} == {"BetaHero", "MetaGhost"}
+        p_cl = (
+            await get_inertia(
+                c,
+                _CL,
+                params={"channel": "BETA", "locale": "EN", "view": "collections"},
+                headers={
+                    "X-Inertia-Partial-Component": "Changelog",
+                    "X-Inertia-Partial-Data": "dialogue_state,dialogue_changelog",
+                },
+            )
+        ).json()["props"]
+        assert set(p_cl) - {"csrf_token", "errors"} == {"dialogue_state", "dialogue_changelog"}
+        assert len(p_cl["dialogue_changelog"]["entries"]) == 3
+        p_ex = (
+            await get_inertia(
+                c,
+                _CL,
+                params={"channel": "BETA", "locale": "EN", "view": "collections"},
+                headers={
+                    "X-Inertia-Partial-Component": "Changelog",
+                    "X-Inertia-Partial-Data": "dialogue_added_speakers",
+                },
+            )
+        ).json()["props"]
+        assert set(p_ex) - {"csrf_token", "errors"} == {"dialogue_added_speakers"}
+        assert {s["name"] for s in p_ex["dialogue_added_speakers"]} == {"BetaHero", "MetaGhost"}
         tp = (await _g(c, "/text", channel="BETA", locale="EN", speaker="BetaHero")).json()["props"]
         assert tp["error"] is None and tp["response"]["total"] == 3
         assert any(
@@ -449,7 +510,9 @@ async def test_degraded_rel_dialogue_and_no_dialogue_bundles(tmp_path: Path) -> 
             cl["dialogue_state"]["channel"],
             cl["dialogue_changelog"],
             cl["dialogue_added_speakers"],
-        ) == ("REL", None, [])
+            cl["dialogue_redacted_voice_cues"],
+            cl["dialogue_tab_counts"],
+        ) == ("REL", None, None, None, None)
         assert (await c.get(_ACS, params={"q": "a", "channel": ""})).status_code == 400
         assert (await _g(c, _DL)).json()["props"]["counts"]["chapters"] == 0
         await assert_inertia_404(c, f"{_DL}/chapters/10", other_channel_match=None)

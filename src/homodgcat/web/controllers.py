@@ -18,6 +18,7 @@ from litestar.exceptions import NotFoundException, ValidationException
 from litestar.response import Stream
 from litestar.types import ControllerRouterHandler
 from litestar_vite.inertia import once, share
+from litestar_vite.inertia.request import InertiaDetails
 
 from homodgcat.core import types as ct
 from homodgcat.core.tokenize import MAX_EXACT_TERMS, MAX_SEARCH_QUERY_CHARS
@@ -40,7 +41,9 @@ type _IntDlgProp = Literal["chapter", "series", "activity"]
 type _IntDlgResp = qm.ChapterResponse | qm.QuestSeriesResponse | qm.ActivityResponse
 
 _KEY_ENC, _JSON_ENC = msgspec.json.Encoder(order="deterministic"), msgspec.json.Encoder()
-_DAY_CC, _NO_STORE, _MAX_SQLITE_INT = "public, max-age=86400", "no-store", (1 << 63) - 1
+_DAY_CC = "public, max-age=86400"
+_WEEK_CC = "public, max-age=604800, stale-while-revalidate=86400"
+_NO_STORE, _MAX_SQLITE_INT = "no-store", (1 << 63) - 1
 _BOUNDED_PREFIXES = tuple(f"{k}:" for k in sorted(ct.BOUNDED_COLLECTION_KINDS))
 _KTABS: dict[str, tuple[str, tuple[ct.CollectionKind, ...], bool]] = {
     "anecdotes": ("anecdotes", ("anecdote",), False),
@@ -402,7 +405,7 @@ def _prepare_voice(
         return None
 
 
-@get("/health", include_in_schema=False)
+@route("/health", http_method=[HttpMethod.GET, HttpMethod.HEAD], include_in_schema=False)
 async def _health(state: State) -> Response[dict[str, object]]:
     rt = get_runtime(state)
     s, i, snap = rt.cache.stats(), rt.bundle_info, rt.voice_snapshot()
@@ -421,7 +424,7 @@ async def _health(state: State) -> Response[dict[str, object]]:
     return Response(body, headers={"Cache-Control": _NO_STORE})
 
 
-@get("/robots.txt", include_in_schema=False)
+@route("/robots.txt", http_method=[HttpMethod.GET, HttpMethod.HEAD], include_in_schema=False)
 async def _robots(state: State) -> Response[str]:
     pfx = normalize_robots_asset_prefix(get_runtime(state).asset_url)
     allow = f"Allow: {pfx}\n" if pfx is not None else ""
@@ -435,11 +438,11 @@ async def _robots(state: State) -> Response[str]:
     return Response(txt, media_type=MediaType.TEXT, headers={"Cache-Control": _DAY_CC})
 
 
-@get("/favicon.ico", include_in_schema=False)
+@route("/favicon.ico", http_method=[HttpMethod.GET, HttpMethod.HEAD], include_in_schema=False)
 async def _favicon(state: State) -> Response[bytes]:
     if (ico := get_runtime(state).favicon_ico) is None:
         raise NotFoundException("Favicon not found")
-    return Response(ico, media_type="image/x-icon", headers={"Cache-Control": _DAY_CC})
+    return Response(ico, media_type="image/x-icon", headers={"Cache-Control": _WEEK_CC})
 
 
 @route(
@@ -796,6 +799,14 @@ async def _excel_diff(request: Request[object, object, State]) -> dict[str, obje
     return _page(request, rt, props, f"{meta.filename} Diff — Excel")
 
 
+def _wants_prop(
+    key: str, partial_keys: frozenset[str] | None, partial_except: frozenset[str], *, default: bool
+) -> bool:
+    if key in partial_except:
+        return False
+    return key in partial_keys if partial_keys is not None else default
+
+
 @get(
     ["/changelog", "/changelog/text", "/changelog/excel", "/changelog/dialogue"],
     component="Changelog",
@@ -818,9 +829,10 @@ async def _changelog(request: Request[object, object, State]) -> dict[str, objec
         "active_container_label": None,
         "dialogue_state": None,
         "dialogue_changelog": None,
-        "dialogue_added_speakers": [],
-        "dialogue_redacted_voice_cues": [],
+        "dialogue_added_speakers": None,
+        "dialogue_redacted_voice_cues": None,
         "dialogue_has_redacted_voice_cues": False,
+        "dialogue_tab_counts": None,
         "dialogue_quest_tags": [],
         "excel_state": None,
         "excel_changelog": None,
@@ -845,23 +857,57 @@ async def _changelog(request: Request[object, object, State]) -> dict[str, objec
                 "quest_family": fam,
                 "quest_tag": ds.quest_tag,
             }
-            props["dialogue_changelog"] = await _c(rt, dlg.changelog, **cf, locale=loc)
-            spks = await _c(rt, dlg.changelog_added_speakers, **cf, locale=loc)
             has_cues = await _c(rt, dlg.has_changelog_redacted_voice_cues, channel=ch)
-            props["dialogue_added_speakers"], props["dialogue_has_redacted_voice_cues"] = (
-                spks,
-                has_cues,
-            )
-            if has_cues:
-                props["dialogue_redacted_voice_cues"] = await _c(
-                    rt, dlg.changelog_redacted_voice_cues, **cf
-                )
-            elif ds.view == "redacted_voice":
+            props["dialogue_has_redacted_voice_cues"] = has_cues
+            if not has_cues and ds.view == "redacted_voice":
                 ds = msgspec.structs.replace(ds, view="collections")
-            fn_t = dlg.changelog_quest_tags
-            props["dialogue_quest_tags"] = await _c(
-                rt, fn_t, channel=ch, locale=loc, quest_family=fam
+            inet = InertiaDetails(request)
+            pk = (
+                frozenset(inet.partial_keys)
+                if inet.is_partial_render and inet.partial_keys
+                else None
             )
+            pe: frozenset[str] = (
+                frozenset(inet.partial_except_keys) if inet.is_partial_render else frozenset()
+            )
+            need_cl = _wants_prop("dialogue_changelog", pk, pe, default=ds.view == "collections")
+            need_sp = _wants_prop("dialogue_added_speakers", pk, pe, default=ds.view == "speakers")
+            need_vc = _wants_prop(
+                "dialogue_redacted_voice_cues", pk, pe, default=ds.view == "redacted_voice"
+            )
+            need_cnt = _wants_prop("dialogue_tab_counts", pk, pe, default=True)
+            need_tags = _wants_prop("dialogue_quest_tags", pk, pe, default=True)
+            cl_v = await _c(rt, dlg.changelog, **cf, locale=loc) if need_cl or need_cnt else None
+            sp_v = (
+                await _c(rt, dlg.changelog_added_speakers, **cf, locale=loc)
+                if need_sp or need_cnt
+                else None
+            )
+            vc_v = (
+                await _c(rt, dlg.changelog_redacted_voice_cues, **cf)
+                if has_cues and (need_vc or need_cnt)
+                else []
+                if need_vc or need_cnt
+                else None
+            )
+            if need_cl:
+                props["dialogue_changelog"] = cl_v
+            if need_sp:
+                props["dialogue_added_speakers"] = sp_v
+            if need_vc:
+                props["dialogue_redacted_voice_cues"] = vc_v
+            if need_cnt:
+                assert cl_v is not None and sp_v is not None and vc_v is not None
+                props["dialogue_tab_counts"] = wm.DialogueChangelogTabCounts(
+                    collections=len(cl_v.entries),
+                    speakers=len(sp_v),
+                    redacted_voice=len(vc_v),
+                )
+            if need_tags:
+                fn_t = dlg.changelog_quest_tags
+                props["dialogue_quest_tags"] = await _c(
+                    rt, fn_t, channel=ch, locale=loc, quest_family=fam
+                )
         title = "Dialogue Changelog"
         props["dialogue_state"] = ds
     props["patch_summary"] = rt.patch_summary(ch)

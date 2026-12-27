@@ -54,6 +54,15 @@ export default defineConfig({
         entryFileNames: "assets/[name]-[hash].js",
         chunkFileNames: "assets/[name]-[hash].js",
         assetFileNames: "assets/[name]-[hash][extname]",
+        codeSplitting: {
+          groups: [
+            {
+              name: "icons",
+              test: /[\\/]node_modules[\\/](?:@lucide[\\/]svelte|lucide-svelte)[\\/]/,
+              includeDependenciesRecursively: false,
+            },
+          ],
+        },
       },
     },
   },

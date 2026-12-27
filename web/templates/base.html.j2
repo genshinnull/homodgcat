@@ -7,12 +7,16 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <link rel="icon" href="{{ static_asset_url('favicon.ico') }}" sizes="16x16 24x24 32x32 48x48" />
     <link rel="icon" type="image/png" sizes="192x192" href="{{ static_asset_url('favicon.png') }}" />
     <link rel="apple-touch-icon" sizes="180x180" href="{{ static_asset_url('apple-touch-icon.png') }}" />
     <meta name="color-scheme" content="light dark" />
     <script>try{const s=localStorage.getItem("color-scheme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s;}catch{}</script>
+    {% set i18n_preload_json = vite_i18n_preload_json() %}
+    {% if i18n_preload_json %}
+    <script>try{const m={{ i18n_preload_json }};let s=null;try{s=localStorage.getItem("ui-lang");}catch{}const k=s==="en"||s==="zh-Hans"?s:(navigator.language||"").toLowerCase().startsWith("zh")?"zh-Hans":"en";const u=m[k];if(u){const l=document.createElement("link");l.rel="modulepreload";l.crossOrigin="anonymous";l.href=u;document.head.appendChild(l);}}catch{}</script>
+    {% endif %}
     <title>{{ page_title }}</title>
     <meta name="description" content="{{ page_description }}" />
     <meta property="og:title" content="{{ page_title }}" />
@@ -20,6 +24,10 @@
     <meta property="og:type" content="{{ meta.og_type if meta else 'website' }}" />
     {{ vite_hmr() }}
     {{ vite_asset('src/main.ts') }}
+    {% set modulepreloads = vite_modulepreloads() %}
+    {% if modulepreloads %}
+    {{ modulepreloads }}
+    {% endif %}
   </head>
   <body class="bg-background text-foreground antialiased">
     <div id="app"></div>
