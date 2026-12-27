@@ -1,701 +1,260 @@
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
 
-from homodgcat.core.version import parse_version
+from homodgcat.core.types import Channel
+from homodgcat.dialogue import models as dm
+from homodgcat.dialogue import voice as vo
 from homodgcat.dialogue.extractors import DialogueBlobCache
-from homodgcat.dialogue.voice import (
-    VOICE_GENDER_ANY,
-    VOICE_GENDER_FEMALE,
-    VOICE_GENDER_MALE,
-    VOICE_LUT_PATH,
-    VOICE_NS_DIALOG,
-    VOICE_NS_REMINDER,
-    VoiceIndex,
-    VoiceRef,
-    VoiceRefRow,
-    extract_voice_index,
-    extract_voice_lut,
-    merge_voice_indexes,
-    overlay_beta_voices,
-    parse_voice_cue_token,
-)
-from homodgcat.schemas import models as schema_models
-from homodgcat.schemas import resolver as schema_resolver
-from homodgcat.schemas import validator as schema_validator
+from homodgcat.pipeline.sqlite_writer import write_dialogue_tables
+from homodgcat.schemas import models as sm
+from homodgcat.schemas import resolver as sr
+from homodgcat.schemas import validator as sv
 from homodgcat.sources.base import DIALOGUE_TREE_PATHS
 from homodgcat.sources.git_reader import GitSnapshotReader
-from homodgcat.sources.timeline import Snapshot
 
+from . import _dlg_fixtures as dlg
 from . import _fixtures as fx
+from . import _sql_fixtures as sql_fx
 
-_LOW_CFG = schema_models.ResolverConfig(
-    min_readable_rows=1, min_doc_join_matches=1, min_textmap_matches=1, min_talk_title_hits=1
-)
-_VG = schema_models.BINOUTPUT_VOICE_ITEMS_GROUP
-
-
-def _j(payload: object) -> str:
-    return json.dumps(payload, ensure_ascii=False)
-
-
-def _snap(files: Mapping[str, object], version: str = "7.3") -> Snapshot:
-    ver, rdr = parse_version(version), fx.MemoryReader(files)
-    return Snapshot(ver, 0, rdr, rdr, False, ver)
-
-
-class TestVoiceSchemas:
-    def test_camel_case_and_obfuscated_beta_voice_schema_resolution(self) -> None:
-        base = fx.build_snapshot_files("7.2", include_dialogue=True)
-        rel_files = dict(base)
-        rel_files["BinOutput/Voice/Items/1001.json"] = _j(
-            {
-                "guid-1": {
-                    "guid": "guid-1",
-                    "playRate": 1.0,
-                    "personalConfig": 2,
-                    "gameTrigger": "Dialog",
-                    "gameTriggerArgs": 50001,
-                    "sourceNames": [
-                        {
-                            "sourceFileName": r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem",
-                            "rate": 1.0,
-                            "avatarName": "Switch_hero",
-                            "gender": 2,
-                            "emotion": "",
-                        },
-                        {
-                            "sourceFileName": r"VO_AQ\VO_heroine\vo_ZDAQ7028_3_heroine_02.wem",
-                            "rate": 1.0,
-                            "avatarName": "Switch_heroine",
-                            "gender": 1,
-                            "emotion": "",
-                        },
-                    ],
-                },
-                "guid-2": {
-                    "guid": "guid-2",
-                    "playRate": 1.0,
-                    "personalConfig": 2,
-                    "gameTrigger": "DungeonReminder",
-                    "gameTriggerArgs": 9001,
-                    "sourceNames": [
-                        {
-                            "sourceFileName": r"VO_AQ\VO_paimon\vo_rem_01.wem",
-                            "rate": 1.0,
-                            "avatarName": "",
-                            "emotion": "",
-                        }
-                    ],
-                },
-                "guid-stub": {
-                    "guid": "guid-stub",
-                    "playRate": 1.0,
-                    "personalConfig": 2,
-                    "gameTrigger": "Dialog",
-                },
-            }
-        )
-        rel_snap = _snap(rel_files, "7.3")
-        rel_map, rel_report = schema_resolver.resolve_snapshot_schema(rel_snap, config=_LOW_CFG)
-        assert _VG in rel_map.sources
-        assert rel_map.get_fields(_VG) == {
-            "gameTrigger": "gameTrigger",
-            "gameTriggerArgs": "gameTriggerArgs",
-            "sourceNames": "sourceNames",
-            "sourceNames.sourceFileName": "sourceFileName",
-            "sourceNames.avatarName": "avatarName",
-            "sourceNames.gender": "gender",
-        }
-        rel_tiers = {d.canonical_field: d.tier for d in rel_report.diagnostics if d.source == _VG}
-        assert all(tier == "tier1" for tier in rel_tiers.values())
-        assert schema_validator.validate_snapshot_schema(rel_snap, rel_map, config=_LOW_CFG).ok
-
-        beta_files = dict(base)
-        beta_files["BinOutput/Voice/Items/211557419.json"] = _j(
-            {
-                "e8e7e1ce": {
-                    "FPOEJNLBBEF": 2,
-                    "GNAIJKDEPCB": 1,
-                    "JOBCDHOENHE": "Dialog",
-                    "PLMEIPELKPI": 50001,
-                    "GFFHOAHOJFH": [
-                        {
-                            "GMMMFLBFKHE": 1,
-                            "MICCIIMKMOL": "Switch_hero",
-                            "NEJFDOJBODD": r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem",
-                            "OAEDPBHGHKD": 2,
-                        },
-                        {
-                            "GMMMFLBFKHE": 1,
-                            "MICCIIMKMOL": "Switch_heroine",
-                            "NEJFDOJBODD": r"VO_AQ\VO_heroine\vo_ZDAQ7028_3_heroine_02.wem",
-                            "OAEDPBHGHKD": 1,
-                        },
-                    ],
-                },
-                "a325ab5b": {
-                    "FPOEJNLBBEF": 2,
-                    "GNAIJKDEPCB": 1,
-                    "JOBCDHOENHE": "DungeonReminder",
-                    "PLMEIPELKPI": 9001,
-                    "GFFHOAHOJFH": [
-                        {
-                            "GMMMFLBFKHE": 1,
-                            "NEJFDOJBODD": r"VO_AQ\VO_paimon\vo_ZDAQ7034_1_paimon_01.wem",
-                        }
-                    ],
-                },
-            }
-        )
-        beta_snap = _snap(beta_files, "7.3.50")
-        beta_map, beta_report = schema_resolver.resolve_snapshot_schema(beta_snap, config=_LOW_CFG)
-        assert beta_map.get_fields(_VG) == {
-            "gameTrigger": "JOBCDHOENHE",
-            "gameTriggerArgs": "PLMEIPELKPI",
-            "sourceNames": "GFFHOAHOJFH",
-            "sourceNames.sourceFileName": "NEJFDOJBODD",
-            "sourceNames.avatarName": "MICCIIMKMOL",
-            "sourceNames.gender": "OAEDPBHGHKD",
-        }
-        beta_tiers = {d.canonical_field: d.tier for d in beta_report.diagnostics if d.source == _VG}
-        assert all(tier == "tier1" for tier in beta_tiers.values())
-        assert schema_validator.validate_snapshot_schema(beta_snap, beta_map, config=_LOW_CFG).ok
-
-    def test_optional_voice_source_and_optional_subfields_graceful_noop(self) -> None:
-        base = fx.build_snapshot_files("7.2", include_dialogue=True)
-        no_voice_snap = _snap(base, "7.2.54")
-        no_voice_map, _ = schema_resolver.resolve_snapshot_schema(no_voice_snap, config=_LOW_CFG)
-        assert _VG not in no_voice_map.sources
-        assert schema_validator.validate_snapshot_schema(
-            no_voice_snap, no_voice_map, config=_LOW_CFG
-        ).ok
-        assert extract_voice_index(no_voice_snap.open_dialogue_reader(), no_voice_map) == {}
-
-        minimal_voice = dict(base)
-        minimal_voice["BinOutput/Voice/Items/3001.json"] = _j(
-            {
-                "g1": {
-                    "JOBCDHOENHE": "Dialog",
-                    "PLMEIPELKPI": 50001,
-                    "FPOEJNLBBEF": 2,
-                    "GFFHOAHOJFH": [
-                        {
-                            "GMMMFLBFKHE": 1,
-                            "NEJFDOJBODD": r"VO_AQ\VO_paimon\vo_test_01.wem",
-                        }
-                    ],
-                }
-            }
-        )
-        min_snap = _snap(minimal_voice, "7.3.50")
-        min_map, _ = schema_resolver.resolve_snapshot_schema(min_snap, config=_LOW_CFG)
-        assert set(min_map.get_fields(_VG)) == {
-            "gameTrigger",
-            "gameTriggerArgs",
-            "sourceNames",
-            "sourceNames.sourceFileName",
-        }
-        assert schema_validator.validate_snapshot_schema(min_snap, min_map, config=_LOW_CFG).ok
+_CFG, _VG, _VI = fx.LOW_SCHEMA_CFG, sm.BINOUTPUT_VOICE_ITEMS_GROUP, "BinOutput/Voice/Items"
+type _SI = str | tuple[str, int | None, str | None]
+type _DlgIn = Mapping[Channel, dm.DialogueBuildResult] | dm.DialogueBuildResult
+_TRIG = {"D": "Dialog", "R": "DungeonReminder"}
+_VFS = """\
+gameTrigger gameTriggerArgs sourceNames sourceNames.sourceFileName \
+sourceNames.avatarName sourceNames.gender"""
+_BVS = "JOBCDHOENHE PLMEIPELKPI GFFHOAHOJFH NEJFDOJBODD MICCIIMKMOL OAEDPBHGHKD"
+_EXP_C: dict[str, str] = {k: k.rpartition(".")[2] for k in _VFS.split()}
+_EXP_B: dict[str, str] = dict(zip(_VFS.split(), _BVS.split(), strict=True))
+_V_SQL = """\
+SELECT source_ns, dialog_node_id, take_idx, source_file, gender, in_rel, in_beta \
+FROM dialogue_voice_refs ORDER BY source_ns, dialog_node_id, take_idx"""
+_CUE_TBL = """\
+VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01\tVO_NPC\tnervousthin
+VO_EQ/VO_NPC/vo_SCHJEQ002_2_kichiboushi_04c_1\tVO_NPC\tkichiboushi
+VO_inGame/VO_NPC/NPC_XM/vo_npc_xm_f_fargana_01\tVO_NPC\tfargana
+VO_AQ/VO_hero/vo_ZDAQ7028_3_hero_02\tVO_hero\thero
+VO_AQ/VO_heroine/vo_ZDAQ7028_3_heroine_02\tVO_heroine\theroine
+VO_EQ/VO_pingmo/vo_EQ_01_pingmo_01\tVO_pingmo\tpingmo
+VO_HS/VO_pingmo/vo_pingmo_mimitomo_friendship1_01\tVO_pingmo\tpingmo
+VO_tips/vo_tips_hexenzirkel/VO_nicole/vo_tips_hexenzirkel_NK_001_1_nicole_20\tVO_nicole\tnicole
+VO_Tower/vo_mualani_saferoom_others_03\tVO_Tower\tmualani
+VO_spice/vo_noelle_spice_event_pref_01\tVO_spice\tnoelle
+VO_AQ/GNR01_REMIXED_M\tVO_AQ\tGNR01_REMIXED_M
+VO_LQ/VO_CS/vo_RZLQ004_CS_hero_modal_04\tVO_CS\thero
+VO_AQ/VO_paimon/vo_test_01\tVO_paimon\tpaimon||vo_lone_speaker_02a\t\tspeaker||\t\t"""
+_CUE_CASES = [
+    (p[0], (p[1], p[2]))
+    for ln in _CUE_TBL.splitlines()
+    for part in ln.split("||")
+    for p in (part.split("\t"),)
+]
+_SK = {
+    "c": "gameTrigger gameTriggerArgs sourceNames sourceFileName avatarName gender",
+    "b": _BVS,
+    "l": "BHOKINENJBN MEDGFBMLDDK JKDJFGBGOEB DCIHFJLBLAP GDIJGLOHHFM AODKLFKNGNC",
+    "p": "GameTrigger gameTriggerArgs SourceNames sourceFileName - -",
+}
+_SB: dict[str, tuple[dict[str, object], dict[str, object]]] = {
+    "c": ({"playRate": 1.0, "personalConfig": 2}, {"rate": 1.0}),
+    "b": ({"FPOEJNLBBEF": 2, "GNAIJKDEPCB": 1}, {"GMMMFLBFKHE": 1}),
+    "l": ({"CJPHHLMAGCH": 2, "OICDLNMHIEH": 1}, {"MNEIAGGGAGO": 1}),
+    "p": ({"personalConfig": 2}, {"rate": 1.0}),
+}
+_SC_CASES = [("c", "7.3", "1001", _EXP_C), ("b", "7.3.50", "211557419", _EXP_B)]
 
 
-class TestVoiceExtractor:
-    def test_multi_schema_fallback_hygiene_and_namespace_isolation(self) -> None:
-        files: dict[str, str] = {
-            "BinOutput/Voice/Items/1001.json": _j(
-                {
-                    "camel-hero": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 70280434,
-                        "personalConfig": 2,
-                        "sourceNames": [
-                            {
-                                "sourceFileName": r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem",
-                                "rate": 1.0,
-                                "avatarName": "Switch_hero",
-                                "gender": 2,
-                            },
-                            {
-                                "sourceFileName": r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem",
-                                "rate": 1.0,
-                                "avatarName": "Switch_hero",
-                                "gender": 2,
-                            },
-                            {
-                                "sourceFileName": r"VO_AQ\VO_heroine\vo_ZDAQ7028_3_heroine_02.wem",
-                                "rate": 1.0,
-                                "avatarName": "Switch_heroine",
-                                "gender": 1,
-                            },
-                        ],
-                    },
-                    "same-id-reminder": {
-                        "gameTrigger": "DungeonReminder",
-                        "gameTriggerArgs": 70280434,
-                        "personalConfig": 2,
-                        "sourceNames": [
-                            {
-                                "sourceFileName": r"VO_AQ\VO_paimon\vo_rem_70280434_01.WEM",
-                                "rate": 1.0,
-                            }
-                        ],
-                    },
-                    "ignored-card": {
-                        "gameTrigger": "Card",
-                        "gameTriggerArgs": 888801,
-                        "sourceNames": [{"sourceFileName": r"VO_Card\VO_test\vo_card_01.wem"}],
-                    },
-                    "ignored-fetter": {
-                        "gameTrigger": "Fetter",
-                        "gameTriggerArgs": 888802,
-                        "sourceNames": [{"sourceFileName": r"VO_Fetter\VO_test\vo_fetter_01.wem"}],
-                    },
-                    "empty-stub-list": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 888803,
-                        "sourceNames": [],
-                    },
-                    "empty-stub-missing": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 888804,
-                    },
-                    "non-wem-stub": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 888805,
-                        "sourceNames": [{"sourceFileName": "not_a_voice_file.txt"}],
-                    },
-                    "empty-wem-stub": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 888806,
-                        "sourceNames": [{"sourceFileName": ".wem"}],
-                    },
-                }
-            ),
-            "BinOutput/Voice/Items/1002.json": _j(
-                {
-                    "legacy-obf-plain": {
-                        "BHOKINENJBN": "Dialog",
-                        "CJPHHLMAGCH": 2,
-                        "OICDLNMHIEH": 1,
-                        "MEDGFBMLDDK": 722791803,
-                        "JKDJFGBGOEB": [
-                            {
-                                "AODKLFKNGNC": 0,
-                                "DCIHFJLBLAP": r"VO_WQ\VO_NPC\vo_RCJWQ002_17_takeuchi_03.wem",
-                                "GDIJGLOHHFM": "",
-                                "MNEIAGGGAGO": 1,
-                                "PNCPHAILKCK": "",
-                            }
-                        ],
-                    },
-                    "legacy-obf-gendered": {
-                        "BHOKINENJBN": "Dialog",
-                        "CJPHHLMAGCH": 2,
-                        "OICDLNMHIEH": 1,
-                        "MEDGFBMLDDK": 722791804,
-                        "JKDJFGBGOEB": [
-                            {
-                                "AODKLFKNGNC": 2,
-                                "DCIHFJLBLAP": r"VO_EQ\VO_hero\vo_EQHDJ503_11_hero_01.wem",
-                                "GDIJGLOHHFM": "Switch_hero",
-                                "MNEIAGGGAGO": 1,
-                            },
-                            {
-                                "AODKLFKNGNC": 1,
-                                "DCIHFJLBLAP": r"VO_EQ\VO_heroine\vo_EQHDJ503_11_heroine_01.wem",
-                                "GDIJGLOHHFM": "Switch_heroine",
-                                "MNEIAGGGAGO": 1,
-                            },
-                        ],
-                    },
-                }
-            ),
-            "BinOutput/Voice/Items/1003.json": _j(
-                {
-                    "pascal-legacy": {
-                        "GameTrigger": "Dialog",
-                        "gameTriggerArgs": 690571101,
-                        "personalConfig": 2,
-                        "SourceNames": [
-                            {
-                                "sourceFileName": (
-                                    r"VO_friendship\VO_itto\vo_itto_spice_pref_01.wem"
-                                ),
-                                "rate": 1.0,
-                            }
-                        ],
-                    }
-                }
-            ),
-            "BinOutput/Voice/Items/1004.json": _j(
-                {
-                    "beta-obf": {
-                        "JOBCDHOENHE": "Dialog",
-                        "PLMEIPELKPI": 698540230,
-                        "FPOEJNLBBEF": 2,
-                        "GNAIJKDEPCB": 1,
-                        "GFFHOAHOJFH": [
-                            {
-                                "GMMMFLBFKHE": 1,
-                                "NEJFDOJBODD": (
-                                    r"VO_Anecdote\VO_NPC\vo_anecdote_110501_nervousthin_01.wem"
-                                ),
-                            }
-                        ],
-                    }
-                }
-            ),
-        }
-        camel_mapping = schema_models.FieldMapping(
-            version="7.3",
-            sources={
-                _VG: schema_models.SourceFieldMapping(
-                    fields={
-                        "gameTrigger": "gameTrigger",
-                        "gameTriggerArgs": "gameTriggerArgs",
-                        "sourceNames": "sourceNames",
-                        "sourceNames.sourceFileName": "sourceFileName",
-                        "sourceNames.gender": "gender",
-                        "sourceNames.avatarName": "avatarName",
-                    }
-                )
-            },
-        )
-        reader = fx.MemoryReader(files)
-        with_map = extract_voice_index(reader, camel_mapping)
-        without_map = extract_voice_index(reader)
-        assert with_map == without_map
+def _vi(
+    st: str, trig: str, arg: int | None, srcs: _SI | Sequence[_SI] | None = None, g: str = ""
+) -> dict[str, object]:
+    tk, ak, sk, fk, avk, gnk = _SK[st].split()
+    base, ibase = _SB[st]
+    is_t = isinstance(srcs, tuple) and len(srcs) == 3 and isinstance(srcs[0], str)
+    raw = None if srcs is None else ((srcs,) if (isinstance(srcs, str) or is_t) else srcs)
+    norm = [(x, None, None) if isinstance(x, str) else x for x in (raw or ())]
+    d: dict[str, object] = {**base, tk: _TRIG.get(trig, trig), **({"guid": g} if g else {})}
+    if arg is not None or st != "c":
+        d[ak] = arg
+    if raw is not None or st != "c":
+        ex, its = {"emotion": ""} if g else {}, list[dict[str, object]]()
+        for f, gn, a in norm:
+            row = {**ibase, fk: f, **ex}
+            if st == "l":
+                row |= {gnk: gn or 0, avk: a or ""} | ({} if a else {"PNCPHAILKCK": ""})
+            else:
+                if avk != "-" and a is not None:
+                    row[avk] = a
+                if gnk != "-" and gn is not None:
+                    row[gnk] = gn
+            its.append(row)
+        d[sk] = its
+    return d
 
-        expected: VoiceIndex = {
-            (VOICE_NS_DIALOG, 70280434): (
-                VoiceRef("VO_AQ/VO_hero/vo_ZDAQ7028_3_hero_02", VOICE_GENDER_MALE),
-                VoiceRef("VO_AQ/VO_heroine/vo_ZDAQ7028_3_heroine_02", VOICE_GENDER_FEMALE),
-            ),
-            (VOICE_NS_REMINDER, 70280434): (
-                VoiceRef("VO_AQ/VO_paimon/vo_rem_70280434_01", VOICE_GENDER_ANY),
-            ),
-            (VOICE_NS_DIALOG, 722791803): (
-                VoiceRef("VO_WQ/VO_NPC/vo_RCJWQ002_17_takeuchi_03", VOICE_GENDER_ANY),
-            ),
-            (VOICE_NS_DIALOG, 722791804): (
-                VoiceRef("VO_EQ/VO_hero/vo_EQHDJ503_11_hero_01", VOICE_GENDER_MALE),
-                VoiceRef("VO_EQ/VO_heroine/vo_EQHDJ503_11_heroine_01", VOICE_GENDER_FEMALE),
-            ),
-            (VOICE_NS_DIALOG, 690571101): (
-                VoiceRef("VO_friendship/VO_itto/vo_itto_spice_pref_01", VOICE_GENDER_ANY),
-            ),
-            (VOICE_NS_DIALOG, 698540230): (
-                VoiceRef(
-                    "VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01",
-                    VOICE_GENDER_ANY,
-                ),
-            ),
-        }
-        assert with_map == expected
 
-    def test_cross_file_tiebreak_with_camel_lut_obfuscated_lut_and_sorted_fallback(self) -> None:
-        base_items: dict[str, str] = {
-            "BinOutput/Voice/Items/100001.json": _j(
-                {
-                    "a1": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 500001,
-                        "sourceNames": [{"sourceFileName": r"VO_AQ\VO_paimon\vo_from_100001.wem"}],
-                    },
-                    "a2": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 500002,
-                        "sourceNames": [{"sourceFileName": r"VO_AQ\VO_paimon\vo_500002_first.wem"}],
-                    },
-                }
-            ),
-            "BinOutput/Voice/Items/200002.json": _j(
-                {
-                    "b1": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 500001,
-                        "sourceNames": [{"sourceFileName": r"VO_AQ\VO_paimon\vo_from_200002.wem"}],
-                    },
-                    "b2": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 500002,
-                        "sourceNames": [
-                            {"sourceFileName": r"VO_AQ\VO_paimon\vo_500002_second.wem"}
-                        ],
-                    },
-                }
-            ),
-        }
+@pytest.mark.parametrize(("st", "ver", "iid", "exp"), _SC_CASES)
+def test_camel_and_obfuscated_beta_voice_schema_resolution(
+    st: str, ver: str, iid: str, exp: dict[str, str]
+) -> None:
+    hs = [
+        (r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem", 2, "Switch_hero"),
+        (r"VO_AQ\VO_heroine\vo_ZDAQ7028_3_heroine_02.wem", 1, "Switch_heroine"),
+    ]
+    ic = st == "c"
+    rf = r"VO_AQ\VO_paimon\vo_rem_01.wem" if ic else r"VO_AQ\VO_paimon\vo_ZDAQ7034_1_paimon_01.wem"
+    g1, g2 = ("g1", "g2") if ic else ("", "")
+    r2 = (rf, None, "" if ic else None)
+    doc = {"g1": _vi(st, "D", 50001, hs, g1), "g2": _vi(st, "R", 9001, r2, g2)}
+    if ic:
+        doc["g3"] = _vi("c", "D", None, None, "g3")
+    sn = fx.snap({**fx.build_snapshot_files("7.2"), f"{_VI}/{iid}.json": fx.j(doc)}, ver)
+    m, rep = sr.resolve_snapshot_schema(sn, config=_CFG)
+    assert m.get_fields(_VG) == exp and sv.validate_snapshot_schema(sn, m, config=_CFG).ok
+    assert all(d.tier == "tier1" for d in rep.diagnostics if d.source == _VG)
 
-        no_lut_voices = extract_voice_index(fx.MemoryReader(base_items))
-        assert no_lut_voices[(VOICE_NS_DIALOG, 500001)] == (
-            VoiceRef("VO_AQ/VO_paimon/vo_from_100001", VOICE_GENDER_ANY),
-        )
-        assert no_lut_voices[(VOICE_NS_DIALOG, 500002)] == (
-            VoiceRef("VO_AQ/VO_paimon/vo_500002_first", VOICE_GENDER_ANY),
-        )
 
-        camel_lut_files = {
-            **base_items,
-            VOICE_LUT_PATH: _j(
-                {
-                    "15095": {
-                        "fileID": 200002,
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 500001,
-                    }
-                }
-            ),
-        }
-        camel_reader = fx.MemoryReader(camel_lut_files)
-        assert extract_voice_lut(camel_reader, frozenset({"100001", "200002"})) == {
-            (VOICE_NS_DIALOG, 500001): "200002"
-        }
-        camel_lut_voices = extract_voice_index(camel_reader)
-        assert camel_lut_voices[(VOICE_NS_DIALOG, 500001)] == (
-            VoiceRef("VO_AQ/VO_paimon/vo_from_200002", VOICE_GENDER_ANY),
-        )
-        assert camel_lut_voices[(VOICE_NS_DIALOG, 500002)] == (
-            VoiceRef("VO_AQ/VO_paimon/vo_500002_first", VOICE_GENDER_ANY),
-        )
+def test_optional_voice_source_and_optional_subfields_graceful_noop() -> None:
+    base = fx.build_snapshot_files("7.2", include_dialogue=True)
+    sn0 = fx.snap(base, "7.2.54")
+    m0, _ = sr.resolve_snapshot_schema(sn0, config=_CFG)
+    assert _VG not in m0.sources and sv.validate_snapshot_schema(sn0, m0, config=_CFG).ok
+    assert vo.extract_voice_index(sn0.open_dialogue_reader(), m0) == {}
+    doc = {"g1": _vi("b", "D", 50001, r"VO_AQ\VO_paimon\vo_test_01.wem")}
+    sn1 = fx.snap({**base, f"{_VI}/3001.json": fx.j(doc)}, "7.3.50")
+    m1, _ = sr.resolve_snapshot_schema(sn1, config=_CFG)
+    assert set(m1.get_fields(_VG)) == set(_VFS.split()[:4])
+    assert sv.validate_snapshot_schema(sn1, m1, config=_CFG).ok
 
-        obf_files = {
-            "BinOutput/Voice/Items/300001.json": _j(
-                {
-                    "x1": {
-                        "JOBCDHOENHE": "DungeonReminder",
-                        "PLMEIPELKPI": 900001,
-                        "GFFHOAHOJFH": [
-                            {"GMMMFLBFKHE": 1, "NEJFDOJBODD": r"VO_AQ\VO_paimon\vo_old.wem"}
-                        ],
-                    }
-                }
-            ),
-            "BinOutput/Voice/Items/400002.json": _j(
-                {
-                    "x2": {
-                        "JOBCDHOENHE": "DungeonReminder",
-                        "PLMEIPELKPI": 900001,
-                        "GFFHOAHOJFH": [
-                            {"GMMMFLBFKHE": 1, "NEJFDOJBODD": r"VO_AQ\VO_paimon\vo_lut_win.wem"}
-                        ],
-                    }
-                }
-            ),
-            VOICE_LUT_PATH: _j(
-                {
-                    "999999": {
-                        "JOBCDHOENHE": "DungeonReminder",
-                        "LPIPJKAGBKI": 400002,
-                        "PLMEIPELKPI": 900001,
-                    }
-                }
-            ),
-        }
-        obf_voices = extract_voice_index(fx.MemoryReader(obf_files))
-        assert obf_voices[(VOICE_NS_REMINDER, 900001)] == (
-            VoiceRef("VO_AQ/VO_paimon/vo_lut_win", VOICE_GENDER_ANY),
-        )
 
-    def test_git_reader_with_dialogue_tree_paths_and_blob_cache(self, tmp_path: Path) -> None:
-        repo = tmp_path / "voice_repo"
-        files = {
-            "BinOutput/Voice/Items/555.json": _j(
-                {
-                    "g1": {
-                        "gameTrigger": "Dialog",
-                        "gameTriggerArgs": 123456,
-                        "sourceNames": [{"sourceFileName": r"VO_EQ\VO_pingmo\vo_eq_01.wem"}],
-                    }
-                }
-            ),
-            VOICE_LUT_PATH: _j(
-                {"1": {"fileID": 555, "gameTrigger": "Dialog", "gameTriggerArgs": 123456}}
-            ),
-        }
-        shas = fx.make_git_repo(repo, [("v1", files)])
-        cache = DialogueBlobCache()
-        with GitSnapshotReader(repo, shas[0], tree_paths=DIALOGUE_TREE_PATHS) as reader:
-            first = extract_voice_index(reader, blob_cache=cache)
-            second = extract_voice_index(reader, blob_cache=cache)
-        expected = {
-            (VOICE_NS_DIALOG, 123456): (VoiceRef("VO_EQ/VO_pingmo/vo_eq_01", VOICE_GENDER_ANY),)
-        }
-        assert first == expected
-        assert second == expected
-
-    def test_overlay_beta_voices_preserves_retired_rel_and_tracks_updates(self) -> None:
-        rel_voices: VoiceIndex = {
-            (VOICE_NS_DIALOG, 100): (VoiceRef("VO_EQ/VO_paimon/vo_retired_01", 0),),
-            (VOICE_NS_DIALOG, 200): (VoiceRef("VO_AQ/VO_paimon/vo_shared_01", 0),),
-            (VOICE_NS_DIALOG, 300): (VoiceRef("VO_WQ/VO_flins/vo_20", 0),),
-            (VOICE_NS_REMINDER, 400): (VoiceRef("VO_AQ/VO_paimon/vo_old_rem", 0),),
-        }
-        beta_voices: VoiceIndex = {
-            (VOICE_NS_DIALOG, 200): (VoiceRef("VO_AQ/VO_paimon/vo_shared_01", 0),),
-            (VOICE_NS_DIALOG, 300): (
-                VoiceRef("VO_WQ/VO_flins/vo_20", 0),
-                VoiceRef("VO_WQ/VO_flins/vo_42", 0),
-            ),
-            (VOICE_NS_REMINDER, 400): (VoiceRef("VO_AQ/VO_paimon/vo_new_rem", 0),),
-            (VOICE_NS_DIALOG, 500): (
-                VoiceRef("VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01", 0),
-            ),
-        }
-
-        rel_only_rows = overlay_beta_voices(rel_voices)
-        assert all(row.in_rel and not row.in_beta for row in rel_only_rows)
-        assert len(rel_only_rows) == 4
-
-        empty_beta_rows = overlay_beta_voices(rel_voices, {})
-        assert all(row.in_rel and row.in_beta for row in empty_beta_rows)
-        assert len(empty_beta_rows) == 4
-
-        merged_idx = merge_voice_indexes(rel_voices, beta_voices)
-        assert set(merged_idx) == {
-            (VOICE_NS_DIALOG, 100),
-            (VOICE_NS_DIALOG, 200),
-            (VOICE_NS_DIALOG, 300),
-            (VOICE_NS_DIALOG, 500),
-            (VOICE_NS_REMINDER, 400),
-        }
-        assert merged_idx[(VOICE_NS_REMINDER, 400)] == (VoiceRef("VO_AQ/VO_paimon/vo_new_rem", 0),)
-
-        rows = overlay_beta_voices(rel_voices, beta_voices)
-        assert rows == [
-            VoiceRefRow(
-                source_ns=VOICE_NS_DIALOG,
-                dialog_node_id=100,
-                take_idx=0,
-                source_file="VO_EQ/VO_paimon/vo_retired_01",
-                gender=0,
-                in_rel=True,
-                in_beta=True,
-            ),
-            VoiceRefRow(
-                source_ns=VOICE_NS_DIALOG,
-                dialog_node_id=200,
-                take_idx=0,
-                source_file="VO_AQ/VO_paimon/vo_shared_01",
-                gender=0,
-                in_rel=True,
-                in_beta=True,
-            ),
-            VoiceRefRow(
-                source_ns=VOICE_NS_DIALOG,
-                dialog_node_id=300,
-                take_idx=0,
-                source_file="VO_WQ/VO_flins/vo_20",
-                gender=0,
-                in_rel=True,
-                in_beta=True,
-            ),
-            VoiceRefRow(
-                source_ns=VOICE_NS_DIALOG,
-                dialog_node_id=300,
-                take_idx=1,
-                source_file="VO_WQ/VO_flins/vo_42",
-                gender=0,
-                in_rel=False,
-                in_beta=True,
-            ),
-            VoiceRefRow(
-                source_ns=VOICE_NS_DIALOG,
-                dialog_node_id=500,
-                take_idx=0,
-                source_file="VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01",
-                gender=0,
-                in_rel=False,
-                in_beta=True,
-            ),
-            VoiceRefRow(
-                source_ns=VOICE_NS_REMINDER,
-                dialog_node_id=400,
-                take_idx=0,
-                source_file="VO_AQ/VO_paimon/vo_new_rem",
-                gender=0,
-                in_rel=False,
-                in_beta=True,
-            ),
-            VoiceRefRow(
-                source_ns=VOICE_NS_REMINDER,
-                dialog_node_id=400,
-                take_idx=1,
-                source_file="VO_AQ/VO_paimon/vo_old_rem",
-                gender=0,
-                in_rel=True,
-                in_beta=False,
-            ),
-        ]
-
-    @pytest.mark.parametrize(
-        ("source_file", "expected"),
-        [
-            (
-                "VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01",
-                ("VO_NPC", "nervousthin"),
-            ),
-            (
-                "VO_EQ/VO_NPC/vo_SCHJEQ002_2_kichiboushi_04c_1",
-                ("VO_NPC", "kichiboushi"),
-            ),
-            (
-                "VO_inGame/VO_NPC/NPC_XM/vo_npc_xm_f_fargana_01",
-                ("VO_NPC", "fargana"),
-            ),
-            (
-                "VO_AQ/VO_hero/vo_ZDAQ7028_3_hero_02",
-                ("VO_hero", "hero"),
-            ),
-            (
-                "VO_AQ/VO_heroine/vo_ZDAQ7028_3_heroine_02",
-                ("VO_heroine", "heroine"),
-            ),
-            (
-                "VO_EQ/VO_pingmo/vo_EQ_01_pingmo_01",
-                ("VO_pingmo", "pingmo"),
-            ),
-            (
-                "VO_HS/VO_pingmo/vo_pingmo_mimitomo_friendship1_01",
-                ("VO_pingmo", "pingmo"),
-            ),
-            (
-                "VO_tips/vo_tips_hexenzirkel/VO_nicole/vo_tips_hexenzirkel_NK_001_1_nicole_20",
-                ("VO_nicole", "nicole"),
-            ),
-            (
-                "VO_Tower/vo_mualani_saferoom_others_03",
-                ("VO_Tower", "mualani"),
-            ),
-            (
-                "VO_spice/vo_noelle_spice_event_pref_01",
-                ("VO_spice", "noelle"),
-            ),
-            (
-                "VO_AQ/GNR01_REMIXED_M",
-                ("VO_AQ", "GNR01_REMIXED_M"),
-            ),
-            (
-                "VO_LQ/VO_CS/vo_RZLQ004_CS_hero_modal_04",
-                ("VO_CS", "hero"),
-            ),
-            (
-                "VO_AQ/VO_paimon/vo_test_01",
-                ("VO_paimon", "paimon"),
-            ),
-            (
-                "vo_lone_speaker_02a",
-                ("", "speaker"),
-            ),
-            (
-                "",
-                ("", ""),
-            ),
-        ],
+def test_multi_schema_fallback_hygiene_and_namespace_isolation() -> None:
+    h1 = (r"VO_AQ\VO_hero\vo_ZDAQ7028_3_hero_02.wem", 2, "Switch_hero")
+    h2 = (r"VO_AQ\VO_heroine\vo_ZDAQ7028_3_heroine_02.wem", 1, "Switch_heroine")
+    e1 = (r"VO_EQ\VO_hero\vo_EQHDJ503_11_hero_01.wem", 2, "Switch_hero")
+    e2 = (r"VO_EQ\VO_heroine\vo_EQHDJ503_11_heroine_01.wem", 1, "Switch_heroine")
+    d1 = {
+        "h": _vi("c", "D", 70280434, [h1, h1, h2]),
+        "r": _vi("c", "R", 70280434, r"VO_AQ\VO_paimon\vo_rem_70280434_01.WEM"),
+        "c": _vi("c", "Card", 888801, r"VO_Card\VO_test\vo_card_01.wem"),
+        "f": _vi("c", "Fetter", 888802, r"VO_Fetter\VO_test\vo_fetter_01.wem"),
+        "e1": _vi("c", "D", 888803, []),
+        "e2": _vi("c", "D", 888804, None),
+        "nw": _vi("c", "D", 888805, "not_a_voice_file.txt"),
+        "ew": _vi("c", "D", 888806, ".wem"),
+    }
+    p_l = (r"VO_WQ\VO_NPC\vo_RCJWQ002_17_takeuchi_03.wem", 0, "")
+    d2 = {"p": _vi("l", "D", 722791803, p_l), "g": _vi("l", "D", 722791804, [e1, e2])}
+    d3 = {"p": _vi("p", "D", 690571101, r"VO_friendship\VO_itto\vo_itto_spice_pref_01.wem")}
+    a_f = r"VO_Anecdote\VO_NPC\vo_anecdote_110501_nervousthin_01.wem"
+    d4 = {"b": _vi("b", "D", 698540230, a_f)}
+    fs = {f"{_VI}/100{i}.json": fx.j(d) for i, d in enumerate((d1, d2, d3, d4), 1)}
+    rdr, vr = fx.MemoryReader(fs), vo.VoiceRef
+    aq1, aq2 = (
+        vr("VO_AQ/VO_hero/vo_ZDAQ7028_3_hero_02", 2),
+        vr("VO_AQ/VO_heroine/vo_ZDAQ7028_3_heroine_02", 1),
     )
-    def test_parse_voice_cue_token(self, source_file: str, expected: tuple[str, str]) -> None:
-        assert parse_voice_cue_token(source_file) == expected
+    eq1, eq2 = (
+        vr("VO_EQ/VO_hero/vo_EQHDJ503_11_hero_01", 2),
+        vr("VO_EQ/VO_heroine/vo_EQHDJ503_11_heroine_01", 1),
+    )
+    exp: vo.VoiceIndex = {
+        (0, 70280434): (aq1, aq2),
+        (1, 70280434): (vr("VO_AQ/VO_paimon/vo_rem_70280434_01", 0),),
+        (0, 722791803): (vr("VO_WQ/VO_NPC/vo_RCJWQ002_17_takeuchi_03", 0),),
+        (0, 722791804): (eq1, eq2),
+        (0, 690571101): (vr("VO_friendship/VO_itto/vo_itto_spice_pref_01", 0),),
+        (0, 698540230): (vr("VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01", 0),),
+    }
+    cm = sm.FieldMapping(version="7.3", sources={_VG: sm.SourceFieldMapping(fields=_EXP_C)})
+    assert vo.extract_voice_index(rdr, cm) == vo.extract_voice_index(rdr) == exp
+
+
+def test_cross_file_tiebreak_lut_and_git_blob_cache(tmp_path: Path) -> None:
+    pm, vr = r"VO_AQ\VO_paimon", vo.VoiceRef
+    a1, a2 = (
+        _vi("c", "D", 500001, rf"{pm}\vo_from_100001.wem"),
+        _vi("c", "D", 500002, rf"{pm}\vo_500002_first.wem"),
+    )
+    b1, b2 = (
+        _vi("c", "D", 500001, rf"{pm}\vo_from_200002.wem"),
+        _vi("c", "D", 500002, rf"{pm}\vo_500002_second.wem"),
+    )
+    base = {
+        f"{_VI}/100001.json": fx.j({"a1": a1, "a2": a2}),
+        f"{_VI}/200002.json": fx.j({"b1": b1, "b2": b2}),
+    }
+    v0 = vo.extract_voice_index(fx.MemoryReader(base))
+    assert v0[(0, 500001)] == (vr("VO_AQ/VO_paimon/vo_from_100001", 0),)
+    assert v0[(0, 500002)] == (vr("VO_AQ/VO_paimon/vo_500002_first", 0),)
+    lut = {"15095": {"fileID": 200002, "gameTrigger": "Dialog", "gameTriggerArgs": 500001}}
+    lr = fx.MemoryReader({**base, vo.VOICE_LUT_PATH: fx.j(lut)})
+    assert vo.extract_voice_lut(lr, frozenset({"100001", "200002"})) == {(0, 500001): "200002"}
+    v1 = vo.extract_voice_index(lr)
+    assert v1[(0, 500001)] == (vr("VO_AQ/VO_paimon/vo_from_200002", 0),)
+    assert v1[(0, 500002)] == (vr("VO_AQ/VO_paimon/vo_500002_first", 0),)
+    ol = {
+        "999999": {"JOBCDHOENHE": "DungeonReminder", "LPIPJKAGBKI": 400002, "PLMEIPELKPI": 900001}
+    }
+    obf = {
+        f"{_VI}/300001.json": fx.j({"x1": _vi("b", "R", 900001, rf"{pm}\vo_old.wem")}),
+        f"{_VI}/400002.json": fx.j({"x2": _vi("b", "R", 900001, rf"{pm}\vo_lut_win.wem")}),
+        vo.VOICE_LUT_PATH: fx.j(ol),
+    }
+    w_ref = (vr("VO_AQ/VO_paimon/vo_lut_win", 0),)
+    assert vo.extract_voice_index(fx.MemoryReader(obf))[(1, 900001)] == w_ref
+    gl = {"1": {"fileID": 555, "gameTrigger": "Dialog", "gameTriggerArgs": 123456}}
+    gf = {
+        f"{_VI}/555.json": fx.j({"g1": _vi("c", "D", 123456, r"VO_EQ\VO_pingmo\vo_eq_01.wem")}),
+        vo.VOICE_LUT_PATH: fx.j(gl),
+    }
+    shas, cache = fx.make_git_repo(tmp_path / "r", [("v1", gf)]), DialogueBlobCache()
+    with GitSnapshotReader(tmp_path / "r", shas[0], tree_paths=DIALOGUE_TREE_PATHS) as rdr:
+        exp_g = {(0, 123456): (vr("VO_EQ/VO_pingmo/vo_eq_01", 0),)}
+        assert vo.extract_voice_index(rdr, blob_cache=cache) == exp_g
+        assert vo.extract_voice_index(rdr, blob_cache=cache) == exp_g
+
+
+def test_sqlite_voice_ref_overlay_preserves_retired_rel_and_tracks_updates(tmp_path: Path) -> None:
+    ve = dlg.voice_entry
+    rel_e = [
+        ve(100, "VO_EQ/VO_paimon/vo_retired_01"),
+        ve(200, "VO_AQ/VO_paimon/vo_shared_01"),
+        ve(300, "VO_WQ/VO_flins/vo_20"),
+        ve(400, "VO_AQ/VO_paimon/vo_old_rem", ns=1),
+    ]
+    beta_e = [
+        ve(200, "VO_AQ/VO_paimon/vo_shared_01"),
+        ve(300, "VO_WQ/VO_flins/vo_20", "VO_WQ/VO_flins/vo_42"),
+        ve(400, "VO_AQ/VO_paimon/vo_new_rem", ns=1),
+        ve(500, "VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01"),
+    ]
+    rel_d = dlg.dlg_result("7.2", voice_entries=rel_e)
+
+    def _q(name: str, payload: _DlgIn) -> list[tuple[object, ...]]:
+        conn = sql_fx.open_sqlite_db(tmp_path / f"{name}.sqlite")
+        try:
+            write_dialogue_tables(conn, payload)
+            return [tuple(r) for r in conn.execute(_V_SQL).fetchall()]
+        finally:
+            conn.close()
+
+    r0, r1 = _q("rel", rel_d), _q("empty_b", {"REL": rel_d, "BETA": dlg.dlg_result("7.2.50")})
+    assert len(r0) == 4 and all(r[5:] == (1, 0) for r in r0)
+    assert len(r1) == 4 and all(r[5:] == (1, 1) for r in r1)
+    bd = dlg.dlg_result("7.2.50", voice_entries=beta_e)
+    assert _q("merged", {"REL": rel_d, "BETA": bd}) == [
+        (0, 100, 0, "VO_EQ/VO_paimon/vo_retired_01", 0, 1, 1),
+        (0, 200, 0, "VO_AQ/VO_paimon/vo_shared_01", 0, 1, 1),
+        (0, 300, 0, "VO_WQ/VO_flins/vo_20", 0, 1, 1),
+        (0, 300, 1, "VO_WQ/VO_flins/vo_42", 0, 0, 1),
+        (0, 500, 0, "VO_Anecdote/VO_NPC/vo_anecdote_110501_nervousthin_01", 0, 0, 1),
+        (1, 400, 0, "VO_AQ/VO_paimon/vo_new_rem", 0, 0, 1),
+        (1, 400, 1, "VO_AQ/VO_paimon/vo_old_rem", 0, 1, 0),
+    ]
+
+
+@pytest.mark.parametrize(("source_file", "expected"), _CUE_CASES)
+def test_parse_voice_cue_token(source_file: str, expected: tuple[str, str]) -> None:
+    assert vo.parse_voice_cue_token(source_file) == expected

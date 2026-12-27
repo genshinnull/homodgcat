@@ -1,2195 +1,828 @@
 from __future__ import annotations
 
-import codecs
 import logging
 import sqlite3
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from collections.abc import Collection, Mapping, Sequence
+from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
-from typing import NoReturn
 
 import msgspec
 import pytest
 import tantivy
 
-from homodgcat import query as query_mod
-from homodgcat.bundle import models as bundle_models
-from homodgcat.bundle.manifest import read_sqlite_stats
-from homodgcat.config.loader import load_substitutions
-from homodgcat.core import diff as diff_mod
-from homodgcat.core import excel_localize as excel_loc
-from homodgcat.core import logging as log_mod
-from homodgcat.core.types import Channel, Locale, TextSource
-from homodgcat.core.version import Version, encode_version, parse_version
-from homodgcat.dialogue import models as dialogue_models
-from homodgcat.pipeline import builder as builder_mod
-from homodgcat.pipeline import checks as checks_mod
-from homodgcat.pipeline import sqlite_writer as sqlite_writer_mod
-from homodgcat.schemas.models import DOCUMENT_TABLE, LOCALIZATION_TABLE, WEAPON_TABLE
-from homodgcat.sources.git_reader import GitSnapshotReader, batch_tree_object_sizes
-from homodgcat.sources.timeline import load_timeline
-from homodgcat.text import excel as tx_excel
-from homodgcat.text import extractors as tx_ext
-from homodgcat.text import metadata as tx_meta
-from homodgcat.text.aggregator import (
-    ChunkMerger,
-    SourceDeltaCache,
-    TextAggregator,
-    finalize_from_chunk,
-)
-from homodgcat.text.changelog import build_changelogs
-from homodgcat.text.models import TextBootData, TextPipelineResult
-from homodgcat.text.pipeline import run_text_pipeline
+from homodgcat import query as q
+from homodgcat.bundle import manifest, models
+from homodgcat.config import loader as cfg_loader
+from homodgcat.config.models import SubstitutionTable as SubsTable
+from homodgcat.core import diff, excel_localize, types, version
+from homodgcat.core import logging as clg
+from homodgcat.pipeline import builder, checks, sqlite_writer
+from homodgcat.schemas import models as sm
+from homodgcat.sources import base, git_reader, timeline
+from homodgcat.text import aggregator, changelog, excel, extractors, metadata, pipeline
+from homodgcat.text import models as tx_m
 
+from . import _dlg_fixtures as dlg
 from . import _fixtures as fx
 
-_M = 1_000_000
-type _StrMap = Mapping[str, str]
-type _BundlePair = tuple[Path, bundle_models.Manifest]
-type _Cap = pytest.LogCaptureFixture
-type _MonkeyPatch = pytest.MonkeyPatch
-type _Workspace = fx.SyntheticWorkspace
-type _NormFn = Callable[[_StrMap], tuple[list[tuple[str, str]], dict[str, str]]]
-_DIFF_KINDS = (diff_mod.DiffReplaceBlock, diff_mod.DiffDeleteBlock, diff_mod.DiffInsertBlock)
-_DLG_SKIP = {"version", "previous_version"}
-_DLG_EMPTY: dict[str, object] = {
-    f.name: []
-    for f in msgspec.structs.fields(dialogue_models.DialogueBuildResult)
-    if f.name not in _DLG_SKIP
-}
+_M, _ER, _ENC, _DEC = 1_000_000, fx.assert_raises, msgspec.msgpack.encode, msgspec.json.decode
+_DK = (diff.DiffReplaceBlock, diff.DiffDeleteBlock, diff.DiffInsertBlock)
+type _TM = dict[fx.Loc, dict[str, str]]
+type _PE = list[tuple[str, str]]
+type _TR = tx_m.TextPipelineResult
+type _TA = aggregator.TextAggregator
+type _AD = aggregator.AggregatedTextData
+type _R = base.SnapshotReader
 
 
-def _rows[T: msgspec.Struct](
-    cls: type[T], rows: Sequence[tuple[object, ...]], **fix: object
-) -> list[T]:
-    names = [f.name for f in msgspec.structs.fields(cls) if f.name not in fix]
-    return [msgspec.convert(fix | dict(zip(names[: len(r)], r, strict=True)), cls) for r in rows]
-
-
-def _r(k: str, *vs: int) -> list[dict[str, int]]:
-    return [{k: v} for v in vs]
-
-
-def _s(k: str, a: int, step: int, n: int) -> list[dict[str, int]]:
-    return [{k: a + i * step} for i in range(n)]
-
-
-def _bad32(k: str, v0: int) -> list[dict[str, int]]:
-    return _r(k, v0, 500 * _M + 2, 1500 * _M + 3, 2500 * _M + 4, 3500 * _M + 5)
-
-
-def _fail(exc: BaseException) -> Callable[..., NoReturn]:
-    def _boom(*_a: object, **_kw: object) -> NoReturn:
-        raise exc
-
-    return _boom
-
-
-def _has_log(cap: _Cap, lvl: int, pfx: str, *parts: str) -> bool:
-    recs = [r.message for r in cap.records if r.levelno == lvl and r.message.startswith(pfx)]
-    return any(all(p in m for p in parts) for m in recs)
-
-
-def _has_diff(blocks: Sequence[object]) -> bool:
-    return any(isinstance(b, _DIFF_KINDS) for b in blocks)
-
-
-def _search(s: query_mod.BundleSearcher, **kw: object) -> query_mod.SearchResponse:
-    return s.text.search(
-        msgspec.convert({"locale": "CHS", "limit": 50, **kw}, query_mod.SearchRequest)
-    )
-
-
-def _identity_norm(changed: _StrMap) -> tuple[list[tuple[str, str]], dict[str, str]]:
-    return [(k, changed[k]) for k in sorted(changed) if changed[k]], {}
-
-
-def _delta(
-    agg: TextAggregator,
-    i: int,
-    ver: Version,
-    tm: _StrMap,
-    prev: SourceDeltaCache | None,
-    fn: _NormFn = _identity_norm,
-    rd: _StrMap | None = None,
-    sub: _StrMap | None = None,
-) -> SourceDeltaCache:
-    return agg.add_locale_snapshot_with_raw_textmap(
-        version=ver,
-        seq_idx=i,
-        bit_idx=i,
-        locale="CHS",
-        raw_textmap=tm,
-        prev_textmap_cache=prev,
-        normalize_textmap=fn,
-        raw_readable=rd,
-        raw_subtitle=sub,
-    )
-
-
-def _mini_text(entries: Sequence[tuple[int, str, str]], ver: str = "7.2") -> TextPipelineResult:
-    c = encode_version(ver)
-    fl: dict[str, object] = {"locale": "CHS", "text_source": "TextMap", "in_latest_rel": True}
-    fl |= {"in_latest_beta": False, "has_rel": True}
-    vs = _rows(bundle_models.VersionRow, [(c, ver, "REL", 0, True, False, False)])
-    dts = _rows(bundle_models.DistinctTextRow, [(d, t, "", c) for d, _, t in entries], **fl)
-    trs = _rows(bundle_models.TextRecordRow, [(d, k, c, ver, ver) for d, k, _ in entries], **fl)
-    return fx.make_text_pipeline_result(
-        versions=vs, distinct_texts=dts, text_records=trs, latest_rel_code=c
-    )
-
-
-def _build_mini(res: TextPipelineResult, out: Path) -> None:
-    builder_mod.build_bundle_from_pipeline_result(res, out, heap_size=15_000_000, num_threads=1)
-
-
-def test_compiled_bundles_timeline_and_effective_latest(
-    compiled_bundle_rel_beta: _BundlePair, compiled_bundle_rel_only: _BundlePair
+def test_text_pipeline_end_to_end(
+    synthetic_workspace: fx.SyntheticWorkspace,
+    compiled_bundle_rel_beta: tuple[Path, models.Manifest],
+    compiled_bundle_rel_only: tuple[Path, models.Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    rb_dir, rb_m = compiled_bundle_rel_beta
-    ro_dir, ro_m = compiled_bundle_rel_only
-    rb_vers, _ = read_sqlite_stats(rb_dir / "data.sqlite")
-    ro_vers, _ = read_sqlite_stats(ro_dir / "data.sqlite")
-    assert [v.label for v in rb_vers] == ["0.9", "7.1", "7.2", "7.2.50", "7.2.51"]
-    assert (rb_m.latest_rel, rb_m.previous_rel) == ("7.2", "7.1")
-    assert (rb_m.latest_beta, rb_m.previous_beta_base) == ("7.2.51", "7.2.50")
-    re, be = rb_m.effective_latest.rel, rb_m.effective_latest.beta
-    assert (re.textmap, re.readable, re.subtitle) == ("7.2", "7.2", "7.2")
-    assert be is not None and (be.textmap, be.readable, be.subtitle) == (
-        "7.2.51",
-        "7.2.50",
-        "7.2.51",
-    )
-    assert [v.label for v in ro_vers] == ["0.9", "7.1", "7.2"]
-    assert (ro_m.latest_rel, ro_m.previous_rel, ro_m.latest_beta) == ("7.2", "7.1", None)
-    assert ro_m.previous_beta_base is None and ro_m.effective_latest.beta is None
-    with query_mod.BundleSearcher(rb_dir, manifest_sha256=None) as s:
-        assert s.manifest.latest_rel == "7.2"
-        fq = query_mod.FuzzyQuery(text="测试服风之书内容")
-        rd = _search(s, query=fq, channel="BETA", text_sources=["Readable"])
-        hit = rd.hits[0]
-        assert rd.total == 1 and hit.text == "测试服风之书内容"
-        assert (hit.keys[0].text_key, hit.keys[0].version_spans) == ("BetaBook", "7.2.50")
-    with query_mod.BundleSearcher(ro_dir, manifest_sha256=None) as ro_s:
+    def _ex(n: str, p: int = 0) -> str:
+        return f"ExcelBinOutput/{n}ExcelConfigData.json" if p else f"{n}ExcelConfigData"
+
+    def _d(s: str, sep: str = "|") -> dict[str, str]:
+        return dict(p.partition("=")[::2] for p in s.split(sep)) if s else {}
+
+    def _has(obj: object, **kw: object) -> None:
+        assert all(getattr(obj, k) == v for k, v in kw.items()), (obj, kw)
+
+    def _srch(s: q.BundleSearcher, **kw: object) -> q.SearchResponse:
+        return s.text.search(msgspec.convert({"locale": "CHS", "limit": 50, **kw}, q.SearchRequest))
+
+    def _hlog(lvl: int, pfx: str, *ps: str) -> bool:
+        recs = [r.message for r in cl.records if r.levelno == lvl and r.message.startswith(pfx)]
+        return any(all(p in m for p in ps) for m in recs)
+
+    def _rb(o: Path, s: Path | None = None, pk: Path | None = None) -> list[tuple[int, int]]:
+        st: list[tuple[int, int]] = []
+        p_bb(out_dir=o, schemas_out_dir=s, pack_path=pk, on_stage=lambda a, b, _: st.append((a, b)))
+        return st
+
+    def _feed(sp: str, c: Collection[int] = (), md: str = "", sl: tuple[int, int] = (0, 9)) -> _TA:
+        def _nf(ch: Mapping[str, str]) -> tuple[_PE, dict[str, str]]:
+            its = [(k, ch[k]) for k in sorted(ch) if ch[k]]
+            if md == "log":
+                calls.append([k for k, _ in its])
+            return its, {k: '[{"text":"注"}]' for k, v in its if md == "ruby" and v == "带注音"}
+
+        ag, pr = ta(capture_version_codes=c, locales=("CHS",)), None
+        for i, raw in list(enumerate(sp.split("||")))[sl[0] : sl[1]]:
+            vs, tms, rds, sbs = raw.split(";")
+            rd, sb = None if rds == "-" else _d(rds), None if sbs == "-" else _d(sbs)
+            add_ = ag.add_locale_snapshot_with_raw_textmap
+            pr = add_(pv(vs), i, i, "CHS", _d(tms), _nf, rd, sb, None if md == "raw" else pr)
+        return ag
+
+    def _ra(sp: str, c: Collection[int] = (), md: str = "", off: int = 0) -> _AD:
+        return _feed(sp, c, md).finalize(doc_id_offset=off)
+
+    def _bcl(ag: _AD, *cs: int | None) -> list[models.ChangelogEntryRow]:
+        r, p, b, q_ = (*cs, None, None)[:4]
+        fn = partial(bcl, captured_snapshots=ag.captured_snapshots, latest_rel_code=r)
+        return fn(previous_rel_code=p, latest_beta_code=b, previous_beta_base_code=q_)
+
+    def _dseq(readers: Sequence[_R], loc: fx.Loc, pfx: str) -> None:
+        st, rec = ext.TextMapDeltaState(), dict[str, str]()
+        for i, rdr in enumerate(readers):
+            exp = etm(rdr, loc, version_label=(lbl := f"{pfx}.{i}"))
+            is_d, rem, chg = ext.extract_textmap_delta(rdr, loc, version_label=lbl, state=st)
+            rec = ({k: v for k, v in rec.items() if k not in rem} if is_d else {}) | dict(chg)
+            assert rec == exp, f"mismatch at {loc} {lbl}"
+
+    def _tj(src: str | _PE, crlf: bool = False) -> str:
+        es = [s.partition(":")[::2] for s in src.split()] if isinstance(src, str) else src
+        nl, ind = ("\r\n", "    ") if crlf else ("\n", "  ")
+        return f"{{{nl}" + f",{nl}".join(f'{ind}"{x}": "{v}"' for x, v in es) + f"{nl}}}{nl}"
+
+    def _mk(n: int, p: str, s: str, ms: str, mi: Sequence[int], di: int, a: str) -> tuple[_PE, _PE]:
+        b = [(f"{100000 + i}", f"{p}{i}{s}") for i in range(n)]
+        m = [(x, f"{p}{ms}{x}{s}" if i in mi else v) for i, (x, v) in enumerate(b) if i != di]
+        return b, sorted([*m, ("999999", f"{p}{a}")])
+
+    def _s(k: str, a: int, step: int, n: int) -> list[dict[str, int]]:
+        return [{k: a + i * step} for i in range(n)]
+
+    def _nv(s: str) -> int:
+        return int(s.partition("m")[0]) * _M + int(s.partition("m")[2] or 0) if "m" in s else int(s)
+
+    def _xmr(tbls: Mapping[str, object]) -> fx.MemoryReader:
+        return fx.MemoryReader({_ex(k, 1): v for k, v in tbls.items()})
+
+    def _xld(o: _R, n: _R, ot: _TM, nt: _TM, sub: Sequence[str] = ()) -> list[models.ExcelDiffRow]:
+        sn = excel.extract_excel_snapshot_data(n, nt["CHS"].keys() | nt["EN"].keys())
+        p = partial(excel.build_excel_channel_diffs, channel="REL", old_reader=o, old_textmaps=ot)
+        return p(new_textmaps=nt, new_snapshot_data=sn, filenames_subset=sub or None)
+
+    def _zt(obf: str, h0: int) -> list[dict[str, int]]:
+        rs = [{"num": i, "levelDescTextMapHash": 1000 + i, obf: 2000 + i} for i in range(1, 5)]
+        return [{"levelDescTextMapHash": 1000, obf: h0}, *rs]
+
+    def _sp(src: Path, reg: Path, vs: Sequence[str], sb: SubsTable, w: int = 2) -> tuple[_TR, _TR]:
+        with timeline.load_timeline(src, registry_path=reg) as tl:
+            p = partial(rtp, tl, substitutions=sb, schemas={v: cfm(v) for v in vs})
+            return p(max_workers=1), p(max_workers=w)
+
+    def _srd(spec: str) -> dict[str, str]:
+        rows = [x.split(":") for x in spec.split("|")]
+        c = {f"CHS/{cl_} [{k}_CHS].txt": f"<!-- LANG:CHS -->\n{ct}" for k, cl_, _, ct, _ in rows}
+        return c | {f"EN/{e} [{k}_EN].txt": f"<!-- LANG:EN -->\n{et}" for k, _, e, _, et in rows}
+
+    def _bcl_m(res: _TR, src: fx.Src) -> dict[tuple[fx.Loc, str], str]:
+        es = [e for e in res.changelog_entries if e.channel == "BETA" and e.text_source == src]
+        return {(e.locale, e.text_key): e.change_kind for e in es}
+
+    def _ms(ce: str, ee: str, xs: str, beta: bool = False) -> dict[str, str]:
+        bf, nk = dict(bb if beta else f72), f"id {nh}"
+        for p_, raw, tp in ((tm_p, ce, "测试批表"), (tme, ee, "Beta batch ")):
+            ex = {f"20000{k}": v for k, v in _d(raw).items()}
+            ex |= {str(200100 + i): f"{tp}{i}" for i in range(8 if beta else 0)}
+            bf[p_] = fx.j(_DEC(bf[p_], type=dict[str, str]) | ex)
+        for n, _, hs in (x.partition(":") for x in xs.split("|")):
+            rs = [(j + 1, 200000 + int(h)) for j, h in enumerate(hs.split(","))]
+            bf[_ex(n, 1)] = fx.rows(nk, rs)
+        for i in range(8 if beta else 0):
+            bf[_ex(f"BatchBeta{i}", 1)] = fx.rows(nk, [(1, 200100 + i)])
+        return bf
+
+    def _wf(i: int, v: str, beta: bool = False) -> tuple[str, dict[str, bytes]]:
+        h, k, bv = (2002, "1111", "6.2") if beta else (1100 + i, str(1100 + i), v)
+        c_ = {"1001": f"基础文案{3 if beta else i // 3}", k: f"版本{bv}文案"}
+        e_ = {"1001": f"Base text {3 if beta else i // 3}", k: f"Version {bv} text"}
+        if beta:
+            c_["2002"], e_["2002"] = f"测服新增{i}", f"Beta add {i}"
+        d = {**exl, tm_p: je(c_), tme: je(e_), _ex("Changing", 1): je([{"id": 1, th: h}])}
+        if beta or i >= 8:
+            mk, mv = ("1511", "6.2") if beta else (str(1500 + i), v)
+            d |= {med_p: je({mk: f"中词条{mv}"}), med_e: je({mk: f"Medium {mv}"})}
+        return v, d
+
+    (rb_d, rb_m), (ro_d, ro_m), t = compiled_bundle_rel_beta, compiled_bundle_rel_only, tmp_path
+    cl, dbg, wrn, ext = caplog, logging.DEBUG, logging.WARNING, extractors
+    etm, mr, ta = ext.extract_textmap, fx.MemoryReader, aggregator.TextAggregator
+    pv, ev_, sw, bd = version.parse_version, version.encode_version, sqlite_writer, builder
+    mc, el, je, cdb = msgspec.convert, excel_localize, msgspec.json.encode, diff.compute_diff_blocks
+    cfm = partial(fx.canonical_field_mapping, include_dialogue=False)
+    rtp, bcl, md_ = pipeline.run_text_pipeline, changelog.build_changelogs, metadata
+    mmt, nh, th = fx.make_multi_repo_timeline, "nameTextMapHash", "titleTextMapHash"
+    tm_p, tme, mgr = "TextMap/TextMapCHS.json", "TextMap/TextMapEN.json", fx.make_git_repo
+    med_p, med_e = "TextMap/TextMap_MediumCHS.json", "TextMap/TextMap_MediumEN.json"
+    subs, calls = fx.default_substitutions(), list[list[str]]()
+    rb_vs, rc = manifest.read_sqlite_stats(rb_d / "data.sqlite")
+    ro_vs = manifest.read_sqlite_stats(ro_d / "data.sqlite")[0]
+    vl = ["0.9", "7.1", "7.2", "7.2.50", "7.2.51"]
+    assert [v.label for v in rb_vs] == vl and [v.label for v in ro_vs] == vl[:3]
+    _has(rb_m, latest_rel="7.2", previous_rel="7.1", latest_beta="7.2.51")
+    be_, re_ = rb_m.effective_latest.beta, ro_m.effective_latest.beta
+    assert rb_m.previous_beta_base == "7.2.50" and be_ is not None and re_ is None
+    _has(rb_m.effective_latest.rel, textmap="7.2", readable="7.2", subtitle="7.2")
+    _has(be_, textmap="7.2.51", readable="7.2.50", subtitle="7.2.51")
+    _has(ro_m, latest_rel="7.2", previous_rel="7.1", latest_beta=None, previous_beta_base=None)
+    c_c, ci, ws_k = rc.changelog["REL"]["CHS"], _ex("CustomItem"), str(fx.TM_WHITESPACE)
+    a_, m_ = c_c["TextMap"]["added"], c_c["TextMap"]["modified"]
+    assert (a_.groups, a_.keys, m_.groups, c_c["Readable"]["modified"].groups) == (1, 1, 1, 1)
+    fq, eq, et, mc_, ac = q.FuzzyQuery, q.ExactQuery, q.ExactTerm, q.ModifiedChange, q.AddedChange
+    tmod, tadd, tbeta = str(fx.TM_MODIFIED), str(fx.TM_ADDED_REL), str(fx.TM_ADDED_BETA)
+    with q.BundleSearcher(rb_d, manifest_sha256=None) as s:
+        q_ = partial(_srch, s)
+
+        def _h(
+            lc: fx.Loc, sc: fx.Src, k: str, ch: types.Channel = "REL"
+        ) -> list[q.KeyHistoryEntry]:
+            return s.text.history(locale=lc, text_source=sc, text_key=k, channel=ch).entries
+
+        def _one(txt: str = "", sc: fx.Src | None = None, **kw: object) -> q.SearchHit:
+            kw |= ({"query": fq(text=txt)} if txt else {}) | ({"text_sources": [sc]} if sc else {})
+            res = q_(**kw)
+            assert res.total == 1
+            return res.hits[0]
+
+        h_rd = _one("测试服风之书内容", "Readable", channel="BETA")
+        assert h_rd.text == "测试服风之书内容"
+        assert (h_rd.keys[0].text_key, h_rd.keys[0].version_spans) == ("BetaBook", "7.2.50")
+        assert _one("风起字幕正文", "Subtitle").keys[0].text_key == "Intro"
+        s_q = eq(expr=et(text="应被SRT覆盖的旧字幕"))
+        assert not q_(query=s_q, text_sources=["Subtitle"]).total
+        en_s = "Traveler and Wanderer with he/she Press E Brother/Sister"
+        for loc, exp in (("CHS", "旅行者与流浪者和他/她按下E哥哥/妹妹"), ("EN", en_s)):
+            assert [e.text for e in _h(loc, "TextMap", str(fx.TM_RICH_NORMALIZE))] == [exp]
+        wk = _one("天空之刃曾守护高塔", "Readable").keys[0]
+        ek = _one("guarded the spire", "Readable", locale="EN").keys[0]
+        assert (wk.text_key, wk.readable_title) == ("WeaponSkyward", "天空之刃")
+        efs = {f.filename for f in s.excel.list_files().files}
+        assert ek.readable_title == "Skyward Blade" and ci in efs
+        assert not ({_ex("Reminder"), "TalkExcelConfigData_Main"} & efs)
+        mk = _one(query=eq(expr=et(text="新版蒙德诗歌")), ref_kinds=["excel"]).keys[0]
+        assert s.manifest.latest_rel == "7.2" and rc.excel_changelogs and mk.text_key == tmod
+        assert any(r.filename == ci and r.first_line > 0 and r.match_count for r in mk.excel_refs)
+        br = q_(first_seen_min="7.1", first_seen_max="7.1", limit=100)
+        assert not _h("CHS", "TextMap", ws_k) and all(h.text.strip() for h in br.hits)
+        assert ws_k not in {k.text_key for h in br.hits for k in h.keys}
+        for ch_, vs_ in (("REL", ("7.2", "7.1")), ("BETA", ("7.2.51", "7.2.50", "7.2", "7.1"))):
+            hs = _h("CHS", "TextMap", tmod, ch_)
+            assert [(e.pair_first_seen, e.version_spans) for e in hs] == [(v, v) for v in vs_]
+            assert not hs[-1].diff_from_prev
+            for i, e in enumerate(hs[:-1]):
+                assert any(isinstance(b, _DK) for b in e.diff_from_prev)
+                assert e.diff_from_prev == cdb(hs[i + 1].text, e.text, locale="CHS")
+        assert hs[0].in_latest_beta and not hs[0].in_latest_rel
+        assert _h("EN", "TextMap", str(fx.TM_STABLE_RUBY))[0].version_spans == "0.9-7.2"
+        assert _h("EN", "TextMap", str(fx.TM_STABLE_RUBY), "BETA")[0].version_spans == "0.9-7.2.51"
+        bkh = _h("EN", "Readable", "BookWind")
+        assert [e.pair_first_seen for e in bkh] == ["7.2", "7.1"] and not bkh[1].diff_from_prev
+        rbs = [b.segments for b in bkh[0].diff_from_prev if isinstance(b, diff.DiffReplaceBlock)]
+        ok_ = [{(x.op, w) for x in g for w in ("old", "new") if w in x.text} for g in rbs]
+        assert any({("delete", "old"), ("insert", "new")} <= m for m in ok_)
+        rcl, bcl_r = q_(changelog="all"), q_(locale="EN", channel="BETA", changelog="all")
+        _has(rcl, total=3, changelog="all", sort="newest")
+        assert [type(h.change) for h in rcl.hits] == [mc_, mc_, ac]
+        for hs, cl_, ex in ((rcl.hits, ac, tadd), (bcl_r.hits, ac, tbeta), (bcl_r.hits, mc_, tmod)):
+            assert [k.text_key for h in hs if isinstance(h.change, cl_) for k in h.keys] == [ex]
+        mmap = {(h.text_source, k.text_key): (h, k) for h in rcl.hits[:2] for k in h.keys}
+        assert any(r.filename == ci for r in mmap[("TextMap", tmod)][1].excel_refs)
+        b_h, b_k = mmap[("Readable", "BookWind")]
+        assert b_k.readable_title == "翠绿之影" and isinstance(b_h.change, mc_)
+        assert any(isinstance(b, _DK) for b in b_h.change.diff)
+        assert _one("", "Readable", changelog="modified").keys[0].text_key == "BookWind"
+        a, b = (q_(changelog="modified", limit=1, offset=i) for i in (0, 1))
+        assert a.total == b.total == 2 and a.hits[0].keys[0].text_key != b.hits[0].keys[0].text_key
+    dts_w, trs_w = [fx.dt(1, " \t\n\u3000\u00a0 "), fx.dt(2, "蒙德晨风")], [fx.tr(1, ws_k)]
+    wb = fx.quick_bundle(t / "ws_b", ("7.2",), dts_w, [*trs_w, fx.tr(2, "200001")])
+    with q.BundleSearcher(wb, manifest_sha256=None) as ms:
+        qm = partial(_srch, ms)
+        r1, r2 = qm(first_seen_min="7.2", first_seen_max="7.2"), qm(query=fq(text="蒙德"))
+        assert all((r_.total, [h.doc_id for h in r_.hits]) == (1, [2]) for r_ in (r1, r2))
+    with closing(sqlite3.connect(f"{(ro_d / 'data.sqlite').as_uri()}?mode=ro", uri=True)) as cn:
+        for tbl in ("distinct_texts", "text_records"):
+            assert cn.execute(f"SELECT 1 FROM {tbl} WHERE in_latest_beta!=0").fetchone() is None
+    for sub in ("chs", "en"):
+        idx = tantivy.Index.open(str(ro_d / "tantivy" / sub))
+        tq = tantivy.Query.term_query(idx.schema, "scopes", "latest_beta")
+        assert not getattr(idx.searcher().search(tq, limit=10, count=True), "count", 0)
+    with q.BundleSearcher(ro_d, manifest_sha256=None, limits=q.QueryLimits.unbounded()) as ro_s:
         assert ro_s.manifest.latest_beta is None
-        with pytest.raises(ValueError):
-            _search(ro_s, channel="BETA")
-
-
-def test_compiled_bundle_subtitles_normalization_titles_and_excel_refs(
-    compiled_bundle_rel_beta: _BundlePair,
-) -> None:
-    with query_mod.BundleSearcher(compiled_bundle_rel_beta[0], manifest_sha256=None) as s:
-        srt = _search(s, query=query_mod.FuzzyQuery(text="风起字幕正文"), text_sources=["Subtitle"])
-        assert srt.total == 1 and srt.hits[0].keys[0].text_key == "Intro"
-        eq = query_mod.ExactQuery(expr=query_mod.ExactTerm(text="应被SRT覆盖的旧字幕"))
-        assert _search(s, query=eq, text_sources=["Subtitle"]).total == 0
-        rich_k = str(fx.TM_RICH_NORMALIZE)
-        c1: tuple[Locale, str] = ("CHS", "旅行者与流浪者和他/她按下E哥哥/妹妹")
-        c2: tuple[Locale, str] = ("EN", "Traveler and Wanderer with he/she Press E Brother/Sister")
-        for loc, exp in (c1, c2):
-            h = s.text.history(locale=loc, text_source="TextMap", text_key=rich_k)
-            assert [e.text for e in h.entries] == [exp]
-        wpn = _search(
-            s, query=query_mod.FuzzyQuery(text="天空之刃曾守护高塔"), text_sources=["Readable"]
-        )
-        wk = wpn.hits[0].keys[0]
-        assert (wpn.total, wk.text_key, wk.readable_title) == (1, "WeaponSkyward", "天空之刃")
-        en_q = query_mod.FuzzyQuery(text="guarded the spire")
-        en_r = _search(s, locale="EN", query=en_q, text_sources=["Readable"])
-        assert en_r.hits[0].keys[0].readable_title == "Skyward Blade"
-        efiles = {f.filename for f in s.excel.list_files().files}
-        assert "CustomItemExcelConfigData" in efiles
-        assert not ({"ReminderExcelConfigData", "TalkExcelConfigData_Main"} & efiles)
-        mq = query_mod.ExactQuery(expr=query_mod.ExactTerm(text="新版蒙德诗歌"))
-        mod = _search(s, query=mq, ref_kinds=["excel"])
-        mk = mod.hits[0].keys[0]
-        assert mod.total == 1 and mk.text_key == str(fx.TM_MODIFIED)
-        fn = "CustomItemExcelConfigData"
-        refs = [r for r in mk.excel_refs if isinstance(r, query_mod.ExcelRef) and r.filename == fn]
-        assert any(r.first_line > 0 and r.match_count >= 1 for r in refs)
-
-
-def test_readable_title_precedence_exclusive_doc_and_equipment() -> None:
-    p, items = "ART/UI/Readable", ((1, "BookWind"), (2, "WeaponSkyward"), (3, "BookExtra"))
-    pc, pe = f"{p}/CHS", f"{p}/EN"
-    locs = [
-        {"id": i, "scPath": f"{pc}/{s}_CHS.txt", "enPath": f"{pe}/{s}_EN.txt"} for i, s in items
-    ]
-    d_in = ((100, [1, 3], 9001), (200, [1], 9002), (201, [2], 9003))
-    docs = [{"id": d, "contentLocalizedIds": ids, "titleTextMapHash": h} for d, ids, h in d_in]
-    wpn = [{"id": 11401, "nameTextMapHash": 9004, "storyId": 201}]
-    reader = fx.MemoryReader({LOCALIZATION_TABLE: locs, DOCUMENT_TABLE: docs, WEAPON_TABLE: wpn})
-    en_tm = {"9001": "Anthology Title", "9002": "Chronicle of Wind", "9003": "Armory Compendium"}
-    chs_tm = {"9001": "合集标题", "9002": "风之史诗", "9003": "武器典籍", "9004": "天空之刃"}
-    raw_tm: dict[Locale, dict[str, str]] = {"CHS": chs_tm, "EN": en_tm | {"9004": "Skyward Blade"}}
-    fm, subs = fx.canonical_field_mapping("7.2", include_dialogue=False), fx.default_substitutions()
-    titles = tx_meta.extract_readable_titles_for_snapshot(reader, fm, raw_tm, substitutions=subs)
-    bw, ws, be = "BookWind", "WeaponSkyward", "BookExtra"
-    exp_a: dict[tuple[str, Locale], tuple[str, str]] = {(bw, "CHS"): ("风之史诗", "document")}
-    exp_a[(bw, "EN")] = ("Chronicle of Wind", "document")
-    exp_a |= {(ws, "CHS"): ("天空之刃", "weapon"), (ws, "EN"): ("Skyward Blade", "weapon")}
-    exp_a[(be, "CHS")] = ("合集标题", "document")
-    assert {k: titles[k] for k in exp_a} == exp_a
-
-
-def test_textmap_medium_merge_and_book155_supplementary_collision(caplog: _Cap) -> None:
-    ex = tx_ext
-    tm_d = {
-        "TextMap/TextMapCHS.json": b'\xef\xbb\xbf{"1": "P1", "2": "Same", "3": "Primary"}',
-        "TextMap/TextMapCHS_0.json": b'{"4": "Shard0"}',
-        "TextMap/TextCHS_1.json": b'{"5": "ShortName"}',
-        "TextMap/TextMap_MediumCHS.json": b'{"2": "Same", "3": "MedDiff", "6": "MedOnly"}',
-        "TextMap/Text_MediumCHS_0.json": b'{"7": "MedShard", "8": null}',
-        "TextMap/TextEN.json": b'{"10": "Base", "11": null}',
-        "TextMap/TextMapEN_Medium.json": b'{"12": "AltMedEN"}',
-    }
-    tm_r = fx.MemoryReader(tm_d)
-    with caplog.at_level(logging.WARNING):
-        chs_tm = ex.extract_textmap(tm_r, "CHS", version_label="7.2")
-    exp_chs = {"1": "P1", "2": "Same", "3": "Primary", "4": "Shard0", "5": "ShortName"}
-    assert chs_tm == exp_chs | {"6": "MedOnly", "7": "MedShard"}
-    msgs = [r.message for r in caplog.records]
-    assert any("[7.2]" in m and "3" in m and "medium" in m.lower() for m in msgs)
-    assert ex.extract_textmap(tm_r, "EN", version_label="7.2") == {"10": "Base", "12": "AltMedEN"}
-    assert ex.parse_supplementary_readable_key("？？？ [Book155_EN (0)].txt", "EN") == "Book155"
-    assert ex.parse_supplementary_readable_key("NoBrackets.txt", "EN") is None
-    assert ex.strip_anime_book_header("<!-- LANG: EN | ID: Book155_EN -->\r\nBody") == "Body"
-    assert ex.cjk_ratio("") == 0.0 and 0.4 < ex.cjk_ratio("你好ab") < 0.6
-    hdr = "<!-- LANG: EN | ID: Book155_EN -->\n"
-    s_d = {"EN/Thick Notebook [Book155_EN].txt": f"{hdr}这是一本厚厚的中文笔记本。"}
-    s_d["EN/？？？ [Book155_EN (0)].txt"] = f"{hdr}This is an English notebook."
-    s_d |= {"EN/Copy A [Book3_EN].txt": "Same English copy.\n"}
-    s_d["EN/Copy B [Book3_EN (0)].txt"] = "Same English copy.\r\n "
-    s_d |= {"CHS/A_Wrong [Book1_CHS].txt": "Accidental English text"}
-    s_d["CHS/B_Right [Book1_CHS (0)].txt"] = "正确的中文内容"
-    s_d["CHS/A_First [Book2_CHS].txt"] = "你好，世界！"
-    s_d["CHS/B_Second [Book2_CHS (0)].txt"] = "再见世界。"
-    supp = fx.MemoryReader(s_d)
-    caplog.clear()
-    with caplog.at_level(logging.DEBUG):
-        en_rd = ex.extract_readable_supplementary(supp, "EN", version_label="7.2.54")
-        chs_rd = ex.extract_readable_supplementary(supp, "CHS", version_label="7.2.54")
-    assert en_rd == {"Book155": "This is an English notebook.", "Book3": "Same English copy.\n"}
-    assert chs_rd == {"Book1": "正确的中文内容", "Book2": "再见世界。"}
-    assert sum(r.levelno == logging.WARNING for r in caplog.records) == 1
-    assert _has_log(caplog, logging.WARNING, "[7.2.54]", "Book2", "CHS/A_First [Book2_CHS].txt")
-    for part in ("EN/Thick Notebook [Book155_EN].txt", "Book3", "Book1"):
-        assert _has_log(caplog, logging.DEBUG, "[7.2.54]", part)
-
-
-def test_readable_encoding_fallbacks_and_worker_logging(caplog: _Cap) -> None:
-    dbg, wrn, ext_rd = logging.DEBUG, logging.WARNING, tx_ext.extract_readable_official
-    utf16 = codecs.BOM_UTF16_LE + "Hello — world".encode("utf-16-le")
-    cp_b, cp_s = b"don\x92t say \x93word\x97word\x94", "don\u2019t say \u201cword\u2014word\u201d"
-    en_cases: list[tuple[str, bytes, str, str]] = [
+        _ER(ValueError, _srch, ro_s, channel="BETA")
+        for loc in types.LOCALES:
+            r_ = _srch(ro_s, locale=loc, include_history=True, limit=None)
+            assert r_.total > 0 and not any(x.in_latest_beta for h in r_.hits for x in (h, *h.keys))
+    sws = cfg_loader.load_substitutions((ws := synthetic_workspace).substitutions_path)
+    with timeline.load_timeline(ws.sources_path, registry_path=ws.registry_path) as tl:
+        p_tp = partial(rtp, tl, substitutions=sws, schemas=ws.schemas_dir)
+        ser, par, r4 = p_tp(max_workers=1), p_tp(max_workers=2), p_tp(max_workers=4)
+        assert _ENC(par) == _ENC(r4) == _ENC(ser) and ser.latest_rel_subtitle_doc_ids is not None
+        eb_ = {sc: {lc: dict[str, int]() for lc in types.LOCALES} for sc in ("TextMap", "Subtitle")}
+        for r in (x for x in ser.text_records if x.in_latest_beta and x.text_source in eb_):
+            eb_[r.text_source][r.locale][r.text_key] = r.doc_id
+        assert ser.latest_beta_textmap_doc_ids == eb_["TextMap"]
+        assert ser.latest_beta_subtitle_doc_ids == eb_["Subtitle"]
+        bmap: dict[types.Channel, tx_m.TextBootData] = {}
+        for ch, sn in (("REL", tl.latest_rel), ("BETA", tl.latest_beta)):
+            assert sn is not None
+            vl_, pr = sn.version.label, sn.primary_reader
+            fm, raw = cfm(vl_), {lc: etm(pr, lc, version_label=vl_) for lc in types.LOCALES}
+            man = md_.extract_manual_textmap_for_snapshot(pr, fm, raw)
+            tks = md_.collect_readable_title_hash_keys(pr, fm)
+            vh = tuple(excel.build_valid_hash_ints(raw["CHS"].keys() | raw["EN"].keys()))
+            ttm = {lc: {k: raw[lc][k] for k in tks if k in raw[lc]} for lc in types.LOCALES}
+            bmap[ch] = tx_m.TextBootData(valid_hash_ints=vh, manual_textmap=man, title_textmaps=ttm)
+        with clg.spawn_executor(2) as pool:
+            assert _ENC(p_tp(max_workers=1, preloaded_boot=bmap)) == _ENC(ser)
+            assert _ENC(p_tp(max_workers=2, preloaded_boot=bmap, executor=pool)) == _ENC(ser)
+    mr_ = partial(fx.make_text_pipeline_result, versions=fx.vers("7.2"), latest_rel_code=fx.V72)
+    m_res = mr_(distinct_texts=[fx.dt(1, "占位文本")], text_records=[fx.tr(1, "1")])
+    bbf = partial(bd.build_bundle_from_pipeline_result, heap_size=15_000_000, num_threads=1)
+    bbf(m_res, rb_out := t / "rb_b")
+    with monkeypatch.context() as mp:
+        err_t = RuntimeError("simulated tantivy boom")
+        mp.setattr(bd, "build_tantivy_indexes", lambda *_a, **_k: (_ for _ in ()).throw(err_t))
+        _ER(RuntimeError, bbf, m_res, rb_out, match="tantivy boom")
+    assert (rb_out / "manifest.json").is_file() and not list(rb_out.parent.glob(".*.build.*"))
+    with monkeypatch.context() as mp:
+        mp.chdir(ws.root)
+        p_bb = partial(bd.build_bundle, sources_path=ws.sources_rel_only_path, num_threads=1)
+        p_bb = partial(p_bb, schemas_dir=ws.schemas_dir, heap_size=15_000_000)
+        _ER(ValueError, _rb, t / "bad_c", t / "sch_o", match="cannot both be specified")
+        ao, aa = t / "at_b", t / "at_b.tar.zst"
+        assert [_rb(ao), _rb(ao, pk=aa)] == [[(i, n) for i in range(1, n + 1)] for n in (6, 7)]
+        om, oa = (ao / "manifest.json").read_bytes(), aa.read_bytes()
+        err_p = OSError("disk full during pack")
+        mp.setattr(bd, "stage_bundle_archive", lambda *_a, **_k: (_ for _ in ()).throw(err_p))
+        _ER(OSError, _rb, ao, None, aa, match="disk full during pack")
+        assert (ao / "manifest.json").read_bytes() == om and aa.read_bytes() == oa
+        assert not list(t.glob(".*.build.*")) and not list(t.glob(".*.tmp.*"))
+    rp_, ls_ = "ART/UI/Readable", ("BookWind", "WeaponSkyward", "BookExtra")
+    lr = [(i, f"{rp_}/CHS/{s}_CHS.txt", f"{rp_}/EN/{s}_EN.txt") for i, s in enumerate(ls_, 1)]
+    lr.append((4, "ART/UI/Atlas/Icon", f"{rp_}/EN/OnlyEn_EN"))
+    d_r = [(100, [1, 3], 9001), (200, [1], 9002), (201, [2], 9003), (202, [4], 9005)]
+    rm_: dict[str, object] = {sm.LOCALIZATION_TABLE: fx.rows("id scPath enPath", lr)}
+    rm_[sm.DOCUMENT_TABLE] = fx.rows("id contentLocalizedIds titleTextMapHash", d_r)
+    rm_[sm.WEAPON_TABLE] = [{"id": 11401, nh: 9004, "storyId": 201}]
+    tc = _d("9001=合集标题|9002=风之史诗|9003=武器典籍|9004=天空之刃|9005=书名")
+    e_s = "9001=Anthology Title|9002=Chronicle of Wind|9003=Armory Compendium|"
+    tms_: _TM = {"CHS": tc, "EN": _d(f"{e_s}9004=Skyward Blade|9005=Title")}
+    ts_ = md_.extract_readable_titles_for_snapshot(mr(rm_), cfm("7.2"), tms_, substitutions=subs)
+    et_s = "BookWind:9002:document:CE|WeaponSkyward:9004:weapon:CE|BookExtra:9001:document:C"
+    for k, h, sk, md in (x.split(":") for x in f"{et_s}|OnlyEn:9005:document:E".split("|")):
+        assert "C" not in md or ts_[(k, "CHS")] == (tc[h], sk)
+        assert "E" not in md or ts_[(k, "EN")] == (tms_["EN"][h], sk)
+    mrg_t = md_.merge_readable_titles({}, {("BetaBook", "EN"): ("Beta Title", "weapon")})
+    assert mrg_t[0].source_kind == "weapon" and mrg_t[0].in_beta
+    tm_s = 'MapCHS=\xef\xbb\xbf{"1":"P1","2":"Same","3":"Primary"}|MapCHS_0={"4":"Shard0"}|'
+    tm_s += 'CHS_1={"5":"ShortName"}|Map_MediumCHS={"2":"Same","3":"MedDiff","6":"MedOnly"}|'
+    tm_s += '_MediumCHS_0={"7":"MedShard","8":null}|EN={"10":"Base","11":null}|'
+    tm_s += 'MapEN_Medium={"12":"AltMedEN"}'
+    tm_r = mr({f"TextMap/Text{k}.json": v.encode("latin1") for k, v in _d(tm_s).items()})
+    with cl.at_level(wrn):
+        chs_tm = etm(tm_r, "CHS", version_label="7.2")
+    assert chs_tm == _d("1=P1|2=Same|3=Primary|4=Shard0|5=ShortName|6=MedOnly|7=MedShard")
+    assert any(all(x in r.message.lower() for x in ("[7.2]", "3", "medium")) for r in cl.records)
+    assert etm(tm_r, "EN", version_label="7.2") == {"10": "Base", "12": "AltMedEN"}
+    pk = ext.parse_supplementary_readable_key
+    assert pk("？？？ [Book155_EN (0)].txt", "EN") == "Book155"
+    assert ext.strip_anime_book_header("<!-- LANG: EN | ID: Book155_EN -->\r\nBody") == "Body"
+    assert ext.cjk_ratio("") == 0.0 and 0.4 < ext.cjk_ratio("你好ab") < 0.6
+    hdr, sc_ = "<!-- LANG: EN | ID: Book155_EN -->\n", "Same English copy."
+    sp_s = f"EN/Thick Notebook [Book155_EN]={hdr}这是一本厚厚的中文笔记本。||"
+    sp_s += f"EN/？？？ [Book155_EN (0)]={hdr}This is an English notebook.||"
+    sp_s += f"EN/Copy A [Book3_EN]={sc_}\n||EN/Copy B [Book3_EN (0)]={sc_}\r\n ||"
+    sp_s += "CHS/A_Wrong [Book1_CHS]=Accidental English text||"
+    sp_s += "CHS/B_Right [Book1_CHS (0)]=正确的中文内容||CHS/A_First [Book2_CHS]=你好，世界！||"
+    sp_s += "CHS/B_Second [Book2_CHS (0)]=再见世界。"
+    supp = mr({f"{k}.txt": v for k, v in _d(sp_s, "||").items()})
+    cl.clear()
+    es_ = partial(ext.extract_readable_supplementary, supp, version_label="7.2.54")
+    with cl.at_level(dbg):
+        assert es_("EN") == {"Book155": "This is an English notebook.", "Book3": f"{sc_}\n"}
+        assert es_("CHS") == {"Book1": "正确的中文内容", "Book2": "再见世界。"}
+    assert sum(r.levelno == wrn for r in cl.records) == 1 and pk("NoBrackets.txt", "EN") is None
+    assert _hlog(wrn, "[7.2.54]", "Book2", "CHS/A_First [Book2_CHS].txt")
+    for tok in ("EN/Thick Notebook [Book155_EN].txt", "Book3", "Book1"):
+        assert _hlog(dbg, "[7.2.54]", tok)
+    en_c = (
         ("Book166", b"gemstone \xa1\xaa carved", "gemstone — carved", "gb18030"),
         ("Book168", b"Thanks \xa8\x80\xa8\x80", "Thanks ██", "gb18030"),
         ("Book171", b"course \x97 this", "course — this", "cp1252"),
-        ("BookCp1252Adj", cp_b, cp_s, "cp1252"),
-        ("BookUtf16", utf16, "Hello — world", "utf-16"),
+        ("BookCp1252Adj", b"don\x92t say \x93word\x97word\x94", "don’t say “word—word”", "cp1252"),
+        ("BookUtf16", "Hello — world".encode("utf-16"), "Hello — world", "utf-16"),
         ("BookUtf8BomBad", b"\xef\xbb\xbfHello \xff", "Hello \ufffd", ""),
         ("BookBrokenUtf8", b"Hello \xe2\x80\x94 world \xff", "Hello — world \ufffd", ""),
         ("BookCorrupt", b"bad \x81 bytes", "bad \ufffd bytes", ""),
-    ]
-    en_f: dict[str, bytes] = {f"Readable/EN/{k}_EN.txt": raw for k, raw, _, _ in en_cases}
-    en_f |= {"Readable/EN/Dup.txt": b"English A", "Readable/EN/Dup_EN.txt": b"English B"}
-    en_f["Readable/EN/Clean.txt"] = "这是一段中文文本".encode()
-    en_f["Readable/EN/Clean_EN.txt"] = b"Pure English text"
-    with caplog.at_level(dbg):
-        got_en = ext_rd(fx.MemoryReader(en_f), "EN", version_label="1.5")
-    exp_en = {k: e for k, _, e, _ in en_cases} | {"Dup": "English A", "Clean": "Pure English text"}
-    assert got_en == exp_en
-    for k, _, _, enc in en_cases:
+    )
+    en_x = {"Dup.txt": b"English A", "Dup_EN.txt": b"English B"}
+    en_x |= {"Clean.txt": "这是一段中文文本".encode(), "Clean_EN.txt": b"Pure English text"}
+    en_f = {f"Readable/EN/{k}_EN.txt": b for k, b, _, _ in en_c}
+    en_f |= {f"Readable/EN/{k}": v for k, v in en_x.items()}
+    cl.clear()
+    with cl.at_level(dbg):
+        got_en = ext.extract_readable_official(mr(en_f), "EN", version_label="1.5")
+    exp_en = {k: e for k, _, e, _ in en_c} | {"Dup": "English A", "Clean": "Pure English text"}
+    assert got_en == exp_en and sum(r.levelno == wrn for r in cl.records) == 4
+    for k, _, _, enc in en_c:
         lvl, tag = (dbg, "Decoded non-UTF-8") if enc else (wrn, "Invalid UTF-8 bytes in")
-        assert _has_log(caplog, lvl, f"[1.5] {tag} Readable/EN/{k}_EN.txt", enc)
-    assert _has_log(caplog, dbg, "[1.5] Official Readable collision", "Clean_EN.txt")
-    assert _has_log(caplog, wrn, "[1.5] Official Readable collision", "Dup.txt")
-    assert sum(r.levelno == wrn for r in caplog.records) == 4
-    chs_d = {"Readable/CHS/BookGb_CHS.txt": "蒙德城的风".encode("gb18030")}
-    chs_d["Readable/CHS/BookTruncUtf8_CHS.txt"] = b"\xe4\xbd\xa0\xe5\xa5"
-    caplog.clear()
-    with caplog.at_level(dbg):
-        got_chs = ext_rd(fx.MemoryReader(chs_d), "CHS", version_label="1.5")
-    assert got_chs == {"BookGb": "蒙德城的风", "BookTruncUtf8": "你\ufffd"}
-    assert _has_log(caplog, dbg, "[1.5] Decoded non-UTF-8 Readable/CHS/BookGb_CHS.txt", "gb18030")
-    assert _has_log(caplog, wrn, "[1.5] Invalid UTF-8 bytes in Readable/CHS/BookTruncUtf8_CHS.txt")
-    hdr = b"1\n00:00:00,000 --> 00:00:01,000\n"
-    sub_d = {"Subtitle/EN/Cut1.srt": hdr + b"Line A\n"}
-    sub_d["Subtitle/EN/Cut1_EN.srt"] = hdr + b"Line B\n"
-    caplog.clear()
-    with caplog.at_level(wrn):
-        got_s = tx_ext.extract_subtitle(fx.MemoryReader(sub_d), "EN", version_label="2.0")
-    assert got_s == {"Cut1": "Line A"}
-    assert _has_log(caplog, wrn, "[2.0] Subtitle key collision for (EN, Cut1)")
-    caplog.clear()
-    ps, ctx = tx_ext.parse_subtitle_srt, "Subtitle/EN/Cp.srt"
-    with caplog.at_level(dbg):
-        sub_s = ps(hdr + b"don\x92t go\n", context=ctx, locale="EN", version_label="2.0")
-    assert sub_s == "don\u2019t go"
-    assert _has_log(caplog, dbg, "[2.0] Decoded non-UTF-8 Subtitle/EN/Cp.srt", "cp1252")
-    root = logging.getLogger(log_mod.ROOT_LOGGER_NAME)
-    restore = log_mod.configure_logging(logging.NOTSET)
+        assert _hlog(lvl, f"[1.5] {tag} Readable/EN/{k}_EN.txt", enc)
+    assert _hlog(dbg, "[1.5] Official Readable collision", "Clean_EN.txt")
+    assert _hlog(wrn, "[1.5] Official Readable collision", "Dup.txt")
+    chs_f = {"Readable/CHS/BookGb_CHS.txt": "蒙德城的风".encode("gb18030")}
+    chs_f["Readable/CHS/BookTruncUtf8_CHS.txt"] = b"\xe4\xbd\xa0\xe5\xa5"
+    shdr = b"1\n00:00:00,000 --> 00:00:01,000\n"
+    sf = {"Subtitle/EN/Cut1.srt": shdr + b"Line A\n", "Subtitle/EN/Cut1_EN.srt": shdr + b"Line B\n"}
+    cl.clear()
+    with cl.at_level(dbg):
+        got_c = ext.extract_readable_official(mr(chs_f), "CHS", version_label="1.5")
+        assert ext.extract_subtitle(mr(sf), "EN", version_label="2.0") == {"Cut1": "Line A"}
+        ps = partial(ext.parse_subtitle_srt, context="Subtitle/EN/Cp.srt", locale="EN")
+        assert ps(shdr + b"don\x92t go\n", version_label="2.0") == "don\u2019t go"
+    assert got_c == {"BookGb": "蒙德城的风", "BookTruncUtf8": "你\ufffd"}
+    assert _hlog(dbg, "[1.5] Decoded non-UTF-8 Readable/CHS/BookGb_CHS.txt", "gb18030")
+    assert _hlog(wrn, "[1.5] Invalid UTF-8 bytes in Readable/CHS/BookTruncUtf8_CHS.txt")
+    assert _hlog(wrn, "[2.0] Subtitle key collision for (EN, Cut1)")
+    assert _hlog(dbg, "[2.0] Decoded non-UTF-8 Subtitle/EN/Cp.srt", "cp1252")
+    root, restore = logging.getLogger(clg.ROOT_LOGGER_NAME), clg.configure_logging(logging.NOTSET)
     try:
-        assert log_mod.current_log_level() == dbg and not root.propagate
-        assert len(root.handlers) == 1 and root.handlers[0].formatter is not None
+        fm_ = root.handlers[0].formatter
+        assert clg.current_log_level() == dbg and not root.propagate and len(root.handlers) == 1
         rec = logging.LogRecord("homodgcat.text.extractors", dbg, __file__, 1, "hello", (), None)
-        assert root.handlers[0].formatter.format(rec) == "DEBUG homodgcat.text.extractors: hello"
+        assert fm_ is not None and fm_.format(rec) == "DEBUG homodgcat.text.extractors: hello"
     finally:
         restore()
-    script = (
-        "import logging,multiprocessing as m,concurrent.futures as f\n"
-        "from homodgcat.core.logging import configure_worker_logging as c\n"
-        "from homodgcat.text.extractors import parse_subtitle_srt as ps\n"
-        "if __name__=='__main__':\n"
-        " for l,t in ((logging.NOTSET,'notset'),(logging.ERROR,'err')):\n"
-        "  with f.ProcessPoolExecutor(1,m.get_context('spawn'),c,(l,)) as pool:\n"
-        "   for b,k in ((b'don\\x92t','dbg'),(b'bad \\x81','warn')):\n"
-        "    pool.submit(ps,b,context=f'{k}-{t}',locale='EN',version_label='1.5').result()\n"
-    )
+    script = """import concurrent.futures as f,logging as g,multiprocessing as m
+import homodgcat.core.logging as c,homodgcat.text.extractors as x
+for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
+ with f.ProcessPoolExecutor(1,m.get_context('spawn'),c.configure_worker_logging,(l,))as p:
+  for b,k in((b'don\\x92t','dbg'),(b'bad \\x81','warn')):
+   p.submit(x.parse_subtitle_srt,b,context=f'{k}-{t}',locale='EN',version_label='1.5').result()"""
     cmd = [sys.executable, "-c", script]
-    err = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=True).stderr
+    err = subprocess.run(cmd, capture_output=True, encoding="utf-8", check=True).stderr
     assert "DEBUG homodgcat.text.extractors: [1.5] Decoded non-UTF-8 dbg-notset" in err
     assert "WARNING homodgcat.text.extractors: [1.5] Invalid UTF-8 bytes in warn-notset" in err
     assert "dbg-err" not in err and "warn-err" not in err
-
-
-def test_excel_ref_heuristics_and_readable_en_path_fallback() -> None:
-    elig = tx_excel.eligible_excel_name
-    assert elig("ExcelBinOutput/WeaponExcelConfigData.json") == "WeaponExcelConfigData"
-    for p in ("DialogExcelConfigData", "TalkExcelConfigData_0", "Nested/Sub"):
-        assert elig(f"ExcelBinOutput/{p}.json") is None
-    assert elig("TextMap/TextMapEN.json") is None
-    valid = {1, 2, 3, 100001, 200001, 200002, 200003, 300001, 300002, 300003}
-    payload: list[dict[str, object]] = [
-        {"id": 1, "flag": True, "singleTextMapHash": 100001, "obf": 200001, "arr": [300001, 0]},
-        {"id": 2, "flag": True, "obf": 200002, "arr": [300002], "few": 1},
-        {"id": 3, "flag": False, "obf": 200003, "arr": [300003, 999999], "few": 2},
-    ]
-    payload += [{"id": 4, "obf": 888888}, {"id": 5, "obf": 0}, {"id": 6}, {"id": 7}]
-    matched = tx_excel.scan_excel_object_refs_detailed(payload, valid)[0]
-    assert {"100001", "200001", "200002", "200003", "300001", "300002", "300003"} <= matched
-    assert not ({"1", "2", "3"} & matched)
-    assert tx_excel.scan_excel_object_refs_detailed({"r1": {"titleTextMapHash": 100001}}, valid)[
-        0
-    ] == {"100001"}
-    loc = {"id": 201, "scPath": "ART/UI/Atlas/Icon", "enPath": "ART/UI/Readable/EN/OnlyEn_EN"}
-    doc = {"id": 1, "contentLocalizedIds": [201], "titleTextMapHash": 5001}
-    rd_r = fx.MemoryReader({LOCALIZATION_TABLE: [loc], DOCUMENT_TABLE: [doc]})
-    fm = fx.canonical_field_mapping("7.2", include_dialogue=False)
-    tm: dict[Locale, dict[str, str]] = {"CHS": {"5001": "书名"}, "EN": {"5001": "Title"}}
-    got_t = tx_meta.extract_readable_titles_for_snapshot(rd_r, fm, tm)
-    assert got_t[("OnlyEn", "EN")] == ("Title", "document")
-    merged = tx_meta.merge_readable_titles({}, {("BetaBook", "EN"): ("Beta Title", "weapon")})
-    assert merged[0].source_kind == "weapon" and merged[0].in_beta
-
-
-_EX_LIST = [
-    {"descTextMapHash": [1001, 9001, 9002, 9003, 9004]},
-    {"tipTextMapHashList": [[1002], [9005, 9006, 9007]]},
-    {"note_text_map_hash_list": [1003, 9008, 9009, 0]},
-]
-_OBF5 = _r("obf", 400 * _M + 1, 1500 * _M + 2, 2600 * _M + 3, 3700 * _M + 4, 900 * _M + 5)
-_NEST = [{"items": [{"nested": [250 * _M + i * 130 * _M for i in range(24)]}]}]
-_MIXED = _s("mixed", 1, 1, 49) + _r("mixed", 1500 * _M + 1, 2500 * _M + 2, 3500 * _M + 3)
-
-
-@pytest.mark.parametrize(
-    ("payload", "valid", "exp"),
-    [
-        (_EX_LIST, {1001, 1002, 1003}, None),
-        (_r("obf", 200 * _M + 1, 400 * _M + 2), {200 * _M + 1, 400 * _M + 2}, None),
-        (_s("obf", 150 * _M, 37 * _M, 100), {150 * _M, 187 * _M, 224 * _M}, None),
-        (_s("obf", 200 * _M, 130 * _M, 30), {2150 * _M}, None),
-        (_OBF5, {2600 * _M + 3}, None),
-        (_r("obf", 1_352_868_596, 3_917_121_292), {3_917_121_292}, None),
-        ([{"id": 1, "obf": 2_836_818_771}], {1, 2_836_818_771}, {2_836_818_771}),
-        ({"id": 1, "obf": 251_510_305}, {251_510_305}, None),
-        (_NEST, {1550 * _M}, None),
-        (_s("id", 72141, 0, 20) + _s("id", 70000, 1, 500), {72141}, set()),
-        (_s("groupId", 133_001_000, 1, 300), {133_001_123}, set()),
-        (_bad32("audioHash", -1500 * _M - 1), {1500 * _M + 3, 2500 * _M + 4}, set()),
-        (_bad32("pathHash", (1 << 32) + 99), {1500 * _M + 3, 2500 * _M + 4}, set()),
-        (_MIXED, {2500 * _M + 2}, set()),
-        (_s("dialogId", 4_015_142_100, 1, 25), {4_015_142_111}, set()),
-        (_s("ts", 1600 * _M, 86_400, 25), {1_600_086_400}, set()),
-        (_s("talkId", 100 * _M, 250 * _M, 7), {1100 * _M}, set()),
-        ([{"id": 1, "dropId": 208_001_500}, *_s("id", 2, 1, 4)], {208_001_500}, set()),
-        ([{"id": 1, "groupId": 133_711_120}], {133_711_120}, set()),
-        ([{"id": 1, "ids": [250 * _M + 1, 450 * _M + 2]}], {250 * _M + 1}, set()),
-    ],
-)
-def test_scan_excel_object_refs_uint32_and_false_positive_rejection(
-    payload: object, valid: set[int], exp: set[int] | None
-) -> None:
-    expected = valid if exp is None else exp
-    assert tx_excel.scan_excel_object_refs_detailed(payload, valid)[0] == {str(v) for v in expected}
-
-
-def test_whitespace_only_skip_parity(compiled_bundle_rel_beta: _BundlePair, tmp_path: Path) -> None:
-    ws_k = str(fx.TM_WHITESPACE)
-    with query_mod.BundleSearcher(compiled_bundle_rel_beta[0], manifest_sha256=None) as s:
-        assert not s.text.history(locale="CHS", text_source="TextMap", text_key=ws_k).entries
-        browse = _search(s, first_seen_min="7.1", first_seen_max="7.1", limit=100)
-        assert ws_k not in {k.text_key for h in browse.hits for k in h.keys}
-        assert all(h.text.strip() for h in browse.hits)
-    mini_out = tmp_path / "ws_parity_bundle"
-    _build_mini(_mini_text([(1, ws_k, " \t\n\u3000\u00a0 "), (2, "200001", "蒙德晨风")]), mini_out)
-    with query_mod.BundleSearcher(mini_out, manifest_sha256=None) as s:
-        r1 = _search(s, first_seen_min="7.2", first_seen_max="7.2")
-        r2 = _search(s, query=query_mod.FuzzyQuery(text="蒙德"))
-        assert (r1.total, [h.doc_id for h in r1.hits]) == (1, [2])
-        assert (r2.total, [h.doc_id for h in r2.hits]) == (1, [2])
-
-
-def test_text_aggregator_source_aware_spans_and_delta_cache_parity() -> None:
-    vers = [parse_version(v) for v in ("0.9", "7.1", "7.2", "7.2.50")]
-    both = {"k_const": "不变文本", "k_gap": "间断文本"}
-    tm_seq = [both, {"k_const": "不变文本"}, both, both]
-    rd_seq: list[dict[str, str]] = [{"BookA": "书卷一"}] * 3 + [{}]
-    sub_seq: list[dict[str, str]] = [{}] + [{"SubA": "字幕一"}] * 3
-    codes = [v.code for v in vers]
-    ref_agg = TextAggregator(capture_version_codes=codes, locales=("CHS",))
-    for idx, (ver, tm, rd, sub) in enumerate(zip(vers, tm_seq, rd_seq, sub_seq, strict=True)):
-        _delta(ref_agg, idx, ver, tm, None, _identity_norm, rd, sub)
-    ref, calls = ref_agg.finalize(), []
-
-    def _norm_tm(changed: _StrMap) -> tuple[list[tuple[str, str]], dict[str, str]]:
-        keys = sorted(changed)
-        calls.append(keys)
-        return [(k, changed[k]) for k in keys], {}
-
-    delta_agg, prev = TextAggregator(capture_version_codes=codes, locales=("CHS",)), None
-    for idx, (ver, tm, rd, sub) in enumerate(zip(vers, tm_seq, rd_seq, sub_seq, strict=True)):
-        prev = _delta(delta_agg, idx, ver, tm, prev, _norm_tm, rd, sub)
-    delta = delta_agg.finalize()
-    assert (delta.versions, delta.distinct_texts) == (ref.versions, ref.distinct_texts)
-    assert delta.text_records == ref.text_records
-    assert delta.captured_snapshots == ref.captured_snapshots
+    c71, c72, c725, c73, c50 = fx.V71, fx.V72, fx.V7250, fx.V73, fx.V7350
+    b_, c74, c51 = "k_const=不变文本|k_gap=间断文本", ev_("7.4"), ev_("7.3.51")
+    s0 = f"0.9;{b_};BookA=书卷一;||7.1;k_const=不变文本;BookA=书卷一;SubA=字幕一||"
+    s0 += f"7.2;{b_};BookA=书卷一;SubA=字幕一||7.2.50;{b_};;SubA=字幕一"
+    ref, d0 = _ra(s0, cs0 := (ev_("0.9"), c71, c72, c725), "raw"), _ra(s0, cs0, "log")
+    assert _ENC(d0) == _ENC(ref)
     assert calls == [["k_const", "k_gap"], ["BookA"], ["SubA"], ["k_gap"]]
-    by_k = {(r.text_source, r.text_key): r for r in delta.text_records}
-    exp = {("TextMap", "k_const"): ("0.9-7.2", "0.9-7.2.50")}
-    exp[("TextMap", "k_gap")] = ("0.9, 7.2", "0.9, 7.2-7.2.50")
-    exp[("Subtitle", "SubA")] = ("7.1-7.2", "7.1-7.2.50")
-    exp[("Readable", "BookA")] = ("0.9-7.2", "0.9-7.2")
-    assert {k: (r.spans_rel, r.spans_all) for k, r in by_k.items()} == exp
-    assert by_k[("Readable", "BookA")].in_latest_beta
-    assert delta.effective_latest_beta["Readable"] == encode_version("7.2")
-
-
-def test_text_aggregator_chunked_export_merge_and_non_monotonic_guard() -> None:
-    v1, v2, v3 = parse_version("7.1"), parse_version("7.2"), parse_version("7.2.50")
-    agg_bad = TextAggregator()
-    _delta(agg_bad, 0, v2, {}, None)
-    with pytest.raises(ValueError):
-        _delta(agg_bad, 1, v1, {}, None)
-    s1 = (v1, {"1": "甲", "2": "共享"}, {"Book1": "卷一"})
-    s2 = (v2, {"1": "乙", "2": "共享"}, {"Book1": "卷一"})
-    snaps = [s1, s2, (v3, {"1": "甲", "9": "测"}, {})]
-    cap = {v2.code, v3.code}
-    seq, seq_prev = TextAggregator(capture_version_codes=cap, locales=("CHS",)), None
-    for idx, (ver, tm, rd) in enumerate(snaps):
-        seq_prev = _delta(seq, idx, ver, tm, seq_prev, _identity_norm, rd)
-    seq_res, merged = seq.finalize(), TextAggregator(capture_version_codes=cap, locales=("CHS",))
-    for start, end in ((0, 2), (2, 3)):
-        local, prev = TextAggregator(capture_version_codes=cap, locales=("CHS",)), None
-        for idx in range(start, end):
-            ver, tm, rd = snaps[idx]
-            prev = _delta(local, idx, ver, tm, prev, _identity_norm, rd)
-        merged.merge_chunk(local.export_chunk("CHS"))
-    ch = merged.finalize()
-    assert (ch.distinct_texts, ch.text_records) == (seq_res.distinct_texts, seq_res.text_records)
-    assert ch.captured_snapshots == seq_res.captured_snapshots
-
-
-def test_run_text_pipeline_parallel_and_chunked_parity(synthetic_workspace: _Workspace) -> None:
-    ws, subs, rp, sch = (
-        synthetic_workspace,
-        fx.default_substitutions(),
-        run_text_pipeline,
-        synthetic_workspace.schemas_dir,
-    )
-    with load_timeline(ws.sources_path, registry_path=ws.registry_path) as tl:
-        runs = [rp(tl, substitutions=subs, schemas=sch, max_workers=w) for w in (1, 2, 4)]
-    enc = msgspec.msgpack.encode
-    assert enc(runs[1]) == enc(runs[0]) and enc(runs[2]) == enc(runs[0])
-
-
-def test_text_history_and_changelogs(compiled_bundle_rel_beta: _BundlePair) -> None:
-    bundle_dir, _ = compiled_bundle_rel_beta
-    _, counts = read_sqlite_stats(bundle_dir / "data.sqlite")
-    rc = counts.changelog["REL"]["CHS"]
-    tm_add = rc["TextMap"]["added"]
-    assert (tm_add.groups, tm_add.keys, rc["TextMap"]["modified"].groups) == (1, 1, 1)
-    assert rc["Readable"]["modified"].groups == 1
-    assert counts.excel_changelogs is not None
-    tm_mod, tm_add_k, tm_beta_k = str(fx.TM_MODIFIED), str(fx.TM_ADDED_REL), str(fx.TM_ADDED_BETA)
-    with query_mod.BundleSearcher(bundle_dir, manifest_sha256=None) as s:
-
-        def _h(
-            loc: Locale, src: TextSource, key: str, ch: Channel = "REL"
-        ) -> query_mod.KeyHistoryResponse:
-            return s.text.history(locale=loc, text_source=src, text_key=key, channel=ch)
-
-        def _keys(hits: Sequence[query_mod.SearchHit], cls: type[object]) -> list[str]:
-            return [k.text_key for h in hits if isinstance(h.change, cls) for k in h.keys]
-
-        rel_h = _h("CHS", "TextMap", tm_mod, "REL")
-        exp_r = [("7.2", "7.2"), ("7.1", "7.1")]
-        assert [(e.pair_first_seen, e.version_spans) for e in rel_h.entries] == exp_r
-        assert _has_diff(rel_h.entries[0].diff_from_prev) and rel_h.entries[1].diff_from_prev == []
-        assert rel_h.entries[0].diff_from_prev == diff_mod.compute_diff_blocks(
-            rel_h.entries[1].text, rel_h.entries[0].text, locale="CHS"
-        )
-        beta_h = _h("CHS", "TextMap", tm_mod, "BETA")
-        exp_b = [(v, v) for v in ("7.2.51", "7.2.50", "7.2", "7.1")]
-        assert [(e.pair_first_seen, e.version_spans) for e in beta_h.entries] == exp_b
-        assert beta_h.entries[0].in_latest_beta and not beta_h.entries[0].in_latest_rel
-        assert (
-            all(_has_diff(e.diff_from_prev) for e in beta_h.entries[:-1])
-            and beta_h.entries[-1].diff_from_prev == []
-        )
-        for idx in range(len(beta_h.entries) - 1):
-            assert beta_h.entries[idx].diff_from_prev == diff_mod.compute_diff_blocks(
-                beta_h.entries[idx + 1].text, beta_h.entries[idx].text, locale="CHS"
-            )
-        s_rel = _h("EN", "TextMap", str(fx.TM_STABLE_RUBY), "REL")
-        s_beta = _h("EN", "TextMap", str(fx.TM_STABLE_RUBY), "BETA")
-        assert len(s_rel.entries) == 1 and s_rel.entries[0].version_spans == "0.9-7.2"
-        assert s_beta.entries[0].version_spans == "0.9-7.2.51"
-        book_h = _h("EN", "Readable", "BookWind", "REL")
-        assert [e.pair_first_seen for e in book_h.entries] == ["7.2", "7.1"]
-        assert book_h.entries[1].diff_from_prev == []
-        d1, rbc = book_h.entries[0].diff_from_prev, diff_mod.DiffReplaceBlock
-        rb = [b for b in d1 if isinstance(b, rbc)]
-        assert any(
-            any(x.op == "delete" and "old" in x.text for x in b.segments)
-            and any(x.op == "insert" and "new" in x.text for x in b.segments)
-            for b in rb
-        )
-        rel_cl, mc, ac = (
-            _search(s, changelog="all"),
-            query_mod.ModifiedChange,
-            query_mod.AddedChange,
-        )
-        assert (rel_cl.total, rel_cl.changelog, rel_cl.sort) == (3, "all", "newest")
-        assert [type(h.change) for h in rel_cl.hits] == [mc, mc, ac]
-        assert _keys(rel_cl.hits, ac) == [tm_add_k]
-        m_hits = [h for h in rel_cl.hits if isinstance(h.change, mc)]
-        mod_map = {(h.text_source, k.text_key): (h, k) for h in m_hits for k in h.keys}
-        assert {("TextMap", tm_mod), ("Readable", "BookWind")} <= set(mod_map)
-        refs = mod_map[("TextMap", tm_mod)][1].excel_refs
-        assert any(r.filename == "CustomItemExcelConfigData" for r in refs)
-        bk_h, bk_k = mod_map[("Readable", "BookWind")]
-        assert bk_k.readable_title == "翠绿之影"
-        assert isinstance(bk_h.change, mc) and _has_diff(bk_h.change.diff)
-        beta_cl = _search(s, locale="EN", channel="BETA", changelog="all")
-        assert _keys(beta_cl.hits, ac) == [tm_beta_k] and _keys(beta_cl.hits, mc) == [tm_mod]
-        rd_only = _search(s, text_sources=["Readable"], changelog="modified")
-        assert rd_only.total == 1 and rd_only.hits[0].keys[0].text_key == "BookWind"
-        p1 = _search(s, changelog="modified", limit=1, offset=0)
-        p2 = _search(s, changelog="modified", limit=1, offset=1)
-        assert (p1.total, p2.total) == (2, 2)
-        assert p1.hits[0].keys[0].text_key != p2.hits[0].keys[0].text_key
-
-
-def test_build_bundle_staging_rollback_on_tantivy_failure(
-    monkeypatch: _MonkeyPatch, tmp_path: Path
-) -> None:
-    text_res, out_dir = _mini_text([(1, "1", "占位文本")]), tmp_path / "rollback_bundle"
-    _build_mini(text_res, out_dir)
-    monkeypatch.setattr(
-        builder_mod, "build_tantivy_indexes", _fail(RuntimeError("simulated tantivy boom"))
-    )
-    with pytest.raises(RuntimeError, match="simulated tantivy boom"):
-        _build_mini(text_res, out_dir)
-    assert (out_dir / "manifest.json").is_file() and not list(out_dir.parent.glob(".*.build.*"))
-
-
-def test_build_bundle_pack_failure_rollback_and_stage_callbacks(
-    synthetic_workspace: _Workspace, tmp_path: Path, monkeypatch: _MonkeyPatch
-) -> None:
-    ws = synthetic_workspace
-
-    def _run(
-        out: Path, s_out: Path | None = None, pack: Path | None = None
-    ) -> list[tuple[int, int]]:
-        st: list[tuple[int, int]] = []
-        builder_mod.build_bundle(
-            out_dir=out,
-            sources_path=ws.sources_rel_only_path,
-            registry_path=ws.registry_path,
-            substitutions_path=ws.substitutions_path,
-            schemas_dir=ws.schemas_dir,
-            schemas_out_dir=s_out,
-            pack_path=pack,
-            heap_size=15_000_000,
-            num_threads=1,
-            on_stage=lambda s, t, _lbl: st.append((s, t)),
-        )
-        return st
-
-    with pytest.raises(ValueError, match="cannot both be specified"):
-        _run(tmp_path / "bad_combo", s_out=tmp_path / "schemas_out")
-    out_dir, archive = tmp_path / "atomic_bundle", tmp_path / "atomic_bundle.tar.zst"
-    assert _run(out_dir) == [(i, 6) for i in range(1, 7)]
-    assert _run(out_dir, pack=archive) == [(i, 7) for i in range(1, 8)]
-    orig_m, orig_a = (out_dir / "manifest.json").read_bytes(), archive.read_bytes()
-    msg = "simulated disk full during pack"
-    monkeypatch.setattr(builder_mod, "stage_bundle_archive", _fail(OSError(msg)))
-    with pytest.raises(OSError, match=msg):
-        _run(out_dir, pack=archive)
-    assert (out_dir / "manifest.json").read_bytes() == orig_m and archive.read_bytes() == orig_a
-    assert not list(tmp_path.glob(".*.build.*")) and not list(tmp_path.glob(".*.tmp.*"))
-
-
-def _build_sample_excel_diffs() -> tuple[
-    dict[tuple[Locale, str], bundle_models.ExcelDiffRow], list[str]
-]:
-    def _sample_row(
-        c: str,
-        kv: float,
-        nh: int,
-        dh: int = 0,
-        new: bool = False,
-        rate: float | None = None,
-        ps: list[int] | None = None,
-    ) -> dict[str, object]:
-        kc, dc = ("NEWKEYBBBBB", "NEWDESCHASH") if new else ("OLDKEYAAAAA", "OLDDESCHASH")
-        r: dict[str, object] = {"itemCode": c, kc: kv, "nameTextMapHash": nh}
-        r |= ({dc: dh} if dh else {}) | ({"rate": rate} if rate is not None else {})
-        return r | ({"paramDescList": ps} if ps is not None else {})
-
-    def _n(s: str) -> list[dict[str, object]]:
-        k1, k2 = f"OBFONE{s}", f"OBFTWO{s}"
-        return [
-            {"uid": u, k1: 20.0, k2: True, "nameTextMapHash": h} for u, h in ((1, 1001), (2, 1002))
-        ]
-
-    sp = (("K1", 1001), ("K2", 1002))
-    same = [{"textMapId": k, "textMapContentTextMapHash": h} for k, h in sp]
-
-    def _er(
-        smp: object, n: list[dict[str, object]], ni: tuple[int, int], ek: str, ev: object
-    ) -> fx.MemoryReader:
-        tabs = {"Sample": smp, "PureNoise": n[:1], "NoiseOnly": n, "SameRaw": same, ek: ev}
-        tabs["NoId"] = [{"tag": "dup", "nameTextMapHash": h} for h in ni]
-        p = "ExcelBinOutput"
-        return fx.MemoryReader({f"{p}/{k}ExcelConfigData.json": v for k, v in tabs.items()})
-
-    old_rows = [
-        _sample_row("ITEM_B", 20.0, 1002, 2002, False, 0.3, [3001, 0, 3002]),
-        _sample_row("ITEM_A", 20.0, 1001, 2001, False, 0.6, [3001]),
-        _sample_row("ITEM_DEL", 10.0, 1004, 2004),
-    ]
-    new_rows = [
-        _sample_row("ITEM_A", 20.0, 1001, 2099, True, 0.6000000238418579, [3001]),
-        _sample_row("ITEM_B", 20.0, 1002, 2002, True, 0.30000001192092896, [3001, 0, 3003]),
-        _sample_row("ITEM_NEW", 30.0, 1003, 2003, True, ps=[3004]),
-        _sample_row("ITEM_EMPTY", 40.0, 9999, 0, True),
-    ]
-    rem_r = [{"entryId": 9, "nameTextMapHash": 1001}]
-    add_r = [{"entryId": 10, "nameTextMapHash": 1003}, {"entryId": 11, "nameTextMapHash": 9999}]
-    old_r = _er(old_rows, _n("AAAAA"), (1001, 1004), "Removed", rem_r)
-    new_r = _er(new_rows, _n("BBBBB"), (1003, 1001), "Added", add_r)
-    bc = {"1001": "甲", "2002": "乙描述", "3001": "槽零", "3004": "槽新"}
-    oc = bc | {"1002": "乙", "1004": "丁", "2001": "甲描述", "2004": "丁描述", "3002": "槽二旧"}
-    nc = bc | {"1002": "乙改", "1003": "丙", "2099": "甲描述", "2003": "丙描述", "3003": "槽二新"}
-    be = {"1001": "One", "3001": "Slot zero"}
-    oe = be | {"2001": "One desc", "2002": "Two old desc"}
-    ne = be | {"1003": "Three", "2099": "One desc", "2002": "Two new desc", "2003": "Three desc"}
-    old_tm: dict[Locale, dict[str, str]] = {"CHS": oc, "EN": oe}
-    new_tm: dict[Locale, dict[str, str]] = {"CHS": nc, "EN": ne}
-    snaps = tx_excel.extract_excel_snapshot_data(new_r, nc.keys() | ne.keys())
-    diffs = tx_excel.build_excel_channel_diffs(
-        channel="REL",
-        old_reader=old_r,
-        old_textmaps=old_tm,
-        new_textmaps=new_tm,
-        new_snapshot_data=snaps,
-    )
-    lines = excel_loc.format_canonical_excel_json(new_rows).decode("utf-8").splitlines()
-    return {(d.locale, d.filename): d for d in diffs}, lines
-
-
-def test_excel_diff_aligns_rotated_columns_and_ignores_non_text_noise() -> None:
-    by_key, lines = _build_sample_excel_diffs()
-    pn, no = "PureNoiseExcelConfigData", "NoiseOnlyExcelConfigData"
-    assert ("CHS", pn) not in by_key and ("EN", pn) not in by_key
-    assert ("EN", no) not in by_key and ("CHS", no) in by_key
-    s = by_key[("CHS", "SampleExcelConfigData")]
-    assert s.change_kind == "modified"
-    assert (s.modified_records, s.added_records, s.removed_records) == (1, 1, 1)
-    blob = excel_loc.decode_excel_diff_blob(s.diff_zstd)
-    exp_r = [("modified", "ITEM_B"), ("added", "ITEM_NEW"), ("removed", "ITEM_DEL")]
-    assert (
-        blob.id_field == "itemCode"
-        and [(r.change_kind, r.record_id) for r in blob.records] == exp_r
-    )
-    mod_b = blob.records[0]
-    assert mod_b.new_line is not None and lines[mod_b.new_line - 1] == "  {"
-    by_f = {f.field: f for f in mod_b.fields}
-    for fname, needle in (("nameTextMapHash", "1002"), ("paramDescList[2]", "3003")):
-        fld = by_f[fname]
-        assert (
-            isinstance(fld, excel_loc.ModifiedExcelField) and fld.diff and fld.new_line is not None
-        )
-        assert fld.new_text_key == needle and needle in lines[fld.new_line - 1]
-    desc_f = by_f["NEWDESCHASH"]
-    assert isinstance(desc_f, excel_loc.UnchangedExcelField) and desc_f.text == "乙描述"
-    assert desc_f.text_key == "2002"
-    assert isinstance(by_f["paramDescList[0]"], excel_loc.UnchangedExcelField)
-    exp_fs = {"nameTextMapHash": (1, 1, 1), "NEWDESCHASH": (1, 0, 1), "paramDescList": (1, 1, 0)}
-    assert {fs.field: (fs.added, fs.modified, fs.removed) for fs in blob.field_summaries} == exp_fs
-    en_blob = excel_loc.decode_excel_diff_blob(by_key[("EN", "SampleExcelConfigData")].diff_zstd)
-    assert [(r.change_kind, r.record_id) for r in en_blob.records] == exp_r[:2]
-    en_mod = {f.field: f for f in en_blob.records[0].fields}
-    assert isinstance(en_mod["NEWDESCHASH"], excel_loc.ModifiedExcelField)
-    assert "nameTextMapHash" not in en_mod
-
-
-def test_excel_diff_handles_added_removed_same_raw_and_keyless_tables() -> None:
-    by_key, _ = _build_sample_excel_diffs()
-    dec = excel_loc.decode_excel_diff_blob
-    added = by_key[("CHS", "AddedExcelConfigData")]
-    ab = dec(added.diff_zstd)
-    assert (added.change_kind, added.added_records, ab.id_field) == ("added", 1, "entryId")
-    assert [r.record_id for r in ab.records] == ["10"] and ab.records[0].new_line is not None
-    assert ("CHS", "RemovedExcelConfigData") not in by_key
-    assert ("EN", "RemovedExcelConfigData") not in by_key
-    old_emptied = fx.MemoryReader(
-        {
-            "ExcelBinOutput/RemovedExcelConfigData.json": [{"entryId": 9, "nameTextMapHash": 1001}],
-            "ExcelBinOutput/EmptiedExcelConfigData.json": [{"entryId": 8, "nameTextMapHash": 1001}],
-        }
-    )
-    new_emptied = fx.MemoryReader(
-        {
-            "ExcelBinOutput/EmptiedExcelConfigData.json": [],
-            "ExcelBinOutput/AddedExcelConfigData.json": [{"entryId": 10, "nameTextMapHash": 1002}],
-        }
-    )
-    em_tm: dict[Locale, dict[str, str]] = {"CHS": {"1001": "甲", "1002": "乙"}, "EN": {}}
-    em_snaps = tx_excel.extract_excel_snapshot_data(new_emptied, em_tm["CHS"].keys())
-    assert set(em_snaps) == {"AddedExcelConfigData"}
-    subset_diffs = tx_excel.build_excel_channel_diffs(
-        channel="REL",
-        old_reader=old_emptied,
-        old_textmaps=em_tm,
-        new_textmaps=em_tm,
-        new_snapshot_data=em_snaps,
-        filenames_subset=[
-            "RemovedExcelConfigData",
-            "EmptiedExcelConfigData",
-            "AddedExcelConfigData",
-        ],
-    )
-    assert [(d.locale, d.filename, d.change_kind) for d in subset_diffs] == [
-        ("CHS", "AddedExcelConfigData", "added")
-    ]
-    same = by_key[("CHS", "SameRawExcelConfigData")]
-    sb = dec(same.diff_zstd)
-    assert (same.modified_records, same.added_records, same.removed_records) == (1, 0, 0)
+    bk = {(r.text_source, r.text_key): r for r in d0.text_records}
+    esp = "TextMap:k_const:0.9-7.2:0.9-7.2.50|TextMap:k_gap:0.9, 7.2:0.9, 7.2-7.2.50|"
+    esp += "Subtitle:SubA:7.1-7.2:7.1-7.2.50|Readable:BookA:0.9-7.2:0.9-7.2"
+    exp_sp = {(a, b): (c, d) for a, b, c, d in (x.split(":") for x in esp.split("|"))}
+    assert {k: (r.spans_rel, r.spans_all) for k, r in bk.items()} == exp_sp
+    assert bk[("Readable", "BookA")].in_latest_beta and d0.effective_latest_beta["Readable"] == c72
+    _ER(ValueError, _feed, "7.2;;-;-||7.1;;-;-")
+    s3_s = "7.1;1=甲|2=共享;Book1=卷一;-||7.2;1=乙|2=共享;Book1=卷一;-||7.2.50;1=甲|9=测;;-"
+    s_res, mrg = _ra(s3_s, cap := {c72, c725}), ta(capture_version_codes=cap, locales=("CHS",))
+    for sl in ((0, 2), (2, 3)):
+        mrg.merge_chunk(_feed(s3_s, cap, "", sl).export_chunk("CHS"))
+    ch, ks_ = mrg.finalize(), ("distinct_texts", "text_records", "captured_snapshots")
+    assert all(_ENC(getattr(ch, k)) == _ENC(getattr(s_res, k)) for k in ks_)
+    ro_r = _ra("7.1;1=正文;-;Sub1=字幕||7.2;1=正文;-;Sub1=字幕")
+    assert all(v is None for v in ro_r.effective_latest_beta.values())
+    assert not any(x.in_latest_beta for x in (*ro_r.distinct_texts, *ro_r.text_records))
+    br = _ra("7.2;1=正式;-;Sub1=字幕||7.2.50;1=测试;-;")
+    assert br.effective_latest_beta == {"TextMap": c725, "Readable": None, "Subtitle": c72}
+    assert next(r for r in br.text_records if r.text_source == "Subtitle").in_latest_beta
+    r1 = _ra("7.2;1=甲;B1=卷一;Sub1=旧字幕||7.3;1=乙;B1=卷一;||7.3.50;1=丙;;", (c72, c73, c50))
+    assert r1.effective_latest_rel == {"TextMap": c73, "Readable": c73, "Subtitle": c72}
+    assert r1.effective_latest_beta == {"TextMap": c50, "Readable": c73, "Subtitle": c72}
+    sr1 = next(r for r in r1.text_records if r.text_source == "Subtitle")
+    _has(sr1, spans_rel="7.2", spans_all="7.2", in_latest_rel=True, in_latest_beta=True)
+    cl1 = _bcl(r1, c73, c72, c50, c73)
+    assert {(e.channel, e.text_source) for e in cl1} == {("REL", "TextMap"), ("BETA", "TextMap")}
+    s2 = "7.2;1=甲;-;SubOld=旧字幕||7.3;1=乙;-;||7.4;1=丙;-;SubOld=旧字幕|SubNew=新字幕"
+    cl2 = [e for e in _bcl(_ra(s2, (c72, c73, c74)), c74, c73) if e.text_source == "Subtitle"]
+    assert [(e.text_key, e.change_kind) for e in cl2] == [("SubNew", "added")]
+    s3 = "7.3;1=甲;BookOld=旧书;-||7.3.50;1=乙;;-||7.3.51;1=丙;BookOld=旧书|BookNew=新书;-"
+    cl3 = _bcl(_ra(s3, (c73, c50, c51)), c73, None, c51, c50)
+    rd3 = [e for e in cl3 if e.channel == "BETA" and e.text_source == "Readable"]
+    assert [(e.text_key, e.change_kind) for e in rd3] == [("BookNew", "added")]
+    s5 = "7.0;1=风起|2=重复文案|3=风起;-;s1=字幕一||7.1;1=风起|2=变更文案|4=带注音;-;s1=字幕一||"
+    s5 += "7.2;;-;||7.3;1=风起|2=变更文案|4=带注音|5=新增;-;s1=字幕二||"
+    s5 += "7.3.50;1=风起|2=测服文案|5=新增;-;s1=字幕二"
+    vs5, cm_ = [ev_("7.0"), c71, c72, c73, c50], aggregator.ChunkMerger
+    d_res = _ra(s5, cc5 := {c71, c73, c50}, "ruby", 10)
+    chunks = [_feed(s5, (), "ruby", sl).export_chunk("CHS") for sl in ((0, 2), (2, 3), (3, 5))]
+    cm1, cm2 = cm_(locale="CHS", capture_version_codes=cc5), cm_(locale="CHS")
+    for c_ in chunks:
+        cm1.merge_chunk(c_)
+        cm2.merge_chunk(c_)
+    assert cm1.distinct_count == len(d_res.distinct_texts)
+    assert [v.code for v in cm1.version_presence()] == vs5
+    exp_c, fc_ = cm2.export_chunk(), aggregator.finalize_from_chunk
+    ffc = fc_(exp_c, merged_versions=exp_c.versions, doc_id_offset=10, capture_version_codes=cc5)
+    assert _ENC(cm1.finalize(doc_id_offset=10)) == _ENC(ffc) == _ENC(d_res)
+    (bm_ := cm_(locale="CHS")).merge_chunk(chunks[2])
+    _ER(ValueError, bm_.merge_chunk, chunks[0], match="strictly increasing")
+    txts = {1: "旧中文", 2: "新中文", 3: "Old EN", 4: "New EN"}
+    cs_: dict[int, dict[tuple[fx.Loc, fx.Src], dict[str, int]]] = {
+        c71: {("CHS", "TextMap"): {"1": 1}, ("EN", "TextMap"): {"1": 3}},
+        c72: {("CHS", "TextMap"): {"1": 2, "2": 2}, ("EN", "TextMap"): {"1": 4, "2": 4}},
+        c725: {("CHS", "TextMap"): {"1": 1, "2": 2}, ("EN", "TextMap"): {"1": 3, "2": 4}},
+    }
+    p_bc = partial(bcl, captured_snapshots=cs_, distinct_text_by_doc_id=txts, latest_rel_code=c72)
+    p_bc = partial(p_bc, previous_rel_code=c71, latest_beta_code=c725, previous_beta_base_code=c72)
+    co, eo = p_bc(locales=("CHS",)), p_bc(locales=("EN",))
+    got = [e for c_ in ("REL", "BETA") for xs in (co, eo) for e in xs if e.channel == c_]
+    assert got == p_bc(locales=types.LOCALES)
+    p, k, o = "PartialExcel", "FullRelPrunedKeepBeta", "FullRelOnlyPruned"
+    blob, lh = el.compress_excel_bytes(b"[\n  {}\n]\n"), el.encode_line_hashes([(2, "1001")])
+    c1, v1 = [dlg.coll("quest:1", "quest")], [dlg.conv(1, "quest:1/talk:1:1:0", "quest:1")]
+    l1 = [dlg.dline(1, 1, "quest:1", 0, 1, "1001", 1)]
+    d_res_p = dlg.dlg_result("7.2", collections=c1, conversations=v1, dialogue_lines=l1)
+    ek_ = "file_id filename in_beta line_count_rel line_count_beta hash_count_rel hash_count_beta"
+    ef_t = ((1, p, True, 20, 25, 2, 2), (2, k, True, 15, 18, 1, 1), (3, o, False, 10, 0, 1, 0))
+    efs = [mc(fx.row(ek_, r) | {"in_rel": True}, models.ExcelFileRow) for r in ef_t]
+    xr_t = (("1001", p, 4, 2, 5, 3), ("1002", p, 10, 1, 11, 1), ("1001", k, 7, 4, 8, 2))
+    ers = [fx.xref(x, f, beta=True, line=a, cnt=b, b_line=c, b_cnt=d) for x, f, a, b, c, d in xr_t]
+    ers.append(fx.xref("1001", o, line=3, cnt=1))
+    fc_b = {"line_count": 3, "byte_size": 10, "content_zstd": blob, "line_hashes_zstd": lh}
+    fc_p = ((p, "REL"), (p, "BETA"), (k, "REL"), (k, "BETA"), (o, "REL"))
+    fcs = [mc({"filename": f, "channel": c, **fc_b}, models.ExcelFileContentRow) for f, c in fc_p]
+    ed_k, ed_r = "channel filename change_kind diff_zstd", models.ExcelDiffRow
+    ed_t = [("REL", k, "modified", b"rel-diff"), ("BETA", k, "modified", b"beta-diff")]
+    ed_t.append(("REL", o, "added", b"rel-only-add"))
+    eds = [mc(fx.row(ed_k, r) | {"locale": "CHS", f"{r[2]}_records": 1}, ed_r) for r in ed_t]
+    dts = [fx.dt(1, "重叠文本", beta=True), fx.dt(2, "保留文本", beta=True)]
+    trs = [fx.tr(i, f"100{i}", spans="7.2", sa="7.2-7.2.50", beta=True) for i in (1, 2)]
+    exp_c, exp_r = {(1, "REL"), (1, "BETA"), (2, "BETA")}, {("1001", 2, 0, 1, 0, 0, 8, 2)}
+    exp_r |= {("1001", 1, 0, 1, 0, 0, 5, 3), ("1002", 1, 1, 1, 10, 1, 11, 1)}
+    ins = "INSERT INTO excel_changelogs VALUES('REL',0,'BadRemoved','removed',0,0,0,X'')"
+    wt = partial(sw.write_text_tables, versions=fx.vers("7.2", "7.2.50"), distinct_texts=dts)
+    wt = partial(wt, text_records=trs, readable_titles=[], excel_files=efs, excel_refs=ers)
+    wt = partial(wt, changelog_entries=[], excel_file_contents=fcs, excel_diffs=eds)
+    for sp_ in (False, True):
+        conn, stg = sw.open_sqlite_staging(t / f"prune_{int(sp_)}.sqlite")
+        with closing(conn):
+            wt(conn, dialogue_result=d_res_p if sp_ else None)
+            sw.write_dialogue_tables(conn, d_res_p)
+            if not sp_:
+                assert sw.prune_dialogue_excel_overlap(conn) == (2, 3)
+            q_s = conn.execute
+            assert set(q_s("SELECT * FROM text_excel_refs")) == exp_r
+            f_rs = {(r[1], *r[4:10]) for r in q_s("SELECT * FROM excel_files")}
+            assert f_rs == {(p, 1, 1, 20, 25, 1, 2), (k, 0, 1, 0, 18, 0, 1)}
+            assert set(q_s("SELECT file_id,channel FROM excel_file_contents")) == exp_c
+            tbls = {r[0] for r in q_s("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert "excel_blobs" not in tbls and "excel_diff_blobs" not in tbls
+            ec_r = q_s("SELECT filename,channel,diff_zstd FROM excel_changelogs")
+            assert {(r[0], r[1], bytes(r[2])) for r in ec_r} == {(k, "BETA", b"beta-diff")}
+            _ER(sqlite3.IntegrityError, q_s, ins)
+        stg.unlink(missing_ok=True)
+    sp_d = "1.0;1:一 2:二 3:三;;1|1.1;1:一 2:二 3:三;;1|1.2;1:一 2:二改 4:四;;1|"
+    sp_d += "1.3;1:一 2:二改 4:四 5:五;;0|1.4;1:一 2:二改 4:四;4:四 5:五 6:六;0|"
+    sp_d += "1.5;1:一 2:二改 4:四 7:七;4:四 5:五改 6:六;0|1.6;1:一 4:主版本;4:中版本 6:六;0|"
+    sp_d += "1.7;1:一 1:一 8:八;;0|1.8;;;0|1.9;9:九;;0"
+    cs = []
+    for v, pv_, m_, cr in (x.split(";") for x in sp_d.split("|")):
+        f_ = {tm_p: _tj(pv_, cr == "1")} if pv_ else {"Readable/CHS/empty.txt": "placeholder"}
+        cs.append((v, f_ | ({med_p: _tj(m_)} if m_ else {})))
+    shas = mgr(repo := t / "delta_repo", cs)
+    with ExitStack() as st:
+        _dseq([st.enter_context(git_reader.GitSnapshotReader(repo, s)) for s in shas], "CHS", "1")
+    cpfx = "蒙德城的风吹过翠绿的草原与高塔" * 6
+    epfx = "The wind of Mondstadt blows across emerald meadows and towers " * 4
+    cb, cm = _mk(13_500, cpfx, "。", "改", (5, 7000, 13499), 4000, "新增。")
+    eb_d, em_d = _mk(15_000, epfx, ".", "mod ", (10, 8000, 14999), 5000, "added.")
+    chs_r = [mr({tm_p: _tj(x)}) for x in (cb, cm, [*reversed(cm[:200]), *cm[200:]])]
+    _dseq([*chs_r, mr({tm_p: _tj(cm), med_p: _tj([("888888", "中文本条目。")])})], "CHS", "5")
+    _dseq([mr({tme: _tj(x)}) for x in (eb_d, em_d)], "EN", "5")
+    elig, scan = excel.eligible_excel_name, excel.scan_excel_object_refs_detailed
+    assert elig(_ex("Weapon", 1)) == _ex("Weapon") and elig(tme) is None
+    bp_s = "DialogExcelConfigData.json TalkExcelConfigData_0.json Nested/Sub.json"
+    assert all(elig(f"ExcelBinOutput/{p_}") is None for p_ in bp_s.split())
+    valid = {1, 2, 3, 100001, 200001, 200002, 200003, 300001, 300002, 300003}
+    pay = _DEC("""[{"id":1,"flag":true,"singleTextMapHash":100001,"obf":200001,"arr":[300001,0]},\
+{"id":2,"flag":true,"obf":200002,"arr":[300002],"few":1},{"id":3,"flag":false,"obf":200003,\
+"arr":[300003,999999],"few":2},{"id":4,"obf":888888},{"id":5,"obf":0},{"id":6},{"id":7}]""")
+    m_set = scan(pay, valid)[0]
+    assert {str(x) for x in valid if x > 3} <= m_set and not ({"1", "2", "3"} & m_set)
+    assert scan({"r1": {th: 100001}}, valid)[0] == {"100001"}
+    ex_l = _DEC("""[{"descTextMapHash":[1001,9001,9002,9003,9004]},{"tipTextMapHashList":[[1002],\
+[9005,9006,9007]]},{"note_text_map_hash_list":[1003,9008,9009,0]}]""")
+    n_sp = "r:obf:400m+1,1500m+2,2600m+3,3700m+4,900m+5:2600m+3:1|"
+    n_sp += "r:obf:200m+1,400m+2:200m+1,400m+2:1|r:obf:1352868596,3917121292:3917121292:1|"
+    n_sp += "s:obf:150m,37m,100:150m,187m,224m:1|s:obf:200m,130m,30:2150m:1|"
+    n_sp += "s:talkId:100m,250m,7:1100m:0|s:groupId:133001000,1,300:133001123:0|"
+    n_sp += "s:ts:1600m,86400,25:1600086400:0|s:dialogId:4015142100,1,25:4015142111:0|"
+    n_sp += "b:audioHash:-1500m-1:1500m+3,2500m+4:0|b:pathHash:4294967395:1500m+3,2500m+4:0|"
+    n_sp += "d:obf:251510305:251510305:1|1:groupId:133711120:133711120:0|"
+    n_sp += "a:ids:250m+1,450m+2:250m+1:0"
+    b3t = (500 * _M + 2, 1500 * _M + 3, 2500 * _M + 4, 3500 * _M + 5)
+    for kd, k_, ps_, vs_, ok in (x.split(":") for x in n_sp.split("|")):
+        ns, vh = [_nv(x) for x in ps_.split(",")], {_nv(x) for x in vs_.split(",")}
+        d1, r_ = {"id": 1, k_: ns[0]}, [{k_: v} for v in (*ns, *(b3t if kd == "b" else ()))]
+        pm: dict[str, object] = {"d": d1, "1": [d1], "a": [{"id": 1, k_: ns}]}
+        p_: object = _s(k_, ns[0], ns[1], ns[2]) if kd == "s" else pm.get(kd, r_)
+        assert scan(p_, vh)[0] == ({str(x) for x in vh} if ok == "1" else set())
+    nest = [{"items": [{"nested": [250 * _M + i * 130 * _M for i in range(24)]}]}]
+    mixed = _s("mixed", 1, 1, 49) + _s("mixed", 1500 * _M + 1, 1000 * _M + 1, 3)
+    assert scan(ex_l, {1001, 1002, 1003})[0] == {"1001", "1002", "1003"}
+    assert scan(nest, {1550 * _M})[0] == {str(1550 * _M)} and not scan(mixed, {2500 * _M + 2})[0]
+    assert scan([{"id": 1, "obf": 2836818771}], {1, 2836818771})[0] == {"2836818771"}
+    assert not scan(_s("id", 72141, 0, 20) + _s("id", 70000, 1, 500), {72141})[0]
+    assert not scan([{"id": 1, "dropId": 208001500}, *_s("id", 2, 1, 4)], {208001500})[0]
+    same = fx.rows("textMapId textMapContentTextMapHash", [("K1", 1001), ("K2", 1002)])
+    ors = _DEC("""[{"itemCode":"ITEM_B","OLDKEYAAAAA":20.0,"nameTextMapHash":1002,\
+"OLDDESCHASH":2002,"rate":0.3,"paramDescList":[3001,0,3002]},{"itemCode":"ITEM_A",\
+"OLDKEYAAAAA":20.0,"nameTextMapHash":1001,"OLDDESCHASH":2001,"rate":0.6,"paramDescList":[3001]},\
+{"itemCode":"ITEM_DEL","OLDKEYAAAAA":10.0,"nameTextMapHash":1004,"OLDDESCHASH":2004}]""")
+    nrs = _DEC("""[{"itemCode":"ITEM_A","NEWKEYBBBBB":20.0,"nameTextMapHash":1001,\
+"NEWDESCHASH":2099,"rate":0.6000000238418579,"paramDescList":[3001]},{"itemCode":"ITEM_B",\
+"NEWKEYBBBBB":20.0,"nameTextMapHash":1002,"NEWDESCHASH":2002,"rate":0.30000001192092896,\
+"paramDescList":[3001,0,3003]},{"itemCode":"ITEM_NEW","NEWKEYBBBBB":30.0,"nameTextMapHash":1003,\
+"NEWDESCHASH":2003,"paramDescList":[3004]},{"itemCode":"ITEM_EMPTY","NEWKEYBBBBB":40.0,\
+"nameTextMapHash":9999}]""")
+    na = [fx.row(f"uid OBFONEAAAAA OBFTWOAAAAA {nh}", (u, 20.0, True, 1000 + u)) for u in (1, 2)]
+    nb = [fx.row(f"uid OBFONEBBBBB OBFTWOBBBBB {nh}", (u, 20.0, True, 1000 + u)) for u in (1, 2)]
+    o_d: dict[str, object] = {"Sample": ors, "PureNoise": na[:1], "NoiseOnly": na, "SameRaw": same}
+    o_d["Removed"] = '[{"entryId":9,"nameTextMapHash":1001}]'
+    o_d["NoId"] = '[{"tag":"dup","nameTextMapHash":1001},{"tag":"dup","nameTextMapHash":1004}]'
+    n_d: dict[str, object] = {"Sample": nrs, "PureNoise": nb[:1], "NoiseOnly": nb, "SameRaw": same}
+    n_d["Added"] = '[{"entryId":10,"nameTextMapHash":1003},{"entryId":11,"nameTextMapHash":9999}]'
+    n_d["NoId"] = '[{"tag":"dup","nameTextMapHash":1003},{"tag":"dup","nameTextMapHash":1001}]'
+    bc, dec = _d("1001=甲|2002=乙描述|3001=槽零|3004=槽新"), el.decode_excel_diff_blob
+    oc = bc | _d("1002=乙|1004=丁|2001=甲描述|2004=丁描述|3002=槽二旧")
+    nc = bc | _d("1002=乙改|1003=丙|2099=甲描述|2003=丙描述|3003=槽二新")
+    ne = _d("1001=One|3001=Slot zero|1003=Three|2099=One desc|2002=Two new desc|2003=Three desc")
+    otm: _TM = {"CHS": oc, "EN": _d("1001=One|3001=Slot zero|2001=One desc|2002=Two old desc")}
+    bx = {(d.locale, d.filename): d for d in _xld(_xmr(o_d), _xmr(n_d), otm, {"CHS": nc, "EN": ne})}
+    lines = el.format_canonical_excel_json(nrs).decode().splitlines()
+    m_s = "CHS:PureNoise EN:PureNoise EN:NoiseOnly CHS:Removed EN:Removed EN:SameRaw"
+    assert not ({(c, _ex(n)) for c, n in (x.split(":") for x in m_s.split())} & set(bx))
+    sb_ = dec((sd_x := bx[("CHS", _ex("Sample"))]).diff_zstd)
+    exp_x = [("modified", "ITEM_B"), ("added", "ITEM_NEW"), ("removed", "ITEM_DEL")]
+    _has(sd_x, change_kind="modified", modified_records=1, added_records=1, removed_records=1)
+    assert ("CHS", _ex("NoiseOnly")) in bx and sb_.id_field == "itemCode"
+    assert [(r.change_kind, r.record_id) for r in sb_.records] == exp_x
+    r0 = sb_.records[0]
+    assert r0.new_line is not None and lines[r0.new_line - 1] == "  {"
+    by_f = {f.field: f for f in r0.fields}
+    for fn, ndl in ((nh, "1002"), ("paramDescList[2]", "3003")):
+        fl = by_f[fn]
+        assert isinstance(fl, el.ModifiedExcelField) and fl.diff and fl.new_line is not None
+        assert fl.new_text_key == ndl and ndl in lines[fl.new_line - 1]
+    uf = by_f["NEWDESCHASH"]
+    assert isinstance(uf, el.UnchangedExcelField) and (uf.text, uf.text_key) == ("乙描述", "2002")
+    assert isinstance(by_f["paramDescList[0]"], el.UnchangedExcelField)
+    efs_ = {nh: (1, 1, 1), "NEWDESCHASH": (1, 0, 1), "paramDescList": (1, 1, 0)}
+    assert {f.field: (f.added, f.modified, f.removed) for f in sb_.field_summaries} == efs_
+    enb = dec(bx[("EN", _ex("Sample"))].diff_zstd)
+    enm = {f.field: f for f in enb.records[0].fields}
+    assert [(r.change_kind, r.record_id) for r in enb.records] == exp_x[:2]
+    assert isinstance(enm["NEWDESCHASH"], el.ModifiedExcelField) and nh not in enm
+    ab = dec((ad := bx[("CHS", _ex("Added"))]).diff_zstd)
+    _has(ad, change_kind="added", added_records=1)
+    assert ab.id_field == "entryId" and [r.record_id for r in ab.records] == ["10"]
+    assert ab.records[0].new_line is not None
+    em_o = _xmr({"Removed": o_d["Removed"], "Emptied": [{"entryId": 8, nh: 1001}]})
+    em_n = _xmr({"Emptied": "[]", "Added": [{"entryId": 10, nh: 1002}]})
+    em_tm: _TM = {"CHS": {"1001": "甲", "1002": "乙"}, "EN": {}}
+    assert set(excel.extract_excel_snapshot_data(em_n, em_tm["CHS"].keys())) == {_ex("Added")}
+    ed = _xld(em_o, em_n, em_tm, em_tm, [_ex(x) for x in ("Removed", "Emptied", "Added")])
+    assert [(d.locale, d.filename, d.change_kind) for d in ed] == [("CHS", _ex("Added"), "added")]
+    sb = dec((sm_ := bx[("CHS", _ex("SameRaw"))]).diff_zstd)
+    _has(sm_, modified_records=1, added_records=0, removed_records=0)
     assert (sb.id_field, sb.records[0].record_id) == ("textMapId", "K2")
-    assert ("EN", "SameRawExcelConfigData") not in by_key
-    nb = dec(by_key[("CHS", "NoIdExcelConfigData")].diff_zstd)
-    assert nb.id_field is None
-    assert [(r.change_kind, r.record_id) for r in nb.records] == [
-        ("added", None),
-        ("removed", None),
-    ]
-    add_f, rem_f = nb.records[0].fields[0], nb.records[1].fields[0]
-    assert isinstance(add_f, excel_loc.AddedExcelField) and add_f.text == "丙"
-    assert isinstance(rem_f, excel_loc.RemovedExcelField) and rem_f.text == "丁"
-
-
-def test_excel_diff_proto3_default_zero_and_single_side_composite_ids() -> None:
-    def _zero_table(obf: str, first_obf_hash: int) -> list[dict[str, object]]:
-        return [
-            {"levelDescTextMapHash": 1000, obf: first_obf_hash},
-            {"num": 1, "levelDescTextMapHash": 1001, obf: 2001},
-            {"num": 2, "levelDescTextMapHash": 1002, obf: 2002},
-            {"num": 3, "levelDescTextMapHash": 1003, obf: 2003},
-            {"num": 4, "levelDescTextMapHash": 1004, obf: 2004},
-        ]
-
-    comp_rows = [
-        {"groupId": 1, "level": 1, "nameTextMapHash": 3001},
-        {"groupId": 1, "level": 2, "nameTextMapHash": 3002},
-        {"groupId": 2, "level": 1, "nameTextMapHash": 3003},
-        {"groupId": 2, "level": 2, "nameTextMapHash": 3004},
-    ]
-    old_r = fx.MemoryReader(
-        {
-            "ExcelBinOutput/ZeroNoiseExcelConfigData.json": _zero_table("OLDHASHAAAA", 2010),
-            "ExcelBinOutput/ZeroEditedExcelConfigData.json": _zero_table("OLDHASHAAAA", 2000),
-            "ExcelBinOutput/CompSameRawExcelConfigData.json": comp_rows,
-            "ExcelBinOutput/CompRemovedExcelConfigData.json": comp_rows,
-        }
+    nid = dec(bx[("CHS", _ex("NoId"))].diff_zstd)
+    nr_ = [(r.change_kind, r.record_id) for r in nid.records]
+    assert nid.id_field is None and nr_ == [("added", None), ("removed", None)]
+    f0, f1 = nid.records[0].fields[0], nid.records[1].fields[0]
+    assert isinstance(f0, el.AddedExcelField) and f0.text == "丙"
+    assert isinstance(f1, el.RemovedExcelField) and f1.text == "丁"
+    ck, oa_, na_ = f"groupId level {nh}", "OLDHASHAAAA", "NEWHASHBBBB"
+    comp = fx.rows(ck, [(g, v, 3000 + (g - 1) * 2 + v) for g in (1, 2) for v in (1, 2)])
+    g_n = fx.rows(ck, [(1, 1, 4001), (1, 2, 4003), (2, 1, 4004), (2, 2, 4002)])
+    t01 = [{"groupId": 1, "level": 1, nh: 4001}]
+    t01.append({"groupId": 1, "level": 2, "unlockQuestId": 20001, nh: 4002})
+    opt_p = [{"level": 1, nh: 4001}]
+    opt_p += [{"level": i, "preQuestId": 99 + i, nh: 4000 + i} for i in range(2, 6)]
+    zo_d = {"ZeroNoise": _zt(oa_, 2010), "ZeroEdited": _zt(oa_, 2000), "CompSameRaw": comp}
+    z_o = _xmr(zo_d | {"CompRemoved": comp, "GrowComp": fx.rows(ck, [(1, 1, 4001), (2, 2, 4002)])})
+    zn_d: dict[str, object] = {"ZeroNoise": _zt(na_, 2010), "ZeroEdited": _zt(na_, 2000)}
+    zn_d |= {"CompSameRaw": comp, "CompAdded": comp, "TwoRowOpt": t01, "OptPreQuest": opt_p}
+    zn_d["ExplicitNull"] = [{"num": i or None, nh: 4001 + i} for i in range(4)]
+    btm = {str(1000 + i): f"级{i}" for i in range(5)} | {str(2000 + i): f"提{i}" for i in range(5)}
+    btm |= _d("2010=静|3001=a|3002=b|3003=c|3004=d") | {str(4000 + i): f"v{i}" for i in range(1, 6)}
+    zt1: _TM = {"CHS": btm, "EN": {}}
+    zt2: _TM = {"CHS": btm | {"2000": "提0改", "3002": "b改", "4002": "v2改"}, "EN": {}}
+    zb = {d.filename: dec(d.diff_zstd) for d in _xld(z_o, _xmr(zn_d | {"GrowComp": g_n}), zt1, zt2)}
+    assert _ex("ZeroNoise") not in zb and _ex("CompRemoved") not in zb
+    gl, c_a = "groupId, level", [("added", x) for x in ("1, 1", "1, 2", "2, 1", "2, 2")]
+    g_c = [("modified", "2, 2"), ("added", "1, 2"), ("added", "2, 1")]
+    z_cs = [("ZeroEdited", "num", [("modified", "0")]), ("CompSameRaw", gl, [("modified", "1, 2")])]
+    for k_, fid, recs in (*z_cs, ("CompAdded", gl, c_a), ("GrowComp", gl, g_c)):
+        b_ = zb[_ex(k_)]
+        assert b_.id_field == fid and [(r.change_kind, r.record_id) for r in b_.records] == recs
+    ns_ = ("TwoRowOpt", "OptPreQuest", "ExplicitNull")
+    assert [zb[_ex(k)].id_field for k in ns_] == ["level", "level", None]
+    snd = [{"id": 1, th: 100001}, {"id": 2, th: 100002}]
+    swd = [{"id": 1, th: 100001}, {"id": 2, th: 200002}]
+    bo = {"k1": {"id": 20, nh: 200002}, "k2": {"id": 21}}
+    rr_ = _xmr({"SameNoDelta": snd, "SameDeltaHit": swd, "RelOnly": [{"id": 10, nh: 100001}]})
+    br_ = _xmr({"SameNoDelta": snd, "SameDeltaHit": swd, "BetaOnly": bo})
+    it_p = ((2, "SameNoDelta"), (2, "SameDeltaHit"), (0, "RelOnly"), (1, "BetaOnly"))
+    its, sdh = [(m_, _ex(n, 1), _ex(n)) for m_, n in it_p], _ex("SameDeltaHit")
+    rvh, bvh = {100001, 100002}, {100001, 100002, 200002}
+    ex_d, ed_fn = excel.extract_excel_snapshot_data, excel.extract_excel_dual_snapshot_data
+    gr, gb = ed_fn(rr_, br_, rel_valid_hashes=rvh, beta_valid_hashes=bvh, items=its)
+    er, eb2 = ex_d(rr_, (), valid_text_hashes=rvh), ex_d(br_, (), valid_text_hashes=bvh)
+    assert all(_ENC(sorted(a.items())) == _ENC(sorted(b.items())) for a, b in ((gr, er), (gb, eb2)))
+    assert "200002" not in gr[sdh].ref_positions and "200002" in gb[sdh].ref_positions
+    jf, fsp = partial(msgspec.json.format, indent=2), el.find_top_level_record_byte_spans
+    cl_b, cd_b = jf(je(swd)) + b"\n", jf(je(bo)) + b"\n"
+    sl_, sd_ = fsp(cl_b, is_dict_of_dicts=False), fsp(cd_b, is_dict_of_dicts=True)
+    assert len(sl_) == 2 and [_DEC(cl_b[a:b].rstrip(b",")) for a, b in sl_] == swd
+    assert len(sd_) == 2 and b'"k1"' in cd_b[slice(*sd_[0])] and b'"k2"' in cd_b[slice(*sd_[1])]
+    f71, f72 = (fx.build_snapshot_files(v, include_dialogue=False) for v in ("7.1", "7.2"))
+    f73 = {**f72, tm_p: f72[tm_p].replace("测试剑", "七三剑")}
+    f7350 = {p: b for p, b in f73.items() if not p.startswith(("Readable/", "Subtitle/"))}
+    f7350[tm_p] = f73[tm_p].replace("七三剑", "测服剑")
+    sp, rp = mmt(t / "co", rel=[("7.1", f71), ("7.2", f72), ("7.3", f73)], beta=[("7.3.50", f7350)])
+    with timeline.load_timeline(sp, registry_path=rp) as tl:
+        assert tl.rel_snapshots[-1].subtitle_carried_over and not tl.rel_snapshots[-1].has_subtitle
+    cr, cp = _sp(sp, rp, v73 := ("7.3", "7.3.5x"), subs)
+    assert _ENC(cp) == _ENC(cr)
+    assert cr.effective_latest_rel == {"TextMap": c73, "Readable": c73, "Subtitle": c72}
+    assert cr.effective_latest_beta == {"TextMap": c50, "Readable": c73, "Subtitle": c72}
+    vb, sids = {v.label: v for v in cr.versions}, cr.latest_rel_subtitle_doc_ids
+    assert vb["7.2"].has_subtitle and not vb["7.3"].has_subtitle
+    assert sids is not None and "Intro" in sids["CHS"] and "Intro" in sids["EN"]
+    ces = cr.changelog_entries
+    assert {(e.channel, e.text_source) for e in ces} <= {("REL", "TextMap"), ("BETA", "TextMap")}
+    rr, br_p, brr = t / "l_rel", t / "l_beta", t / "l_br"
+    bb = {p: b for p, b in f72.items() if not p.startswith("Readable/")}
+    ts_5 = ("测五十", "测五一", "测五二")
+    f50, f51, f52 = ({**bb, tm_p: bb[tm_p].replace("测试剑", x)} for x in ts_5)
+    f51_s = "CHS/BetaStay_CHS=常驻测试书|EN/BetaStay_EN=Stable beta book|"
+    f51_s += "CHS/BetaEdit_CHS=主源五一修订 {REALNAME[ID(999)]}|EN/BetaEdit_EN=Primary 51 revised"
+    f51_rd = f51 | {f"Readable/{k}.txt": v for k, v in _d(f51_s).items()}
+    b_cs = [("7.3.50", f50), ("7.3.51", f51), ("7.3.52", f52), ("7.3.51r", f51_rd)]
+    b50, b51, b52, b51r = mgr(br_p, b_cs)
+    s50 = "BetaStay:常驻:Stay:常驻测试书:Stable beta book|BetaEdit:修订:Edit:五十初版:Draft 50"
+    s52 = "BetaEdit:修订:Edit:五二修订:Revised 52|BetaAdded:新增:Added:五二新增:Added 52"
+    br50, br52 = mgr(brr, [("7.3.50", _srd(s50)), ("7.3.52", _srd(s50) | _srd(s52))])
+    sm_l = {"rel-current": str(rr), "beta-primary": str(br_p), "beta-readable": str(brr)}
+    lsrc = fx.write_json(t / "lsrc.json", sm_l)
+    sub_p = fx.write_json(t / "subs.json", sd_d := fx.default_substitutions_dict())
+    s999_j = fx.j(sd_d).replace('"2":', '"999":{"CHS":"测试名","EN":"Test Name"},"2":')
+    subs999 = cfg_loader.load_substitutions(fx.write_json(t / "s999.json", _DEC(s999_j)))
+    exp_p = {(lc, "BetaEdit"): "modified" for lc in types.LOCALES}
+    exp_g = exp_p | {(lc, "BetaAdded"): "added" for lc in types.LOCALES}
+    bp1, bp3 = {"7.3.50": b50, "7.3.51": b51}, {"7.3.50": b50, "7.3.51": b51r}
+    bp2, br1, br2 = bp1 | {"7.3.52": b52}, {"7.3.50": br50}, {"7.3.50": br50, "7.3.52": br52}
+    r_c = {"kind": "git", "channel": "REL", "commits": {"7.3": mgr(rr, [("7.3", f72)])[0]}}
+    bk_, rk_ = {"kind": "git", "channel": "BETA"}, ("CHS", "Readable", "BetaStay")
+    lag_c = (
+        ("rlag", bp1, br1, subs, "7.3.50", [True, False], "7.3.50", {}),
+        ("rgap", bp2, br2, subs, "7.3.52", [True, False, True], "7.3.50-7.3.52", exp_g),
+        ("rpw", bp3, br1, subs999, "7.3.51", [True, True], None, exp_p),
     )
-    new_r = fx.MemoryReader(
-        {
-            "ExcelBinOutput/ZeroNoiseExcelConfigData.json": _zero_table("NEWHASHBBBB", 2010),
-            "ExcelBinOutput/ZeroEditedExcelConfigData.json": _zero_table("NEWHASHBBBB", 2000),
-            "ExcelBinOutput/CompSameRawExcelConfigData.json": comp_rows,
-            "ExcelBinOutput/CompAddedExcelConfigData.json": comp_rows,
-        }
-    )
-    base_tm = {
-        "1000": "零级",
-        "1001": "一级",
-        "1002": "二级",
-        "1003": "三级",
-        "1004": "四级",
-        "2000": "提示零",
-        "2010": "提示静",
-        "2001": "提示一",
-        "2002": "提示二",
-        "2003": "提示三",
-        "2004": "提示四",
-        "3001": "组一阶一",
-        "3002": "组一阶二",
-        "3003": "组二阶一",
-        "3004": "组二阶二",
-    }
-    old_tm: dict[Locale, dict[str, str]] = {"CHS": dict(base_tm), "EN": {}}
-    new_tm: dict[Locale, dict[str, str]] = {
-        "CHS": base_tm | {"2000": "提示零改", "3002": "组一阶二改"},
-        "EN": {},
-    }
-    snaps = tx_excel.extract_excel_snapshot_data(new_r, new_tm["CHS"].keys())
-    diffs = tx_excel.build_excel_channel_diffs(
-        channel="REL",
-        old_reader=old_r,
-        old_textmaps=old_tm,
-        new_textmaps=new_tm,
-        new_snapshot_data=snaps,
-    )
-    by_name = {d.filename: d for d in diffs if d.locale == "CHS"}
-    assert "ZeroNoiseExcelConfigData" not in by_name
-    zero_edited = excel_loc.decode_excel_diff_blob(by_name["ZeroEditedExcelConfigData"].diff_zstd)
-    assert zero_edited.id_field == "num"
-    assert [(r.change_kind, r.record_id) for r in zero_edited.records] == [("modified", "0")]
-    same_raw = excel_loc.decode_excel_diff_blob(by_name["CompSameRawExcelConfigData"].diff_zstd)
-    assert same_raw.id_field == "groupId, level"
-    assert [(r.change_kind, r.record_id) for r in same_raw.records] == [("modified", "1, 2")]
-    added_comp = excel_loc.decode_excel_diff_blob(by_name["CompAddedExcelConfigData"].diff_zstd)
-    assert added_comp.id_field == "groupId, level"
-    assert [r.record_id for r in added_comp.records] == ["1, 1", "1, 2", "2, 1", "2, 2"]
-    assert "CompRemovedExcelConfigData" not in by_name
-
-
-def test_excel_diff_alignment_guardrails_for_optional_ints_and_growing_composite_keys() -> None:
-    two_row_opt = [
-        {"groupId": 1, "level": 1, "nameTextMapHash": 4001},
-        {"groupId": 1, "level": 2, "unlockQuestId": 20001, "nameTextMapHash": 4002},
-    ]
-    opt_pre_quest = [
-        {"level": 1, "nameTextMapHash": 4001},
-        {"level": 2, "preQuestId": 101, "nameTextMapHash": 4002},
-        {"level": 3, "preQuestId": 102, "nameTextMapHash": 4003},
-        {"level": 4, "preQuestId": 103, "nameTextMapHash": 4004},
-        {"level": 5, "preQuestId": 104, "nameTextMapHash": 4005},
-    ]
-    explicit_null = [
-        {"num": None, "nameTextMapHash": 4001},
-        {"num": 1, "nameTextMapHash": 4002},
-        {"num": 2, "nameTextMapHash": 4003},
-        {"num": 3, "nameTextMapHash": 4004},
-    ]
-    old_grow = [
-        {"groupId": 1, "level": 1, "nameTextMapHash": 4001},
-        {"groupId": 2, "level": 2, "nameTextMapHash": 4002},
-    ]
-    new_grow = [
-        {"groupId": 1, "level": 1, "nameTextMapHash": 4001},
-        {"groupId": 1, "level": 2, "nameTextMapHash": 4003},
-        {"groupId": 2, "level": 1, "nameTextMapHash": 4004},
-        {"groupId": 2, "level": 2, "nameTextMapHash": 4002},
-    ]
-    old_r = fx.MemoryReader(
-        {
-            "ExcelBinOutput/GrowCompExcelConfigData.json": old_grow,
-        }
-    )
-    new_r = fx.MemoryReader(
-        {
-            "ExcelBinOutput/TwoRowOptExcelConfigData.json": two_row_opt,
-            "ExcelBinOutput/OptPreQuestExcelConfigData.json": opt_pre_quest,
-            "ExcelBinOutput/ExplicitNullExcelConfigData.json": explicit_null,
-            "ExcelBinOutput/GrowCompExcelConfigData.json": new_grow,
-        }
-    )
-    base_tm = {"4001": "一", "4002": "二", "4003": "三", "4004": "四", "4005": "五"}
-    old_tm: dict[Locale, dict[str, str]] = {"CHS": dict(base_tm), "EN": {}}
-    new_tm: dict[Locale, dict[str, str]] = {"CHS": base_tm | {"4002": "二改"}, "EN": {}}
-    snaps = tx_excel.extract_excel_snapshot_data(new_r, new_tm["CHS"].keys())
-    diffs = tx_excel.build_excel_channel_diffs(
-        channel="REL",
-        old_reader=old_r,
-        old_textmaps=old_tm,
-        new_textmaps=new_tm,
-        new_snapshot_data=snaps,
-    )
-    by_name = {d.filename: excel_loc.decode_excel_diff_blob(d.diff_zstd) for d in diffs}
-    assert by_name["TwoRowOptExcelConfigData"].id_field == "level"
-    assert by_name["OptPreQuestExcelConfigData"].id_field == "level"
-    assert by_name["ExplicitNullExcelConfigData"].id_field is None
-    grow_blob = by_name["GrowCompExcelConfigData"]
-    assert grow_blob.id_field == "groupId, level"
-    assert [(r.change_kind, r.record_id) for r in grow_blob.records] == [
-        ("modified", "2, 2"),
-        ("added", "1, 2"),
-        ("added", "2, 1"),
-    ]
-
-
-def test_rel_only_bundle_has_zero_in_latest_beta_flags(
-    compiled_bundle_rel_only: _BundlePair,
-) -> None:
-    ro_dir, ro_m = compiled_bundle_rel_only
-    assert ro_m.latest_beta is None and ro_m.effective_latest.beta is None
-    db_uri = f"{(ro_dir / 'data.sqlite').as_uri()}?mode=ro"
-    with closing(sqlite3.connect(db_uri, uri=True)) as conn:
-        for tbl in ("distinct_texts", "text_records"):
-            cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE in_latest_beta != 0").fetchone()
-            assert cnt == (0,)
-    for sub in ("chs", "en"):
-        idx = tantivy.Index.open(str(ro_dir / "tantivy" / sub))
-        tq = tantivy.Query.term_query(idx.schema, "scopes", "latest_beta")
-        sr = idx.searcher().search(tq, limit=10, count=True)
-        assert int(getattr(sr, "count", None) or 0) == 0
-    with query_mod.BundleSearcher(
-        ro_dir, manifest_sha256=None, limits=query_mod.QueryLimits.unbounded()
-    ) as s:
-        for loc in ("CHS", "EN"):
-            res = _search(s, locale=loc, include_history=True, limit=None)
-            assert res.total > 0 and all(not h.in_latest_beta for h in res.hits)
-            assert all(not k.in_latest_beta for h in res.hits for k in h.keys)
-
-
-def test_text_aggregator_beta_subtitle_falls_back_to_latest_rel() -> None:
-    v71, v72, v7250 = parse_version("7.1"), parse_version("7.2"), parse_version("7.2.50")
-    ro_agg, prev = TextAggregator(locales=("CHS",)), None
-    for idx, ver in enumerate((v71, v72)):
-        prev = _delta(ro_agg, idx, ver, {"1": "正文"}, prev, sub={"Sub1": "字幕"})
-    ro_res = ro_agg.finalize()
-    assert all(v is None for v in ro_res.effective_latest_beta.values())
-    assert not any(dt.in_latest_beta for dt in ro_res.distinct_texts)
-    assert not any(r.in_latest_beta for r in ro_res.text_records)
-    b_agg = TextAggregator(locales=("CHS",))
-    b_prev = _delta(b_agg, 0, v72, {"1": "正式"}, None, sub={"Sub1": "字幕"})
-    _delta(b_agg, 1, v7250, {"1": "测试"}, b_prev, sub={})
-    b_res = b_agg.finalize()
-    eb = b_res.effective_latest_beta
-    assert (eb["TextMap"], eb["Subtitle"]) == (v7250.code, v72.code)
-    sub_rec = next(r for r in b_res.text_records if r.text_source == "Subtitle")
-    assert sub_rec.in_latest_rel and sub_rec.in_latest_beta
-
-
-def test_text_aggregator_rel_subtitle_fallback_and_changelog_gap_baseline() -> None:
-    v72, v73 = parse_version("7.2"), parse_version("7.3")
-    v7350, v7351 = parse_version("7.3.50"), parse_version("7.3.51")
-    v74 = parse_version("7.4")
-
-    agg = TextAggregator(
-        capture_version_codes={v72.code, v73.code, v7350.code},
-        locales=("CHS",),
-    )
-    prev = _delta(agg, 0, v72, {"1": "甲"}, None, rd={"B1": "卷一"}, sub={"Sub1": "旧字幕"})
-    prev = _delta(agg, 1, v73, {"1": "乙"}, prev, rd={"B1": "卷一"}, sub={})
-    _delta(agg, 2, v7350, {"1": "丙"}, prev, rd={}, sub={})
-    res = agg.finalize()
-    assert res.effective_latest_rel == {
-        "TextMap": v73.code,
-        "Readable": v73.code,
-        "Subtitle": v72.code,
-    }
-    assert res.effective_latest_beta == {
-        "TextMap": v7350.code,
-        "Readable": v73.code,
-        "Subtitle": v72.code,
-    }
-    sub_rec = next(r for r in res.text_records if r.text_source == "Subtitle")
-    assert (sub_rec.spans_rel, sub_rec.spans_all) == ("7.2", "7.2")
-    assert sub_rec.in_latest_rel and sub_rec.in_latest_beta
-    cl_empty = build_changelogs(
-        captured_snapshots=res.captured_snapshots,
-        latest_rel_code=v73.code,
-        previous_rel_code=v72.code,
-        latest_beta_code=v7350.code,
-        previous_beta_base_code=v73.code,
-    )
-    assert [e for e in cl_empty if e.text_source == "Subtitle"] == []
-    assert [e for e in cl_empty if e.channel == "BETA" and e.text_source == "Readable"] == []
-
-    agg2 = TextAggregator(
-        capture_version_codes={v72.code, v73.code, v74.code},
-        locales=("CHS",),
-    )
-    p2 = _delta(agg2, 0, v72, {"1": "甲"}, None, sub={"SubOld": "旧字幕"})
-    p2 = _delta(agg2, 1, v73, {"1": "乙"}, p2, sub={})
-    _delta(agg2, 2, v74, {"1": "丙"}, p2, sub={"SubOld": "旧字幕", "SubNew": "新字幕"})
-    res2 = agg2.finalize()
-    cl_resume = build_changelogs(
-        captured_snapshots=res2.captured_snapshots,
-        latest_rel_code=v74.code,
-        previous_rel_code=v73.code,
-        latest_beta_code=None,
-        previous_beta_base_code=None,
-    )
-    assert [(e.text_key, e.change_kind) for e in cl_resume if e.text_source == "Subtitle"] == [
-        ("SubNew", "added")
-    ]
-
-    agg3 = TextAggregator(
-        capture_version_codes={v73.code, v7350.code, v7351.code},
-        locales=("CHS",),
-    )
-    p3 = _delta(agg3, 0, v73, {"1": "甲"}, None, rd={"BookOld": "旧书"})
-    p3 = _delta(agg3, 1, v7350, {"1": "乙"}, p3, rd={})
-    _delta(agg3, 2, v7351, {"1": "丙"}, p3, rd={"BookOld": "旧书", "BookNew": "新书"})
-    res3 = agg3.finalize()
-    cl_beta = build_changelogs(
-        captured_snapshots=res3.captured_snapshots,
-        latest_rel_code=v73.code,
-        previous_rel_code=None,
-        latest_beta_code=v7351.code,
-        previous_beta_base_code=v7350.code,
-    )
-    assert [
-        (e.text_key, e.change_kind)
-        for e in cl_beta
-        if e.channel == "BETA" and e.text_source == "Readable"
-    ] == [("BookNew", "added")]
-
-
-def test_run_text_pipeline_carried_over_rel_subtitle_serial_parallel_parity(
-    tmp_path: Path,
-) -> None:
-    rel_repo = tmp_path / "rel"
-    beta_repo = tmp_path / "beta"
-    f71 = fx.build_snapshot_files("7.1", include_dialogue=False)
-    f72 = fx.build_snapshot_files("7.2", include_dialogue=False)
-    f73 = dict(f72)
-    f73["TextMap/TextMapCHS.json"] = f73["TextMap/TextMapCHS.json"].replace("测试剑", "七三剑")
-    f7350 = {
-        path: body for path, body in f73.items() if not path.startswith(("Readable/", "Subtitle/"))
-    }
-    f7350["TextMap/TextMapCHS.json"] = f7350["TextMap/TextMapCHS.json"].replace("七三剑", "测服剑")
-    rel_shas = fx.make_git_repo(rel_repo, [("7.1", f71), ("7.2", f72), ("7.3", f73)])
-    beta_shas = fx.make_git_repo(beta_repo, [("7.3.50", f7350)])
-    reg = fx.write_json(
-        tmp_path / "registry.json",
-        {
-            "rel-current": {
-                "kind": "git",
-                "channel": "REL",
-                "commits": dict(zip(("7.1", "7.2", "7.3"), rel_shas, strict=True)),
-            },
-            "beta-primary": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": {"7.3.50": beta_shas[0]},
-            },
-            "beta-readable": {"kind": "git", "channel": "BETA", "commits": {}},
-        },
-    )
-    src = fx.write_json(
-        tmp_path / "sources.json",
-        {
-            "rel-current": str(rel_repo),
-            "beta-primary": str(beta_repo),
-            "beta-readable": str(beta_repo),
-        },
-    )
-    schemas = {
-        "7.3": fx.canonical_field_mapping("7.3", include_dialogue=False),
-        "7.3.5x": fx.canonical_field_mapping("7.3.5x", include_dialogue=False),
-    }
-    subs = fx.default_substitutions()
-    with load_timeline(src, registry_path=reg) as timeline:
-        assert timeline.rel_snapshots[-1].subtitle_carried_over is True
-        assert timeline.rel_snapshots[-1].has_subtitle is False
-        serial = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=1)
-        parallel = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=2)
-
-    v72, v73, v7350 = encode_version("7.2"), encode_version("7.3"), encode_version("7.3.50")
-    for res in (serial, parallel):
-        assert res.effective_latest_rel == {"TextMap": v73, "Readable": v73, "Subtitle": v72}
-        assert res.effective_latest_beta == {"TextMap": v7350, "Readable": v73, "Subtitle": v72}
-        ver_by_label = {v.label: v for v in res.versions}
-        assert ver_by_label["7.2"].has_subtitle is True
-        assert ver_by_label["7.3"].has_subtitle is False
-        assert res.latest_rel_subtitle_doc_ids is not None
-        assert "Intro" in res.latest_rel_subtitle_doc_ids["CHS"]
-        assert "Intro" in res.latest_rel_subtitle_doc_ids["EN"]
-        assert not [e for e in res.changelog_entries if e.text_source == "Subtitle"]
-        assert not [
-            e for e in res.changelog_entries if e.channel == "BETA" and e.text_source == "Readable"
-        ]
-    assert serial.latest_rel_subtitle_doc_ids == parallel.latest_rel_subtitle_doc_ids
-    assert serial.changelog_entries == parallel.changelog_entries
-
-
-def test_run_text_pipeline_lagging_beta_readable_gap_and_primary_precedence(
-    tmp_path: Path,
-) -> None:
-    rel_repo = tmp_path / "rel"
-    beta_repo = tmp_path / "beta"
-    br_repo = tmp_path / "beta_readable"
-    f73 = fx.build_snapshot_files("7.2", include_dialogue=False)
-    base_beta = {path: body for path, body in f73.items() if not path.startswith("Readable/")}
-    f50 = dict(base_beta)
-    f50["TextMap/TextMapCHS.json"] = f50["TextMap/TextMapCHS.json"].replace("测试剑", "测五十")
-    f51 = dict(base_beta)
-    f51["TextMap/TextMapCHS.json"] = f51["TextMap/TextMapCHS.json"].replace("测试剑", "测五一")
-    f52 = dict(base_beta)
-    f52["TextMap/TextMapCHS.json"] = f52["TextMap/TextMapCHS.json"].replace("测试剑", "测五二")
-    f51_with_rd = dict(f51)
-    f51_with_rd["Readable/CHS/BetaStay_CHS.txt"] = "常驻测试书"
-    f51_with_rd["Readable/EN/BetaStay_EN.txt"] = "Stable beta book"
-    f51_with_rd["Readable/CHS/BetaEdit_CHS.txt"] = "主源五一修订 {REALNAME[ID(999)]}"
-    f51_with_rd["Readable/EN/BetaEdit_EN.txt"] = "Primary 51 revised"
-    rel_sha = fx.make_git_repo(rel_repo, [("7.3", f73)])[0]
-    b50, b51, b52, b51_rd = fx.make_git_repo(
-        beta_repo,
-        [("7.3.50", f50), ("7.3.51", f51), ("7.3.52", f52), ("7.3.51-rd", f51_with_rd)],
-    )
-    br50, br52 = fx.make_git_repo(
-        br_repo,
-        [
-            (
-                "7.3.50",
-                {
-                    "CHS/常驻 [BetaStay_CHS].txt": "<!-- LANG:CHS -->\n常驻测试书",
-                    "EN/Stay [BetaStay_EN].txt": "<!-- LANG:EN -->\nStable beta book",
-                    "CHS/修订 [BetaEdit_CHS].txt": "<!-- LANG:CHS -->\n五十初版",
-                    "EN/Edit [BetaEdit_EN].txt": "<!-- LANG:EN -->\nDraft 50",
-                },
-            ),
-            (
-                "7.3.52",
-                {
-                    "CHS/常驻 [BetaStay_CHS].txt": "<!-- LANG:CHS -->\n常驻测试书",
-                    "EN/Stay [BetaStay_EN].txt": "<!-- LANG:EN -->\nStable beta book",
-                    "CHS/修订 [BetaEdit_CHS].txt": "<!-- LANG:CHS -->\n五二修订",
-                    "EN/Edit [BetaEdit_EN].txt": "<!-- LANG:EN -->\nRevised 52",
-                    "CHS/新增 [BetaAdded_CHS].txt": "<!-- LANG:CHS -->\n五二新增",
-                    "EN/Added [BetaAdded_EN].txt": "<!-- LANG:EN -->\nAdded 52",
-                },
-            ),
-        ],
-    )
-    src = fx.write_json(
-        tmp_path / "sources.json",
-        {
-            "rel-current": str(rel_repo),
-            "beta-primary": str(beta_repo),
-            "beta-readable": str(br_repo),
-        },
-    )
-    schemas = {
-        "7.3": fx.canonical_field_mapping("7.3", include_dialogue=False),
-        "7.3.5x": fx.canonical_field_mapping("7.3.5x", include_dialogue=False),
-    }
-    subs = fx.default_substitutions()
-    subs_dict = fx.default_substitutions_dict()
-    subs_path = fx.write_json(tmp_path / "substitutions.json", subs_dict)
-    subs_999_dict = fx.default_substitutions_dict()
-    placeholders = subs_999_dict["placeholders"]
-    assert isinstance(placeholders, dict)
-    realnames = placeholders["realnames"]
-    assert isinstance(realnames, dict)
-    realnames["999"] = {"CHS": "测试名", "EN": "Test Name"}
-    subs_999 = load_substitutions(fx.write_json(tmp_path / "subs_999.json", subs_999_dict))
-    v7350, v7351, v7352 = (
-        encode_version("7.3.50"),
-        encode_version("7.3.51"),
-        encode_version("7.3.52"),
-    )
-
-    reg_lag = fx.write_json(
-        tmp_path / "reg_lag.json",
-        {
-            "rel-current": {"kind": "git", "channel": "REL", "commits": {"7.3": rel_sha}},
-            "beta-primary": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": {"7.3.50": b50, "7.3.51": b51},
-            },
-            "beta-readable": {"kind": "git", "channel": "BETA", "commits": {"7.3.50": br50}},
-        },
-    )
-    with load_timeline(src, registry_path=reg_lag) as tl:
-        lag_s = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=1)
-        lag_p = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=2)
-    for res in (lag_s, lag_p):
-        assert res.effective_latest_beta["Readable"] == v7350
-        ver_by_label = {v.label: v for v in res.versions}
-        assert (ver_by_label["7.3.50"].has_readable, ver_by_label["7.3.51"].has_readable) == (
-            True,
-            False,
-        )
-        stay = next(
-            r
-            for r in res.text_records
-            if r.locale == "CHS" and r.text_source == "Readable" and r.text_key == "BetaStay"
-        )
-        assert stay.in_latest_beta is True and stay.spans_all == "7.3.50"
-        assert not [
-            e for e in res.changelog_entries if e.channel == "BETA" and e.text_source == "Readable"
-        ]
-
-    reg_gap = fx.write_json(
-        tmp_path / "reg_gap.json",
-        {
-            "rel-current": {"kind": "git", "channel": "REL", "commits": {"7.3": rel_sha}},
-            "beta-primary": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": {"7.3.50": b50, "7.3.51": b51, "7.3.52": b52},
-            },
-            "beta-readable": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": {"7.3.50": br50, "7.3.52": br52},
-            },
-        },
-    )
-    with load_timeline(src, registry_path=reg_gap) as tl:
-        gap_s = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=1)
-        gap_p = run_text_pipeline(tl, substitutions=subs, schemas=schemas, max_workers=2)
-    for res in (gap_s, gap_p):
-        assert res.effective_latest_beta["Readable"] == v7352
-        ver_by_label = {v.label: v for v in res.versions}
-        assert (
-            ver_by_label["7.3.50"].has_readable,
-            ver_by_label["7.3.51"].has_readable,
-            ver_by_label["7.3.52"].has_readable,
-        ) == (True, False, True)
-        stay = next(
-            r
-            for r in res.text_records
-            if r.locale == "CHS" and r.text_source == "Readable" and r.text_key == "BetaStay"
-        )
-        assert stay.in_latest_beta is True and stay.spans_all == "7.3.50-7.3.52"
-        rd_cl = {
-            (e.locale, e.text_key): e.change_kind
-            for e in res.changelog_entries
-            if e.channel == "BETA" and e.text_source == "Readable"
-        }
-        assert rd_cl == {
-            ("CHS", "BetaEdit"): "modified",
-            ("EN", "BetaEdit"): "modified",
-            ("CHS", "BetaAdded"): "added",
-            ("EN", "BetaAdded"): "added",
-        }
-
-    reg_primary_wins = fx.write_json(
-        tmp_path / "reg_primary_wins.json",
-        {
-            "rel-current": {"kind": "git", "channel": "REL", "commits": {"7.3": rel_sha}},
-            "beta-primary": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": {"7.3.50": b50, "7.3.51": b51_rd},
-            },
-            "beta-readable": {"kind": "git", "channel": "BETA", "commits": {"7.3.50": br50}},
-        },
-    )
-    with load_timeline(src, registry_path=reg_primary_wins) as tl:
-        assert tl.latest_beta is not None
-        assert (
-            tl.latest_beta.readable_is_supplementary,
-            tl.latest_beta.readable_version.label,
-        ) == (False, "7.3.51")
-        sub_report = checks_mod.check_active_substitutions(tl, substitutions_path=subs_path)
-        assert not sub_report.ok
-        assert [item.id for item in sub_report.unmapped_realnames] == ["999"]
-        pw_s = run_text_pipeline(tl, substitutions=subs_999, schemas=schemas, max_workers=1)
-        pw_p = run_text_pipeline(tl, substitutions=subs_999, schemas=schemas, max_workers=2)
-    for res in (pw_s, pw_p):
-        assert res.effective_latest_beta["Readable"] == v7351
-        ver_by_label = {v.label: v for v in res.versions}
-        assert (ver_by_label["7.3.50"].has_readable, ver_by_label["7.3.51"].has_readable) == (
-            True,
-            True,
-        )
-        rd_cl = {
-            (e.locale, e.text_key): e.change_kind
-            for e in res.changelog_entries
-            if e.channel == "BETA" and e.text_source == "Readable"
-        }
-        assert rd_cl == {("CHS", "BetaEdit"): "modified", ("EN", "BetaEdit"): "modified"}
-
-
-def test_multi_beta_excel_uses_latest_rel_while_text_uses_previous_beta_base(
-    tmp_path: Path,
-) -> None:
-    def _dump(obj: object) -> str:
-        return msgspec.json.encode(obj).decode("utf-8")
-
-    def _snap(
-        *,
-        chs_extra: Mapping[str, str],
-        en_extra: Mapping[str, str],
-        excel_extra: Mapping[str, object],
-        include_readable: bool = True,
-    ) -> dict[str, str]:
-        base = fx.build_snapshot_files("7.2", include_dialogue=False)
-        if not include_readable:
-            base = {k: v for k, v in base.items() if not k.startswith("Readable/")}
-        chs = msgspec.json.decode(base["TextMap/TextMapCHS.json"], type=dict[str, str])
-        en = msgspec.json.decode(base["TextMap/TextMapEN.json"], type=dict[str, str])
-        chs.update(chs_extra)
-        en.update(en_extra)
-        base["TextMap/TextMapCHS.json"] = _dump(chs)
-        base["TextMap/TextMapEN.json"] = _dump(en)
-        for name, rows in excel_extra.items():
-            base[f"ExcelBinOutput/{name}.json"] = _dump(rows)
-        return base
-
-    k_shared, k_revert, k_early, k_late = "200001", "200002", "200003", "200004"
-    k_batch = [str(200100 + i) for i in range(8)]
-    shared_rel = [{"id": 1, "nameTextMapHash": int(k_shared)}]
-    shared_beta = [
-        {"id": 1, "nameTextMapHash": int(k_shared)},
-        {"id": 2, "nameTextMapHash": int(k_early)},
-    ]
-    revert_tbl = [{"id": 1, "nameTextMapHash": int(k_revert)}]
-    early_tbl = [{"id": 1, "nameTextMapHash": int(k_early)}]
-    late_tbl = [{"id": 1, "nameTextMapHash": int(k_late)}]
-    batch_tbls = {
-        f"BatchBeta{i}ExcelConfigData": [{"id": 1, "nameTextMapHash": int(k_batch[i])}]
-        for i in range(8)
-    }
-    batch_chs = {k_batch[i]: f"测试批表{i}" for i in range(8)}
-    batch_en = {k_batch[i]: f"Beta batch {i}" for i in range(8)}
-
-    f72 = _snap(
-        chs_extra={k_shared: "七二文案", k_revert: "稳态文案"},
-        en_extra={k_shared: "Rel 7.2 text", k_revert: "Stable text"},
-        excel_extra={
-            "SharedItemExcelConfigData": shared_rel,
-            "RevertedExcelConfigData": revert_tbl,
-        },
-    )
-    f73 = _snap(
-        chs_extra={k_shared: "正式文案", k_revert: "稳态文案"},
-        en_extra={k_shared: "Rel 7.3 text", k_revert: "Stable text"},
-        excel_extra={
-            "SharedItemExcelConfigData": shared_rel,
-            "RevertedExcelConfigData": revert_tbl,
-        },
-    )
-    f7350 = _snap(
-        chs_extra={
-            k_shared: "测服一版",
-            k_revert: "临时改动",
-            k_early: "测服早增",
-            **batch_chs,
-        },
-        en_extra={
-            k_shared: "Beta v1 text",
-            k_revert: "Temp beta edit",
-            k_early: "Beta early add",
-            **batch_en,
-        },
-        excel_extra={
-            "SharedItemExcelConfigData": shared_beta,
-            "RevertedExcelConfigData": revert_tbl,
-            "BetaEarlyAddedExcelConfigData": early_tbl,
-            **batch_tbls,
-        },
-        include_readable=False,
-    )
-    f7351 = _snap(
-        chs_extra={
-            k_shared: "测服二版",
-            k_revert: "稳态文案",
-            k_early: "测服早增",
-            k_late: "测服晚增",
-            **batch_chs,
-        },
-        en_extra={
-            k_shared: "Beta v2 text",
-            k_revert: "Stable text",
-            k_early: "Beta early add",
-            k_late: "Beta late add",
-            **batch_en,
-        },
-        excel_extra={
-            "SharedItemExcelConfigData": shared_beta,
-            "RevertedExcelConfigData": revert_tbl,
-            "BetaEarlyAddedExcelConfigData": early_tbl,
-            "BetaLateAddedExcelConfigData": late_tbl,
-            **batch_tbls,
-        },
-        include_readable=False,
-    )
-
-    rel_repo, beta_repo, br_repo = tmp_path / "rel", tmp_path / "beta", tmp_path / "beta_rd"
-    rel_shas = fx.make_git_repo(rel_repo, [("7.2", f72), ("7.3", f73)])
-    beta_shas = fx.make_git_repo(beta_repo, [("7.3.50", f7350), ("7.3.51", f7351)])
-    br_50 = {
-        "CHS/早增测试书 [BetaBookStay_CHS].txt": "<!-- LANG:CHS -->\n早增书正文",
-        "EN/Early Beta Book [BetaBookStay_EN].txt": "<!-- LANG:EN -->\nEarly book body",
-        "CHS/修订测试书 [BetaBookMod_CHS].txt": "<!-- LANG:CHS -->\n测试书初版",
-        "EN/Edited Beta Book [BetaBookMod_EN].txt": "<!-- LANG:EN -->\nBeta book draft",
-    }
-    br_51 = {
-        **br_50,
-        "CHS/修订测试书 [BetaBookMod_CHS].txt": "<!-- LANG:CHS -->\n测试书修订",
-        "EN/Edited Beta Book [BetaBookMod_EN].txt": "<!-- LANG:EN -->\nBeta book revised",
-        "CHS/新增测试书 [BetaBookNew_CHS].txt": "<!-- LANG:CHS -->\n测试书新增",
-        "EN/New Beta Book [BetaBookNew_EN].txt": "<!-- LANG:EN -->\nBeta book added",
-    }
-    br_shas = fx.make_git_repo(br_repo, [("7.3.50", br_50), ("7.3.51", br_51)])
-    reg = fx.write_json(
-        tmp_path / "registry.json",
-        {
-            "rel-current": {
-                "kind": "git",
-                "channel": "REL",
-                "commits": {"7.2": rel_shas[0], "7.3": rel_shas[1]},
-            },
-            "beta-primary": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": {"7.3.50": beta_shas[0], "7.3.51": beta_shas[1]},
-            },
-            "beta-readable": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": {"7.3.50": br_shas[0], "7.3.51": br_shas[1]},
-            },
-        },
-    )
-    src = fx.write_json(
-        tmp_path / "sources.json",
-        {
-            "rel-current": str(rel_repo),
-            "beta-primary": str(beta_repo),
-            "beta-readable": str(br_repo),
-        },
-    )
-    schemas = {
-        "7.3": fx.canonical_field_mapping("7.3", include_dialogue=False),
-        "7.3.5x": fx.canonical_field_mapping("7.3.5x", include_dialogue=False),
-    }
-    subs = fx.default_substitutions()
-    with load_timeline(src, registry_path=reg) as timeline:
-        serial = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=1)
-        parallel = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=2)
-
-    assert msgspec.msgpack.encode(parallel) == msgspec.msgpack.encode(serial)
-
-    beta_tm_cl = {
-        (e.locale, e.text_key): e.change_kind
-        for e in parallel.changelog_entries
-        if e.channel == "BETA" and e.text_source == "TextMap"
-    }
-    assert beta_tm_cl == {
-        ("CHS", k_shared): "modified",
-        ("EN", k_shared): "modified",
-        ("CHS", k_revert): "modified",
-        ("EN", k_revert): "modified",
-        ("CHS", k_late): "added",
-        ("EN", k_late): "added",
-    }
-    beta_rd_cl = {
-        (e.locale, e.text_key): e.change_kind
-        for e in parallel.changelog_entries
-        if e.channel == "BETA" and e.text_source == "Readable"
-    }
-    assert beta_rd_cl == {
-        ("CHS", "BetaBookMod"): "modified",
-        ("EN", "BetaBookMod"): "modified",
-        ("CHS", "BetaBookNew"): "added",
-        ("EN", "BetaBookNew"): "added",
-    }
-
-    beta_xl_kinds = {
-        (d.locale, d.filename): d.change_kind for d in parallel.excel_diffs if d.channel == "BETA"
-    }
-    for loc in ("CHS", "EN"):
-        assert beta_xl_kinds[(loc, "BetaEarlyAddedExcelConfigData")] == "added"
-        assert beta_xl_kinds[(loc, "BetaLateAddedExcelConfigData")] == "added"
-        assert beta_xl_kinds[(loc, "SharedItemExcelConfigData")] == "modified"
-        assert (loc, "RevertedExcelConfigData") not in beta_xl_kinds
-        for i in range(8):
-            assert beta_xl_kinds[(loc, f"BatchBeta{i}ExcelConfigData")] == "added"
-
-    out_dir = tmp_path / "multi_beta_bundle"
-    _build_mini(parallel, out_dir)
-    with query_mod.BundleSearcher(out_dir, manifest_sha256=None) as s:
-        assert (s.manifest.latest_rel, s.manifest.previous_rel) == ("7.3", "7.2")
-        assert (s.manifest.latest_beta, s.manifest.previous_beta_base) == ("7.3.51", "7.3.50")
-
-        beta_cl_chs = s.excel.changelog(channel="BETA", locale="CHS")
-        beta_cl_en = s.excel.changelog(channel="BETA", locale="EN")
-        assert (beta_cl_chs.from_version, beta_cl_chs.to_version) == ("7.3", "7.3.51")
-        assert (beta_cl_en.from_version, beta_cl_en.to_version) == ("7.3", "7.3.51")
-        by_fn = {e.filename: e for e in beta_cl_chs.entries}
-        assert by_fn["BetaEarlyAddedExcelConfigData"].change_kind == "added"
-        assert by_fn["BetaLateAddedExcelConfigData"].change_kind == "added"
-        assert by_fn["SharedItemExcelConfigData"].change_kind == "modified"
-        assert "RevertedExcelConfigData" not in by_fn
-
-        early_diff = s.excel.get_diff("BetaEarlyAddedExcelConfigData", channel="BETA")
-        assert (early_diff.from_version, early_diff.to_version) == ("7.3", "7.3.51")
-        assert early_diff.counts.change_kind == "added"
-
-        shared_diff = s.excel.get_diff("SharedItemExcelConfigData", channel="BETA")
-        assert (shared_diff.from_version, shared_diff.to_version) == ("7.3", "7.3.51")
-        assert [(r.change_kind, r.record_id) for r in shared_diff.records] == [
-            ("modified", "1"),
-            ("added", "2"),
-        ]
-        mod_fld = shared_diff.records[0].fields[0]
-        assert isinstance(mod_fld, excel_loc.ModifiedExcelField)
-        assert mod_fld.diff == diff_mod.compute_diff_blocks("正式文案", "测服二版", locale="CHS")
-
-        shared_diff_en = s.excel.get_diff("SharedItemExcelConfigData", channel="BETA", locale="EN")
-        assert (shared_diff_en.from_version, shared_diff_en.to_version) == ("7.3", "7.3.51")
-        mod_fld_en = shared_diff_en.records[0].fields[0]
-        assert isinstance(mod_fld_en, excel_loc.ModifiedExcelField)
-        assert mod_fld_en.diff == diff_mod.compute_diff_blocks(
-            "Rel 7.3 text", "Beta v2 text", locale="EN"
-        )
-
-        beta_files = {f.filename: f for f in s.excel.list_files(channel="BETA").files}
-        early_file_diff = beta_files["BetaEarlyAddedExcelConfigData"].diff
-        assert early_file_diff is not None and early_file_diff.change_kind == "added"
-        assert beta_files["RevertedExcelConfigData"].diff is None
-        early_detail = s.excel.get_file("BetaEarlyAddedExcelConfigData", channel="BETA")
-        assert early_detail.diff is not None and early_detail.diff.change_kind == "added"
-
-        text_beta_cl = _search(s, channel="BETA", changelog="all")
-        text_cl_map = {
-            (h.text_source, k.text_key): h.change for h in text_beta_cl.hits for k in h.keys
-        }
-        assert set(text_cl_map) == {
-            ("TextMap", k_shared),
-            ("TextMap", k_revert),
-            ("TextMap", k_late),
-            ("Readable", "BetaBookMod"),
-            ("Readable", "BetaBookNew"),
-        }
-        shared_txt_change = text_cl_map[("TextMap", k_shared)]
-        assert isinstance(shared_txt_change, query_mod.ModifiedChange)
-        assert shared_txt_change.diff == diff_mod.compute_diff_blocks(
-            "测服一版", "测服二版", locale="CHS"
-        )
-        revert_txt_change = text_cl_map[("TextMap", k_revert)]
-        assert isinstance(revert_txt_change, query_mod.ModifiedChange)
-        assert revert_txt_change.diff == diff_mod.compute_diff_blocks(
-            "临时改动", "稳态文案", locale="CHS"
-        )
-
-
-def _seed_dialogue_excel_overlap_db(conn: sqlite3.Connection, *, single_pass: bool = False) -> None:
-    v72, v7250 = encode_version("7.2"), encode_version("7.2.50")
-    blob, lh = (
-        excel_loc.compress_excel_bytes(b"[\n  {}\n]\n"),
-        excel_loc.encode_line_hashes([(2, "1001")]),
-    )
-    p, k, o, t, f = "PartialExcel", "FullRelPrunedKeepBeta", "FullRelOnlyPruned", True, False
-    fl: dict[str, object] = {"locale": "CHS", "text_source": "TextMap", "in_latest_rel": t}
-    fl |= {"in_latest_beta": t, "has_rel": t}
-    vf = {"has_textmap": t, "has_readable": f, "has_subtitle": f}
-    cf: dict[str, object] = {"line_count": 3, "byte_size": 10, "content_zstd": blob}
-    cf["line_hashes_zstd"] = lh
-    vers = _rows(
-        bundle_models.VersionRow, [(v72, "7.2", "REL", 0), (v7250, "7.2.50", "BETA", 1)], **vf
-    )
-    dts = _rows(
-        bundle_models.DistinctTextRow, [(1, "重叠文本", "", v72), (2, "保留文本", "", v72)], **fl
-    )
-    tr_r = [(1, "1001", v72, "7.2", "7.2-7.2.50"), (2, "1002", v72, "7.2", "7.2-7.2.50")]
-    ef_r = [(1, p, t, t, 20, 25, 2, 2), (2, k, t, t, 15, 18, 1, 1), (3, o, t, f, 10, 0, 1, 0)]
-    er_r = [("1001", p, t, t, 4, 2, 5, 3), ("1002", p, t, t, 10, 1, 11, 1)]
-    er_r += [("1001", k, t, t, 7, 4, 8, 2), ("1001", o, t, f, 3, 1, 0, 0)]
-    fc_r = [(p, "REL"), (p, "BETA"), (k, "REL"), (k, "BETA"), (o, "REL")]
-    ed_rows = [
-        bundle_models.ExcelDiffRow(
-            channel="REL",
-            locale="CHS",
-            filename=k,
-            change_kind="modified",
-            modified_records=1,
-            diff_zstd=b"rel-diff",
-        ),
-        bundle_models.ExcelDiffRow(
-            channel="BETA",
-            locale="CHS",
-            filename=k,
-            change_kind="modified",
-            modified_records=1,
-            diff_zstd=b"beta-diff",
-        ),
-        bundle_models.ExcelDiffRow(
-            channel="REL",
-            locale="CHS",
-            filename=o,
-            change_kind="added",
-            added_records=1,
-            diff_zstd=b"rel-only-add",
-        ),
-    ]
-    cid = "quest:1"
-    col = [{"collection_id": cid, "kind": "quest", "line_count": 1, "conversation_count": 1}]
-    conv = [
-        {
-            "conversation_id": 1,
-            "conv_key": f"{cid}/talk:1:1:0",
-            "collection_id": cid,
-            "source_kind": "talk",
-            "line_count": 1,
-        }
-    ]
-    ln = _rows(dialogue_models.DialogueLineRecord, [(1, 1, cid, 0, 1, "1001", 1)])
-    dlg_dict = _DLG_EMPTY | {"version": "7.2", "collections": col, "conversations": conv}
-    dlg_dict["dialogue_lines"] = ln
-    dlg = msgspec.convert(dlg_dict, dialogue_models.DialogueBuildResult)
-    sqlite_writer_mod.write_text_tables(
-        conn,
-        versions=vers,
-        distinct_texts=dts,
-        text_records=_rows(bundle_models.TextRecordRow, tr_r, **fl),
-        readable_titles=[],
-        excel_files=_rows(bundle_models.ExcelFileRow, ef_r),
-        excel_refs=_rows(bundle_models.ExcelRefRow, er_r),
-        changelog_entries=[],
-        excel_file_contents=_rows(bundle_models.ExcelFileContentRow, fc_r, **cf),
-        excel_diffs=ed_rows,
-        dialogue_result=dlg if single_pass else None,
-    )
-    sqlite_writer_mod.write_dialogue_tables(conn, dlg)
-
-
-@pytest.mark.parametrize("single_pass", [False, True])
-def test_prune_dialogue_excel_overlap_reconciles_rel_metrics_and_keeps_beta(
-    tmp_path: Path, single_pass: bool
-) -> None:
-    conn, staging_path = sqlite_writer_mod.open_sqlite_staging(
-        tmp_path / f"prune_{int(single_pass)}.sqlite"
-    )
-    try:
-        _seed_dialogue_excel_overlap_db(conn, single_pass=single_pass)
-        if not single_pass:
-            assert sqlite_writer_mod.prune_dialogue_excel_overlap(conn) == (2, 3)
-        r_cols = "text_key,file_id,in_rel,in_beta,first_line_rel,match_count_rel,"
-        r_sql = f"SELECT {r_cols}first_line_beta,match_count_beta FROM text_excel_refs"
-        refs = {(tk, fid): tuple(rest) for tk, fid, *rest in conn.execute(r_sql)}
-        exp_r = {("1001", 1): (0, 1, 0, 0, 5, 3), ("1002", 1): (1, 1, 10, 1, 11, 1)}
-        assert refs == exp_r | {("1001", 2): (0, 1, 0, 0, 8, 2)}
-        f_sql = "SELECT filename,in_rel,in_beta,line_count_rel,line_count_beta,"
-        f_sql += "hash_count_rel,hash_count_beta FROM excel_files"
-        files = {fn: tuple(rest) for fn, *rest in conn.execute(f_sql)}
-        exp_f = {"PartialExcel": (1, 1, 20, 25, 1, 2), "FullRelPrunedKeepBeta": (0, 1, 0, 18, 0, 1)}
-        assert files == exp_f
-        c_rows = conn.execute("SELECT file_id, channel FROM excel_file_contents")
-        assert {(fid, ch) for fid, ch in c_rows} == {(1, "REL"), (1, "BETA"), (2, "BETA")}
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert "excel_blobs" not in tables and "excel_diff_blobs" not in tables
-        cl_sql = "SELECT filename, channel, diff_zstd FROM excel_changelogs"
-        got_cl = {(r[0], r[1], bytes(r[2])) for r in conn.execute(cl_sql)}
-        assert got_cl == {("FullRelPrunedKeepBeta", "BETA", b"beta-diff")}
-        with pytest.raises(sqlite3.IntegrityError):
-            conn.execute(
-                "INSERT INTO excel_changelogs (channel, locale, filename, change_kind) "
-                "VALUES ('REL', 0, 'BadRemoved', 'removed')"
-            )
-    finally:
-        conn.close()
-        staging_path.unlink(missing_ok=True)
-
-
-def test_extract_textmap_delta_edge_cases(tmp_path: Path) -> None:
-    repo = tmp_path / "delta_repo"
-    s0 = {"TextMap/TextMapCHS.json": '{\r\n    "1": "一",\r\n    "2": "二",\r\n    "3": "三"\r\n}'}
-    s1 = dict(s0)
-    s2 = {
-        "TextMap/TextMapCHS.json": '{\r\n    "1": "一",\r\n    "2": "二改",\r\n    "4": "四"\r\n}'
-    }
-    s3 = {
-        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "2": "二改",\n  "4": "四",\n  "5": "五"\n}'
-    }
-    s4 = {
-        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "2": "二改",\n  "4": "四"\n}',
-        "TextMap/TextMap_MediumCHS.json": '{\n  "4": "四",\n  "5": "五",\n  "6": "六"\n}',
-    }
-    s5 = {
-        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "2": "二改",\n  "4": "四",\n  "7": "七"\n}',
-        "TextMap/TextMap_MediumCHS.json": '{\n  "4": "四",\n  "5": "五改",\n  "6": "六"\n}',
-    }
-    s6 = {
-        "TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "4": "主版本"\n}',
-        "TextMap/TextMap_MediumCHS.json": '{\n  "4": "中版本",\n  "6": "六"\n}',
-    }
-    s7 = {"TextMap/TextMapCHS.json": '{\n  "1": "一",\n  "1": "一",\n  "8": "八"\n}'}
-    s8: dict[str, str] = {"Readable/CHS/empty.txt": "placeholder"}
-    s9 = {"TextMap/TextMapCHS.json": '{\n  "9": "九"\n}'}
-    shas = fx.make_git_repo(
-        repo,
-        [
-            ("1.0", s0),
-            ("1.1", s1),
-            ("1.2", s2),
-            ("1.3", s3),
-            ("1.4", s4),
-            ("1.5", s5),
-            ("1.6", s6),
-            ("1.7", s7),
-            ("1.8", s8),
-            ("1.9", s9),
-        ],
-    )
-    state = tx_ext.TextMapDeltaState()
-    reconstructed: dict[str, str] = {}
-    for idx, sha in enumerate(shas):
-        label = f"1.{idx}"
-        with GitSnapshotReader(repo, sha) as rdr:
-            expected = tx_ext.extract_textmap(rdr, "CHS", version_label=label)
-            is_delta, removed, changed = tx_ext.extract_textmap_delta(
-                rdr, "CHS", version_label=label, state=state
-            )
-            if not is_delta:
-                reconstructed = dict(changed)
-            else:
-                for key in removed:
-                    reconstructed.pop(key, None)
-                reconstructed.update(changed)
-            assert reconstructed == expected, f"mismatch at {label}"
-
-
-def test_run_text_pipeline_beta_doc_ids_and_preloaded_boot_parity(tmp_path: Path) -> None:
-    ws = fx.build_synthetic_workspace(tmp_path)
-    subs = load_substitutions(ws.substitutions_path)
-    with load_timeline(ws.sources_path, registry_path=ws.registry_path) as timeline:
-        serial = run_text_pipeline(
-            timeline, substitutions=subs, schemas=ws.schemas_dir, max_workers=1
-        )
-        parallel = run_text_pipeline(
-            timeline, substitutions=subs, schemas=ws.schemas_dir, max_workers=2
-        )
-        assert msgspec.msgpack.encode(parallel) == msgspec.msgpack.encode(serial)
-        assert serial.latest_beta_textmap_doc_ids is not None
-        assert serial.latest_beta_subtitle_doc_ids is not None
-        assert serial.latest_rel_subtitle_doc_ids is not None
-        exp_beta_tm: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
-        exp_beta_sub: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
-        for rec in serial.text_records:
-            if rec.in_latest_beta:
-                if rec.text_source == "TextMap":
-                    exp_beta_tm[rec.locale][rec.text_key] = rec.doc_id
-                elif rec.text_source == "Subtitle":
-                    exp_beta_sub[rec.locale][rec.text_key] = rec.doc_id
-        assert serial.latest_beta_textmap_doc_ids == exp_beta_tm
-        assert serial.latest_beta_subtitle_doc_ids == exp_beta_sub
-
-        boot_map: dict[Channel, TextBootData] = {}
-        for ch, snap in (("REL", timeline.latest_rel), ("BETA", timeline.latest_beta)):
-            if snap is None:
-                continue
-            fmap = fx.canonical_field_mapping(snap.version.label, include_dialogue=False)
-            raw: dict[Locale, dict[str, str]] = {
-                loc: tx_ext.extract_textmap(
-                    snap.primary_reader, loc, version_label=snap.version.label
-                )
-                for loc in ("CHS", "EN")
-            }
-            man = tx_meta.extract_manual_textmap_for_snapshot(snap.primary_reader, fmap, raw)
-            tkeys = tx_meta.collect_readable_title_hash_keys(snap.primary_reader, fmap)
-            titles: dict[Locale, dict[str, str]] = {
-                loc: {k: raw[loc][k] for k in tkeys if k in raw[loc]} for loc in ("CHS", "EN")
-            }
-            vh = tuple(tx_excel.build_valid_hash_ints(raw["CHS"].keys() | raw["EN"].keys()))
-            boot_map[ch] = TextBootData(
-                valid_hash_ints=vh, manual_textmap=man, title_textmaps=titles
-            )
-
-        serial_pre = run_text_pipeline(
-            timeline,
-            substitutions=subs,
-            schemas=ws.schemas_dir,
-            max_workers=1,
-            preloaded_boot=boot_map,
-        )
-        with log_mod.spawn_executor(2) as pool:
-            parallel_pre = run_text_pipeline(
-                timeline,
-                substitutions=subs,
-                schemas=ws.schemas_dir,
-                max_workers=2,
-                preloaded_boot=boot_map,
-                executor=pool,
-            )
-        assert msgspec.msgpack.encode(serial_pre) == msgspec.msgpack.encode(serial)
-        assert msgspec.msgpack.encode(parallel_pre) == msgspec.msgpack.encode(serial)
-
-
-def test_chunk_merger_and_finalize_from_chunk_match_aggregator() -> None:
-    vers = [parse_version(lbl) for lbl in ("7.0", "7.1", "7.2", "7.3", "7.3.50")]
-    tm_snaps: list[dict[str, str]] = [
-        {"1": "风起", "2": "重复文案", "3": "风起"},
-        {"1": "风起", "2": "变更文案", "4": "带注音"},
-        {},
-        {"1": "风起", "2": "变更文案", "4": "带注音", "5": "新增"},
-        {"1": "风起", "2": "测服文案", "5": "新增"},
-    ]
-    sub_snaps: list[dict[str, str]] = [
-        {"s1": "字幕一"},
-        {"s1": "字幕一"},
-        {},
-        {"s1": "字幕二"},
-        {"s1": "字幕二"},
-    ]
-
-    def _norm_with_ruby(changed: _StrMap) -> tuple[list[tuple[str, str]], dict[str, str]]:
-        items = [(k, changed[k]) for k in sorted(changed) if changed[k]]
-        rubies = {k: '[{"text":"注"}]' for k, v in items if v == "带注音"}
-        return items, rubies
-
-    capture_codes = {vers[1].code, vers[3].code, vers[4].code}
-    direct = TextAggregator(capture_version_codes=capture_codes, locales=("CHS",))
-    prev_cache: SourceDeltaCache | None = None
-    for i, ver in enumerate(vers):
-        prev_cache = direct.add_locale_snapshot_with_raw_textmap(
-            version=ver,
-            seq_idx=i,
-            bit_idx=i,
-            locale="CHS",
-            raw_textmap=tm_snaps[i],
-            prev_textmap_cache=prev_cache,
-            normalize_textmap=_norm_with_ruby,
-            raw_subtitle=sub_snaps[i],
-        )
-    direct_res = direct.finalize(doc_id_offset=10)
-
-    chunks = []
-    for start, end in ((0, 2), (2, 3), (3, 5)):
-        part = TextAggregator(locales=("CHS",))
-        for i in range(start, end):
-            part.add_locale_snapshot_with_raw_textmap(
-                version=vers[i],
-                seq_idx=i,
-                bit_idx=i,
-                locale="CHS",
-                raw_textmap=tm_snaps[i],
-                prev_textmap_cache=None,
-                normalize_textmap=_norm_with_ruby,
-                raw_subtitle=sub_snaps[i],
-            )
-        chunks.append(part.export_chunk("CHS"))
-
-    merger = ChunkMerger(locale="CHS", capture_version_codes=capture_codes)
-    for chunk in chunks:
-        merger.merge_chunk(chunk)
-    assert merger.distinct_count == len(direct_res.distinct_texts)
-    assert [v.code for v in merger.version_presence()] == [v.code for v in vers]
-    merged_res = merger.finalize(doc_id_offset=10)
-    assert msgspec.msgpack.encode(merged_res) == msgspec.msgpack.encode(direct_res)
-
-    merger2 = ChunkMerger(locale="CHS")
-    for chunk in chunks:
-        merger2.merge_chunk(chunk)
-    exported = merger2.export_chunk()
-    finalized = finalize_from_chunk(
-        exported,
-        merged_versions=exported.versions,
-        doc_id_offset=10,
-        capture_version_codes=capture_codes,
-    )
-    assert msgspec.msgpack.encode(finalized) == msgspec.msgpack.encode(direct_res)
-
-    bad_merger = ChunkMerger(locale="CHS")
-    bad_merger.merge_chunk(chunks[2])
-    with pytest.raises(ValueError, match="strictly increasing"):
-        bad_merger.merge_chunk(chunks[0])
-
-
-def test_extract_excel_dual_snapshot_data_and_top_level_byte_spans() -> None:
-    same_no_delta = [
-        {"id": 1, "titleTextMapHash": 100001},
-        {"id": 2, "titleTextMapHash": 100002},
-    ]
-    same_with_delta = [
-        {"id": 1, "titleTextMapHash": 100001},
-        {"id": 2, "titleTextMapHash": 200002},
-    ]
-    rel_only = [{"id": 10, "nameTextMapHash": 100001}]
-    beta_only = {"k1": {"id": 20, "nameTextMapHash": 200002}, "k2": {"id": 21}}
-    rel_reader = fx.MemoryReader(
-        {
-            "ExcelBinOutput/SameNoDeltaExcelConfigData.json": same_no_delta,
-            "ExcelBinOutput/SameDeltaHitExcelConfigData.json": same_with_delta,
-            "ExcelBinOutput/RelOnlyExcelConfigData.json": rel_only,
-        }
-    )
-    beta_reader = fx.MemoryReader(
-        {
-            "ExcelBinOutput/SameNoDeltaExcelConfigData.json": same_no_delta,
-            "ExcelBinOutput/SameDeltaHitExcelConfigData.json": same_with_delta,
-            "ExcelBinOutput/BetaOnlyExcelConfigData.json": beta_only,
-        }
-    )
-    rel_vh = {100001, 100002}
-    beta_vh = {100001, 100002, 200002}
-    items = [
-        (2, "ExcelBinOutput/SameNoDeltaExcelConfigData.json", "SameNoDeltaExcelConfigData"),
-        (2, "ExcelBinOutput/SameDeltaHitExcelConfigData.json", "SameDeltaHitExcelConfigData"),
-        (0, "ExcelBinOutput/RelOnlyExcelConfigData.json", "RelOnlyExcelConfigData"),
-        (1, "ExcelBinOutput/BetaOnlyExcelConfigData.json", "BetaOnlyExcelConfigData"),
-    ]
-    got_rel, got_beta = tx_excel.extract_excel_dual_snapshot_data(
-        rel_reader,
-        beta_reader,
-        rel_valid_hashes=rel_vh,
-        beta_valid_hashes=beta_vh,
-        items=items,
-    )
-    exp_rel = tx_excel.extract_excel_snapshot_data(rel_reader, (), valid_text_hashes=rel_vh)
-    exp_beta = tx_excel.extract_excel_snapshot_data(beta_reader, (), valid_text_hashes=beta_vh)
-    assert msgspec.msgpack.encode(dict(sorted(got_rel.items()))) == msgspec.msgpack.encode(
-        dict(sorted(exp_rel.items()))
-    )
-    assert msgspec.msgpack.encode(dict(sorted(got_beta.items()))) == msgspec.msgpack.encode(
-        dict(sorted(exp_beta.items()))
-    )
-    assert "200002" not in got_rel["SameDeltaHitExcelConfigData"].ref_positions
-    assert "200002" in got_beta["SameDeltaHitExcelConfigData"].ref_positions
-
-    canon_list = msgspec.json.format(msgspec.json.encode(same_with_delta), indent=2) + b"\n"
-    spans_list = excel_loc.find_top_level_record_byte_spans(canon_list, is_dict_of_dicts=False)
-    assert len(spans_list) == 2
-    assert (
-        msgspec.json.decode(canon_list[spans_list[0][0] : spans_list[0][1]].rstrip(b","))
-        == same_with_delta[0]
-    )
-    assert (
-        msgspec.json.decode(canon_list[spans_list[1][0] : spans_list[1][1]].rstrip(b","))
-        == same_with_delta[1]
-    )
-
-    canon_dict = msgspec.json.format(msgspec.json.encode(beta_only), indent=2) + b"\n"
-    spans_dict = excel_loc.find_top_level_record_byte_spans(canon_dict, is_dict_of_dicts=True)
-    assert len(spans_dict) == 2
-    assert b'"k1"' in canon_dict[spans_dict[0][0] : spans_dict[0][1]]
-    assert b'"k2"' in canon_dict[spans_dict[1][0] : spans_dict[1][1]]
-
-
-def test_extract_textmap_delta_chunked_large_sorted_and_transitions() -> None:
-    def _dump_lines(entries: Sequence[tuple[str, str]]) -> bytes:
-        body = ",\n".join(f'  "{k}": "{v}"' for k, v in entries)
-        return f"{{\n{body}\n}}\n".encode()
-
-    chs_pad = "蒙德城的风吹过翠绿的草原与高塔" * 6
-    en_pad = "The wind of Mondstadt blows across emerald meadows and towers " * 4
-    chs_base = [(f"{100000 + i}", f"{chs_pad}{i}。") for i in range(13_500)]
-    chs_mod = [
-        (k, (f"{chs_pad}改{k}。" if idx in (5, 7000, 13499) else v))
-        for idx, (k, v) in enumerate(chs_base)
-        if idx != 4000
-    ]
-    chs_mod.append(("999999", f"{chs_pad}新增。"))
-    chs_mod.sort(key=lambda pair: pair[0])
-    chs_unsorted = list(reversed(chs_mod[:200])) + chs_mod[200:]
-    chs_med = [("888888", "中文本条目。")]
-
-    en_base = [(f"{100000 + i}", f"{en_pad}{i}.") for i in range(15_000)]
-    en_mod = [
-        (k, (f"{en_pad}mod {k}." if idx in (10, 8000, 14999) else v))
-        for idx, (k, v) in enumerate(en_base)
-        if idx != 5000
-    ]
-    en_mod.append(("999999", f"{en_pad}added."))
-    en_mod.sort(key=lambda pair: pair[0])
-
-    chs_readers = [
-        fx.MemoryReader({"TextMap/TextMapCHS.json": _dump_lines(chs_base)}),
-        fx.MemoryReader({"TextMap/TextMapCHS.json": _dump_lines(chs_mod)}),
-        fx.MemoryReader({"TextMap/TextMapCHS.json": _dump_lines(chs_unsorted)}),
-        fx.MemoryReader(
-            {
-                "TextMap/TextMapCHS.json": _dump_lines(chs_mod),
-                "TextMap/TextMap_MediumCHS.json": _dump_lines(chs_med),
-            }
-        ),
-    ]
-    en_readers = [
-        fx.MemoryReader({"TextMap/TextMapEN.json": _dump_lines(en_base)}),
-        fx.MemoryReader({"TextMap/TextMapEN.json": _dump_lines(en_mod)}),
-    ]
-    for loc, readers in (("CHS", chs_readers), ("EN", en_readers)):
-        state = tx_ext.TextMapDeltaState()
-        reconstructed: dict[str, str] = {}
-        for idx, rdr in enumerate(readers):
-            label = f"5.{idx}"
-            expected = tx_ext.extract_textmap(rdr, loc, version_label=label)
-            is_delta, removed, changed = tx_ext.extract_textmap_delta(
-                rdr, loc, version_label=label, state=state
-            )
-            if not is_delta:
-                reconstructed = dict(changed)
-            else:
-                for key in removed:
-                    reconstructed.pop(key, None)
-                reconstructed.update(changed)
-            assert reconstructed == expected, f"chunked delta mismatch at {loc} {label}"
-
-
-def test_build_changelogs_locale_subset_matches_full() -> None:
-    v71, v72, v7250 = encode_version("7.1"), encode_version("7.2"), encode_version("7.2.50")
-    captured: dict[int, dict[tuple[Locale, TextSource], dict[str, int]]] = {
-        v71: {("CHS", "TextMap"): {"1": 1}, ("EN", "TextMap"): {"1": 3}},
-        v72: {("CHS", "TextMap"): {"1": 2, "2": 2}, ("EN", "TextMap"): {"1": 4, "2": 4}},
-        v7250: {("CHS", "TextMap"): {"1": 1, "2": 2}, ("EN", "TextMap"): {"1": 3, "2": 4}},
-    }
-    texts = {1: "旧中文", 2: "新中文", 3: "Old EN", 4: "New EN"}
-    full = build_changelogs(
-        captured_snapshots=captured,
-        latest_rel_code=v72,
-        previous_rel_code=v71,
-        latest_beta_code=v7250,
-        previous_beta_base_code=v72,
-        distinct_text_by_doc_id=texts,
-    )
-    chs_only = build_changelogs(
-        captured_snapshots=captured,
-        latest_rel_code=v72,
-        previous_rel_code=v71,
-        latest_beta_code=v7250,
-        previous_beta_base_code=v72,
-        distinct_text_by_doc_id=texts,
-        locales=("CHS",),
-    )
-    en_only = build_changelogs(
-        captured_snapshots=captured,
-        latest_rel_code=v72,
-        previous_rel_code=v71,
-        latest_beta_code=v7250,
-        previous_beta_base_code=v72,
-        distinct_text_by_doc_id=texts,
-        locales=("EN",),
-    )
-    combined = [
-        *[e for e in chs_only if e.channel == "REL"],
-        *[e for e in en_only if e.channel == "REL"],
-        *[e for e in chs_only if e.channel == "BETA"],
-        *[e for e in en_only if e.channel == "BETA"],
-    ]
-    assert combined == full
-
-
-def test_batch_tree_object_sizes_and_wide_parallel_text_pipeline_parity(tmp_path: Path) -> None:
-    rel_versions = [
-        "5.0",
-        "5.1",
-        "5.2",
-        "5.3",
-        "5.4",
-        "5.5",
-        "5.6",
-        "5.7",
-        "5.8",
-        "6.0",
-        "6.1",
-        "6.2",
-    ]
-    beta_versions = ["6.2.50", "6.2.51"]
-    shared_excel = [{"id": 1, "titleTextMapHash": 1001}]
-    beta_hit_excel = [{"id": 1, "titleTextMapHash": 1001}, {"id": 2, "titleTextMapHash": 2002}]
-    rel_commits_in: list[tuple[str, dict[str, bytes]]] = []
-    for idx, ver in enumerate(rel_versions):
-        chs = {"1001": f"基础文案{idx // 3}", str(1100 + idx): f"版本{ver}文案"}
-        en = {"1001": f"Base text {idx // 3}", str(1100 + idx): f"Version {ver} text"}
-        files: dict[str, bytes] = {
-            "TextMap/TextMapCHS.json": msgspec.json.encode(chs),
-            "TextMap/TextMapEN.json": msgspec.json.encode(en),
-            "ExcelBinOutput/ManualTextMapConfigData.json": b"[]",
-            "ExcelBinOutput/LocalizationExcelConfigData.json": b"[]",
-            "ExcelBinOutput/DocumentExcelConfigData.json": b"[]",
-            "ExcelBinOutput/WeaponExcelConfigData.json": b"[]",
-            "ExcelBinOutput/SharedStaticExcelConfigData.json": msgspec.json.encode(shared_excel),
-            "ExcelBinOutput/SharedDeltaHitExcelConfigData.json": msgspec.json.encode(
-                beta_hit_excel
-            ),
-            "ExcelBinOutput/ChangingExcelConfigData.json": msgspec.json.encode(
-                [{"id": 1, "titleTextMapHash": 1100 + idx}]
-            ),
-        }
-        if idx >= 8:
-            files["TextMap/TextMap_MediumCHS.json"] = msgspec.json.encode(
-                {str(1500 + idx): f"中词条{ver}"}
-            )
-            files["TextMap/TextMap_MediumEN.json"] = msgspec.json.encode(
-                {str(1500 + idx): f"Medium {ver}"}
-            )
-        rel_commits_in.append((ver, files))
-
-    beta_commits_in: list[tuple[str, dict[str, bytes]]] = []
-    for b_idx, ver in enumerate(beta_versions):
-        chs = {"1001": "基础文案3", "1111": "版本6.2文案", "2002": f"测服新增{b_idx}"}
-        en = {"1001": "Base text 3", "1111": "Version 6.2 text", "2002": f"Beta add {b_idx}"}
-        files = {
-            "TextMap/TextMapCHS.json": msgspec.json.encode(chs),
-            "TextMap/TextMapEN.json": msgspec.json.encode(en),
-            "TextMap/TextMap_MediumCHS.json": msgspec.json.encode({"1511": "中词条6.2"}),
-            "TextMap/TextMap_MediumEN.json": msgspec.json.encode({"1511": "Medium 6.2"}),
-            "ExcelBinOutput/ManualTextMapConfigData.json": b"[]",
-            "ExcelBinOutput/LocalizationExcelConfigData.json": b"[]",
-            "ExcelBinOutput/DocumentExcelConfigData.json": b"[]",
-            "ExcelBinOutput/WeaponExcelConfigData.json": b"[]",
-            "ExcelBinOutput/SharedStaticExcelConfigData.json": msgspec.json.encode(shared_excel),
-            "ExcelBinOutput/SharedDeltaHitExcelConfigData.json": msgspec.json.encode(
-                beta_hit_excel
-            ),
-            "ExcelBinOutput/ChangingExcelConfigData.json": msgspec.json.encode(
-                [{"id": 1, "titleTextMapHash": 2002}]
-            ),
-        }
-        beta_commits_in.append((ver, files))
-
-    rel_repo, beta_repo = tmp_path / "rel_wide", tmp_path / "beta_wide"
-    rel_shas = fx.make_git_repo(rel_repo, rel_commits_in)
-    beta_shas = fx.make_git_repo(beta_repo, beta_commits_in)
-
-    tree_sizes = batch_tree_object_sizes(rel_repo, rel_shas, "TextMap")
-    assert len(tree_sizes) == len(rel_shas)
-    assert all(sz > 0 for sz in tree_sizes)
-    assert tree_sizes[8] > tree_sizes[7]
-    assert batch_tree_object_sizes(rel_repo, rel_shas[:2], "NoSuchTree") == [0, 0]
-
-    reg = fx.write_json(
-        tmp_path / "registry.json",
-        {
-            "rel-current": {
-                "kind": "git",
-                "channel": "REL",
-                "commits": dict(zip(rel_versions, rel_shas, strict=True)),
-            },
-            "beta-primary": {
-                "kind": "git",
-                "channel": "BETA",
-                "commits": dict(zip(beta_versions, beta_shas, strict=True)),
-            },
-        },
-    )
-    src = fx.write_json(
-        tmp_path / "sources.json",
-        {"rel-current": str(rel_repo), "beta-primary": str(beta_repo)},
-    )
-    schemas = {
-        "6.2": fx.canonical_field_mapping("6.2", include_dialogue=False),
-        "6.2.5x": fx.canonical_field_mapping("6.2.5x", include_dialogue=False),
-    }
-    subs = fx.default_substitutions()
-    with load_timeline(src, registry_path=reg) as timeline:
-        serial = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=1)
-        parallel = run_text_pipeline(timeline, substitutions=subs, schemas=schemas, max_workers=10)
-    assert msgspec.msgpack.encode(parallel) == msgspec.msgpack.encode(serial)
+    for nm_, bp, brc, sub_, ev, ehr, esp_, ecl in lag_c:
+        reg_d = {"rel-current": r_c, "beta-primary": bk_ | {"commits": bp}}
+        rg = fx.write_json(t / f"{nm_}.json", reg_d | {"beta-readable": bk_ | {"commits": brc}})
+        if nm_ == "rpw":
+            with timeline.load_timeline(lsrc, registry_path=rg) as tl:
+                lb = tl.latest_beta
+                assert lb is not None and not lb.readable_is_supplementary
+                assert lb.readable_version.label == "7.3.51"
+                srep = checks.check_active_substitutions(tl, substitutions_path=sub_p)
+                assert not srep.ok and [i.id for i in srep.unmapped_realnames] == ["999"]
+        for res in _sp(lsrc, rg, v73, sub_):
+            vb, trs = {v.label: v for v in res.versions}, res.text_records
+            assert res.effective_latest_beta["Readable"] == ev_(ev)
+            assert [vb[k].has_readable for k in bp] == ehr and _bcl_m(res, "Readable") == ecl
+            if esp_ is not None:
+                st = next(r for r in trs if (r.locale, r.text_source, r.text_key) == rk_)
+                assert st.in_latest_beta and st.spans_all == esp_
+    xr, c2, e2 = "SharedItem:1|Reverted:2", "2=稳态文案", "2=Stable text"
+    xb, c3, e3 = "SharedItem:1,3|Reverted:2|BetaEarlyAdded:3", "3=测服早增", "3=Beta early add"
+    m72 = _ms(f"1=七二文案|{c2}", f"1=Rel 7.2 text|{e2}", xr)
+    m50 = _ms(f"1=测服一版|2=临时改动|{c3}", f"1=Beta v1 text|2=Temp beta edit|{e3}", xb, True)
+    c51, e51 = f"1=测服二版|{c2}|{c3}|4=测服晚增", f"1=Beta v2 text|{e2}|{e3}|4=Beta late add"
+    sb0 = "BetaBookStay:早增测试书:Early Beta Book:早增书正文:Early book body|"
+    mb50 = _srd(f"{sb0}BetaBookMod:修订测试书:Edited Beta Book:测试书初版:Beta book draft")
+    sb1 = "BetaBookMod:修订测试书:Edited Beta Book:测试书修订:Beta book revised|"
+    mb51 = mb50 | _srd(f"{sb1}BetaBookNew:新增测试书:New Beta Book:测试书新增:Beta book added")
+    rl_ = [("7.2", m72), ("7.3", _ms(f"1=正式文案|{c2}", f"1=Rel 7.3 text|{e2}", xr))]
+    bt_ = [("7.3.50", m50), ("7.3.51", _ms(c51, e51, f"{xb}|BetaLateAdded:4", True))]
+    msp, mrp = mmt(t / "mb", rel=rl_, beta=bt_, beta_readable=[("7.3.50", mb50), ("7.3.51", mb51)])
+    mser, mpar = _sp(msp, mrp, v73, subs)
+    assert _ENC(mpar) == _ENC(mser)
+    tp_ = (("200001", "modified"), ("200002", "modified"), ("200004", "added"))
+    v7, rp_b = ("7.3", "7.3.51"), (("BetaBookMod", "modified"), ("BetaBookNew", "added"))
+    assert _bcl_m(mpar, "TextMap") == {(lc, k): m for k, m in tp_ for lc in types.LOCALES}
+    assert _bcl_m(mpar, "Readable") == {(lc, k): m for k, m in rp_b for lc in types.LOCALES}
+    sh, rv, ea, lt = map(_ex, ("SharedItem", "Reverted", "BetaEarlyAdded", "BetaLateAdded"))
+    bxk = {(d.locale, d.filename): d.change_kind for d in mpar.excel_diffs if d.channel == "BETA"}
+    for loc in types.LOCALES:
+        assert bxk[(loc, ea)] == bxk[(loc, lt)] == "added" and bxk[(loc, sh)] == "modified"
+        assert (loc, rv) not in bxk
+        assert all(bxk[(loc, _ex(f"BatchBeta{i}"))] == "added" for i in range(8))
+    bbf(mpar, mout := t / "mb_b")
+    with q.BundleSearcher(mout, manifest_sha256=None) as s:
+        ex_s, gf = s.excel, partial(s.excel.get_diff, channel="BETA")
+        _has(s.manifest, latest_rel="7.3", previous_rel="7.2", latest_beta="7.3.51")
+        assert s.manifest.previous_beta_base == "7.3.50"
+        cs_l = (("CHS", "正式文案", "测服二版"), ("EN", "Rel 7.3 text", "Beta v2 text"))
+        for loc, o_, n_ in cs_l:
+            bc_, sd_ = ex_s.changelog(channel="BETA", locale=loc), gf(sh, locale=loc)
+            assert (bc_.from_version, bc_.to_version) == (sd_.from_version, sd_.to_version) == v7
+            bf = {e.filename: e.change_kind for e in bc_.entries}
+            assert bf[ea] == bf[lt] == "added" and bf[sh] == "modified" and rv not in bf
+            sr_ = [(r.change_kind, r.record_id) for r in sd_.records]
+            assert sr_ == [("modified", "1"), ("added", "2")]
+            f0_ = sd_.records[0].fields[0]
+            assert isinstance(f0_, el.ModifiedExcelField) and f0_.diff == cdb(o_, n_, locale=loc)
+        ed_, bfs = gf(ea), {f.filename: f.diff for f in ex_s.list_files(channel="BETA").files}
+        assert (ed_.from_version, ed_.to_version) == v7 and ed_.counts.change_kind == "added"
+        ed_f, edet = bfs[ea], ex_s.get_file(ea, channel="BETA").diff
+        assert bfs[rv] is None and all(d and d.change_kind == "added" for d in (ed_f, edet))
+        bh_ = _srch(s, channel="BETA", changelog="all").hits
+        tmap = {(h.text_source, k.text_key): h.change for h in bh_ for k in h.keys}
+        assert set(tmap) == {("TextMap", k) for k, _ in tp_} | {("Readable", k) for k, _ in rp_b}
+        for k_, o_, n_ in (("200001", "测服一版", "测服二版"), ("200002", "临时改动", "稳态文案")):
+            chg = tmap[("TextMap", k_)]
+            assert isinstance(chg, mc_) and chg.diff == cdb(o_, n_, locale="CHS")
+    rvers = [*(f"5.{i}" for i in range(9)), "6.0", "6.1", "6.2"]
+    en_s = "ManualTextMapConfigData LocalizationExcelConfigData DocumentExcelConfigData"
+    exl = {f"ExcelBinOutput/{n}.json": b"[]" for n in (*en_s.split(), "WeaponExcelConfigData")}
+    exl[_ex("SharedStatic", 1)] = je([{"id": 1, th: 1001}])
+    exl[_ex("SharedDeltaHit", 1)] = je([{"id": 1, th: 1001}, {"id": 2, th: 2002}])
+    bc_in = [_wf(i, v, True) for i, v in enumerate(("6.2.50", "6.2.51"))]
+    wsp, wrp = mmt(t / "wide", rel=[_wf(i, v) for i, v in enumerate(rvers)], beta=bc_in)
+    rcm = _DEC(wrp.read_bytes(), type=dict[str, dict[str, object]])["rel-current"]["commits"]
+    assert isinstance(rcm, dict)
+    rshas, bts = [str(s) for s in rcm.values()], git_reader.batch_tree_object_sizes
+    ts = bts(t / "wide/rel", rshas, "TextMap")
+    assert len(ts) == len(rvers) and all(x > 0 for x in ts) and ts[8] > ts[7]
+    assert bts(t / "wide/rel", rshas[:2], "NoSuchTree") == [0, 0]
+    ws1, ws10 = _sp(wsp, wrp, ("6.2", "6.2.5x"), subs, 10)
+    assert _ENC(ws10) == _ENC(ws1)

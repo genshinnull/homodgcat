@@ -1,184 +1,70 @@
 from __future__ import annotations
 
-from typing import Literal
+from functools import partial
 
-import pytest
+from homodgcat.core import ruby
+from homodgcat.text import normalize as nm
 
-from homodgcat.core.ruby import RubyAnnotation, decode_ruby_annotations
-from homodgcat.core.types import Locale
-from homodgcat.text.normalize import (
-    find_unmapped_realname_ids,
-    normalize_raw_textmap,
-    normalize_text,
-)
+from . import _fixtures as fx
 
-from ._fixtures import default_substitutions
-
-_SUBSTITUTIONS = default_substitutions()
-_ZW = "\u200b\u200c\u200d\u2060"
-type _RubySpec = tuple[int, str, Literal["S", "D"] | None]
-_MANUAL_TEXTMAPS: dict[Locale, dict[str, str]] = {
-    "CHS": {"HERO_M": "哥哥", "HERO_F": "妹妹"},
-    "EN": {"HERO_M": "Brother", "HERO_F": "Sister"},
-}
-_RICH = (
-    "<color=#FFD780FF><size=24><I>Venti</I></size></color><c1>A</c1><c2>B</c2><c3>C</c3>"
-    "<multi>D</multi>{LINK#N101}link{/LINK}{SPRITE#UI_Icon_{INNER}}text"
-    "<center>E</center><right>F</right><title>G</title><region>H</region><image name=UI_Img/>"
-)
-_HE_SHE = ("{M#he}{F#she}", "{M#he} {F#she}", "{F#she}{M#he}", "{F#she} {M#he}")
-_SPRITE = ("{SPRITE_JOYPAD_ICON#123}", "{{SPRITE_JOYPAD_ICON#123}}")
-_LAY_MIX = "{LAYOUT_PC#Press E} then {LAYOUT_PS#Hold R2}{LAYOUT_MOBILE#Hold}"
-_REAL_MIX = "{NICKNAME} met {REALNAME[ID(1)|HOSTONLY(true)]} and {REALNAME[ID(2)]}"
-_CLEAN = (
-    "Plain English sentence.",
-    "蒙德城的微风吹过果酒湖。",
-    "#Hashtag without braces stays intact",
-    "##Double hash without braces",
-    "Single\nnewline\n\nand double newline",
-    "Punctuation: []()!?/@$%^&*-+=|~`",
-    "A",
-    "数字123与English混合",
-)
-_EMPTY = (
-    "",
-    "   \t\n\r\u00a0  ",
-    "\ufeff\u200b\u200c\u200d\u2060",
-    "<color=#fff></color><image name=x/>",
-    "<i></i>",
-    "<I>   </I>",
-    "{{SPRITE_JOYPAD_ICON#123}}",
-    "{M#}{F#}",
-    "{LAYOUT_PC#   }{LAYOUT_PS#}",
-    "{RUBY#[S]only_ruby}",
-)
+_S, _K = fx.default_substitutions(), "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVW"
+_DATA = """\
+{NICKNAME}^{PLAYERAVATAR#SEXPRO[^HERO_M|HERO_F^{LAYOUT_MOBILE^{LAYOUT_PC^{LAYOUT_PS^\
+{SPRITE_JOYPAD_ICON#^{SPACE}^{NON_BREAK_SPACE}^{M#^{F#^<color=#^</color>^{REALNAME[ID(^\
+{RUBY#[^Brother^Sister^Traveler^Press E^Press L1^\\n^\n^\r^\t^\ufeff^\u00a0^\u200b^\u200c^\
+\u200d^\u2060^leading ^trailing ^space^Plain^title^newline^italic^HERO_M^HERO_F^MISSING^\
+SPRITE_^)|HOSTONLY(true)]}^)]}^he/she^ and ^without braces^hash with ^<I>^</I>^double ^alpha^\
+beta^~l~l^~9he}^~ashe}^Attack^~eS]^~eD]^~3#Tap}~4#@@@~x English sentence.;蒙德城的微风吹过果酒湖。;\
+#Hashtag ~J stays intact;##Double hash ~J;Single~l~z~Qand ~N~z;A;数字123与English混合;Punctuation:\
+ []()!?/@$%^&*-+=|~`;#~x ~y;~d999~G;~1~D_A|~D_B]}@@@;   ~n~l~m~p  ;~o~q~r~s~t;~bfff>~c<image \
+name=x/>;<i></i>;~L   ~M;{~6123}};~9}~a};~4#   }~5#};~Uonly_ruby}@@@ ~u~w^~u~w;Two  ~ws^Two ~ws;\
+#~u~K~0^~u~K旅行者;##~N~K~0^##~N~K旅行者;~9他}~a她} ~4#E}~5#L1}^他/她 E;~1~2]}^哥哥/妹妹;~oBOM \
+prefix^BOM prefix;CRLF~m~land~mCR^CRLF~land~lCR;Too~Q~lmany ~zs^Too~Qmany ~zs@@@~v~w ^~v~w;\
+#~7/~7^/;#~x  ~y^#~x ~y;#~0!^~h!;##~0!^##~h!;#~8Activity^Activity;~1~2]}^~f/~g;~9son}~a}^(son);\
+~9}~adaughter}^(daughter);~LItalic~M~I~bfff>colored~c^Italic~Icolored;##~7Heading^## Heading;\
+#Total Score Obtained:~7^Total Score Obtained:;#~bD3BC8EFF>Intro~c~8text^Intro text;\
+{MATEAVATAR#SEXPRO[ ~B | ~C ]}^~f/~g;NBSP~phere^NBSP here;~1~B|~D]}^~f/~D;~1~D|~C]}^~D/~g;\
+prefix ~9}~a} suffix^prefix suffix;~q#~7Trimmed~t^Trimmed;~3#}~5#~T}^~T;~W~i}~5#~T}^~i;A~8B~pC\
+~7D^A B C D;standalone ~9sir}~I~ama'am}~I~a}^standalone (sir)~I(ma'am) and;~W   }~5#~T}^Tap;\
+<i>~A</i>~I~LUPPER~M^~A~IUPPER;Press {~6UI_{INNER}}} now^Press now;~4#~i} then ~5#Hold R2}~3#\
+Hold}^~i then Hold R2;literal~k~z^literal~l~z;{~EPRESET#2101}~I{~EUI_1#icon}!^and !;Line ~v~l\
+next^Line trailing~lnext;~oA~kB~m~lC~mD^A~lB~lC~lD;  a~n~n  b   ~l  c  ~Q~Qd  ^a b~l c~Qd;\
+~6123}~j^~j;{~6123}}~j^~j;~0 met ~d1~F~I~d2~G^~h met Wanderer~ILittle Guy;~bFFD780FF><size=24>\
+~LVenti~M</size>~c<c1>A</c1><c2>B</c2><c3>C</c3><multi>D</multi>{LINK#N101}link{/LINK}{SPRITE#\
+UI_Icon_{INNER}}text<center>E</center><right>F</right><title>G</title><region>H</region><image\
+ name=UI_Img/>^VentiABCDlinktextEFGH;~R~S^~H;~R ~S^~H;~S~R^~H;~S ~R^~H;~O~q~P^~O~P;~O~r~P^~O~P;\
+~O~s~P^~O~P;~O~t~P^~O~P@@@~0 met ~d1~F~I~d2~G@@@~d1~G ~d99~G ~d42~F ~d99~G@@@#~0 ~d1~G@@@CHS^风起\
+~U风神}温迪^风起温迪^2:风神:S;EN^ab  ~Usp}  cd^ab cd^3:sp:S;EN^a~l~Vnl}~Q~lb^a~Qb^2:nl:D;CHS^\
+   ~ULead}A   ~VMid}  B   ~Q~Q{RUBY#Plain}C~UTail}   ^A B~QC^0:Lead:S,2:Mid:D,5:Plain:,6:Tail:S"""
 
 
-@pytest.mark.parametrize("locale", ["CHS", "EN"])
-@pytest.mark.parametrize("raw", _CLEAN)
-def test_normalize_text_preserves_clean_strings_verbatim(raw: str, locale: Locale) -> None:
-    res = normalize_text(raw, locale=locale, substitutions=_SUBSTITUTIONS)
-    assert res is not None and (res.text, res.rubies, res.ruby_json) == (raw, (), "")
-
-
-@pytest.mark.parametrize(
-    ("locale", "raw", "expected"),
-    [
-        ("CHS", " leading space", "leading space"),
-        ("EN", "trailing space ", "trailing space"),
-        ("CHS", "\ufeffBOM prefix", "BOM prefix"),
-        ("EN", "literal\\nnewline", "literal\nnewline"),
-        ("CHS", "CRLF\r\nand\rCR", "CRLF\nand\nCR"),
-        ("EN", "NBSP\u00a0here", "NBSP here"),
-        ("CHS", "Two  spaces", "Two spaces"),
-        ("EN", "Line trailing \nnext", "Line trailing\nnext"),
-        ("CHS", "Too\n\n\nmany newlines", "Too\n\nmany newlines"),
-        ("CHS", "#leading hash with {NICKNAME}", "leading hash with 旅行者"),
-        ("CHS", "##double hash with {NICKNAME}", "##double hash with 旅行者"),
-        ("EN", "<I>Italic</I> and <color=#fff>colored</color>", "Italic and colored"),
-        ("CHS", "{M#他}{F#她} {LAYOUT_PC#E}{LAYOUT_PS#L1}", "他/她 E"),
-        ("CHS", "{PLAYERAVATAR#SEXPRO[HERO_M|HERO_F]}", "哥哥/妹妹"),
-        ("EN", "#Plain title", "#Plain title"),
-        ("EN", "#Plain  title", "#Plain title"),
-        ("EN", "#{NICKNAME}!", "Traveler!"),
-        ("EN", "##{NICKNAME}!", "##Traveler!"),
-        ("EN", "#Total Score Obtained:{SPACE}", "Total Score Obtained:"),
-        ("EN", "#{SPACE}/{SPACE}", "/"),
-        ("EN", "#{NON_BREAK_SPACE}Activity", "Activity"),
-        ("EN", "#<color=#D3BC8EFF>Intro</color>{NON_BREAK_SPACE}text", "Intro text"),
-        ("EN", "##{SPACE}Heading", "## Heading"),
-        ("EN", "\u200b#{SPACE}Trimmed\u2060", "Trimmed"),
-        *[("EN", f"alpha{c}beta", "alphabeta") for c in "\u200b\u200c\u200d\u2060"],
-        ("EN", "\ufeffA\\nB\r\nC\rD", "A\nB\nC\nD"),
-        ("EN", "A{NON_BREAK_SPACE}B\u00a0C{SPACE}D", "A B C D"),
-        ("EN", "{PLAYERAVATAR#SEXPRO[HERO_M|HERO_F]}", "Brother/Sister"),
-        ("EN", "{MATEAVATAR#SEXPRO[ HERO_M | HERO_F ]}", "Brother/Sister"),
-        ("EN", "{PLAYERAVATAR#SEXPRO[HERO_M|MISSING]}", "Brother/MISSING"),
-        ("EN", "{PLAYERAVATAR#SEXPRO[MISSING|HERO_F]}", "MISSING/Sister"),
-        ("EN", "{PLAYERAVATAR#SEXPRO[MISS_A|MISS_B]}", "{PLAYERAVATAR#SEXPRO[MISS_A|MISS_B]}"),
-        *[("EN", s, "he/she") for s in _HE_SHE],
-        ("EN", "{M#son}{F#}", "(son)"),
-        ("EN", "{M#}{F#daughter}", "(daughter)"),
-        ("EN", "prefix {M#}{F#} suffix", "prefix suffix"),
-        ("EN", "standalone {M#sir} and {F#ma'am} and {F#}", "standalone (sir) and (ma'am) and"),
-        ("EN", "{LAYOUT_MOBILE#Tap}{LAYOUT_PC#Press E}{LAYOUT_PS#Press L1}", "Press E"),
-        ("EN", "{LAYOUT_MOBILE#Tap}{LAYOUT_PC#   }{LAYOUT_PS#Press L1}", "Tap"),
-        ("EN", "{LAYOUT_MOBILE#}{LAYOUT_PS#Press L1}", "Press L1"),
-        ("EN", _LAY_MIX, "Press E then Hold R2"),
-        ("EN", _REAL_MIX, "Traveler met Wanderer and Little Guy"),
-        ("EN", "{REALNAME[ID(999)]}", "{REALNAME[ID(999)]}"),
-        ("EN", _RICH, "VentiABCDlinktextEFGH"),
-        ("EN", "<i>italic</i> and <I>UPPER</I>", "italic and UPPER"),
-        *[("EN", f"{b}Attack", "Attack") for b in _SPRITE],
-        ("EN", "Press {{SPRITE_JOYPAD_ICON#UI_{INNER}}} now", "Press now"),
-        ("EN", "{SPRITE_PRESET#2101} and {SPRITE_UI_1#icon}!", "and !"),
-        ("EN", "  a\t\t  b   \n  c  \n\n\n\nd  ", "a b\n c\n\nd"),
-    ],
-)
-def test_normalize_text_ordered_rules(locale: Locale, raw: str, expected: str) -> None:
-    res = normalize_text(
-        raw, locale=locale, manual_textmap=_MANUAL_TEXTMAPS[locale], substitutions=_SUBSTITUTIONS
-    )
-    assert res is not None and (res.text, res.rubies, res.ruby_json) == (expected, (), "")
-
-
-def test_normalize_text_without_substitutions_preserves_placeholders() -> None:
-    res = normalize_text("#{NICKNAME} {REALNAME[ID(1)]}", locale="EN", substitutions=None)
-    assert res is not None and res.text == "{NICKNAME} {REALNAME[ID(1)]}"
-
-
-@pytest.mark.parametrize("empty_raw", _EMPTY)
-def test_normalize_text_empty_results_return_none(empty_raw: str) -> None:
-    assert normalize_text(empty_raw, locale="CHS", substitutions=_SUBSTITUTIONS) is None
-
-
-_RUBY_LONG = "   {RUBY#[S]Lead}A   {RUBY#[D]Mid}  B   \n\n\n\n{RUBY#Plain}C{RUBY#[S]Tail}   "
-_RUBY_EXP = ((0, "Lead", "S"), (2, "Mid", "D"), (5, "Plain", None), (6, "Tail", "S"))
-
-
-@pytest.mark.parametrize(
-    ("locale", "raw", "exp_text", "exp_rubies"),
-    [
-        ("CHS", "风起{RUBY#[S]风神}温迪", "风起温迪", ((2, "风神", "S"),)),
-        ("EN", "ab  {RUBY#[S]sp}  cd", "ab cd", ((3, "sp", "S"),)),
-        ("EN", "a\n{RUBY#[D]nl}\n\n\nb", "a\n\nb", ((2, "nl", "D"),)),
-        ("CHS", _RUBY_LONG, "A B\n\nC", _RUBY_EXP),
-    ],
-)
-def test_ruby_extraction_kinds_and_offset_remapping(
-    locale: Locale, raw: str, exp_text: str, exp_rubies: tuple[_RubySpec, ...]
-) -> None:
-    exp = tuple(RubyAnnotation(offset=o, text=t, kind=k) for o, t, k in exp_rubies)
-    res = normalize_text(raw, locale=locale, substitutions=_SUBSTITUTIONS)
-    assert res is not None and (res.text, res.rubies) == (exp_text, exp)
-    assert decode_ruby_annotations(res.ruby_json) == list(exp)
-
-
-def test_normalize_raw_textmap_sorting_and_sparse_rubies() -> None:
-    r = "风起{RUBY#[S]风神}温迪"
-    raw = {"3": r, "1": "Plain", "2": "   ", "4": r, "5": "alpha\u200bbeta", "6": _ZW}
-    items, rubies = normalize_raw_textmap(raw, locale="CHS")
-    assert items == [("1", "Plain"), ("3", "风起温迪"), ("4", "风起温迪"), ("5", "alphabeta")]
-    assert set(rubies) == {"3", "4"} and rubies["3"] == rubies["4"]
-    assert decode_ruby_annotations(rubies["3"]) == [RubyAnnotation(offset=2, text="风神", kind="S")]
-
-
-def test_unmapped_realname_detection_and_strict_mode() -> None:
-    assert find_unmapped_realname_ids("plain text", locale="EN", substitutions=_SUBSTITUTIONS) == ()
-    assert find_unmapped_realname_ids(_REAL_MIX, locale="EN", substitutions=_SUBSTITUTIONS) == ()
-    raw_bad = (
-        "{REALNAME[ID(1)]} and {REALNAME[ID(99)]} and "
-        "{REALNAME[ID(42)|HOSTONLY(true)]} and {REALNAME[ID(99)]}"
-    )
-    assert find_unmapped_realname_ids(raw_bad, locale="EN", substitutions=_SUBSTITUTIONS) == (
-        "99",
-        "42",
-    )
-    items, _ = normalize_raw_textmap(
-        {"1": _REAL_MIX}, locale="EN", substitutions=_SUBSTITUTIONS, strict_realnames=True
-    )
-    assert items == [("1", "Traveler met Wanderer and Little Guy")]
-    with pytest.raises(ValueError, match="42, 99"):
-        normalize_raw_textmap(
-            {"1": raw_bad}, locale="EN", substitutions=_SUBSTITUTIONS, strict_realnames=True
-        )
+def test_normalize_rules_empty_realnames_and_ruby() -> None:
+    nt, nrt, fur = nm.normalize_text, nm.normalize_raw_textmap, nm.find_unmapped_realname_ids
+    vs, rest = _DATA.split("@@@", 1)
+    for k, b in reversed(list(zip(_K, vs.split("^"), strict=True))):
+        rest = rest.replace(f"~{k}", b)
+    cs_, es, ct, et, real, bad, ns, rbs_s = rest.split("@@@")
+    mc, me = {"HERO_M": "哥哥", "HERO_F": "妹妹"}, {"HERO_M": "Brother", "HERO_F": "Sister"}
+    for lc, blob, mp in (("CHS", ct, mc), ("EN", et, me)):
+        qs = [tuple(p.split("^")) for p in blob.split(";")] + [(x, x) for x in cs_.split(";")]
+        for raw, exp in qs:
+            r = nt(raw, locale=lc, manual_textmap=mp, substitutions=_S)
+            assert r is not None and (r.text, r.rubies, r.ruby_json) == (exp, (), "")
+    assert all(nt(e, locale="CHS", substitutions=_S) is None for e in es.split(";"))
+    assert getattr(nt(ns, locale="EN", substitutions=None), "text", None) == ns[1:]
+    rb, z_ = rbs_s.split(";")[0].split("^")[1], es.split(";")[2][1:]
+    rd = {"3": rb, "1": "Plain", "2": "   ", "4": rb, "5": "alpha\u200bbeta", "6": z_}
+    its, rbs, dr = *nrt(rd, locale="CHS"), ruby.decode_ruby_annotations
+    assert its == [("1", "Plain"), ("3", "风起温迪"), ("4", "风起温迪"), ("5", "alphabeta")]
+    assert set(rbs) == {"3", "4"} and rbs["3"] == rbs["4"]
+    assert [(a.offset, a.text, a.kind) for a in dr(rbs["3"])] == [(2, "风神", "S")]
+    fs = [fur(t, locale="EN", substitutions=_S) for t in ("plain", real, bad)]
+    ne = partial(nrt, locale="EN", substitutions=_S, strict_realnames=True)
+    assert fs == [(), (), ("99", "42")]
+    assert ne({"1": real})[0] == [("1", "Traveler met Wanderer and Little Guy")]
+    fx.assert_raises(ValueError, ne, {"1": bad}, match="42, 99")
+    for loc, raw, et_, er_s in (p.split("^") for p in rbs_s.split(";")):
+        er = [(int(o), t, k or None) for o, t, k in (x.split(":") for x in er_s.split(","))]
+        r = nt(raw, locale="CHS" if loc == "CHS" else "EN", substitutions=_S)
+        assert r is not None and (r.text, dr(r.ruby_json)) == (et_, list(r.rubies))
+        assert [(a.offset, a.text, a.kind) for a in r.rubies] == er
