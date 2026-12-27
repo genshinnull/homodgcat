@@ -73,9 +73,26 @@
   const sumTxt = $derived(i18n.fmt(rt.talksSummary, { talks: n(tLen), lines: n(nLines) }));
   const hdr = $derived(p.heading ?? rt.sectionHeading);
   const vr = $derived.by(() => {
-    const { voiceConfig, voiceAudio, voicePlayer, copiedId, onCopyText: onCopyPath } = p;
+    const {
+      voiceConfig,
+      voiceAudio,
+      voicePlayer,
+      copiedId,
+      onCopyText: onCopyPath,
+      locale,
+      secondaryLocale,
+    } = p;
     const variant = "inline" as const;
-    return { voiceConfig, voiceAudio, voicePlayer, copiedId, onCopyPath, variant };
+    return {
+      voiceConfig,
+      voiceAudio,
+      voicePlayer,
+      copiedId,
+      onCopyPath,
+      locale,
+      secondaryLocale: secondaryLocale ?? null,
+      variant,
+    };
   });
   function onToggle(id: number, open: boolean) {
     if (p.onToggleTalk) return p.onToggleTalk(id, open);

@@ -562,30 +562,17 @@
       "travelerLumine": "Lumine",
       "playingVoicePopover": "Playing voice audio (click to view controls)",
       "pausedVoicePopover": "Voice audio paused (click to view controls)",
-      "audioUnavailablePopover": "View voice file references (audio unavailable)",
-      "languageGroupLabel": "Voice audio language",
-      "languageUnavailable": "{language} audio unavailable for this line",
+      "audioUnavailablePopover": "View voice file references (unavailable in {locale})",
+      "scopedAction": "{scope}: {action}",
       "playAudio": "Play voice audio",
       "pauseAudio": "Pause voice audio",
       "loadingAudio": "Loading voice audio",
-      "audioUnavailable": "Audio unavailable in selected language",
+      "audioUnavailable": "Audio unavailable in {locale}",
       "playError": "Failed to load audio. Click Play to retry.",
       "seekLabel": "Seek voice audio",
       "downloadAudio": "Download voice audio",
       "downloadingAudio": "Downloading voice audio",
-      "downloadError": "Download failed. Click to retry.",
-      "languages": {
-        "zh-cn": "中文",
-        "en-us": "EN",
-        "ja-jp": "日本語",
-        "ko-kr": "한국어"
-      },
-      "languageNames": {
-        "zh-cn": "Chinese voice",
-        "en-us": "English voice",
-        "ja-jp": "Japanese voice",
-        "ko-kr": "Korean voice"
-      }
+      "downloadError": "Download failed. Click to retry."
     },
     "redacted": {
       "tabConversations": "Conversations",

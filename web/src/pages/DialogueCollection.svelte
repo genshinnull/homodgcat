@@ -254,7 +254,6 @@
   const voicePlayer = new VoiceAudioController({
     getVoiceConfig: () => p.voice_config ?? null,
     getVoiceAudio: () => p.voice_audio ?? {},
-    getLocale: () => loc,
   });
   const voiceProps = $derived({
     voiceConfig: p.voice_config ?? null,
@@ -269,13 +268,26 @@
   });
   const voiceMenu: VoiceMenuController = {
     open: (t, target, kb) => voicePop?.open(t, target, kb),
+    pinOpen: (t, target, kb) => voicePop?.pinOpen(t, target, kb),
     preview: (t, target) => voicePop?.preview(t, target),
     scheduleClose: (t, rel) => voicePop?.scheduleClose(t, rel),
+    close: (rf) => voicePop?.close(rf),
   };
   $effect(() => {
-    const k = `${poolKey}:${q.node ?? ""}`;
-    if (lastVoiceKey !== null && lastVoiceKey !== k) voicePlayer.stop();
+    const k = `${poolKey}:${loc}:${d.is_bounded ? "" : q.changes}:${q.node ?? ""}`;
+    if (lastVoiceKey !== null && lastVoiceKey !== k) {
+      voicePlayer.stop();
+      voicePop?.close(false);
+    }
     lastVoiceKey = k;
+  });
+  $effect(() => {
+    const allowed: readonly su.Locale[] = secLoc ? [loc, secLoc] : [loc];
+    void showTechIds;
+    untrack(() => {
+      voicePlayer.stopIfLocaleNot(allowed);
+      voicePop?.close(false);
+    });
   });
   onDestroy(() => ((destroyed = true), voicePlayer.dispose(), clip.dispose()));
 

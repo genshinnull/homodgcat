@@ -1,14 +1,17 @@
 <script lang="ts">
+  import CircleAlert from "@lucide/svelte/icons/circle-alert";
   import CircleCheck from "@lucide/svelte/icons/circle-check";
   import Heart from "@lucide/svelte/icons/heart";
+  import Pause from "@lucide/svelte/icons/pause";
+  import Play from "@lucide/svelte/icons/play";
   import ScrollText from "@lucide/svelte/icons/scroll-text";
 
   import * as dui from "@/components/dialogue/dialogue-ui.svelte";
   import type { LineActionTarget } from "@/components/dialogue/LineActionPopover.svelte";
   import type { SpeakerMenuTarget } from "@/components/dialogue/SpeakerActionPopover.svelte";
   import VoiceRefsList, {
-    buildVoiceLangOptions,
     type VoiceMenuController,
+    type VoiceMenuTarget,
     type VoiceRefsSharedProps,
   } from "@/components/dialogue/VoiceRefsList.svelte";
   import AnnotatedText from "@/components/search/AnnotatedText.svelte";
@@ -23,7 +26,7 @@
   import type { Channel, Locale } from "@/lib/search-url.ts";
   import { formatDialogueSpeaker } from "@/lib/text-render.ts";
   import { cn } from "@/lib/utils.ts";
-  import { getAvailableLanguagesForRefs as availLangs } from "@/lib/voice-audio.ts";
+  import * as va from "@/lib/voice-audio.ts";
 
   type Str = string | null;
   type S3 = readonly [Str, Str, Str];
@@ -31,6 +34,28 @@
   type Group = ds.PlayscriptGroup;
   type Hint = ds.ExitSinkHint;
   type ActMode = "inline" | "choice" | "floating";
+  type VoiceBtnItem = {
+    readonly menu: VoiceMenuController;
+    readonly target: VoiceMenuTarget;
+    readonly directRef: T.DialogueVoiceRefView | null;
+    readonly audioOn: boolean;
+    readonly playable: boolean;
+    readonly playing: boolean;
+    readonly loading: boolean;
+    readonly paused: boolean;
+    readonly error: boolean;
+    readonly label: string;
+    readonly title: string | undefined;
+    readonly Icon: dui.IconComp;
+    readonly cls: string;
+    readonly iCls: string;
+    readonly pillLabel?: string;
+    readonly key: string;
+  };
+  type VoiceColControl =
+    | { readonly kind: "button"; readonly item: VoiceBtnItem }
+    | { readonly kind: "twins"; readonly items: readonly VoiceBtnItem[] };
+
   interface Props extends Omit<VoiceRefsSharedProps, "onCopyPath"> {
     channel: Channel;
     conversation: T.ConversationView;
@@ -52,16 +77,16 @@
     onCopyPermalink: (convKey: string, nodeId: number) => void;
     onCopyLine: (id: string, text: string) => void;
   }
-  const DLG_A = { type: "button", "aria-haspopup": "dialog", "aria-expanded": "false" } as const;
+  const DLG_A = { "aria-haspopup": "dialog", "aria-expanded": "false" } as const;
   const VOICE_OK =
     "border-border-subtle bg-card text-foreground/80 hover:border-primary/50 hover:bg-accent hover:text-primary";
-  const VOICE_M = {
-    play: ["border-primary/50 bg-accent text-primary shadow-xs", "playingVoicePopover"],
-    pause: ["border-border bg-accent/60 text-accent-foreground", "pausedVoicePopover"],
-    off: ["text-muted-foreground/65", "openVoicePopover"],
-    ok: [VOICE_OK, "openVoicePopover"],
-    none: ["text-muted-foreground/65 hover:text-muted-foreground", "audioUnavailablePopover"],
-  } as const;
+  const VOICE_PLAY = "border-primary/50 bg-accent text-primary shadow-xs";
+  const VOICE_PAUSE = "border-border bg-accent/60 text-accent-foreground";
+  const VOICE_ERR = "border-destructive/50 bg-destructive/5 text-destructive";
+  const VOICE_OFF = "text-muted-foreground/65";
+  const VOICE_NONE = "text-muted-foreground/65 hover:text-muted-foreground";
+  const TWIN_BASE =
+    "ui-hit-expand inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition-colors";
   const CH_TONE = [
     ["border-primary/30 text-primary", "text-primary"],
     ["border-border text-muted-foreground", "text-muted-foreground"],
@@ -90,9 +115,9 @@
   const OPEN_C = "ui-icon-btn hover:border-primary/40 hover:text-primary";
   const HR_C = "my-1.5 border-0 border-t border-dashed border-border-subtle";
   const HOV_BG = "bg-accent/25";
-  const G_BI = "md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_1.75rem]";
   let p: Props = $props();
   const dt = $derived(i18n.t.dialogue);
+  const vt = $derived(dt.voice);
   const conv = $derived(p.conversation);
   const cKey = $derived(conv.conversation_key);
   const sec = $derived(p.secondaryLocale);
@@ -104,14 +129,25 @@
   const noSecT = $derived(sec ? i18n.fmt(i18n.t.search.results.noSecondary, { locale: sec }) : "");
   const hasCols = $derived(Boolean(p.speakerColors?.size));
   const priSpkC = $derived(hasSec ? "min-w-0 md:pr-4" : undefined);
-  const biGrid = $derived(p.showTechIds ? "md:grid-cols-2" : G_BI);
   const spkHdrC = $derived(
-    cn("border-l-2 border-transparent px-2.5", hasSec && ["ui-stack-xs md:grid md:gap-0", biGrid]),
+    cn(
+      "border-l-2 border-transparent px-2.5",
+      hasSec && "ui-stack-xs md:grid md:grid-cols-2 md:gap-0",
+    ),
   );
   const vr = $derived.by(() => {
-    const { voiceConfig, voicePlayer, copiedId, onCopyLine: onCopyPath } = p;
+    const { voiceConfig, voicePlayer, copiedId, onCopyLine: onCopyPath, locale } = p;
     const variant = "inline" as const;
-    return { voiceConfig, voiceAudio, voicePlayer, copiedId, onCopyPath, variant };
+    return {
+      voiceConfig,
+      voiceAudio,
+      voicePlayer,
+      copiedId,
+      onCopyPath,
+      locale,
+      secondaryLocale: sec,
+      variant,
+    };
   });
   let hoveredRow = $derived.by<number | null>(() => (void hasSec, null));
   let pinnedRow = $derived.by<number | null>(() => (void hasSec, null));
@@ -155,11 +191,11 @@
     i18n.fmt(dt.reader.orExitHint, {
       text: (pri ? h.text : h.secondaryText || h.text) || `#${h.targetNodeId}`,
     });
-  const selVL = (k: string) => (l: string) => p.voicePlayer?.selectLanguage(l, k);
-  const vCol = (v: boolean) =>
+  const scoped = (scope: string, action: string) => i18n.fmt(vt.scopedAction, { scope, action });
+  const vCol = (v: boolean, withMore: boolean) =>
     cn(
       "shrink-0 items-start justify-end gap-0.5",
-      v ? "flex" : hasSec ? "flex sm:hidden md:flex" : "flex sm:hidden",
+      v ? "flex" : withMore ? "flex sm:hidden" : "hidden",
     );
   const grpCls = (d: number) => {
     const b = d > 0 && "border-l-2 border-border pl-3";
@@ -205,21 +241,165 @@
       return r ? [[k, ...r] as const] : [];
     }),
   );
-  function voiceBtnInfo(line: Line, key: string) {
+  function buildBtnItem(
+    key: string,
+    colLocale: Locale,
+    voices: readonly T.DialogueVoiceRefView[],
+    opts: { directRef: T.DialogueVoiceRefView | null; pillLabel?: string; playable: boolean },
+  ): VoiceBtnItem {
+    const menu = p.voiceMenu!;
+    const vp = p.voicePlayer;
+    const audioOn = p.voiceConfig != null;
+    const { directRef, pillLabel, playable } = opts;
+    const st: va.VoicePlaybackStatus = directRef
+      ? (vp?.getTakeStatus(va.voiceTakeKey(key, directRef.source_file), colLocale) ?? "idle")
+      : playable && vp
+        ? vp.isLinePlayingOrLoading(key, colLocale)
+          ? vp.status
+          : vp.isLinePaused(key, colLocale)
+            ? "paused"
+            : vp.isLineError(key, colLocale)
+              ? "error"
+              : "idle"
+        : "idle";
+    const loading = st === "loading";
+    const playing = st === "playing";
+    const paused = st === "paused";
+    const error = st === "error";
+    const live = playing || loading;
+    const Icon: dui.IconComp = loading
+      ? Ic.LoaderCircle
+      : playing
+        ? directRef
+          ? Pause
+          : Ic.Volume2
+        : paused
+          ? directRef
+            ? Play
+            : Ic.Volume2
+          : error
+            ? CircleAlert
+            : audioOn && !playable
+              ? Ic.VolumeOff
+              : Ic.Volume2;
+    const unavailPop = !directRef && audioOn && !playable;
+    const baseAction = directRef
+      ? loading
+        ? vt.loadingAudio
+        : playing
+          ? vt.pauseAudio
+          : error
+            ? vt.playError
+            : vt.playAudio
+      : live
+        ? vt.playingVoicePopover
+        : paused
+          ? vt.pausedVoicePopover
+          : error
+            ? vt.playError
+            : unavailPop
+              ? i18n.fmt(vt.audioUnavailablePopover, { locale: colLocale })
+              : vt.openVoicePopover;
+    const scope =
+      pillLabel && hasSec
+        ? `${colLocale} · ${pillLabel}`
+        : (pillLabel ?? (hasSec && !unavailPop ? colLocale : null));
+    const label = scope ? scoped(scope, baseAction) : baseAction;
+    const tone = live
+      ? VOICE_PLAY
+      : paused
+        ? VOICE_PAUSE
+        : error
+          ? VOICE_ERR
+          : !audioOn
+            ? VOICE_OFF
+            : playable
+              ? VOICE_OK
+              : VOICE_NONE;
+    const cls = pillLabel
+      ? cn(TWIN_BASE, tone, !playable && "border-border-subtle/70 bg-transparent")
+      : cn("ui-icon-btn border-transparent bg-transparent", tone);
+    const iCls = cn(
+      pillLabel ? "size-3 shrink-0" : "size-3.5",
+      loading ? "animate-spin" : playing && !directRef && "motion-safe:animate-pulse",
+    );
+    const title = live || paused || error || (audioOn && !playable) ? label : undefined;
+    const target: VoiceMenuTarget = { lineKey: key, voices, locale: colLocale };
+    const itemKey = `${key}:${colLocale}:${voices[0]?.source_file ?? ""}`;
+    return {
+      menu,
+      target,
+      directRef,
+      audioOn,
+      playable,
+      playing: live,
+      loading,
+      paused,
+      error,
+      label,
+      title,
+      Icon,
+      cls,
+      iCls,
+      pillLabel,
+      key: itemKey,
+    };
+  }
+  function voiceColInfo(line: Line, key: string, colLocale: Locale): VoiceColControl | null {
     const voices = ds.orderVoiceRefs(line.voices);
     if (p.showTechIds || !voices.length || !p.voiceMenu) return null;
     const audioOn = p.voiceConfig != null;
-    const playable = audioOn && availLangs(p.voiceConfig, voiceAudio, voices).length > 0;
-    const playing = p.voicePlayer?.isLinePlayingOrLoading(key) ?? false;
-    const paused = p.voicePlayer?.isLinePaused(key) ?? false;
-    const st = playing ? "play" : paused ? "pause" : !audioOn ? "off" : playable ? "ok" : "none";
-    const [vc, lk] = VOICE_M[st];
-    const [menu, target, label] = [p.voiceMenu, { lineKey: key, voices }, dt.voice[lk]];
-    const title = playing || paused || (audioOn && !playable) ? label : undefined;
-    const VIcon = audioOn && !playable ? Ic.VolumeOff : Ic.Volume2;
-    const cls = cn("ui-icon-btn border-transparent bg-transparent", vc);
-    const iCls = cn("size-3.5", playing && "motion-safe:animate-pulse");
-    return { menu, target, audioOn, playable, playing, paused, label, title, VIcon, cls, iCls };
+    const playableVoices = audioOn
+      ? voices.filter((v) =>
+          va.hasVoiceAudioForRef(p.voiceConfig, voiceAudio, v.source_file, colLocale),
+        )
+      : [];
+    if (
+      audioOn &&
+      p.voicePlayer !== undefined &&
+      va.isGenderedTwinRefs(voices) &&
+      playableVoices.length > 0
+    ) {
+      const items = voices.map((v) => {
+        const ok = va.hasVoiceAudioForRef(p.voiceConfig, voiceAudio, v.source_file, colLocale);
+        const pillLabel = v.gender === 2 ? vt.travelerAether : vt.travelerLumine;
+        return buildBtnItem(key, colLocale, [v], {
+          directRef: ok ? v : null,
+          pillLabel,
+          playable: ok,
+        });
+      });
+      return { kind: "twins", items };
+    }
+    const directRef =
+      audioOn && p.voicePlayer !== undefined && voices.length === 1 && playableVoices.length === 1
+        ? voices[0]!
+        : null;
+    return {
+      kind: "button",
+      item: buildBtnItem(key, colLocale, voices, {
+        directRef,
+        playable: playableVoices.length > 0,
+      }),
+    };
+  }
+  function handleVoiceClick(el: HTMLElement, vb: VoiceBtnItem, kb: boolean): void {
+    const vp = p.voicePlayer;
+    if (vb.directRef && vp) {
+      const takeKey = va.voiceTakeKey(vb.target.lineKey, vb.directRef.source_file);
+      if (vp.isTakePlayingOrLoading(takeKey, vb.target.locale)) {
+        vp.pause();
+        vb.menu.close(false);
+        return;
+      }
+      vp.togglePlay(
+        { lineKey: vb.target.lineKey, takeKey, sourceFile: vb.directRef.source_file },
+        vb.target.locale,
+      );
+      vb.menu.pinOpen(el, vb.target, kb);
+      return;
+    }
+    vb.menu.open(el, vb.target, kb);
   }
   function lineState(g: Group, line: Line) {
     const key = `${cKey}#${line.dialog_node_id}`;
@@ -243,10 +423,9 @@
       return cn("border-l-transparent", hov ? HOV_BG : "hover:bg-surface-subtle/60");
     })();
     const cls = cn(LINE_BASE, tone, isTarget && "border-l-primary ring-2 ring-primary/60");
-    const hv = !g.isChoice && !p.showTechIds && !!line.voices?.length && !!p.voiceMenu;
     const spotColor = (!changes && spot && !isTarget && spotC(sp)) || "var(--primary)";
     const [priChg, secChg] = [line.change?.kind ?? null, line.secondary?.change?.kind ?? null];
-    return { key, ck, pinned, playing, cls, hv, spotColor, priChg, secChg };
+    return { key, ck, pinned, playing, cls, spotColor, priChg, secChg };
   }
   const actOpts = (l: Line, mode?: ActMode, hasVoiceButton?: boolean, cls?: string) => {
     const [nid, sTxt] = [l.dialog_node_id, l.secondary?.text];
@@ -316,6 +495,7 @@
     {#if p.onOpenSpeakerMenu !== undefined}
       {const al = $derived(i18n.fmt(dt.reader.speakerMenu.ariaLabel, { name: sig.displayName }))}
       <button
+        type="button"
         {...DLG_A}
         title={tip}
         aria-label={al}
@@ -332,6 +512,7 @@
 {#snippet moreBtn(line: Line)}
   {#if p.onOpenLineMenu !== undefined}
     <button
+      type="button"
       {...DLG_A}
       aria-label={dt.reader.lineActions}
       title={dt.reader.lineActions}
@@ -342,27 +523,33 @@
     </button>
   {/if}
 {/snippet}
-{#snippet vBtn(line: Line, key: string)}
-  {const vb = $derived(voiceBtnInfo(line, key))}
-  {#if vb !== null}
-    {const { menu: m, target: t } = $derived(vb)}
-    <button
-      {...DLG_A}
-      data-voice-playing={vb.playing ? "true" : undefined}
-      data-voice-active={vb.playing || vb.paused ? "true" : undefined}
-      data-voice-playable={vb.audioOn ? (vb.playable ? "true" : "false") : undefined}
-      onpointerenter={(e) => e.pointerType === "mouse" && m.preview(e.currentTarget, t)}
-      onpointerleave={(e) => e.pointerType === "mouse" && m.scheduleClose(e.currentTarget)}
-      onfocusin={(e) => e.currentTarget.matches(":focus-visible") && m.preview(e.currentTarget, t)}
-      onfocusout={(e) => m.scheduleClose(e.currentTarget, e.relatedTarget)}
-      onclick={(e) => m.open(e.currentTarget, t, e.detail === 0)}
-      aria-label={vb.label}
-      title={vb.title}
-      class={vb.cls}
-    >
-      <vb.VIcon class={vb.iCls} aria-hidden="true" />
-    </button>
-  {/if}
+{#snippet vBtn(vb: VoiceBtnItem)}
+  <button
+    type="button"
+    {...vb.directRef === null ? DLG_A : {}}
+    data-voice-playing={vb.playing ? "true" : undefined}
+    data-voice-active={vb.playing || vb.paused ? "true" : undefined}
+    data-voice-playable={vb.audioOn ? (vb.playable ? "true" : "false") : undefined}
+    onpointerenter={(e) => e.pointerType === "mouse" && vb.menu.preview(e.currentTarget, vb.target)}
+    onpointerleave={(e) => e.pointerType === "mouse" && vb.menu.scheduleClose(e.currentTarget)}
+    onfocusin={(e) =>
+      e.currentTarget.matches(":focus-visible") && vb.menu.preview(e.currentTarget, vb.target)}
+    onfocusout={(e) => vb.menu.scheduleClose(e.currentTarget, e.relatedTarget)}
+    onclick={(e) => handleVoiceClick(e.currentTarget, vb, e.detail === 0)}
+    aria-label={vb.label}
+    title={vb.title}
+    class={vb.cls}
+  >
+    <vb.Icon class={vb.iCls} aria-hidden="true" />
+    {#if vb.pillLabel}<span>{vb.pillLabel}</span>{/if}
+  </button>
+{/snippet}
+{#snippet twinBtns(items: readonly VoiceBtnItem[])}
+  <div class="mt-1 flex flex-wrap items-center gap-1.5">
+    {#each items as item (item.key)}
+      {@render vBtn(item)}
+    {/each}
+  </div>
 {/snippet}
 {#snippet lineBody(line: Line, isPri: boolean)}
   {const src = $derived(isPri ? line : (line.secondary ?? null))}
@@ -408,7 +595,6 @@
 {/snippet}
 {#snippet techIdsBar(line: Line, key: string)}
   {const voices = $derived(ds.orderVoiceRefs(line.voices))}
-  {const langOpts = $derived(buildVoiceLangOptions(p.voiceConfig, voiceAudio, voices))}
   <div class="mt-1.5 flex flex-col gap-1.5 border-t border-border-subtle/70 pt-1.5">
     <div class="ui-between">
       <div class="ui-row-sm min-w-0 gap-1">
@@ -416,16 +602,12 @@
         <code lang="en" class="archival-code py-0.5">{line.text_key}</code>
       </div>
       <div class="flex shrink-0 items-center gap-1.5">
-        {#if langOpts.length > 0 && p.voicePlayer !== undefined}
-          {const vLang = $derived(p.voicePlayer.resolveLineLang(key, voices))}
-          {@render dui.voiceLangToggle(langOpts, vLang, selVL(key))}
-        {/if}
         {@render dui.lineActions(actOpts(line))}
       </div>
     </div>
     {#if voices.length > 0}
       {const pfx = $derived(`voice:${cKey}:${line.dialog_node_id}`)}
-      <VoiceRefsList {...vr} hideLanguageSwitcher lineKey={key} {voices} copyIdPrefix={pfx} />
+      <VoiceRefsList {...vr} lineKey={key} {voices} copyIdPrefix={pfx} />
     {/if}
   </div>
 {/snippet}
@@ -433,6 +615,11 @@
   {#if lIdx > 0 && isDiv(line.dialog_node_id)}<hr class={HR_C} />{/if}
   {const st = $derived(lineState(g, line))}
   {const showC = $derived(!g.isChoice && changes)}
+  {const priV = $derived(voiceColInfo(line, st.key, p.locale))}
+  {const secV = $derived(sec !== null ? voiceColInfo(line, st.key, sec) : null)}
+  {const priBtn = $derived(priV?.kind === "button" ? priV.item : null)}
+  {const secBtn = $derived(secV?.kind === "button" ? secV.item : null)}
+  {const floatOffset = $derived(hasSec ? Boolean(priBtn || secBtn) : Boolean(priBtn))}
   <div
     id={p.duplicateNodeIds?.has(line.dialog_node_id) ? undefined : `node-${line.dialog_node_id}`}
     tabindex="-1"
@@ -455,46 +642,62 @@
         {#if !p.showTechIds}
           <div class="flex shrink-0 items-center gap-0.5 sm:gap-1">
             {@render dui.lineActions(actOpts(line, "choice", false, "hidden sm:flex"))}
-            {@render vBtn(line, st.key)}
+            {#if !hasSec && priBtn}{@render vBtn(priBtn)}{/if}
             {@render moreBtn(line)}
           </div>
         {/if}
       </div>
     {/if}
-    <div class={cn("flex items-start gap-2", hasSec && ["md:grid md:gap-0", biGrid])}>
-      {#if sec !== null}
-        <div class="flex min-w-0 flex-1 flex-col gap-1.5 md:contents">
-          <div class="ui-stack-xs min-w-0 md:pr-4">
-            {#if showC && st.priChg}<div>{@render chgBadge(st.priChg)}</div>{/if}
-            {@render lineBody(line, true)}
-            <div class="hidden md:block">{@render edges(line, g.exitHints, true)}</div>
+    {#if sec !== null}
+      <div class="flex flex-col gap-1.5 md:grid md:grid-cols-2 md:gap-0">
+        <div class="ui-stack-xs min-w-0 md:pr-4">
+          {#if showC && st.priChg}<div>{@render chgBadge(st.priChg)}</div>{/if}
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 flex-1">{@render lineBody(line, true)}</div>
+            {#if !p.showTechIds && (priBtn !== null || !g.isChoice)}
+              <div class={vCol(priBtn !== null, !g.isChoice)}>
+                {#if priBtn}{@render vBtn(priBtn)}{/if}
+                {#if !g.isChoice}{@render moreBtn(line)}{/if}
+              </div>
+            {/if}
           </div>
-          <div class={SEC_CELL}>
-            <div class={cn("items-center gap-1.5", showC && st.secChg ? "flex" : "flex md:hidden")}>
-              <span lang="en" class={SEC_LOC_C}>{sec}</span>
-              {#if showC && st.secChg}{@render chgBadge(st.secChg)}{/if}
-            </div>
-            {@render lineBody(line, false)}
-            <div class="hidden md:block">{@render edges(line, g.exitHints, false, false)}</div>
-          </div>
-          <div class="md:hidden">{@render edges(line, g.exitHints, true)}</div>
+          {#if priV?.kind === "twins"}{@render twinBtns(priV.items)}{/if}
+          <div class="hidden md:block">{@render edges(line, g.exitHints, true)}</div>
         </div>
-      {:else}
+        <div class={SEC_CELL}>
+          <div class={cn("items-center gap-1.5", showC && st.secChg ? "flex" : "flex md:hidden")}>
+            <span lang="en" class={SEC_LOC_C}>{sec}</span>
+            {#if showC && st.secChg}{@render chgBadge(st.secChg)}{/if}
+          </div>
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0 flex-1">{@render lineBody(line, false)}</div>
+            {#if secBtn}
+              <div class="flex shrink-0 items-start">{@render vBtn(secBtn)}</div>
+            {/if}
+          </div>
+          {#if secV?.kind === "twins"}{@render twinBtns(secV.items)}{/if}
+          <div class="hidden md:block">{@render edges(line, g.exitHints, false, false)}</div>
+        </div>
+        <div class="md:hidden">{@render edges(line, g.exitHints, true)}</div>
+      </div>
+    {:else}
+      <div class="flex items-start gap-2">
         <div class="min-w-0 flex-1">
           {#if showC && st.ck}<div class="mb-1">{@render chgBadge(st.ck)}</div>{/if}
           {@render lineBody(line, true)}
+          {#if priV?.kind === "twins"}{@render twinBtns(priV.items)}{/if}
           {@render edges(line, g.exitHints, true)}
         </div>
-      {/if}
-      {#if !p.showTechIds && (!g.isChoice || hasSec)}
-        <div class={vCol(st.hv)}>
-          {#if st.hv}{@render vBtn(line, st.key)}{/if}
-          {#if !g.isChoice}{@render moreBtn(line)}{/if}
-        </div>
-      {/if}
-    </div>
+        {#if !p.showTechIds && !g.isChoice}
+          <div class={vCol(priBtn !== null, true)}>
+            {#if priBtn}{@render vBtn(priBtn)}{/if}
+            {@render moreBtn(line)}
+          </div>
+        {/if}
+      </div>
+    {/if}
     {#if p.showTechIds}{@render techIdsBar(line, st.key)}
-    {:else if !g.isChoice}{@render dui.lineActions(actOpts(line, "floating", st.hv))}{/if}
+    {:else if !g.isChoice}{@render dui.lineActions(actOpts(line, "floating", floatOffset))}{/if}
   </div>
 {/snippet}
 <article id={`conv-${cKey}`} tabindex="-1" data-conversation-key={cKey} class={ART_C}>
@@ -543,7 +746,6 @@
               <div class={secSpk ? SEC_SPK_C : "hidden md:block"}>
                 {#if secSpk}{@render spkBlk(g, false, true)}{/if}
               </div>
-              {#if !p.showTechIds}<div class="hidden md:block" aria-hidden="true"></div>{/if}
             {/if}
           </div>
         {/if}

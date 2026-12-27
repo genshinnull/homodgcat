@@ -1,6 +1,6 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
@@ -64,7 +64,6 @@
   const voicePlayer = new VoiceAudioController({
     getVoiceConfig: () => p.voice_config ?? null,
     getVoiceAudio: () => p.voice_audio ?? {},
-    getLocale: () => p.locale,
   });
   const voiceProps = $derived({
     voiceConfig: p.voice_config ?? null,
@@ -73,8 +72,10 @@
   });
   const voiceMenu: VoiceMenuController = {
     open: (tr, tgt, kb) => voicePop?.open(tr, tgt, kb),
+    pinOpen: (tr, tgt, kb) => voicePop?.pinOpen(tr, tgt, kb),
     preview: (tr, tgt) => voicePop?.preview(tr, tgt),
     scheduleClose: (tr, rel) => voicePop?.scheduleClose(tr, rel),
+    close: (rf) => voicePop?.close(rf),
   };
   onDestroy(() => ((destroyed = true), voicePlayer.dispose(), clip.dispose()));
 
@@ -105,9 +106,22 @@
     ),
   );
   $effect(() => {
-    const scope = `${p.channel}:${conv.conversation_key}`;
-    if (lastVoiceScope !== null && lastVoiceScope !== scope) voicePlayer.stop();
+    const scope = `${p.channel}:${conv.conversation_key}:${p.locale}`;
+    if (lastVoiceScope !== null && lastVoiceScope !== scope) {
+      voicePlayer.stop();
+      voicePop?.close(false);
+    }
     lastVoiceScope = scope;
+  });
+  $effect(() => {
+    const allowed: readonly Locale[] = p.secondary_locale
+      ? [p.locale, p.secondary_locale]
+      : [p.locale];
+    void showTechIds;
+    untrack(() => {
+      voicePlayer.stopIfLocaleNot(allowed);
+      voicePop?.close(false);
+    });
   });
   const parentHref = $derived(
     dlgUrl.buildDialogueCollectionUrl(conv.collection_id, {

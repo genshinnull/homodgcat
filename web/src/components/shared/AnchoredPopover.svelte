@@ -25,7 +25,6 @@
     title?: string | ((target: T) => string);
     showClose?: boolean;
     closeLabel?: string;
-    preventHoverClose?: (target: T | null) => boolean;
     headerClass?: string;
     class?: string;
     children: Snippet<[target: T, controls: PopoverControls]>;
@@ -50,6 +49,7 @@
   let dismissedPinned = false;
   let suppressPreview: HTMLElement | null = null;
   let switching = false;
+  let showSeq = 0;
 
   const stop = (k: keyof typeof timers) => {
     if (timers[k] !== null) clearTimeout(timers[k]);
@@ -58,13 +58,15 @@
     if (k === "dismiss") [dismissed, dismissedPinned] = [null, false];
   };
   const stopAll = () => (stop("open"), stop("close"), stop("dismiss"));
-  const holdHover = () => pinned || (p.preventHoverClose?.(target) ?? false);
   const setExp = (node: HTMLElement | null, v: boolean) =>
-    node?.isConnected && node.setAttribute("aria-expanded", String(v));
+    node?.isConnected &&
+    node.hasAttribute("aria-expanded") &&
+    node.setAttribute("aria-expanded", String(v));
   const focusFirst = (node: HTMLElement) =>
-    node
-      .querySelector<HTMLElement>("[data-popover-action], a[href], button:not([disabled])")
-      ?.focus({ preventScroll: true });
+    (
+      node.querySelector<HTMLElement>("[data-popover-action]:not([disabled])") ??
+      node.querySelector<HTMLElement>("a[href], button:not([disabled])")
+    )?.focus({ preventScroll: true });
 
   onDestroy(() => (stopAll(), setExp(trigger, false)));
 
@@ -95,6 +97,7 @@
   }
   export function close(restoreFocus = false): void {
     stopAll();
+    showSeq += 1;
     const prev = trigger;
     trigger = null;
     pinned = false;
@@ -110,6 +113,7 @@
   function show(tr: HTMLElement, next: T, focusKb: boolean, isPin: boolean): void {
     if (!el || !tr.isConnected) return;
     stop("dismiss");
+    const seq = ++showSeq;
     if (el.matches(":popover-open")) {
       switching = true;
       setExp(trigger, false);
@@ -124,7 +128,7 @@
       "source" in ToggleEvent.prototype;
     anchored = useAnchor;
     void tick().then(() => {
-      if (trigger !== tr) return;
+      if (seq !== showSeq || trigger !== tr) return;
       if (!el || !tr.isConnected) {
         setExp(tr, false);
         trigger = null;
@@ -154,7 +158,7 @@
   export function preview(tr: HTMLElement, next: T): void {
     if (!el || suppressPreview === tr) return;
     const active = el.matches(":popover-open") || trigger !== null;
-    if (active && trigger !== tr && holdHover()) return;
+    if (active && trigger !== tr && pinned) return;
     stop("close");
     if (active && trigger === tr) return;
     stop("open");
@@ -171,12 +175,26 @@
 
   export function scheduleClose(tr: HTMLElement, rel: EventTarget | null = null): void {
     if (pending === tr) stop("open");
-    if ((rel instanceof Node && el?.contains(rel)) || trigger !== tr || holdHover()) return;
+    if ((rel instanceof Node && el?.contains(rel)) || trigger !== tr || pinned) return;
     stop("close");
     timers.close = setTimeout(() => {
       timers.close = null;
-      if (trigger === tr && !holdHover()) close(false);
+      if (trigger === tr && !pinned) close(false);
     }, 180);
+  }
+
+  export function pinOpen(tr: HTMLElement, next: T, kb = false): void {
+    if (!el) return;
+    stop("open");
+    stop("close");
+    stop("dismiss");
+    if (el.matches(":popover-open") && trigger === tr) {
+      target = next;
+      pinned = true;
+      if (kb) focusFirst(el);
+      return;
+    }
+    show(tr, next, kb, true);
   }
 
   export function open(tr: HTMLElement, next: T, kb = false): void {
@@ -217,7 +235,7 @@
   }
 
   function onFocusOut(e: FocusEvent): void {
-    if (!el?.matches(":popover-open") || (p.hoverBridge && holdHover())) return;
+    if (!el?.matches(":popover-open")) return;
     const rel = e.relatedTarget;
     if (rel instanceof Node && (el.contains(rel) || rel === trigger)) return;
     if (rel !== null) return close(false);

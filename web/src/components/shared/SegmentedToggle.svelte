@@ -26,7 +26,6 @@
     mono?: boolean;
     role?: "group" | "tablist";
     idPrefix?: string;
-    allowReselect?: boolean;
     class?: string;
     buttonClass?: string;
     renderLabel?: Snippet<[SegmentedOption<T>, boolean]>;
@@ -49,7 +48,7 @@
   const tab = $derived(p.role === "tablist");
   const sz = $derived(p.size ?? "sm");
   const pick = (opt: SegmentedOption<T>) =>
-    !opt.disabled && (p.allowReselect || opt.value !== p.value) && p.onSelect(opt.value);
+    !opt.disabled && opt.value !== p.value && p.onSelect(opt.value);
 
   function onKey(e: KeyboardEvent, idx: number): void {
     const en = p.options.filter((o) => !o.disabled);

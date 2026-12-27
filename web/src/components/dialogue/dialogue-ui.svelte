@@ -2,7 +2,7 @@
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
   import type { Component } from "svelte";
 
-  import { AppLink, copyBtn, SegmentedToggle, type SegmentedOption } from "@/components/shared";
+  import { AppLink, copyBtn } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type { SpeakerLineCount } from "@/generated/types";
   import { formatVoiceCueLabel } from "@/lib/dialogue-script.ts";
@@ -14,7 +14,6 @@
   type Loc = su.Locale;
   type Ch = su.Channel;
   type SList = readonly SpeakerLineCount[];
-  type Seg = readonly SegmentedOption<string>[];
   type Params = Record<string, string | number | null | undefined>;
   type CueBase = { voice_dir: string; voice_token: string; sample_file?: string | null };
   type Cue = CueBase & { voiced_line_count: number; sample_file?: string };
@@ -68,7 +67,7 @@
   export const countSpeakerVariants = (ov?: SList, ti?: SList): number =>
     (ov?.length ?? 0) + (ti?.length ?? 0);
   export { activityPills, cueChip, lineActions, panelCloseBtn, redactedBadges };
-  export { seriesPill, speakerVariants, tagPill, voiceCueChip, voicedCount, voiceLangToggle };
+  export { seriesPill, speakerVariants, tagPill, voiceCueChip, voicedCount };
 </script>
 
 {#snippet panelCloseBtn(isDrawer: boolean, onclick: () => void, cls?: string)}
@@ -78,10 +77,6 @@
   <button type="button" {onclick} aria-label={l} title={l} data-variant="ghost" class={c}>
     <Icon class="size-4" />
   </button>
-{/snippet}
-{#snippet voiceLangToggle(options: Seg, val: string | null, onSelect: (l: string) => void)}
-  {const al = i18n.t.dialogue.voice.languageGroupLabel}
-  <SegmentedToggle {options} value={val ?? ""} {onSelect} ariaLabel={al} size="xs" allowReselect />
 {/snippet}
 {#snippet voicedCount(count: number, title?: string, cls?: string, iconCls?: string)}
   {const vt = i18n.t.dialogue.voice}

@@ -558,34 +558,21 @@
       "openVoicePopover": "查看配音文件引用",
       "popoverTitle": "配音文件引用",
       "copyVoicePath": "复制配音路径",
-      "travelerAether": "选空",
-      "travelerLumine": "选荧",
+      "travelerAether": "空",
+      "travelerLumine": "荧",
       "playingVoicePopover": "正在播放语音（点击查看控制）",
       "pausedVoicePopover": "语音已暂停（点击查看控制）",
-      "audioUnavailablePopover": "查看配音文件引用（暂无音频）",
-      "languageGroupLabel": "语音语言",
-      "languageUnavailable": "该台词暂无{language}",
+      "audioUnavailablePopover": "查看配音文件引用（暂无 {locale} 语音）",
+      "scopedAction": "{scope}：{action}",
       "playAudio": "播放语音",
       "pauseAudio": "暂停语音",
       "loadingAudio": "正在加载语音",
-      "audioUnavailable": "当前语言暂无该语音",
+      "audioUnavailable": "暂无 {locale} 语音",
       "playError": "音频加载失败，请点击播放重试。",
       "seekLabel": "拖动语音进度",
       "downloadAudio": "下载语音",
       "downloadingAudio": "正在下载语音",
-      "downloadError": "下载失败，请点击重试。",
-      "languages": {
-        "zh-cn": "中文",
-        "en-us": "EN",
-        "ja-jp": "日本語",
-        "ko-kr": "한국어"
-      },
-      "languageNames": {
-        "zh-cn": "中文配音",
-        "en-us": "英语配音",
-        "ja-jp": "日语配音",
-        "ko-kr": "韩语配音"
-      }
+      "downloadError": "下载失败，请点击重试。"
     },
     "redacted": {
       "tabConversations": "正常对话",
