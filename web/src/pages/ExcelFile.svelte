@@ -6,7 +6,6 @@
   import ExcelJsonView from "@/components/excel/ExcelJsonView.svelte";
   import ExcelPageLayout, * as EP from "@/components/excel/ExcelPageLayout.svelte";
   import BilingualText, * as BT from "@/components/search/BilingualText.svelte";
-  import * as KH from "@/components/search/KeyHistoryDrawer.svelte";
   import PaginationBar, { pageSizeToggle } from "@/components/search/PaginationBar.svelte";
   import * as UI from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
@@ -24,19 +23,19 @@
     "archival-action border-border-subtle font-mono font-normal text-muted-foreground";
   const FLD_CODE = "archival-code rounded-md py-0.5 text-xs font-medium text-code-key";
   const HASH_BTN =
-    "archival-code rounded-md bg-card py-0.5 text-xs transition-colors hover:border-primary/50 hover:text-primary";
+    "archival-code ui-hit-expand inline-flex items-center rounded-md bg-card py-0.5 text-xs transition-colors hover:border-primary/50 hover:text-primary";
   const RAW_SUM =
     "flex cursor-pointer items-center justify-between gap-2 px-4 py-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground focus-visible:-outline-offset-2";
   const RAW_DET = "details-disclosure border-t border-border-subtle bg-surface-subtle/60";
   const RAW_HDR = "flex justify-end border-b border-border-subtle bg-surface-subtle/50 px-3 py-1.5";
   const LINE_NO =
-    "mr-3 inline-block w-14 text-right text-muted-foreground/60 tabular-nums select-none";
+    "raw-ln mr-1.5 inline-block text-right text-muted-foreground/60 tabular-nums select-none sm:mr-3";
   const JUMP_BADGE = "ui-badge border-primary/35 bg-accent font-mono text-accent-foreground";
   const HASH_CP = { variant: "ghost", class: "rounded-sm", ms: 1600 } as const;
   const RAW_CP_C = "px-2 text-xs font-medium";
   const RAW_CP = { variant: "subtle", size: "xs", ms: 1600, class: RAW_CP_C } as const;
   const BI_A = { primaryRubies: [] as const, showLocaleHeaders: true, collapsible: true };
-  const LM = "ui-link ui-meta";
+  const LM = "ui-link ui-meta ui-hit-expand inline-flex items-center justify-center";
   const ROW_C = "ui-stack-sm px-4 py-3";
   const ROW_HL = `${ROW_C} border-l-2 border-l-primary bg-excel-highlight/55`;
   const SEC_COL = "ui-stack-xs min-w-0 md:border-l md:border-border-subtle md:pl-4";
@@ -57,6 +56,7 @@
       : { line: null as number | null, q: "", cs: false, regex: false };
   });
   let expanded = $derived.by(() => (void p.filename, void s.view, false));
+  let toolsOpen = $derived.by(() => (void p.filename, false));
   let qIn = $derived(s.q);
   let jumpIn = $derived(s.record !== null ? `#${s.record}` : s.line !== null ? `L${s.line}` : "");
   let expandedRaw = $derived.by<Record<string, boolean>>(
@@ -240,7 +240,7 @@
         {#if !secLocale && fld.text != null && data}{@render UI.copyBtn(
             txtCp(scope, fld.text),
           )}{/if}
-        {@render KH.historyBtn(() => openH(fld.text_key))}
+        {@render UI.historyBtn(() => openH(fld.text_key))}
       </div>
     </div>
     {#if secLocale && fld.text != null && data}
@@ -263,6 +263,8 @@
   {const rawKey = $derived(`raw-${rec.record_index}-${rec.start_line}`)}
   {const isOpen = $derived(!!expandedRaw[rawKey])}
   {const otherN = $derived(rec.other_field_count ?? 0)}
+  {const rawLines = $derived((rec.raw_json ?? "").split("\n"))}
+  {const lnDigits = $derived(Math.max(2, String(rec.start_line + rawLines.length - 1).length))}
   <details open={isOpen} ontoggle={togRaw(rawKey, isOpen)} class={RAW_DET}>
     <summary class={RAW_SUM}>
       <span class="inline-flex items-center gap-1.5">
@@ -274,10 +276,11 @@
     {#if isOpen}
       <div class="relative border-t border-border-subtle bg-card">
         <div class={RAW_HDR}>{@render UI.copyBtn(rawCopyP(rec))}</div>
-        <div class="overflow-x-auto px-3 py-2.5">
+        <div class="overflow-x-auto px-1.5 py-2 sm:px-3 sm:py-2.5">
           <pre
             lang="en"
-            class="font-mono text-xs leading-relaxed">{#each (rec.raw_json ?? "").split("\n") as rawLine, off (`raw-${rec.record_index}-${off}`)}{const p =
+            style:--ln-digits={lnDigits}
+            class="font-mono text-xs leading-relaxed">{#each rawLines as rawLine, off (`raw-${rec.record_index}-${off}`)}{const p =
                 $derived(parseCanonicalJsonLine(rawLine))}<span class="block"
                 ><span class={LINE_NO}>{rec.start_line + off}</span><span>{p.indent}</span
                 >{#if p.keyToken !== null}<span class="text-code-key">{p.keyToken}</span><span
@@ -299,7 +302,7 @@
     <div class={cn("ui-card-hdr", isTarget && "bg-excel-highlight")}>
       <div class="ui-row">
         {@render EP.recordHeading(rec.record_id, data?.id_field ?? "id", rec.record_index, true)}
-        {@render KH.changeBadge(rec.change_kind)}
+        {@render UI.changeBadge(rec.change_kind)}
       </div>
       <div class="ui-row-sm">
         {#if isF}
@@ -330,14 +333,16 @@
   {:else if data !== null}
     {const out = $derived(!records.length && data.matched_total > 0 && curPage > 1)}
     <div class="ui-stack">
-      <div class="ui-panel">
+      <div class="ui-panel gap-2.5 p-3 sm:gap-3 sm:p-3.5">
         <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
           {@render EP.excelFilterForm(qIn, setQ, ph, subQ, isF ? clrF : null)}
           <div class="hidden h-6 w-px shrink-0 bg-border lg:block" aria-hidden="true"></div>
-          {@render EP.jumpBar(jumpIn, f.jumpPlaceholderRecords, setJ, submitJump)}
+          <div class={cn(toolsOpen ? "flex" : "hidden sm:flex", "items-center")}>
+            {@render EP.jumpBar(jumpIn, f.jumpPlaceholderRecords, setJ, submitJump)}
+          </div>
         </div>
-        <div class="ui-between border-t border-border-subtle pt-2.5 text-xs">
-          <div class="ui-row text-muted-foreground">
+        <div class="ui-between border-t border-border-subtle pt-2 text-xs sm:pt-2.5">
+          <div class="ui-row min-w-0 flex-1 text-muted-foreground">
             {#if summaryText}
               <span class={isF ? "font-medium text-foreground" : undefined}>{summaryText}</span>
             {/if}
@@ -345,7 +350,23 @@
               <span class={JUMP_BADGE} data-tone="primary" data-size="md">{jumpBadge}</span>
             {/if}
           </div>
-          {@render pageSizeToggle([25, 50], s.limit, setLim)}
+          <button
+            type="button"
+            aria-expanded={toolsOpen}
+            onclick={() => (toolsOpen = !toolsOpen)}
+            data-size="sm"
+            data-variant={toolsOpen ? "accent" : "subtle"}
+            class="ui-btn shrink-0 sm:hidden"
+          >
+            <Ic.SlidersHorizontal class="size-3.5" />{f.toolsToggle}
+          </button>
+          <div
+            class={cn(
+              toolsOpen ? "flex w-full justify-end pt-1 sm:w-auto sm:pt-0" : "hidden sm:flex",
+            )}
+          >
+            {@render pageSizeToggle([25, 50], s.limit, setLim)}
+          </div>
         </div>
       </div>
       {#if p.error !== null}{@render UI.errorAlert(p.error)}{/if}
@@ -366,3 +387,9 @@
 {/snippet}
 
 <ExcelPageLayout {...ep1} {...ep2} searchQuery={sq} {...epH} children={body} />
+
+<style>
+  .raw-ln {
+    min-width: calc(var(--ln-digits, 3) * 1ch + 0.5ch);
+  }
+</style>

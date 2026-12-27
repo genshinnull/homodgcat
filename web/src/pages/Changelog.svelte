@@ -1,5 +1,6 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
+  import { onDestroy } from "svelte";
 
   import AppShell from "@/components/AppShell.svelte";
   import DialogueChangelogView from "@/components/dialogue/DialogueChangelogView.svelte";
@@ -13,22 +14,34 @@
   import * as exUrl from "@/lib/excel-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import * as su from "@/lib/search-url.ts";
+  import { ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   type ExSort = "total" | "modified" | "alpha";
   type ExKind = T.ExcelChangelogEntry["change_kind"];
   type ExEntry = T.ExcelChangelogEntry;
   const EX_SORTS: readonly ExSort[] = ["total", "modified", "alpha"];
-  const TH_ROW =
-    "border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground";
-  const NAME_LNK = "group font-mono text-sm font-medium focus-visible:rounded-sm";
-  const ROW_ACT = "ui-btn w-7 px-0 hover:border-primary/50 hover:text-primary sm:w-auto sm:px-2";
+  const EX_GRID =
+    "md:grid md:grid-cols-[minmax(0,1fr)_5.75rem_6.25rem_5.75rem_11rem] md:items-center";
+  const EX_HDR = `hidden border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground ${EX_GRID}`;
+  const EX_ROW = `flex flex-col gap-2 px-3.5 py-3 transition-colors hover:bg-surface-subtle/70 md:gap-0 md:p-0 ${EX_GRID}`;
+  const EX_TONES = [
+    "border-diff-add-border/60 bg-diff-add/50",
+    "border-diff-mod-border/60 bg-diff-mod/50",
+    "border-diff-del-border/60 bg-diff-del/50",
+  ] as const;
+  const NAME_LNK =
+    "group min-w-0 font-mono text-sm font-medium break-words focus-visible:rounded-sm";
+  const ACT_C = "archival-action justify-center hover:bg-card";
+  const ACT_SEC = "border-border-subtle text-muted-foreground";
   const TAB_CNT =
-    "rounded-full bg-surface-subtle px-2 py-0.5 font-mono text-xs text-muted-foreground";
+    "rounded-full bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground sm:px-2 sm:text-xs";
   const TAB_DIS =
-    "rounded-full border border-disabled-pill-border bg-disabled-pill px-2 py-0.5 text-xs font-medium text-disabled-pill-foreground";
-  const ACT_A = { prefetch: true, "data-size": "sm" } as const;
-  const TAB_A = { prefetch: true, class: "ui-tab gap-2 px-3 py-2" } as const;
+    "rounded-full border border-disabled-pill-border bg-disabled-pill px-1.5 py-0.5 text-[11px] font-medium text-disabled-pill-foreground sm:px-2 sm:text-xs";
+  const TAB_A = {
+    prefetch: true,
+    class: "ui-tab gap-1.5 px-2 py-1.5 text-xs sm:gap-2 sm:px-3 sm:py-2 sm:text-sm",
+  } as const;
   const exTot = (e: ExEntry) => e.added_records + e.modified_records + e.removed_records;
   const byName = (a: ExEntry, b: ExEntry) => a.filename.localeCompare(b.filename);
 
@@ -101,6 +114,9 @@
   };
 
   let exQ = $state("");
+  const exDebouncedQ = new DebouncedValue("", 135);
+  const exChunked = new ChunkedListController(80, 80);
+  onDestroy(() => (exDebouncedQ.dispose(), exChunked.dispose()));
   let exKind = $derived.by<"all" | ExKind>(
     () => (void p.excel_state?.channel, void p.excel_state?.locale, "all"),
   );
@@ -112,7 +128,7 @@
     (exKind === "added" && !exAddN) || (exKind === "modified" && !exModN) ? "all" : exKind,
   );
   const exFiltered = $derived.by(() => {
-    const q = exQ.trim();
+    const q = exDebouncedQ.value.trim();
     const ok = (e: ExEntry) =>
       (effK === "all" || e.change_kind === effK) && (!q || matchFn(e.filename, q));
     const cmp = (a: ExEntry, b: ExEntry) =>
@@ -123,6 +139,13 @@
           byName(a, b);
     return exEntries.filter(ok).toSorted(cmp);
   });
+  const exResetKey = $derived(
+    `${p.excel_state?.channel ?? ""}:${p.excel_state?.locale ?? ""}|${effK}|${exDebouncedQ.value.trim()}|${sort}`,
+  );
+  const attachExChunked = exChunked.attach(
+    () => exFiltered.length,
+    () => exResetKey,
+  );
   const exSections = $derived(
     (
       [
@@ -134,6 +157,19 @@
       return rows.length ? ([[`excel-cl-${k}-heading`, lbl, rows, Icon, tone]] as const) : [];
     }),
   );
+  const exVisibleSections = $derived.by(() => {
+    let rem = exChunked.limit;
+    const out: Array<
+      readonly [string, string, readonly ExEntry[], number, typeof Ic.Sparkles, string]
+    > = [];
+    for (const [id, lbl, rows, Icon, tone] of exSections) {
+      if (rem <= 0) break;
+      const shown = rows.length <= rem ? rows : rows.slice(0, rem);
+      out.push([id, lbl, shown, rows.length, Icon, tone]);
+      rem -= shown.length;
+    }
+    return out;
+  });
   const exKpis = $derived<readonly (readonly [string, string, string, string?])[]>([
     [
       ec.kpis[0]!,
@@ -160,14 +196,21 @@
   const sOpts = $derived(EX_SORTS.map((v) => ({ value: v, label: ec.sortOptions[v] })));
   const setK = (v: "all" | ExKind) => (exKind = v);
   const setS = (v: string) => (sort = v as ExSort);
-  const clearEx = () => ((exQ = ""), (exKind = "all"));
+  const onExQInput = (e: Event & { currentTarget: HTMLInputElement }) => {
+    exQ = e.currentTarget.value;
+    exDebouncedQ.set(exQ);
+  };
+  const onExQClear = () => {
+    exQ = "";
+    exDebouncedQ.flush("");
+  };
+  const clearEx = () => ((exQ = ""), exDebouncedQ.flush(""), (exKind = "all"));
   const actA = (href: string, full: string, pri: boolean) => ({
-    ...ACT_A,
+    prefetch: true,
     href,
-    "data-variant": pri ? "subtle" : undefined,
     "aria-label": full,
     title: full,
-    class: cn(ROW_ACT, pri ? "border-border" : "border-border-subtle text-muted-foreground"),
+    class: cn(ACT_C, pri ? "bg-surface-subtle" : ACT_SEC),
   });
   const curA = (a: boolean) => ({
     "aria-current": a ? ("page" as const) : undefined,
@@ -215,7 +258,14 @@
 {#snippet exBar(esLoc: su.Locale)}
   <div class="ui-panel gap-2.5 lg:flex-row lg:items-center lg:justify-between">
     <search class="min-w-0 flex-1">
-      <UI.SearchInput bind:value={exQ} ariaLabel={exPh} placeholder={exPh} class="w-full" />
+      <UI.SearchInput
+        value={exQ}
+        oninput={onExQInput}
+        onclear={onExQClear}
+        ariaLabel={exPh}
+        placeholder={exPh}
+        class="w-full"
+      />
     </search>
     <div class="ui-row">
       <UI.FilterPillBar options={kOpts} value={effK} onSelect={setK} ariaLabel={cm.filters} />
@@ -226,36 +276,55 @@
 {/snippet}
 {#snippet exRow(entry: ExEntry, idx: number, opts: { channel: su.Channel; locale: su.Locale })}
   {const acts = $derived(rowActs(entry.filename, opts))}
-  <tr class={cn("transition-colors hover:bg-surface-subtle/70", idx >= 25 && "deferred-excel-row")}>
-    <td class="px-4 py-2.5">
+  <li class={cn(EX_ROW, idx >= 16 && "deferred-excel-row")}>
+    <div class="min-w-0 md:px-4 md:py-2.5">
       <UI.AppLink href={acts[0][0]} prefetch class={NAME_LNK}>
         {@render EP.splitName(entry.filename, true)}
       </UI.AppLink>
-    </td>
-    {#each EP.diffCounts(entry.added_records, entry.modified_records, entry.removed_records) as [pfx, n, cTone] (pfx)}
-      <td class="ui-meta px-3 py-2.5 text-right whitespace-nowrap">
-        <span class={n > 0 ? cn("font-medium", cTone) : undefined}>
-          {n > 0 ? `${pfx}${num(n)}` : 0}
-        </span>
-      </td>
-    {/each}
-    <td class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
-      <div class="inline-flex items-center justify-end gap-1.5">
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-2 md:contents">
+      <div class="flex flex-wrap items-center gap-1.5 md:contents">
+        {#each EP.diffCounts(entry.added_records, entry.modified_records, entry.removed_records) as [pfx, n, cTone], ci (pfx)}
+          <div
+            class={cn(
+              "font-mono text-xs whitespace-nowrap tabular-nums md:block md:px-3 md:py-2.5 md:text-right",
+              n === 0 && "hidden md:block",
+            )}
+          >
+            {#if n > 0}
+              <span
+                class={cn(
+                  "inline-flex items-center rounded-md border px-1.5 py-0.5 text-xs font-medium md:border-0 md:bg-transparent md:p-0",
+                  EX_TONES[ci],
+                  cTone,
+                )}
+              >
+                {pfx}{num(n)}
+              </span>
+            {:else}
+              <span class="text-muted-foreground">0</span>
+            {/if}
+          </div>
+        {/each}
+      </div>
+      <div
+        class="ml-auto inline-flex items-center justify-end gap-1.5 text-xs md:ml-0 md:py-2.5 md:pr-4 md:pl-2 md:whitespace-nowrap"
+      >
         {#each acts as [href, lbl, ActIcon, pri] (lbl)}
           <UI.AppLink {...actA(href, `${lbl} — ${entry.filename}`, pri)}>
-            <ActIcon class="size-3.5 shrink-0" /><span class="hidden sm:inline">{lbl}</span>
+            <ActIcon class="size-3.5 shrink-0" /><span>{lbl}</span>
           </UI.AppLink>
         {/each}
       </div>
-    </td>
-  </tr>
+    </div>
+  </li>
 {/snippet}
 {#snippet excelChangelog(es: T.ExcelChangelogQueryState)}
   {const opts = $derived({ channel: es.channel, locale: es.locale })}
   {#snippet emptyLocale()}
     {@render UI.localeSwitcher(es.locale, setExLoc, p.supported_locales)}
   {/snippet}
-  <div class="ui-stack">
+  <div {@attach attachExChunked} class="ui-stack">
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
       {#each exKpis as [label, value, tone, sub] (label)}
         <div class="ui-panel gap-1">
@@ -276,37 +345,28 @@
         {@render UI.emptyState(exEmpty1)}
       {:else}
         <div class="flex flex-col gap-5">
-          {#each exSections as [id, label, rows, Icon, tone] (id)}
+          {#each exVisibleSections as [id, label, rows, totalRows, Icon, tone] (id)}
             <section class="flex flex-col gap-3">
               <div class="flex items-center gap-2">
                 <Icon class={cn("size-4", tone)} />
                 <h2 {id} class="ui-h2 text-foreground">{label}</h2>
                 <span class="ui-badge font-mono" data-tone="sec" data-size="md">
-                  {num(rows.length)}
+                  {num(totalRows)}
                 </span>
               </div>
-              <div role="region" aria-labelledby={id} class="archival-card overflow-x-auto">
-                <table class="w-full border-collapse text-left text-sm">
-                  <caption class="sr-only">{UI.parenCount(label, rows.length)}</caption>
-                  <thead>
-                    <tr class={TH_ROW}>
-                      <th scope="col" class="px-4 py-2.5 whitespace-nowrap">{cm.table}</th>
-                      {#each [`+${cm.added}`, `~${cm.modified}`, `-${cm.removed}`] as col (col)}
-                        <th scope="col" class="px-3 py-2.5 text-right font-mono whitespace-nowrap">
-                          {col}
-                        </th>
-                      {/each}
-                      <th scope="col" class="py-2.5 pr-3 pl-2 text-right whitespace-nowrap sm:pr-4">
-                        {cm.actions}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-border-subtle">
-                    {#each rows as entry, idx (entry.filename)}
-                      {@render exRow(entry, idx, opts)}
-                    {/each}
-                  </tbody>
-                </table>
+              <div role="region" aria-labelledby={id} class="archival-card">
+                <div class={EX_HDR}>
+                  <div class="px-4 py-2.5 whitespace-nowrap">{cm.table}</div>
+                  {#each [`+${cm.added}`, `~${cm.modified}`, `-${cm.removed}`] as col (col)}
+                    <div class="px-3 py-2.5 text-right font-mono whitespace-nowrap">{col}</div>
+                  {/each}
+                  <div class="py-2.5 pr-4 pl-2 text-right whitespace-nowrap">{cm.actions}</div>
+                </div>
+                <ul class="divide-y divide-border-subtle">
+                  {#each rows as entry, idx (entry.filename)}
+                    {@render exRow(entry, idx, opts)}
+                  {/each}
+                </ul>
               </div>
             </section>
           {/each}
@@ -328,10 +388,10 @@
           </span>
         {/if}
       </div>
-      <nav aria-label={cm.viewsAria} class="ui-tab-bar border-b-0">
+      <nav {@attach UI.tabBarScroll} aria-label={cm.viewsAria} class="ui-tab-bar border-b-0">
         {#each tabs as [id, label, Icon, href, count] (id)}
           <UI.AppLink {...TAB_A} {href} {...curA(tab === id)}>
-            <Icon class="size-4" />{label}
+            <Icon class="hidden size-4 sm:inline-block" />{label}
             {#if count !== null}<span class={TAB_CNT}>{num(count)}</span>
             {:else}<span class={TAB_DIS}>{cl.dialogueTabUnavailable}</span>{/if}
           </UI.AppLink>

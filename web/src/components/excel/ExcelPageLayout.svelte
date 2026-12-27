@@ -1,7 +1,6 @@
 <script lang="ts" module>
   import Crosshair from "@lucide/svelte/icons/crosshair";
 
-  import { historyBtn } from "@/components/search/KeyHistoryDrawer.svelte";
   import * as UI from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type * as T from "@/generated/types";
@@ -18,14 +17,17 @@
   type StrFn = (v: string) => void;
   type SubFn = (e: SubmitEvent) => void;
   type Fn = () => void;
-  const JUMP_A = { type: "text", class: "ui-input w-40 bg-transparent dark:bg-input/30" } as const;
+  const JUMP_A = {
+    type: "text",
+    class: "ui-input min-w-0 flex-1 bg-transparent sm:w-40 sm:flex-none dark:bg-input/30",
+  } as const;
   const CLR_SM = {
     type: "button",
     "data-variant": "outline",
     class: "ui-icon-btn size-8 rounded-lg",
   } as const;
   const REC_WRAP = "inline-flex min-w-0 flex-wrap items-baseline gap-1 font-mono text-sm";
-  const FORM_ROW = "flex flex-col gap-2 sm:flex-row sm:items-center";
+  const FORM_ROW = "flex items-center gap-1.5";
   const onVal = (fn: StrFn) => (e: Event & { currentTarget: HTMLInputElement }) =>
     fn(e.currentTarget.value);
   const siA = (ph: string) => ({ ariaLabel: ph, placeholder: ph, class: "min-w-0 flex-1" });
@@ -47,25 +49,26 @@
     const t = i18n.t.common.clearFilters;
     return sm
       ? { ...CLR_SM, onclick, "aria-label": t, title: t }
-      : { type: "button" as const, onclick, class: "ui-btn" };
+      : { type: "button" as const, onclick, "aria-label": t, title: t, class: "ui-btn" };
   };
-  export { diffCountRow, excelFilterForm, historyBtn, jumpBar, recordHeading, splitName };
+  export { diffCountRow, excelFilterForm, jumpBar, recordHeading, splitName };
 </script>
 
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
-  import { onDestroy, type Snippet } from "svelte";
+  import { onDestroy, tick, type Snippet } from "svelte";
 
   import AppShell from "@/components/AppShell.svelte";
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
   import * as BT from "@/components/search/BilingualText.svelte";
-  import KeyHistoryDrawer, * as KH from "@/components/search/KeyHistoryDrawer.svelte";
   import { formatByteSize } from "@/lib/excel-format.ts";
   import * as exUrl from "@/lib/excel-url.ts";
   import * as S from "@/lib/search-url.ts";
   import { ClipboardCopy } from "@/lib/ui.svelte.ts";
 
-  const TITLE_C = "min-w-0 font-mono text-lg font-semibold tracking-tight break-all sm:text-xl";
+  type KeyHistoryDrawerComp = typeof import("@/components/search/KeyHistoryDrawer.svelte").default;
+  const TITLE_C =
+    "min-w-0 flex-1 font-mono text-lg leading-snug font-semibold tracking-tight break-words sm:flex-none sm:text-xl";
   const DEBUT_C = "archival-code rounded-md px-2 py-0.5 text-xs text-foreground";
   const SEARCH_C =
     "ui-btn gap-1 hover:border-primary/50 hover:bg-surface-subtle hover:text-primary";
@@ -92,7 +95,21 @@
   const { fmt, count } = i18n;
   const { bundle, filename, versions, supported_locales: locales, state: st } = $derived(p.page);
   const { channel, locale, secondary_locale: secLoc } = $derived(st);
-  let hist = $derived.by<KH.HistoryTarget | null>(() => (void filename, null));
+  let hist = $derived.by<UI.HistoryTarget | null>(() => (void filename, null));
+  let switcherOpen = $derived.by(() => (void filename, false));
+  let DrawerComp = $state.raw<KeyHistoryDrawerComp | null>(null);
+  let drawerReq: Promise<void> | null = null;
+  const loadDrawer = () => {
+    if (DrawerComp || drawerReq) return;
+    drawerReq = import("@/components/search/KeyHistoryDrawer.svelte")
+      .then((m) => {
+        DrawerComp = m.default;
+      })
+      .catch(() => {
+        drawerReq = null;
+      });
+  };
+  const cm = $derived(i18n.t.common);
   const f = $derived(i18n.t.excel.file);
   const base = $derived({ channel, locale, secondaryLocale: secLoc });
   const diff = $derived(p.diffCounts !== undefined ? p.diffCounts : (p.meta?.diff ?? null));
@@ -107,10 +124,19 @@
   ]);
   const recHref = $derived(fileUrl("records", p.activeTab === "json" ? hl : null, p.recordsLimit));
   const tabs = $derived([
-    ["records", recHref, f.tabRecords, Ic.LayoutList] as const,
-    ["json", fileUrl("json", hl), f.tabJson, Ic.Braces] as const,
+    ["records", recHref, f.tabRecords, f.tabRecords, Ic.LayoutList, undefined] as const,
+    ["json", fileUrl("json", hl), f.tabJson, "JSON", Ic.Braces, "en"] as const,
     ...(diff !== null || p.activeTab === "diff"
-      ? [["diff", exUrl.buildExcelDiffUrl(filename, base), f.tabDiff, Ic.FileDiff] as const]
+      ? [
+          [
+            "diff",
+            exUrl.buildExcelDiffUrl(filename, base),
+            f.tabDiff,
+            cm.diff,
+            Ic.FileDiff,
+            undefined,
+          ] as const,
+        ]
       : []),
   ]);
   const searchHref = $derived.by(() => {
@@ -123,14 +149,23 @@
     });
     return S.buildTextSearchUrl(s);
   });
-  const openH = (textKey: string) => (hist = { textKey, textSource: "TextMap", ...base });
+  const openH = (textKey: string) => {
+    loadDrawer();
+    hist = { textKey, textSource: "TextMap", ...base };
+  };
   const closeH = () => (hist = null);
+  const toggleSwitcher = () => {
+    switcherOpen = !switcherOpen;
+    if (switcherOpen && typeof document !== "undefined")
+      void tick().then(() => document.getElementById(AC_S.id)?.focus());
+  };
   const fetchTables = (q: string, sig: AbortSignal) => {
     const qP = { q, channel: channel !== "REL" ? channel : undefined, limit: 12 };
     const u = S.buildHelperUrl("/_internal/autocomplete/excel-files", qP, bundle.short_sha);
-    return KH.fetchJson<T.ExcelFileAutocompleteResponse>(u, sig).then((d) => d.items ?? []);
+    return UI.fetchJson<T.ExcelFileAutocompleteResponse>(u, sig).then((d) => d.items ?? []);
   };
   const selectTable = (picked: string) => {
+    switcherOpen = false;
     if (picked === filename) return;
     const view = p.activeTab === "json" ? ("json" as const) : undefined;
     const url =
@@ -147,7 +182,7 @@
     { label: filename, lang: "en", mono: true },
   ]);
   const nameCopy = $derived(
-    BT.copyProps(cb, "name", filename, f.copyTableName, { size: "md", ms: 1600 }),
+    BT.copyProps(cb, "name", filename, f.copyTableName, { size: "md", ms: 1600, class: "mt-0.5" }),
   );
   const acL = $derived({ label: f.switcherLabel, placeholder: f.switcherPlaceholder });
   const flip = $derived(BT.flipLocale(locale));
@@ -156,14 +191,21 @@
     "aria-current": act ? ("page" as const) : undefined,
     "data-active": act ? "" : undefined,
   });
-  const tabC = (id: string) => cn("ui-tab px-3 py-2", id === "diff" && "gap-2");
+  const tabC = (id: string) =>
+    cn(
+      "ui-tab px-2 py-1.5 text-xs sm:px-3 sm:py-2 sm:text-sm",
+      id === "diff" && "gap-1.5 sm:gap-2",
+    );
 </script>
 
 {#snippet splitName(fn: string, hov = false)}
   <span lang="en" class={cn("text-foreground", hov && "group-hover:text-primary")}>
-    {splitExcelFilename(fn)[0]}
-  </span>{#if splitExcelFilename(fn)[1]}<span lang="en" class="font-normal text-muted-foreground">
-      {splitExcelFilename(fn)[1]}
+    {@render UI.camelWbr(splitExcelFilename(fn)[0])}
+  </span>{#if splitExcelFilename(fn)[1]}<wbr /><span
+      lang="en"
+      class="font-normal text-muted-foreground"
+    >
+      {@render UI.camelWbr(splitExcelFilename(fn)[1])}
     </span>{/if}
 {/snippet}
 {#snippet diffCountRow(c: DiffObj, cls = "text-xs", fmtN = true, modFirst = false)}
@@ -190,9 +232,23 @@
     </span>
   {/if}
 {/snippet}
-{#snippet jumpBar(value: string, ph: string, onIn: StrFn, onsubmit: SubFn, disabled = false)}
-  <form {onsubmit} class="flex shrink-0 items-center gap-1.5">
-    <input {...JUMP_A} {value} oninput={onVal(onIn)} aria-label={jLbl()} placeholder={ph} />
+{#snippet jumpBar(
+  value: string,
+  ph: string,
+  onIn: StrFn,
+  onsubmit: SubFn,
+  disabled = false,
+  inputId?: string,
+)}
+  <form {onsubmit} class="flex min-w-0 flex-1 items-center gap-1.5 sm:flex-none sm:shrink-0">
+    <input
+      id={inputId}
+      {...JUMP_A}
+      {value}
+      oninput={onVal(onIn)}
+      aria-label={jLbl()}
+      placeholder={ph}
+    />
     <button type="submit" {disabled} class="ui-btn">
       <Crosshair class="size-3.5" />{i18n.t.common.jump}
     </button>
@@ -200,18 +256,17 @@
 {/snippet}
 {#snippet excelFilterForm(v: string, set: StrFn, ph: string, sub: Fn, clr: Fn | null, sm = false)}
   <search class={sm ? "w-full lg:w-80" : "min-w-0 flex-1"}>
-    <form
-      onsubmit={(e) => (e.preventDefault(), sub())}
-      class={sm ? "flex items-center gap-1.5" : FORM_ROW}
-    >
+    <form onsubmit={(e) => (e.preventDefault(), sub())} class={FORM_ROW}>
       <UI.SearchInput {...siA(ph)} value={v} oninput={onVal(set)} onclear={() => set("")} />
-      <div class={sm ? "contents" : "flex shrink-0 items-center gap-1.5"}>
+      <div class="flex shrink-0 items-center gap-1.5">
         <button type="submit" data-variant="primary" class="ui-btn">
           <Ic.Search class="size-3.5" />{i18n.t.excel.file.filterSubmit}
         </button>
         {#if clr}
           <button {...clrA(clr, sm)}>
-            <Ic.X class="size-3.5" />{#if !sm}{i18n.t.excel.file.filterClear}{/if}
+            <Ic.X class="size-3.5" />{#if !sm}<span class="hidden sm:inline">
+                {i18n.t.excel.file.filterClear}
+              </span>{/if}
           </button>
         {/if}
       </div>
@@ -221,19 +276,35 @@
 
 <svelte:head><title>{pageTitle}</title></svelte:head>
 <AppShell {bundle} {channel} {locale} activeNav="excel" onChannelSwitch={p.onChannelSwitch}>
-  <div class="ui-stack">
-    <header class="ui-stack border-b border-border">
-      <div class="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        {@render UI.breadcrumbs(crumbs)}
-        <div class="w-full sm:w-72">
+  <div class="flex flex-col gap-3 sm:gap-4">
+    <header class="flex flex-col gap-2.5 border-b border-border sm:gap-4">
+      <div class="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-end sm:justify-between sm:gap-3">
+        <div class="flex min-w-0 items-start justify-between gap-2">
+          {@render UI.breadcrumbs(crumbs)}
+          <button
+            type="button"
+            aria-expanded={switcherOpen}
+            aria-controls="excel-file-switcher-panel"
+            onclick={toggleSwitcher}
+            data-size="sm"
+            data-variant={switcherOpen ? "accent" : "subtle"}
+            class="ui-btn shrink-0 sm:hidden"
+          >
+            <Ic.ArrowUpDown class="size-3.5" />{f.switchTable}
+          </button>
+        </div>
+        <div
+          id="excel-file-switcher-panel"
+          class={cn("w-full sm:block sm:w-72", !switcherOpen && "hidden")}
+        >
           {#key filename}
             <AutocompleteInput {...AC_S} {...acL} fetchItems={fetchTables} onSelect={selectTable} />
           {/key}
         </div>
       </div>
-      <div class="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-        <div class="flex min-w-0 flex-col gap-1.5">
-          <div class="ui-row">
+      <div class="flex flex-col gap-2.5 sm:gap-3 lg:flex-row lg:items-start lg:justify-between">
+        <div class="flex min-w-0 flex-col gap-1 sm:gap-1.5">
+          <div class="flex min-w-0 flex-nowrap items-start gap-2">
             <h1 lang="en" class={TITLE_C}>{@render splitName(filename)}</h1>
             {@render UI.copyBtn(nameCopy)}
           </div>
@@ -253,7 +324,7 @@
             {/each}
           </div>
         </div>
-        <div class="ui-row shrink-0">
+        <div class="ui-row shrink-0 gap-1.5 sm:gap-2">
           {@render UI.localeSwitcher(locale, p.onLocaleSwitch, locales)}
           {@render UI.secondaryToggle(flip, secLoc !== null, p.onSecondaryToggle)}
           <UI.AppLink href={searchHref} prefetch class={SEARCH_C}>
@@ -263,11 +334,29 @@
           </UI.AppLink>
         </div>
       </div>
-      <nav aria-label={i18n.t.common.viewsAria} class="ui-tab-bar border-b-0">
-        {#each tabs as [id, href, label, Icon] (id)}
-          <UI.AppLink {href} prefetch {...actA(p.activeTab === id)} class={tabC(id)}>
-            <Icon class="size-4" />{label}{#if id === "diff" && diff}{@render diffCountRow(
+      <nav
+        {@attach UI.tabBarScroll}
+        aria-label={i18n.t.common.viewsAria}
+        class="ui-tab-bar border-b-0"
+      >
+        {#each tabs as [id, href, label, shortLabel, Icon, shortLang] (id)}
+          <UI.AppLink
+            {href}
+            prefetch
+            title={shortLabel !== label ? label : undefined}
+            {...actA(p.activeTab === id)}
+            class={tabC(id)}
+          >
+            <Icon class="hidden size-4 sm:inline-block" />{#if shortLabel !== label}<span
+                lang={shortLang}
+                class="sm:hidden"
+              >
+                {shortLabel}
+              </span><span class="hidden sm:inline">
+                {label}
+              </span>{:else}{label}{/if}{#if id === "diff" && diff}{@render diffCountRow(
                 diff,
+                "text-[11px] sm:text-xs",
               )}{/if}
           </UI.AppLink>
         {/each}
@@ -275,11 +364,7 @@
     </header>
     {@render p.children(openH, hist !== null)}
   </div>
-  <KeyHistoryDrawer
-    target={hist}
-    {versions}
-    shortSha={sha}
-    stacked={!!p.stacked}
-    onClose={closeH}
-  />
+  {#if DrawerComp}
+    <DrawerComp target={hist} {versions} shortSha={sha} stacked={!!p.stacked} onClose={closeH} />
+  {/if}
 </AppShell>

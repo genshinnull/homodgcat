@@ -22,12 +22,13 @@
   type OpenH = (k: string) => void;
   const NO_SEC: Sec = { text: null, diff: [], removed: false };
   const TONES: Record<CK, UI.BadgeTone> = { added: "add", modified: "mod", removed: "del" };
-  const FLD_CODE = "archival-code rounded-md py-0.5 text-xs font-medium break-all text-code-key";
+  const FLD_CODE = "archival-code rounded-md py-0.5 text-xs font-medium break-words text-code-key";
   const CTX_STRIP =
     "flex flex-col gap-1.5 border-b border-border-subtle bg-surface-subtle/50 px-4 py-2 text-xs";
   const ACT_REC = "archival-action border-border-subtle";
   const ACT_MONO = `${ACT_REC} font-mono font-normal text-muted-foreground`;
-  const FLD_CHIP = "ui-toggle-chip h-6 border-border-subtle bg-surface-subtle px-2";
+  const FLD_CHIP =
+    "ui-toggle-chip h-auto min-h-6 border-border-subtle bg-surface-subtle px-2 py-0.5 sm:h-6";
   const BOX_ADD = "rounded-lg border border-diff-add-border/70 bg-diff-add/35 px-3 py-2";
   const BOX_DEL = "rounded-lg border border-diff-del-border/70 bg-diff-del/35 px-3 py-2";
   const PRI_A = { prefetch: true, "data-variant": "primary", class: "ui-btn px-3" } as const;
@@ -50,6 +51,7 @@
   const { fmt, num, count } = i18n;
   const qs = $derived(p.state);
   let qIn = $derived(qs.q);
+  let toolsOpen = $derived.by(() => (void p.filename, false));
   let viewMode = $state<UI.DiffViewMode>("diff");
   const cm = $derived(i18n.t.common);
   const d = $derived(i18n.t.excel.diff);
@@ -121,7 +123,7 @@
       onclick: () => openH(k),
       "aria-label": l,
       title: l,
-      class: "ui-link ui-meta-xs",
+      class: "ui-link ui-meta-xs ui-hit-expand inline-flex items-center sm:order-last",
     };
   };
   const cpHref = $derived(
@@ -207,7 +209,7 @@
   <div class="ui-stack-sm px-4 py-3">
     <div class="ui-between">
       <div class="ui-row-sm min-w-0">
-        <code lang="en" class={FLD_CODE}>{fld.field}</code>
+        <code lang="en" class={FLD_CODE}>{@render UI.camelWbr(fld.field)}</code>
         {#if rec.change_kind === "modified"}
           <span class="ui-badge px-1.5" data-tone={TONES[fld.kind]}>{cm[fld.kind]}</span>
         {/if}
@@ -217,7 +219,7 @@
             : `#${hKey}`}
         </span>
       </div>
-      {@render EP.historyBtn(() => openH(hKey))}
+      {@render UI.historyBtn(() => openH(hKey))}
     </div>
     {#if fld.kind !== "modified"}
       <div class={fld.kind === "added" ? BOX_ADD : BOX_DEL}>
@@ -275,16 +277,25 @@
         <div class="ui-stack-xs">
           {#each ctxFields as ctx (`ctx-${idx}-${ctx.field}-${ctx.text_key}`)}
             {const sec = $derived(secOf(ctx))}
-            <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <code lang="en" class="ui-meta-xs">{ctx.field}</code>
-              <span lang={priLang} class="font-medium text-foreground">{ctx.text}</span>
+            <div
+              class="flex flex-col gap-0.5 sm:flex-row sm:flex-wrap sm:items-baseline sm:gap-x-2"
+            >
+              <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 sm:contents">
+                <code lang="en" class="ui-meta-xs">{ctx.field}</code>
+                <button {...ctxHBtn(ctx.text_key, openH)}>
+                  <span lang="en">#{ctx.text_key}</span>
+                </button>
+              </div>
+              <span lang={priLang} class="font-medium break-words text-foreground">{ctx.text}</span>
               {#if secLocale && sec.text}
-                <span class="text-border" aria-hidden="true">|</span>
-                <span lang={secLang} class="text-muted-foreground">{sec.text.text}</span>
+                <span class="hidden text-border sm:inline" aria-hidden="true">|</span>
+                <span
+                  lang={secLang}
+                  class="border-l-2 border-border-subtle pl-2 break-words text-muted-foreground sm:border-l-0 sm:pl-0"
+                >
+                  {sec.text.text}
+                </span>
               {/if}
-              <button {...ctxHBtn(ctx.text_key, openH)}>
-                <span lang="en">#{ctx.text_key}</span>
-              </button>
             </div>
           {/each}
         </div>
@@ -310,13 +321,18 @@
   </div>
 {/snippet}
 {#snippet filterPanel()}
-  <div class="ui-panel">
+  <div class="ui-panel gap-2.5 p-3 sm:gap-3 sm:p-3.5">
     <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
       <UI.FilterPillBar options={kOpts} value={qs.kind} onSelect={onKind} ariaLabel={cm.filters} />
       {@render EP.excelFilterForm(qIn, setQ, ph, subQ, hasF ? clear : null, true)}
     </div>
     {#if fieldSummaries.length}
-      <div class="ui-row-sm border-t border-border-subtle pt-2.5 text-xs">
+      <div
+        class={cn(
+          toolsOpen ? "flex" : "hidden sm:flex",
+          "flex-wrap items-center gap-1.5 border-t border-border-subtle pt-2.5 text-xs",
+        )}
+      >
         <span class="ui-kicker">{d.fieldsLabel}</span>
         {#each [null, ...fieldSummaries] as fs (fs?.field ?? "__all__")}
           <button {...fcA(fs, qs.field === (fs?.field ?? null))}>
@@ -330,10 +346,30 @@
         {/each}
       </div>
     {/if}
-    {#if records.length}
+    {#if records.length || fieldSummaries.length}
       <div class="ui-between border-t border-border-subtle pt-2 text-xs text-muted-foreground">
-        <span>{resText}</span>
-        {@render pageSizeToggle([25, 50, 100], qs.limit, (l) => go({ limit: l, page: 1 }))}
+        {#if records.length}<span>{resText}</span>{/if}
+        <button
+          type="button"
+          aria-expanded={toolsOpen}
+          onclick={() => (toolsOpen = !toolsOpen)}
+          data-size="sm"
+          data-variant={toolsOpen || qs.field !== null ? "accent" : "subtle"}
+          class="ui-btn ml-auto shrink-0 sm:hidden"
+        >
+          <Ic.SlidersHorizontal class="size-3.5" />{cm.filtersAndTools}{#if qs.field !== null}
+            <span class="ui-badge" data-size="xs" data-tone="primary">1</span>
+          {/if}
+        </button>
+        {#if records.length}
+          <div
+            class={cn(
+              toolsOpen ? "flex w-full justify-end pt-1 sm:w-auto sm:pt-0" : "hidden sm:flex",
+            )}
+          >
+            {@render pageSizeToggle([25, 50, 100], qs.limit, (l) => go({ limit: l, page: 1 }))}
+          </div>
+        {/if}
       </div>
     {/if}
   </div>

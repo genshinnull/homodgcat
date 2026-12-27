@@ -1,6 +1,7 @@
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
-  import ArrowUpDown from "@lucide/svelte/icons/arrow-up-down";
+  import { onDestroy } from "svelte";
+  import type { Attachment } from "svelte/attachments";
 
   import AppShell from "@/components/AppShell.svelte";
   import * as EP from "@/components/excel/ExcelPageLayout.svelte";
@@ -11,6 +12,7 @@
   import * as exUrl from "@/lib/excel-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
+  import { ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
   type FilterPill = "all" | "changed" | "new";
@@ -18,18 +20,22 @@
   type FS = ExcelFileSummary;
   const GRID =
     "md:grid md:grid-cols-[minmax(0,1fr)_7.25rem_5.25rem_8.75rem_11rem] md:items-center lg:grid-cols-[minmax(0,1fr)_6.75rem_5.75rem_7.25rem_5.25rem_8.75rem_11rem]";
-  const CELL = "hidden px-2.5 py-2.5 font-mono text-xs tabular-nums";
-  const DIFF_TD = `${CELL} text-right whitespace-nowrap md:block`;
   const HDR_C = `hidden border-b border-border bg-surface-subtle text-xs font-medium text-muted-foreground ${GRID}`;
   const ROW_C = `flex flex-col gap-2 px-3.5 py-3 transition-colors hover:bg-surface-subtle/70 md:gap-0 md:p-0 ${GRID}`;
   const NAME_C = "group min-w-0 font-mono text-sm font-medium break-words focus-visible:rounded-sm";
   const SORT_C = "inline-flex items-center gap-1 hover:text-foreground focus-visible:rounded-sm";
-  const DIFF_C = "inline-flex items-center rounded-md px-1 py-0.5 hover:bg-muted";
-  const DIFF_D = `${DIFF_C} flex-wrap justify-end transition-colors`;
+  const DIFF_C =
+    "inline-flex items-center rounded-md px-1 py-0.5 transition-colors hover:bg-muted md:flex-wrap md:justify-end";
   const ACT_C = "archival-action justify-center hover:bg-card";
   const ACT_SEC = "border-border-subtle text-muted-foreground";
-  const ACT_TD = "hidden py-2.5 pr-4 pl-2 text-right whitespace-nowrap md:block";
-  const MORE_B = "ui-btn min-h-11 w-full sm:min-h-9 sm:w-auto";
+  const MET_LG =
+    "inline-flex items-baseline gap-1 font-mono text-xs tabular-nums md:hidden lg:block lg:px-2.5 lg:py-2.5";
+  const MET_MD =
+    "inline-flex items-baseline gap-1 font-mono text-xs tabular-nums md:block md:px-2.5 md:py-2.5 md:text-right";
+  const DIFF_TD =
+    "font-mono text-xs whitespace-nowrap tabular-nums md:block md:px-2.5 md:py-2.5 md:text-right";
+  const ACT_TD =
+    "ml-auto inline-flex items-center justify-end gap-1.5 text-xs md:ml-0 md:py-2.5 md:pr-4 md:pl-2 md:whitespace-nowrap";
   const MOB_SORT_C =
     "ui-between border-t border-border-subtle pt-2 text-xs text-muted-foreground md:hidden";
   const R_COL = "px-2.5 py-2.5 text-right whitespace-nowrap";
@@ -64,14 +70,25 @@
   };
 
   let p: ExcelIndexPageProps = $props();
-  const { fmt, num, count } = i18n;
+  const { fmt, num } = i18n;
   const { channel, locale, q: initQ } = $derived(p.state);
   const scopeKey = $derived(`${channel}:${locale}`);
   let qIn = $derived(initQ);
+  const debouncedQ = new DebouncedValue("", 135);
+  const chunked = new ChunkedListController(80, 80);
+  let syncedInitQ = $state<string | undefined>(undefined);
+  const syncInitQ: Attachment = () => {
+    const q = initQ;
+    if (q !== syncedInitQ) {
+      syncedInitQ = q;
+      debouncedQ.flush(q);
+    }
+  };
+  onDestroy(() => (debouncedQ.dispose(), chunked.dispose()));
+  const activeQ = $derived(syncedInitQ === initQ ? debouncedQ.value : initQ);
   let activePill = $derived.by<FilterPill>(() => (void scopeKey, "all"));
   let sortCol = $state<SortCol>("hashes");
   let sortDir = $state<"asc" | "desc">("desc");
-  let showAllRows = $derived.by(() => (void scopeKey, false));
   const cm = $derived(i18n.t.common);
   const dt = $derived(i18n.t.excel.directory);
   const colLabel = (col: SortCol) => (col === "file" ? cm.table : dt.columns[col]);
@@ -104,14 +121,19 @@
     ...mkPill("new", newN, cm.filterBetaNew, cm.filterNew, "add"),
   ]);
   const filtered = $derived.by(() => {
-    const [q, dir] = [qIn.trim(), sortDir === "asc" ? 1 : -1];
+    const [q, dir] = [activeQ.trim(), sortDir === "asc" ? 1 : -1];
     const ok = (f: FS) =>
       (effPill !== "changed" || isChanged(f)) &&
       (effPill !== "new" || isNew(f)) &&
       (!q || ef.matchesExcelFilenameQuery(f.filename, q));
     return files.filter(ok).toSorted((a, b) => CMP[sortCol](a, b, dir));
   });
-  const visible = $derived(showAllRows || qIn.trim() ? filtered : filtered.slice(0, 100));
+  const listResetKey = $derived(`${scopeKey}|${effPill}|${activeQ.trim()}|${sortCol}|${sortDir}`);
+  const attachChunked = chunked.attach(
+    () => filtered.length,
+    () => listResetKey,
+  );
+  const visible = $derived(chunked.slice(filtered));
   const nav = (ch: Channel, loc: Locale) =>
     router.get(exUrl.buildExcelIndexUrl({ channel: ch, locale: loc, q: qIn.trim() }));
   const onCh = (next: Channel) => nav(next, locale);
@@ -120,21 +142,14 @@
     const flip = sortDir === "asc" ? "desc" : "asc";
     [sortCol, sortDir] = [col, toggle && sortCol === col ? flip : col === "file" ? "asc" : "desc"];
   };
+  const toggleSortDir = () => (sortDir = sortDir === "asc" ? "desc" : "asc");
   const navOpts = $derived({ channel, locale });
   const sz = (f: FS) => ef.formatByteSize(f.byte_size ?? 0);
-  const rowCells = (f: FS) =>
-    [
-      [f.first_seen ?? "—", `${CELL} text-muted-foreground lg:block`],
-      [num(f.record_count ?? 0), `${CELL} text-right text-foreground lg:block`],
-      [num(f.hash_count), `${CELL} text-right font-medium text-foreground md:block`],
-      [sz(f), `${CELL} text-right text-muted-foreground md:block`, "en"],
-    ] as const;
   const rowActs = (f: FS, fh: string, dh: string) => [
     ...(f.diff != null ? [[dh, Ic.FileDiff, cm.diff, true] as const] : []),
     [fh, Ic.Table2, cm.browse, false] as const,
   ];
-  const ac = (pri: boolean, mob: boolean) =>
-    cn(ACT_C, pri ? "bg-surface-subtle" : ACT_SEC, mob && "min-h-9");
+  const ac = (pri: boolean) => cn(ACT_C, pri ? "bg-surface-subtle" : ACT_SEC);
   const colBtn = (col: SortCol) => {
     const [lbl, act, info] = [colLabel(col), sortCol === col, col === "debut"];
     const dir = sortDir === "asc" ? dt.sortAscending : dt.sortDescending;
@@ -150,25 +165,34 @@
   const siC = (act: boolean) => (act ? "size-3.5 text-primary" : "size-3 text-muted-foreground/60");
   const sph = $derived(dt.searchPlaceholder);
   const sortOpts = $derived(MOBILE_SORT.map((v) => ({ value: v, label: colLabel(v) })));
-  const clearAll = () => ((qIn = ""), (activePill = "all"));
+  const onQInput = (e: Event & { currentTarget: HTMLInputElement }) => {
+    qIn = e.currentTarget.value;
+    debouncedQ.set(qIn);
+  };
+  const onQClear = () => {
+    qIn = "";
+    debouncedQ.flush("");
+  };
+  const clearAll = () => ((qIn = ""), debouncedQ.flush(""), (activePill = "all"));
   const setPill = (v: FilterPill) => (activePill = v);
   const setMobSort = (v: string) => setSort(v as SortCol, false);
   const fpA = $derived({ options: fOpts, value: effPill, onSelect: setPill });
   const msO = $derived({ id: "excel-directory-sort", size: "md" as const, value: sortCol });
   const em1 = $derived({ title: cm.emptyTitle, message: dt.emptyBody });
+  const mobDirLbl = $derived(sortDir === "asc" ? cm.sortDesc : cm.sortAsc);
+  const mobDirTxt = $derived(sortDir === "asc" ? dt.sortAscending : dt.sortDescending);
 </script>
 
-{#snippet diffLink(d: ExcelDiffCounts, href: string, desk: boolean)}
-  <UI.AppLink {href} prefetch class={desk ? DIFF_D : DIFF_C}>
+{#snippet diffLink(d: ExcelDiffCounts, href: string)}
+  <UI.AppLink {href} prefetch class={DIFF_C}>
     {@render EP.diffCountRow(d)}
   </UI.AppLink>
 {/snippet}
-{#snippet rowActions(file: FS, fh: string, dh: string, mob: boolean)}
-  <div class={cn("inline-flex items-center gap-1.5 text-xs", !mob && "justify-end")}>
+{#snippet rowActions(file: FS, fh: string, dh: string)}
+  <div class={ACT_TD}>
     {#each rowActs(file, fh, dh) as [href, Icon, label, pri] (label)}
       {const lbl = $derived(`${label} — ${file.filename}`)}
-      {const tip = $derived(mob ? undefined : lbl)}
-      <UI.AppLink {href} prefetch aria-label={lbl} title={tip} class={ac(pri, mob)}>
+      <UI.AppLink {href} prefetch aria-label={lbl} title={lbl} class={ac(pri)}>
         <Icon class="size-3.5 shrink-0" />{label}
       </UI.AppLink>
     {/each}
@@ -178,13 +202,31 @@
   <div class="ui-panel">
     <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
       <search class="min-w-0 flex-1">
-        <UI.SearchInput bind:value={qIn} ariaLabel={sph} placeholder={sph} class="w-full" />
+        <UI.SearchInput
+          value={qIn}
+          oninput={onQInput}
+          onclear={onQClear}
+          ariaLabel={sph}
+          placeholder={sph}
+          class="w-full"
+        />
       </search>
       <UI.FilterPillBar {...fpA} ariaLabel={cm.filters} class="shrink-0" />
     </div>
     <div class={MOB_SORT_C}>
       <label for="excel-directory-sort" class="ui-kicker">{cm.sortLabel}</label>
-      {@render UI.selectField({ ...msO, options: sortOpts, onchange: setMobSort })}
+      <div class="flex items-center gap-1.5">
+        {@render UI.selectField({ ...msO, options: sortOpts, onchange: setMobSort })}
+        <button
+          type="button"
+          onclick={toggleSortDir}
+          aria-label={mobDirLbl}
+          title={mobDirLbl}
+          class="ui-btn h-9 border-control-border px-2.5"
+        >
+          <Ic.ArrowUpDown class="size-3.5 shrink-0 text-primary" /><span>{mobDirTxt}</span>
+        </button>
+      </div>
     </div>
   </div>
 {/snippet}
@@ -192,7 +234,7 @@
   <div class={HDR_C}>
     {#each COLS as col (col)}
       {const act = $derived(sortCol === col)}
-      {const SI = $derived(act ? (sortDir === "asc" ? Ic.ArrowUp : Ic.ArrowDown) : ArrowUpDown)}
+      {const SI = $derived(act ? (sortDir === "asc" ? Ic.ArrowUp : Ic.ArrowDown) : Ic.ArrowUpDown)}
       <div class={COL_C[col]}>
         <button {...colBtn(col)}>
           {colLabel(col)}{#if col === "debut"}<Ic.Info
@@ -209,7 +251,7 @@
   {const fh = $derived(exUrl.buildExcelFileUrl(file.filename, navOpts))}
   {const dh = $derived(exUrl.buildExcelDiffUrl(file.filename, navOpts))}
   {const fresh = $derived(isNew(file))}
-  <li class={cn(ROW_C, idx >= 25 && "deferred-excel-row")}>
+  <li class={cn(ROW_C, idx >= 16 && "deferred-excel-row")}>
     <div class="min-w-0 md:px-4 md:py-2.5">
       <div class="ui-row-sm min-w-0">
         <UI.AppLink href={fh} prefetch class={NAME_C}>
@@ -222,31 +264,58 @@
         {/if}
       </div>
     </div>
-    {#each rowCells(file) as [val, cls, lang], c (c)}
-      <div {lang} class={cls}>{val}</div>
-    {/each}
-    <div class={DIFF_TD}>
-      {#if file.diff != null}
-        {@render diffLink(file.diff, dh, true)}
-      {:else}
-        <span class="text-muted-foreground">—</span>
-      {/if}
-    </div>
-    <div class={ACT_TD}>{@render rowActions(file, fh, dh, false)}</div>
-    <div class="ui-between md:hidden">
-      <div class="ui-meta flex flex-wrap items-center gap-x-2.5 gap-y-1">
-        <span>{num(file.hash_count)} {dt.columns.hashes}</span>
-        <span lang="en">{sz(file)}</span>
-        {#if file.diff != null}{@render diffLink(file.diff, dh, false)}{/if}
+    <div class="ui-meta flex flex-wrap items-center gap-x-3 gap-y-1 md:contents">
+      <div
+        class={cn(
+          MET_LG,
+          sortCol === "debut" ? "font-medium text-foreground" : "text-muted-foreground",
+        )}
+      >
+        <span class="font-sans text-muted-foreground/80 md:hidden">{dt.columns.debut}</span>
+        <span>{file.first_seen ?? "—"}</span>
       </div>
-      {@render rowActions(file, fh, dh, true)}
+      <div
+        class={cn(
+          MET_LG,
+          "lg:text-right",
+          sortCol === "records" ? "font-medium text-foreground" : "text-foreground",
+        )}
+      >
+        <span>{num(file.record_count ?? 0)}</span>
+        <span class="font-sans text-muted-foreground/80 md:hidden">{dt.columns.records}</span>
+      </div>
+      <div class={cn(MET_MD, "font-medium text-foreground")}>
+        <span>{num(file.hash_count)}</span>
+        <span class="font-sans font-normal text-muted-foreground/80 md:hidden">
+          {dt.columns.hashes}
+        </span>
+      </div>
+      <div
+        lang="en"
+        class={cn(
+          MET_MD,
+          sortCol === "size" ? "font-medium text-foreground" : "text-muted-foreground",
+        )}
+      >
+        {sz(file)}
+      </div>
+    </div>
+    <div class="flex flex-wrap items-center justify-between gap-2 md:contents">
+      <div class={DIFF_TD}>
+        {#if file.diff != null}
+          {@render diffLink(file.diff, dh)}
+        {:else}
+          <span class="hidden text-muted-foreground md:inline">—</span>
+        {/if}
+      </div>
+      {@render rowActions(file, fh, dh)}
     </div>
   </li>
 {/snippet}
 
 <svelte:head><title>{cm.excelTables} — {i18n.t.siteName}</title></svelte:head>
 <AppShell bundle={p.bundle} {...navOpts} activeNav="excel" onChannelSwitch={onCh}>
-  <div class="ui-stack">
+  <div {@attach syncInitQ} {@attach attachChunked} class="ui-stack">
     <div class="ui-between min-h-8.5 gap-3">
       <div class="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
         <h1 id="excel-directory-heading" class="ui-h1">{cm.excelTables}</h1>
@@ -264,13 +333,6 @@
           {#each visible as file, idx (file.filename)}{@render fileRow(file, idx)}{/each}
         </ul>
       </div>
-      {#if filtered.length > visible.length}
-        <div class="flex justify-center pt-1">
-          <button type="button" data-size="sm" class={MORE_B} onclick={() => (showAllRows = true)}>
-            {count(dt.showMore, filtered.length - visible.length)}
-          </button>
-        </div>
-      {/if}
     {/if}
   </div>
 </AppShell>

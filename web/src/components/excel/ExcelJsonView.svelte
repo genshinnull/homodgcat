@@ -1,13 +1,13 @@
 <script lang="ts">
+  import Crosshair from "@lucide/svelte/icons/crosshair";
   import Maximize2 from "@lucide/svelte/icons/maximize-2";
   import MessageSquareText from "@lucide/svelte/icons/message-square-text";
   import Minimize2 from "@lucide/svelte/icons/minimize-2";
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
 
   import { jumpBar } from "@/components/excel/ExcelPageLayout.svelte";
   import { localeLang } from "@/components/search/BilingualText.svelte";
-  import { iconBtn } from "@/components/search/KeyHistoryDrawer.svelte";
   import * as UI from "@/components/shared";
   import { DebouncedAbort } from "@/components/shared/combobox.svelte.ts";
   import * as Ic from "@/components/shared/icons.ts";
@@ -25,6 +25,7 @@
   import { RowMeasureBatch, VirtualHeightModel } from "@/lib/virtual-list.ts";
 
   type ScrollAlign = "start" | "center" | "nearest";
+  type MobPanel = "none" | "find" | "jump";
   type ResolvedAnn = { key: string; text: string | null; secondaryText: string | null };
   type FmtLine = ReturnType<typeof ej.parseCanonicalJsonLine>;
   type MatchSpans = readonly ej.LineMatchSpan[];
@@ -40,47 +41,58 @@
   const BTN = { type: "button" } as const;
   const MU = "text-muted-foreground";
   const HASH_BTN =
-    "rounded-sm bg-accent/70 px-0.5 font-mono font-medium text-accent-foreground underline decoration-primary/40 underline-offset-2 transition-colors hover:bg-accent hover:text-primary";
+    "ui-hit-expand inline-flex items-center rounded-sm bg-accent/70 px-0.5 font-mono font-medium text-accent-foreground underline decoration-primary/40 underline-offset-2 transition-colors hover:bg-accent hover:text-primary";
   const HASH_B = { ...BTN, class: HASH_BTN } as const;
   const INLINE_ANN =
     "ui-panel-subtle ml-2.5 inline-flex items-baseline gap-x-1.5 rounded-md px-2 py-0.5 align-baseline font-sans text-xs leading-snug whitespace-nowrap";
   const GAP_ROW =
     "ui-meta-xs flex items-center gap-2 border-y border-border-subtle bg-surface-subtle/80 px-3 py-1.5 select-none";
   const ROW_NUM =
-    "w-14 shrink-0 text-right text-[0.6875rem] tabular-nums select-none focus-visible:rounded-sm";
+    "json-ln ui-hit-expand shrink-0 text-right text-xs tabular-nums select-none focus-visible:rounded-sm sm:text-[0.6875rem]";
   const RN_ACT = `${ROW_NUM} font-medium text-primary hover:underline`;
   const RN_DEF = `${ROW_NUM} text-muted-foreground/65 hover:text-primary`;
   const ROW_C = "flex flex-col border-l-2 transition-colors";
   const ROW_HL = `${ROW_C} border-l-primary bg-excel-highlight`;
   const ROW_DEF = `${ROW_C} border-l-transparent hover:bg-surface-subtle/60`;
-  const ROW_LN = "flex items-baseline gap-2.5 px-2.5 font-mono text-xs leading-snug";
-  const ANN_BOX = "ui-panel-subtle mr-3 mb-1 ml-16 rounded-md px-2.5 py-1.5";
-  const ANN_BOX_E = `${ANN_BOX} max-w-[min(64rem,calc(var(--vp-w)-5rem))]`;
-  const ANN_BOX_I = `${ANN_BOX} max-w-[min(48rem,calc(var(--vp-w)-5rem))]`;
-  const ANN_BTXT = "text-xs leading-snug break-words whitespace-pre-wrap text-foreground";
+  const ROW_LN =
+    "flex items-baseline gap-1.5 px-1.5 font-mono text-xs leading-snug sm:gap-2.5 sm:px-2.5";
+  const ANN_BOX =
+    "json-ann-box ui-panel-subtle sticky left-2 mr-2 mb-1 self-start rounded-md px-2.5 py-1.5 font-mono text-xs sm:mr-3";
+  const ANN_BTXT = "font-sans text-xs leading-snug break-words whitespace-pre-wrap text-foreground";
   const S_COL = "flex min-w-0 flex-col gap-0.5";
   const S_SEC = `${S_COL} ui-bilingual-split pt-1.5 md:pl-3`;
   const B_GRID = "grid gap-1.5 md:grid-cols-2 md:gap-3";
   const LOC_B = "ui-meta-xs font-medium";
   const LOC_I = `${LOC_B} text-muted-foreground/80`;
-  const STAT_C = "ui-meta-xs shrink-0 px-1";
+  const STAT_C = "ui-meta-xs shrink-0 px-0.5 sm:px-1";
   const STAT_ZERO = `${STAT_C} text-diff-del-foreground`;
   const ERR_C = "font-mono text-diff-del-foreground";
   const MK_ACT = "rounded-[2px] px-0 bg-primary text-primary-foreground ring-1 ring-primary";
   const MK_DEF = "rounded-[2px] px-0 bg-mark text-mark-foreground";
-  const FIND_BOX =
-    "flex h-8 min-w-0 flex-1 basis-56 items-center gap-1 rounded-lg border bg-surface-subtle px-2 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30";
+  const FIND_WRAP =
+    "flex min-w-0 flex-1 flex-col gap-1.5 sm:h-8 sm:basis-56 sm:flex-row sm:items-center sm:gap-1 sm:rounded-lg sm:border sm:bg-surface-subtle sm:px-2 sm:transition-colors sm:focus-within:border-ring sm:focus-within:ring-2 sm:focus-within:ring-ring/30";
+  const FIND_ROW1 =
+    "flex h-9 min-w-0 flex-1 items-center gap-1.5 rounded-lg border bg-surface-subtle px-2.5 transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/30 sm:contents";
   const FIND_IN =
     "h-full min-w-0 flex-1 bg-transparent font-mono text-base text-foreground placeholder:font-sans placeholder:text-xs placeholder:text-muted-foreground focus:outline-none md:text-xs";
   const FIND_A = { type: "text", spellcheck: false, autocomplete: "off", class: FIND_IN } as const;
   const ERR_ID = "excel-json-regex-error";
   const FIND_ERR = { "aria-invalid": "true", "aria-describedby": ERR_ID } as const;
-  const OPT_C = "ui-btn min-w-6 rounded-sm font-mono font-semibold";
+  const OPT_C = "ui-btn min-w-6 rounded-sm px-1 font-mono font-semibold sm:px-1.5";
   const OPT_A = { ...BTN, "data-size": "xs", class: OPT_C } as const;
-  const ANN_ON = { ...BTN, class: "ui-btn" } as const;
-  const ANN_OFF = { ...BTN, class: "ui-btn border-border" } as const;
-  const EXP_B = { ...BTN, "data-variant": "subtle", class: "ui-btn border-border" } as const;
+  const ANN_ON = { ...BTN, class: "ui-btn hidden sm:inline-flex" } as const;
+  const ANN_OFF = { ...BTN, class: "ui-btn hidden border-border sm:inline-flex" } as const;
+  const EXP_B = {
+    ...BTN,
+    "data-variant": "subtle",
+    class: "ui-btn hidden border-border sm:inline-flex",
+  } as const;
   const SEG_S = { size: "sm", class: "h-auto", buttonClass: "h-6 tabular-nums" } as const;
+  const SEG_MOB = {
+    size: "xs",
+    class: "h-auto",
+    buttonClass: "px-1 tabular-nums",
+  } as const;
   const JUMP_B = "ui-badge border-primary/35 bg-accent font-mono text-accent-foreground";
   const REC_LNK = "ui-link inline-flex items-center gap-1 font-medium text-primary";
   const CARD_E = "flex h-full w-full flex-col overflow-hidden bg-card";
@@ -90,7 +102,7 @@
   const SPACER_C = "relative h-[var(--spacer-h)] min-w-full overflow-y-clip";
   const LIST_C = "absolute top-0 left-0 w-max min-w-full translate-y-[var(--list-y)]";
   const DLG_CLS =
-    "fixed inset-0 m-auto h-[calc(100dvh-1rem)] max-h-none w-[calc(100vw-1rem)] max-w-none overflow-hidden rounded-xl border border-border bg-card p-0 text-foreground shadow-2xl sm:h-[calc(100dvh-2rem)] sm:w-[calc(100vw-2rem)]";
+    "fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none overflow-hidden bg-card p-0 text-foreground shadow-2xl outline-none sm:m-auto sm:h-[calc(100dvh-2rem)] sm:w-[calc(100vw-2rem)] sm:rounded-xl sm:border sm:border-border";
   const lineToks = (pr: FmtLine, hasAnn: boolean): Tok[] => {
     const i0 = pr.indent.length;
     const c0 = i0 + (pr.keyToken?.length ?? 0) + pr.colon.length;
@@ -141,12 +153,32 @@
     void cKey;
     const { q, cs, regex, line: hl, record: recId } = qs;
     const [expanded, find, mode, matchIdx] = [false, q, "all" as idx.ExcelJsonFilterMode, -1];
+    const mobPanel = (q ? "find" : "none") as MobPanel;
     const jump = recId !== null ? `#${recId}` : hl !== null ? `L${hl}` : "";
     const err = null as string | null;
-    const s = $state({ expanded, find, q, cs, regex, mode, matchIdx, hl, recId, jump, err });
+    const s = $state({
+      expanded,
+      find,
+      q,
+      cs,
+      regex,
+      mode,
+      matchIdx,
+      hl,
+      recId,
+      jump,
+      err,
+      mobPanel,
+    });
     return s;
   });
-  const vp = $state({ top: 0, h: 520, w: 960, rev: 0, seq: 0 });
+  const vp = $state({
+    top: 0,
+    h: 520,
+    w: typeof window !== "undefined" ? Math.min(960, window.innerWidth) : 960,
+    rev: 0,
+    seq: 0,
+  });
   const rt = {
     vpEl: null as HTMLDivElement | null,
     findEl: null as HTMLInputElement | null,
@@ -161,9 +193,10 @@
     rafId: null as number | null,
     rowObs: null as ResizeObserver | null,
   };
-  const bindEl =
-    <K extends "findEl" | "expandBtn">(k: K): Attachment<NonNullable<(typeof rt)[K]>> =>
-    (el) => ((rt[k] = el as never), () => void (rt[k] === el && (rt[k] = null)));
+  const bindFind: Attachment<HTMLInputElement> = (el) => (
+    (rt.findEl = el),
+    () => void (rt.findEl === el && (rt.findEl = null))
+  );
   const cachedC = () => cache.getCachedExcelContent(shortSha, channel, filename);
   const cachedAnn = (l: Locale) => cache.getCachedExcelAnnotations(shortSha, channel, filename, l);
   const activeContent = $derived(cRes.isLoaded(cKey) ? cRes.data : cachedC());
@@ -189,6 +222,10 @@
       ? idx.buildDisplayProjection(activeContent.index, searchRes, effMode)
       : EMPTY_PROJ,
   );
+  const narrowVp = $derived(vp.w < 640);
+  const lnDigits = $derived(
+    Math.max(2, String(activeContent?.index.lineCount ?? meta.total_lines ?? 1).length),
+  );
   const annAt = (ln: number): ResolvedAnn | null => {
     const pri = hasHashes && priAnn ? cache.lookupAnnotationAtLine(priAnn, ln) : null;
     if (!pri) return null;
@@ -196,14 +233,19 @@
     return { key: pri.key, text: pri.text, secondaryText: sec ?? null };
   };
   const heightModel = $derived.by(() => {
-    const model = new VirtualHeightModel(proj.rowCount, 20);
+    const model = new VirtualHeightModel(proj.rowCount, narrowVp ? 26 : 20);
     if (!proj.rowCount) return model;
+    const estVpW = narrowVp ? 360 : 960;
+    const [pCols, sCols] = narrowVp ? [34, 34] : [56, 44];
     const est = (r: number, ln: number) => {
       const ann = annAt(ln);
       if (!ann) return;
-      if (ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec))
+      if (ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec, estVpW))
         return model.setEstimatedHeight(r, 24);
-      const ls = Math.max(countLines(ann.text, 56), hasSec ? countLines(ann.secondaryText, 44) : 0);
+      const ls = Math.max(
+        countLines(ann.text, pCols),
+        hasSec ? countLines(ann.secondaryText, sCols) : 0,
+      );
       model.setEstimatedHeight(r, (hasSec ? 62 : 42) + Math.min(28, ls) * 17);
     };
     if (proj.rows) {
@@ -232,6 +274,15 @@
           mo("all", i18n.t.dialogue.families.all),
           mo("records", count(f.jsonModeRecords, searchRes.matchedRecordCount)),
           mo("lines", count(f.jsonModeLines, searchRes.uniqueMatchedLines.length)),
+        ],
+  );
+  const shortModeOpts = $derived(
+    !searchRes
+      ? []
+      : [
+          mo("all", f.jsonModeAll),
+          mo("records", f.jsonModeRecordsShort),
+          mo("lines", f.jsonModeLinesShort),
         ],
   );
   onDestroy(() => {
@@ -364,8 +415,8 @@
   const onWinKey = (e: KeyboardEvent) => {
     if (p.historyOpen || !(e.metaKey || e.ctrlKey) || e.altKey || !/^f$/i.test(e.key)) return;
     e.preventDefault();
-    rt.findEl?.focus();
-    rt.findEl?.select();
+    if (st.mobPanel !== "find") st.mobPanel = "find";
+    void tick().then(() => (rt.findEl?.focus(), rt.findEl?.select()));
   };
   function submitJump(e: SubmitEvent): void {
     e.preventDefault();
@@ -374,14 +425,22 @@
     if (t.kind === "line") land(t.line, { rec: null, url: true });
     else resolveRec(t.recordId, priAnn, false, true);
   }
-  function setExpanded(next: boolean): void {
+  function setExpanded(next: boolean, trigger?: HTMLButtonElement | null): void {
     if (st.expanded === next) return;
+    if (next && trigger) rt.expandBtn = trigger;
     rt.savedAnchor = vpRange.visibleStart;
     clearMeas();
     st.expanded = next;
     p.onExpandedChange?.(next);
     if (!next) raf(() => rt.expandBtn?.focus());
   }
+  const toggleMobPanel = (panel: "find" | "jump", jumpId: string) => {
+    const next: MobPanel = st.mobPanel === panel ? "none" : panel;
+    st.mobPanel = next;
+    if (next === "find") void tick().then(() => rt.findEl?.focus());
+    else if (next === "jump" && typeof document !== "undefined")
+      void tick().then(() => document.getElementById(jumpId)?.focus());
+  };
   const flushMeasure = () => {
     rt.rafId = null;
     const range = vpRange;
@@ -488,8 +547,10 @@
     return raf(() => rt.vpEl === node && !rt.pending && applyScroll(node, model, row, al));
   };
   const syncExpandDialog: Attachment<HTMLDialogElement> = (d) => {
-    if (st.expanded && !d.open) d.showModal();
-    else if (!st.expanded && d.open) d.close();
+    if (st.expanded && !d.open) {
+      d.showModal();
+      d.focus({ preventScroll: true });
+    } else if (!st.expanded && d.open) d.close();
   };
   const retryAll = () =>
     [isContentErr && cRes, priAnnErr && pRes, secAnnErr && sRes].forEach((r) => r && r.retry());
@@ -506,7 +567,11 @@
   const txtCls = (block: boolean, isSec: boolean) =>
     block ? ANN_BTXT : isSec ? MU : "text-foreground";
   const missCls = (b: boolean, l: boolean) =>
-    cn("text-muted-foreground italic", b && "text-xs", l && "inline-flex items-center gap-1");
+    cn(
+      "font-sans text-muted-foreground italic",
+      b && "text-xs",
+      l && "inline-flex items-center gap-1",
+    );
   const missTxt = (loc: Locale, l: boolean) =>
     fmt(l ? f.jsonLoadingLocale : f.unresolvedHash, { locale: loc });
   const hashBtnA = (a: ResolvedAnn) => {
@@ -521,7 +586,9 @@
       : [];
     const [ann, isLines] = [annAt(lineNo), effMode === "lines"];
     const inlineAnn =
-      showAnn && ann !== null && ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec);
+      showAnn &&
+      ann !== null &&
+      ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec, vp.w);
     const onclick = () => land(lineNo, { rec: null, exit: isLines, url: true });
     const [title, cls] = [isLines ? f.jsonRevealInContext : undefined, isLines ? RN_ACT : RN_DEF];
     const lnBtn = { ...BTN, onclick, title, class: cls };
@@ -539,14 +606,17 @@
   };
   const togAnn = () => (showAnn = !showAnn);
   const annBtnA = $derived(togBtn(showAnn ? ANN_ON : ANN_OFF, showAnn, "subtle", togAnn));
-  const expBtnA = (exp: boolean, title: string) => {
-    const onclick = () => setExpanded(!exp);
-    return { ...EXP_B, "aria-label": title, title, onclick };
-  };
+  const expBtnA = (exp: boolean, title: string) => ({
+    ...EXP_B,
+    "aria-label": title,
+    title,
+    onclick: (e: MouseEvent & { currentTarget: HTMLButtonElement }) =>
+      setExpanded(!exp, exp ? null : e.currentTarget),
+  });
   const segA = $derived({ options: modeOpts, value: effMode, onSelect: setFilterMode });
+  const segMobA = $derived({ options: shortModeOpts, value: effMode, onSelect: setFilterMode });
   const onVpScroll = (e: UIEvent & { currentTarget: HTMLDivElement }) =>
     (vp.top = e.currentTarget.scrollTop);
-  const VP_A = { onscroll: onVpScroll, class: VP_C };
   const vpW = $derived(`${Math.max(240, Math.floor(vp.w))}px`);
   const dlgLbl = $derived(`${filename} — ${f.tabJson}`);
   const lineCnt = $derived(count(f.metaLines, activeContent?.index.lineCount ?? meta.total_lines));
@@ -617,48 +687,135 @@
         {@render jsonTokens(r.pr, r.spans, r.ann, r.inlineAnn)}
       </div>
       {#if showAnn && r.ann !== null && !r.inlineAnn}
-        <div class={exp ? ANN_BOX_E : ANN_BOX_I}>{@render annContent(r.ann, true)}</div>
+        <div data-expanded={exp ? "true" : undefined} class={ANN_BOX}>
+          {@render annContent(r.ann, true)}
+        </div>
       {/if}
     </div>
   {/if}
 {/snippet}
 {#snippet toolbar(exp: boolean)}
   {const findId = $derived(exp ? "excel-json-find-expanded" : "excel-json-find")}
+  {const jumpId = $derived(exp ? "excel-json-jump-expanded" : "excel-json-jump")}
   {const expLbl = $derived(exp ? f.jsonExitExpand : f.jsonExpand)}
   {const ExpIcon = $derived(exp ? Minimize2 : Maximize2)}
-  <div class="ui-row">
-    <div class={cn(FIND_BOX, searchErr !== null ? "border-diff-del-border" : "border-border")}>
-      <Ic.Search class="size-3.5 shrink-0 text-muted-foreground" />
-      <label for={findId} class="sr-only">{f.jsonFindPlaceholder}</label>
-      <input id={findId} {@attach bindEl("findEl")} {...FIND_IN_A} {...findDyn} />
-      {#if st.find}{@render iconBtn(Ic.X, ctrl.clearInput, clearFind, "rounded-sm")}{/if}
-      {#each [["cs", st.cs, f.jsonCaseSensitive, "Aa"], ["regex", st.regex, f.jsonRegex, ".*"]] as const as [opt, pr, lbl, glyph] (opt)}
-        <button {...togBtn(OPT_A, pr, "ghost", () => togOpt(opt), lbl)}>
-          <span lang="en">{glyph}</span>
-        </button>
-      {/each}
-      {#if queryActive && searchRes}
-        <span class="mx-0.5 h-4 w-px shrink-0 bg-border" aria-hidden="true"></span>
-        <span aria-live="polite" class={statC}>{matchStat}</span>
-        {#each [[Ic.ArrowUp, f.jsonPrevMatch, -1], [Ic.ArrowDown, f.jsonNextMatch, 1]] as const as [I, lbl, delta] (delta)}
-          {@render iconBtn(I, lbl, () => stepMatch(delta), "rounded-sm", !searchRes.totalMatches)}
-        {/each}
-      {/if}
+  <div class="flex items-center gap-1.5 sm:hidden">
+    <button
+      type="button"
+      aria-expanded={st.mobPanel === "find"}
+      data-size="sm"
+      data-variant={st.mobPanel === "find" ? "primary" : st.find ? "accent" : "subtle"}
+      onclick={() => toggleMobPanel("find", jumpId)}
+      class="ui-btn min-w-0 flex-1 px-2"
+    >
+      <Ic.Search class="size-3.5 shrink-0" /><span class="truncate">{f.jsonFind}</span>
+    </button>
+    <button
+      type="button"
+      aria-expanded={st.mobPanel === "jump"}
+      data-size="sm"
+      data-variant={st.mobPanel === "jump" ? "primary" : "subtle"}
+      onclick={() => toggleMobPanel("jump", jumpId)}
+      class="ui-btn shrink-0 px-2"
+    >
+      <Crosshair class="size-3.5 shrink-0" /><span>{cm.jump}</span>
+    </button>
+    {#if hasHashes}
+      <button
+        type="button"
+        aria-pressed={showAnn}
+        aria-label={f.jsonAnnotationsToggle}
+        title={f.jsonAnnotationsToggle}
+        data-size="sm"
+        data-variant={showAnn ? "primary" : "subtle"}
+        onclick={togAnn}
+        class="ui-btn min-w-0 shrink px-2"
+      >
+        <MessageSquareText class="size-3.5 shrink-0" /><span class="truncate">
+          {f.jsonAnnotationsToggle}
+        </span>
+      </button>
+    {/if}
+    <button
+      type="button"
+      data-size="icon"
+      data-variant="subtle"
+      aria-label={expLbl}
+      title={expLbl}
+      onclick={(e) => setExpanded(!exp, exp ? null : e.currentTarget)}
+      class="ui-btn shrink-0"
+    >
+      <ExpIcon class="size-4" />
+    </button>
+  </div>
+  <div
+    class={cn(
+      "flex-col gap-1.5 sm:flex sm:flex-row sm:flex-wrap sm:items-center sm:gap-2",
+      st.mobPanel === "none" ? "hidden sm:flex" : "flex",
+    )}
+  >
+    <div
+      class={cn(
+        FIND_WRAP,
+        searchErr !== null ? "sm:border-diff-del-border" : "sm:border-border",
+        st.mobPanel !== "find" && "hidden sm:flex",
+      )}
+    >
+      <div class={cn(FIND_ROW1, searchErr !== null ? "border-diff-del-border" : "border-border")}>
+        <Ic.Search class="size-3.5 shrink-0 text-muted-foreground" />
+        <label for={findId} class="sr-only">{f.jsonFindPlaceholder}</label>
+        <input id={findId} {@attach bindFind} {...FIND_IN_A} {...findDyn} />
+        {#if st.find}{@render UI.iconBtn(Ic.X, ctrl.clearInput, clearFind, "rounded-sm")}{/if}
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-1 sm:contents">
+        <div class="flex items-center gap-0.5 sm:contents">
+          {#each [["cs", st.cs, f.jsonCaseSensitive, "Aa"], ["regex", st.regex, f.jsonRegex, ".*"]] as const as [opt, pr, lbl, glyph] (opt)}
+            <button {...togBtn(OPT_A, pr, "ghost", () => togOpt(opt), lbl)}>
+              <span lang="en">{glyph}</span>
+            </button>
+          {/each}
+          {#if queryActive && searchRes}
+            <span class="mx-0.5 h-4 w-px shrink-0 bg-border" aria-hidden="true"></span>
+            <span aria-live="polite" class={statC}>{matchStat}</span>
+            {#each [[Ic.ArrowUp, f.jsonPrevMatch, -1], [Ic.ArrowDown, f.jsonNextMatch, 1]] as const as [I, lbl, delta] (delta)}
+              {@render UI.iconBtn(
+                I,
+                lbl,
+                () => stepMatch(delta),
+                "rounded-sm",
+                !searchRes.totalMatches,
+              )}
+            {/each}
+          {/if}
+        </div>
+        {#if queryActive && searchRes}
+          <div class="sm:hidden">
+            <UI.SegmentedToggle {...segMobA} ariaLabel={cm.viewsAria} {...SEG_MOB} />
+          </div>
+        {/if}
+      </div>
     </div>
-    {@render jumpBar(st.jump, f.jumpPlaceholderJson, setJump, submitJump, !activeContent)}
+    <div class={cn(st.mobPanel === "jump" ? "flex" : "hidden sm:flex", "items-center")}>
+      {@render jumpBar(st.jump, f.jumpPlaceholderJson, setJump, submitJump, !activeContent, jumpId)}
+    </div>
     {#if hasHashes}
       <button {...annBtnA}><MessageSquareText class="size-3.5" />{f.jsonAnnotationsToggle}</button>
     {/if}
-    <button {@attach exp ? undefined : bindEl("expandBtn")} {...expBtnA(exp, expLbl)}>
+    <button {...expBtnA(exp, expLbl)}>
       <ExpIcon class="size-3.5" />{expLbl}
     </button>
   </div>
 {/snippet}
 {#snippet statusBar(exp: boolean)}
   <div class="ui-between border-t border-border-subtle pt-1.5 text-xs">
-    <div class="ui-row">
+    <div class="ui-row min-w-0 flex-1">
       {#if exp}
-        <span lang="en" class="font-mono font-semibold text-foreground">{filename}</span>
+        <span
+          lang="en"
+          class="max-w-full min-w-0 font-mono font-semibold break-words text-foreground"
+        >
+          {@render UI.camelWbr(filename)}
+        </span>
         <span class="text-muted-foreground" aria-hidden="true"> · </span>
       {/if}
       <span class="ui-meta">{lineCnt}</span>
@@ -687,13 +844,20 @@
       {/if}
     </div>
     {#if queryActive && searchRes}
-      <UI.SegmentedToggle {...segA} ariaLabel={cm.viewsAria} {...SEG_S} />
+      <div class="hidden shrink-0 sm:block">
+        <UI.SegmentedToggle {...segA} ariaLabel={cm.viewsAria} {...SEG_S} />
+      </div>
     {/if}
   </div>
 {/snippet}
 {#snippet viewerCard(exp: boolean)}
   <div class={exp ? CARD_E : CARD_I}>
-    <div class="ui-stack-sm shrink-0 border-b border-border bg-card px-2.5 py-2">
+    <div
+      class={cn(
+        "flex shrink-0 flex-col gap-1.5 border-b border-border bg-card px-2.5 py-1.5 sm:gap-2 sm:py-2",
+        exp && "json-dlg-hdr",
+      )}
+    >
       {@render toolbar(exp)}
       {@render statusBar(exp)}
       {#if combinedErr !== null}{@render UI.errorAlert(combinedErr, { compact: true })}{/if}
@@ -719,7 +883,14 @@
         {/if}
       </div>
     {:else}
-      <div {@attach attachViewport} {@attach syncPendingScroll} {...VP_A} style:--vp-w={vpW}>
+      <div
+        {@attach attachViewport}
+        {@attach syncPendingScroll}
+        onscroll={onVpScroll}
+        class={cn(VP_C, exp && "json-dlg-vp")}
+        style:--vp-w={vpW}
+        style:--ln-digits={lnDigits}
+      >
         <div style:--spacer-h={`${vpRange.physicalHeight}px`} class={SPACER_C}>
           <div style:--list-y={`${vpRange.firstRowPhysicalTop}px`} class={LIST_C}>
             {#each visibleRows as rowIdx (rowIdx)}{@render jsonRow(rowIdx, exp)}{/each}
@@ -732,7 +903,42 @@
 
 <div {@attach attC} {@attach attP} {@attach attS} {@attach syncInit} class="flex flex-col gap-2.5">
   {#if !st.expanded}{@render viewerCard(false)}{/if}
-  <dialog {@attach syncExpandDialog} onclose={closeExp} aria-label={dlgLbl} class={DLG_CLS}>
+  <dialog
+    {@attach syncExpandDialog}
+    tabindex="-1"
+    onclose={closeExp}
+    aria-label={dlgLbl}
+    class={DLG_CLS}
+  >
     {#if st.expanded}{@render viewerCard(true)}{/if}
   </dialog>
 </div>
+
+<style>
+  .json-ln {
+    min-width: calc(var(--ln-digits, 3) * 1ch + 0.5ch);
+  }
+  .json-ann-box {
+    margin-left: calc(var(--ln-digits, 3) * 1ch + 0.5ch + 0.75rem);
+    max-width: calc(var(--vp-w, 320px) - var(--ln-digits, 3) * 1ch - 0.5ch - 1.5rem);
+  }
+  .json-dlg-hdr {
+    padding-top: calc(0.5rem + env(safe-area-inset-top, 0px));
+    padding-left: calc(0.625rem + env(safe-area-inset-left, 0px));
+    padding-right: calc(0.625rem + env(safe-area-inset-right, 0px));
+  }
+  .json-dlg-vp {
+    padding-bottom: calc(0.25rem + env(safe-area-inset-bottom, 0px));
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+  @media (min-width: 40rem) {
+    .json-ann-box {
+      margin-left: calc(var(--ln-digits, 3) * 1ch + 0.5ch + 1.25rem);
+      max-width: min(48rem, calc(var(--vp-w, 640px) - var(--ln-digits, 3) * 1ch - 0.5ch - 2.25rem));
+    }
+    .json-ann-box[data-expanded="true"] {
+      max-width: min(64rem, calc(var(--vp-w, 640px) - var(--ln-digits, 3) * 1ch - 0.5ch - 2.25rem));
+    }
+  }
+</style>
