@@ -37,17 +37,6 @@ _GET_V_SRC = operator.attrgetter("f", "g", "a")
 
 VoiceRef = dm.DialogueVoiceRefRecord
 
-
-class VoiceRefRow(msgspec.Struct, frozen=True, gc=False):
-    source_ns: int
-    dialog_node_id: int
-    take_idx: int
-    source_file: str
-    gender: int
-    in_rel: bool
-    in_beta: bool
-
-
 type VoiceKey = tuple[int, int]
 type VoiceIndex = dict[VoiceKey, tuple[VoiceRef, ...]]
 type _VoiceKeys = tuple[str, str, str, str | None, str | None, str | None]
@@ -296,27 +285,6 @@ def extract_voice_index(
                 if hit:
                     matched.add(key)
     return res
-
-
-def merge_voice_indexes(rel_voices: VoiceIndex, beta_voices: VoiceIndex | None) -> VoiceIndex:
-    return dict(rel_voices) if beta_voices is None else {**rel_voices, **beta_voices}
-
-
-def overlay_beta_voices(
-    rel_voices: VoiceIndex, beta_voices: VoiceIndex | None = None
-) -> list[VoiceRefRow]:
-    eff = None if beta_voices is None else merge_voice_indexes(rel_voices, beta_voices)
-    rows: list[VoiceRefRow] = []
-    for ns, nid in sorted(rel_voices if eff is None else (rel_voices.keys() | eff.keys())):
-        r = rel_voices.get((ns, nid), ())
-        b = () if eff is None else eff.get((ns, nid), ())
-        ordered = r if eff is None or r == b else tuple(dict.fromkeys((*b, *r)))
-        rs, bs = set(r), set(b)
-        rows.extend(
-            VoiceRefRow(ns, nid, i, x.source_file, x.gender, x in rs, x in bs)
-            for i, x in enumerate(ordered)
-        )
-    return rows
 
 
 def _extract_stem_token(stem: str) -> str:

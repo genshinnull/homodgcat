@@ -129,10 +129,6 @@ def voice_entry(nid: int, *refs: VoiceRefSpec, ns: int = bm.VOICE_NS_DIALOG) -> 
     return dm.DialogueVoiceEntry(source_ns=ns, dialog_node_id=nid, refs=items)
 
 
-def raw_snap(version: str = "7.3", **fields: object) -> dm.RawDialogueSnapshot:
-    return _mk(dm.RawDialogueSnapshot, "version", (version,), fields)
-
-
 def assemble(
     raw: dm.RawDialogueSnapshot,
     tm_chs: StrMap = None,

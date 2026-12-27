@@ -147,10 +147,9 @@ def iter_chunked_blobs(reader: SnapshotReader, paths: Sequence[str]) -> Iterator
 
 
 class DialogueBlobCache:
-    __slots__ = ("_buckets", "ordinary_talks")
+    __slots__ = ("_buckets",)
 
     def __init__(self) -> None:
-        self.ordinary_talks: dict[_SourceMappingKey, dict[str, _TalkBlobResult]] = {}
         self._buckets: dict[object, dict[str, object]] = {}
 
     def bucket[T](self, key: object) -> dict[str, T]:
@@ -179,8 +178,6 @@ class DialogueBlobCache:
         paths: Sequence[str],
         cache_key: object,
         parse_blob: Callable[[str, bytes], tuple[T, bool]],
-        *,
-        ordinary_key: _SourceMappingKey | None = None,
     ) -> Iterator[tuple[str, T]]:
         if not paths:
             return
@@ -188,11 +185,7 @@ class DialogueBlobCache:
             for p, raw in iter_chunked_blobs(reader, paths):
                 yield p, parse_blob(p, raw)[0]
             return
-        target: dict[str, T] = (
-            cast("dict[str, T]", self.ordinary_talks.setdefault(ordinary_key, {}))
-            if ordinary_key is not None
-            else self.bucket(cache_key)
-        )
+        target: dict[str, T] = self.bucket(cache_key)
         oid_of = {p: reader.blob_oid(p) for p in paths}
         to_read, sched, uncached = list[str](), set[str](), dict[str, T]()
         for p in paths:
@@ -438,7 +431,7 @@ def _extract_talks(
     talks, rej_ids, rej_paths = list[dm.RawTalk](), set[int](), set[str]()
     target_p = list(sub_ids) if is_coop else all_p
     for path, item in ctx.cache.iter_blobs(
-        ctx.reader, target_p, ("coop", sm_key), parse, ordinary_key=None if is_coop else sm_key
+        ctx.reader, target_p, ("coop" if is_coop else "ordinary", sm_key), parse
     ):
         if isinstance(item, _RejectedTalk):
             rej_paths.add(path)

@@ -146,22 +146,11 @@ def read_channel_doc_ids(
 
 
 def _resolve_docs(
-    prim: _DocIds | None, leg: _DocIds | None, chs: _DocMap | None, en: _DocMap | None
+    src: _DocIds | None, chs: _DocMap | None, en: _DocMap | None
 ) -> tuple[_DocMap | None, _DocMap | None]:
-    if (src := prim if prim is not None else leg) is None:
+    if src is None:
         return chs, en
     return (src["CHS"] if chs is None else chs), (src["EN"] if en is None else en)
-
-
-def _require_docs(
-    caller: str, prim: _DocIds | None, leg: _DocIds | None, chs: _DocMap | None, en: _DocMap | None
-) -> tuple[_DocMap, _DocMap]:
-    dc, de = _resolve_docs(prim, leg, chs, en)
-    if dc is None or de is None:
-        raise ValueError(
-            f"{caller} requires textmap_doc_ids, or both doc_id_by_key_chs and doc_id_by_key_en"
-        )
-    return dc, de
 
 
 def _list_tm_paths(reader: SnapshotReader, locale: Locale) -> list[str]:
@@ -755,8 +744,6 @@ def assemble_dialogue_stage(
     textmap_doc_ids: _DocIds | None = None,
     subtitle_doc_ids: _DocIds | None = None,
     baseline_textmap_doc_ids: _DocIds | None = None,
-    latest_rel_textmap_doc_ids: _DocIds | None = None,
-    latest_rel_subtitle_doc_ids: _DocIds | None = None,
     doc_id_by_key_chs: _DocMap | None = None,
     doc_id_by_key_en: _DocMap | None = None,
     subtitle_doc_id_by_key_chs: _DocMap | None = None,
@@ -764,21 +751,15 @@ def assemble_dialogue_stage(
     baseline_doc_id_by_key_chs: _DocMap | None = None,
     baseline_doc_id_by_key_en: _DocMap | None = None,
 ) -> _Res:
-    dc, de = _require_docs(
-        "assemble_dialogue_stage",
-        textmap_doc_ids,
-        latest_rel_textmap_doc_ids,
-        doc_id_by_key_chs,
-        doc_id_by_key_en,
-    )
-    sc, se = _resolve_docs(
-        subtitle_doc_ids,
-        latest_rel_subtitle_doc_ids,
-        subtitle_doc_id_by_key_chs,
-        subtitle_doc_id_by_key_en,
-    )
+    dc, de = _resolve_docs(textmap_doc_ids, doc_id_by_key_chs, doc_id_by_key_en)
+    if dc is None or de is None:
+        raise ValueError(
+            "assemble_dialogue_stage requires textmap_doc_ids, "
+            "or both doc_id_by_key_chs and doc_id_by_key_en"
+        )
+    sc, se = _resolve_docs(subtitle_doc_ids, subtitle_doc_id_by_key_chs, subtitle_doc_id_by_key_en)
     bc, be = _resolve_docs(
-        baseline_textmap_doc_ids, None, baseline_doc_id_by_key_chs, baseline_doc_id_by_key_en
+        baseline_textmap_doc_ids, baseline_doc_id_by_key_chs, baseline_doc_id_by_key_en
     )
     pb, mk, prev = state.prebuilt_result, state.preassembled_missing_keys, state.previous_baseline
     patch = asm.patch_preassembled_dialogue_result
@@ -792,83 +773,3 @@ def assemble_dialogue_stage(
     )
     tail = (substitutions, prev, bc, be, state.beta_provenance, state.voice_entries)
     return asm.build_dialogue_snapshot(state.raw_latest, dc, de, sc, se, *tm, *tail)
-
-
-def extract_dialogue_stage(
-    timeline: tl.SnapshotTimeline,
-    schemas: SchemasInput,
-    substitutions: SubstitutionTable,
-    preassemble: bool = False,
-    max_workers: int | None = None,
-    executor: ProcessPoolExecutor | None = None,
-    preloaded_boot: PreloadedBootInput | None = None,
-) -> _State:
-    opts = _RunOpts(substitutions, preassemble, max_workers, executor, preloaded_boot)
-    r = _side_from_snapshot(timeline.latest_rel, schemas)
-    p = _side_from_snapshot(timeline.previous_rel, schemas)
-    return _extract_all_stages_impl(r, p, None, opts)["REL"]
-
-
-def extract_dialogue_stage_from_specs(
-    latest_rel_spec: dm.DialogueSnapshotSpec,
-    previous_rel_spec: dm.DialogueSnapshotSpec | None,
-    schemas: SchemasInput,
-    substitutions: SubstitutionTable,
-    preassemble: bool = False,
-    max_workers: int | None = None,
-    executor: ProcessPoolExecutor | None = None,
-    preloaded_boot: PreloadedBootInput | None = None,
-) -> _State:
-    specs = dm.MultiChannelDialogueSpecs(latest_rel_spec, previous_rel_spec)
-    a = (schemas, substitutions, preassemble, max_workers, executor, preloaded_boot)
-    return extract_all_dialogue_stages_from_specs(specs, *a)["REL"]
-
-
-def run_all_dialogue_pipelines(
-    timeline: tl.SnapshotTimeline,
-    *,
-    schemas: SchemasInput,
-    substitutions: SubstitutionTable,
-    textmap_doc_ids_by_channel: Mapping[Channel, _DocIds],
-    subtitle_doc_ids_by_channel: Mapping[Channel, _DocIds] | None = None,
-    previous_rel_textmap_doc_ids: _DocIds | None = None,
-    max_workers: int | None = None,
-) -> dict[Channel, _Res]:
-    stages = extract_all_dialogue_stages(timeline, schemas, substitutions, max_workers=max_workers)
-    results: dict[Channel, _Res] = {}
-    for ch, state in stages.items():
-        if (tm_ids := textmap_doc_ids_by_channel.get(ch)) is None:
-            raise ValueError(f"Missing textmap_doc_ids for active dialogue channel {ch!r}")
-        sub_ids = subtitle_doc_ids_by_channel.get(ch) if subtitle_doc_ids_by_channel else None
-        base_ids = (
-            previous_rel_textmap_doc_ids if ch == "REL" else textmap_doc_ids_by_channel.get("REL")
-        )
-        results[ch] = assemble_dialogue_stage(state, substitutions, tm_ids, sub_ids, base_ids)
-    return results
-
-
-def run_dialogue_pipeline(
-    timeline: tl.SnapshotTimeline,
-    *,
-    schemas: SchemasInput,
-    substitutions: SubstitutionTable,
-    latest_rel_textmap_doc_ids: _DocIds | None = None,
-    latest_rel_subtitle_doc_ids: _DocIds | None = None,
-    previous_rel_textmap_doc_ids: _DocIds | None = None,
-    doc_id_by_key_chs: _DocMap | None = None,
-    doc_id_by_key_en: _DocMap | None = None,
-    subtitle_doc_id_by_key_chs: _DocMap | None = None,
-    subtitle_doc_id_by_key_en: _DocMap | None = None,
-    max_workers: int | None = None,
-) -> _Res:
-    dc, de = _require_docs(
-        "run_dialogue_pipeline",
-        None,
-        latest_rel_textmap_doc_ids,
-        doc_id_by_key_chs,
-        doc_id_by_key_en,
-    )
-    st = extract_dialogue_stage(timeline, schemas, substitutions, max_workers=max_workers)
-    sc, se = subtitle_doc_id_by_key_chs, subtitle_doc_id_by_key_en
-    bl, sub = previous_rel_textmap_doc_ids, latest_rel_subtitle_doc_ids
-    return assemble_dialogue_stage(st, substitutions, None, None, bl, None, sub, dc, de, sc, se)
