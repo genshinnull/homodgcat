@@ -3,666 +3,227 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 
 import msgspec
-import pytest
 
 from homodgcat.core.types import TALK_ROLE_PLAYER
 from homodgcat.dialogue import models as dm
 from homodgcat.dialogue import ordering as do
 
-_FORCE_SELECT = do.TALK_SHOW_FORCE_SELECT
+from . import _dlg_fixtures as dlg
+
+type _IO = int | None
+type _SO = str | None
+type _IT = tuple[int, ...]
+type _BL = list[bool] | None
+type _LI = list[int] | None
+type _ST = Mapping[int, Sequence[int]] | None
+type _BCs = Sequence[dm.RawBeginCond]
+type _QLs = tuple[dm.RawQuestTalkLink, ...]
+
+_FS, _HD, _P = do.TALK_SHOW_FORCE_SELECT, do.QUEST_SHOW_HIDDEN, TALK_ROLE_PLAYER
+_AND, _OR, _ATT = "LOGIC_AND", "LOGIC_OR", do.attribute_and_order_quest_conversations
+_CT, _BC = do.QUEST_CONTENT_COMPLETE_TALK, dlg.bc
 
 
-def _dialog_node(
-    node_id: int,
-    next_ids: tuple[int, ...] = (),
-    role_type: str = "TALK_ROLE_NPC",
-    **extra: object,
-) -> dm.RawDialogNode:
-    return msgspec.convert(
-        {"id": node_id, "next_dialogs": next_ids, "talk_role_type": role_type, **extra},
-        dm.RawDialogNode,
-    )
+def _nd(nid: int, nxt: _IT = (), rt: str = "TALK_ROLE_NPC", **kw: object) -> dlg.RN:
+    return dlg.node(nid, None, nxt, role_type=rt, role_id=None, **kw)
 
 
-def _graph(edges: Mapping[int, tuple[int, ...]]) -> list[dm.RawDialogNode]:
-    return [_dialog_node(node_id, next_ids) for node_id, next_ids in edges.items()]
+def _g(spec: str) -> list[dlg.RN]:
+    pts = (tok.partition(":") for tok in spec.split())
+    return dlg.graph({int(k): tuple(int(x) for x in v.split(",") if x) for k, _, v in pts})
 
 
-def _begin_cond(
-    sub_id: int | str, state: str = "2", cond_type: str = do.QUEST_COND_STATE_EQUAL
-) -> dm.RawBeginCond:
-    return dm.RawBeginCond(type=cond_type, param=(str(sub_id), state))
-
-
-def _subquest(
-    sub_id: int,
-    order: int,
-    finish_talk_id: int | Sequence[int] | None = None,
-    *,
-    desc_hash: int | None = None,
-    step_desc_hash: int | None = None,
-    show_type: str | None = None,
+def _sq(
+    s: int, o: int, ft: int | Sequence[int] = (), d: _IO = None, sh: _SO = None
 ) -> dm.RawSubquest:
-    talk_ids = (
-        (finish_talk_id,)
-        if isinstance(finish_talk_id, int)
-        else tuple(finish_talk_id)
-        if finish_talk_id
-        else ()
-    )
-    finish_conds = tuple(
-        dm.RawFinishCond(type=do.QUEST_CONTENT_COMPLETE_TALK, param=(talk_id, 0))
-        for talk_id in talk_ids
-    )
-    return dm.RawSubquest(
-        sub_id=sub_id,
-        order=order,
-        desc_hash=desc_hash,
-        step_desc_hash=step_desc_hash,
-        show_type=show_type,
-        finish_conds=finish_conds,
-    )
+    fts = (ft,) if isinstance(ft, int) else tuple(ft)
+    return dm.RawSubquest(s, o, d, None, sh, tuple(dm.RawFinishCond(_CT, (t, 0)) for t in fts))
 
 
-def _conv_input(
-    conv_key: str,
-    talk_id: int,
-    next_talks: tuple[int, ...] = (),
-    coop_sub_id: int | None = None,
-    **extra: object,
+def _ql(tid: int, comb: _SO, *cs: dm.RawBeginCond, nxt: _IT = ()) -> dm.RawQuestTalkLink:
+    return dlg.qlink(tid, next_talks=nxt, begin_cond_comb=comb, begin_conds=cs)
+
+
+def _ci(
+    k: str, t: int, nx: _IT = (), cb: _SO = None, cs: _BCs = (), ls: _QLs = (), **kw: object
 ) -> do.QuestConversationInput:
-    links = (
-        msgspec.convert(
-            {"talk_id": talk_id, "next_talks": next_talks, **extra}, dm.RawQuestTalkLink
-        ),
-    )
-    return do.QuestConversationInput(
-        conv_key=conv_key,
-        talk_id=talk_id,
-        quest_links=links if (next_talks or extra) else (),
-        coop_sub_id=coop_sub_id,
+    ql = ls or ((_ql(t, cb, *cs, nxt=nx),) if (nx or cb or cs) else ())
+    return msgspec.convert(
+        {"conv_key": k, "talk_id": t, "quest_links": ql} | kw, do.QuestConversationInput
     )
 
 
-_GRAPH_CYCLE_BRIDGE = _graph({1: (1, 10), 10: (11,), 11: (1, 2), 2: (12,), 12: (13,), 13: (12,)})
-_GRAPH_EMPTY_CHOICE_BRIDGE = [
-    _dialog_node(100, (102,)),
-    _dialog_node(102, (103,), talk_show_type=_FORCE_SELECT),
-    *_graph({103: (200,), 200: (201,), 201: (), 50: ()}),
-]
-_GRAPH_DIAMOND = _graph({1: (2, 3), 2: (4,), 4: (5,), 3: (6,), 6: (5,), 5: (7,), 7: ()})
-_GRAPH_TWO_CYCLES = _graph({10: (11,), 11: (12,), 12: (10,), 20: (21,), 21: (20,)})
-_GRAPH_CHOICES = [
-    _dialog_node(1, (2, 3)),
-    _dialog_node(2, (4,), TALK_ROLE_PLAYER),
-    _dialog_node(3, (4,)),
-    _dialog_node(4, (5,), TALK_ROLE_PLAYER),
-    _dialog_node(5, (6,), option_icon="UI_Icon_Intee_Talk"),
-    _dialog_node(6, (), talk_show_type=_FORCE_SELECT),
-]
-_RANGE_1_TO_6, _RANGE_1_TO_7 = list(range(1, 7)), list(range(1, 8))
-_EXPECTED_CHOICES = [False, True, False, False, True, True]
+def test_order_dialog_nodes_and_preferred_order() -> None:
+    def _ok(
+        ns: list[dlg.RN], ne: set[int], init: _IO, exp: list[int], pref: _IT = (), ch: _BL = None
+    ) -> list[do.OrderedDialogLine]:
+        got = do.order_dialog_nodes(ns, ne, init_dialog_id=init, preferred_order=pref)
+        assert [x.node.id for x in got] == exp and [x.seq_idx for x in got] == list(range(len(exp)))
+        assert ch is None or [x.is_choice for x in got] == ch
+        return got
+
+    r0 = _ok(_g("1:1,10 10:11 11:1,2 2:12 12:13 13:12"), {1, 2}, 1, [1, 2])
+    assert [x.next_dialog_ids for x in r0] == [(2,), ()]
+    assert [do.encode_dialog_id_list(x.next_dialog_ids) for x in r0] == ["[2]", ""]
+    ec = [_nd(100, (102,)), _nd(102, (103,), show_type=_FS), *_g("103:200 200:201 201: 50:")]
+    _ok(ec, {50, 200, 201}, 100, [200, 201, 50], ch=[True, False, False])
+    _ok(_g("1:2,3 2:4 4:5 3:6 6:5 5:7 7:"), set(range(1, 8)), 1, [1, 2, 4, 3, 6, 5, 7])
+    _ok(_g("10:11 11:12 12:10 20:21 21:20"), {10, 11, 12, 20, 21}, 10, [10, 11, 12, 20, 21])
+    gch = [_nd(1, (2, 3)), _nd(2, (4,), _P), _nd(3, (4,)), _nd(4, (5,), _P)]
+    gch += [_nd(5, (6,), option_icon="UI_Icon_Intee_Talk"), _nd(6, (), show_type=_FS)]
+    _ok(gch, set(range(1, 7)), 1, list(range(1, 7)), ch=[False, True, False, False, True, True])
+    ia, sia = _g("101:102 102: 201:202 202: 301:"), {101, 102, 201, 202, 301}
+    _ok(ia, sia, 201, [101, 102, 201, 202, 301])
+    _ok(ia, sia, 101, [201, 202, 101, 102, 301], (201, 202, 101, 102))
+    _ok(_g("10:11 11: 90:20 20:"), {10, 11, 20}, 10, [20, 10, 11], (90, 10))
+    _ok(_g("10:11 11:10 20:21 21:20"), {10, 11, 20, 21}, 21, [10, 11, 21, 20])
+    rc = _g("30:20 20:30 10:20")
+    _ok(rc, {10, 20, 30}, None, [10, 20, 30])
+    _ok(rc, {10, 20, 30}, 10, [10, 20, 30], (30,))
+    _ok(_g("1:3,2 2:4 3:4 4:"), {2, 3, 4}, 1, [3, 2, 4], (1,))
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        (_GRAPH_CYCLE_BRIDGE, {1, 2}, 1, [1, 2], [(2,), ()], None),
-        (
-            _GRAPH_EMPTY_CHOICE_BRIDGE,
-            {50, 200, 201},
-            100,
-            [200, 201, 50],
-            None,
-            [True, False, False],
-        ),
-        (_GRAPH_DIAMOND, set(_RANGE_1_TO_7), 1, [1, 2, 4, 3, 6, 5, 7], None, None),
-        (_GRAPH_TWO_CYCLES, {10, 11, 12, 20, 21}, 10, [10, 11, 12, 20, 21], None, None),
-        (_GRAPH_CHOICES, set(_RANGE_1_TO_6), 1, _RANGE_1_TO_6, None, _EXPECTED_CHOICES),
-    ],
-)
-def test_order_dialog_nodes(
-    case: tuple[
-        list[dm.RawDialogNode],
-        set[int],
-        int,
-        list[int],
-        list[tuple[int, ...]] | None,
-        list[bool] | None,
-    ],
-) -> None:
-    nodes, nonempty, init_id, expected_ids, expected_nexts, expected_choices = case
-    ordered = do.order_dialog_nodes(nodes, nonempty_node_ids=nonempty, init_dialog_id=init_id)
-    assert [line.node.id for line in ordered] == expected_ids
-    assert [line.seq_idx for line in ordered] == list(range(len(expected_ids)))
-    if expected_nexts is not None:
-        assert [line.next_dialog_ids for line in ordered] == expected_nexts
-        assert [do.encode_dialog_id_list(line.next_dialog_ids) for line in ordered] == ["[2]", ""]
-    if expected_choices is not None:
-        assert [line.is_choice for line in ordered] == expected_choices
+def test_dialog_and_reminder_component_splitting() -> None:
+    cs = do.partition_dialog_components(_g("10:99 99:20 20: 5:6 6: 70:71 71:"), {5, 6, 10, 20})
+    got_c = [([n.id for n in c], sorted(e)) for c, e in cs]
+    assert got_c == [([5, 6], [5, 6]), ([10, 20, 99], [10, 20])]
+    ga = [*_g("10:99 99:20 20: 5:6,7 8: 30:31 31:30"), _nd(6, (8,), _P), _nd(7, (8,), _P)]
+    gc = do.split_global_dialog_components(ga, {5, 6, 7, 8, 10, 20, 30, 31})
+    assert [[x.node.id for x in c] for c in gc] == [[5, 6, 7, 8], [10, 20], [30, 31]]
+    assert gc[1][0].next_dialog_ids == (20,)
+    assert [x.is_choice for x in gc[0]] == [False, True, True, False]
+    re = {1: 99, 99: 3, 2: 3, 3: 9999, 10: 10, 20: 21, 21: 20}
+    rms = [dm.RawReminder(k, v) for k, v in re.items()]
+    rc = do.split_reminder_components(rms, {1, 2, 3, 10, 20, 21})
+    assert [[x.reminder.id for x in c] for c in rc] == [[1, 2, 3], [10], [20, 21]]
+    assert (rc[0][0].next_reminder_ids, rc[0][2].next_reminder_ids) == ((3,), ())
+    assert rc[1][0].next_reminder_ids == ()
 
 
-def test_partition_dialog_components_preserves_empty_bridges_and_drops_empty_only() -> None:
-    nodes = _graph({10: (99,), 99: (20,), 20: (), 5: (6,), 6: (), 70: (71,), 71: ()})
-    comps = do.partition_dialog_components(nodes, nonempty_node_ids={5, 6, 10, 20})
-    assert [
-        ([node.id for node in comp_nodes], sorted(nonempty)) for comp_nodes, nonempty in comps
-    ] == [
-        ([5, 6], [5, 6]),
-        ([10, 20, 99], [10, 20]),
-    ]
+def test_evaluate_begin_cond_modes_and_filtering() -> None:
+    ev = do.evaluate_begin_cond_required_subquests
+    raw = "NONE=12:12;LOGIC_NONE=12:12;LOGIC_AND=123:123;LOGIC_NOT=1:;LOGIC_OR=12:|11:1;"
+    raw += "LOGIC_A_AND_ETCOR=123:1|122:12|1:1;LOGIC_A_AND_B_AND_ETCOR=1234:12|1233:123|12:12;"
+    raw += "LOGIC_A_AND_B_OR_ETCAND=1223:2|1234:|12:12;LOGIC_A_OR_ETCAND=112:1|123:|1:1;"
+    raw += "LOGIC_A_OR_B_OR_ETCAND=1112:1|1212:|11:1;LOGIC_FUTURE_UNKNOWN=12:|11:1"
+    for row in raw.split(";"):
+        m, sp = row.split("=")
+        for s, e in (p.split(":") for p in sp.split("|")):
+            got = ev([_BC(100 + int(c)) for c in s], None if m == "NONE" else m)
+            assert got == frozenset(100 + int(c) for c in e)
+    o = "QUEST_COND_OTHER"
+    cs = [_BC(101, "3"), _BC(102, "2"), _BC(999, "3"), _BC("bad", "3"), _BC(101, "3", o)]
+    assert ev(cs, _AND, target_state="3", valid_sub_ids={101, 102}) == frozenset({101})
 
 
-def test_split_global_dialog_components_wcc_and_empty_bridging() -> None:
-    base = _graph({10: (99,), 99: (20,), 20: (), 5: (6, 7), 8: (), 30: (31,), 31: (30,)})
-    nodes = [
-        *base,
-        _dialog_node(6, (8,), TALK_ROLE_PLAYER),
-        _dialog_node(7, (8,), TALK_ROLE_PLAYER),
-    ]
-    components = do.split_global_dialog_components(
-        nodes, nonempty_node_ids={5, 6, 7, 8, 10, 20, 30, 31}
+def test_attribute_cascade_cycles_aliases_and_tiers() -> None:
+    gv, et = "QUEST_COND_QUEST_GLOBAL_VAR_EQUAL", "LOGIC_A_AND_ETCOR"
+    cs = [_ci("c_fin", 10, (11,)), _ci("c_coop", 20, coop_sub_id=1002), _ci("c_hop1", 11, (12,))]
+    cs += [_ci("c_s2", 30, (), _AND, (_BC(1001),)), _ci("c_hop2", 12)]
+    cs += [_ci("c_s3", 40, (), _AND, (_BC(1001, "3"),))]
+    cs.append(_ci("c_unattached", 1, (), "LOGIC_NOT", (_BC(1001),)))
+    att = _ATT([_sq(1001, 1, 10), _sq(1002, 2)], cs)
+    got = {x.conv_key: (x.subquest_id, x.is_post_subquest) for x in att}
+    e0 = dict.fromkeys(("c_fin", "c_s2", "c_hop1", "c_hop2"), (1001, False))
+    e1 = {"c_s3": (1001, True), "c_coop": (1002, False), "c_unattached": (None, False)}
+    assert got == e0 | e1
+    p = [x.conv_key for x in att].index
+    assert p("c_s2") < p("c_fin") < p("c_hop1") < p("c_hop2") and p("c_fin") < p("c_s3")
+    assert att[-1].conv_key == "c_unattached"
+    c_in = [_ci("a", 1, (2, 3)), _ci("b", 2, (1, 3)), _ci("conflict", 3)]
+    cyc = _ATT([_sq(1001, 1, 1), _sq(1002, 2, 2)], c_in)
+    assert [x.conv_key for x in cyc] == ["a", "b", "conflict"] and cyc[2].subquest_id is None
+    q_in = [_ci("c_first", 10, (20,)), _ci("c_second", 5, alias_talk_ids=(20,))]
+    qa = [(x.conv_key, x.subquest_id) for x in _ATT([_sq(1001, 1, 10, 1)], q_in)]
+    assert qa == [("c_first", 1001), ("c_second", 1001)]
+    gci = do.GroupConversationInput
+    gs = [gci("g_b", 10, alias_talk_ids=(30,)), gci("g_a", 20, next_talk_ids=(30,))]
+    assert do.order_group_conversations(gs) == ["g_a", "g_b"]
+
+    s1 = [_sq(7308418, 1, (7308401, 7308402), 101, _HD), _sq(7308402, 3, (7308401, 7308402), 102)]
+    s1.append(_sq(7308417, 20, 7308417, 103))
+    c1 = [_ci("t_end", 7308417, (), None, (_BC(7308417),)), _ci("t_idle", 7308403)]
+    c1 += [_ci("t_open_a", 7308401, (), et, (_BC(73026, "0", gv), _BC(7308402), _BC(7308418)))]
+    c1 += [_ci("t_open_b", 7308402, (), et, (_BC(73026, "1", gv), _BC(7308402), _BC(7308418)))]
+    r1 = [(x.conv_key, x.subquest_id) for x in _ATT(s1, c1)]
+    e_r1 = [("t_open_a", 7308402), ("t_open_b", 7308402), ("t_end", 7308417), ("t_idle", None)]
+    assert r1 == e_r1
+    ts = [_sq(101, 1, 10, 1, _HD), _sq(102, 2, 10), _sq(103, 3, 10, 2), _sq(201, 1, 20, 3, _HD)]
+    ts.append(_sq(202, 5, 20))
+    hd = {101: True, 102: False, 103: True, 201: True, 202: False}
+    tg = _ATT(ts, [_ci("c_vis_desc", 10), _ci("c_vis_empty", 20)], subquest_has_desc=hd)
+    assert {x.conv_key: x.subquest_id for x in tg} == {"c_vis_desc": 103, "c_vis_empty": 202}
+    bs = [_sq(1001, 2, d=1), _sq(1002, 5, d=2, sh=_HD), _sq(1003, 10, d=3), _sq(1004, 14, d=4)]
+    bs += [_sq(1005, 25, d=5, sh=_HD), _sq(1006, 25, d=6)]
+    bcs = [_ci("or_unfin", 10, (), _OR, (_BC(1002), _BC(1003), _BC(1004)))]
+    bcs += [_ci("or_fin", 20, (), _OR, (_BC(1003, "3"), _BC(1004, "3")))]
+    bcs += [_ci("and_fin_hidden_latest", 30, (), _AND, (_BC(1001, "3"), _BC(1005, "3")))]
+    bcs += [_ci("and_fin_same_order_tie", 40, (), _AND, (_BC(1005, "3"), _BC(1006, "3")))]
+    bm_ = {x.conv_key: (x.subquest_id, x.is_post_subquest) for x in _ATT(bs, bcs)}
+    assert bm_["or_unfin"] == (1003, False) and bm_["or_fin"] == (1003, True)
+    assert bm_["and_fin_hidden_latest"] == (1005, True)
+    assert bm_["and_fin_same_order_tie"] == (1006, True)
+
+
+def test_attribute_multi_completer_disjunction_and_codex_fallback() -> None:
+    m_sp = (("c_fin_a", 10), ("c_fin_b", 11), ("c_pre", 99))
+    mc = [_ci("c_post", 1, (), _AND, (_BC(1001, "3"),))]
+    mc += [_ci(k, t, (), _AND, (_BC(1001),)) for k, t in m_sp]
+    a1 = _ATT([_sq(1001, 1, (10, 11), 1)], mc)
+    assert [x.conv_key for x in a1] == ["c_pre", "c_fin_a", "c_fin_b", "c_post"]
+    assert [x.is_post_subquest for x in a1] == [False, False, False, True]
+    a2 = _ATT([_sq(1001, 1, d=1)], mc, finish_cond_conv_map={1001: ["c_fin_a", "c_fin_b"]})
+    assert [x.conv_key for x in a2] == ["c_pre", "c_fin_a", "c_fin_b", "c_post"]
+
+    xs = [msgspec.structs.replace(_sq(2007, 7, (10, 11)), step_desc_hash=70)]
+    xs += [_sq(2008, 8, (10, 11, 12), 80), _sq(2008, 99, 99, 81), _sq(2013, 13, 13, 130)]
+    xs.append(_sq(2005, 5, (14, 13), 50, _HD))
+    xc = [_ci("c_post5", 1, (), _AND, (_BC(2005, "3"),)), _ci("c_pre8", 90, (), _AND, (_BC(2008),))]
+    xc += [_ci(f"c_{t}", t) for t in (14, 10, 11, 12, 13)] + [_ci("c_dup_ignored", 99)]
+    xa = _ATT(xs, xc)
+    xp, xm = [x.conv_key for x in xa].index, {x.conv_key: x.subquest_id for x in xa}
+    assert xp("c_14") < xp("c_post5") < xp("c_10") < xp("c_pre8") < xp("c_12") < xp("c_13")
+    assert xm["c_10"] == 2007 and xm["c_13"] == 2013 and xm["c_dup_ignored"] is None
+
+    dl = _ql(40, _OR, _BC(1001, "3"), _BC(1002, "3"))
+    lm = (_ql(40, _AND, _BC(1010, "3")), dl)
+    lt = (_ql(41, _AND, _BC(1001, "3")), _ql(41, _AND, _BC(1010, "3")))
+    dc = [_ci(f"c_{t}", t) for t in (10, 20, 30)]
+    dc += [_ci("c_mixed", 40, ls=lm), _ci("c_two_and", 41, ls=lt)]
+    da = _ATT([_sq(1001, 1, 10, 1), _sq(1002, 2, 20, 2), _sq(1010, 10, 30, 3)], dc)
+    dm_ = {x.conv_key: (x.subquest_id, x.is_post_subquest) for x in da}
+    dp = [x.conv_key for x in da].index
+    assert dm_["c_mixed"] == (1001, True) and dm_["c_two_and"] == (1001, True)
+    assert dp("c_10") < dp("c_mixed") < dp("c_20") and dp("c_10") < dp("c_two_and") < dp("c_20")
+
+    cc = [_ci("c_opt", 20, (), _AND, (_BC(1001),), codex_order=(0, 5))]
+    c_sp = (("c_fin", 10, (0, 0)), ("c_codex_b", 30, (1, 2)), ("c_codex_a", 40, (1, 1)))
+    cc += [_ci(k, t, codex_sub_id=1002, codex_order=o) for k, t, o in c_sp]
+    ca = [(x.conv_key, x.subquest_id) for x in _ATT([_sq(1001, 1, 10, 1), _sq(1002, 2, d=2)], cc)]
+    assert ca == [("c_opt", 1001), ("c_fin", 1002), ("c_codex_a", 1002), ("c_codex_b", 1002)]
+
+
+def test_order_chapter_quests() -> None:
+    e1, s1 = [351, 355, 354, 360, 306, 307], {351: (355,), 354: (355,), 355: (354,)}
+    e3, s3 = [7001, 7003, 7002, 7009], {7001: (7002, 7003), 7002: (7009,), 7003: (7009,)}
+    m4, s4 = [101, 102, 103, 104], {101: (102,), 102: (103,), 103: (101, 104)}
+    c5, s5 = [351, 352, 353, 358], {351: (352,), 352: (999,), 999: (353,)}
+    e2 = [4001, 4004, 4002, 4003, 4005]
+    s2 = {4001: (4004,), 4004: (4002,), 4002: (4003,), 4003: (4005,)}
+    cases: tuple[tuple[int, _IO, _IO, list[int], list[int], _LI, _ST], ...] = (
+        (1, 30101, 10105, [101, 201, 301, 401], [301, 201, 401, 101], None, None),
+        (1, 20101, 20109, [301, 101, 201], [101, 201, 301], None, None),
+        (1, 30101, 99901, [101, 201, 301], [301, 101, 201], None, None),
+        (1, None, 10101, [101, 201, 301], [201, 301, 101], None, None),
+        (1, None, None, [301, 101, 201, 101], [101, 201, 301], None, None),
+        (1, 10101, 10101, [101, 101], [101], None, None),
+        (1001, 35101, 31101, [306, 307, 351, 354, 355, 360], e1, e1, s1),
+        (10079, 400101, 400501, [4001, 4002, 4003, 4004, 4005], e2, None, s2),
+        (10246, 700101, 700901, [7001, 7002, 7003, 7009], e3, e3, s3),
+        (99, 10101, 10401, m4, m4, None, s4),
+        (1001, 35101, 35801, [*c5, 999], [351, 352, 999, 353, 358], c5, s5),
     )
-    assert [[line.node.id for line in comp] for comp in components] == [
-        [5, 6, 7, 8],
-        [10, 20],
-        [30, 31],
-    ]
-    assert components[1][0].next_dialog_ids == (20,)
-    assert [line.is_choice for line in components[0]] == [False, True, True, False]
-
-
-def test_split_reminder_components_wcc_merging_empty_dangling_and_cycles() -> None:
-    edges = {1: 99, 99: 3, 2: 3, 3: 9999, 10: 10, 20: 21, 21: 20}
-    reminders = [
-        dm.RawReminder(id=rem_id, next_reminder_id=next_id) for rem_id, next_id in edges.items()
-    ]
-    components = do.split_reminder_components(
-        reminders, nonempty_reminder_ids={1, 2, 3, 10, 20, 21}
-    )
-    assert [[line.reminder.id for line in comp] for comp in components] == [
-        [1, 2, 3],
-        [10],
-        [20, 21],
-    ]
-    assert (components[0][0].next_reminder_ids, components[0][2].next_reminder_ids) == ((3,), ())
-    assert components[1][0].next_reminder_ids == ()
-
-
-@pytest.mark.parametrize(
-    ("comb", "sub_ids", "expected"),
-    [
-        (None, (101, 102), {101, 102}),
-        ("LOGIC_NONE", (101, 102), {101, 102}),
-        ("LOGIC_AND", (101, 102, 103), {101, 102, 103}),
-        ("LOGIC_OR", (101, 102), set()),
-        ("LOGIC_OR", (101, 101), {101}),
-        ("LOGIC_NOT", (101,), set()),
-        ("LOGIC_A_AND_ETCOR", (101, 102, 103), {101}),
-        ("LOGIC_A_AND_ETCOR", (101, 102, 102), {101, 102}),
-        ("LOGIC_A_AND_ETCOR", (101,), {101}),
-        ("LOGIC_A_AND_B_AND_ETCOR", (101, 102, 103, 104), {101, 102}),
-        ("LOGIC_A_AND_B_AND_ETCOR", (101, 102, 103, 103), {101, 102, 103}),
-        ("LOGIC_A_AND_B_AND_ETCOR", (101, 102), {101, 102}),
-        ("LOGIC_A_AND_B_OR_ETCAND", (101, 102, 102, 103), {102}),
-        ("LOGIC_A_AND_B_OR_ETCAND", (101, 102, 103, 104), set()),
-        ("LOGIC_A_AND_B_OR_ETCAND", (101, 102), {101, 102}),
-        ("LOGIC_A_OR_ETCAND", (101, 101, 102), {101}),
-        ("LOGIC_A_OR_ETCAND", (101, 102, 103), set()),
-        ("LOGIC_A_OR_ETCAND", (101,), {101}),
-        ("LOGIC_A_OR_B_OR_ETCAND", (101, 101, 101, 102), {101}),
-        ("LOGIC_A_OR_B_OR_ETCAND", (101, 102, 101, 102), set()),
-        ("LOGIC_A_OR_B_OR_ETCAND", (101, 101), {101}),
-        ("LOGIC_FUTURE_UNKNOWN", (101, 102), set()),
-        ("LOGIC_FUTURE_UNKNOWN", (101, 101), {101}),
-    ],
-)
-def test_evaluate_begin_cond_all_9_modes(
-    comb: str | None, sub_ids: Sequence[int], expected: set[int]
-) -> None:
-    got = do.evaluate_begin_cond_required_subquests([_begin_cond(sub) for sub in sub_ids], comb)
-    assert got == frozenset(expected)
-
-
-def test_evaluate_begin_cond_filters_state_type_and_valid_sub_ids() -> None:
-    conds = [
-        _begin_cond(101, "3"),
-        _begin_cond(102, "2"),
-        _begin_cond(999, "3"),
-        _begin_cond("bad", "3"),
-        _begin_cond(101, "3", "QUEST_COND_OTHER"),
-    ]
-    got = do.evaluate_begin_cond_required_subquests(
-        conds, "LOGIC_AND", target_state="3", valid_sub_ids={101, 102}
-    )
-    assert got == frozenset({101})
-
-
-def test_attribute_and_order_quest_conversations_4_step_cascade() -> None:
-    convs = [
-        _conv_input("c_fin", 10, (11,)),
-        _conv_input("c_coop", 20, coop_sub_id=1002),
-        _conv_input("c_s2", 30, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(1001, "2"),)),
-        _conv_input("c_hop1", 11, (12,)),
-        _conv_input("c_hop2", 12),
-        _conv_input("c_s3", 40, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(1001, "3"),)),
-        _conv_input(
-            "c_unattached", 1, begin_cond_comb="LOGIC_NOT", begin_conds=(_begin_cond(1001, "2"),)
-        ),
-    ]
-    attributed = do.attribute_and_order_quest_conversations(
-        [_subquest(1001, 1, 10), _subquest(1002, 2)], convs
-    )
-    got = {item.conv_key: (item.subquest_id, item.is_post_subquest) for item in attributed}
-    exp_a = {"c_fin": (1001, False), "c_s2": (1001, False), "c_hop1": (1001, False)}
-    exp_b = {"c_hop2": (1001, False), "c_s3": (1001, True), "c_coop": (1002, False)}
-    assert got == exp_a | exp_b | {"c_unattached": (None, False)}
-    order = [item.conv_key for item in attributed]
-    pos = order.index
-    assert pos("c_s2") < pos("c_fin") < pos("c_hop1") < pos("c_hop2") and pos("c_fin") < pos("c_s3")
-    assert order[-1] == "c_unattached"
-
-
-def test_attribute_and_order_cycle_fallback_and_conflicting_parents() -> None:
-    convs = [_conv_input("a", 1, (2, 3)), _conv_input("b", 2, (1, 3)), _conv_input("conflict", 3)]
-    attributed = do.attribute_and_order_quest_conversations(
-        [_subquest(1001, 1, 1), _subquest(1002, 2, 2)], convs
-    )
-    assert [item.conv_key for item in attributed] == ["a", "b", "conflict"]
-    assert attributed[2].subquest_id is None
-
-
-def test_attribute_and_order_multi_candidate_finish_and_visibility_tiers() -> None:
-    subs = [
-        _subquest(
-            7308418,
-            1,
-            (7308401, 7308402),
-            desc_hash=101,
-            show_type=do.QUEST_SHOW_HIDDEN,
-        ),
-        _subquest(7308402, 3, (7308401, 7308402), desc_hash=102),
-        _subquest(7308417, 20, 7308417, desc_hash=103),
-    ]
-    convs = [
-        _conv_input(
-            "t_end",
-            7308417,
-            begin_conds=(_begin_cond(7308417, "2"),),
-        ),
-        _conv_input(
-            "t_open_a",
-            7308401,
-            begin_cond_comb="LOGIC_A_AND_ETCOR",
-            begin_conds=(
-                _begin_cond(73026, "0", "QUEST_COND_QUEST_GLOBAL_VAR_EQUAL"),
-                _begin_cond(7308402, "2"),
-                _begin_cond(7308418, "2"),
-            ),
-        ),
-        _conv_input(
-            "t_open_b",
-            7308402,
-            begin_cond_comb="LOGIC_A_AND_ETCOR",
-            begin_conds=(
-                _begin_cond(73026, "1", "QUEST_COND_QUEST_GLOBAL_VAR_EQUAL"),
-                _begin_cond(7308402, "2"),
-                _begin_cond(7308418, "2"),
-            ),
-        ),
-        _conv_input("t_idle", 7308403),
-    ]
-    attributed = do.attribute_and_order_quest_conversations(subs, convs)
-    assert [(item.conv_key, item.subquest_id) for item in attributed] == [
-        ("t_open_a", 7308402),
-        ("t_open_b", 7308402),
-        ("t_end", 7308417),
-        ("t_idle", None),
-    ]
-
-    tier_subs = [
-        _subquest(101, 1, 10, desc_hash=1, show_type=do.QUEST_SHOW_HIDDEN),
-        _subquest(102, 2, 10),
-        _subquest(103, 3, 10, desc_hash=2),
-        _subquest(201, 1, 20, desc_hash=3, show_type=do.QUEST_SHOW_HIDDEN),
-        _subquest(202, 5, 20),
-    ]
-    tier_convs = [_conv_input("c_vis_desc", 10), _conv_input("c_vis_empty", 20)]
-    tier_got = {
-        item.conv_key: item.subquest_id
-        for item in do.attribute_and_order_quest_conversations(
-            tier_subs,
-            tier_convs,
-            subquest_has_desc={101: True, 102: False, 103: True, 201: True, 202: False},
-        )
-    }
-    assert tier_got == {"c_vis_desc": 103, "c_vis_empty": 202}
-
-
-def test_attribute_and_order_multi_candidate_begin_cond_unfinished_and_finished() -> None:
-    subs = [
-        _subquest(1001, 2, desc_hash=1),
-        _subquest(1002, 5, desc_hash=2, show_type=do.QUEST_SHOW_HIDDEN),
-        _subquest(1003, 10, desc_hash=3),
-        _subquest(1004, 14, desc_hash=4),
-        _subquest(1005, 25, desc_hash=5, show_type=do.QUEST_SHOW_HIDDEN),
-        _subquest(1006, 25, desc_hash=6),
-    ]
-    convs = [
-        _conv_input(
-            "or_unfin",
-            10,
-            begin_cond_comb="LOGIC_OR",
-            begin_conds=(_begin_cond(1002, "2"), _begin_cond(1003, "2"), _begin_cond(1004, "2")),
-        ),
-        _conv_input(
-            "or_fin",
-            20,
-            begin_cond_comb="LOGIC_OR",
-            begin_conds=(_begin_cond(1003, "3"), _begin_cond(1004, "3")),
-        ),
-        _conv_input(
-            "and_fin_hidden_latest",
-            30,
-            begin_cond_comb="LOGIC_AND",
-            begin_conds=(_begin_cond(1001, "3"), _begin_cond(1005, "3")),
-        ),
-        _conv_input(
-            "and_fin_same_order_tie",
-            40,
-            begin_cond_comb="LOGIC_AND",
-            begin_conds=(_begin_cond(1005, "3"), _begin_cond(1006, "3")),
-        ),
-    ]
-    got = {
-        item.conv_key: (item.subquest_id, item.is_post_subquest)
-        for item in do.attribute_and_order_quest_conversations(subs, convs)
-    }
-    assert got == {
-        "or_unfin": (1003, False),
-        "or_fin": (1003, True),
-        "and_fin_hidden_latest": (1005, True),
-        "and_fin_same_order_tie": (1006, True),
-    }
-
-
-def test_attribute_and_order_multi_completer_topological_edges() -> None:
-    subs = [_subquest(1001, 1, (10, 11), desc_hash=1)]
-    convs = [
-        _conv_input(
-            "c_post", 1, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(1001, "3"),)
-        ),
-        _conv_input(
-            "c_fin_a", 10, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(1001, "2"),)
-        ),
-        _conv_input(
-            "c_fin_b", 11, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(1001, "2"),)
-        ),
-        _conv_input(
-            "c_pre", 99, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(1001, "2"),)
-        ),
-    ]
-    attributed = do.attribute_and_order_quest_conversations(subs, convs)
-    assert [item.conv_key for item in attributed] == ["c_pre", "c_fin_a", "c_fin_b", "c_post"]
-    assert [item.is_post_subquest for item in attributed] == [False, False, False, True]
-    via_map = do.attribute_and_order_quest_conversations(
-        [_subquest(1001, 1, desc_hash=1)],
-        convs,
-        finish_cond_conv_map={1001: ["c_fin_a", "c_fin_b"]},
-    )
-    assert [item.conv_key for item in via_map] == ["c_pre", "c_fin_a", "c_fin_b", "c_post"]
-
-
-def test_attribute_and_order_cross_subquest_multi_completer_and_step_desc_fallback() -> None:
-    subs = [
-        _subquest(2007, 7, (10, 11), step_desc_hash=70),
-        _subquest(2008, 8, (10, 11, 12), desc_hash=80),
-        _subquest(2008, 99, 99, desc_hash=81),
-        _subquest(2013, 13, 13, desc_hash=130),
-        _subquest(2005, 5, (14, 13), desc_hash=50, show_type=do.QUEST_SHOW_HIDDEN),
-    ]
-    convs = [
-        _conv_input("c_14", 14),
-        _conv_input(
-            "c_post5", 1, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(2005, "3"),)
-        ),
-        _conv_input("c_10", 10),
-        _conv_input("c_11", 11),
-        _conv_input("c_12", 12),
-        _conv_input(
-            "c_pre8", 90, begin_cond_comb="LOGIC_AND", begin_conds=(_begin_cond(2008, "2"),)
-        ),
-        _conv_input("c_13", 13),
-        _conv_input("c_dup_ignored", 99),
-    ]
-    attributed = do.attribute_and_order_quest_conversations(subs, convs)
-    order = [item.conv_key for item in attributed]
-    pos = order.index
-    assert pos("c_14") < pos("c_post5") < pos("c_10") < pos("c_pre8") < pos("c_12") < pos("c_13")
-    by_key = {item.conv_key: item.subquest_id for item in attributed}
-    assert by_key["c_10"] == 2007 and by_key["c_13"] == 2013 and by_key["c_dup_ignored"] is None
-
-
-def test_attribute_and_order_multi_link_disjunction_semantics() -> None:
-    subs = [
-        _subquest(1001, 1, 10, desc_hash=1),
-        _subquest(1002, 2, 20, desc_hash=2),
-        _subquest(1010, 10, 30, desc_hash=3),
-    ]
-    multi_mixed = do.QuestConversationInput(
-        conv_key="c_mixed",
-        talk_id=40,
-        quest_links=(
-            dm.RawQuestTalkLink(
-                talk_id=40,
-                begin_cond_comb="LOGIC_AND",
-                begin_conds=(_begin_cond(1010, "3"),),
-            ),
-            dm.RawQuestTalkLink(
-                talk_id=40,
-                begin_cond_comb="LOGIC_OR",
-                begin_conds=(_begin_cond(1001, "3"), _begin_cond(1002, "3")),
-            ),
-        ),
-    )
-    multi_and = do.QuestConversationInput(
-        conv_key="c_two_and",
-        talk_id=41,
-        quest_links=(
-            dm.RawQuestTalkLink(
-                talk_id=41,
-                begin_cond_comb="LOGIC_AND",
-                begin_conds=(_begin_cond(1001, "3"),),
-            ),
-            dm.RawQuestTalkLink(
-                talk_id=41,
-                begin_cond_comb="LOGIC_AND",
-                begin_conds=(_begin_cond(1010, "3"),),
-            ),
-        ),
-    )
-    convs = [
-        _conv_input("c_10", 10),
-        _conv_input("c_20", 20),
-        _conv_input("c_30", 30),
-        multi_mixed,
-        multi_and,
-    ]
-    attributed = do.attribute_and_order_quest_conversations(subs, convs)
-    by_key = {item.conv_key: (item.subquest_id, item.is_post_subquest) for item in attributed}
-    assert by_key["c_mixed"] == (1001, True)
-    assert by_key["c_two_and"] == (1001, True)
-    order = [item.conv_key for item in attributed]
-    assert order.index("c_10") < order.index("c_mixed") < order.index("c_20")
-    assert order.index("c_10") < order.index("c_two_and") < order.index("c_20")
-
-
-@pytest.mark.parametrize(
-    ("begin_quest_id", "end_quest_id", "members", "expected"),
-    [
-        (30101, 10105, [101, 201, 301, 401], [301, 201, 401, 101]),
-        (20101, 20109, [301, 101, 201], [101, 201, 301]),
-        (30101, 99901, [101, 201, 301], [301, 101, 201]),
-        (None, 10101, [101, 201, 301], [201, 301, 101]),
-        (None, None, [301, 101, 201, 101], [101, 201, 301]),
-        (10101, 10101, [101, 101], [101]),
-    ],
-)
-def test_order_chapter_quests(
-    begin_quest_id: int | None, end_quest_id: int | None, members: list[int], expected: list[int]
-) -> None:
-    chapter = dm.RawChapter(id=1, begin_quest_id=begin_quest_id, end_quest_id=end_quest_id)
-    assert do.order_chapter_quests(chapter, members) == expected
-
-
-def test_order_chapter_quests_layered_codex_suggest_track_and_cycles() -> None:
-    ch_1001 = dm.RawChapter(id=1001, begin_quest_id=35101, end_quest_id=31101)
-    assert do.order_chapter_quests(
-        ch_1001,
-        [306, 307, 351, 354, 355, 360],
-        codex_order={351: 1, 355: 2, 354: 3, 360: 4, 306: 5, 307: 6},
-        suggest_track={351: (355,), 354: (355,), 355: (354,)},
-    ) == [351, 355, 354, 360, 306, 307]
-
-    ch_opener = dm.RawChapter(id=10079, begin_quest_id=400101, end_quest_id=400501)
-    assert do.order_chapter_quests(
-        ch_opener,
-        [4001, 4002, 4003, 4004, 4005],
-        suggest_track={4001: (4004,), 4004: (4002,), 4002: (4003,), 4003: (4005,)},
-    ) == [4001, 4004, 4002, 4003, 4005]
-
-    ch_hub = dm.RawChapter(id=10246, begin_quest_id=700101, end_quest_id=700901)
-    assert do.order_chapter_quests(
-        ch_hub,
-        [7001, 7002, 7003, 7009],
-        codex_order={7001: 1, 7003: 2, 7002: 3, 7009: 4},
-        suggest_track={7001: (7002, 7003), 7002: (7009,), 7003: (7009,)},
-    ) == [7001, 7003, 7002, 7009]
-
-    ch_cycle = dm.RawChapter(id=99, begin_quest_id=10101, end_quest_id=10401)
-    assert do.order_chapter_quests(
-        ch_cycle,
-        [101, 102, 103, 104],
-        suggest_track={101: (102,), 102: (103,), 103: (101, 104)},
-    ) == [101, 102, 103, 104]
-
-    ch_mixed = dm.RawChapter(id=1001, begin_quest_id=35101, end_quest_id=35801)
-    assert do.order_chapter_quests(
-        ch_mixed,
-        [351, 352, 353, 358, 999],
-        codex_order={351: 1, 352: 2, 353: 3, 358: 4},
-        suggest_track={351: (352,), 352: (999,), 999: (353,)},
-    ) == [351, 352, 999, 353, 358]
-
-
-def test_attribute_and_order_codex_fallback_tiebreak_and_optional_preservation() -> None:
-    subs = [_subquest(1001, 1, 10, desc_hash=1), _subquest(1002, 2, desc_hash=2)]
-    convs = [
-        do.QuestConversationInput(
-            conv_key="c_fin", talk_id=10, codex_sub_id=1002, codex_order=(0, 0)
-        ),
-        do.QuestConversationInput(
-            conv_key="c_opt",
-            talk_id=20,
-            quest_links=(
-                dm.RawQuestTalkLink(
-                    talk_id=20,
-                    begin_cond_comb="LOGIC_AND",
-                    begin_conds=(_begin_cond(1001, "2"),),
-                ),
-            ),
-            codex_order=(0, 5),
-        ),
-        do.QuestConversationInput(
-            conv_key="c_codex_b", talk_id=30, codex_sub_id=1002, codex_order=(1, 2)
-        ),
-        do.QuestConversationInput(
-            conv_key="c_codex_a", talk_id=40, codex_sub_id=1002, codex_order=(1, 1)
-        ),
-    ]
-    attributed = do.attribute_and_order_quest_conversations(subs, convs)
-    assert [(item.conv_key, item.subquest_id) for item in attributed] == [
-        ("c_opt", 1001),
-        ("c_fin", 1002),
-        ("c_codex_a", 1002),
-        ("c_codex_b", 1002),
-    ]
-
-
-def test_order_dialog_nodes_interaction_preferred_order_and_dialog_list_fallback() -> None:
-    nodes = _graph({101: (102,), 102: (), 201: (202,), 202: (), 301: ()})
-    nonempty = {101, 102, 201, 202, 301}
-
-    by_list = do.order_dialog_nodes(nodes, nonempty_node_ids=nonempty, init_dialog_id=201)
-    assert [line.node.id for line in by_list] == [101, 102, 201, 202, 301]
-
-    by_ia = do.order_dialog_nodes(
-        nodes,
-        nonempty_node_ids=nonempty,
-        init_dialog_id=101,
-        preferred_order=(201, 202, 101, 102),
-    )
-    assert [line.node.id for line in by_ia] == [201, 202, 101, 102, 301]
-
-    bridged_nodes = _graph({10: (11,), 11: (), 90: (20,), 20: ()})
-    by_bridged_ia = do.order_dialog_nodes(
-        bridged_nodes,
-        nonempty_node_ids={10, 11, 20},
-        init_dialog_id=10,
-        preferred_order=(90, 10),
-    )
-    assert [line.node.id for line in by_bridged_ia] == [20, 10, 11]
-
-    cycle_nodes = _graph({10: (11,), 11: (10,), 20: (21,), 21: (20,)})
-    by_cycle_init = do.order_dialog_nodes(
-        cycle_nodes, nonempty_node_ids={10, 11, 20, 21}, init_dialog_id=21
-    )
-    assert [line.node.id for line in by_cycle_init] == [10, 11, 21, 20]
-
-    rooted_cycle = _graph({30: (20,), 20: (30,), 10: (20,)})
-    assert [
-        line.node.id for line in do.order_dialog_nodes(rooted_cycle, nonempty_node_ids={10, 20, 30})
-    ] == [10, 20, 30]
-    assert [
-        line.node.id
-        for line in do.order_dialog_nodes(
-            rooted_cycle,
-            nonempty_node_ids={10, 20, 30},
-            init_dialog_id=10,
-            preferred_order=(30,),
-        )
-    ] == [10, 20, 30]
-
-    empty_fork = _graph({1: (3, 2), 2: (4,), 3: (4,), 4: ()})
-    assert [
-        line.node.id
-        for line in do.order_dialog_nodes(
-            empty_fork,
-            nonempty_node_ids={2, 3, 4},
-            init_dialog_id=1,
-            preferred_order=(1,),
-        )
-    ] == [3, 2, 4]
-
-
-def test_alias_talk_ids_preserve_next_talk_ordering_edges() -> None:
-    subs = [_subquest(1001, 1, 10, desc_hash=1)]
-    q_convs = [
-        do.QuestConversationInput(
-            conv_key="c_first",
-            talk_id=10,
-            quest_links=(dm.RawQuestTalkLink(talk_id=10, next_talks=(20,)),),
-        ),
-        do.QuestConversationInput(conv_key="c_second", talk_id=5, alias_talk_ids=(20,)),
-    ]
-    attributed = do.attribute_and_order_quest_conversations(subs, q_convs)
-    assert [(item.conv_key, item.subquest_id) for item in attributed] == [
-        ("c_first", 1001),
-        ("c_second", 1001),
-    ]
-
-    g_convs = [
-        do.GroupConversationInput(conv_key="g_b", talk_id=10, alias_talk_ids=(30,)),
-        do.GroupConversationInput(conv_key="g_a", talk_id=20, next_talk_ids=(30,)),
-    ]
-    assert do.order_group_conversations(g_convs) == ["g_a", "g_b"]
+    for c, b, e, m, exp, cx, st in cases:
+        co = {q: i for i, q in enumerate(cx, 1)} if cx else None
+        got = do.order_chapter_quests(dm.RawChapter(c, b, e), m, codex_order=co, suggest_track=st)
+        assert got == exp

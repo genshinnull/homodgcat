@@ -4,7 +4,7 @@ import dataclasses
 import json
 import logging
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -17,382 +17,308 @@ from homodgcat.bundle import models as bm
 from homodgcat.bundle.manifest import read_sqlite_stats
 from homodgcat.core.types import TALK_ROLE_PLAYER, Locale
 from homodgcat.core.version import encode_version
+from homodgcat.dialogue import assembler as asm
 from homodgcat.dialogue import dedup_link as dl
 from homodgcat.dialogue import models as dm
 from homodgcat.dialogue import pipeline as dp
 from homodgcat.dialogue import speakers as spk_mod
-from homodgcat.dialogue.assembler import (
-    build_dialogue_snapshot,
-    build_preassembled_dialogue_snapshot,
-    compute_dialogue_changelog,
-    patch_preassembled_dialogue_result,
-)
 from homodgcat.dialogue.extractors import DialogueBlobCache, extract_raw_dialogue_snapshot
 from homodgcat.dialogue.ordering import encode_dialog_id_list
-from homodgcat.pipeline.builder import build_bundle, build_bundle_from_pipeline_result
+from homodgcat.pipeline.builder import build_bundle
 from homodgcat.schemas.loader import resolve_field_mapping
-from homodgcat.schemas.models import (
-    BINOUTPUT_QUEST_GROUP,
-    BINOUTPUT_TALK_GROUP,
-    FieldMapping,
-    SourceFieldMapping,
-)
+from homodgcat.schemas.models import BINOUTPUT_QUEST_GROUP, BINOUTPUT_TALK_GROUP
 from homodgcat.sources.base import DIALOGUE_TREE_PATHS
 from homodgcat.sources.dir_reader import DirectorySnapshotReader
+from homodgcat.sources.git_reader import GitSnapshotReader
 from homodgcat.sources.timeline import SnapshotTimeline, load_timeline
 
+from . import _dlg_fixtures as dlg
 from . import _fixtures as fx
 
 type _Bundle = tuple[Path, bm.Manifest]
+type _TupS = Sequence[tuple[str, int]]
+type _Obj = dict[str, object]
+type _IO = int | None
+type _SO = str | None
+type _TM = Mapping[str, str] | None
+type _BO = dm.DialogueBaselineSnapshot | None
+type _Rbs = list[q.RubyAnnotation] | None
+type _DLS = q.DialogueLineSecondary
+type _CCS = q.ConversationContextSecondary
 
-_DLG_TABLES_PART1 = (
-    "speakers",
-    "chapters",
-    "activities",
-    "activity_links",
-    "dialogue_collections",
-    "quests",
-)
-_DLG_TABLES_PART2 = (
-    "subquests",
-    "quest_subtitles",
-    "conversations",
-    "dialogue_lines",
-    "collection_speaker_counts",
-)
-_DLG_TABLES = (
-    *_DLG_TABLES_PART1,
-    *_DLG_TABLES_PART2,
-    "dialogue_changelog_collections",
-    "dialogue_changelog_speakers",
-)
-_DLG_SKIP = {"version", "previous_version"}
-_DLG_EMPTY: dict[str, object] = {
-    f.name: [] for f in msgspec.structs.fields(dm.DialogueBuildResult) if f.name not in _DLG_SKIP
+_T1 = ("speakers", "chapters", "activities", "activity_links", "dialogue_collections", "quests")
+_T2 = ("subquests", "quest_subtitles", "conversations", "dialogue_lines")
+_T3 = ("collection_speaker_counts", "dialogue_changelog_collections", "dialogue_changelog_speakers")
+_DLG_TABLES = (*_T1, *_T2, *_T3)
+_SUBS = fx.default_substitutions()
+_SK1 = {"q": "quests", "ot": "ordinary_talks", "ct": "coop_talks", "qb": "quest_binoutputs"}
+_SK2 = {"ch": "chapters", "act": "activities", "aq": "activity_quests", "an": "anecdotes"}
+_SK3 = {"te": "talk_excel_links", "ag": "activity_group_links", "sg": "storyboard_group_links"}
+_SK4 = {"gg": "gadget_group_links", "gd": "global_dialog_nodes", "rm": "reminders", "np": "npcs"}
+_SK5 = {"qc": "quest_codex", "cx": "codex_quests", "cs": "cutscene_subtitles"}
+_SNAP_K = {**_SK1, **_SK2, **_SK3, **_SK4, **_SK5, "ia": "interaction_infos"}
+_DK1 = {"prev": "previous_version", "spks": "speakers", "chs": "chapters", "acts": "activities"}
+_DK2 = {"alinks": "activity_links", "colls": "collections", "qs": "quests", "sqs": "subquests"}
+_DK3 = {"qsubs": "quest_subtitles", "convs": "conversations", "lines": "dialogue_lines"}
+_DK4 = {"csc": "collection_speaker_counts", "cll": "changelog_lines"}
+_DR_K = {
+    **_DK1,
+    **_DK2,
+    **_DK3,
+    **_DK4,
+    "clc": "changelog_collections",
+    "cls": "changelog_speakers",
 }
 
 
-def _row_dict(keys: tuple[str, ...], *vals: object, **extra: object) -> dict[str, object]:
-    return dict(zip(keys, vals, strict=True)) | extra
+def _open(b: Path | _Bundle) -> q.BundleSearcher:
+    return q.BundleSearcher(b[0] if isinstance(b, tuple) else b, manifest_sha256=None)
 
 
-def _dump(db_path: Path) -> dict[str, list[tuple[object, ...]]]:
-    with closing(sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)) as conn:
-        return {table: conn.execute(f"SELECT * FROM {table}").fetchall() for table in _DLG_TABLES}
+def _dump(p: Path) -> dict[str, list[tuple[object, ...]]]:
+    with closing(sqlite3.connect(f"{p.as_uri()}?mode=ro", uri=True)) as c:
+        return {t: c.execute(f"SELECT * FROM {t}").fetchall() for t in _DLG_TABLES}
 
 
-def _search_en(searcher: q.BundleSearcher, **kwargs: object) -> q.SearchResponse:
-    return searcher.text.search(
-        msgspec.convert({"locale": "EN", "limit": 50, **kwargs}, q.SearchRequest)
-    )
+def _search(s: q.BundleSearcher, loc: Locale = "EN", **kw: object) -> q.SearchResponse:
+    return s.text.search(msgspec.convert({"locale": loc, "limit": 50} | kw, q.SearchRequest))
 
 
-def _dialog_node(
-    node_id: int,
-    content_hash: int | None = None,
-    next_dialogs: tuple[int, ...] = (),
-    **extra: object,
-) -> dict[str, object]:
-    return {"id": node_id, "content_hash": content_hash, "next_dialogs": next_dialogs, **extra}
+def _by_k(resp: q.SearchResponse) -> dict[str, q.HydratedKey]:
+    return {k.text_key: k for h in resp.hits for k in h.keys}
 
 
-def _raw_talk(
-    talk_id: int, sub_path: str, dialog_list: Sequence[object], **extra: object
-) -> dict[str, object]:
-    return {
-        "talk_id": talk_id,
-        "source_path": f"BinOutput/Talk/{sub_path}",
-        "dialog_list": dialog_list,
-        **extra,
-    }
+def _dn(nid: int, ch: _IO = None, nxt: Sequence[int] = (), **kw: object) -> _Obj:
+    return {"id": nid, "content_hash": ch, "next_dialogs": tuple(nxt)} | kw
 
 
-def _quest_finish_cond(quest_id: int, sub_id: int, *talk_ids: int) -> dict[str, object]:
-    finish_conds = [{"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [tid]} for tid in talk_ids]
-    return {
-        "id": quest_id,
-        "subquests": [{"sub_id": sub_id, "order": 1, "finish_conds": finish_conds}],
-    }
+def _rt(tid: int, sub: str, dl_: Sequence[object], **kw: object) -> _Obj:
+    return {"talk_id": tid, "source_path": f"BinOutput/Talk/{sub}", "dialog_list": dl_} | kw
 
 
-def _quest_talks(quest_id: int, talk_id: int, init_dialog: int) -> dict[str, object]:
-    return {"id": quest_id, "talks": [{"talk_id": talk_id, "init_dialog": init_dialog}]}
+def _qf(qid: int, sid: int, *tids: int) -> _Obj:
+    fcs = [{"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [t]} for t in tids]
+    return {"id": qid, "subquests": [{"sub_id": sid, "order": 1, "finish_conds": fcs}]}
 
 
-def _talk_link(talk_id: int, target_id: int | None = None, **extra: object) -> dict[str, object]:
-    return {"talk_id": talk_id, "target_id": target_id, **extra}
+def _qt(qid: int, tid: int, init_d: int) -> _Obj:
+    return {"id": qid, "talks": [{"talk_id": tid, "init_dialog": init_d}]}
 
 
-def _raw_quest(quest_id: int, quest_type: str | None = None, **extra: object) -> dict[str, object]:
-    return {"id": quest_id, "quest_type": quest_type, **extra}
+def _tl(tid: int, target: _IO = None, **kw: object) -> _Obj:
+    return {"talk_id": tid, "target_id": target} | kw
 
 
-def _raw_snapshot(version: str = "7.2", **fields: object) -> dm.RawDialogueSnapshot:
-    return msgspec.convert({"version": version, **fields}, dm.RawDialogueSnapshot)
+def _rq(qid: int, qt: _SO = None, **kw: object) -> _Obj:
+    return {"id": qid, "quest_type": qt} | kw
 
 
-def _build_mini_dlg(out_dir: Path, text: str = "占位文本", **fields: object) -> None:
-    v72 = encode_version("7.2")
-    base_flags = {
-        "locale": "CHS",
-        "text_source": "TextMap",
-        "in_latest_rel": True,
-        "in_latest_beta": False,
-        "has_rel": True,
-    }
-    ver_keys = (
-        "code",
-        "label",
-        "channel",
-        "seq_idx",
-        "has_textmap",
-        "has_readable",
-        "has_subtitle",
-    )
-    versions = [
-        msgspec.convert(
-            _row_dict(ver_keys, v72, "7.2", "REL", 0, True, False, False), bm.VersionRow
-        )
-    ]
-    distinct_texts = [
-        msgspec.convert(
-            base_flags | {"doc_id": 1, "text": text, "value_first_seen_code": v72},
-            bm.DistinctTextRow,
-        )
-    ]
-    text_records = [
-        msgspec.convert(
-            base_flags
-            | {
-                "doc_id": 1,
-                "text_key": "1",
-                "pair_first_seen_code": v72,
-                "spans_rel": "7.2",
-                "spans_all": "7.2",
-            },
-            bm.TextRecordRow,
-        )
-    ]
-    text_result = fx.make_text_pipeline_result(
-        versions=versions,
-        distinct_texts=distinct_texts,
-        text_records=text_records,
-        latest_rel_code=v72,
-    )
-    dialogue = msgspec.convert(_DLG_EMPTY | {"version": "7.2"} | fields, dm.DialogueBuildResult)
-    build_bundle_from_pipeline_result(
-        text_result, out_dir, dialogue=dialogue, heap_size=15_000_000, num_threads=1
-    )
+def _snap(v: str = "7.2", /, **kw: object) -> dm.RawDialogueSnapshot:
+    d: _Obj = {"version": v} | {_SNAP_K.get(k, k): val for k, val in kw.items()}
+    return msgspec.convert(d, dm.RawDialogueSnapshot)
 
 
-def _assemble_snapshot(
+def _dr(v: str = "7.2", /, **kw: object) -> dm.DialogueBuildResult:
+    return dlg.dlg_result(v, **{_DR_K.get(k, k): val for k, val in kw.items()})
+
+
+def _mini(out: Path, text: str = "占位文本", /, **kw: object) -> None:
+    fx.quick_bundle(out, ("7.2",), [fx.dt(1, text)], [fx.tr(1, "1")], dlg=_dr(**kw))
+
+
+def _tm(spec: str) -> tuple[dict[str, str], dict[str, str]]:
+    c, e = dict[str, str](), dict[str, str]()
+    for p in spec.split("|"):
+        k, cv, ev = p.split(":")[0], *p.split(":", 1)[1].split("/", 1)
+        if cv:
+            c[k] = cv
+        if ev:
+            e[k] = ev
+    return c, e
+
+
+def _asm(
     raw: dm.RawDialogueSnapshot,
-    keys: Sequence[int],
-    textmap: Mapping[str, str] | None = None,
-    previous_baseline: dm.DialogueBaselineSnapshot | None = None,
-    with_substitutions: bool = False,
+    ks: Sequence[int],
+    tm: _TM = None,
+    base: _BO = None,
+    s: bool = False,
 ) -> dm.DialogueBuildResult:
-    doc_ids = {str(key): key for key in keys}
-    resolved_tm = dict(textmap) if textmap is not None else {str(key): f"t{key}" for key in keys}
-    substitutions = fx.default_substitutions() if with_substitutions else None
-    return build_dialogue_snapshot(
-        raw,
-        doc_id_by_key_chs=doc_ids,
-        doc_id_by_key_en=doc_ids,
-        raw_textmap_chs=resolved_tm,
-        raw_textmap_en=resolved_tm,
-        substitutions=substitutions,
-        previous_baseline=previous_baseline,
-    )
+    ids = {str(k): k for k in ks}
+    rtm = dict(tm) if tm is not None else {str(k): f"t{k}" for k in ks}
+    sb = _SUBS if s else None
+    return asm.build_dialogue_snapshot(raw, ids, ids, None, None, rtm, rtm, None, None, sb, base)
+
+
+def _cx(qid: int, th: int, ch: Sequence[tuple[int, int, bool]]) -> _Obj:
+    k, dk, n = "item_id item_type next_item_ids dialogs", "sound_id text_hash is_reminder", len(ch)
+    its = [
+        fx.row(k, (i, "SingleDialog", [i + 1] if i < n else [], [fx.row(dk, r)]))
+        for i, r in enumerate(ch, 1)
+    ]
+    return {"quest_id": qid, "subquests": [{"title_hash": th, "items": its}]}
+
+
+def _qc(i: int, c: str, e: str, f: dlg.QF = "WQ", n: int = 1, **kw: object) -> dlg.Coll:
+    d: _Obj = {"fam": f, "sort_order": i, "source_id": i, "lines": n}
+    return dlg.coll(f"quest:{i}", "quest", c, e, **(d | kw))
+
+
+def _cl_ids(resp: q.DialogueChangelogResponse) -> list[str]:
+    return [e.collection.collection_id for e in resp.entries]
+
+
+def _chk_cl(
+    e: q.DialogueChangelogEntry, b: bool, nc: bool, nl: int, ml: int, a: _TupS, m: _TupS = ()
+) -> None:
+    got = (e.is_bounded, e.is_new_collection, e.new_line_count, e.modified_line_count)
+    assert got == (b, nc, nl, ml)
+    assert e.added_speakers == [q.SpeakerLineCount(name=n, line_count=c) for n, c in a]
+    assert e.modified_speakers == [q.SpeakerLineCount(name=n, line_count=c) for n, c in m]
+
+
+def _dls(d: _IO, t: str, s: _SO, o: _SO = None, tl: _SO = None, r: _Rbs = None) -> _DLS:
+    k = "doc_id text speaker_name override_speaker_name title_speaker_name rubies"
+    return msgspec.convert(fx.row(k, (d, t, s, o, tl, r or [])), q.DialogueLineSecondary)
+
+
+def _dls_ln(x: q.DialogueLineView) -> _DLS:
+    o, t = x.override_speaker_name, x.title_speaker_name
+    return _dls(x.doc_id, x.text, x.speaker_name, o, t, x.rubies)
+
+
+def _ccs(c: q.ConversationResponse, full: bool = False, act: bool = False) -> _CCS:
+    n4 = (None,) * 4
+    f = (c.subquest_desc, c.subquest_step_desc, c.chapter_num, c.chapter_title) if full else n4
+    at = c.activity_title if (full or act) else None
+    k = "collection_title subquest_desc subquest_step_desc chapter_num chapter_title activity_title"
+    return msgspec.convert(fx.row(k, (c.collection_title, *f, at)), q.ConversationContextSecondary)
+
+
+def _tri[T](fn: Callable[..., T], p: Locale, s: Locale, *a: object, **kw: object) -> tuple[T, T, T]:
+    r1, r2 = fn(*a, locale=p, **kw), fn(*a, locale=s, **kw)
+    return r1, r2, fn(*a, locale=p, secondary_locale=s, **kw)
 
 
 def test_dialogue_all_six_collection_kinds_chapters_and_pool_windows(
     compiled_bundle_rel_beta: _Bundle,
 ) -> None:
-    aq_start_id, aq_end_id = f"quest:{fx.MQ_AQ_START}", f"quest:{fx.MQ_AQ_END}"
-    wq_id, coop_id = f"quest:{fx.MQ_WQ_SOLO}", f"quest:{fx.MQ_COOP}"
+    aq_s, aq_e = f"quest:{fx.MQ_AQ_START}", f"quest:{fx.MQ_AQ_END}"
+    wq, coop = f"quest:{fx.MQ_WQ_SOLO}", f"quest:{fx.MQ_COOP}"
     act_id, anec_id = f"activity_talk:{fx.ACTIVITY_ID}", f"anecdote:{fx.ANECDOTE_NEW_ID}"
-    with q.BundleSearcher(compiled_bundle_rel_beta[0], manifest_sha256=None) as searcher:
-        dialogue = searcher.dialogue
-        get_coll = dialogue.get_collection
-        get_content = dialogue.get_collection_content
-        get_page = dialogue.get_pool_page
-        get_win = dialogue.get_pool_window
-        colls = dialogue.list_collections(locale="CHS")
-        bounded_kinds = [
-            "quest",
-            "quest",
-            "quest",
-            "quest",
-            "anecdote",
-            "anecdote",
-            "activity_talk",
-        ]
-        assert [c.kind for c in colls] == [*bounded_kinds, "talk_type", "global_dialog", "reminder"]
+    with _open(compiled_bundle_rel_beta) as s:
+        d = s.dialogue
+        gc, gct = d.get_collection, d.get_collection_content
+        gp, gw = d.get_pool_page, d.get_pool_window
+        colls = d.list_collections(locale="CHS")
+        bk = ["quest"] * 4 + ["anecdote", "anecdote", "activity_talk"]
+        assert [c.kind for c in colls] == [*bk, "talk_type", "global_dialog", "reminder"]
         assert [c.quest_family for c in colls if c.kind == "quest"] == ["AQ", "AQ", "LQ", "WQ"]
-        aq = dialogue.list_collections(locale="CHS", quest_family="AQ")
-        assert [c.collection_id for c in aq] == [aq_start_id, aq_end_id]
-        chapters = dialogue.list_chapters(locale="CHS")
-        assert [ch.chapter_id for ch in chapters] == [fx.CHAPTER_ID]
-        assert chapters[0].group_id == fx.CHAPTER_ID
-        chap = dialogue.get_chapter(fx.CHAPTER_ID, locale="CHS")
-        assert [quest.quest_id for quest in chap.quests] == [fx.MQ_AQ_START, fx.MQ_AQ_END]
-        assert [act.activity_id for act in chap.activities] == [fx.ACTIVITY_ID]
-        assert any(spk.name == "安柏" for spk in chap.speakers)
-        aq_meta = get_coll(aq_start_id, locale="CHS")
-        assert aq_meta.is_bounded and aq_meta.chapter is not None
-        assert aq_meta.chapter.chapter_id == fx.CHAPTER_ID and aq_meta.chapter.seq_idx == 0
-        assert (aq_meta.chapter.prev_quest_id, aq_meta.chapter.next_quest_id) == (
-            None,
-            fx.MQ_AQ_END,
-        )
-        assert aq_meta.subtitle_count == 1
-        assert [act.activity_id for act in aq_meta.activities] == [fx.ACTIVITY_ID]
-        aq_content = get_content(aq_start_id, locale="CHS")
-        assert isinstance(aq_content, q.QuestCollectionContent)
-        assert aq_content.subquests[0].subquest_id == fx.MQ_AQ_START * 100 + 1
-        assert [s.text_key for s in aq_content.subquests[0].subtitles] == ["Intro"]
-        aq_end_meta = get_coll(aq_end_id, locale="CHS")
-        assert aq_end_meta.chapter is not None
-        assert (aq_end_meta.chapter.prev_quest_id, aq_end_meta.chapter.next_quest_id) == (
-            fx.MQ_AQ_START,
-            None,
-        )
-        assert aq_end_meta.collection.quest_tag == "MAINQUEST_TAG_GUIDE"
-        for call in (
-            lambda: get_content("global_dialog", locale="CHS"),
-            lambda: get_page(aq_start_id, locale="CHS"),
-            lambda: get_page("global_dialog", limit=-1),
-            lambda: get_page("global_dialog", offset=-1),
-        ):
-            fx.assert_raises(ValueError, call)
-        for cid in (aq_start_id, wq_id, act_id, anec_id):
-            fx.assert_raises(ValueError, get_win, cid, 50001)
-        for call in (
-            lambda: get_coll("quest:999999", locale="CHS"),
-            lambda: get_content("quest:999999", locale="CHS"),
-            lambda: dialogue.get_chapter(999999, locale="CHS"),
-            lambda: get_win("missing_pool:999", 50001),
-            lambda: get_win("global_dialog", 999_999),
-        ):
-            fx.assert_raises(KeyError, call)
-        wq_meta, coop_meta = get_coll(wq_id, locale="EN"), get_coll(coop_id, locale="EN")
-        assert (
-            wq_meta.is_bounded
-            and coop_meta.is_bounded
-            and coop_meta.collection.quest_family == "LQ"
-        )
-        wq_c, coop_c = get_content(wq_id, locale="EN"), get_content(coop_id, locale="EN")
-        assert isinstance(wq_c, q.QuestCollectionContent)
-        assert isinstance(coop_c, q.QuestCollectionContent)
-        assert {c.talk_id for c in wq_c.unattached_conversations} == {40004, 40005}
-        assert [c.talk_id for c in coop_c.unattached_conversations] == [45001]
-        anec_c, act_c = get_content(anec_id, locale="CHS"), get_content(act_id, locale="EN")
-        assert isinstance(anec_c, q.FlatCollectionContent) and len(anec_c.conversations) == 1
-        assert isinstance(act_c, q.FlatCollectionContent) and len(act_c.conversations) == 1
-        free_meta = get_coll("talk_type:NARRATOR", locale="CHS")
-        assert not free_meta.is_bounded
-        free = get_page("talk_type:NARRATOR", locale="CHS")
-        assert (free.limit, free.offset) == (50, 0)
-        assert [c.talk_id for c in free.conversations] == [40009]
-        free_res = _search_en(searcher, locale="CHS", collection_id="talk_type:NARRATOR")
-        unlk = next(
-            k for h in free_res.hits for k in h.keys if k.text_key == str(fx.TM_DL_UNLINKED)
-        )
-        assert unlk.dialogue_refs[0].jump_kind == "conversation"
-        pool_global = ("global_dialog", str(fx.TM_DL_GLOBAL_1), str(fx.TM_DL_GLOBAL_SOLO), 60003)
-        pool_rem = ("reminder", str(fx.TM_DL_REM_1), str(fx.TM_DL_REM_SOLO), 9103)
-        for pool_id, multi_key, solo_key, solo_node in (pool_global, pool_rem):
-            page1, page2 = (
-                get_page(pool_id, limit=1, offset=0),
-                get_page(pool_id, limit=1, offset=1),
-            )
-            assert (page1.total_conversations, page1.limit, page1.offset) == (2, 1, 0)
-            assert (page2.limit, page2.offset) == (1, 1)
-            assert (
-                page1.conversations[0].conversation_key != page2.conversations[0].conversation_key
-            )
-            w_def = get_win(pool_id, solo_node)
-            w_one = get_win(pool_id, solo_node, radius=1)
-            w_zero = get_win(pool_id, solo_node, radius=0)
-            assert (w_def.radius, w_def.target_dialog_node_id, w_one.total_conversations) == (
-                25,
-                solo_node,
-                2,
-            )
-            assert w_one.target_dialog_node_id == solo_node
-            assert w_zero.target_conversation_key == w_one.target_conversation_key
-            assert len(w_zero.conversations) == 1
-            fx.assert_raises(ValueError, get_win, pool_id, solo_node, radius=-1)
-            hits = _search_en(searcher, locale="CHS", collection_id=pool_id).hits
-            by_key = {k.text_key: k for h in hits for k in h.keys}
-            assert by_key[multi_key].dialogue_refs[0].jump_kind == "window"
-            assert by_key[solo_key].dialogue_refs[0].jump_kind == "window"
+        aqs = [c.collection_id for c in d.list_collections(locale="CHS", quest_family="AQ")]
+        assert aqs == [aq_s, aq_e]
+        chs = d.list_chapters(locale="CHS")
+        assert [ch.chapter_id for ch in chs] == [fx.CHAPTER_ID] and chs[0].group_id == fx.CHAPTER_ID
+        chap = d.get_chapter(fx.CHAPTER_ID, locale="CHS")
+        assert [r.quest_id for r in chap.quests] == [fx.MQ_AQ_START, fx.MQ_AQ_END]
+        assert [a.activity_id for a in chap.activities] == [fx.ACTIVITY_ID]
+        assert any(sp.name == "安柏" for sp in chap.speakers)
+        am = gc(aq_s, locale="CHS")
+        assert am.is_bounded and am.chapter is not None
+        am_c = am.chapter
+        assert (am_c.chapter_id, am_c.seq_idx, am_c.prev_quest_id) == (fx.CHAPTER_ID, 0, None)
+        assert (am_c.next_quest_id, am.subtitle_count) == (fx.MQ_AQ_END, 1)
+        assert [a.activity_id for a in am.activities] == [fx.ACTIVITY_ID]
+        ac = gct(aq_s, locale="CHS")
+        assert isinstance(ac, q.QuestCollectionContent)
+        sq0 = ac.subquests[0]
+        assert sq0.subquest_id == fx.MQ_AQ_START * 100 + 1
+        assert [x.text_key for x in sq0.subtitles] == ["Intro"]
+        ae = gc(aq_e, locale="CHS")
+        assert ae.chapter is not None and ae.collection.quest_tag == "MAINQUEST_TAG_GUIDE"
+        assert (ae.chapter.prev_quest_id, ae.chapter.next_quest_id) == (fx.MQ_AQ_START, None)
+        for fn, arg in ((gct, "global_dialog"), (gp, aq_s)):
+            fx.assert_raises(ValueError, fn, arg, locale="CHS")
+        fx.assert_raises(ValueError, gp, "global_dialog", limit=-1)
+        fx.assert_raises(ValueError, gp, "global_dialog", offset=-1)
+        for cid in (aq_s, wq, act_id, anec_id):
+            fx.assert_raises(ValueError, gw, cid, 50001)
+        for fn, arg in ((gc, "quest:999999"), (gct, "quest:999999")):
+            fx.assert_raises(KeyError, fn, arg, locale="CHS")
+        fx.assert_raises(KeyError, d.get_chapter, 999999, locale="CHS")
+        for pid, nid in (("missing_pool:999", 50001), ("global_dialog", 999_999)):
+            fx.assert_raises(KeyError, gw, pid, nid)
+        wm, cm_ = gc(wq, locale="EN"), gc(coop, locale="EN")
+        assert wm.is_bounded and cm_.is_bounded and cm_.collection.quest_family == "LQ"
+        wc, cc = gct(wq, locale="EN"), gct(coop, locale="EN")
+        assert isinstance(wc, q.QuestCollectionContent) and isinstance(cc, q.QuestCollectionContent)
+        assert {c.talk_id for c in wc.unattached_conversations} == {40004, 40005}
+        assert [c.talk_id for c in cc.unattached_conversations] == [45001]
+        anc, atc = gct(anec_id, locale="CHS"), gct(act_id, locale="EN")
+        assert isinstance(anc, q.FlatCollectionContent) and isinstance(atc, q.FlatCollectionContent)
+        assert len(anc.conversations) == len(atc.conversations) == 1
+        assert not gc("talk_type:NARRATOR", locale="CHS").is_bounded
+        fr = gp("talk_type:NARRATOR", locale="CHS")
+        assert (fr.limit, fr.offset) == (50, 0) and [c.talk_id for c in fr.conversations] == [40009]
+        fk = _by_k(_search(s, "CHS", collection_id="talk_type:NARRATOR"))
+        assert fk[str(fx.TM_DL_UNLINKED)].dialogue_refs[0].jump_kind == "conversation"
+        p_g = ("global_dialog", str(fx.TM_DL_GLOBAL_1), str(fx.TM_DL_GLOBAL_SOLO), 60003)
+        p_r = ("reminder", str(fx.TM_DL_REM_1), str(fx.TM_DL_REM_SOLO), 9103)
+        for pid, mk, sk, sn in (p_g, p_r):
+            p1, p2 = gp(pid, limit=1, offset=0), gp(pid, limit=1, offset=1)
+            assert (p1.total_conversations, p1.limit, p1.offset) == (2, 1, 0)
+            assert (p2.limit, p2.offset) == (1, 1)
+            assert p1.conversations[0].conversation_key != p2.conversations[0].conversation_key
+            wd, w1, w0 = gw(pid, sn), gw(pid, sn, radius=1), gw(pid, sn, radius=0)
+            assert (wd.radius, wd.target_dialog_node_id, w1.total_conversations) == (25, sn, 2)
+            assert w1.target_dialog_node_id == sn and len(w0.conversations) == 1
+            assert w0.target_conversation_key == w1.target_conversation_key
+            fx.assert_raises(ValueError, gw, pid, sn, radius=-1)
+            pk = _by_k(_search(s, "CHS", collection_id=pid))
+            j1, j2 = pk[mk].dialogue_refs[0].jump_kind, pk[sk].dialogue_refs[0].jump_kind
+            assert j1 == j2 == "window"
 
 
 def test_dialogue_conversations_activities_tags_and_refs(
     compiled_bundle_rel_beta: _Bundle,
 ) -> None:
-    aq_start_id, act_id = f"quest:{fx.MQ_AQ_START}", f"activity_talk:{fx.ACTIVITY_ID}"
-    with q.BundleSearcher(compiled_bundle_rel_beta[0], manifest_sha256=None) as searcher:
-        dialogue = searcher.dialogue
-        content = dialogue.get_collection_content(aq_start_id, locale="EN")
-        assert isinstance(content, q.QuestCollectionContent)
-        convs = content.subquests[0].conversations
-        talk_40001 = next(c for c in convs if c.talk_id == 40001)
-        conv_resp = dialogue.get_conversation(talk_40001.conversation_key, locale="EN")
-        assert (conv_resp.collection_kind, conv_resp.collection_title) == (
-            "quest",
-            "Windborne Arrival",
-        )
-        assert conv_resp.chapter_id == fx.CHAPTER_ID
-        assert (conv_resp.subquest_desc, conv_resp.activity_id) == ("Talk to Amber", fx.ACTIVITY_ID)
-        assert (conv_resp.activity_title, len(conv_resp.conversation.lines)) == (
-            "Windblume Festival",
-            5,
-        )
-        assert [a.activity_id for a in dialogue.list_activities(locale="EN")] == [fx.ACTIVITY_ID]
-        act = dialogue.get_activity(fx.ACTIVITY_ID, locale="EN")
-        assert act.title == "Windblume Festival"
-        assert [qitem.collection_id for qitem in act.quests] == [aq_start_id]
+    aq_s, act_id = f"quest:{fx.MQ_AQ_START}", f"activity_talk:{fx.ACTIVITY_ID}"
+    with _open(compiled_bundle_rel_beta) as s:
+        d = s.dialogue
+        ct = d.get_collection_content(aq_s, locale="EN")
+        assert isinstance(ct, q.QuestCollectionContent)
+        t4 = next(c for c in ct.subquests[0].conversations if c.talk_id == 40001)
+        cr = d.get_conversation(t4.conversation_key, locale="EN")
+        assert (cr.collection_kind, cr.collection_title) == ("quest", "Windborne Arrival")
+        assert (cr.chapter_id, cr.subquest_desc) == (fx.CHAPTER_ID, "Talk to Amber")
+        assert (cr.activity_id, cr.activity_title) == (fx.ACTIVITY_ID, "Windblume Festival")
+        assert len(cr.conversation.lines) == 5
+        assert [a.activity_id for a in d.list_activities(locale="EN")] == [fx.ACTIVITY_ID]
+        act = d.get_activity(fx.ACTIVITY_ID, locale="EN")
+        assert act.title == "Windblume Festival" and [r.collection_id for r in act.quests] == [aq_s]
         assert act.direct_talks is not None and act.direct_talks.collection_id == act_id
-        tag_counts = {t.tag: t.quest_count for t in dialogue.list_quest_tags()}
-        assert tag_counts["MAINQUEST_TAG_GUIDE"] == 2
-        guide = dialogue.get_quest_tag("MAINQUEST_TAG_GUIDE", locale="EN")
-        assert {quest.quest_id for quest in guide.quests} == {fx.MQ_AQ_END, fx.MQ_WQ_SOLO}
-        for call in (
-            lambda: dialogue.get_conversation("quest:999999/talk:1"),
-            lambda: dialogue.get_activity(999_999),
-            lambda: dialogue.get_quest_tag("MAINQUEST_TAG_MISSING"),
-        ):
-            fx.assert_raises(KeyError, call)
-        by_key = {
-            k.text_key: k
-            for h in _search_en(searcher, chapter_id=fx.CHAPTER_ID).hits
-            for k in h.keys
-        }
-        ref_start = by_key[str(fx.TM_DL_AQ_1)].dialogue_refs[0]
-        assert (ref_start.jump_kind, ref_start.collection_id, ref_start.chapter_id) == (
-            "collection",
-            aq_start_id,
-            fx.CHAPTER_ID,
-        )
-        ref_end = by_key[str(fx.TM_DL_AQ_NEW_CONV)].dialogue_refs[0]
-        assert (ref_end.collection_id, ref_end.source_id, ref_end.chapter_id) == (
-            f"quest:{fx.MQ_AQ_END}",
-            fx.MQ_AQ_END,
-            fx.CHAPTER_ID,
-        )
-        ref_sub = by_key["Intro"].dialogue_refs[0]
-        assert (ref_sub.source_kind, ref_sub.collection_id, ref_sub.chapter_id) == (
+        assert {t.tag: t.quest_count for t in d.list_quest_tags()}["MAINQUEST_TAG_GUIDE"] == 2
+        g = d.get_quest_tag("MAINQUEST_TAG_GUIDE", locale="EN")
+        assert {r.quest_id for r in g.quests} == {fx.MQ_AQ_END, fx.MQ_WQ_SOLO}
+        fx.assert_raises(KeyError, d.get_conversation, "quest:999999/talk:1")
+        fx.assert_raises(KeyError, d.get_activity, 999_999)
+        fx.assert_raises(KeyError, d.get_quest_tag, "MAINQUEST_TAG_MISSING")
+        bk = _by_k(_search(s, chapter_id=fx.CHAPTER_ID))
+        rs = bk[str(fx.TM_DL_AQ_1)].dialogue_refs[0]
+        exp_s = ("collection", aq_s, fx.CHAPTER_ID)
+        assert (rs.jump_kind, rs.collection_id, rs.chapter_id) == exp_s
+        re = bk[str(fx.TM_DL_AQ_NEW_CONV)].dialogue_refs[0]
+        exp_e = (f"quest:{fx.MQ_AQ_END}", fx.MQ_AQ_END, fx.CHAPTER_ID)
+        assert (re.collection_id, re.source_id, re.chapter_id) == exp_e
+        rb = bk["Intro"].dialogue_refs[0]
+        assert (rb.source_kind, rb.collection_id, rb.chapter_id) == (
             "subtitle",
-            aq_start_id,
+            aq_s,
             fx.CHAPTER_ID,
         )
 
 
 def test_conversation_dag_branch_depth_and_back_edges(tmp_path: Path) -> None:
-    r7, e7 = list(range(1, 8)), [[]] * 7
+    r7, e7, gd = list(range(1, 8)), [[]] * 7, "global_dialog"
     cases: list[tuple[list[int], list[list[int]], list[int], list[list[int]]]] = [
         ([], [], [], []),
         ([1, 2], [[2, 1], [1]], [0, 0], [[1], [1]]),
@@ -401,570 +327,267 @@ def test_conversation_dag_branch_depth_and_back_edges(tmp_path: Path) -> None:
         ([1, 2, 3], [[2, 3], [3], []], [0, 1, 0], [[], [], []]),
         ([1, 2, 3], [[3], [3], []], [0, 0, 0], [[], [], []]),
     ]
-    gd = "global_dialog"
-    conv_keys = (
-        "conversation_id",
-        "conv_key",
-        "collection_id",
-        "source_kind",
-        "seq_idx",
-        "line_count",
-    )
-    line_keys = ("line_id", "conversation_id", "collection_id", "seq_idx", "dialog_node_id")
-    convs = [
-        _row_dict(conv_keys, i, f"{gd}/{i}", gd, gd, i - 1, len(nodes))
-        for i, (nodes, _, _, _) in enumerate(cases, 1)
-    ]
-    src = [
-        (ci, si, nid, encode_dialog_id_list(nx))
-        for ci, (ns, nxs, _, _) in enumerate(cases, 1)
-        for si, (nid, nx) in enumerate(zip(ns, nxs, strict=True))
-    ]
-    extra = {"text_key": "1", "doc_id_chs": 1}
-    lines = [
-        _row_dict(line_keys, i, ci, gd, si, nid, **extra, next_dialog_ids_json=nj)
-        for i, (ci, si, nid, nj) in enumerate(src, 1)
-    ]
-    col_keys = (
-        "collection_id",
-        "kind",
-        "title_chs",
-        "title_en",
-        "line_count",
-        "conversation_count",
-    )
-    col = _row_dict(col_keys, gd, gd, "全局对话", "Global Dialog", len(lines), len(convs))
-    dag_dir = tmp_path / "dag_annotations_bundle"
-    _build_mini_dlg(dag_dir, "对白", collections=[col], conversations=convs, dialogue_lines=lines)
-    with q.BundleSearcher(dag_dir, manifest_sha256=None) as searcher:
-        for ci, (_, _, exp_depth, exp_back) in enumerate(cases, 1):
-            fetched = searcher.dialogue.get_conversation(
-                f"{gd}/{ci}", locale="CHS"
-            ).conversation.lines
-            assert [ln.branch_depth for ln in fetched] == exp_depth
-            assert [ln.back_edge_ids for ln in fetched] == exp_back
+    convs, lines, lid = list[dm.ConversationRecord](), list[dm.DialogueLineRecord](), 1
+    for ci, (ns, nxs, _, _) in enumerate(cases, 1):
+        convs.append(dlg.conv(ci, f"{gd}/{ci}", gd, source_kind=gd, seq_idx=ci - 1, lines=len(ns)))
+        for si, (nid, nx) in enumerate(zip(ns, nxs, strict=True)):
+            nx_j = encode_dialog_id_list(nx)
+            lines.append(dlg.dline(lid, ci, gd, si, nid, "1", 1, next_json=nx_j))
+            lid += 1
+    col = dlg.coll(gd, gd, "全局对话", "Global Dialog", lines=len(lines), convs=len(convs))
+    out = tmp_path / "dag_annotations_bundle"
+    _mini(out, "对白", colls=[col], convs=convs, lines=lines)
+    with _open(out) as s:
+        for ci, (_, _, exp_d, exp_b) in enumerate(cases, 1):
+            lns = s.dialogue.get_conversation(f"{gd}/{ci}", locale="CHS").conversation.lines
+            assert [ln.branch_depth for ln in lns] == exp_d
+            assert [ln.back_edge_ids for ln in lns] == exp_b
 
 
 def test_dialogue_three_signal_speakers_and_unification(
     compiled_bundle_rel_beta: _Bundle,
 ) -> None:
-    with q.BundleSearcher(compiled_bundle_rel_beta[0], manifest_sha256=None) as searcher:
-        dialogue, ac_speakers = searcher.dialogue, searcher.dialogue.autocomplete_speakers
-        chap = dialogue.get_chapter(fx.CHAPTER_ID, locale="EN")
-        aq_content = dialogue.get_collection_content(f"quest:{fx.MQ_AQ_START}", locale="EN")
-        assert isinstance(aq_content, q.QuestCollectionContent)
-        convs = aq_content.subquests[0].conversations
-        by_node = {
-            ln.dialog_node_id: ln for ln in next(c for c in convs if c.talk_id == 40001).lines
-        }
-        first_line = by_node[50001]
-        assert (first_line.speaker_name, first_line.override_speaker_name) == (
-            "Amber",
-            "Mysterious Outrider",
-        )
-        assert first_line.title_speaker_name == "Outrider"
-        assert by_node[50003].speaker_name == "Traveler" and by_node[50003].is_choice
-        assert by_node[50004].speaker_name == "Traveler" and by_node[50004].is_choice
-        assert by_node[50005].speaker_name == "Twin"
-        sign = ac_speakers("Wooden Signpost", locale="EN")[0]
+    with _open(compiled_bundle_rel_beta) as s:
+        d, ac = s.dialogue, s.dialogue.autocomplete_speakers
+        chap = d.get_chapter(fx.CHAPTER_ID, locale="EN")
+        aqc = d.get_collection_content(f"quest:{fx.MQ_AQ_START}", locale="EN")
+        assert isinstance(aqc, q.QuestCollectionContent)
+        t4 = next(c for c in aqc.subquests[0].conversations if c.talk_id == 40001)
+        by_n = {ln.dialog_node_id: ln for ln in t4.lines}
+        l1 = by_n[50001]
+        assert (l1.speaker_name, l1.override_speaker_name) == ("Amber", "Mysterious Outrider")
+        assert l1.title_speaker_name == "Outrider" and by_n[50005].speaker_name == "Twin"
+        assert by_n[50003].speaker_name == by_n[50004].speaker_name == "Traveler"
+        assert by_n[50003].is_choice and by_n[50004].is_choice
+        sign = ac("Wooden Signpost", locale="EN")[0]
         assert sign.talk_role_ids == [fx.GADGET_SIGN] and "TALK_ROLE_GADGET" in sign.talk_role_types
-        assert [x.name for x in ac_speakers(str(fx.GADGET_SIGN), locale="EN")] == [
-            "Wooden Signpost"
-        ]
-        assert [x.name for x in ac_speakers(str(fx.NPC_AMBER), locale="CHS")] == ["安柏"]
-        bard = ac_speakers("Bard", locale="EN")[0]
+        assert [x.name for x in ac(str(fx.GADGET_SIGN), locale="EN")] == ["Wooden Signpost"]
+        assert [x.name for x in ac(str(fx.NPC_AMBER), locale="CHS")] == ["安柏"]
+        bard = ac("Bard", locale="EN")[0]
         assert "REMINDER" in bard.talk_role_types and bard.line_count == 3
         amber = next(x for x in chap.speakers if x.name == "Amber")
         assert [v.name for v in amber.override_variants] == ["Mysterious Outrider"]
         assert [v.name for v in amber.title_variants] == ["Outrider"]
-        outriders = {x.name: x for x in ac_speakers("Outrider", locale="EN", limit=10)}
-        outrider, mystery = outriders["Outrider"], outriders["Mysterious Outrider"]
-        assert (outrider.line_count, outrider.title_line_count) == (0, 3)
-        assert (mystery.line_count, mystery.override_line_count) == (0, 1)
+        outs = {x.name: x for x in ac("Outrider", locale="EN", limit=10)}
+        o1, om = outs["Outrider"], outs["Mysterious Outrider"]
+        assert (o1.line_count, o1.title_line_count) == (0, 3)
+        assert (om.line_count, om.override_line_count) == (0, 1)
     rls, npc = spk_mod.ResolvedLineSignals, "TALK_ROLE_NPC"
-    sigs = [rls(primary=("派蒙", "Paimon"), talk_role_type=npc, resolved_talk_role_id=1)]
-    sigs += [rls(primary=("派蒙", ""), override=("派蒙", "Paimon")), rls(primary=("", "Paimon"))]
-    sigs += [rls(primary=("卫兵", "Guard A"), talk_role_type=npc, resolved_talk_role_id=2)]
-    sigs += [rls(primary=("卫兵", "Guard B"), talk_role_type=npc, resolved_talk_role_id=3)]
-    sigs.append(rls(primary=("卫兵", "")))
-    spks, uni = spk_mod.unify_speakers(sigs)
-    by_pair = {(x.name_chs, x.name_en): x for x in spks}
-    assert ("派蒙", "Paimon") in by_pair and not ({("派蒙", ""), ("", "Paimon")} & by_pair.keys())
-    assert by_pair[("派蒙", "Paimon")].line_count == 3 and uni[1].override_speaker_id is None
+    s1 = rls(primary=("派蒙", "Paimon"), talk_role_type=npc, resolved_talk_role_id=1)
+    s2 = rls(primary=("派蒙", ""), override=("派蒙", "Paimon"))
+    s3 = rls(primary=("卫兵", "Guard A"), talk_role_type=npc, resolved_talk_role_id=2)
+    s4 = rls(primary=("卫兵", "Guard B"), talk_role_type=npc, resolved_talk_role_id=3)
+    in_s = [s1, s2, rls(primary=("", "Paimon")), s3, s4, rls(primary=("卫兵", ""))]
+    spks, uni = spk_mod.unify_speakers(in_s)
+    bp = {(x.name_chs, x.name_en): x for x in spks}
+    assert ("派蒙", "Paimon") in bp and not ({("派蒙", ""), ("", "Paimon")} & bp.keys())
+    assert bp[("派蒙", "Paimon")].line_count == 3 and uni[1].override_speaker_id is None
     assert uni[0].speaker_id == uni[1].speaker_id == uni[2].speaker_id
-    guard_id = by_pair[("卫兵", "")].speaker_id
-    assert uni[5].speaker_id == guard_id
-    assert guard_id not in (
-        by_pair[("卫兵", "Guard A")].speaker_id,
-        by_pair[("卫兵", "Guard B")].speaker_id,
-    )
+    gid = bp[("卫兵", "")].speaker_id
+    assert uni[5].speaker_id == gid
+    assert gid not in (bp[("卫兵", "Guard A")].speaker_id, bp[("卫兵", "Guard B")].speaker_id)
 
 
 def test_dialogue_speaker_literal_role_and_unicode_digit_quirks() -> None:
-    empty = spk_mod.SpeakerNormalizer(raw_textmap_chs={}, raw_textmap_en={})
-    assert (empty.player_pair, empty.mate_pair) == (("", ""), ("", ""))
-    assert empty.resolve_hash(None) == ("", "")
-    tm_chs = {"10": "派蒙", "20": "留言", "30": "无名称号"}
-    tm_en = {"10": "Paimon", "20": "Message", "30": "Nameless Title"}
-    norm = spk_mod.SpeakerNormalizer(
-        raw_textmap_chs=tm_chs, raw_textmap_en=tm_en, substitutions=fx.default_substitutions()
-    )
+    em = spk_mod.SpeakerNormalizer(raw_textmap_chs={}, raw_textmap_en={})
+    assert (em.player_pair, em.mate_pair, em.resolve_hash(None)) == (("", ""), ("", ""), ("", ""))
+    tc, te = _tm("10:派蒙/Paimon|20:留言/Message|30:无名称号/Nameless Title")
+    norm = spk_mod.SpeakerNormalizer(raw_textmap_chs=tc, raw_textmap_en=te, substitutions=_SUBS)
     assert norm.resolve_hash(10) == ("派蒙", "Paimon")
-    npcs = {1005: dm.RawNpc(id=1005, name_hash=10)}
-    gadgets = {7001: dm.RawGadget(id=7001), 7002: dm.RawGadget(id=7002, name_hash=10)}
-    npc, gdg, mate = spk_mod.TALK_ROLE_NPC, spk_mod.TALK_ROLE_GADGET, spk_mod.TALK_ROLE_MATE_AVATAR
-    resolve_fn = partial(spk_mod.resolve_line_signals, normalizer=norm, npcs=npcs, gadgets=gadgets)
-
-    def _sig(
-        role_type: str | None,
-        role_id: str,
-        role_name_hash: int | None = None,
-        title_hash: int | None = None,
-    ) -> spk_mod.ResolvedLineSignals:
-        return resolve_fn(
-            talk_role_type=role_type,
-            talk_role_id=role_id,
-            role_name_hash=role_name_hash,
-            title_hash=title_hash,
-        )
-
+    npcs = {1005: dm.RawNpc(1005, 10)}
+    gdgs = {7001: dm.RawGadget(7001), 7002: dm.RawGadget(7002, 10)}
+    npc, gdg, mt = spk_mod.TALK_ROLE_NPC, spk_mod.TALK_ROLE_GADGET, spk_mod.TALK_ROLE_MATE_AVATAR
+    rfn = partial(spk_mod.resolve_line_signals, normalizer=norm, npcs=npcs, gadgets=gdgs)
+    bs = "TALK_ROLE_BLACK_SCREEN"
+    s1 = ((npc, "1005 ", None, None), (None, "派蒙", None, None), (gdg, "7001", 20, None))
+    s2 = ((npc, "9999", None, 30), (npc, "²", None, None), (gdg, "①", None, None))
+    s3 = ((gdg, "7002", None, None), (TALK_ROLE_PLAYER, "1005", None, None))
+    s4 = ((mt, "1006", None, None), (bs, "1007", 20, None), (npc, "0", 20, None))
+    rows = (*s1, *s2, *s3, *s4)
     sigs = [
-        _sig(npc, "1005 "),
-        _sig(None, "派蒙"),
-        _sig(gdg, "7001", 20),
-        _sig(npc, "9999", None, 30),
-        _sig(npc, "²"),
-        _sig(gdg, "①"),
-        _sig(gdg, "7002"),
-        _sig(TALK_ROLE_PLAYER, "1005"),
-        _sig(mate, "1006"),
-        _sig("TALK_ROLE_BLACK_SCREEN", "1007", 20),
-        _sig(npc, "0", 20),
+        rfn(talk_role_type=a, talk_role_id=b, role_name_hash=c, title_hash=d) for a, b, c, d in rows
     ]
     spks, uni = spk_mod.unify_speakers(sigs)
-    by_name = {(x.name_chs, x.name_en): x for x in spks}
-    paimon = by_name[("派蒙", "Paimon")]
-    assert uni[0].speaker_id == uni[1].speaker_id == uni[6].speaker_id == paimon.speaker_id
-    assert (paimon.talk_role_ids, paimon.talk_role_types) == ((1005, 7002), (gdg, npc))
-    assert by_name[("留言", "Message")].talk_role_ids == (7001,)
-    assert by_name[("无名称号", "Nameless Title")].talk_role_ids == (9999,)
-    assert by_name[("旅行者", "Traveler")].talk_role_ids == ()
-    assert by_name[("反主", "Twin")].talk_role_ids == ()
-    assert uni[3].speaker_id == by_name[("无名称号", "Nameless Title")].speaker_id
+    bn = {(x.name_chs, x.name_en): x for x in spks}
+    pm = bn[("派蒙", "Paimon")]
+    assert uni[0].speaker_id == uni[1].speaker_id == uni[6].speaker_id == pm.speaker_id
+    assert (pm.talk_role_ids, pm.talk_role_types) == ((1005, 7002), (gdg, npc))
+    assert bn[("留言", "Message")].talk_role_ids == (7001,)
+    nl = bn[("无名称号", "Nameless Title")]
+    assert nl.talk_role_ids == (9999,) and uni[3].speaker_id == nl.speaker_id
+    assert bn[("旅行者", "Traveler")].talk_role_ids == bn[("反主", "Twin")].talk_role_ids == ()
     assert (uni[3].title_speaker_id, uni[4].speaker_id, uni[5].speaker_id) == (None, None, None)
 
 
 def test_dialogue_dedup_and_linking_precedence() -> None:
-    n_sh, n_co, n_sc, n_mu, n_fc = (_dialog_node(101 + i * 100, 1001 + i) for i in range(5))
-    ord_talks = [
-        _raw_talk(1000, "Quest/1000.json", [n_sh], talk_type="QUEST"),
-        _raw_talk(3000, "FreeGroup/3000.json", [n_sc], talk_type="FREE"),
-        _raw_talk(4000, "Storyboard/4000.json", [n_mu], talk_type="FREE"),
-        _raw_talk(5000, "Npc/5000.json", [n_fc], talk_type="FREE"),
-    ]
-    coop_specs = ((9001, 0, n_sh), (9003, 2, n_co), (9002, 1, n_co))
-    coop_talks = [
-        _raw_talk(tid, f"Coop/2001_{idx}.json", [node], talk_type="COOP", coop_sub_id=2001)
-        for tid, idx, node in coop_specs
-    ]
-    te_links = [_talk_link(3000, 101001, load_type="TALK_SCENERY")]
-    te_links += [_talk_link(tid, 10, load_type="TALK_NORMAL_QUEST") for tid in (4000, 5000, 1000)]
-    quests = {10: _raw_quest(10, "WQ"), 20: _raw_quest(20, "LQ"), 30: _raw_quest(30, "WQ")}
-    activities = {50: {"activity_id": 50}}
-    anecdotes = {70: {"id": 70, "storyboard_ids": [700]}}
-    quest_bins = {30: _quest_finish_cond(30, 3001, 4000, 5000)}
-    sb_links, ag_links = [_talk_link(4000, 700)], [_talk_link(4000, 50)]
-    raw = _raw_snapshot(
-        quests=quests,
-        activities=activities,
-        anecdotes=anecdotes,
-        ordinary_talks=ord_talks,
-        coop_talks=coop_talks,
-        quest_binoutputs=quest_bins,
-        storyboard_group_links=sb_links,
-        activity_group_links=ag_links,
-        talk_excel_links=te_links,
-    )
-    all_convs, _ = dl.deduplicate_and_link_conversations(raw, has_text_key=lambda _k: True)
-    assert all(isinstance(conv, dl.CanonicalConversation) for conv in all_convs)
-    by_tid = {c.talk_id: c for c in all_convs}
-    assert 9001 not in by_tid and 9003 not in by_tid
-    assert (
-        by_tid[3000].links == [] and by_tid[3000].unassociated_collection_id == "talk_type:NARRATOR"
-    )
-    talk_ids = (9002, 4000, 5000, 1000)
-    got_links = {
-        tid: [(lk.target_kind, lk.target_id, lk.link_source) for lk in by_tid[tid].links]
-        for tid in talk_ids
-    }
-    expected_links = {
-        9002: [("quest", 20, "coop")],
-        5000: [("quest", 30, "finish_cond")],
-        1000: [("quest", 10, "talk_excel")],
-        4000: [("anecdote", 70, "storyboard_group")],
-    }
-    assert got_links == expected_links
-    textmap = {str(h): f"line-{h}" for h in range(1001, 1006)}
-    built = _assemble_snapshot(raw, range(1001, 1006), textmap, with_substitutions=True)
-    got_4k = {(c.collection_id, c.link_source) for c in built.conversations if c.talk_id == 4000}
-    assert got_4k == {("anecdote:70", "storyboard_group")}
+    n_sh, n_co, n_sc, n_mu, n_fc = (_dn(101 + i * 100, 1001 + i) for i in range(5))
+    o1 = ((1000, "Quest", n_sh, "QUEST"), (3000, "FreeGroup", n_sc, "FREE"))
+    o2 = ((4000, "Storyboard", n_mu, "FREE"), (5000, "Npc", n_fc, "FREE"))
+    ord_t = [_rt(t, f"{d}/{t}.json", [n], talk_type=tt) for t, d, n, tt in (*o1, *o2)]
+    cs = ((9001, 0, n_sh), (9003, 2, n_co), (9002, 1, n_co))
+    cp = partial(_rt, talk_type="COOP", coop_sub_id=2001)
+    coop_t = [cp(t, f"Coop/2001_{i}.json", [n]) for t, i, n in cs]
+    te_l = [_tl(3000, 101001, load_type="TALK_SCENERY")]
+    te_l += [_tl(t, 10, load_type="TALK_NORMAL_QUEST") for t in (4000, 5000, 1000)]
+    qs = {10: _rq(10, "WQ"), 20: _rq(20, "LQ"), 30: _rq(30, "WQ")}
+    ex: _Obj = {"act": {50: {"activity_id": 50}}, "an": {70: {"id": 70, "storyboard_ids": [700]}}}
+    ex |= {"qb": {30: _qf(30, 3001, 4000, 5000)}, "sg": [_tl(4000, 700)], "ag": [_tl(4000, 50)]}
+    raw = _snap(q=qs, ot=ord_t, ct=coop_t, te=te_l, **ex)
+    convs, _ = dl.deduplicate_and_link_conversations(raw, has_text_key=lambda _k: True)
+    assert all(isinstance(c, dl.CanonicalConversation) for c in convs)
+    by_t = {c.talk_id: c for c in convs}
+    assert 9001 not in by_t and 9003 not in by_t
+    assert by_t[3000].links == [] and by_t[3000].unassociated_collection_id == "talk_type:NARRATOR"
+    ts = (9002, 4000, 5000, 1000)
+    got = {t: [(k.target_kind, k.target_id, k.link_source) for k in by_t[t].links] for t in ts}
+    e1 = ((9002, "quest", 20, "coop"), (5000, "quest", 30, "finish_cond"))
+    e2 = ((1000, "quest", 10, "talk_excel"), (4000, "anecdote", 70, "storyboard_group"))
+    assert got == {t: [(k, i, sr)] for t, k, i, sr in (*e1, *e2)}
+    tm = {str(h): f"line-{h}" for h in range(1001, 1006)}
+    built = _asm(raw, range(1001, 1006), tm, s=True)
+    got4 = {(c.collection_id, c.link_source) for c in built.conversations if c.talk_id == 4000}
+    assert got4 == {("anecdote:70", "storyboard_group")}
     assert [c.collection_id for c in built.conversations if c.talk_id == 5000] == ["quest:30"]
     assert [c.collection_id for c in built.conversations if c.talk_id == 1000] == ["quest:10"]
 
 
 def test_dialogue_reused_talk_id_dir_disambiguation_and_chapter_ownership() -> None:
-    talks = [
-        _raw_talk(10001, "Quest/10001.json", [_dialog_node(11, 101)]),
-        _raw_talk(500, "Quest/500.json", [_dialog_node(12, 102)]),
-        _raw_talk(7777, "FreeGroup/7777.json", [_dialog_node(13, 103)], talk_type="NARRATOR"),
-        _raw_talk(7777, "Quest/7777.json", [_dialog_node(14, 104)]),
-        _raw_talk(8801, "Npc/8801.json", [_dialog_node(15, 105)], talk_type="FREE"),
-        _raw_talk(8801, "Gadget/8801.json", [_dialog_node(16, 106)], talk_type="GADGET"),
-    ]
-    quests = {
-        100: _raw_quest(100, chapter_id=1),
-        200: _raw_quest(200, "AQ", chapter_id=1),
-        300: _raw_quest(300, "EQ"),
-    }
-    quest_bins = {
-        100: _quest_talks(100, 10001, 11),
-        200: _quest_talks(200, 500, 12),
-        300: _quest_finish_cond(300, 30001, 7777),
-    }
-    chapters = {1: {"id": 1, "style": "CHAPTER_STYLE_TYPE_AQ"}}
-    te_links, gg_links = [_talk_link(500, 100, init_dialog=12)], [_talk_link(8801, 300)]
-    raw = _raw_snapshot(
-        chapters=chapters,
-        quests=quests,
-        ordinary_talks=talks,
-        quest_binoutputs=quest_bins,
-        talk_excel_links=te_links,
-        gadget_group_links=gg_links,
-    )
-    built = _assemble_snapshot(raw, range(101, 107))
-    convs = built.conversations
-    ch1_quests = [
-        (qrow.quest_id, qrow.chapter_seq_idx) for qrow in built.quests if qrow.chapter_id == 1
-    ]
-    assert ch1_quests == [(100, 0), (200, 1)]
-    ch1_convs = [
-        (c.collection_id, c.talk_id, c.seq_idx)
-        for c in convs
-        if c.collection_id in ("quest:100", "quest:200")
-    ]
-    assert ch1_convs == [("quest:100", 10001, 0), ("quest:200", 500, 0)]
-    by_init = {c.init_dialog_id: c.collection_id for c in convs}
-    expected_init = {
-        14: "quest:300",
-        13: "talk_type:NARRATOR",
-        16: "quest:300",
-        15: "talk_type:OTHER",
-    }
-    assert {k: by_init[k] for k in expected_init} == expected_init
+    t1 = ((10001, "Quest", 11, 101, None), (500, "Quest", 12, 102, None))
+    t2 = ((7777, "FreeGroup", 13, 103, "NARRATOR"), (7777, "Quest", 14, 104, None))
+    t3 = ((8801, "Npc", 15, 105, "FREE"), (8801, "Gadget", 16, 106, "GADGET"))
+    tks = [_rt(t, f"{d}/{t}.json", [_dn(n, h)], talk_type=tt) for t, d, n, h, tt in (*t1, *t2, *t3)]
+    qs = {100: _rq(100, chapter_id=1), 200: _rq(200, "AQ", chapter_id=1), 300: _rq(300, "EQ")}
+    qbs = {100: _qt(100, 10001, 11), 200: _qt(200, 500, 12), 300: _qf(300, 30001, 7777)}
+    ch, te = {1: {"id": 1, "style": "CHAPTER_STYLE_TYPE_AQ"}}, [_tl(500, 100, init_dialog=12)]
+    built = _asm(_snap(q=qs, ot=tks, qb=qbs, ch=ch, te=te, gg=[_tl(8801, 300)]), range(101, 107))
+    q_seq = [(r.quest_id, r.chapter_seq_idx) for r in built.quests if r.chapter_id == 1]
+    assert q_seq == [(100, 0), (200, 1)]
+    q_cs = [(c.collection_id, c.talk_id, c.seq_idx) for c in built.conversations]
+    got_q = [x for x in q_cs if x[1] in (10001, 500)]
+    assert got_q == [("quest:100", 10001, 0), ("quest:200", 500, 0)]
+    bi = {c.init_dialog_id: c.collection_id for c in built.conversations}
+    exp = {14: "quest:300", 13: "talk_type:NARRATOR", 16: "quest:300", 15: "talk_type:OTHER"}
+    assert {k: bi[k] for k in exp} == exp
 
 
 def test_dialogue_chapter_families_orphan_coop_and_subquest_dedup(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    prev_talks = [_raw_talk(9002, "Quest/9002.json", [_dialog_node(70, 108)])]
-    prev_quests = {500: _raw_quest(500, "WQ")}
-    prev_bins = {500: _quest_talks(500, 9002, 70)}
-    prev_reminders = [{"id": 7001, "content_hash": 110}]
-    raw_prev = _raw_snapshot(
-        "7.1",
-        quests=prev_quests,
-        ordinary_talks=prev_talks,
-        quest_binoutputs=prev_bins,
-        global_dialog_nodes=[_dialog_node(8001, 109)],
-        reminders=prev_reminders,
-    )
-    baseline = dl.build_dialogue_baseline(raw_prev, has_text_key=lambda _k: True)
+    pt = [_rt(9002, "Quest/9002.json", [_dn(70, 108)])]
+    pq, pqb = {500: _rq(500, "WQ")}, {500: _qt(500, 9002, 70)}
+    gds, rms = [_dn(8001, 109)], [{"id": 7001, "content_hash": 110}]
+    rp = _snap("7.1", q=pq, ot=pt, qb=pqb, gd=gds, rm=rms)
+    base = dl.build_dialogue_baseline(rp, has_text_key=lambda _k: True)
     q1011 = [{"talk_id": 1011, "init_dialog": 17}]
-    chapters = {
-        10: {"id": 10, "title_hash": 9500},
-        20: {"id": 20, "style": "CHAPTER_STYLE_TYPE_COOP_QUEST"},
-    }
-    quests = {
-        101: _raw_quest(101, "WQ", chapter_id=10, title_hash=9500),
-        102: _raw_quest(102, "WQ", chapter_id=10, title_hash=9500),
-        103: _raw_quest(103, "AQ", chapter_id=10, title_hash=9501),
-        201: _raw_quest(201, "LQ", chapter_id=20),
-        600: _raw_quest(600, "IQ"),
-    }
-    talks = [
-        _raw_talk(1011, "Quest/1011.json", [_dialog_node(17, 107)]),
-        _raw_talk(2011, "Quest/2011.json", [_dialog_node(18, 112)]),
-        _raw_talk(9002, "Quest/9002.json", [_dialog_node(70, 108, (71,)), _dialog_node(71, 111)]),
-    ]
-    sq_a = {"sub_id": 50001, "order": 1, "desc_hash": 9500}
-    sq_b = {"sub_id": 50001, "order": 99, "desc_hash": 9501}
-    sq_c = {"sub_id": 50001, "order": 1, "desc_hash": 9501}
-    quest_bins: dict[int, object] = {
-        101: {"id": 101, "subquests": [sq_a, sq_b], "talks": q1011},
-        102: {"id": 102, "subquests": [sq_c], "talks": q1011},
-        103: _quest_talks(103, 1011, 17),
-        201: _quest_talks(201, 2011, 18),
-        600: _quest_talks(600, 9002, 70),
-    }
-    coop_talks = [
-        _raw_talk(
-            42,
-            "Coop/9999901_42.json",
-            [_dialog_node(99, 113)],
-            talk_type="COOP",
-            coop_sub_id=9999901,
-        )
-    ]
-    activities = {5001: {"activity_id": 5001, "name_hash": 9201}}
-    activity_quests = [{"activity_id": 5001, "quest_ids": [600]}]
-    raw_cur = _raw_snapshot(
-        chapters=chapters,
-        activities=activities,
-        activity_quests=activity_quests,
-        quests=quests,
-        ordinary_talks=talks,
-        coop_talks=coop_talks,
-        quest_binoutputs=quest_bins,
-    )
+    c10, c20 = {"id": 10, "title_hash": 9500}, {"id": 20, "style": "CHAPTER_STYLE_TYPE_COOP_QUEST"}
+    q1 = ((101, "WQ", 10, 9500), (102, "WQ", 10, 9500), (103, "AQ", 10, 9501))
+    q2 = ((201, "LQ", 20, 0), (600, "IQ", None, 0))
+    qs = {i: _rq(i, t, chapter_id=c, title_hash=h) for i, t, c, h in (*q1, *q2)}
+    t9 = _rt(9002, "Quest/9002.json", [_dn(70, 108, (71,)), _dn(71, 111)])
+    t1 = _rt(1011, "Quest/1011.json", [_dn(17, 107)])
+    tks = [t1, _rt(2011, "Quest/2011.json", [_dn(18, 112)]), t9]
+    sa = {"sub_id": 50001, "order": 1, "desc_hash": 9500}
+    sb = {"sub_id": 50001, "order": 99, "desc_hash": 9501}
+    sc = {"sub_id": 50001, "order": 1, "desc_hash": 9501}
+    qb1: dict[int, object] = {101: {"id": 101, "subquests": [sa, sb], "talks": q1011}}
+    qb1[102] = {"id": 102, "subquests": [sc], "talks": q1011}
+    qbs = qb1 | {103: _qt(103, 1011, 17), 201: _qt(201, 2011, 18), 600: _qt(600, 9002, 70)}
+    coop = [_rt(42, "Coop/9999901_42.json", [_dn(99, 113)], talk_type="COOP", coop_sub_id=9999901)]
+    act = {5001: {"activity_id": 5001, "name_hash": 9201}}
+    aq = [{"activity_id": 5001, "quest_ids": [600]}]
+    raw_cur = _snap(q=qs, ot=tks, qb=qbs, ch={10: c10, 20: c20}, act=act, aq=aq, ct=coop)
     keys = (107, 108, 111, 112, 113)
-    textmap = {str(k): f"t{k}" for k in (*keys, 9201, 9500, 9501)}
+    tm = {str(k): f"t{k}" for k in (*keys, 9201, 9500, 9501)}
     with caplog.at_level(logging.WARNING):
-        built = _assemble_snapshot(raw_cur, keys, textmap, previous_baseline=baseline)
-    chaps = {ch.chapter_id: ch.quest_family for ch in built.chapters}
-    colls = {c.collection_id: c.quest_family for c in built.collections}
-    assert (chaps[10], chaps[20], colls["quest:600"]) == ("WQ", "LQ", "IQ")
+        built = _asm(raw_cur, keys, tm, base=base)
+    ch_f = {c.chapter_id: c.quest_family for c in built.chapters}
+    co_f = {c.collection_id: c.quest_family for c in built.collections}
+    assert (ch_f[10], ch_f[20], co_f["quest:600"]) == ("WQ", "LQ", "IQ")
     assert {c.init_dialog_id: c.collection_id for c in built.conversations}[99] == "talk_type:OTHER"
     assert "references missing quest 99999" in caplog.text
     assert sum(sq.subquest_id == 50001 for sq in built.subquests) == 1
-    expected_link = dm.ActivityLinkRecord(activity_id=5001, target_kind="quest", target_id="600")
-    assert expected_link in built.activity_links
-    q600 = next(it for it in built.changelog_collections if it.collection_id == "quest:600")
-    assert q600.is_new_collection is True and q600.new_line_count_chs == 1
-    assert q600.new_line_count_en == 1
-    no_base = _assemble_snapshot(raw_cur, keys, textmap)
-    assert no_base.previous_version is None and no_base.changelog_collections == []
+    assert dm.ActivityLinkRecord(5001, "quest", "600") in built.activity_links
+    q6 = next(i for i in built.changelog_collections if i.collection_id == "quest:600")
+    assert (q6.is_new_collection, q6.new_line_count_chs, q6.new_line_count_en) == (True, 1, 1)
+    nb = _asm(raw_cur, keys, tm)
+    assert nb.previous_version is None and nb.changelog_collections == []
 
 
 def test_assembler_uses_show_type_and_resolved_subquest_desc_for_multi_finish(
     tmp_path: Path,
 ) -> None:
-    quests = {73084: _raw_quest(73084, "WQ", title_hash=9500)}
-    talks = [
-        _raw_talk(7308401, "Quest/7308401.json", [_dialog_node(101, 107)]),
-        _raw_talk(7308402, "Quest/7308402.json", [_dialog_node(102, 108)]),
-        _raw_talk(7308417, "Quest/7308417.json", [_dialog_node(103, 111)]),
-    ]
-    fin_open = [
-        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [7308401, 0]},
-        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [7308402, 0]},
-    ]
-    quest_bins: dict[int, object] = {
-        73084: {
-            "id": 73084,
-            "subquests": [
-                {
-                    "sub_id": 7308418,
-                    "order": 1,
-                    "desc_hash": 9501,
-                    "show_type": "QUEST_HIDDEN",
-                    "finish_conds": fin_open,
-                },
-                {
-                    "sub_id": 7308419,
-                    "order": 2,
-                    "desc_hash": 9504,
-                    "finish_conds": fin_open,
-                },
-                {
-                    "sub_id": 7308402,
-                    "order": 3,
-                    "desc_hash": 9502,
-                    "finish_conds": fin_open,
-                },
-                {
-                    "sub_id": 7308417,
-                    "order": 20,
-                    "desc_hash": 9503,
-                    "finish_conds": [
-                        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [7308417, 0]}
-                    ],
-                },
-            ],
-            "talks": [
-                {"talk_id": 7308401, "init_dialog": 101},
-                {"talk_id": 7308402, "init_dialog": 102},
-                {"talk_id": 7308417, "init_dialog": 103},
-            ],
-        }
-    }
-    raw_cur = _raw_snapshot(quests=quests, ordinary_talks=talks, quest_binoutputs=quest_bins)
+    t_sp = ((7308401, 101, 107), (7308402, 102, 108), (7308417, 103, 111))
+    tks = [_rt(t, f"Quest/{t}.json", [_dn(d, h)]) for t, d, h in t_sp]
+    fin = [{"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [t, 0]} for t in (7308401, 7308402)]
+    f17 = [{"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [7308417, 0]}]
+    sq_k = "sub_id order desc_hash finish_conds"
+    s1 = ((7308418, 1, 9501, fin, "QUEST_HIDDEN"), (7308419, 2, 9504, fin, None))
+    s2 = ((7308402, 3, 9502, fin, None), (7308417, 20, 9503, f17, None))
+    sqs = [fx.row(sq_k, r[:4]) | ({"show_type": r[4]} if r[4] else {}) for r in (*s1, *s2)]
+    qt = [{"talk_id": t, "init_dialog": d} for t, d, _ in t_sp]
+    qb = {73084: {"id": 73084, "subquests": sqs, "talks": qt}}
+    raw = _snap(q={73084: _rq(73084, "WQ", title_hash=9500)}, ot=tks, qb=qb)
     keys = (107, 108, 111)
-    textmap = {
-        **{str(k): f"t{k}" for k in (*keys, 9500, 9501, 9502, 9503)},
-        "9504": "   <color=#fff>   </color>  ",
-    }
-    built = _assemble_snapshot(raw_cur, keys, textmap)
-    pre = build_preassembled_dialogue_snapshot(
-        raw_cur,
-        valid_text_hashes=set(keys),
-        raw_textmap_chs=textmap,
-        raw_textmap_en=textmap,
-    )
-    expected = [(7308401, 7308402, 0), (7308402, 7308402, 1), (7308417, 7308417, 2)]
-    assert [(c.talk_id, c.subquest_id, c.seq_idx) for c in built.conversations] == expected
-    assert [(c.talk_id, c.subquest_id, c.seq_idx) for c in pre.conversations] == expected
-
-    quest_dir = tmp_path / "BinOutput" / "Quest"
-    quest_dir.mkdir(parents=True)
-    quest_doc = {
-        "id": 73084,
-        "subQuests": [
-            {
-                "subId": 7308418,
-                "order": 1,
-                "descTextMapHash": 9501,
-                "showType": "QUEST_HIDDEN",
-                "finishCond": fin_open,
-            },
-            {
-                "subId": 7308402,
-                "order": 3,
-                "descTextMapHash": 9502,
-                "finishCond": fin_open,
-            },
-        ],
-        "talks": [],
-        "dialogList": [],
-    }
-    (quest_dir / "73084.json").write_text(json.dumps(quest_doc), encoding="utf-8")
-    base_fm = fx.canonical_field_mapping("7.2", include_dialogue=True)
-    quest_fields = {
-        **base_fm.sources[BINOUTPUT_QUEST_GROUP].fields,
-        "subQuests.showType": "showType",
-    }
-    fm = FieldMapping(
-        version=base_fm.version,
-        sources={**base_fm.sources, BINOUTPUT_QUEST_GROUP: SourceFieldMapping(fields=quest_fields)},
-    )
-    dir_reader = DirectorySnapshotReader(tmp_path, tree_paths=DIALOGUE_TREE_PATHS)
-    extracted = extract_raw_dialogue_snapshot(
-        dir_reader, dir_reader, fm, version_label="7.2", include_speaker_tables=False
-    )
-    subs_by_id = {sub.sub_id: sub for sub in extracted.quest_binoutputs[73084].subquests}
-    assert subs_by_id[7308418].show_type == "QUEST_HIDDEN"
-    assert subs_by_id[7308402].show_type is None
+    tm = {str(k): f"t{k}" for k in (*keys, 9500, 9501, 9502, 9503)}
+    tm["9504"] = "   <color=#fff>   </color>  "
+    built = _asm(raw, keys, tm)
+    p_fn = asm.build_preassembled_dialogue_snapshot
+    pre = p_fn(raw, valid_text_hashes=set(keys), raw_textmap_chs=tm, raw_textmap_en=tm)
+    exp = [(7308401, 7308402, 0), (7308402, 7308402, 1), (7308417, 7308417, 2)]
+    assert [(c.talk_id, c.subquest_id, c.seq_idx) for c in built.conversations] == exp
+    assert [(c.talk_id, c.subquest_id, c.seq_idx) for c in pre.conversations] == exp
+    jk = "subId order descTextMapHash finishCond"
+    sj1 = fx.row(jk, (7308418, 1, 9501, fin)) | {"showType": "QUEST_HIDDEN"}
+    sj = [sj1, fx.row(jk, (7308402, 3, 9502, fin))]
+    q_doc = {"id": 73084, "subQuests": sj, "talks": [], "dialogList": []}
+    fx.write_json(tmp_path / "BinOutput/Quest/73084.json", q_doc)
+    ov = {BINOUTPUT_QUEST_GROUP: {"subQuests.showType": "showType"}}
+    fm = fx.canonical_field_mapping("7.2", overrides=ov)
+    dr = DirectorySnapshotReader(tmp_path, tree_paths=DIALOGUE_TREE_PATHS)
+    ex_fn = extract_raw_dialogue_snapshot
+    ext = ex_fn(dr, dr, fm, version_label="7.2", include_speaker_tables=False)
+    subs = {sub.sub_id: sub for sub in ext.quest_binoutputs[73084].subquests}
+    assert subs[7308418].show_type == "QUEST_HIDDEN" and subs[7308402].show_type is None
 
 
 def test_dialogue_in_process_baseline_and_sqlite_path_guard(
     synthetic_workspace: fx.SyntheticWorkspace,
 ) -> None:
-    ws, subs = synthetic_workspace, fx.default_substitutions()
+    ws = synthetic_workspace
     with load_timeline(ws.sources_rel_only_path, registry_path=ws.registry_path) as tl:
-        prev_snap = tl.previous_rel
-        assert prev_snap is not None
-        prev_files: dict[str, bytes] = {
-            path: prev_snap.primary_reader.read_bytes(path)
-            for path in prev_snap.primary_reader.list_files()
+        ps = tl.previous_rel
+        assert ps is not None and tl.latest_rel is not None
+        pr, pd = ps.primary_reader, ps.open_dialogue_reader()
+        pf = {p: pd.read_bytes(p) for p in pd.list_files()} | {
+            p: pr.read_bytes(p) for p in pr.list_files()
         }
-        prev_dlg = prev_snap.open_dialogue_reader()
-        for path in prev_dlg.list_files():
-            prev_files.setdefault(path, prev_dlg.read_bytes(path))
-        mem_reader = fx.MemoryReader(prev_files)
-        prev_in = dataclasses.replace(prev_snap, primary_reader=mem_reader)
+        p_in = dataclasses.replace(ps, primary_reader=fx.MemoryReader(pf))
         tl_in = SnapshotTimeline(
-            rel_snapshots=(prev_in, tl.latest_rel), beta_snapshots=(), sessions=()
+            rel_snapshots=(p_in, tl.latest_rel), beta_snapshots=(), sessions=()
         )
-        run = partial(dp.run_dialogue_pipeline, tl_in, schemas=ws.schemas_dir, substitutions=subs)
-        fx.assert_raises(ValueError, run)
-        doc_ids = {str(k): k for k in range(101_401, 101_421)}
-        res = run(doc_id_by_key_chs=doc_ids, doc_id_by_key_en=doc_ids)
+        ex = dp.extract_all_dialogue_stages
+        st = ex(tl_in, schemas=ws.schemas_dir, substitutions=_SUBS)["REL"]
+        fx.assert_raises(ValueError, dp.assemble_dialogue_stage, st, _SUBS)
+        ids = {str(k): k for k in range(101_401, 101_421)}
+        res = dp.assemble_dialogue_stage(st, _SUBS, textmap_doc_ids={"CHS": ids, "EN": ids})
         assert res.previous_version == "7.1" and len(res.changelog_collections) == 5
 
 
 def test_dialogue_changelog_shares_dialog_namespace_across_talk_and_quest_dialog() -> None:
-    collections = [
-        dm.DialogueCollectionRecord(
-            collection_id="quest:19182",
-            kind="quest",
-            source_id=19182,
-            sort_order=19182,
-            title_chs="假面",
-            title_en="Mask",
-        ),
-        dm.DialogueCollectionRecord(
-            collection_id="reminder",
-            kind="reminder",
-            source_id=None,
-            sort_order=0,
-            title_chs="Reminder",
-            title_en="Reminder",
-        ),
-    ]
-    conversations = [
-        dm.ConversationRecord(
-            conversation_id=1,
-            conv_key="quest:19182/coop:1918202:334:191822301",
-            collection_id="quest:19182",
-            source_kind="talk",
-            line_count=1,
-        ),
-        dm.ConversationRecord(
-            conversation_id=2,
-            conv_key="quest:19182/quest_dialog:19182:191822301",
-            collection_id="quest:19182",
-            source_kind="quest_dialog",
-            line_count=1,
-        ),
-        dm.ConversationRecord(
-            conversation_id=3,
-            conv_key="reminder/191822301",
-            collection_id="reminder",
-            source_kind="reminder",
-            line_count=1,
-        ),
-    ]
-    lines = [
-        dm.DialogueLineRecord(
-            line_id=1,
-            conversation_id=1,
-            collection_id="quest:19182",
-            seq_idx=0,
-            dialog_node_id=191822301,
-            text_key="833057746",
-            doc_id_chs=1,
-        ),
-        dm.DialogueLineRecord(
-            line_id=2,
-            conversation_id=2,
-            collection_id="quest:19182",
-            seq_idx=0,
-            dialog_node_id=191822301,
-            text_key="833057746",
-            doc_id_chs=1,
-        ),
-        dm.DialogueLineRecord(
-            line_id=3,
-            conversation_id=3,
-            collection_id="reminder",
-            seq_idx=0,
-            dialog_node_id=191822301,
-            text_key="999999",
-            doc_id_chs=2,
-        ),
-    ]
-    baseline = dm.DialogueBaselineSnapshot(
-        version="7.2",
-        bounded_collection_ids=frozenset({"quest:19182"}),
-        line_keys=frozenset({("quest_dialog", 191822301)}),
+    q19 = "quest:19182"
+    rm_c = dlg.coll("reminder", "reminder", "Reminder", "Reminder", sort_order=0, lines=0, convs=0)
+    colls = [_qc(19182, "假面", "Mask", n=0, convs=0), rm_c]
+    c1 = dlg.conv(1, f"{q19}/coop:1918202:334:191822301", q19)
+    c2 = dlg.conv(2, f"{q19}/quest_dialog:19182:191822301", q19, source_kind="quest_dialog")
+    c3 = dlg.conv(3, "reminder/191822301", "reminder", source_kind="reminder")
+    lns = [dlg.dline(i, i, q19, 0, 191822301, "833057746", 1) for i in (1, 2)]
+    lns.append(dlg.dline(3, 3, "reminder", 0, 191822301, "999999", 2))
+    base = dm.DialogueBaselineSnapshot(
+        "7.2", frozenset({q19}), frozenset({("quest_dialog", 191822301)})
     )
-    cl_lines, cl_colls, _ = compute_dialogue_changelog(
-        collections=collections,
-        conversations=conversations,
-        dialogue_lines=lines,
-        baseline=baseline,
-    )
-    assert [(c.collection_id, c.new_line_count_chs) for c in cl_colls] == [("reminder", 1)]
-    assert [ln.line_id for ln in cl_lines] == [3]
+    cl_l, cl_c, _ = asm.compute_dialogue_changelog(colls, [c1, c2, c3], lns, base)
+    assert [(c.collection_id, c.new_line_count_chs) for c in cl_c] == [("reminder", 1)]
+    assert [ln.line_id for ln in cl_l] == [3]
 
 
 def test_async_dialogue_worker_path_parity(
@@ -972,10 +595,10 @@ def test_async_dialogue_worker_path_parity(
     compiled_bundle_rel_only: _Bundle,
     tmp_path: Path,
 ) -> None:
-    ws, (sync_dir, _) = synthetic_workspace, compiled_bundle_rel_only
-    async_dir = tmp_path / "async_dialogue_bundle"
+    ws, (s_dir, _) = synthetic_workspace, compiled_bundle_rel_only
+    a_dir = tmp_path / "async_dialogue_bundle"
     build_bundle(
-        out_dir=async_dir,
+        out_dir=a_dir,
         sources_path=ws.sources_rel_only_path,
         registry_path=ws.registry_path,
         substitutions_path=ws.substitutions_path,
@@ -984,2973 +607,840 @@ def test_async_dialogue_worker_path_parity(
         num_threads=1,
         async_dialogue_min_docs=1,
     )
-    async_db, sync_db = async_dir / "data.sqlite", sync_dir / "data.sqlite"
-    _, async_counts = read_sqlite_stats(async_db)
-    _, sync_counts = read_sqlite_stats(sync_db)
-    assert async_counts.dialogue is not None and "REL" in async_counts.dialogue
-    assert async_counts.dialogue["REL"].lines > 0
-    assert async_counts.dialogue["REL"].quests > 0
-    assert async_counts.dialogue == sync_counts.dialogue and _dump(async_db) == _dump(sync_db)
-    with closing(sqlite3.connect(sync_db)) as conn:
-        loaded_doc_ids = dp.read_channel_doc_ids(conn, "REL", bm.TEXT_SOURCE_TEXTMAP)
-    assert set(loaded_doc_ids) == {"CHS", "EN"}
-    assert (
-        str(fx.TM_DL_AQ_1) in loaded_doc_ids["CHS"] and str(fx.TM_DL_AQ_1) in loaded_doc_ids["EN"]
-    )
+    a_db, s_db = a_dir / "data.sqlite", s_dir / "data.sqlite"
+    _, ac = read_sqlite_stats(a_db)
+    _, sc = read_sqlite_stats(s_db)
+    assert ac.dialogue is not None and "REL" in ac.dialogue
+    assert ac.dialogue["REL"].lines > 0 and ac.dialogue["REL"].quests > 0
+    assert ac.dialogue == sc.dialogue and _dump(a_db) == _dump(s_db)
+    with closing(sqlite3.connect(s_db)) as conn:
+        ids = dp.read_channel_doc_ids(conn, "REL", bm.TEXT_SOURCE_TEXTMAP)
+    assert set(ids) == {"CHS", "EN"}
+    assert str(fx.TM_DL_AQ_1) in ids["CHS"] and str(fx.TM_DL_AQ_1) in ids["EN"]
 
 
 def test_dialogue_collection_changelog(compiled_bundle_rel_beta: _Bundle) -> None:
-    with q.BundleSearcher(compiled_bundle_rel_beta[0], manifest_sha256=None) as searcher:
-        changelog = searcher.dialogue.changelog(locale="EN")
-        assert (changelog.from_version, changelog.to_version, len(changelog.entries)) == (
-            "7.1",
-            "7.2",
-            5,
-        )
-        assert all(isinstance(entry, q.DialogueChangelogEntry) for entry in changelog.entries)
-        assert [entry.collection.collection_id for entry in changelog.entries] == [
-            f"quest:{fx.MQ_AQ_START}",
-            f"quest:{fx.MQ_AQ_END}",
-            f"anecdote:{fx.ANECDOTE_NEW_ID}",
-            "global_dialog",
-            "reminder",
-        ]
-        by_coll = {entry.collection.collection_id: entry for entry in changelog.entries}
-        aq_start = by_coll[f"quest:{fx.MQ_AQ_START}"]
-        assert (
-            aq_start.is_bounded,
-            aq_start.is_new_collection,
-            aq_start.new_line_count,
-            aq_start.modified_line_count,
-            aq_start.collection.chapter_id,
-            aq_start.activity_id,
-            aq_start.activity_title,
-        ) == (True, False, 1, 0, fx.CHAPTER_ID, fx.ACTIVITY_ID, "Windblume Festival")
-        assert aq_start.added_speakers == [q.SpeakerLineCount(name="Twin", line_count=1)]
-        assert aq_start.modified_speakers == []
-        aq_end = by_coll[f"quest:{fx.MQ_AQ_END}"]
-        assert (
-            aq_end.is_bounded,
-            aq_end.is_new_collection,
-            aq_end.collection.source_id,
-            aq_end.collection.chapter_id,
-            aq_end.new_line_count,
-            aq_end.modified_line_count,
-        ) == (True, True, fx.MQ_AQ_END, fx.CHAPTER_ID, 2, 0)
-        assert aq_end.added_speakers == [q.SpeakerLineCount(name="Amber", line_count=2)]
-        anec = by_coll[f"anecdote:{fx.ANECDOTE_NEW_ID}"]
-        assert (anec.is_bounded, anec.is_new_collection, anec.new_line_count) == (True, True, 1)
-        assert anec.added_speakers == [q.SpeakerLineCount(name="Kaeya", line_count=1)]
-        gd = by_coll["global_dialog"]
-        assert (gd.is_bounded, gd.is_new_collection, gd.new_line_count) == (False, False, 1)
-        assert gd.added_speakers == [q.SpeakerLineCount(name="Kaeya", line_count=1)]
-        rem = by_coll["reminder"]
-        assert (rem.is_bounded, rem.is_new_collection, rem.new_line_count) == (False, False, 1)
-        assert rem.added_speakers == [q.SpeakerLineCount(name="Bard", line_count=1)]
-
-        only_quests = searcher.dialogue.changelog(locale="EN", kind="quest", quest_family="AQ")
-        assert [e.collection.collection_id for e in only_quests.entries] == [
-            f"quest:{fx.MQ_AQ_START}",
-            f"quest:{fx.MQ_AQ_END}",
-        ]
-        assert (only_quests.kind, only_quests.quest_family, only_quests.change_kind) == (
-            "quest",
-            "AQ",
-            None,
-        )
-        assert len(searcher.dialogue.changelog(locale="EN", change_kind="added").entries) == 5
-        assert searcher.dialogue.changelog(locale="EN", change_kind="modified").entries == []
-
-        speakers = searcher.dialogue.changelog_added_speakers(locale="EN")
-        assert all(isinstance(spk, q.ChangelogSpeakerBreakdown) for spk in speakers)
-        expected_speakers = {"Amber": 2, "Kaeya": 2, "Twin": 1, "Bard": 1}
-        assert {x.name: x.new_line_count for x in speakers} == expected_speakers
-        order = [(-x.new_line_count, x.name) for x in speakers]
+    with _open(compiled_bundle_rel_beta) as s:
+        d = s.dialogue
+        cl = d.changelog(locale="EN")
+        assert (cl.from_version, cl.to_version, len(cl.entries)) == ("7.1", "7.2", 5)
+        assert all(isinstance(e, q.DialogueChangelogEntry) for e in cl.entries)
+        aq_s, aq_e = f"quest:{fx.MQ_AQ_START}", f"quest:{fx.MQ_AQ_END}"
+        anec_n = f"anecdote:{fx.ANECDOTE_NEW_ID}"
+        assert _cl_ids(cl) == [aq_s, aq_e, anec_n, "global_dialog", "reminder"]
+        by_c = {e.collection.collection_id: e for e in cl.entries}
+        a1, a2 = by_c[aq_s], by_c[aq_e]
+        _chk_cl(a1, True, False, 1, 0, [("Twin", 1)])
+        assert (a1.collection.chapter_id, a1.activity_id) == (fx.CHAPTER_ID, fx.ACTIVITY_ID)
+        assert a1.activity_title == "Windblume Festival"
+        _chk_cl(a2, True, True, 2, 0, [("Amber", 2)])
+        assert (a2.collection.source_id, a2.collection.chapter_id) == (fx.MQ_AQ_END, fx.CHAPTER_ID)
+        _chk_cl(by_c[anec_n], True, True, 1, 0, [("Kaeya", 1)])
+        _chk_cl(by_c["global_dialog"], False, False, 1, 0, [("Kaeya", 1)])
+        _chk_cl(by_c["reminder"], False, False, 1, 0, [("Bard", 1)])
+        oq = d.changelog(locale="EN", kind="quest", quest_family="AQ")
+        assert _cl_ids(oq) == [aq_s, aq_e]
+        assert (oq.kind, oq.quest_family, oq.change_kind) == ("quest", "AQ", None)
+        assert len(d.changelog(locale="EN", change_kind="added").entries) == 5
+        assert d.changelog(locale="EN", change_kind="modified").entries == []
+        cas = partial(d.changelog_added_speakers, locale="EN")
+        spks = cas()
+        assert all(isinstance(x, q.ChangelogSpeakerBreakdown) for x in spks)
+        exp_sp = {"Amber": 2, "Kaeya": 2, "Twin": 1, "Bard": 1}
+        assert {x.name: x.new_line_count for x in spks} == exp_sp
+        order = [(-x.new_line_count, x.name) for x in spks]
         assert order == sorted(order)
-        quest_speakers = searcher.dialogue.changelog_added_speakers(
-            locale="EN", kind="quest", quest_family="AQ"
-        )
-        assert {x.name: x.new_line_count for x in quest_speakers} == {"Amber": 2, "Twin": 1}
-        pool_speakers = searcher.dialogue.changelog_added_speakers(
-            locale="EN", kind="global_dialog"
-        )
-        assert {x.name: x.new_line_count for x in pool_speakers} == {"Kaeya": 1}
+        qs = cas(kind="quest", quest_family="AQ")
+        assert {x.name: x.new_line_count for x in qs} == {"Amber": 2, "Twin": 1}
+        assert {x.name: x.new_line_count for x in cas(kind="global_dialog")} == {"Kaeya": 1}
 
 
 def test_dialogue_changelog_modifications_ordering_and_locale_filtering(tmp_path: Path) -> None:
-    v71, v72 = encode_version("7.1"), encode_version("7.2")
-    ver_keys = (
-        "code",
-        "label",
-        "channel",
-        "seq_idx",
-        "has_textmap",
-        "has_readable",
-        "has_subtitle",
+    v71, v72 = fx.V71, fx.V72
+    q10, q15, q20, q30 = (f"quest:{i}" for i in (10, 15, 20, 30))
+    fr, rm = "talk_type:FREE", "reminder"
+    t1: tuple[tuple[int, Locale, str, str, int], ...] = (
+        (1, "CHS", "旧台词新版", "k_mod_chs", v72),
+        (2, "CHS", "旧台词旧版", "k_mod_chs", v71),
+        (3, "EN", "Stable EN", "k_mod_chs", v71),
+        (4, "CHS", "新增台词", "k_add", v72),
+        (5, "EN", "Added EN", "k_add", v72),
+        (6, "CHS", "池子修改新版", "k_pool_mod", v72),
+        (7, "CHS", "池子修改旧版", "k_pool_mod", v71),
+        (8, "EN", "Pool mod new", "k_pool_mod", v72),
+        (9, "EN", "Pool mod old", "k_pool_mod", v71),
     )
-    versions = [
-        msgspec.convert(
-            _row_dict(ver_keys, v71, "7.1", "REL", 0, True, False, False), bm.VersionRow
-        ),
-        msgspec.convert(
-            _row_dict(ver_keys, v72, "7.2", "REL", 1, True, False, False), bm.VersionRow
-        ),
-    ]
-    base_rel = {
-        "text_source": "TextMap",
-        "in_latest_rel": True,
-        "in_latest_beta": False,
-        "has_rel": True,
-    }
-    base_old = {
-        "text_source": "TextMap",
-        "in_latest_rel": False,
-        "in_latest_beta": False,
-        "has_rel": True,
-    }
-    distinct_texts = [
-        msgspec.convert(
-            base_rel
-            | {"doc_id": 1, "locale": "CHS", "text": "旧台词新版", "value_first_seen_code": v72},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_old
-            | {"doc_id": 2, "locale": "CHS", "text": "旧台词旧版", "value_first_seen_code": v71},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {"doc_id": 3, "locale": "EN", "text": "Stable EN", "value_first_seen_code": v71},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {"doc_id": 4, "locale": "CHS", "text": "新增台词", "value_first_seen_code": v72},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {"doc_id": 5, "locale": "EN", "text": "Added EN", "value_first_seen_code": v72},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {"doc_id": 6, "locale": "CHS", "text": "池子修改新版", "value_first_seen_code": v72},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_old
-            | {"doc_id": 7, "locale": "CHS", "text": "池子修改旧版", "value_first_seen_code": v71},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {"doc_id": 8, "locale": "EN", "text": "Pool mod new", "value_first_seen_code": v72},
-            bm.DistinctTextRow,
-        ),
-        msgspec.convert(
-            base_old
-            | {"doc_id": 9, "locale": "EN", "text": "Pool mod old", "value_first_seen_code": v71},
-            bm.DistinctTextRow,
-        ),
-    ]
-    text_records = [
-        msgspec.convert(
-            base_rel
-            | {
-                "doc_id": 1,
-                "locale": "CHS",
-                "text_key": "k_mod_chs",
-                "pair_first_seen_code": v72,
-                "spans_rel": "7.2",
-                "spans_all": "7.2",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_old
-            | {
-                "doc_id": 2,
-                "locale": "CHS",
-                "text_key": "k_mod_chs",
-                "pair_first_seen_code": v71,
-                "spans_rel": "7.1",
-                "spans_all": "7.1",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {
-                "doc_id": 3,
-                "locale": "EN",
-                "text_key": "k_mod_chs",
-                "pair_first_seen_code": v71,
-                "spans_rel": "7.1-7.2",
-                "spans_all": "7.1-7.2",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {
-                "doc_id": 4,
-                "locale": "CHS",
-                "text_key": "k_add",
-                "pair_first_seen_code": v72,
-                "spans_rel": "7.2",
-                "spans_all": "7.2",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {
-                "doc_id": 5,
-                "locale": "EN",
-                "text_key": "k_add",
-                "pair_first_seen_code": v72,
-                "spans_rel": "7.2",
-                "spans_all": "7.2",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {
-                "doc_id": 6,
-                "locale": "CHS",
-                "text_key": "k_pool_mod",
-                "pair_first_seen_code": v72,
-                "spans_rel": "7.2",
-                "spans_all": "7.2",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_old
-            | {
-                "doc_id": 7,
-                "locale": "CHS",
-                "text_key": "k_pool_mod",
-                "pair_first_seen_code": v71,
-                "spans_rel": "7.1",
-                "spans_all": "7.1",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_rel
-            | {
-                "doc_id": 8,
-                "locale": "EN",
-                "text_key": "k_pool_mod",
-                "pair_first_seen_code": v72,
-                "spans_rel": "7.2",
-                "spans_all": "7.2",
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            base_old
-            | {
-                "doc_id": 9,
-                "locale": "EN",
-                "text_key": "k_pool_mod",
-                "pair_first_seen_code": v71,
-                "spans_rel": "7.1",
-                "spans_all": "7.1",
-            },
-            bm.TextRecordRow,
-        ),
-    ]
-    changelog_entries = [
-        bm.ChangelogEntryRow(
-            channel="REL",
-            locale="CHS",
-            text_source="TextMap",
-            text_key="k_mod_chs",
-            change_kind="modified",
-            old_doc_id=2,
-            new_doc_id=1,
-        ),
-        bm.ChangelogEntryRow(
-            channel="REL",
-            locale="CHS",
-            text_source="TextMap",
-            text_key="k_pool_mod",
-            change_kind="modified",
-            old_doc_id=7,
-            new_doc_id=6,
-        ),
-        bm.ChangelogEntryRow(
-            channel="REL",
-            locale="EN",
-            text_source="TextMap",
-            text_key="k_pool_mod",
-            change_kind="modified",
-            old_doc_id=9,
-            new_doc_id=8,
-        ),
-    ]
-    text_result = fx.make_text_pipeline_result(
-        versions=versions,
-        distinct_texts=distinct_texts,
-        text_records=text_records,
-        changelog_entries=changelog_entries,
-        latest_rel_code=v72,
-        previous_rel_code=v71,
-    )
-    speakers = [
-        dm.SpeakerRecord(speaker_id=1, name_chs="散兵", name_en="Wanderer", line_count=1),
-        dm.SpeakerRecord(speaker_id=2, name_chs="派蒙", name_en="Paimon", line_count=5),
-        dm.SpeakerRecord(
-            speaker_id=3, name_chs="神秘向导", name_en="Mystery Guide", override_line_count=1
-        ),
-        dm.SpeakerRecord(speaker_id=4, name_chs="流浪者", name_en="Wanderer", line_count=2),
-    ]
-    collections = [
-        dm.DialogueCollectionRecord(
-            collection_id="quest:10",
-            kind="quest",
-            quest_family="AQ",
-            sort_order=10,
-            source_id=10,
-            title_chs="新增主线",
-            title_en="New AQ",
-            desc_chs="主线简介",
-            desc_en="AQ desc",
-            line_count=1,
-            conversation_count=1,
-        ),
-        dm.DialogueCollectionRecord(
-            collection_id="quest:15",
-            kind="quest",
-            quest_family="AQ",
-            sort_order=15,
-            source_id=15,
-            title_chs="追加主线",
-            title_en="Appended AQ",
-            line_count=1,
-            conversation_count=1,
-        ),
-        dm.DialogueCollectionRecord(
-            collection_id="quest:20",
-            kind="quest",
-            quest_family="WQ",
-            sort_order=20,
-            source_id=20,
-            title_chs="追加世界任务",
-            title_en="Appended WQ",
-            line_count=2,
-            conversation_count=1,
-        ),
-        dm.DialogueCollectionRecord(
-            collection_id="quest:30",
-            kind="quest",
-            quest_family="WQ",
-            sort_order=30,
-            source_id=30,
-            title_chs="仅修改文本任务",
-            title_en="Modified Only WQ",
-            line_count=1,
-            conversation_count=1,
-        ),
-        dm.DialogueCollectionRecord(
-            collection_id="talk_type:FREE",
-            kind="talk_type",
-            sort_order=1,
-            title_chs="FREE",
-            title_en="FREE",
-            line_count=4,
-            conversation_count=1,
-        ),
-        dm.DialogueCollectionRecord(
-            collection_id="reminder",
-            kind="reminder",
-            sort_order=0,
-            title_chs="Reminder",
-            title_en="Reminder",
-            line_count=1,
-            conversation_count=1,
-        ),
-    ]
-    quests = [
-        dm.QuestRecord(quest_id=10, collection_id="quest:10", quest_tag="TAG_NEW"),
-        dm.QuestRecord(quest_id=15, collection_id="quest:15"),
-        dm.QuestRecord(quest_id=20, collection_id="quest:20"),
-        dm.QuestRecord(quest_id=30, collection_id="quest:30"),
-    ]
-    conversations = [
-        dm.ConversationRecord(
-            conversation_id=1,
-            conv_key="quest:10/talk:1:1:0",
-            collection_id="quest:10",
-            source_kind="talk",
-            seq_idx=0,
-            line_count=1,
-        ),
-        dm.ConversationRecord(
-            conversation_id=6,
-            conv_key="quest:15/talk:6:6:0",
-            collection_id="quest:15",
-            source_kind="talk",
-            seq_idx=0,
-            line_count=1,
-        ),
-        dm.ConversationRecord(
-            conversation_id=2,
-            conv_key="quest:20/talk:2:2:0",
-            collection_id="quest:20",
-            source_kind="talk",
-            seq_idx=0,
-            line_count=2,
-        ),
-        dm.ConversationRecord(
-            conversation_id=3,
-            conv_key="quest:30/talk:3:3:0",
-            collection_id="quest:30",
-            source_kind="talk",
-            seq_idx=0,
-            line_count=1,
-        ),
-        dm.ConversationRecord(
-            conversation_id=4,
-            conv_key="talk_type:FREE/talk:4:4:0",
-            collection_id="talk_type:FREE",
-            source_kind="talk",
-            seq_idx=0,
-            line_count=4,
-        ),
-        dm.ConversationRecord(
-            conversation_id=5,
-            conv_key="reminder/5",
-            collection_id="reminder",
-            source_kind="reminder",
-            seq_idx=0,
-            line_count=1,
-        ),
-    ]
-    dialogue_lines = [
-        dm.DialogueLineRecord(
-            line_id=1,
-            conversation_id=1,
-            collection_id="quest:10",
-            seq_idx=0,
-            dialog_node_id=101,
-            text_key="k_add",
-            doc_id_chs=4,
-            doc_id_en=5,
-            speaker_id=2,
-            override_speaker_id=3,
-        ),
-        dm.DialogueLineRecord(
-            line_id=8,
-            conversation_id=6,
-            collection_id="quest:15",
-            seq_idx=0,
-            dialog_node_id=151,
-            text_key="k_add",
-            doc_id_chs=4,
-            doc_id_en=5,
-            speaker_id=2,
-        ),
-        dm.DialogueLineRecord(
-            line_id=2,
-            conversation_id=2,
-            collection_id="quest:20",
-            seq_idx=0,
-            dialog_node_id=201,
-            text_key="k_add",
-            doc_id_chs=4,
-            doc_id_en=5,
-            speaker_id=2,
-        ),
-        dm.DialogueLineRecord(
-            line_id=10,
-            conversation_id=2,
-            collection_id="quest:20",
-            seq_idx=1,
-            dialog_node_id=202,
-            text_key="k_mod_chs",
-            doc_id_chs=1,
-            doc_id_en=3,
-            speaker_id=None,
-        ),
-        dm.DialogueLineRecord(
-            line_id=3,
-            conversation_id=3,
-            collection_id="quest:30",
-            seq_idx=0,
-            dialog_node_id=301,
-            text_key="k_mod_chs",
-            doc_id_chs=1,
-            doc_id_en=3,
-            speaker_id=1,
-        ),
-        dm.DialogueLineRecord(
-            line_id=4,
-            conversation_id=4,
-            collection_id="talk_type:FREE",
-            seq_idx=0,
-            dialog_node_id=401,
-            text_key="k_add",
-            doc_id_chs=4,
-            doc_id_en=5,
-            speaker_id=2,
-        ),
-        dm.DialogueLineRecord(
-            line_id=5,
-            conversation_id=4,
-            collection_id="talk_type:FREE",
-            seq_idx=1,
-            dialog_node_id=402,
-            text_key="k_pool_mod",
-            doc_id_chs=6,
-            doc_id_en=8,
-            speaker_id=1,
-        ),
-        dm.DialogueLineRecord(
-            line_id=7,
-            conversation_id=4,
-            collection_id="talk_type:FREE",
-            seq_idx=2,
-            dialog_node_id=403,
-            text_key="k_pool_mod",
-            doc_id_chs=6,
-            doc_id_en=8,
-            speaker_id=4,
-        ),
-        dm.DialogueLineRecord(
-            line_id=9,
-            conversation_id=4,
-            collection_id="talk_type:FREE",
-            seq_idx=3,
-            dialog_node_id=404,
-            text_key="k_pool_mod",
-            doc_id_chs=6,
-            doc_id_en=8,
-            speaker_id=4,
-        ),
-        dm.DialogueLineRecord(
-            line_id=6,
-            conversation_id=5,
-            collection_id="reminder",
-            seq_idx=0,
-            dialog_node_id=501,
-            text_key="k_add",
-            doc_id_chs=4,
-            doc_id_en=5,
-            speaker_id=2,
-        ),
-    ]
-    dlg = dm.DialogueBuildResult(
-        version="7.2",
-        previous_version="7.1",
-        speakers=speakers,
-        activities=[],
-        activity_links=[],
-        chapters=[],
-        collections=collections,
-        quests=quests,
-        subquests=[],
-        quest_subtitles=[],
-        conversations=conversations,
-        dialogue_lines=dialogue_lines,
-        collection_speaker_counts=[],
-        changelog_lines=[
-            dm.DialogueChangelogLineRecord(
-                line_id=1, change_kind_chs="added", change_kind_en="added"
-            ),
-            dm.DialogueChangelogLineRecord(
-                line_id=8, change_kind_chs="added", change_kind_en="added"
-            ),
-            dm.DialogueChangelogLineRecord(
-                line_id=2, change_kind_chs="added", change_kind_en="added"
-            ),
-            dm.DialogueChangelogLineRecord(
-                line_id=10, change_kind_chs="modified", old_doc_id_chs=2
-            ),
-            dm.DialogueChangelogLineRecord(line_id=3, change_kind_chs="modified", old_doc_id_chs=2),
-            dm.DialogueChangelogLineRecord(
-                line_id=4, change_kind_chs="added", change_kind_en="added"
-            ),
-            dm.DialogueChangelogLineRecord(
-                line_id=5,
-                change_kind_chs="modified",
-                change_kind_en="modified",
-                old_doc_id_chs=7,
-                old_doc_id_en=9,
-            ),
-            dm.DialogueChangelogLineRecord(
-                line_id=7, change_kind_chs="added", change_kind_en="added"
-            ),
-            dm.DialogueChangelogLineRecord(
-                line_id=9,
-                change_kind_chs="modified",
-                change_kind_en="modified",
-                old_doc_id_chs=7,
-                old_doc_id_en=9,
-            ),
-            dm.DialogueChangelogLineRecord(
-                line_id=6, change_kind_chs="added", change_kind_en="added"
-            ),
-        ],
-        changelog_collections=[
-            dm.DialogueChangelogCollectionRecord(
-                collection_id="quest:10",
-                is_new_collection=True,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-            ),
-            dm.DialogueChangelogCollectionRecord(
-                collection_id="quest:15",
-                is_new_collection=False,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-            ),
-            dm.DialogueChangelogCollectionRecord(
-                collection_id="quest:20",
-                is_new_collection=False,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-                modified_line_count_chs=1,
-            ),
-            dm.DialogueChangelogCollectionRecord(
-                collection_id="quest:30",
-                is_new_collection=False,
-                modified_line_count_chs=1,
-            ),
-            dm.DialogueChangelogCollectionRecord(
-                collection_id="reminder",
-                is_new_collection=False,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-            ),
-            dm.DialogueChangelogCollectionRecord(
-                collection_id="talk_type:FREE",
-                is_new_collection=False,
-                new_line_count_chs=2,
-                new_line_count_en=2,
-                modified_line_count_chs=2,
-                modified_line_count_en=2,
-            ),
-        ],
-        changelog_speakers=[
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="quest:10",
-                speaker_id=2,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-                override_variants=(bm.SpeakerVariantCount(speaker_id=3, line_count=1),),
-            ),
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="quest:15",
-                speaker_id=2,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-            ),
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="quest:20",
-                speaker_id=2,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-            ),
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="quest:30",
-                speaker_id=1,
-                modified_line_count_chs=1,
-            ),
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="reminder",
-                speaker_id=2,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-            ),
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="talk_type:FREE",
-                speaker_id=1,
-                modified_line_count_chs=1,
-                modified_line_count_en=1,
-            ),
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="talk_type:FREE",
-                speaker_id=2,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-            ),
-            dm.DialogueChangelogSpeakerRecord(
-                collection_id="talk_type:FREE",
-                speaker_id=4,
-                new_line_count_chs=1,
-                new_line_count_en=1,
-                modified_line_count_chs=1,
-                modified_line_count_en=1,
-            ),
-        ],
-    )
-    out = tmp_path / "mod_order_bundle"
-    build_bundle_from_pipeline_result(
-        text_result, out, dialogue=dlg, heap_size=15_000_000, num_threads=1
-    )
-    with q.BundleSearcher(out, manifest_sha256=None) as searcher:
-        chs = searcher.dialogue.changelog(locale="CHS")
-        assert [e.collection.collection_id for e in chs.entries] == [
-            "quest:20",
-            "quest:30",
-            "quest:15",
-            "quest:10",
-            "talk_type:FREE",
-            "reminder",
-        ]
-        q20, q30, q15, q10, free, rem = chs.entries
-        assert (
-            q20.is_bounded,
-            q20.is_new_collection,
-            q20.new_line_count,
-            q20.modified_line_count,
-        ) == (True, False, 1, 1)
-        assert q20.added_speakers == [q.SpeakerLineCount(name="派蒙", line_count=1)]
-        assert q20.modified_speakers == []
-        assert (
-            q30.is_bounded,
-            q30.is_new_collection,
-            q30.new_line_count,
-            q30.modified_line_count,
-        ) == (True, False, 0, 1)
-        assert q30.added_speakers == []
-        assert q30.modified_speakers == [q.SpeakerLineCount(name="散兵", line_count=1)]
-        assert (
-            q15.is_bounded,
-            q15.is_new_collection,
-            q15.new_line_count,
-            q15.modified_line_count,
-        ) == (
-            True,
-            False,
-            1,
-            0,
-        )
-        assert (q10.collection.desc, q10.collection.quest_tag, q10.is_new_collection) == (
-            "主线简介",
-            "TAG_NEW",
-            True,
-        )
-        assert q10.added_speakers == [q.SpeakerLineCount(name="派蒙", line_count=1)]
-        assert not hasattr(q10.added_speakers[0], "override_variants")
-        assert (
-            free.is_bounded,
-            free.is_new_collection,
-            free.new_line_count,
-            free.modified_line_count,
-        ) == (False, False, 2, 2)
-        assert free.added_speakers == [
-            q.SpeakerLineCount(name="派蒙", line_count=1),
-            q.SpeakerLineCount(name="流浪者", line_count=1),
-        ]
-        assert free.modified_speakers == [
-            q.SpeakerLineCount(name="散兵", line_count=1),
-            q.SpeakerLineCount(name="流浪者", line_count=1),
-        ]
-        assert (rem.is_bounded, rem.new_line_count, rem.modified_line_count) == (False, 1, 0)
-
-        en = searcher.dialogue.changelog(locale="EN")
-        assert [e.collection.collection_id for e in en.entries] == [
-            "quest:15",
-            "quest:20",
-            "quest:10",
-            "talk_type:FREE",
-            "reminder",
-        ]
-        chs_mod = searcher.dialogue.changelog(locale="CHS", change_kind="modified")
-        assert [e.collection.collection_id for e in chs_mod.entries] == [
-            "quest:20",
-            "quest:30",
-            "talk_type:FREE",
-        ]
-        chs_add = searcher.dialogue.changelog(locale="CHS", change_kind="added")
-        en_add = searcher.dialogue.changelog(locale="EN", change_kind="added")
-        assert [e.collection.collection_id for e in chs_add.entries] == [
-            "quest:15",
-            "quest:20",
-            "quest:10",
-            "talk_type:FREE",
-            "reminder",
-        ]
-        assert [e.collection.collection_id for e in en_add.entries] == [
-            e.collection.collection_id for e in chs_add.entries
-        ]
-        en_mod = searcher.dialogue.changelog(locale="EN", change_kind="modified")
-        assert [e.collection.collection_id for e in en_mod.entries] == ["talk_type:FREE"]
-        assert en_mod.entries[0].modified_speakers == [
-            q.SpeakerLineCount(name="Wanderer", line_count=2)
-        ]
-
-        added_leaderboard = searcher.dialogue.changelog_added_speakers(locale="EN")
-        assert added_leaderboard == [
-            q.ChangelogSpeakerBreakdown(
-                name="Paimon",
-                new_line_count=5,
-                override_variants=[q.ResolvedSpeakerVariant(name="Mystery Guide", line_count=1)],
-            ),
-            q.ChangelogSpeakerBreakdown(name="Wanderer", new_line_count=1),
-        ]
-        aq_leaderboard = searcher.dialogue.changelog_added_speakers(
-            locale="EN", kind="quest", quest_family="AQ"
-        )
-        assert aq_leaderboard[0].new_line_count == 2
-        assert aq_leaderboard[0].override_variants == [
-            q.ResolvedSpeakerVariant(name="Mystery Guide", line_count=1)
-        ]
+    dts = [fx.dt(i, tx, lc, ver=v, rel=(v == v72 or i == 3), hr=True) for i, lc, tx, _, v in t1]
+    sp = {i: "7.1-7.2" if i == 3 else ("7.2" if v == v72 else "7.1") for i, _, _, _, v in t1}
+    tf = partial(fx.tr, hr=True)
+    trs = [tf(i, k, lc, ver=v, rel=(v == v72 or i == 3), spans=sp[i]) for i, lc, _, k, v in t1]
+    cls = [fx.cl("k_mod_chs", 1, 2), fx.cl("k_pool_mod", 6, 7), fx.cl("k_pool_mod", 8, 9, loc="EN")]
+    s1 = ((1, "散兵", "Wanderer", 1, 0), (2, "派蒙", "Paimon", 5, 0))
+    s2 = ((3, "神秘向导", "Mystery Guide", 0, 1), (4, "流浪者", "Wanderer", 2, 0))
+    spks = [dlg.spk(i, c, e, lines=ln, ov=o) for i, c, e, ln, o in (*s1, *s2)]
+    c1 = _qc(10, "新增主线", "New AQ", "AQ", desc=("主线简介", "AQ desc"))
+    c2, c3 = _qc(15, "追加主线", "Appended AQ", "AQ"), _qc(20, "追加世界任务", "Appended WQ", n=2)
+    c4 = _qc(30, "仅修改文本任务", "Modified Only WQ")
+    c5 = dlg.coll(fr, "talk_type", "FREE", "FREE", sort_order=1, lines=4)
+    colls = [c1, c2, c3, c4, c5, dlg.coll(rm, rm, "Reminder", "Reminder", sort_order=0)]
+    qs = [dm.QuestRecord(10, q10, quest_tag="TAG_NEW")]
+    qs += [dm.QuestRecord(i, f"quest:{i}") for i in (15, 20, 30)]
+    cv_sp = ((1, q10, 1), (6, q15, 1), (2, q20, 2), (3, q30, 1), (4, fr, 4))
+    convs = [dlg.conv(i, f"{c}/talk:{i}:{i}:0", c, lines=ln) for i, c, ln in cv_sp]
+    convs.append(dlg.conv(5, "reminder/5", rm, source_kind=rm))
+    ka, km = ("k_add", 4, 5, 2), ("k_pool_mod", 6, 8)
+    d1 = ((1, 1, q10, 0, 101, *ka), (8, 6, q15, 0, 151, *ka), (2, 2, q20, 0, 201, *ka))
+    d2 = ((10, 2, q20, 1, 202, "k_mod_chs", 1, 3, None), (3, 3, q30, 0, 301, "k_mod_chs", 1, 3, 1))
+    d3 = ((4, 4, fr, 0, 401, *ka), (5, 4, fr, 1, 402, *km, 1), (7, 4, fr, 2, 403, *km, 4))
+    d4 = ((9, 4, fr, 3, 404, *km, 4), (6, 5, rm, 0, 501, *ka))
+    dls = [dlg.dline(*r, ov_id=3 if r[0] == 1 else None) for r in (*d1, *d2, *d3, *d4)]
+    cl_l = [*(dlg.cl_line(i, "added") for i in (1, 8, 2, 4, 7, 6))]
+    cl_l += [dlg.cl_line(i, ("modified", None), old_chs=2) for i in (10, 3)]
+    cl_l += [dlg.cl_line(i, "modified", old_chs=7, old_en=9) for i in (5, 9)]
+    cc1 = ((q10, True, 1, 1, 0, 0), (q15, False, 1, 1, 0, 0), (q20, False, 1, 1, 1, 0))
+    cc2 = ((q30, False, 0, 0, 1, 0), (rm, False, 1, 1, 0, 0), (fr, False, 2, 2, 2, 2))
+    ccs = (*cc1, *cc2)
+    cl_c = [dlg.cl_coll(c, n, new_chs=a, new_en=b, mod_chs=x, mod_en=y) for c, n, a, b, x, y in ccs]
+    ov_v = (bm.SpeakerVariantCount(speaker_id=3, line_count=1),)
+    cl_s = [dlg.cl_spk(q10, 2, new_chs=1, new_en=1, override_variants=ov_v)]
+    cl_s += [dlg.cl_spk(c, 2, new_chs=1, new_en=1) for c in (q15, q20, rm, fr)]
+    cl_s += [dlg.cl_spk(q30, 1, mod_chs=1), dlg.cl_spk(fr, 1, mod_chs=1, mod_en=1)]
+    cl_s.append(dlg.cl_spk(fr, 4, new_chs=1, new_en=1, mod_chs=1, mod_en=1))
+    b1: _Obj = {"prev": "7.1", "spks": spks, "colls": colls, "qs": qs, "convs": convs}
+    dr = _dr(**b1, lines=dls, cll=cl_l, clc=cl_c, cls=cl_s)
+    out = fx.quick_bundle(tmp_path / "mod_order", ("7.1", "7.2"), dts, trs, cl=cls, dlg=dr)
+    with _open(out) as s:
+        d = s.dialogue
+        chs = d.changelog(locale="CHS")
+        assert _cl_ids(chs) == [q20, q30, q15, q10, fr, rm]
+        e20, e30, e15, e10, efr, erm = chs.entries
+        _chk_cl(e20, True, False, 1, 1, [("派蒙", 1)])
+        _chk_cl(e30, True, False, 0, 1, [], [("散兵", 1)])
+        _chk_cl(e15, True, False, 1, 0, [("派蒙", 1)])
+        _chk_cl(e10, True, True, 1, 0, [("派蒙", 1)])
+        assert (e10.collection.desc, e10.collection.quest_tag) == ("主线简介", "TAG_NEW")
+        assert not hasattr(e10.added_speakers[0], "override_variants")
+        _chk_cl(efr, False, False, 2, 2, [("派蒙", 1), ("流浪者", 1)], [("散兵", 1), ("流浪者", 1)])
+        _chk_cl(erm, False, False, 1, 0, [("派蒙", 1)])
+        exp_en = [q15, q20, q10, fr, rm]
+        assert _cl_ids(d.changelog(locale="CHS", change_kind="modified")) == [q20, q30, fr]
+        assert _cl_ids(d.changelog(locale="EN")) == exp_en
+        assert _cl_ids(d.changelog(locale="CHS", change_kind="added")) == exp_en
+        assert _cl_ids(d.changelog(locale="EN", change_kind="added")) == exp_en
+        em = d.changelog(locale="EN", change_kind="modified")
+        w2 = [q.SpeakerLineCount(name="Wanderer", line_count=2)]
+        assert _cl_ids(em) == [fr] and em.entries[0].modified_speakers == w2
+        ov_q = [q.ResolvedSpeakerVariant(name="Mystery Guide", line_count=1)]
+        lb1 = q.ChangelogSpeakerBreakdown(name="Paimon", new_line_count=5, override_variants=ov_q)
+        lb2 = q.ChangelogSpeakerBreakdown(name="Wanderer", new_line_count=1)
+        assert d.changelog_added_speakers(locale="EN") == [lb1, lb2]
+        aq_lb = d.changelog_added_speakers(locale="EN", kind="quest", quest_family="AQ")
+        assert aq_lb[0].new_line_count == 2 and aq_lb[0].override_variants == ov_q
 
 
 @pytest.fixture(scope="module")
 def _batched_dialogue_bundle(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, int]:
-    count, anec_kind, id_range = 30, "anecdote", range(1, 31)
-    coll_keys = ("collection_id", "kind", "sort_order", "source_id", "title_chs", "title_en")
-    anec_keys = (*coll_keys, "line_count", "conversation_count")
-    anecdotes = [
-        _row_dict(anec_keys, f"{anec_kind}:{i}", anec_kind, i, i, f"轶闻{i}", f"Anecdote {i}", 2, 1)
-        for i in id_range
-    ]
-    quest_aq = _row_dict(
-        coll_keys, "quest:2001", "quest", 2001, 2001, "主线任务", "Archon Quest", quest_family="AQ"
-    )
-    quest_wq = _row_dict(
-        coll_keys, "quest:10002", "quest", 10002, 10002, "任务B", "Quest B", quest_family="WQ"
-    )
-    chapters = [
-        {
-            "chapter_id": 200,
-            "quest_family": "AQ",
-            "title_chs": "第二章",
-            "title_en": "Chapter 200",
-            "quest_count": 1,
-        },
-        {
-            "chapter_id": 1000,
-            "quest_family": "AQ",
-            "title_chs": "第十章",
-            "title_en": "Chapter 1000",
-            "quest_count": 1,
-        },
-    ]
-    raw_links = (
-        ("quest", "10002"),
-        ("quest", "2001"),
-        ("chapter", "200"),
-        ("chapter", "1000"),
-    )
-    speakers = [
-        {"speaker_id": 1, "name_chs": "派蒙", "name_en": "Paimon", "line_count": count},
-        {"speaker_id": 2, "name_chs": "旅行者", "name_en": "Traveler", "line_count": count},
-    ]
-    quest_keys = ("quest_id", "collection_id", "quest_family", "title_chs", "title_en")
-    q2001 = _row_dict(quest_keys, 2001, "quest:2001", "AQ", "主线任务", "Archon Quest")
-    q10002 = _row_dict(quest_keys, 10002, "quest:10002", "WQ", "任务B", "Quest B", activity_id=5001)
-    spk_count_keys = ("collection_id", "speaker_id", "line_count")
-    cl_coll_keys = ("collection_id", "is_new_collection", "new_line_count_chs", "new_line_count_en")
-    cl_spk_keys = ("collection_id", "speaker_id", "new_line_count_chs", "new_line_count_en")
-    coll_spk_counts = [
-        _row_dict(spk_count_keys, f"{anec_kind}:{i}", sid, 1) for i in id_range for sid in (1, 2)
-    ]
-    changelog_collections = [
-        _row_dict(cl_coll_keys, f"{anec_kind}:{i}", True, 2, 2) for i in id_range
-    ]
-    changelog_speakers = [
-        _row_dict(cl_spk_keys, f"{anec_kind}:{i}", sid, 1, 1) for i in id_range for sid in (1, 2)
-    ]
-    activity_links = [
-        {"activity_id": 5001, "target_kind": kind, "target_id": tid} for kind, tid in raw_links
-    ]
-    activities = [{"activity_id": 5001, "name_chs": "活动一", "name_en": "Event One"}]
-    out = fx.shared_fixture_dir(
-        tmp_path_factory,
-        "batched_dialogue_bundle",
-        lambda d: _build_mini_dlg(
-            d,
-            previous_version="7.1",
-            speakers=speakers,
-            chapters=chapters,
-            activities=activities,
-            activity_links=activity_links,
-            collections=[quest_aq, quest_wq, *anecdotes],
-            quests=[q2001, q10002],
-            collection_speaker_counts=coll_spk_counts,
-            changelog_collections=changelog_collections,
-            changelog_speakers=changelog_speakers,
-        ),
-    )
-    return out, count
+    cnt, rng = 30, range(1, 31)
+
+    anecs = list[dlg.Coll]()
+    for i in rng:
+        kw: _Obj = {"sort_order": i, "source_id": i, "lines": 2}
+        anecs.append(dlg.coll(f"anecdote:{i}", "anecdote", f"轶闻{i}", f"Anecdote {i}", **kw))
+    q1 = _qc(2001, "主线任务", "Archon Quest", "AQ", 0, convs=0)
+    q2 = _qc(10002, "任务B", "Quest B", "WQ", 0, convs=0)
+    c200 = dlg.chap(200, "AQ", "第二章", "Chapter 200", quests=1, convs=0, lines=0)
+    c1000 = dlg.chap(1000, "AQ", "第十章", "Chapter 1000", quests=1, convs=0, lines=0)
+    l_sp = (("quest", "10002"), ("quest", "2001"), ("chapter", "200"), ("chapter", "1000"))
+    spks = [dlg.spk(1, "派蒙", "Paimon", lines=cnt), dlg.spk(2, "旅行者", "Traveler", lines=cnt)]
+    cscs = [dlg.csc(f"anecdote:{i}", sid, 1) for i in rng for sid in (1, 2)]
+    cl_c = [dlg.cl_coll(f"anecdote:{i}", True, new_chs=2, new_en=2) for i in rng]
+    cl_s = [dlg.cl_spk(f"anecdote:{i}", sid, new_chs=1, new_en=1) for i in rng for sid in (1, 2)]
+    al = [dm.ActivityLinkRecord(5001, k, t) for k, t in l_sp]
+    k1: _Obj = {"prev": "7.1", "spks": spks, "chs": [c200, c1000], "alinks": al}
+    k1["acts"] = [dm.ActivityRecord(5001, "活动一", "Event One")]
+    k2: _Obj = {"colls": [q1, q2, *anecs], "csc": cscs, "clc": cl_c, "cls": cl_s}
+    k2["qs"] = [dm.QuestRecord(2001, "quest:2001"), dm.QuestRecord(10002, "quest:10002")]
+    return fx.shared_fixture_dir(tmp_path_factory, "batched_dlg", partial(_mini, **(k1 | k2))), cnt
 
 
 def test_dialogue_changelog_hydrates_speakers_across_many_collections(
     _batched_dialogue_bundle: tuple[Path, int],
 ) -> None:
-    bundle_dir, coll_count = _batched_dialogue_bundle
-    with q.BundleSearcher(bundle_dir, manifest_sha256=None) as searcher:
-        changelog = searcher.dialogue.changelog(locale="CHS")
-        assert len(changelog.entries) == coll_count
-        assert all(
-            isinstance(it, q.DialogueChangelogEntry) and len(it.added_speakers) == 2
-            for it in changelog.entries
-        )
+    bdir, cnt = _batched_dialogue_bundle
+    with _open(bdir) as s:
+        ents = s.dialogue.changelog(locale="CHS").entries
+        assert len(ents) == cnt and all(len(i.added_speakers) == 2 for i in ents)
+        assert all(isinstance(i, q.DialogueChangelogEntry) for i in ents)
 
 
 def test_dialogue_activity_links_sort_and_quest_family_filter(
     _batched_dialogue_bundle: tuple[Path, int],
 ) -> None:
-    with q.BundleSearcher(_batched_dialogue_bundle[0], manifest_sha256=None) as searcher:
-        act = searcher.dialogue.get_activity(5001, locale="EN")
-        assert [ch.chapter_id for ch in act.chapters] == [200, 1000]
-        assert [qitem.collection_id for qitem in act.quests] == ["quest:2001", "quest:10002"]
+    with _open(_batched_dialogue_bundle[0]) as s:
+        d = s.dialogue
+        act = d.get_activity(5001, locale="EN")
+        assert [c.chapter_id for c in act.chapters] == [200, 1000]
+        assert [r.collection_id for r in act.quests] == ["quest:2001", "quest:10002"]
         assert act.direct_talks is None
-        q2001 = searcher.dialogue.get_collection("quest:2001", locale="EN")
-        assert [(a.activity_id, a.title) for a in q2001.activities] == [(5001, "Event One")]
-        aq_only = searcher.dialogue.list_collections(locale="EN", quest_family="AQ")
-        assert [c.collection_id for c in aq_only] == ["quest:2001"]
+        q2 = d.get_collection("quest:2001", locale="EN")
+        assert [(a.activity_id, a.title) for a in q2.activities] == [(5001, "Event One")]
+        aqs = [c.collection_id for c in d.list_collections(locale="EN", quest_family="AQ")]
+        assert aqs == ["quest:2001"]
 
 
 @pytest.fixture(scope="module")
 def _repeated_owners_dialogue_bundle(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    npc1 = {"talk_role_type": "TALK_ROLE_NPC", "talk_role_id": "1"}
-    npc2 = {"talk_role_type": "TALK_ROLE_NPC", "talk_role_id": "2"}
-    t300 = [
-        _dialog_node(3001, 9004, (3002, 3003), **npc1),
-        _dialog_node(3002, 9005, (3004,), talk_role_type=TALK_ROLE_PLAYER),
-        _dialog_node(3004, 9006, (3005,), **npc1),
-        _dialog_node(3003, 9007, (3005, 3001), talk_role_type=TALK_ROLE_PLAYER),
-        _dialog_node(3005, 9008, (), **npc1),
-    ]
-    q10_dl = [
-        _dialog_node(5001, 9009, (5002,), **npc1),
-        _dialog_node(5002, None, (5003,)),
-        _dialog_node(5003, 9010, (), **npc1),
-        _dialog_node(5010, 9011, (), **npc2),
-    ]
-    quests = {
-        10: _raw_quest(10, "WQ", quest_tag="TAG_FALLBACK", title_hash=8102),
-        11: _raw_quest(11, "WQ", activity_id=51, title_hash=8106),
-        12: _raw_quest(12, "WQ", activity_id=52, title_hash=8107),
-        20: _raw_quest(20, "AQ", chapter_id=200, title_hash=8103),
-        30: _raw_quest(30, "WQ", title_hash=8108),
-    }
-    talks = [
-        _raw_talk(
-            100,
-            "Quest/100.json",
-            [_dialog_node(1001, 9001, (1002,), **npc1), _dialog_node(1002, 9002, (), **npc1)],
-        ),
-        _raw_talk(
-            200, "Activity/200.json", [_dialog_node(2001, 9003, (), **npc2)], talk_type="ACTIVITY"
-        ),
-        _raw_talk(250, "Npc/250.json", [_dialog_node(2501, 9012, (), **npc2)], talk_type="FREE"),
-        _raw_talk(300, "Quest/300.json", t300),
-        _raw_talk(
-            400, "FreeGroup/400.json", [_dialog_node(4001, 9004, (), **npc2)], talk_type="FREE"
-        ),
-    ]
-    q10_bin = {"id": 10, "talks": [{"talk_id": 100, "init_dialog": 1001}], "dialog_list": q10_dl}
-    quest_bins: dict[int, object] = {
-        10: q10_bin,
-        11: _quest_finish_cond(11, 1101, 250),
-        12: _quest_finish_cond(12, 1201, 250),
-        20: _quest_talks(20, 300, 3001),
-        30: _quest_finish_cond(30, 3001, 100),
-    }
-    activities = {
-        a: {"activity_id": a, "name_hash": h} for a, h in ((50, 8101), (51, 8104), (52, 8105))
-    }
-    npcs = {1: {"id": 1, "name_hash": 8001}, 2: {"id": 2, "name_hash": 8002}}
-    chapters = {200: {"id": 200, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8100}}
-    ag_links = [_talk_link(100, 50, init_dialog=1001), _talk_link(200, 50, init_dialog=2001)]
-    raw = _raw_snapshot(
-        npcs=npcs,
-        chapters=chapters,
-        activities=activities,
-        quests=quests,
-        ordinary_talks=talks,
-        quest_binoutputs=quest_bins,
-        activity_group_links=ag_links,
+    n1 = {"talk_role_type": "TALK_ROLE_NPC", "talk_role_id": "1"}
+    n2 = {"talk_role_type": "TALK_ROLE_NPC", "talk_role_id": "2"}
+    pl = {"talk_role_type": TALK_ROLE_PLAYER}
+    t3_1 = ((3001, 9004, (3002, 3003), n1), (3002, 9005, (3004,), pl), (3004, 9006, (3005,), n1))
+    t3_2 = ((3003, 9007, (3005, 3001), pl), (3005, 9008, (), n1))
+    t300 = [_dn(i, h, nx, **kw) for i, h, nx, kw in (*t3_1, *t3_2)]
+    q10_1 = ((5001, 9009, (5002,), n1), (5002, None, (5003,), {}))
+    q10_2 = ((5003, 9010, (), n1), (5010, 9011, (), n2))
+    q10_dl = [_dn(i, h, nx, **kw) for i, h, nx, kw in (*q10_1, *q10_2)]
+    q10 = _rq(10, "WQ", quest_tag="TAG_FALLBACK", title_hash=8102)
+    q11 = _rq(11, "WQ", activity_id=51, title_hash=8106)
+    q12 = _rq(12, "WQ", activity_id=52, title_hash=8107)
+    q20 = _rq(20, "AQ", chapter_id=200, title_hash=8103)
+    qs = {10: q10, 11: q11, 12: q12, 20: q20, 30: _rq(30, "WQ", title_hash=8108)}
+    t100 = _rt(100, "Quest/100.json", [_dn(1001, 9001, (1002,), **n1), _dn(1002, 9002, (), **n1)])
+    t200 = _rt(200, "Activity/200.json", [_dn(2001, 9003, (), **n2)], talk_type="ACTIVITY")
+    t250 = _rt(250, "Npc/250.json", [_dn(2501, 9012, (), **n2)], talk_type="FREE")
+    t400 = _rt(400, "FreeGroup/400.json", [_dn(4001, 9004, (), **n2)], talk_type="FREE")
+    tks = [t100, t200, t250, _rt(300, "Quest/300.json", t300), t400]
+    qb10 = {"id": 10, "talks": [{"talk_id": 100, "init_dialog": 1001}], "dialog_list": q10_dl}
+    qb1: dict[int, object] = {10: qb10, 11: _qf(11, 1101, 250), 12: _qf(12, 1201, 250)}
+    qbs = qb1 | {20: _qt(20, 300, 3001), 30: _qf(30, 3001, 100)}
+    acts = {a: {"activity_id": a, "name_hash": h} for a, h in ((50, 8101), (51, 8104), (52, 8105))}
+    nps = {1: {"id": 1, "name_hash": 8001}, 2: {"id": 2, "name_hash": 8002}}
+    ch = {200: {"id": 200, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8100}}
+    ag = [_tl(100, 50, init_dialog=1001), _tl(200, 50, init_dialog=2001)]
+    raw = _snap(q=qs, ot=tks, qb=qbs, np=nps, ch=ch, act=acts, ag=ag)
+    tm_c, tm_e = _tm(
+        "8001:卡齐娜/Kachina|8002:玛拉妮/Mualani|8100:主线章节/Archon Chapter|"
+        "8101:绮绘的踪绪/Chromatic Traces|8102:(test)彩蛋对话$HIDDEN/|8103:章节任务/Chapter Quest|"
+        "8104:冰雷与共/With Sleet and Storm|8105:三界路飨祭/Three Realms Gateway|"
+        "8106:前置引导甲/Guide Quest Alpha|8107:前置引导乙/Guide Quest Beta|"
+        "8108:(test)隐藏触发$HIDDEN/|9001:共享彩蛋台词甲/Shared Easter Egg Alpha|"
+        "9002:共享彩蛋台词乙/Shared Easter Egg Beta|9003:活动专属台词/Activity Exclusive Line|"
+        "9004:复用台词分支起点/Shared Branch Start|9005:选项分支一/Option One|"
+        "9006:分支一回复/Branch One Reply|9007:选项分支二并回环/Option Two Loop|"
+        "9008:汇合收尾/Merge Ending|9009:任务内嵌第一段甲/Embedded Scene One A|"
+        "9010:任务内嵌第一段乙/Embedded Scene One B|"
+        "9011:任务内嵌第二段独立/Embedded Scene Two Solo|"
+        "9012:双活动共指台词/Dual Activity Shared Line"
     )
-    tm_chs = {"8001": "卡齐娜", "8002": "玛拉妮", "8100": "主线章节", "8101": "绮绘的踪绪"}
-    tm_chs |= {"8102": "(test)彩蛋对话$HIDDEN", "8103": "章节任务", "8104": "冰雷与共"}
-    tm_chs |= {"8105": "三界路飨祭", "8106": "前置引导甲", "8107": "前置引导乙"}
-    tm_chs |= {"8108": "(test)隐藏触发$HIDDEN", "9001": "共享彩蛋台词甲", "9002": "共享彩蛋台词乙"}
-    tm_chs |= {"9003": "活动专属台词", "9004": "复用台词分支起点", "9005": "选项分支一"}
-    tm_chs |= {"9006": "分支一回复", "9007": "选项分支二并回环", "9008": "汇合收尾"}
-    tm_chs |= {"9009": "任务内嵌第一段甲", "9010": "任务内嵌第一段乙", "9011": "任务内嵌第二段独立"}
-    tm_chs["9012"] = "双活动共指台词"
-    tm_en = {"8001": "Kachina", "8002": "Mualani", "8100": "Archon Chapter"}
-    tm_en |= {"8101": "Chromatic Traces", "8103": "Chapter Quest", "8104": "With Sleet and Storm"}
-    tm_en |= {"8105": "Three Realms Gateway", "8106": "Guide Quest Alpha"}
-    tm_en |= {"8107": "Guide Quest Beta", "9001": "Shared Easter Egg Alpha"}
-    tm_en |= {"9002": "Shared Easter Egg Beta", "9003": "Activity Exclusive Line"}
-    tm_en |= {"9004": "Shared Branch Start", "9005": "Option One", "9006": "Branch One Reply"}
-    tm_en |= {"9007": "Option Two Loop", "9008": "Merge Ending", "9009": "Embedded Scene One A"}
-    tm_en |= {"9010": "Embedded Scene One B", "9011": "Embedded Scene Two Solo"}
-    tm_en["9012"] = "Dual Activity Shared Line"
-    prev = dl.build_dialogue_baseline(_raw_snapshot("7.1"), has_text_key=lambda _k: True)
-    tkeys = [str(k) for k in range(9001, 9013)]
-    return fx.shared_fixture_dir(
-        tmp_path_factory,
-        "repeated_and_dag_bundle",
-        lambda d: fx.build_dialogue_test_bundle(
-            raw, tm_chs=tm_chs, tm_en=tm_en, text_keys=tkeys, out_dir=d, previous_baseline=prev
-        ),
-    )
+    prev = dl.build_dialogue_baseline(_snap("7.1"), has_text_key=lambda _k: True)
+    tks_ = [str(k) for k in range(9001, 9013)]
+    bf = fx.build_dialogue_test_bundle
+    b = partial(bf, raw, tm_chs=tm_c, tm_en=tm_e, text_keys=tks_, previous_baseline=prev)
+    return fx.shared_fixture_dir(tmp_path_factory, "repeated_dag", lambda d: b(out_dir=d))
 
 
 def test_dialogue_repeated_owners_missing_locale_titles_and_quest_dialog_split(
     _repeated_owners_dialogue_bundle: Path,
 ) -> None:
-    with q.BundleSearcher(_repeated_owners_dialogue_bundle, manifest_sha256=None) as searcher:
-        dialogue = searcher.dialogue
-        q30 = dialogue.get_collection("quest:30", locale="EN")
+    hid = "(test)彩蛋对话$HIDDEN"
+    with _open(_repeated_owners_dialogue_bundle) as s:
+        d = s.dialogue
+        q30 = d.get_collection("quest:30", locale="EN")
         assert (q30.collection.line_count, q30.collection.conversation_count) == (0, 0)
-        act = dialogue.get_collection("activity_talk:50", locale="EN")
+        act = d.get_collection("activity_talk:50", locale="EN")
         assert (act.collection.conversation_count, act.collection.line_count) == (1, 1)
         assert {x.name: x.line_count for x in act.speakers} == {"Mualani": 1}
-        act_c = dialogue.get_collection_content("activity_talk:50", locale="EN")
-        assert isinstance(act_c, q.FlatCollectionContent)
-        assert {c.talk_id for c in act_c.conversations} == {200}
+        ac = d.get_collection_content("activity_talk:50", locale="EN")
+        assert isinstance(ac, q.FlatCollectionContent)
+        assert {c.talk_id for c in ac.conversations} == {200}
         for name, cnt in (("Kachina", 7), ("Mualani", 4)):
-            spk = next(
-                x for x in dialogue.autocomplete_speakers(name, locale="EN") if x.name == name
-            )
-            assert spk.line_count == cnt
-        q10_meta = dialogue.get_collection("quest:10", locale="EN")
-        assert q10_meta.collection.title == ""
-        assert [(a.activity_id, a.title) for a in q10_meta.activities] == [(50, "Chromatic Traces")]
-        q10_chs = dialogue.get_collection("quest:10", locale="CHS")
-        assert q10_chs.collection.title == "(test)彩蛋对话$HIDDEN"
-        q10_c = dialogue.get_collection_content("quest:10", locale="EN")
+            hit = next(x for x in d.autocomplete_speakers(name, locale="EN") if x.name == name)
+            assert hit.line_count == cnt
+        q10 = d.get_collection("quest:10", locale="EN")
+        assert q10.collection.title == ""
+        assert [(a.activity_id, a.title) for a in q10.activities] == [(50, "Chromatic Traces")]
+        assert d.get_collection("quest:10", locale="CHS").collection.title == hid
+        q10_c = d.get_collection_content("quest:10", locale="EN")
         assert isinstance(q10_c, q.QuestCollectionContent)
-        talk_100 = next(c for c in q10_c.unattached_conversations if c.talk_id == 100)
-        conv_resp = dialogue.get_conversation(talk_100.conversation_key, locale="EN")
-        assert conv_resp.collection_title == ""
-        tag_en = dialogue.get_quest_tag("TAG_FALLBACK", locale="EN").quests[0]
-        assert tag_en.title == ""
-        tag_chs = dialogue.get_quest_tag("TAG_FALLBACK", locale="CHS").quests[0]
-        assert tag_chs.title == "(test)彩蛋对话$HIDDEN"
-        quest_dialogs = [
-            c for c in q10_c.unattached_conversations if c.source_kind == "quest_dialog"
-        ]
-        assert [[ln.dialog_node_id for ln in c.lines] for c in quest_dialogs] == [
-            [5001, 5003],
-            [5010],
-        ]
-        act_resp = dialogue.get_activity(50, locale="EN")
-        assert act_resp.direct_talks is not None
-        assert (act_resp.direct_talks.collection_id, act_resp.direct_talks.line_count) == (
-            "activity_talk:50",
-            1,
-        )
-        assert [(qrow.collection_id, qrow.line_count) for qrow in act_resp.quests] == [
-            ("quest:10", 5)
-        ]
-        entries = dialogue.changelog(locale="EN").entries
-        assert "quest:30" not in {it.collection.collection_id for it in entries}
-        q10_cl = next(it for it in entries if it.collection.collection_id == "quest:10")
-        assert q10_cl.collection.title == "" and q10_cl.is_new_collection is True
+        t100 = next(c for c in q10_c.unattached_conversations if c.talk_id == 100)
+        assert d.get_conversation(t100.conversation_key, locale="EN").collection_title == ""
+        assert d.get_quest_tag("TAG_FALLBACK", locale="EN").quests[0].title == ""
+        assert d.get_quest_tag("TAG_FALLBACK", locale="CHS").quests[0].title == hid
+        qds = [c for c in q10_c.unattached_conversations if c.source_kind == "quest_dialog"]
+        assert [[ln.dialog_node_id for ln in c.lines] for c in qds] == [[5001, 5003], [5010]]
+        ar = d.get_activity(50, locale="EN")
+        assert ar.direct_talks is not None
+        dt = ar.direct_talks
+        assert (dt.collection_id, dt.line_count) == ("activity_talk:50", 1)
+        assert [(r.collection_id, r.line_count) for r in ar.quests] == [("quest:10", 5)]
+        ents = d.changelog(locale="EN").entries
+        assert "quest:30" not in {i.collection.collection_id for i in ents}
+        q10_cl = next(i for i in ents if i.collection.collection_id == "quest:10")
+        assert q10_cl.collection.title == "" and q10_cl.is_new_collection
         assert q10_cl.new_line_count == sum(x.line_count for x in q10_cl.added_speakers) == 5
 
 
 def test_dialogue_repeated_owners_search_scopes_and_branch_depth(
     _repeated_owners_dialogue_bundle: Path,
 ) -> None:
-    with q.BundleSearcher(_repeated_owners_dialogue_bundle, manifest_sha256=None) as searcher:
-        fq_shared = q.FuzzyQuery(text="Shared Easter Egg Alpha")
-        ch = _search_en(searcher, query=fq_shared, collection_id="quest:10")
-        ref = ch.hits[0].keys[0].dialogue_refs[0]
-        assert len(ch.hits) == 1 and (ref.collection_id, ref.activity_id) == (
-            "quest:10",
-            50,
-        )
-        assert ref.collection_title == ""
-        fq_exclusive = q.FuzzyQuery(text="Activity Exclusive Line")
-        act_hit = _search_en(searcher, query=fq_exclusive, collection_id="activity_talk:50")
-        act_ref = act_hit.hits[0].keys[0].dialogue_refs[0]
-        assert (act_ref.collection_id, act_ref.activity_id, act_ref.collection_title) == (
-            "activity_talk:50",
-            50,
-            "Chromatic Traces",
-        )
-        fq_dual = q.FuzzyQuery(text="Dual Activity Shared Line")
-        ah = _search_en(searcher, query=fq_dual, activity_id=51)
-        assert len(ah.hits) == 1
-        assert [r.collection_id for r in ah.hits[0].keys[0].dialogue_refs] == ["quest:11"]
-        assert _search_en(searcher, speaker_name="Mualani", activity_id=51).total == 1
-        assert _search_en(searcher, query=fq_dual, activity_id=52).total == 0
-        assert (
-            _search_en(searcher, speaker_name="Mualani", collection_id="activity_talk:50").total
-            == 1
-        )
-        hits = _search_en(searcher, ref_kinds=["dialogue"]).hits
-        k9004 = next(k for h in hits for k in h.keys if k.text_key == "9004")
-        assert [r.collection_id for r in k9004.dialogue_refs] == ["quest:20", "talk_type:NARRATOR"]
+    with _open(_repeated_owners_dialogue_bundle) as s:
+        fq = q.FuzzyQuery
+        ch = _search(s, query=fq(text="Shared Easter Egg Alpha"), collection_id="quest:10")
+        r = ch.hits[0].keys[0].dialogue_refs[0]
+        assert len(ch.hits) == 1 and (r.collection_id, r.activity_id) == ("quest:10", 50)
+        assert r.collection_title == ""
+        ah = _search(s, query=fq(text="Activity Exclusive Line"), collection_id="activity_talk:50")
+        ar = ah.hits[0].keys[0].dialogue_refs[0]
+        exp_a = ("activity_talk:50", 50, "Chromatic Traces")
+        assert (ar.collection_id, ar.activity_id, ar.collection_title) == exp_a
+        fq_d = fq(text="Dual Activity Shared Line")
+        dh = _search(s, query=fq_d, activity_id=51)
+        d_refs = [x.collection_id for x in dh.hits[0].keys[0].dialogue_refs]
+        assert len(dh.hits) == 1 and d_refs == ["quest:11"]
+        assert _search(s, speaker_name="Mualani", activity_id=51).total == 1
+        assert _search(s, query=fq_d, activity_id=52).total == 0
+        assert _search(s, speaker_name="Mualani", collection_id="activity_talk:50").total == 1
+        k9004 = _by_k(_search(s, ref_kinds=["dialogue"]))["9004"]
+        assert [x.collection_id for x in k9004.dialogue_refs] == ["quest:20", "talk_type:NARRATOR"]
         assert k9004.dialogue_refs[0].chapter_id == 200
-        q20_c = searcher.dialogue.get_collection_content("quest:20", locale="EN")
-        assert isinstance(q20_c, q.QuestCollectionContent)
-        dag = q20_c.unattached_conversations[0]
-        got_dag = [(ln.dialog_node_id, ln.branch_depth, ln.back_edge_ids) for ln in dag.lines]
-        expected_dag = [
-            (3001, 0, []),
-            (3002, 1, []),
-            (3004, 1, []),
-            (3003, 1, [3001]),
-            (3005, 0, []),
-        ]
-        assert got_dag == expected_dag
+        q20 = s.dialogue.get_collection_content("quest:20", locale="EN")
+        assert isinstance(q20, q.QuestCollectionContent)
+        dag = q20.unattached_conversations[0]
+        exp = [(3001, 0, []), (3002, 1, []), (3004, 1, []), (3003, 1, [3001]), (3005, 0, [])]
+        assert [(ln.dialog_node_id, ln.branch_depth, ln.back_edge_ids) for ln in dag.lines] == exp
 
 
 def test_dialogue_two_phase_extract_and_assemble_parity(
     synthetic_workspace: fx.SyntheticWorkspace,
 ) -> None:
-    ws, subs, schemas = (
-        synthetic_workspace,
-        fx.default_substitutions(),
-        synthetic_workspace.schemas_dir,
-    )
-    doc_ids = {str(k): k for k in range(101_401, 101_421)}
+    ws, schemas, enc = synthetic_workspace, synthetic_workspace.schemas_dir, msgspec.msgpack.encode
+    ids = {str(k): k for k in range(101_401, 101_421)}
+    doc_m: dict[Locale, dict[str, int]] = {"CHS": ids, "EN": ids}
     with load_timeline(ws.sources_rel_only_path, registry_path=ws.registry_path) as tl:
-        enc = msgspec.msgpack.encode
-        run = partial(dp.run_dialogue_pipeline, tl, schemas=schemas, substitutions=subs)
-        ext = partial(dp.extract_dialogue_stage, tl, schemas=schemas, substitutions=subs)
-        doc_map: dict[Locale, dict[str, int]] = {"CHS": doc_ids, "EN": doc_ids}
-        asm = partial(
-            dp.assemble_dialogue_stage, substitutions=subs, latest_rel_textmap_doc_ids=doc_map
-        )
-        oracle = run(doc_id_by_key_chs=doc_ids, doc_id_by_key_en=doc_ids)
-        oracle_bytes = enc(oracle)
-        assert enc(asm(ext(preassemble=False))) == oracle_bytes
-        state_pre = ext(preassemble=True)
-        assert state_pre.prebuilt_result is not None and enc(asm(state_pre)) == oracle_bytes
-        latest_spec = dp.snapshot_to_dialogue_spec(tl.latest_rel)
-        prev_spec = dp.snapshot_to_dialogue_spec(tl.previous_rel) if tl.previous_rel else None
-        assert latest_spec is not None and prev_spec is not None
-        assert latest_spec.reader_kind == "git"
-        dir_spec = dp.snapshot_to_dialogue_spec(tl.rel_snapshots[0])
-        assert dir_spec is not None and dir_spec.reader_kind == "directory"
-        state_from_specs = dp.extract_dialogue_stage_from_specs(
-            latest_spec, prev_spec, schemas=schemas, substitutions=subs, preassemble=True
-        )
-        assert enc(asm(state_from_specs)) == oracle_bytes
-        sub_ids = {k: v for k, v in doc_ids.items() if k != str(fx.TM_DL_AQ_1)}
-        exp_sub = run(doc_id_by_key_chs=sub_ids, doc_id_by_key_en=sub_ids)
-        assert enc(
-            asm(state_pre, latest_rel_textmap_doc_ids={"CHS": sub_ids, "EN": sub_ids})
-        ) == enc(exp_sub)
+        assert tl.latest_rel is not None and tl.previous_rel is not None
+        ext = partial(dp.extract_all_dialogue_stages, tl, schemas=schemas, substitutions=_SUBS)
+        asmb = partial(dp.assemble_dialogue_stage, substitutions=_SUBS, textmap_doc_ids=doc_m)
+        st_dir = ext(preassemble=False)["REL"]
+        oracle = enc(asmb(st_dir))
+        st_pre = ext(preassemble=True)["REL"]
+        assert st_pre.prebuilt_result is not None and enc(asmb(st_pre)) == oracle
+        l_sp = dp.snapshot_to_dialogue_spec(tl.latest_rel)
+        p_sp = dp.snapshot_to_dialogue_spec(tl.previous_rel)
+        d_sp = dp.snapshot_to_dialogue_spec(tl.rel_snapshots[0])
+        assert l_sp is not None and p_sp is not None and l_sp.reader_kind == "git"
+        assert d_sp is not None and d_sp.reader_kind == "directory"
+        specs = dm.MultiChannelDialogueSpecs(l_sp, p_sp)
+        ex_sp = dp.extract_all_dialogue_stages_from_specs
+        st_sp = ex_sp(specs, schemas=schemas, substitutions=_SUBS, preassemble=True)["REL"]
+        assert enc(asmb(st_sp)) == oracle
+        sub = {k: v for k, v in ids.items() if k != str(fx.TM_DL_AQ_1)}
+        sub_m: dict[Locale, dict[str, int]] = {"CHS": sub, "EN": sub}
+        assert enc(asmb(st_pre, textmap_doc_ids=sub_m)) == enc(asmb(st_dir, textmap_doc_ids=sub_m))
 
 
 def test_dialogue_blob_cache_and_typed_decoder_fallback(
-    synthetic_workspace: fx.SyntheticWorkspace, tmp_path: Path
+    synthetic_workspace: fx.SyntheticWorkspace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ws, ext = synthetic_workspace, extract_raw_dialogue_snapshot
     with load_timeline(ws.sources_rel_only_path, registry_path=ws.registry_path) as tl:
-        latest, prev = tl.latest_rel, tl.previous_rel
-        assert prev is not None
-        latest_fm = resolve_field_mapping(ws.schemas_dir, latest.version)
-        prev_fm = resolve_field_mapping(ws.schemas_dir, prev.version)
-        cache = DialogueBlobCache()
-        lr, ld = latest.primary_reader, latest.open_dialogue_reader()
-        r1 = ext(lr, ld, latest_fm, version_label=latest.version.label, blob_cache=cache)
-        r2 = ext(lr, ld, latest_fm, version_label=latest.version.label, blob_cache=cache)
-        assert r1 == r2 and cache.ordinary_talks
-        pr, pd = prev.primary_reader, prev.open_dialogue_reader()
-        rp = ext(
-            pr,
-            pd,
-            prev_fm,
-            version_label=prev.version.label,
-            include_speaker_tables=False,
-            blob_cache=cache,
-        )
+        lat, prv = tl.latest_rel, tl.previous_rel
+        assert lat is not None and prv is not None
+        l_fm = resolve_field_mapping(ws.schemas_dir, lat.version)
+        p_fm = resolve_field_mapping(ws.schemas_dir, prv.version)
+        cache, lr, ld_raw = DialogueBlobCache(), lat.primary_reader, lat.open_dialogue_reader()
+        assert isinstance(ld_raw, GitSnapshotReader)
+        reads, orig = 0, ld_raw.read_bytes
+
+        def _rb(path: str) -> bytes:
+            nonlocal reads
+            reads += 1
+            return orig(path)
+
+        monkeypatch.setattr(ld_raw, "read_bytes", _rb)
+        r1 = ext(lr, ld_raw, l_fm, version_label=lat.version.label, blob_cache=cache)
+        assert reads > 0
+        reads = 0
+        r2 = ext(lr, ld_raw, l_fm, version_label=lat.version.label, blob_cache=cache)
+        assert r1 == r2 and reads == 0
+        pr, pd, pv = prv.primary_reader, prv.open_dialogue_reader(), prv.version.label
+        rp = ext(pr, pd, p_fm, version_label=pv, include_speaker_tables=False, blob_cache=cache)
         assert rp.ordinary_talks
-        fields = latest_fm.get_fields(BINOUTPUT_TALK_GROUP)
-        talk_dir = tmp_path / "BinOutput" / "Talk" / "Npc"
-        talk_dir.mkdir(parents=True)
-        role = {
-            fields["dialogList.talkRole.type"]: spk_mod.TALK_ROLE_NPC,
-            fields["dialogList.talkRole.id"]: 1005,
-        }
-        node: dict[str, object] = {
-            fields["dialogList.id"]: 9999901,
-            fields["dialogList.talkRole"]: role,
-            fields["dialogList.nextDialogs"]: ["bad", 9999902],
-            fields["dialogList.talkContentTextMapHash"]: 101401,
-        }
-        doc: dict[str, object] = {
-            fields["talkId"]: 99999,
-            fields["type"]: "FREE",
-            fields["dialogList"]: [node],
-        }
-        (talk_dir / "99999.json").write_text(json.dumps(doc), encoding="utf-8")
-        dir_reader = DirectorySnapshotReader(tmp_path, tree_paths=DIALOGUE_TREE_PATHS)
-        fallback = ext(
-            dir_reader, dir_reader, latest_fm, version_label="7.2", include_speaker_tables=False
-        )
-        assert len(fallback.ordinary_talks) == 1 and fallback.ordinary_talks[0].talk_id == 99999
-        assert fallback.ordinary_talks[0].dialog_list[0].next_dialogs == (9999902,)
+        f = l_fm.get_fields(BINOUTPUT_TALK_GROUP)
+        rt, ri = f["dialogList.talkRole.type"], f["dialogList.talkRole.id"]
+        role = {rt: spk_mod.TALK_ROLE_NPC, ri: 1005}
+        nd: _Obj = {f["dialogList.id"]: 9999901, f["dialogList.talkRole"]: role}
+        nd[f["dialogList.nextDialogs"]] = ["bad", 9999902]
+        nd[f["dialogList.talkContentTextMapHash"]] = 101401
+        doc = {f["talkId"]: 99999, f["type"]: "FREE", f["dialogList"]: [nd]}
+        fx.write_json(tmp_path / "BinOutput/Talk/Npc/99999.json", doc)
+        dr = DirectorySnapshotReader(tmp_path, tree_paths=DIALOGUE_TREE_PATHS)
+        fb = ext(dr, dr, l_fm, version_label="7.2", include_speaker_tables=False)
+        assert len(fb.ordinary_talks) == 1 and fb.ordinary_talks[0].talk_id == 99999
+        assert fb.ordinary_talks[0].dialog_list[0].next_dialogs == (9999902,)
 
 
 def test_dialogue_codex_quest_linking_pool_exclusion_and_baseline_stability(
     tmp_path: Path,
 ) -> None:
-    paimon = {"talk_role_type": "TALK_ROLE_NPC", "talk_role_id": "1005"}
-    paimon_ov = {**paimon, "role_name_hash": 8002, "title_hash": 8003}
-    gd_nodes = [
-        _dialog_node(3510001, 9001, (3510007,), **paimon_ov),
-        _dialog_node(3510007, 9002, (3510008,), **paimon),
-        _dialog_node(3510008, 9003, (), **paimon),
-        _dialog_node(600999, 9004, (), **paimon),
-    ]
-    narrator_talk = _raw_talk(
-        77001,
-        "Npc/77001.json",
-        [_dialog_node(7700101, 9005, (), **paimon)],
-        talk_type="NARRATOR",
+    pm = {"talk_role_type": "TALK_ROLE_NPC", "talk_role_id": "1005"}
+    pm_ov = pm | {"role_name_hash": 8002, "title_hash": 8003}
+    g1 = ((3510001, 9001, (3510007,), pm_ov), (3510007, 9002, (3510008,), pm))
+    g2 = ((3510008, 9003, (), pm), (600999, 9004, (), pm))
+    gds = [_dn(i, h, nx, **kw) for i, h, nx, kw in (*g1, *g2)]
+    t_nar = _rt(77001, "Npc/77001.json", [_dn(7700101, 9005, (), **pm)], talk_type="NARRATOR")
+    t_ext = _rt(77002, "Quest/77002.json", [_dn(7700201, 9009, (), **pm)], talk_type="QUEST")
+    rk = "id next_reminder_id speaker_hash content_hash"
+    r_s = ((8801, 8802, 8001, 9006), (8802, None, 8001, 9007), (8899, None, 8001, 9008))
+    rems = [fx.row(rk, r) for r in r_s]
+    sqs = [fx.row("sub_id order desc_hash", r) for r in ((35101, 1, 8110), (35102, 2, 8111))]
+    q351_b = {"id": 351, "subquests": sqs, "talks": []}
+    ch1 = ((3510001, 9001, False), (3510007, 9002, False), (3510008, 9003, False))
+    chain = (*ch1, (7700101, 9005, False), (8801, 9006, True), (8802, 9007, True))
+    qck = "chapter_id quest_id sort_order"
+    q351, q352 = _rq(351, None, title_hash=8101), _rq(352, "AQ", chapter_id=1001, title_hash=8102)
+    ch1k = {"id": 1001, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8100}
+    qc = [fx.row(qck, (1001, 351, 1)), fx.row(qck, (1001, 352, 2))]
+    np = {1005: {"id": 1005, "name_hash": 8001}}
+    c1: _Obj = {"np": np, "ch": {1001: ch1k}, "q": {351: q351, 352: q352}}
+    com: _Obj = c1 | {"qc": qc, "cx": {351: _cx(351, 8111, chain)}, "gd": gds, "rm": rems}
+    raw_prev = _snap("7.1", ot=[t_nar], qb={351: q351_b}, **com)
+    q351_c = q351_b | {"talks": [{"talk_id": 77002, "init_dialog": 7700201}]}
+    raw_cur = _snap("7.2", ot=[t_nar, t_ext], qb={351: q351_c}, **com)
+    tm_c, tm_e = _tm(
+        "8001:派蒙/Paimon|8002:神秘向导/Mysterious Guide|8003:应急食品/Emergency Food|"
+        "8100:捕风的异乡人/The Outlander Who Caught the Wind|8101:流浪者的足迹/Outlander Steps|"
+        "8102:鸟瞰风物/Bird's Eye View|8110:跟随派蒙/Follow Paimon|8111:爬上岩台/Climb the Rock|"
+        "9001:没路走咯/No path ahead|9002:攀爬会消耗体力/Climbing costs stamina|"
+        "9003:出发吧/Let us go|9004:留在全局池/Unclaimed global|9005:旁白引导/Narrator line|"
+        "9006:提示第一句/Reminder one|9007:提示第二句/Reminder two|"
+        "9008:留在提示池/Unclaimed reminder|9009:新增任务对话/Added quest talk"
     )
-    extra_talk = _raw_talk(
-        77002,
-        "Quest/77002.json",
-        [_dialog_node(7700201, 9009, (), **paimon)],
-        talk_type="QUEST",
-    )
-    reminders = [
-        {"id": 8801, "next_reminder_id": 8802, "speaker_hash": 8001, "content_hash": 9006},
-        {"id": 8802, "speaker_hash": 8001, "content_hash": 9007},
-        {"id": 8899, "speaker_hash": 8001, "content_hash": 9008},
-    ]
-    chapters = {1001: {"id": 1001, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8100}}
-    quests = {
-        351: _raw_quest(351, None, title_hash=8101),
-        352: _raw_quest(352, "AQ", chapter_id=1001, title_hash=8102),
-    }
-    quest_codex = [
-        {"chapter_id": 1001, "quest_id": 351, "sort_order": 1},
-        {"chapter_id": 1001, "quest_id": 352, "sort_order": 2},
-    ]
-    q351_bin = {
-        "id": 351,
-        "subquests": [
-            {"sub_id": 35101, "order": 1, "desc_hash": 8110},
-            {"sub_id": 35102, "order": 2, "desc_hash": 8111},
-        ],
-        "talks": [],
-    }
-    codex_q351 = {
-        "quest_id": 351,
-        "subquests": [
-            {
-                "title_hash": 8111,
-                "items": [
-                    {
-                        "item_id": 1,
-                        "item_type": "SingleDialog",
-                        "next_item_ids": [2],
-                        "dialogs": [{"sound_id": 3510001, "text_hash": 9001}],
-                    },
-                    {
-                        "item_id": 2,
-                        "item_type": "SingleDialog",
-                        "next_item_ids": [3],
-                        "dialogs": [{"sound_id": 3510007, "text_hash": 9002}],
-                    },
-                    {
-                        "item_id": 3,
-                        "item_type": "SingleDialog",
-                        "next_item_ids": [4],
-                        "dialogs": [{"sound_id": 3510008, "text_hash": 9003}],
-                    },
-                    {
-                        "item_id": 4,
-                        "item_type": "SingleDialog",
-                        "next_item_ids": [5],
-                        "dialogs": [{"sound_id": 7700101, "text_hash": 9005}],
-                    },
-                    {
-                        "item_id": 5,
-                        "item_type": "SingleDialog",
-                        "next_item_ids": [6],
-                        "dialogs": [{"sound_id": 8801, "is_reminder": True, "text_hash": 9006}],
-                    },
-                    {
-                        "item_id": 6,
-                        "item_type": "SingleDialog",
-                        "dialogs": [{"sound_id": 8802, "is_reminder": True, "text_hash": 9007}],
-                    },
-                ],
-            }
-        ],
-    }
-    npcs = {1005: {"id": 1005, "name_hash": 8001}}
-    raw_prev = _raw_snapshot(
-        "7.1",
-        npcs=npcs,
-        chapters=chapters,
-        quests=quests,
-        quest_codex=quest_codex,
-        ordinary_talks=[narrator_talk],
-        quest_binoutputs={351: q351_bin},
-        codex_quests={351: codex_q351},
-        global_dialog_nodes=gd_nodes,
-        reminders=reminders,
-    )
-    q351_bin_cur = {
-        **q351_bin,
-        "talks": [{"talk_id": 77002, "init_dialog": 7700201}],
-    }
-    raw_cur = _raw_snapshot(
-        "7.2",
-        npcs=npcs,
-        chapters=chapters,
-        quests=quests,
-        quest_codex=quest_codex,
-        ordinary_talks=[narrator_talk, extra_talk],
-        quest_binoutputs={351: q351_bin_cur},
-        codex_quests={351: codex_q351},
-        global_dialog_nodes=gd_nodes,
-        reminders=reminders,
-    )
-    tm_chs = {
-        "8001": "派蒙",
-        "8002": "神秘向导",
-        "8003": "应急食品",
-        "8100": "捕风的异乡人",
-        "8101": "流浪者的足迹",
-        "8102": "鸟瞰风物",
-        "8110": "跟随派蒙",
-        "8111": "爬上岩台",
-        "9001": "没路走咯",
-        "9002": "攀爬会消耗体力",
-        "9003": "出发吧",
-        "9004": "留在全局池",
-        "9005": "旁白引导",
-        "9006": "提示第一句",
-        "9007": "提示第二句",
-        "9008": "留在提示池",
-        "9009": "新增任务对话",
-    }
-    tm_en = {
-        "8001": "Paimon",
-        "8002": "Mysterious Guide",
-        "8003": "Emergency Food",
-        "8100": "The Outlander Who Caught the Wind",
-        "8101": "Outlander Steps",
-        "8102": "Bird's Eye View",
-        "8110": "Follow Paimon",
-        "8111": "Climb the Rock",
-        "9001": "No path ahead",
-        "9002": "Climbing costs stamina",
-        "9003": "Let us go",
-        "9004": "Unclaimed global",
-        "9005": "Narrator line",
-        "9006": "Reminder one",
-        "9007": "Reminder two",
-        "9008": "Unclaimed reminder",
-        "9009": "Added quest talk",
-    }
-    prev_baseline = dl.build_dialogue_baseline(raw_prev, has_text_key=lambda _k: True)
-    tkeys = [str(k) for k in range(9001, 9010)]
-    out_dir = fx.build_dialogue_test_bundle(
-        raw_cur,
-        tm_chs=tm_chs,
-        tm_en=tm_en,
-        text_keys=tkeys,
-        out_dir=tmp_path / "codex_q351_bundle",
-        previous_baseline=prev_baseline,
-    )
-    with q.BundleSearcher(out_dir, manifest_sha256=None) as searcher:
-        dialogue = searcher.dialogue
-        chap = dialogue.get_chapter(1001, locale="CHS")
-        assert [qrow.quest_id for qrow in chap.quests] == [351, 352]
-        q351_meta = dialogue.get_collection("quest:351", locale="EN")
-        assert q351_meta.collection.quest_family == "AQ"
-        assert q351_meta.chapter is not None
-        assert (q351_meta.chapter.chapter_id, q351_meta.chapter.seq_idx) == (1001, 0)
-        assert (q351_meta.chapter.prev_quest_id, q351_meta.chapter.next_quest_id) == (None, 352)
-        q351_c = dialogue.get_collection_content("quest:351", locale="EN")
-        assert isinstance(q351_c, q.QuestCollectionContent)
-        sub35102 = next(sq for sq in q351_c.subquests if sq.subquest_id == 35102)
-        assert [c.source_kind for c in sub35102.conversations] == [
-            "global_dialog",
-            "talk",
-            "reminder",
-        ]
-        gd_lines = sub35102.conversations[0].lines
-        assert [ln.dialog_node_id for ln in gd_lines] == [3510001, 3510007, 3510008]
-        assert (
-            gd_lines[0].speaker_name,
-            gd_lines[0].override_speaker_name,
-            gd_lines[0].title_speaker_name,
-        ) == ("Paimon", "Mysterious Guide", "Emergency Food")
-        assert [ln.dialog_node_id for ln in sub35102.conversations[2].lines] == [8801, 8802]
-        gd_pool = dialogue.get_pool_page("global_dialog", locale="EN")
-        assert [[ln.dialog_node_id for ln in c.lines] for c in gd_pool.conversations] == [[600999]]
-        rem_pool = dialogue.get_pool_page("reminder", locale="EN")
-        assert [[ln.dialog_node_id for ln in c.lines] for c in rem_pool.conversations] == [[8899]]
-        assert "talk_type:NARRATOR" not in {c.collection_id for c in dialogue.list_collections()}
-        cl = dialogue.changelog(locale="EN")
-        assert len(cl.entries) == 1
-        assert isinstance(cl.entries[0], q.DialogueChangelogEntry)
-        assert (
-            cl.entries[0].collection.collection_id,
-            cl.entries[0].collection.chapter_id,
-            cl.entries[0].is_bounded,
-            cl.entries[0].is_new_collection,
-            cl.entries[0].new_line_count,
-        ) == ("quest:351", 1001, True, False, 1)
+    base = dl.build_dialogue_baseline(raw_prev, has_text_key=lambda _k: True)
+    tks, bdir = [str(k) for k in range(9001, 9010)], tmp_path / "codex_q351"
+    bf = fx.build_dialogue_test_bundle
+    out = bf(raw_cur, tm_chs=tm_c, tm_en=tm_e, text_keys=tks, out_dir=bdir, previous_baseline=base)
+    with _open(out) as s:
+        d = s.dialogue
+        assert [r.quest_id for r in d.get_chapter(1001, locale="CHS").quests] == [351, 352]
+        qm = d.get_collection("quest:351", locale="EN")
+        assert qm.collection.quest_family == "AQ" and qm.chapter is not None
+        assert (qm.chapter.chapter_id, qm.chapter.seq_idx) == (1001, 0)
+        assert (qm.chapter.prev_quest_id, qm.chapter.next_quest_id) == (None, 352)
+        qc_ = d.get_collection_content("quest:351", locale="EN")
+        assert isinstance(qc_, q.QuestCollectionContent)
+        s35 = next(sq for sq in qc_.subquests if sq.subquest_id == 35102)
+        assert [c.source_kind for c in s35.conversations] == ["global_dialog", "talk", "reminder"]
+        gdl = s35.conversations[0].lines
+        assert [ln.dialog_node_id for ln in gdl] == [3510001, 3510007, 3510008]
+        g0 = gdl[0]
+        assert (g0.speaker_name, g0.override_speaker_name) == ("Paimon", "Mysterious Guide")
+        assert g0.title_speaker_name == "Emergency Food"
+        assert [ln.dialog_node_id for ln in s35.conversations[2].lines] == [8801, 8802]
+        gdp = d.get_pool_page("global_dialog", locale="EN").conversations
+        assert [[ln.dialog_node_id for ln in c.lines] for c in gdp] == [[600999]]
+        rmp = d.get_pool_page("reminder", locale="EN").conversations
+        assert [[ln.dialog_node_id for ln in c.lines] for c in rmp] == [[8899]]
+        assert "talk_type:NARRATOR" not in {c.collection_id for c in d.list_collections()}
+        cl = d.changelog(locale="EN")
+        e0 = cl.entries[0]
+        assert len(cl.entries) == 1 and isinstance(e0, q.DialogueChangelogEntry)
+        assert (e0.collection.collection_id, e0.collection.chapter_id) == ("quest:351", 1001)
+        assert (e0.is_bounded, e0.is_new_collection, e0.new_line_count) == (True, False, 1)
 
 
 def test_dialogue_codex_quest_dialog_attribution_and_duplicate_talk_suppression() -> None:
-    quests = {10: _raw_quest(10, "AQ", title_hash=8000)}
-    quest_bins = {
-        10: {
-            "id": 10,
-            "subquests": [{"sub_id": 1001, "order": 1, "desc_hash": 8001}],
-            "talks": [{"talk_id": 100, "init_dialog": 10001}],
-            "dialog_list": [_dialog_node(20001, 9002)],
-        }
-    }
-    talks = [
-        _raw_talk(100, "Quest/100.json", [_dialog_node(10001, 9001)]),
-        _raw_talk(101, "FreeGroup/101.json", [_dialog_node(10001, 9001)], talk_type="FREE"),
-        _raw_talk(102, "FreeGroup/102.json", [_dialog_node(20001, 9002)], talk_type="FREE"),
-        _raw_talk(201, "Npc/201.json", [_dialog_node(30001, 9003)], talk_type="FREE"),
-        _raw_talk(202, "Npc/202.json", [_dialog_node(30001, 9003)], talk_type="FREE"),
-    ]
-    codex_q10 = {
-        "quest_id": 10,
-        "subquests": [
-            {
-                "title_hash": 8001,
-                "items": [
-                    {
-                        "item_id": 1,
-                        "item_type": "SingleDialog",
-                        "next_item_ids": [2],
-                        "dialogs": [{"sound_id": 10001, "text_hash": 9001}],
-                    },
-                    {
-                        "item_id": 2,
-                        "item_type": "SingleDialog",
-                        "next_item_ids": [3],
-                        "dialogs": [{"sound_id": 20001, "text_hash": 9002}],
-                    },
-                    {
-                        "item_id": 3,
-                        "item_type": "SingleDialog",
-                        "dialogs": [{"sound_id": 30001, "text_hash": 9003}],
-                    },
-                ],
-            }
-        ],
-    }
-    raw = _raw_snapshot(
-        quests=quests,
-        ordinary_talks=talks,
-        quest_binoutputs=quest_bins,
-        codex_quests={10: codex_q10},
-    )
-    textmap = {str(k): f"t{k}" for k in (8000, 8001, 9001, 9002, 9003)}
-    built = _assemble_snapshot(raw, (9001, 9002, 9003), textmap)
-    q10_convs = [c for c in built.conversations if c.collection_id == "quest:10"]
-    assert [(c.source_kind, c.talk_id, c.subquest_id, c.link_source) for c in q10_convs] == [
-        ("talk", 100, 1001, "quest_talk"),
-        ("quest_dialog", None, 1001, "quest_dialog"),
-        ("talk", 201, 1001, "codex_quest"),
-    ]
-    narrator_tids = {
-        c.talk_id for c in built.conversations if c.collection_id == "talk_type:NARRATOR"
-    }
-    other_tids = {c.talk_id for c in built.conversations if c.collection_id == "talk_type:OTHER"}
-    assert narrator_tids == {101, 102}
-    assert other_tids == {202}
+    sq = [{"sub_id": 1001, "order": 1, "desc_hash": 8001}]
+    tk = [{"talk_id": 100, "init_dialog": 10001}]
+    q10 = {"id": 10, "subquests": sq, "talks": tk, "dialog_list": [_dn(20001, 9002)]}
+    ts1 = ((100, "Quest", 10001, 9001, None), (101, "FreeGroup", 10001, 9001, "FREE"))
+    ts2 = ((102, "FreeGroup", 20001, 9002, "FREE"), (201, "Npc", 30001, 9003, "FREE"))
+    ts = (*ts1, *ts2, (202, "Npc", 30001, 9003, "FREE"))
+    tks = [_rt(t, f"{d}/{t}.json", [_dn(n, h)], talk_type=tt) for t, d, n, h, tt in ts]
+    cx = {10: _cx(10, 8001, ((10001, 9001, False), (20001, 9002, False), (30001, 9003, False)))}
+    raw = _snap(q={10: _rq(10, "AQ", title_hash=8000)}, ot=tks, qb={10: q10}, cx=cx)
+    tm = {str(k): f"t{k}" for k in (8000, 8001, 9001, 9002, 9003)}
+    built = _asm(raw, (9001, 9002, 9003), tm)
+    q10_c = [c for c in built.conversations if c.collection_id == "quest:10"]
+    got = [(c.source_kind, c.talk_id, c.subquest_id, c.link_source) for c in q10_c]
+    e1, e2 = ("talk", 100, 1001, "quest_talk"), ("quest_dialog", None, 1001, "quest_dialog")
+    assert got == [e1, e2, ("talk", 201, 1001, "codex_quest")]
+    nar = {c.talk_id for c in built.conversations if c.collection_id == "talk_type:NARRATOR"}
+    oth = {c.talk_id for c in built.conversations if c.collection_id == "talk_type:OTHER"}
+    assert nar == {101, 102} and oth == {202}
 
 
 def test_dialogue_cutscene_subtitles_and_empty_quest_orphan_chapter(tmp_path: Path) -> None:
-    v72 = encode_version("7.2")
-    chapters = {
-        1003: {"id": 1003, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8200, "num_hash": 8201},
-        9999: {"id": 9999, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8202},
-    }
-    activities = {5001: {"activity_id": 5001, "name_hash": 8205}}
-    quests = {
-        394: _raw_quest(394, None, chapter_id=1003, activity_id=5001, title_hash=8210),
-        395: _raw_quest(395, None, chapter_id=1003, title_hash=8211),
-    }
-    quest_bins: dict[int, object] = {
-        394: {
-            "id": 394,
-            "subquests": [
-                {
-                    "sub_id": 39400,
-                    "order": 0,
-                    "desc_hash": 8219,
-                    "finish_conds": [{"type": "QUEST_CONTENT_FINISH_PLOT", "param": [39400]}],
-                },
-                {
-                    "sub_id": 39401,
-                    "order": 1,
-                    "desc_hash": 8220,
-                    "finish_conds": [{"type": "QUEST_CONTENT_FINISH_PLOT", "param": [39401]}],
-                },
-            ],
-            "talks": [],
-        }
-    }
-    cutscene_subtitles = {
-        39400: {
-            "cutscene_id": 39400,
-            "subtitle_keys": ["Cs_MDAQ071_EmptySrt"],
-        },
-        39401: {
-            "cutscene_id": 39401,
-            "subtitle_keys": ["Cs_MDAQ071_Davalin_Boy", "Cs_MDAQ071_Davalin_Girl"],
-        },
-        39402: {
-            "cutscene_id": 39402,
-            "subtitle_keys": ["Cs_MDAQ071_Epilogue"],
-        },
-    }
-    raw = _raw_snapshot(
-        chapters=chapters,
-        activities=activities,
-        quests=quests,
-        quest_binoutputs=quest_bins,
-        cutscene_subtitles=cutscene_subtitles,
+    c1 = {"id": 1003, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8200, "num_hash": 8201}
+    c2 = {"id": 9999, "style": "CHAPTER_STYLE_TYPE_AQ", "title_hash": 8202}
+    q394 = _rq(394, None, chapter_id=1003, activity_id=5001, title_hash=8210)
+    qs = {394: q394, 395: _rq(395, None, chapter_id=1003, title_hash=8211)}
+    fc, sk_ = "QUEST_CONTENT_FINISH_PLOT", "sub_id order desc_hash finish_conds"
+    f0, f1 = [{"type": fc, "param": [39400]}], [{"type": fc, "param": [39401]}]
+    sqs = [fx.row(sk_, (39400, 0, 8219, f0)), fx.row(sk_, (39401, 1, 8220, f1))]
+    s_boy, s_girl = "Cs_MDAQ071_Davalin_Boy", "Cs_MDAQ071_Davalin_Girl"
+    c0 = {"cutscene_id": 39400, "subtitle_keys": ["Cs_MDAQ071_EmptySrt"]}
+    c1_ = {"cutscene_id": 39401, "subtitle_keys": [s_boy, s_girl]}
+    c2_ = {"cutscene_id": 39402, "subtitle_keys": ["Cs_MDAQ071_Epilogue"]}
+    act = {5001: {"activity_id": 5001, "name_hash": 8205}}
+    qb, cs = {394: {"id": 394, "subquests": sqs, "talks": []}}, {39400: c0, 39401: c1_, 39402: c2_}
+    raw = _snap(q=qs, ch={1003: c1, 9999: c2}, act=act, qb=qb, cs=cs)
+    tm_c, tm_e = _tm(
+        "8200:巨龙与自由之歌/Song of the Dragon and Freedom|8201:序章 第三幕/Prologue: Act III|"
+        "8202:空章节/Orphan Chapter|8205:风龙活动/Stormterror Event|8210:终幕/Finale|"
+        "8211:无台词后续/Silent Epilogue|8219:空白过渡动画/Silent Cutscene|"
+        "8220:观看过场动画/Watch Cutscene"
     )
-    tm_chs = {
-        "8200": "巨龙与自由之歌",
-        "8201": "序章 第三幕",
-        "8202": "空章节",
-        "8205": "风龙活动",
-        "8210": "终幕",
-        "8211": "无台词后续",
-        "8219": "空白过渡动画",
-        "8220": "观看过场动画",
-    }
-    tm_en = {
-        "8200": "Song of the Dragon and Freedom",
-        "8201": "Prologue: Act III",
-        "8202": "Orphan Chapter",
-        "8205": "Stormterror Event",
-        "8210": "Finale",
-        "8211": "Silent Epilogue",
-        "8219": "Silent Cutscene",
-        "8220": "Watch Cutscene",
-    }
-    dtexts: list[bm.DistinctTextRow] = []
-    trecords: list[bm.TextRecordRow] = []
-    sub_ids_chs: dict[str, int] = {}
-    sub_ids_en: dict[str, int] = {}
-    sub_entries: tuple[tuple[str, str, str | None], ...] = (
-        ("Cs_MDAQ071_Davalin_Boy", "特瓦林飞向天空（空）", "Dvalin soars skyward (Boy)"),
-        ("Cs_MDAQ071_Davalin_Girl", "特瓦林飞向天空（荧）", "Dvalin soars skyward (Girl)"),
-        ("Cs_MDAQ071_Epilogue", "风停了", None),
+    rows: list[tuple[int, Locale, str, str]] = [
+        (1, "CHS", s_boy, "特瓦林飞向天空（空）"),
+        (2, "EN", s_boy, "Dvalin soars skyward (Boy)"),
+        (3, "CHS", s_girl, "特瓦林飞向天空（荧）"),
+        (4, "EN", s_girl, "Dvalin soars skyward (Girl)"),
+        (5, "CHS", "Cs_MDAQ071_Epilogue", "风停了"),
+    ]
+    dts = [fx.dt(i, b, lc, "Subtitle") for i, lc, _, b in rows]
+    trs = [fx.tr(i, sk, lc, "Subtitle") for i, lc, sk, _ in rows]
+    sc = {sk: i for i, lc, sk, _ in rows if lc == "CHS"}
+    se = {sk: i for i, lc, sk, _ in rows if lc == "EN"}
+    built = asm.build_dialogue_snapshot(raw, {}, {}, sc, se, tm_c, tm_e, substitutions=_SUBS)
+    vsk = frozenset(k for cs_ in raw.cutscene_subtitles.values() for k in cs_.subtitle_keys)
+    pre_fn = partial(asm.build_preassembled_dialogue_snapshot, valid_text_hashes=frozenset())
+    pre = pre_fn(
+        raw, valid_subtitle_keys=vsk, raw_textmap_chs=tm_c, raw_textmap_en=tm_e, substitutions=_SUBS
     )
-    next_did = 1
-    for skey, s_chs, s_en in sub_entries:
-        for loc, body, id_map in (("CHS", s_chs, sub_ids_chs), ("EN", s_en, sub_ids_en)):
-            if body is None:
-                continue
-            did, next_did = next_did, next_did + 1
-            id_map[skey] = did
-            dtexts.append(
-                bm.DistinctTextRow(
-                    doc_id=did,
-                    locale=loc,
-                    text_source="Subtitle",
-                    text=body,
-                    value_first_seen_code=v72,
-                    in_latest_rel=True,
-                    in_latest_beta=False,
-                    has_rel=True,
-                )
-            )
-            trecords.append(
-                bm.TextRecordRow(
-                    doc_id=did,
-                    locale=loc,
-                    text_source="Subtitle",
-                    text_key=skey,
-                    pair_first_seen_code=v72,
-                    spans_rel="7.2",
-                    spans_all="7.2",
-                    in_latest_rel=True,
-                    in_latest_beta=False,
-                    has_rel=True,
-                )
-            )
-    built = build_dialogue_snapshot(
-        raw,
-        doc_id_by_key_chs={},
-        doc_id_by_key_en={},
-        subtitle_doc_id_by_key_chs=sub_ids_chs,
-        subtitle_doc_id_by_key_en=sub_ids_en,
-        raw_textmap_chs=tm_chs,
-        raw_textmap_en=tm_en,
-        substitutions=fx.default_substitutions(),
-    )
-    pre = build_preassembled_dialogue_snapshot(
-        raw,
-        valid_text_hashes=frozenset(),
-        valid_subtitle_keys=frozenset(
-            k for cs in raw.cutscene_subtitles.values() for k in cs.subtitle_keys
-        ),
-        raw_textmap_chs=tm_chs,
-        raw_textmap_en=tm_en,
-        substitutions=fx.default_substitutions(),
-    )
-    patched = patch_preassembled_dialogue_result(
-        pre,
-        missing_keys=(),
-        doc_id_by_key_chs={},
-        doc_id_by_key_en={},
-        subtitle_doc_id_by_key_chs=sub_ids_chs,
-        subtitle_doc_id_by_key_en=sub_ids_en,
-    )
+    p_fn = asm.patch_preassembled_dialogue_result
+    patched = p_fn(pre, (), {}, {}, subtitle_doc_id_by_key_chs=sc, subtitle_doc_id_by_key_en=se)
     assert patched is not None and patched.quest_subtitles == built.quest_subtitles
-    assert [s.seq_idx for s in patched.quest_subtitles] == [0, 1, 2]
-    ver = bm.VersionRow(
-        code=v72,
-        label="7.2",
-        channel="REL",
-        seq_idx=0,
-        has_textmap=True,
-        has_readable=False,
-        has_subtitle=True,
-    )
-    text_res = fx.make_text_pipeline_result(
-        versions=[ver], distinct_texts=dtexts, text_records=trecords, latest_rel_code=v72
-    )
-    out_dir = tmp_path / "subtitle_bundle"
-    build_bundle_from_pipeline_result(
-        text_res, out_dir, dialogue=patched, heap_size=15_000_000, num_threads=1
-    )
-    with q.BundleSearcher(out_dir, manifest_sha256=None) as searcher:
-        dialogue = searcher.dialogue
-        assert [ch.chapter_id for ch in dialogue.list_chapters(locale="EN")] == [1003]
-        assert [
-            ch.chapter_id
-            for ch in dialogue.list_chapters(
-                locale="EN", chapter_style="CHAPTER_STYLE_TYPE_AQ", quest_family="AQ"
-            )
-        ] == [1003]
-        assert dialogue.list_chapters(locale="EN", chapter_style="CHAPTER_STYLE_TYPE_LQ") == []
-        chap = dialogue.get_chapter(1003, locale="EN")
-        assert [(qrow.quest_id, qrow.line_count, qrow.subtitle_count) for qrow in chap.quests] == [
+    assert [sub.seq_idx for sub in patched.quest_subtitles] == [0, 1, 2]
+    out = fx.quick_bundle(tmp_path / "sub_b", (("7.2", False, True),), dts, trs, dlg=patched)
+    with _open(out) as s:
+        d, lc_fn = s.dialogue, partial(s.dialogue.list_chapters, locale="EN")
+        assert [c.chapter_id for c in lc_fn()] == [1003]
+        aq_chs = lc_fn(chapter_style="CHAPTER_STYLE_TYPE_AQ", quest_family="AQ")
+        assert [c.chapter_id for c in aq_chs] == [1003]
+        assert lc_fn(chapter_style="CHAPTER_STYLE_TYPE_LQ") == []
+        cqs = d.get_chapter(1003, locale="EN").quests
+        assert [(r.quest_id, r.line_count, r.subtitle_count) for r in cqs] == [
             (394, 0, 3),
             (395, 0, 0),
         ]
-        q394_meta = dialogue.get_collection("quest:394", locale="EN")
-        assert (q394_meta.collection.quest_family, q394_meta.subtitle_count) == ("AQ", 3)
-        q394_c = dialogue.get_collection_content("quest:394", locale="EN")
-        assert isinstance(q394_c, q.QuestCollectionContent)
-        sq39401 = next(sq for sq in q394_c.subquests if sq.subquest_id == 39401)
-        assert [s.text_key for s in sq39401.subtitles] == [
-            "Cs_MDAQ071_Davalin_Boy",
-            "Cs_MDAQ071_Davalin_Girl",
-        ]
-        assert [(s.text_key, s.doc_id, s.text) for s in q394_c.unattached_subtitles] == [
-            ("Cs_MDAQ071_Epilogue", None, "")
-        ]
-        q395_c = dialogue.get_collection_content("quest:395", locale="EN")
-        assert isinstance(q395_c, q.QuestCollectionContent)
-        assert q395_c.subquests == [] and q395_c.unattached_conversations == []
-        by_ch = _search_en(searcher, query=q.FuzzyQuery(text="Dvalin"), chapter_id=1003)
-        assert by_ch.total == 2
-        ref0 = by_ch.hits[0].keys[0].dialogue_refs[0]
-        assert (
-            ref0.source_kind,
-            ref0.collection_id,
-            ref0.chapter_id,
-            ref0.chapter_num,
-            ref0.chapter_title,
-            ref0.activity_id,
-            ref0.jump_kind,
-        ) == (
-            "subtitle",
-            "quest:394",
-            1003,
-            "Prologue: Act III",
-            "Song of the Dragon and Freedom",
-            5001,
-            "collection",
-        )
-        browse_ch = _search_en(searcher, chapter_id=1003)
-        assert browse_ch.total == 2
-        browse_act = _search_en(searcher, activity_id=5001)
-        assert browse_act.total == 2
-        by_act_chs = searcher.text.search(
-            q.SearchRequest(query=q.FuzzyQuery(text="风停了"), locale="CHS", activity_id=5001)
-        )
-        assert by_act_chs.total == 1 and by_act_chs.hits[0].text_source == "Subtitle"
-        dk_sub = searcher.text.doc_keys(
-            q.DocKeysRequest(doc_id=by_ch.hits[0].doc_id, locale="EN", activity_id=5001)
-        )
-        assert dk_sub.total == 1 and dk_sub.keys[0].dialogue_refs[0].source_kind == "subtitle"
-        assert _search_en(searcher, speaker_name="Paimon").total == 0
-        by_coll_chs = searcher.text.search(
-            q.SearchRequest(
-                query=q.FuzzyQuery(text="风停了"), locale="CHS", collection_id="quest:394"
-            )
-        )
-        assert by_coll_chs.total == 1 and by_coll_chs.hits[0].text_source == "Subtitle"
+        qm = d.get_collection("quest:394", locale="EN")
+        assert (qm.collection.quest_family, qm.subtitle_count) == ("AQ", 3)
+        q394 = d.get_collection_content("quest:394", locale="EN")
+        assert isinstance(q394, q.QuestCollectionContent)
+        sq1 = next(sq for sq in q394.subquests if sq.subquest_id == 39401)
+        assert [x.text_key for x in sq1.subtitles] == [s_boy, s_girl]
+        exp_u = [("Cs_MDAQ071_Epilogue", None, "")]
+        assert [(x.text_key, x.doc_id, x.text) for x in q394.unattached_subtitles] == exp_u
+        q395 = d.get_collection_content("quest:395", locale="EN")
+        assert isinstance(q395, q.QuestCollectionContent)
+        assert q395.subquests == [] and q395.unattached_conversations == []
+        by_ch = _search(s, query=q.FuzzyQuery(text="Dvalin"), chapter_id=1003)
+        assert by_ch.total == 2 and _search(s, speaker_name="Paimon").total == 0
+        r0 = by_ch.hits[0].keys[0].dialogue_refs[0]
+        assert (r0.source_kind, r0.collection_id, r0.chapter_id) == ("subtitle", "quest:394", 1003)
+        assert (r0.activity_id, r0.jump_kind) == (5001, "collection")
+        assert r0.chapter_num == "Prologue: Act III"
+        assert r0.chapter_title == "Song of the Dragon and Freedom"
+        assert _search(s, chapter_id=1003).total == 2 and _search(s, activity_id=5001).total == 2
+        ba = _search(s, "CHS", query=q.FuzzyQuery(text="风停了"), activity_id=5001)
+        bc = _search(s, "CHS", query=q.FuzzyQuery(text="风停了"), collection_id="quest:394")
+        assert ba.total == bc.total == 1
+        assert ba.hits[0].text_source == bc.hits[0].text_source == "Subtitle"
+        dreq = q.DocKeysRequest(doc_id=by_ch.hits[0].doc_id, locale="EN", activity_id=5001)
+        dk = s.text.doc_keys(dreq)
+        assert dk.total == 1 and dk.keys[0].dialogue_refs[0].source_kind == "subtitle"
 
 
 def test_dialogue_reading_endpoints_secondary_locale(
     compiled_bundle_rel_beta: _Bundle,
 ) -> None:
-    aq_id = f"quest:{fx.MQ_AQ_START}"
-    anec_id = f"anecdote:{fx.ANECDOTE_NEW_ID}"
-    act_id = f"activity_talk:{fx.ACTIVITY_ID}"
-    with q.BundleSearcher(compiled_bundle_rel_beta[0], manifest_sha256=None) as searcher:
-        dialogue = searcher.dialogue
-        for primary, expected_sec in (("CHS", "EN"), ("EN", "CHS")):
-            base_quest = dialogue.get_collection_content(aq_id, locale=primary)
-            other_quest = dialogue.get_collection_content(aq_id, locale=expected_sec)
-            dual_quest = dialogue.get_collection_content(
-                aq_id, locale=primary, secondary_locale=expected_sec
-            )
-            assert isinstance(base_quest, q.QuestCollectionContent)
-            assert isinstance(other_quest, q.QuestCollectionContent)
-            assert isinstance(dual_quest, q.QuestCollectionContent)
-            assert base_quest.secondary_locale is None
-            assert dual_quest.secondary_locale == expected_sec
-            assert all(
-                sq.secondary is None
-                and all(sub.secondary is None for sub in sq.subtitles)
-                and all(ln.secondary is None for conv in sq.conversations for ln in conv.lines)
-                for sq in base_quest.subquests
-            )
-            for dual_sq, other_sq in zip(dual_quest.subquests, other_quest.subquests, strict=True):
-                assert dual_sq.secondary == q.SubquestSecondary(
-                    desc=other_sq.desc, step_desc=other_sq.step_desc
-                )
-                for dual_sub, other_sub in zip(dual_sq.subtitles, other_sq.subtitles, strict=True):
-                    assert dual_sub.secondary == q.SubtitleSecondary(
-                        doc_id=other_sub.doc_id,
-                        text=other_sub.text,
-                    )
-                for dual_conv, other_conv in zip(
-                    dual_sq.conversations, other_sq.conversations, strict=True
-                ):
-                    for dual_ln, other_ln in zip(dual_conv.lines, other_conv.lines, strict=True):
-                        assert dual_ln.secondary == q.DialogueLineSecondary(
-                            doc_id=other_ln.doc_id,
-                            text=other_ln.text,
-                            rubies=other_ln.rubies,
-                            speaker_name=other_ln.speaker_name,
-                            override_speaker_name=other_ln.override_speaker_name,
-                            title_speaker_name=other_ln.title_speaker_name,
-                        )
-
-            base_flat = dialogue.get_collection_content(anec_id, locale=primary)
-            other_flat = dialogue.get_collection_content(anec_id, locale=expected_sec)
-            dual_flat = dialogue.get_collection_content(
-                anec_id, locale=primary, secondary_locale=expected_sec
-            )
-            assert isinstance(base_flat, q.FlatCollectionContent)
-            assert isinstance(other_flat, q.FlatCollectionContent)
-            assert isinstance(dual_flat, q.FlatCollectionContent)
-            assert base_flat.secondary_locale is None
-            assert dual_flat.secondary_locale == expected_sec
-            assert all(
-                ln.secondary is None for conv in base_flat.conversations for ln in conv.lines
-            )
-            assert dual_flat.conversations[0].lines[0].secondary == q.DialogueLineSecondary(
-                doc_id=other_flat.conversations[0].lines[0].doc_id,
-                text=other_flat.conversations[0].lines[0].text,
-                rubies=other_flat.conversations[0].lines[0].rubies,
-                speaker_name=other_flat.conversations[0].lines[0].speaker_name,
-                override_speaker_name=other_flat.conversations[0].lines[0].override_speaker_name,
-                title_speaker_name=other_flat.conversations[0].lines[0].title_speaker_name,
-            )
-
-            base_page = dialogue.get_pool_page("global_dialog", locale=primary, limit=1)
-            other_page = dialogue.get_pool_page("global_dialog", locale=expected_sec, limit=1)
-            dual_page = dialogue.get_pool_page(
-                "global_dialog", locale=primary, limit=1, secondary_locale=expected_sec
-            )
-            empty_dual_page = dialogue.get_pool_page(
-                "global_dialog", locale=primary, limit=0, secondary_locale=expected_sec
-            )
-            assert base_page.secondary_locale is None and base_page.total_conversations == 2
-            assert all(
-                ln.secondary is None for conv in base_page.conversations for ln in conv.lines
-            )
-            assert dual_page.secondary_locale == expected_sec
-            assert dual_page.total_conversations == 2
-            assert empty_dual_page.secondary_locale == expected_sec
-            assert empty_dual_page.conversations == []
-            assert dual_page.conversations[0].lines[0].secondary is not None
-            assert (
-                dual_page.conversations[0].lines[0].secondary.text
-                == other_page.conversations[0].lines[0].text
-            )
-
-            base_win = dialogue.get_pool_window("global_dialog", 60003, radius=0, locale=primary)
-            other_win = dialogue.get_pool_window(
-                "global_dialog", 60003, radius=0, locale=expected_sec
-            )
-            dual_win = dialogue.get_pool_window(
-                "global_dialog", 60003, radius=0, locale=primary, secondary_locale=expected_sec
-            )
-            assert base_win.secondary_locale is None and base_win.total_conversations == 2
-            assert all(ln.secondary is None for conv in base_win.conversations for ln in conv.lines)
-            assert dual_win.secondary_locale == expected_sec
-            assert dual_win.total_conversations == 2
-            assert dual_win.conversations[0].lines[0].secondary is not None
-            assert (
-                dual_win.conversations[0].lines[0].secondary.text
-                == other_win.conversations[0].lines[0].text
-            )
-
-            quest_conv_key = base_quest.subquests[0].conversations[0].conversation_key
-            base_conv = dialogue.get_conversation(quest_conv_key, locale=primary)
-            other_conv = dialogue.get_conversation(quest_conv_key, locale=expected_sec)
-            dual_conv = dialogue.get_conversation(
-                quest_conv_key, locale=primary, secondary_locale=expected_sec
-            )
-            assert base_conv.secondary_locale is None and base_conv.secondary is None
-            assert all(ln.secondary is None for ln in base_conv.conversation.lines)
-            assert dual_conv.secondary_locale == expected_sec
-            assert dual_conv.secondary == q.ConversationContextSecondary(
-                collection_title=other_conv.collection_title,
-                subquest_desc=other_conv.subquest_desc,
-                subquest_step_desc=other_conv.subquest_step_desc,
-                chapter_num=other_conv.chapter_num,
-                chapter_title=other_conv.chapter_title,
-                activity_title=other_conv.activity_title,
-            )
-            assert dual_conv.conversation.lines[0].secondary is not None
-            assert (
-                dual_conv.conversation.lines[0].secondary.text
-                == other_conv.conversation.lines[0].text
-            )
-
-            pool_conv_key = base_win.target_conversation_key
-            other_pool_conv = dialogue.get_conversation(pool_conv_key, locale=expected_sec)
-            dual_pool_conv = dialogue.get_conversation(
-                pool_conv_key, locale=primary, secondary_locale=expected_sec
-            )
-            assert dual_pool_conv.secondary == q.ConversationContextSecondary(
-                collection_title=other_pool_conv.collection_title,
-                subquest_desc=None,
-                subquest_step_desc=None,
-                chapter_num=None,
-                chapter_title=None,
-                activity_title=None,
-            )
-
-            act_content = dialogue.get_collection_content(act_id, locale=primary)
-            assert isinstance(act_content, q.FlatCollectionContent)
-            act_conv_key = act_content.conversations[0].conversation_key
-            other_act_conv = dialogue.get_conversation(act_conv_key, locale=expected_sec)
-            dual_act_conv = dialogue.get_conversation(
-                act_conv_key, locale=primary, secondary_locale=expected_sec
-            )
-            assert dual_act_conv.activity_id == fx.ACTIVITY_ID
-            assert dual_act_conv.secondary == q.ConversationContextSecondary(
-                collection_title=other_act_conv.collection_title,
-                subquest_desc=None,
-                subquest_step_desc=None,
-                chapter_num=None,
-                chapter_title=None,
-                activity_title=other_act_conv.activity_title,
-            )
-            for call in (
-                lambda p=primary: dialogue.get_collection_content(
-                    aq_id, locale=p, secondary_locale=p
-                ),
-                lambda p=primary: dialogue.get_pool_page(
-                    "global_dialog", locale=p, secondary_locale=p
-                ),
-                lambda p=primary: dialogue.get_pool_window(
-                    "global_dialog", 60003, radius=0, locale=p, secondary_locale=p
-                ),
-                lambda p=primary, ck=quest_conv_key: dialogue.get_conversation(
-                    ck, locale=p, secondary_locale=p
-                ),
-            ):
-                fx.assert_raises(ValueError, call)
+    aq, anec = f"quest:{fx.MQ_AQ_START}", f"anecdote:{fx.ANECDOTE_NEW_ID}"
+    act, gd = f"activity_talk:{fx.ACTIVITY_ID}", "global_dialog"
+    qcc, fcc = q.QuestCollectionContent, q.FlatCollectionContent
+    with _open(compiled_bundle_rel_beta) as s:
+        d = s.dialogue
+        gct, gp = d.get_collection_content, d.get_pool_page
+        gw, gv = d.get_pool_window, d.get_conversation
+        for pri, sec in (("CHS", "EN"), ("EN", "CHS")):
+            bq, oq, dq = _tri(gct, pri, sec, aq)
+            assert isinstance(bq, qcc) and isinstance(oq, qcc) and isinstance(dq, qcc)
+            assert bq.secondary_locale is None and dq.secondary_locale == sec
+            for sq in bq.subquests:
+                assert sq.secondary is None and all(sb.secondary is None for sb in sq.subtitles)
+                assert all(ln.secondary is None for c in sq.conversations for ln in c.lines)
+            for dsq, osq in zip(dq.subquests, oq.subquests, strict=True):
+                assert dsq.secondary == q.SubquestSecondary(desc=osq.desc, step_desc=osq.step_desc)
+                for dsb, osb in zip(dsq.subtitles, osq.subtitles, strict=True):
+                    assert dsb.secondary == q.SubtitleSecondary(doc_id=osb.doc_id, text=osb.text)
+                for dc, oc in zip(dsq.conversations, osq.conversations, strict=True):
+                    assert [ln.secondary for ln in dc.lines] == [_dls_ln(ln) for ln in oc.lines]
+            bf, of, df = _tri(gct, pri, sec, anec)
+            assert isinstance(bf, fcc) and isinstance(of, fcc) and isinstance(df, fcc)
+            assert bf.secondary_locale is None and df.secondary_locale == sec
+            assert all(ln.secondary is None for c in bf.conversations for ln in c.lines)
+            assert df.conversations[0].lines[0].secondary == _dls_ln(of.conversations[0].lines[0])
+            ep = gp(gd, locale=pri, limit=0, secondary_locale=sec)
+            assert ep.secondary_locale == sec and ep.conversations == []
+            p_p = _tri(gp, pri, sec, gd, limit=1)
+            bw, ow, dw = _tri(gw, pri, sec, gd, 60003, radius=0)
+            for bp, op, dp_ in (p_p, (bw, ow, dw)):
+                assert bp.secondary_locale is None and bp.total_conversations == 2
+                assert all(ln.secondary is None for c in bp.conversations for ln in c.lines)
+                assert dp_.secondary_locale == sec and dp_.total_conversations == 2
+                l0 = dp_.conversations[0].lines[0].secondary
+                assert l0 is not None and l0.text == op.conversations[0].lines[0].text
+            qck = bq.subquests[0].conversations[0].conversation_key
+            bc_, oc_, dc_ = _tri(gv, pri, sec, qck)
+            assert bc_.secondary_locale is None and bc_.secondary is None
+            assert all(ln.secondary is None for ln in bc_.conversation.lines)
+            assert dc_.secondary_locale == sec and dc_.secondary == _ccs(oc_, full=True)
+            l_dc = dc_.conversation.lines[0].secondary
+            assert l_dc is not None and l_dc.text == oc_.conversation.lines[0].text
+            pck = bw.target_conversation_key
+            assert gv(pck, locale=pri, secondary_locale=sec).secondary == _ccs(gv(pck, locale=sec))
+            ac_ = gct(act, locale=pri)
+            assert isinstance(ac_, fcc)
+            ack = ac_.conversations[0].conversation_key
+            dac, oac = gv(ack, locale=pri, secondary_locale=sec), gv(ack, locale=sec)
+            assert dac.activity_id == fx.ACTIVITY_ID and dac.secondary == _ccs(oac, act=True)
+            for fn, a in ((gct, aq), (gp, gd), (gv, qck)):
+                fx.assert_raises(ValueError, fn, a, locale=pri, secondary_locale=pri)
+            fx.assert_raises(ValueError, gw, gd, 60003, radius=0, locale=pri, secondary_locale=pri)
 
 
 def test_dialogue_secondary_missing_text_rubies_and_speaker_dedup(tmp_path: Path) -> None:
-    v72 = encode_version("7.2")
-    ver = bm.VersionRow(
-        code=v72,
-        label="7.2",
-        channel="REL",
-        seq_idx=0,
-        has_textmap=True,
-        has_readable=False,
-        has_subtitle=True,
-    )
-    en_ruby_json = json.dumps([{"offset": 0, "text": "note", "kind": "S"}])
-    chs_ruby_json = json.dumps([{"offset": 0, "text": "注", "kind": "S"}])
-    dt_specs: tuple[tuple[int, Locale, str, str, str], ...] = (
+    en_r = json.dumps([{"offset": 0, "text": "note", "kind": "S"}])
+    ch_r = json.dumps([{"offset": 0, "text": "注", "kind": "S"}])
+    s_t: list[tuple[int, Locale, fx.Src, str, str]] = [
         (1, "CHS", "TextMap", "仅有中文文本", ""),
-        (2, "CHS", "TextMap", "提瓦特", chs_ruby_json),
-        (3, "EN", "TextMap", "Teyvat", en_ruby_json),
-        (4, "CHS", "Subtitle", "过场字幕一", ""),
-        (5, "CHS", "Subtitle", "过场字幕二", ""),
-        (6, "EN", "Subtitle", "Cutscene Two", ""),
-    )
-    dtexts = [
-        msgspec.convert(
-            {
-                "doc_id": did,
-                "locale": loc,
-                "text_source": src,
-                "text": txt,
-                "ruby_json": rj,
-                "value_first_seen_code": v72,
-                "in_latest_rel": True,
-                "in_latest_beta": False,
-                "has_rel": True,
-            },
-            bm.DistinctTextRow,
-        )
-        for did, loc, src, txt, rj in dt_specs
+        (2, "CHS", "TextMap", "提瓦特", ch_r),
+        (3, "EN", "TextMap", "Teyvat", en_r),
     ]
-    trecords = [
-        msgspec.convert(
-            {
-                "doc_id": did,
-                "locale": loc,
-                "text_source": src,
-                "text_key": f"k{did}",
-                "pair_first_seen_code": v72,
-                "spans_rel": "7.2",
-                "spans_all": "7.2",
-                "in_latest_rel": True,
-                "in_latest_beta": False,
-                "has_rel": True,
-            },
-            bm.TextRecordRow,
-        )
-        for did, loc, src, _, _ in dt_specs
-    ]
-    dialogue = msgspec.convert(
-        _DLG_EMPTY
-        | {
-            "version": "7.2",
-            "speakers": [
-                {
-                    "speaker_id": 1,
-                    "name_chs": "安柏",
-                    "name_en": "Amber",
-                    "line_count": 2,
-                },
-                {
-                    "speaker_id": 2,
-                    "name_chs": "侦察骑士安柏",
-                    "name_en": "Amber",
-                    "line_count": 0,
-                    "override_line_count": 1,
-                },
-                {
-                    "speaker_id": 3,
-                    "name_chs": "侦察骑士",
-                    "name_en": "Outrider",
-                    "line_count": 0,
-                    "title_line_count": 1,
-                },
-            ],
-            "collections": [
-                {
-                    "collection_id": "quest:901",
-                    "kind": "quest",
-                    "quest_family": "WQ",
-                    "sort_order": 0,
-                    "source_id": 901,
-                    "title_chs": "测试任务",
-                    "title_en": "Test Quest",
-                    "line_count": 2,
-                    "conversation_count": 1,
-                }
-            ],
-            "quests": [{"quest_id": 901, "collection_id": "quest:901"}],
-            "subquests": [
-                {
-                    "subquest_id": 90101,
-                    "quest_id": 901,
-                    "sub_order": 1,
-                    "desc_chs": "仅中文目标",
-                    "desc_en": "",
-                    "step_desc_chs": "步骤",
-                    "step_desc_en": "Step",
-                }
-            ],
-            "quest_subtitles": [
-                {
-                    "quest_id": 901,
-                    "subquest_id": 90101,
-                    "cutscene_id": 1,
-                    "subtitle_key": "SubMissingEn",
-                    "seq_idx": 0,
-                    "doc_id_chs": 4,
-                    "doc_id_en": None,
-                },
-                {
-                    "quest_id": 901,
-                    "subquest_id": 90101,
-                    "cutscene_id": 2,
-                    "subtitle_key": "SubTwo",
-                    "seq_idx": 1,
-                    "doc_id_chs": 5,
-                    "doc_id_en": 6,
-                },
-            ],
-            "conversations": [
-                {
-                    "conversation_id": 1,
-                    "conv_key": "quest:901/talk:1",
-                    "collection_id": "quest:901",
-                    "subquest_id": 90101,
-                    "source_kind": "talk",
-                    "talk_id": 1,
-                    "seq_idx": 0,
-                    "line_count": 2,
-                }
-            ],
-            "dialogue_lines": [
-                {
-                    "line_id": 1,
-                    "conversation_id": 1,
-                    "collection_id": "quest:901",
-                    "seq_idx": 0,
-                    "dialog_node_id": 1001,
-                    "text_key": "k1",
-                    "doc_id_chs": 1,
-                    "doc_id_en": None,
-                    "speaker_id": 1,
-                },
-                {
-                    "line_id": 2,
-                    "conversation_id": 1,
-                    "collection_id": "quest:901",
-                    "seq_idx": 1,
-                    "dialog_node_id": 1002,
-                    "text_key": "k2",
-                    "doc_id_chs": 2,
-                    "doc_id_en": 3,
-                    "speaker_id": 1,
-                    "override_speaker_id": 2,
-                    "title_speaker_id": 3,
-                },
-            ],
-        },
-        dm.DialogueBuildResult,
-    )
-    text_res = fx.make_text_pipeline_result(
-        versions=[ver], distinct_texts=dtexts, text_records=trecords, latest_rel_code=v72
-    )
-    out_dir = tmp_path / "secondary_edge_bundle"
-    build_bundle_from_pipeline_result(
-        text_res, out_dir, dialogue=dialogue, heap_size=15_000_000, num_threads=1
-    )
-    with q.BundleSearcher(out_dir, manifest_sha256=None) as searcher:
-        content = searcher.dialogue.get_collection_content(
-            "quest:901", locale="CHS", secondary_locale="EN"
-        )
-        assert isinstance(content, q.QuestCollectionContent)
-        assert content.secondary_locale == "EN"
-        sq = content.subquests[0]
+    s_t += [(4, "CHS", "Subtitle", "过场字幕一", ""), (5, "CHS", "Subtitle", "过场字幕二", "")]
+    s_t.append((6, "EN", "Subtitle", "Cutscene Two", ""))
+    dts = [fx.dt(i, t, lc, sr, ruby_json=rj) for i, lc, sr, t, rj in s_t]
+    trs = [fx.tr(i, f"k{i}", lc, sr) for i, lc, sr, _, _ in s_t]
+    qs_k = "quest_id subquest_id cutscene_id subtitle_key seq_idx doc_id_chs doc_id_en"
+    qsr = ((901, 90101, 1, "SubMissingEn", 0, 4, None), (901, 90101, 2, "SubTwo", 1, 5, 6))
+    qsubs = [msgspec.convert(fx.row(qs_k, r), dm.QuestSubtitleRecord) for r in qsr]
+    s1, s2 = dlg.spk(1, "安柏", "Amber", lines=2), dlg.spk(2, "侦察骑士安柏", "Amber", ov=1)
+    spks = [s1, s2, dlg.spk(3, "侦察骑士", "Outrider", title=1)]
+    l1_ = dlg.dline(1, 1, "quest:901", 0, 1001, "k1", 1, None, 1)
+    l2_ = dlg.dline(2, 1, "quest:901", 1, 1002, "k2", 2, 3, 1, ov_id=2, title_id=3)
+    cv = dlg.conv(1, "quest:901/talk:1", "quest:901", subquest_id=90101, talk_id=1, lines=2)
+    sq_r = dm.SubquestRecord(90101, 901, 1, "仅中文目标", "", "步骤", "Step")
+    colls, qs = [_qc(901, "测试任务", "Test Quest", n=2)], [dm.QuestRecord(901, "quest:901")]
+    dr = _dr(spks=spks, colls=colls, qs=qs, sqs=[sq_r], qsubs=qsubs, convs=[cv], lines=[l1_, l2_])
+    out = fx.quick_bundle(tmp_path / "sec_edge", (("7.2", False, True),), dts, trs, dlg=dr)
+    with _open(out) as s:
+        ct = s.dialogue.get_collection_content("quest:901", locale="CHS", secondary_locale="EN")
+        assert isinstance(ct, q.QuestCollectionContent) and ct.secondary_locale == "EN"
+        sq = ct.subquests[0]
         assert sq.secondary == q.SubquestSecondary(desc="", step_desc="Step")
-        line1, line2 = sq.conversations[0].lines
-        assert line1.secondary == q.DialogueLineSecondary(
-            doc_id=None,
-            text="",
-            rubies=[],
-            speaker_name="Amber",
-            override_speaker_name=None,
-            title_speaker_name=None,
-        )
-        assert (line2.speaker_name, line2.override_speaker_name, line2.title_speaker_name) == (
-            "安柏",
-            "侦察骑士安柏",
-            "侦察骑士",
-        )
-        assert line2.secondary == q.DialogueLineSecondary(
-            doc_id=3,
-            text="Teyvat",
-            rubies=[q.RubyAnnotation(offset=0, text="note", kind="S")],
-            speaker_name="Amber",
-            override_speaker_name=None,
-            title_speaker_name="Outrider",
-        )
-        sub1, sub2 = sq.subtitles
-        assert sub1.secondary == q.SubtitleSecondary(doc_id=None, text="")
-        assert sub2.secondary == q.SubtitleSecondary(doc_id=6, text="Cutscene Two")
+        l1, l2 = sq.conversations[0].lines
+        assert l1.secondary == _dls(None, "", "Amber")
+        assert (l2.speaker_name, l2.override_speaker_name) == ("安柏", "侦察骑士安柏")
+        assert l2.title_speaker_name == "侦察骑士"
+        r_en = [q.RubyAnnotation(offset=0, text="note", kind="S")]
+        assert l2.secondary == _dls(3, "Teyvat", "Amber", None, "Outrider", r_en)
+        s1_, s2_ = sq.subtitles
+        assert s1_.secondary == q.SubtitleSecondary(doc_id=None, text="")
+        assert s2_.secondary == q.SubtitleSecondary(doc_id=6, text="Cutscene Two")
 
 
 def test_dialogue_polish_dag_grouping_tags_and_first_seen(tmp_path: Path) -> None:
-    v09 = encode_version("0.9")
-    v65 = encode_version("6.5")
-    v72 = encode_version("7.2")
-    versions = [
-        bm.VersionRow(
-            code=v09,
-            label="0.9",
-            channel="REL",
-            seq_idx=0,
-            has_textmap=True,
-            has_readable=False,
-            has_subtitle=False,
-        ),
-        bm.VersionRow(
-            code=v65,
-            label="6.5",
-            channel="REL",
-            seq_idx=1,
-            has_textmap=True,
-            has_readable=False,
-            has_subtitle=False,
-        ),
-        bm.VersionRow(
-            code=v72,
-            label="7.2",
-            channel="REL",
-            seq_idx=2,
-            has_textmap=True,
-            has_readable=False,
-            has_subtitle=False,
-        ),
+    v09, v65, v72 = encode_version("0.9"), encode_version("6.5"), fx.V72
+    d1, d2 = fx.dt(1, "旧台词", "CHS", ver=v09), fx.dt(2, "Old Line", "EN", ver=v09)
+    dts = [d1, d2, fx.dt(3, "继续阅读", "CHS", ver=v72), fx.dt(4, "离开", "CHS", ver=v72)]
+    tr_f = partial(fx.tr, key="rehashed_k", ver=v65, spans="6.5-7.2")
+    trs = [tr_f(1, loc="CHS"), tr_f(2, loc="EN")]
+
+    def _ch(cid: int, nt: str, f: dlg.QF = "WQ", g: _IO = None, q_: int = 0) -> dm.ChapterRecord:
+        nc, ne, tc, te = nt.split("/")
+        cv = int(q_ > 0)
+        return dlg.chap(cid, f, tc, te, group_id=g, num=(nc, ne), quests=q_, convs=cv, lines=q_)
+
+    chs = [
+        _ch(10095, "山中好长日·第二章/Long Days II/地狱/Hell", q_=1),
+        _ch(10086, "山中好长日·序章/Long Days Prologue/魔山/Magic Mountain", q_=2),
+        _ch(10132, "山中好长日·第三章/Long Days III/审判/Judgement"),
+        _ch(10094, "山中好长日·第一章/Long Days I/天堂/Heaven"),
+        _ch(10181, "谐律上的咏叙诗·第三章/Canticles III/狂想曲/Rhapsody", g=10181),
+        _ch(10183, "谐律上的咏叙诗·序曲/Canticles Overture/诡镇之梦/Dream"),
+        _ch(10185, "谐律上的咏叙诗·终章/Canticles Finale/安魂曲/Requiem"),
+        _ch(10196, "奔霄颂玉轮·尾声/Lantern Epilogue/白马闲游记/Epilogue", "EQ", 10268),
+        _ch(10268, "奔霄颂玉轮 第一幕/Lantern Act I/在云间/Clouds", "EQ", 10268),
     ]
-    dtexts = [
-        msgspec.convert(
-            {
-                "doc_id": did,
-                "locale": loc,
-                "text_source": "TextMap",
-                "text": txt,
-                "ruby_json": "",
-                "value_first_seen_code": first_code,
-                "in_latest_rel": True,
-                "in_latest_beta": False,
-                "has_rel": True,
-            },
-            bm.DistinctTextRow,
-        )
-        for did, loc, txt, first_code in (
-            (1, "CHS", "旧台词", v09),
-            (2, "EN", "Old Line", v09),
-            (3, "CHS", "继续阅读", v72),
-            (4, "CHS", "离开", v72),
-        )
-    ]
-    trecords = [
-        msgspec.convert(
-            {
-                "doc_id": 1,
-                "locale": "CHS",
-                "text_source": "TextMap",
-                "text_key": "rehashed_k",
-                "pair_first_seen_code": v65,
-                "spans_rel": "6.5-7.2",
-                "spans_all": "6.5-7.2",
-                "in_latest_rel": True,
-                "in_latest_beta": False,
-                "has_rel": True,
-            },
-            bm.TextRecordRow,
-        ),
-        msgspec.convert(
-            {
-                "doc_id": 2,
-                "locale": "EN",
-                "text_source": "TextMap",
-                "text_key": "rehashed_k",
-                "pair_first_seen_code": v65,
-                "spans_rel": "6.5-7.2",
-                "spans_all": "6.5-7.2",
-                "in_latest_rel": True,
-                "in_latest_beta": False,
-                "has_rel": True,
-            },
-            bm.TextRecordRow,
-        ),
-    ]
-    dialogue = msgspec.convert(
-        _DLG_EMPTY
-        | {
-            "version": "7.2",
-            "speakers": [
-                {"speaker_id": 1, "name_chs": "安柏", "name_en": "Amber", "line_count": 6},
-                {"speaker_id": 2, "name_chs": "派蒙", "name_en": "Paimon", "line_count": 2},
-            ],
-            "chapters": [
-                {
-                    "chapter_id": 10095,
-                    "quest_family": "WQ",
-                    "group_id": None,
-                    "num_chs": "山中好长日·第二章",
-                    "num_en": "Long Days II",
-                    "title_chs": "地狱",
-                    "title_en": "Hell",
-                    "quest_count": 1,
-                    "conversation_count": 1,
-                    "line_count": 1,
-                },
-                {
-                    "chapter_id": 10086,
-                    "quest_family": "WQ",
-                    "group_id": None,
-                    "num_chs": "山中好长日·序章",
-                    "num_en": "Long Days Prologue",
-                    "title_chs": "魔山",
-                    "title_en": "Magic Mountain",
-                    "quest_count": 2,
-                    "conversation_count": 1,
-                    "line_count": 2,
-                },
-                {
-                    "chapter_id": 10132,
-                    "quest_family": "WQ",
-                    "group_id": None,
-                    "num_chs": "山中好长日·第三章",
-                    "num_en": "Long Days III",
-                    "title_chs": "审判",
-                    "title_en": "Judgement",
-                    "quest_count": 0,
-                    "conversation_count": 0,
-                    "line_count": 0,
-                },
-                {
-                    "chapter_id": 10094,
-                    "quest_family": "WQ",
-                    "group_id": None,
-                    "num_chs": "山中好长日·第一章",
-                    "num_en": "Long Days I",
-                    "title_chs": "天堂",
-                    "title_en": "Heaven",
-                    "quest_count": 0,
-                    "conversation_count": 0,
-                    "line_count": 0,
-                },
-                {
-                    "chapter_id": 10181,
-                    "quest_family": "WQ",
-                    "group_id": 10181,
-                    "num_chs": "谐律上的咏叙诗·第三章",
-                    "num_en": "Canticles III",
-                    "title_chs": "狂想曲",
-                    "title_en": "Rhapsody",
-                },
-                {
-                    "chapter_id": 10183,
-                    "quest_family": "WQ",
-                    "group_id": None,
-                    "num_chs": "谐律上的咏叙诗·序曲",
-                    "num_en": "Canticles Overture",
-                    "title_chs": "诡镇之梦",
-                    "title_en": "Dream",
-                },
-                {
-                    "chapter_id": 10185,
-                    "quest_family": "WQ",
-                    "group_id": None,
-                    "num_chs": "谐律上的咏叙诗·终章",
-                    "num_en": "Canticles Finale",
-                    "title_chs": "安魂曲",
-                    "title_en": "Requiem",
-                },
-                {
-                    "chapter_id": 10196,
-                    "quest_family": "EQ",
-                    "group_id": 10268,
-                    "num_chs": "奔霄颂玉轮·尾声",
-                    "num_en": "Lantern Epilogue",
-                    "title_chs": "白马闲游记",
-                    "title_en": "Epilogue",
-                },
-                {
-                    "chapter_id": 10268,
-                    "quest_family": "EQ",
-                    "group_id": 10268,
-                    "num_chs": "奔霄颂玉轮 第一幕",
-                    "num_en": "Lantern Act I",
-                    "title_chs": "在云间",
-                    "title_en": "Clouds",
-                },
-            ],
-            "collections": [
-                {
-                    "collection_id": "quest:501",
-                    "kind": "quest",
-                    "quest_family": "WQ",
-                    "sort_order": 10,
-                    "source_id": 501,
-                    "title_chs": "山中一",
-                    "title_en": "Mountain One",
-                    "desc_chs": "描述一",
-                    "desc_en": "Desc One",
-                    "line_count": 7,
-                    "conversation_count": 1,
-                },
-                {
-                    "collection_id": "quest:502",
-                    "kind": "quest",
-                    "quest_family": "WQ",
-                    "sort_order": 20,
-                    "source_id": 502,
-                    "title_chs": "独立空任务",
-                    "title_en": "Standalone Empty",
-                    "line_count": 0,
-                    "conversation_count": 0,
-                },
-                {
-                    "collection_id": "quest:503",
-                    "kind": "quest",
-                    "quest_family": "WQ",
-                    "sort_order": 30,
-                    "source_id": 503,
-                    "title_chs": "山中二",
-                    "title_en": "Mountain Two",
-                    "line_count": 1,
-                    "conversation_count": 1,
-                },
-            ],
-            "quests": [
-                {
-                    "quest_id": 501,
-                    "collection_id": "quest:501",
-                    "chapter_id": 10086,
-                    "chapter_seq_idx": 0,
-                    "quest_tag": "MAINQUEST_TAG_SNEZ_QUEEN",
-                },
-                {
-                    "quest_id": 502,
-                    "collection_id": "quest:502",
-                    "chapter_id": None,
-                    "chapter_seq_idx": 0,
-                    "quest_tag": "MAINQUEST_TAG_GUIDE",
-                },
-                {
-                    "quest_id": 503,
-                    "collection_id": "quest:503",
-                    "chapter_id": 10086,
-                    "chapter_seq_idx": 1,
-                    "quest_tag": "MAINQUEST_TAG_SNEZ_QUEEN",
-                },
-            ],
-            "conversations": [
-                {
-                    "conversation_id": 1,
-                    "conv_key": "quest:501/talk:1",
-                    "collection_id": "quest:501",
-                    "source_kind": "talk",
-                    "seq_idx": 0,
-                    "line_count": 7,
-                },
-                {
-                    "conversation_id": 2,
-                    "conv_key": "quest:503/talk:2",
-                    "collection_id": "quest:503",
-                    "source_kind": "talk",
-                    "seq_idx": 0,
-                    "line_count": 1,
-                },
-            ],
-            "dialogue_lines": [
-                {
-                    "line_id": 1,
-                    "conversation_id": 1,
-                    "collection_id": "quest:501",
-                    "seq_idx": 0,
-                    "dialog_node_id": 10,
-                    "text_key": "rehashed_k",
-                    "doc_id_chs": 1,
-                    "doc_id_en": 2,
-                    "speaker_id": 1,
-                    "is_choice": False,
-                    "next_dialog_ids_json": "[11,12]",
-                },
-                {
-                    "line_id": 2,
-                    "conversation_id": 1,
-                    "collection_id": "quest:501",
-                    "seq_idx": 1,
-                    "dialog_node_id": 11,
-                    "text_key": "k3",
-                    "doc_id_chs": 3,
-                    "speaker_id": 1,
-                    "is_choice": True,
-                    "next_dialog_ids_json": "[13]",
-                },
-                {
-                    "line_id": 3,
-                    "conversation_id": 1,
-                    "collection_id": "quest:501",
-                    "seq_idx": 2,
-                    "dialog_node_id": 13,
-                    "text_key": "k3",
-                    "doc_id_chs": 3,
-                    "speaker_id": 1,
-                    "is_choice": False,
-                    "next_dialog_ids_json": "[14,15]",
-                },
-                {
-                    "line_id": 4,
-                    "conversation_id": 1,
-                    "collection_id": "quest:501",
-                    "seq_idx": 3,
-                    "dialog_node_id": 14,
-                    "text_key": "k3",
-                    "doc_id_chs": 3,
-                    "speaker_id": 1,
-                    "is_choice": True,
-                    "next_dialog_ids_json": "[16]",
-                },
-                {
-                    "line_id": 5,
-                    "conversation_id": 1,
-                    "collection_id": "quest:501",
-                    "seq_idx": 4,
-                    "dialog_node_id": 16,
-                    "text_key": "k3",
-                    "doc_id_chs": 3,
-                    "speaker_id": 1,
-                    "is_choice": False,
-                    "next_dialog_ids_json": "",
-                },
-                {
-                    "line_id": 6,
-                    "conversation_id": 1,
-                    "collection_id": "quest:501",
-                    "seq_idx": 5,
-                    "dialog_node_id": 15,
-                    "text_key": "k4",
-                    "doc_id_chs": 4,
-                    "speaker_id": 1,
-                    "is_choice": True,
-                    "next_dialog_ids_json": "",
-                },
-                {
-                    "line_id": 7,
-                    "conversation_id": 1,
-                    "collection_id": "quest:501",
-                    "seq_idx": 6,
-                    "dialog_node_id": 12,
-                    "text_key": "k4",
-                    "doc_id_chs": 4,
-                    "speaker_id": 1,
-                    "is_choice": True,
-                    "next_dialog_ids_json": "",
-                },
-                {
-                    "line_id": 8,
-                    "conversation_id": 2,
-                    "collection_id": "quest:503",
-                    "seq_idx": 0,
-                    "dialog_node_id": 20,
-                    "text_key": "k3",
-                    "doc_id_chs": 3,
-                    "speaker_id": 2,
-                    "is_choice": False,
-                    "next_dialog_ids_json": "",
-                },
-            ],
-            "changelog_collections": [
-                {
-                    "collection_id": "quest:501",
-                    "is_new_collection": False,
-                    "new_line_count_chs": 0,
-                    "new_line_count_en": 0,
-                    "modified_line_count_chs": 0,
-                    "modified_line_count_en": 2,
-                },
-                {
-                    "collection_id": "quest:503",
-                    "is_new_collection": True,
-                    "new_line_count_chs": 1,
-                    "new_line_count_en": 1,
-                    "modified_line_count_chs": 0,
-                    "modified_line_count_en": 0,
-                },
-            ],
-            "changelog_speakers": [
-                {
-                    "collection_id": "quest:501",
-                    "speaker_id": 1,
-                    "new_line_count_chs": 0,
-                    "new_line_count_en": 0,
-                    "modified_line_count_chs": 0,
-                    "modified_line_count_en": 2,
-                },
-                {
-                    "collection_id": "quest:503",
-                    "speaker_id": 2,
-                    "new_line_count_chs": 1,
-                    "new_line_count_en": 1,
-                    "modified_line_count_chs": 0,
-                    "modified_line_count_en": 0,
-                },
-            ],
-        },
-        dm.DialogueBuildResult,
-    )
-    text_res = fx.make_text_pipeline_result(
-        versions=versions,
-        distinct_texts=dtexts,
-        text_records=trecords,
-        latest_rel_code=v72,
-    )
-    out_dir = tmp_path / "polish_bundle"
-    build_bundle_from_pipeline_result(
-        text_res, out_dir, dialogue=dialogue, heap_size=15_000_000, num_threads=1
-    )
-    with q.BundleSearcher(out_dir, manifest_sha256=None) as searcher:
-        d = searcher.dialogue
-        wq_chapters = d.list_chapters(locale="EN", quest_family="WQ")
-        assert [ch.chapter_id for ch in wq_chapters] == [
-            10086,
-            10094,
-            10095,
-            10132,
-            10183,
-            10181,
-            10185,
-        ]
-        eq_chapters = d.list_chapters(locale="CHS", quest_family="EQ")
-        assert [ch.chapter_id for ch in eq_chapters] == [10268, 10196]
-
-        quests_page = d.list_quests(locale="CHS")
-        assert [item.collection_id for item in quests_page.quests] == [
-            "quest:501",
-            "quest:503",
-            "quest:502",
-        ]
-        assert d.list_quests(locale="CHS", query="²").total == 0
-        assert d.list_quests(locale="CHS", query="99999999999999999999").total == 0
-        assert [
-            item.collection_id for item in d.list_quests(locale="CHS", query="quest:501").quests
-        ] == ["quest:501"]
-        assert [
-            item.collection_id for item in d.list_quests(locale="CHS", query="QUEST:503").quests
-        ] == ["quest:503"]
-        assert [
-            item.collection_id
-            for item in d.list_quests(locale="EN", query="Long Days Prologue").quests
-        ] == ["quest:501", "quest:503"]
-
-        counts = d.browse_counts()
-        assert counts.quest_tags == 2
-        tag_map = {item.tag: item for item in d.list_quest_tags()}
-        assert tag_map["MAINQUEST_TAG_SNEZ_QUEEN"].quest_count == 2
-        assert tag_map["MAINQUEST_TAG_SNEZ_QUEEN"].line_count == 8
-        assert tag_map["MAINQUEST_TAG_SNEZ_QUEEN"].quest_families == ["WQ"]
-
-        detail = d.get_collection("quest:501", locale="CHS", secondary_locale="EN")
-        assert detail.secondary_title == "Mountain One"
-        assert detail.secondary_desc == "Desc One"
-        assert detail.secondary_chapter_num == "Long Days Prologue"
-        assert detail.secondary_chapter_title == "Magic Mountain"
-        assert detail.changelog_modified_line_count == 0
-        assert detail.secondary_changelog_modified_line_count == 2
-
-        conv = d.get_conversation("quest:501/talk:1", locale="CHS", secondary_locale="EN")
-        assert [(ln.dialog_node_id, ln.branch_depth) for ln in conv.conversation.lines] == [
-            (10, 0),
-            (11, 0),
-            (13, 0),
-            (14, 0),
-            (16, 0),
-            (15, 1),
-            (12, 1),
-        ]
-
-        hist = searcher.text.history(locale="CHS", text_source="TextMap", text_key="rehashed_k")
+    q51, q52, q53, t_sz = "quest:501", "quest:502", "quest:503", "MAINQUEST_TAG_SNEZ_QUEEN"
+    c51 = _qc(501, "山中一", "Mountain One", n=7, sort_order=10, desc=("描述一", "Desc One"))
+    c52 = _qc(502, "独立空任务", "Standalone Empty", n=0, convs=0, sort_order=20)
+    colls = [c51, c52, _qc(503, "山中二", "Mountain Two", sort_order=30)]
+    q_1 = dm.QuestRecord(501, q51, 10086, 0, quest_tag=t_sz)
+    q_2 = dm.QuestRecord(503, q53, 10086, 1, quest_tag=t_sz)
+    qs = [q_1, dm.QuestRecord(502, q52, None, 0, quest_tag="MAINQUEST_TAG_GUIDE"), q_2]
+    p1 = ((10, "rehashed_k", 1, 2, False, "[11,12]"), (11, "k3", 3, None, True, "[13]"))
+    p2 = ((13, "k3", 3, None, False, "[14,15]"), (14, "k3", 3, None, True, "[16]"))
+    p3 = ((16, "k3", 3, None, False, ""), (15, "k4", 4, None, True, ""))
+    dls = [dlg.dline(8, 2, q53, 0, 20, "k3", 3, None, 2)]
+    for i, (n, k, c, e, ic, x) in enumerate((*p1, *p2, *p3, (12, "k4", 4, None, True, "")), 1):
+        dls.insert(i - 1, dlg.dline(i, 1, q51, i - 1, n, k, c, e, 1, is_choice=ic, next_json=x))
+    cvs = [dlg.conv(1, f"{q51}/talk:1", q51, lines=7), dlg.conv(2, f"{q53}/talk:2", q53)]
+    clc = [dlg.cl_coll(q51, False, mod_en=2), dlg.cl_coll(q53, True, new_chs=1, new_en=1)]
+    cls = [dlg.cl_spk(q51, 1, mod_en=2), dlg.cl_spk(q53, 2, new_chs=1, new_en=1)]
+    spks = [dlg.spk(1, "安柏", "Amber", lines=6), dlg.spk(2, "派蒙", "Paimon", lines=2)]
+    dr = _dr(spks=spks, chs=chs, colls=colls, qs=qs, convs=cvs, lines=dls, clc=clc, cls=cls)
+    qb = fx.quick_bundle
+    out = qb(tmp_path / "polish", ("0.9", "6.5", "7.2"), dts, trs, dlg=dr, previous_rel_code=None)
+    with _open(out) as s:
+        d, lq = s.dialogue, s.dialogue.list_quests
+        wq_c = [c.chapter_id for c in d.list_chapters(locale="EN", quest_family="WQ")]
+        assert wq_c == [10086, 10094, 10095, 10132, 10183, 10181, 10185]
+        eq_c = [c.chapter_id for c in d.list_chapters(locale="CHS", quest_family="EQ")]
+        assert eq_c == [10268, 10196]
+        lqc = partial(lq, locale="CHS")
+        assert [i.collection_id for i in lqc().quests] == [q51, q53, q52]
+        assert lqc(query="²").total == lqc(query="99999999999999999999").total == 0
+        assert [i.collection_id for i in lqc(query=q51).quests] == [q51]
+        assert [i.collection_id for i in lqc(query="QUEST:503").quests] == [q53]
+        qlp = [i.collection_id for i in lq(locale="EN", query="Long Days Prologue").quests]
+        assert qlp == [q51, q53] and d.browse_counts().quest_tags == 2
+        tm_ = {i.tag: i for i in d.list_quest_tags()}[t_sz]
+        assert (tm_.quest_count, tm_.line_count, tm_.quest_families) == (2, 8, ["WQ"])
+        det = d.get_collection(q51, locale="CHS", secondary_locale="EN")
+        assert (det.secondary_title, det.secondary_desc) == ("Mountain One", "Desc One")
+        s_ch = (det.secondary_chapter_num, det.secondary_chapter_title)
+        assert s_ch == ("Long Days Prologue", "Magic Mountain")
+        m_cnt = (det.changelog_modified_line_count, det.secondary_changelog_modified_line_count)
+        assert m_cnt == (0, 2)
+        cv = d.get_conversation(f"{q51}/talk:1", locale="CHS", secondary_locale="EN")
+        exp_bd = [(10, 0), (11, 0), (13, 0), (14, 0), (16, 0), (15, 1), (12, 1)]
+        assert [(ln.dialog_node_id, ln.branch_depth) for ln in cv.conversation.lines] == exp_bd
+        hist = s.text.history(locale="CHS", text_source="TextMap", text_key="rehashed_k")
         assert len(hist.entries) == 1
-        assert hist.entries[0].pair_first_seen == "6.5"
-        assert hist.entries[0].value_first_seen == "0.9"
-
-        summary = d.changelog_summary_counts()
-        assert summary == q.DialogueChangelogSummaryCounts(
-            collections_chs=1,
-            collections_en=2,
-            added_speakers_chs=1,
-            added_speakers_en=1,
-        )
-        cl_chs = d.changelog(locale="CHS", quest_tag="MAINQUEST_TAG_SNEZ_QUEEN")
-        assert [e.collection.collection_id for e in cl_chs.entries] == ["quest:503"]
-        assert cl_chs.quest_tag == "MAINQUEST_TAG_SNEZ_QUEEN"
-        cl_en = d.changelog(locale="EN", quest_tag="MAINQUEST_TAG_SNEZ_QUEEN")
-        assert [e.collection.collection_id for e in cl_en.entries] == ["quest:501", "quest:503"]
-        cl_spks = d.changelog_added_speakers(locale="CHS", quest_tag="MAINQUEST_TAG_SNEZ_QUEEN")
-        assert [s.name for s in cl_spks] == ["派蒙"]
-        cl_sp_colls = d.changelog_speaker_collections(
-            "派蒙", locale="CHS", quest_tag="MAINQUEST_TAG_SNEZ_QUEEN"
-        )
-        assert [c.collection_id for c in cl_sp_colls] == ["quest:503"]
-        assert (
-            d.changelog_speaker_collections("派蒙", locale="CHS", quest_tag="MAINQUEST_TAG_GUIDE")
-            == []
-        )
-        cl_tags = d.changelog_quest_tags(locale="EN")
-        assert [(t.tag, t.quest_count) for t in cl_tags] == [("MAINQUEST_TAG_SNEZ_QUEEN", 2)]
-        assert [
-            (t.tag, t.quest_count) for t in d.changelog_quest_tags(locale="EN", quest_family="WQ")
-        ] == [("MAINQUEST_TAG_SNEZ_QUEEN", 2)]
-        assert d.changelog_quest_tags(locale="EN", quest_family="AQ") == []
+        assert (hist.entries[0].pair_first_seen, hist.entries[0].value_first_seen) == ("6.5", "0.9")
+        sc_k = "collections_chs collections_en added_speakers_chs added_speakers_en"
+        exp_sc = msgspec.convert(fx.row(sc_k, (1, 2, 1, 1)), q.DialogueChangelogSummaryCounts)
+        assert d.changelog_summary_counts() == exp_sc
+        cl_c = d.changelog(locale="CHS", quest_tag=t_sz)
+        assert _cl_ids(cl_c) == [q53] and cl_c.quest_tag == t_sz
+        assert _cl_ids(d.changelog(locale="EN", quest_tag=t_sz)) == [q51, q53]
+        cas, csc = d.changelog_added_speakers, d.changelog_speaker_collections
+        cqt = d.changelog_quest_tags
+        assert [x.name for x in cas(locale="CHS", quest_tag=t_sz)] == ["派蒙"]
+        assert [c.collection_id for c in csc("派蒙", locale="CHS", quest_tag=t_sz)] == [q53]
+        assert csc("派蒙", locale="CHS", quest_tag="MAINQUEST_TAG_GUIDE") == []
+        assert [(t.tag, t.quest_count) for t in cqt(locale="EN")] == [(t_sz, 2)]
+        assert [(t.tag, t.quest_count) for t in cqt(locale="EN", quest_family="WQ")] == [(t_sz, 2)]
+        assert cqt(locale="EN", quest_family="AQ") == []
 
 
 def test_extract_strips_mainquest_tag_anecdote_end_to_end(tmp_path: Path) -> None:
-    excel_dir = tmp_path / "ExcelBinOutput"
-    excel_dir.mkdir(parents=True)
-    main_quests = [
-        {
-            "id": 10801,
-            "chapterId": 0,
-            "series": 0,
-            "type": "WQ",
-            "mainQuestTag": "MAINQUEST_TAG_ANECDOTE",
-            "activityId": 0,
-            "suggestTrackMainQuestList": [],
-            "titleTextMapHash": 9101,
-            "descTextMapHash": 0,
-        },
-        {
-            "id": 10802,
-            "chapterId": 0,
-            "series": 0,
-            "type": "WQ",
-            "mainQuestTag": "MAINQUEST_TAG_GUIDE",
-            "activityId": 0,
-            "suggestTrackMainQuestList": [],
-            "titleTextMapHash": 9102,
-            "descTextMapHash": 0,
-        },
-    ]
-    (excel_dir / "MainQuestExcelConfigData.json").write_text(
-        json.dumps(main_quests), encoding="utf-8"
-    )
-    fm = fx.canonical_field_mapping("7.2", include_dialogue=True)
-    reader = DirectorySnapshotReader(tmp_path)
-    extracted = extract_raw_dialogue_snapshot(
-        reader, reader, fm, version_label="7.2", include_speaker_tables=False
-    )
-    assert extracted.quests[10801].quest_tag is None
-    assert extracted.quests[10802].quest_tag == "MAINQUEST_TAG_GUIDE"
-
-    built = _assemble_snapshot(
-        extracted,
-        keys=(),
-        textmap={"9101": "Hidden Anecdote Shell", "9102": "Guide Quest"},
-    )
-    out_dir = tmp_path / "bundle"
-    _build_mini_dlg(
-        out_dir,
-        collections=built.collections,
-        quests=built.quests,
-    )
-    with q.BundleSearcher(out_dir, manifest_sha256=None) as searcher:
-        dlg = searcher.dialogue
-        assert dlg.browse_counts().quest_tags == 1
-        assert [t.tag for t in dlg.list_quest_tags()] == ["MAINQUEST_TAG_GUIDE"]
-        fx.assert_raises(KeyError, lambda: dlg.get_quest_tag("MAINQUEST_TAG_ANECDOTE"))
-        anec_quest = dlg.get_collection("quest:10801", locale="EN")
-        assert anec_quest.collection.quest_tag is None
-        assert anec_quest.collection.title == "Hidden Anecdote Shell"
-        assert {item.collection_id for item in dlg.list_quests(locale="EN").quests} == {
-            "quest:10801",
-            "quest:10802",
-        }
+    mq_c = "id chapterId series type mainQuestTag activityId "
+    mq_c += "suggestTrackMainQuestList titleTextMapHash descTextMapHash"
+    r1 = fx.row(mq_c, (10801, 0, 0, "WQ", "MAINQUEST_TAG_ANECDOTE", 0, [], 9101, 0))
+    r2 = fx.row(mq_c, (10802, 0, 0, "WQ", "MAINQUEST_TAG_GUIDE", 0, [], 9102, 0))
+    fx.write_json(tmp_path / "ExcelBinOutput/MainQuestExcelConfigData.json", [r1, r2])
+    fm, rdr = fx.canonical_field_mapping("7.2"), DirectorySnapshotReader(tmp_path)
+    ex_fn = extract_raw_dialogue_snapshot
+    ext = ex_fn(rdr, rdr, fm, version_label="7.2", include_speaker_tables=False)
+    assert [ext.quests[i].quest_tag for i in (10801, 10802)] == [None, "MAINQUEST_TAG_GUIDE"]
+    built = _asm(ext, (), {"9101": "Hidden Anecdote Shell", "9102": "Guide Quest"})
+    _mini(tmp_path / "bundle", colls=built.collections, qs=built.quests)
+    with _open(tmp_path / "bundle") as s:
+        d = s.dialogue
+        assert d.browse_counts().quest_tags == 1
+        assert [t.tag for t in d.list_quest_tags()] == ["MAINQUEST_TAG_GUIDE"]
+        fx.assert_raises(KeyError, d.get_quest_tag, "MAINQUEST_TAG_ANECDOTE")
+        aq = d.get_collection("quest:10801", locale="EN")
+        assert aq.collection.quest_tag is None and aq.collection.title == "Hidden Anecdote Shell"
+        qids = {i.collection_id for i in d.list_quests(locale="EN").quests}
+        assert qids == {"quest:10801", "quest:10802"}
 
 
 def test_within_collection_exact_subset_dedup_and_interaction_ordering() -> None:
-    quests = {1000: _raw_quest(1000, "AQ", title_hash=8000)}
-    quest_bins = {
-        1000: {
-            "id": 1000,
-            "subquests": [
-                {
-                    "sub_id": 100002,
-                    "order": 1,
-                    "desc_hash": 8002,
-                    "finish_conds": [
-                        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [100002, 0]},
-                        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [10000201, 0]},
-                    ],
-                },
-                {
-                    "sub_id": 100006,
-                    "order": 2,
-                    "desc_hash": 8006,
-                    "show_type": "QUEST_HIDDEN",
-                    "finish_conds": [
-                        {"type": "QUEST_CONTENT_COMPLETE_TALK", "param": [10000202, 0]},
-                    ],
-                },
-                {"sub_id": 100007, "order": 3, "desc_hash": 8007},
-                {"sub_id": 100008, "order": 4, "desc_hash": 8008},
-            ],
-            "talks": [
-                {
-                    "talk_id": 100002,
-                    "init_dialog": 10000201,
-                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100002", "2"]}],
-                },
-                {
-                    "talk_id": 10000201,
-                    "init_dialog": 10000221,
-                    "perform_cfg": "QuestDialogue/AQ/Liyue1_1000/Q10000201",
-                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100002", "2"]}],
-                },
-                {
-                    "talk_id": 10000202,
-                    "init_dialog": 10000231,
-                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100006", "2"]}],
-                },
-                {
-                    "talk_id": 10000203,
-                    "init_dialog": 10000231,
-                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100007", "2"]}],
-                },
-                {
-                    "talk_id": 10000801,
-                    "init_dialog": 10000801,
-                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100008", "2"]}],
-                },
-                {
-                    "talk_id": 10000802,
-                    "init_dialog": 10000802,
-                    "begin_conds": [{"type": "QUEST_COND_STATE_EQUAL", "param": ["100008", "2"]}],
-                },
-            ],
-        }
-    }
-    talks = [
-        _raw_talk(
-            100002,
-            "Quest/100002.json",
-            [
-                _dialog_node(10000201, 9001, next_dialogs=(10000202,)),
-                _dialog_node(10000202, 9002),
-            ],
-        ),
-        _raw_talk(
-            10000201,
-            "Quest/10000201.json",
-            [
-                _dialog_node(10000221, 9003, next_dialogs=(10000222,)),
-                _dialog_node(10000222, 9004),
-                _dialog_node(10000201, 9001, next_dialogs=(10000202,)),
-                _dialog_node(10000202, 9002),
-            ],
-        ),
-        _raw_talk(10000202, "Quest/10000202.json", [_dialog_node(10000231, 9005)]),
-        _raw_talk(10000203, "Quest/10000203.json", [_dialog_node(10000231, 9005)]),
-        _raw_talk(
-            10000801,
-            "Quest/10000801.json",
-            [_dialog_node(10000801, 9006, next_dialogs=(10000810,)), _dialog_node(10000810, 9008)],
-        ),
-        _raw_talk(
-            10000802,
-            "Quest/10000802.json",
-            [_dialog_node(10000802, 9007, next_dialogs=(10000810,)), _dialog_node(10000810, 9008)],
-        ),
-        _raw_talk(
-            50001,
-            "Activity/50001.json",
-            [_dialog_node(5000101, 9009)],
-        ),
-        _raw_talk(
-            50002,
-            "Activity/50002.json",
-            [_dialog_node(5000101, 9009)],
-        ),
-    ]
-    raw = _raw_snapshot(
-        quests=quests,
-        activities={2045: {"activity_id": 2045, "name_hash": 8045}},
-        ordinary_talks=talks,
-        quest_binoutputs=quest_bins,
-        activity_group_links=(
-            dm.RawTalkLink(talk_id=50001, target_id=2045, init_dialog=5000101),
-            dm.RawTalkLink(
-                talk_id=50002,
-                target_id=2045,
-                init_dialog=5000101,
-                begin_conds=(dm.RawBeginCond(type="QUEST_COND_STATE_EQUAL", param=("1000", "3")),),
-            ),
-        ),
-        interaction_infos={
-            "QuestDialogue/AQ/Liyue1_1000/Q10000201": dm.RawInterActionInfo(
-                groups=(
-                    (
-                        (10000201, False),
-                        (10000202, False),
-                        (10000221, False),
-                        (10000222, False),
-                    ),
-                ),
-            ),
-        },
-    )
-    all_keys = (9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009)
-    textmap = {str(k): f"t{k}" for k in (8000, 8002, 8006, 8007, 8008, 8045, *all_keys)}
-    built = _assemble_snapshot(raw, all_keys, textmap)
-
-    q_convs = [c for c in built.conversations if c.collection_id == "quest:1000"]
-    assert [(c.talk_id, c.subquest_id, c.line_count) for c in q_convs] == [
-        (10000201, 100002, 4),
-        (10000203, 100007, 1),
-        (10000801, 100008, 2),
-        (10000802, 100008, 2),
-    ]
-    sup_nodes = [
-        line.dialog_node_id
-        for line in built.dialogue_lines
-        if line.conversation_id == q_convs[0].conversation_id
-    ]
-    assert sup_nodes == [10000201, 10000202, 10000221, 10000222]
-
-    act_convs = [c for c in built.conversations if c.collection_id == "activity_talk:2045"]
-    assert [(c.talk_id, c.conds_json) for c in act_convs] == [(50001, "")]
+    ia_k, bc = "QuestDialogue/AQ/Liyue1_1000/Q10000201", dlg.bc
+    s6_ = dlg.sub(100006, 2, desc_hash=8006, finish_talks=(10000202,))
+    s6 = msgspec.structs.replace(s6_, show_type="QUEST_HIDDEN")
+    s2 = dlg.sub(100002, 1, desc_hash=8002, finish_talks=(100002, 10000201))
+    sqs = (s2, s6, dlg.sub(100007, 3, desc_hash=8007), dlg.sub(100008, 4, desc_hash=8008))
+    q1 = ((100002, 10000201, 100002, None), (10000201, 10000221, 100002, ia_k))
+    q2 = ((10000202, 10000231, 100006, None), (10000203, 10000231, 100007, None))
+    q3 = ((10000801, 10000801, 100008, None), (10000802, 10000802, 100008, None))
+    qls = (*q1, *q2, *q3)
+    qtks = tuple(dlg.qlink(t, i, perform_cfg=p, begin_conds=(bc(s),)) for t, i, s, p in qls)
+    n02 = [_dn(10000201, 9001, (10000202,)), _dn(10000202, 9002)]
+    n21 = [_dn(10000221, 9003, (10000222,)), _dn(10000222, 9004), *n02]
+    n81 = [_dn(10000801, 9006, (10000810,)), _dn(10000810, 9008)]
+    n82 = [_dn(10000802, 9007, (10000810,)), _dn(10000810, 9008)]
+    n31, n51 = [_dn(10000231, 9005)], [_dn(5000101, 9009)]
+    t1 = ((100002, "Quest", n02), (10000201, "Quest", n21), (10000202, "Quest", n31))
+    t2 = ((10000203, "Quest", n31), (10000801, "Quest", n81), (10000802, "Quest", n82))
+    t3 = ((50001, "Activity", n51), (50002, "Activity", n51))
+    tks = [_rt(t, f"{d}/{t}.json", ns) for t, d, ns in (*t1, *t2, *t3)]
+    a1 = dlg.tlink(50001, 2045, init_dialog=5000101)
+    a2 = dlg.tlink(50002, 2045, init_dialog=5000101, begin_conds=(bc(1000, "3"),))
+    g = (((10000201, False), (10000202, False), (10000221, False), (10000222, False)),)
+    act = {2045: {"activity_id": 2045, "name_hash": 8045}}
+    qb = {1000: dlg.qbin(1000, subquests=sqs, talks=qtks)}
+    q_m, ia_m = {1000: _rq(1000, "AQ", title_hash=8000)}, {ia_k: dm.RawInterActionInfo(groups=g)}
+    raw = _snap(q=q_m, ot=tks, act=act, qb=qb, ag=(a1, a2), ia=ia_m)
+    keys = tuple(range(9001, 9010))
+    tm = {str(k): f"t{k}" for k in (8000, 8002, 8006, 8007, 8008, 8045, *keys)}
+    built = _asm(raw, keys, tm)
+    qc = [c for c in built.conversations if c.collection_id == "quest:1000"]
+    got = [(c.talk_id, c.subquest_id, c.line_count) for c in qc]
+    exp_qc = [(10000201, 100002, 4), (10000203, 100007, 1)]
+    assert got == [*exp_qc, (10000801, 100008, 2), (10000802, 100008, 2)]
+    cid0 = qc[0].conversation_id
+    sup = [ln.dialog_node_id for ln in built.dialogue_lines if ln.conversation_id == cid0]
+    assert sup == [10000201, 10000202, 10000221, 10000222]
+    ac = [c for c in built.conversations if c.collection_id == "activity_talk:2045"]
+    assert [(c.talk_id, c.conds_json) for c in ac] == [(50001, "")]
 
 
 def test_targeted_interaction_extraction_only_loads_multicomp_and_merges_beta(
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "ExcelBinOutput").mkdir(parents=True)
-    (tmp_path / "BinOutput/Quest").mkdir(parents=True)
-    (tmp_path / "BinOutput/Talk/Quest").mkdir(parents=True)
-    (tmp_path / "BinOutput/InterAction/QuestDialogue/AQ/Test_10").mkdir(parents=True)
+    p1, p2, p9 = (f"QuestDialogue/AQ/Test_10/{n}" for n in ("Q1001", "Q1002", "Q1099"))
 
-    (tmp_path / "ExcelBinOutput/MainQuestExcelConfigData.json").write_text(
-        json.dumps([{"id": 10, "type": "AQ", "titleTextMapHash": 100, "descTextMapHash": 0}]),
-        encoding="utf-8",
-    )
-    (tmp_path / "BinOutput/Quest/10.json").write_text(
-        json.dumps(
-            {
-                "id": 10,
-                "subQuests": [],
-                "talks": [
-                    {
-                        "id": 1001,
-                        "initDialog": 100101,
-                        "performCfg": "QuestDialogue/AQ/Test_10/Q1001",
-                    },
-                    {
-                        "id": 1002,
-                        "initDialog": 100221,
-                        "performCfg": "QuestDialogue/AQ/Test_10/Q1002",
-                    },
-                ],
-                "dialogList": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "BinOutput/Talk/Quest/1001.json").write_text(
-        json.dumps(
-            {
-                "talkId": 1001,
-                "dialogList": [
-                    {"id": 100101, "nextDialogs": [100102], "talkContentTextMapHash": 1},
-                    {"id": 100102, "nextDialogs": [], "talkContentTextMapHash": 2},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "BinOutput/Talk/Quest/1002.json").write_text(
-        json.dumps(
-            {
-                "talkId": 1002,
-                "dialogList": [
-                    {"id": 100201, "nextDialogs": [100202], "talkContentTextMapHash": 3},
-                    {"id": 100202, "nextDialogs": [], "talkContentTextMapHash": 4},
-                    {"id": 100221, "nextDialogs": [], "talkContentTextMapHash": 5},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / "BinOutput/InterAction/QuestDialogue/AQ/Test_10/Q1001.json").write_text(
-        json.dumps({"group": [[{"type": "DIALOG", "dialogID": 100101}]]}),
-        encoding="utf-8",
-    )
-    (tmp_path / "BinOutput/InterAction/QuestDialogue/AQ/Test_10/Q1002.json").write_text(
-        json.dumps(
-            {
-                "group": [
-                    [{"type": "LOOK_AT"}],
-                    [{"type": "BLACK_SCREEN", "dialogID": 100201}],
-                    [{"type": "DIALOG_CLEAR", "dialogID": 100202}],
-                    [{"type": "DIALOG_SELECT", "dialogIDList": [100221]}],
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
+    def _ia(*grps: tuple[tuple[int, bool], ...]) -> dm.RawInterActionInfo:
+        ids = frozenset(d for g in grps for d, _ in g)
+        return dm.RawInterActionInfo(groups=grps, qbin_dialog_ids=ids)
 
-    fm = fx.canonical_field_mapping(
-        "7.3",
-        include_dialogue=True,
-        overrides={
-            BINOUTPUT_QUEST_GROUP: {"talks.performCfg": "performCfg"},
-            "BinOutput/InterAction/**/*.json": {"group.dialogIDList": "dialogIDList"},
-        },
-    )
-    primary_reader = DirectorySnapshotReader(tmp_path)
-    dialogue_reader = DirectorySnapshotReader(tmp_path, tree_paths=DIALOGUE_TREE_PATHS)
-    extracted = extract_raw_dialogue_snapshot(
-        primary_reader, dialogue_reader, fm, version_label="7.3", include_speaker_tables=False
-    )
-    assert extracted.interaction_infos == {
-        "QuestDialogue/AQ/Test_10/Q1001": dm.RawInterActionInfo(
-            groups=(((100101, False),),),
-            qbin_dialog_ids=frozenset({100101}),
-        ),
-        "QuestDialogue/AQ/Test_10/Q1002": dm.RawInterActionInfo(
-            groups=(
-                ((100201, False),),
-                ((100202, False),),
-                ((100221, True),),
-            ),
-            qbin_dialog_ids=frozenset({100201, 100202, 100221}),
-        ),
-    }
-
-    beta_raw = dm.RawDialogueSnapshot(
-        version="7.3.51",
-        interaction_infos={
-            "QuestDialogue/AQ/Test_10/Q1002": dm.RawInterActionInfo(
-                groups=(((100201, False), (100299, False)),),
-                qbin_dialog_ids=frozenset({100201, 100299}),
-            ),
-            "QuestDialogue/AQ/Test_10/Q1099": dm.RawInterActionInfo(
-                groups=(((109901, False), (109902, False)),),
-                qbin_dialog_ids=frozenset({109901, 109902}),
-            ),
-        },
-    )
-    merged = dl.merge_rel_and_beta_raw_dialogue(extracted, beta_raw)
-    assert merged.raw.interaction_infos == {
-        "QuestDialogue/AQ/Test_10/Q1001": dm.RawInterActionInfo(
-            groups=(((100101, False),),),
-            qbin_dialog_ids=frozenset({100101}),
-        ),
-        "QuestDialogue/AQ/Test_10/Q1002": dm.RawInterActionInfo(
-            groups=(
-                ((100201, False),),
-                ((100202, False),),
-                ((100221, True),),
-                ((100299, False),),
-            ),
-            qbin_dialog_ids=frozenset({100201, 100202, 100221, 100299}),
-        ),
-        "QuestDialogue/AQ/Test_10/Q1099": dm.RawInterActionInfo(
-            groups=(((109901, False), (109902, False)),),
-            qbin_dialog_ids=frozenset({109901, 109902}),
-        ),
-    }
+    nk = "id nextDialogs talkContentTextMapHash"
+    t1 = {"id": 1001, "initDialog": 100101, "performCfg": p1}
+    t2 = {"id": 1002, "initDialog": 100221, "performCfg": p2}
+    d1 = [fx.row(nk, (100101, [100102], 1)), fx.row(nk, (100102, [], 2))]
+    d2 = [fx.row(nk, r) for r in ((100201, [100202], 3), (100202, [], 4), (100221, [], 5))]
+    g2: list[list[_Obj]] = [
+        [{"type": "LOOK_AT"}],
+        [{"type": "BLACK_SCREEN", "dialogID": 100201}],
+        [{"type": "DIALOG_CLEAR", "dialogID": 100202}],
+        [{"type": "DIALOG_SELECT", "dialogIDList": [100221]}],
+    ]
+    mq = [{"id": 10, "type": "AQ", "titleTextMapHash": 100, "descTextMapHash": 0}]
+    q10 = {"id": 10, "subQuests": [], "talks": [t1, t2], "dialogList": []}
+    for rel, obj in (
+        ("ExcelBinOutput/MainQuestExcelConfigData.json", mq),
+        ("BinOutput/Quest/10.json", q10),
+        ("BinOutput/Talk/Quest/1001.json", {"talkId": 1001, "dialogList": d1}),
+        ("BinOutput/Talk/Quest/1002.json", {"talkId": 1002, "dialogList": d2}),
+        (f"BinOutput/InterAction/{p1}.json", {"group": [[{"type": "DIALOG", "dialogID": 100101}]]}),
+        (f"BinOutput/InterAction/{p2}.json", {"group": g2}),
+    ):
+        fx.write_json(tmp_path / rel, obj)
+    ov = {BINOUTPUT_QUEST_GROUP: {"talks.performCfg": "performCfg"}}
+    ov["BinOutput/InterAction/**/*.json"] = {"group.dialogIDList": "dialogIDList"}
+    fm = fx.canonical_field_mapping("7.3", overrides=ov)
+    pr = DirectorySnapshotReader(tmp_path)
+    dr = DirectorySnapshotReader(tmp_path, tree_paths=DIALOGUE_TREE_PATHS)
+    ex_fn = extract_raw_dialogue_snapshot
+    ext = ex_fn(pr, dr, fm, version_label="7.3", include_speaker_tables=False)
+    i1 = _ia(((100101, False),))
+    i2 = _ia(((100201, False),), ((100202, False),), ((100221, True),))
+    assert ext.interaction_infos == {p1: i1, p2: i2}
+    i9 = _ia(((109901, False), (109902, False)))
+    b_ia = {p2: _ia(((100201, False), (100299, False))), p9: i9}
+    beta = dm.RawDialogueSnapshot("7.3.51", interaction_infos=b_ia)
+    merged = dl.merge_rel_and_beta_raw_dialogue(ext, beta)
+    i2_m = _ia(((100201, False),), ((100202, False),), ((100221, True),), ((100299, False),))
+    assert merged.raw.interaction_infos == {p1: i1, p2: i2_m, p9: i9}
