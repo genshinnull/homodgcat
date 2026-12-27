@@ -77,6 +77,8 @@
     ariaLabel={i18n.t.common.pageSizeLabel}
     size="responsive"
     mono
+    class="w-fit max-w-full self-start"
+    buttonClass="whitespace-nowrap px-1.5 text-xs sm:px-2"
   />
 {/snippet}
 {#snippet navBtn(prev: boolean)}

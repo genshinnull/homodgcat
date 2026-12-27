@@ -312,7 +312,7 @@
 {/snippet}
 
 {#snippet copyBtn(o: CopyOpts)}
-  {const ic = o.size === "md" ? "size-3.5 shrink-0" : "size-3 shrink-0"}
+  {const ic = $derived(o.size === "md" ? "size-3.5 shrink-0" : "size-3 shrink-0")}
   <button
     type="button"
     data-popover-action={o.dataPopoverAction ? "" : undefined}
@@ -419,8 +419,8 @@
 {/snippet}
 
 {#snippet selectField(o: SelectOpts)}
-  {const sel = o.options?.find((opt) => opt.value === o.value) ?? o.options?.[0]}
-  {const hasVisual = o.options !== undefined}
+  {const sel = $derived(o.options?.find((opt) => opt.value === o.value) ?? o.options?.[0])}
+  {const hasVisual = $derived(o.options !== undefined)}
   <div
     class={cn(
       "relative inline-flex max-w-full min-w-0 items-center",

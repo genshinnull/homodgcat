@@ -1038,7 +1038,7 @@
           {@render secondaryControls()}
         </div>
         {#if !isKeyMode}
-          <div class="grid grid-cols-1 gap-2 min-[360px]:grid-cols-2">
+          <div class="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
             {#if effMode === "fuzzy"}
               {@render UI.selectField({
                 ...opSel,
