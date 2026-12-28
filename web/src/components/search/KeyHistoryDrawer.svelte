@@ -54,12 +54,16 @@
   const cm = $derived(i18n.t.common);
   const d = $derived(i18n.t.search.historyDrawer);
   const tgt = $derived(p.target);
-  const tKey = $derived(
+  const tgtKey = $derived(
     tgt ? `${tgt.channel}:${tgt.textSource}:${tgt.locale}:${tgt.textKey}` : null,
   );
-  const counterpart = $derived(tgt ? BT.flipLocale(tgt.locale) : null);
-  let showSec = $derived(Boolean(tgt?.secondaryLocale));
-  let viewMode = $derived.by<UI.DiffViewMode>(() => (void tKey, "diff"));
+  let activeLocale = $derived.by<Locale>(() => (void tgtKey, tgt?.locale ?? "CHS"));
+  let showSec = $derived.by(() => (void tgtKey, Boolean(tgt?.secondaryLocale)));
+  const tKey = $derived(
+    tgt ? `${tgt.channel}:${tgt.textSource}:${activeLocale}:${tgt.textKey}` : null,
+  );
+  const counterpart = $derived(tgt ? BT.flipLocale(activeLocale) : null);
+  let viewMode = $derived.by<UI.DiffViewMode>(() => (void tgtKey, "diff"));
   const reqKey = $derived(tKey ? `${tKey}:${showSec ? "2" : "1"}` : null);
   const lk = $derived(history.loadedKey);
   const cached = $derived(!!tKey && (lk === `${tKey}:2` || (!showSec && lk === `${tKey}:1`)));
@@ -68,7 +72,7 @@
   const biReady = $derived(!!(showSec && data && lk === `${tKey}:2`));
   const isError = $derived(!cached && reqKey !== null && history.isError(reqKey));
   const isLoading = $derived(!cached && reqKey !== null && !isError);
-  const priLoc = $derived<Locale>(data?.locale ?? tgt?.locale ?? "CHS");
+  const priLoc = $derived<Locale>(data?.locale ?? activeLocale);
   const secLoc = $derived<Locale>(data?.secondary_locale ?? counterpart ?? "EN");
   const bands = $derived(
     biReady && data ? buildBands(data.entries, secEntries, p.versions, data.channel) : [],
@@ -82,8 +86,14 @@
   const loadErr = $derived(fmt(cm.loadError, { target: d.title }));
   const attachHistory = history.attach(() => {
     if (!tgt || !reqKey || cached) return null;
-    const { textKey: text_key, textSource: text_source, locale, channel } = tgt;
-    const q = { text_key, text_source, locale, channel, secondary: showSec ? "1" : undefined };
+    const { textKey: text_key, textSource: text_source, channel } = tgt;
+    const q = {
+      text_key,
+      text_source,
+      locale: activeLocale,
+      channel,
+      secondary: showSec ? "1" : undefined,
+    };
     const url = buildHelperUrl("/_internal/text/key-history", q, p.shortSha);
     return { key: reqKey, fetch: (sig) => UI.fetchJson<T.KeyHistoryResponse>(url, sig) };
   });
@@ -94,6 +104,11 @@
     history.abort();
     cb.reset();
     if (tgt) p.onClose();
+  };
+  const setLocale = (loc: Locale) => {
+    if (loc === activeLocale) return;
+    history.errorKey = null;
+    activeLocale = loc;
   };
   const togSec = () => ((history.errorKey = null), (showSec = !showSec));
   const setMode = (v: UI.DiffViewMode) => (viewMode = v);
@@ -256,7 +271,7 @@
       </div>
       {#if tgt}
         <div class="ui-row-sm">
-          {@render UI.sourceBadges(tgt.textSource, tgt.locale, tgt.channel)}
+          {@render UI.sourceBadges(tgt.textSource, activeLocale, tgt.channel)}
           <code lang="en" title={tgt.textKey} class="ui-meta min-w-0 truncate">{tgt.textKey}</code>
         </div>
       {/if}
@@ -264,14 +279,17 @@
     <div class="col-start-2 row-start-1 shrink-0 sm:order-3">
       {@render UI.drawerCloseBtn(cm.close)}
     </div>
-    {#if counterpart || hasAnyDiff}
+    {#if tgt || hasAnyDiff}
       <div class="ui-row col-span-2 row-start-2 sm:order-2 sm:shrink-0">
-        {#if counterpart}
-          {const secO = $derived({
-            size: "sm" as const,
-            loading: showSec && isLoading && data !== null,
+        {#if tgt}
+          {@render UI.localeSwitcher(activeLocale, setLocale, undefined, {
+            size: "sm",
+            secondary: {
+              active: showSec,
+              onToggle: togSec,
+              loading: showSec && isLoading && data !== null,
+            },
           })}
-          {@render UI.secondaryToggle(counterpart, showSec, togSec, secO)}
         {/if}
         {#if hasAnyDiff}{@render UI.diffToggle(viewMode, setMode, {
             latestLabel: d.snapshotText,

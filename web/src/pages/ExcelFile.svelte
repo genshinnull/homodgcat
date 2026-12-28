@@ -57,6 +57,7 @@
   });
   let expanded = $derived.by(() => (void p.filename, void s.view, false));
   let toolsOpen = $derived.by(() => (void p.filename, false));
+  let secondaryLoading = $state(false);
   let qIn = $derived(s.q);
   let jumpIn = $derived(s.record !== null ? `#${s.record}` : s.line !== null ? `L${s.line}` : "");
   let expandedRaw = $derived.by<Record<string, boolean>>(
@@ -145,7 +146,20 @@
       ...k,
       limit: s.limit,
     });
-    router.get(u);
+    const isSecToggle =
+      o.secondaryLocale !== undefined && o.locale === undefined && o.channel === undefined;
+    if (isSecToggle) secondaryLoading = true;
+    router.get(
+      u,
+      {},
+      isSecToggle
+        ? {
+            preserveState: true,
+            preserveScroll: true,
+            onFinish: () => (secondaryLoading = false),
+          }
+        : undefined,
+    );
   };
   const onCh = (ch: Channel) => nav({ channel: ch }, false);
   const onLoc = (loc: Locale) =>
@@ -391,7 +405,7 @@
   {/if}
 {/snippet}
 
-<ExcelPageLayout {...ep1} {...ep2} searchQuery={sq} {...epH} children={body} />
+<ExcelPageLayout {...ep1} {...ep2} searchQuery={sq} {secondaryLoading} {...epH} children={body} />
 
 <style>
   .raw-ln {

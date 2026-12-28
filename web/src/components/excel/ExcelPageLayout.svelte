@@ -88,6 +88,7 @@
     onChannelSwitch: (nextChannel: S.Channel) => void;
     onLocaleSwitch: (nextLocale: S.Locale) => void;
     onSecondaryToggle: () => void;
+    secondaryLoading?: boolean;
     children: Snippet<[openHistory: (textKey: string) => void, historyOpen: boolean]>;
   } = $props();
   const cb = new ClipboardCopy();
@@ -185,7 +186,6 @@
     BT.copyProps(cb, "name", filename, f.copyTableName, { size: "md", ms: 1600, class: "mt-0.5" }),
   );
   const acL = $derived({ label: f.switcherLabel, placeholder: f.switcherPlaceholder });
-  const flip = $derived(BT.flipLocale(locale));
   const sha = $derived(bundle.short_sha);
   const actA = (act: boolean) => ({
     "aria-current": act ? ("page" as const) : undefined,
@@ -325,8 +325,13 @@
           </div>
         </div>
         <div class="ui-row shrink-0 gap-1.5 sm:gap-2">
-          {@render UI.localeSwitcher(locale, p.onLocaleSwitch, locales)}
-          {@render UI.secondaryToggle(flip, secLoc !== null, p.onSecondaryToggle)}
+          {@render UI.localeSwitcher(locale, p.onLocaleSwitch, locales, {
+            secondary: {
+              active: secLoc !== null,
+              onToggle: p.onSecondaryToggle,
+              loading: p.secondaryLoading,
+            },
+          })}
           <UI.AppLink href={searchHref} prefetch class={SEARCH_C}>
             <Ic.Search class="size-3.5" />{f.searchInTextSlice}<Ic.ArrowUpRight
               class="size-3.5 text-muted-foreground"

@@ -49,7 +49,6 @@
     "viewsAria": "视图",
     "filters": "筛选",
     "back": "返回",
-    "filtersAndTools": "筛选与工具",
     "moreActions": "更多操作",
     "sortAsc": "升序排列",
     "sortDesc": "降序排列",
@@ -173,7 +172,7 @@
       ]
     },
     "dataLocaleLabel": "数据语言",
-    "secondaryToggle": "+ {locale} 对照",
+    "secondaryToggle": "双语对照 (+{locale})",
     "includeHistory": "包含历史版本",
     "searchInChangelog": "在改动中搜索",
     "searchInAllText": "在全量文本中搜索",

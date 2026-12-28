@@ -25,7 +25,6 @@ export {
   paren,
   parenCount,
   pathWbr,
-  secondaryToggle,
   selectField,
   sourceBadges,
   tabBarScroll,

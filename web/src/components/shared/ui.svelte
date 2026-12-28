@@ -1,4 +1,5 @@
 <script lang="ts" module>
+  import Columns2 from "@lucide/svelte/icons/columns-2";
   import Link2 from "@lucide/svelte/icons/link-2";
   import type { Component, Snippet } from "svelte";
   import type { Attachment } from "svelte/attachments";
@@ -199,7 +200,6 @@
     infoPopover,
     localeSwitcher,
     pathWbr,
-    secondaryToggle,
     selectField,
     sourceBadges,
   };
@@ -369,39 +369,90 @@
   value: Locale,
   onSelect: (locale: Locale) => void,
   locales?: readonly Locale[],
-  o?: { size?: "sm" | "md"; ariaLabel?: string; class?: string },
+  o?: {
+    size?: "sm" | "md";
+    ariaLabel?: string;
+    class?: string;
+    secondary?: {
+      active: boolean;
+      onToggle: () => void;
+      loading?: boolean;
+      disabled?: boolean;
+    };
+  },
 )}
-  <SegmentedToggle
-    options={(locales ?? DEFAULT_LOCALES).map((loc) => ({ value: loc, label: loc, lang: "en" }))}
-    {value}
-    {onSelect}
-    ariaLabel={o?.ariaLabel ?? i18n.t.search.dataLocaleLabel}
-    size={o?.size ?? "md"}
-    mono
-    class={o?.class}
-  />
-{/snippet}
-
-{#snippet secondaryToggle(
-  counterpartLocale: Locale,
-  active: boolean,
-  onclick: () => void,
-  o?: { size?: "sm" | "md"; loading?: boolean; disabled?: boolean; class?: string },
-)}
-  <button
-    type="button"
-    aria-pressed={active}
-    disabled={o?.disabled}
-    {onclick}
-    data-size={o?.size ?? "md"}
-    data-active={active ? "" : undefined}
-    class={cn("ui-btn", o?.class)}
-  >
-    {#if o?.loading}<Ic.LoaderCircle class="size-3 shrink-0 animate-spin" />{/if}{i18n.fmt(
-      i18n.t.search.secondaryToggle,
-      { locale: counterpartLocale },
-    )}
-  </button>
+  {const locs = $derived(locales ?? DEFAULT_LOCALES)}
+  {#if o?.secondary && locs.length === 2}
+    {const sz = $derived(o.size ?? "md")}
+    {const sec = $derived(o.secondary)}
+    {const first = $derived(locs[0]!)}
+    {const second = $derived(locs[1]!)}
+    {const other = $derived<Locale>(value === first ? second : first)}
+    {const splitLbl = $derived(i18n.fmt(i18n.t.search.secondaryToggle, { locale: other }))}
+    {const isSm = $derived(sz === "sm")}
+    <div
+      role="group"
+      aria-label={o.ariaLabel ?? i18n.t.search.dataLocaleLabel}
+      data-seg-size={sz}
+      class={cn("ui-seg items-stretch", isSm ? "h-auto min-h-7" : "h-auto min-h-8", o.class)}
+    >
+      {#each [first, second] as loc, idx (loc)}
+        {const isPri = $derived(value === loc)}
+        {const isSec = $derived(sec.active && !isPri)}
+        {#if idx === 1}
+          <button
+            type="button"
+            aria-pressed={sec.active}
+            aria-label={splitLbl}
+            title={splitLbl}
+            disabled={sec.disabled}
+            onclick={sec.onToggle}
+            class={cn(
+              "inline-flex items-center justify-center rounded-md transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+              isSm ? "h-auto min-h-6 min-w-6 px-1.5 py-0.5" : "h-auto min-h-7 min-w-7 px-1.5 py-1",
+              sec.active
+                ? "bg-accent text-accent-foreground ring-1 ring-primary/30 ring-inset hover:bg-accent/80"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground",
+            )}
+          >
+            {#if sec.loading}
+              <Ic.LoaderCircle class="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            {:else}
+              <Columns2 class="size-3.5 shrink-0" aria-hidden="true" />
+            {/if}
+          </button>
+        {/if}
+        <button
+          type="button"
+          aria-pressed={isPri}
+          onclick={() => !isPri && onSelect(loc)}
+          class={cn(
+            "inline-flex items-center justify-center rounded-md text-center font-mono text-[0.8125rem] leading-tight transition-colors md:text-xs",
+            isSm ? "h-auto min-h-6 px-2 py-0.5" : "h-auto min-h-7 px-2.5 py-1",
+            isPri
+              ? "bg-primary font-semibold text-primary-foreground"
+              : isSec
+                ? "bg-accent font-semibold text-accent-foreground ring-1 ring-primary/30 ring-inset hover:bg-accent/80"
+                : "text-muted-foreground hover:bg-muted hover:text-foreground",
+          )}
+        >
+          <span lang="en">
+            {#if isSec}<span class="opacity-70">+</span>{/if}{loc}
+          </span>
+        </button>
+      {/each}
+    </div>
+  {:else}
+    <SegmentedToggle
+      options={locs.map((loc) => ({ value: loc, label: loc, lang: "en" }))}
+      {value}
+      {onSelect}
+      ariaLabel={o?.ariaLabel ?? i18n.t.search.dataLocaleLabel}
+      size={o?.size ?? "md"}
+      mono
+      class={o?.class}
+    />
+  {/if}
 {/snippet}
 
 {#snippet diffToggle(value: DiffViewMode, onchange: (next: DiffViewMode) => void, o?: DiffOpts)}

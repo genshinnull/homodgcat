@@ -49,7 +49,6 @@
     "viewsAria": "Views",
     "filters": "Filters",
     "back": "Back",
-    "filtersAndTools": "Filters & Tools",
     "moreActions": "More actions",
     "sortAsc": "Sort ascending",
     "sortDesc": "Sort descending",
@@ -173,7 +172,7 @@
       ]
     },
     "dataLocaleLabel": "Data locale",
-    "secondaryToggle": "+ {locale} Split",
+    "secondaryToggle": "Bilingual split (+{locale})",
     "includeHistory": "Include history",
     "searchInChangelog": "Search in Changelog",
     "searchInAllText": "Search in All Text",

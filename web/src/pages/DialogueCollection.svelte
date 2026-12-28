@@ -1780,12 +1780,14 @@
           loc,
           (l) => navCol({ locale: l, ...pageReset }),
           p.supported_locales,
-        )}
-        {@render sh.secondaryToggle(
-          counterpart,
-          secLoc !== null,
-          () => navCol({ secondaryLocale: secLoc === null ? counterpart : null, ...pageReset }),
-          { loading: secondaryLoading },
+          {
+            secondary: {
+              active: secLoc !== null,
+              onToggle: () =>
+                navCol({ secondaryLocale: secLoc === null ? counterpart : null, ...pageReset }),
+              loading: secondaryLoading,
+            },
+          },
         )}
         <button
           type="button"
@@ -1851,7 +1853,7 @@
           aria-haspopup="dialog"
           aria-expanded="false"
           aria-label={cm.moreActions}
-          title={cm.filtersAndTools}
+          title={cm.filters}
           onclick={(e) => headerToolsPop?.open(e.currentTarget, "tools", e.detail === 0)}
           class="ui-btn sm:hidden"
         >
@@ -2300,8 +2302,8 @@
     bind:this={headerToolsPop}
     align="end"
     showClose
-    title={cm.filtersAndTools}
-    ariaLabel={cm.filtersAndTools}
+    title={cm.filters}
+    ariaLabel={cm.filters}
     headerClass="px-2"
     class="w-56 max-w-[calc(100dvw-1rem)] p-1.5"
   >
@@ -2335,8 +2337,8 @@
     bind:this={stickyToolsPop}
     align="end"
     showClose
-    title={cm.filtersAndTools}
-    ariaLabel={cm.filtersAndTools}
+    title={cm.filters}
+    ariaLabel={cm.filters}
     class="w-72 max-w-[calc(100dvw-1rem)] p-3"
   >
     {#snippet children(mode: "bounded" | "pool", { close })}

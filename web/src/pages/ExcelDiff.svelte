@@ -52,6 +52,7 @@
   const qs = $derived(p.state);
   let qIn = $derived(qs.q);
   let toolsOpen = $derived.by(() => (void p.filename, false));
+  let secondaryLoading = $state(false);
   let viewMode = $state<UI.DiffViewMode>("diff");
   const cm = $derived(i18n.t.common);
   const d = $derived(i18n.t.excel.diff);
@@ -110,8 +111,18 @@
   const onCh = (ch: Channel) => go({ channel: ch }, false);
   const onLoc = (loc: Locale) =>
     go({ locale: loc, secondaryLocale: qs.secondary_locale ? BT.flipLocale(loc) : null, page: 1 });
-  const onSec = () =>
-    go({ secondaryLocale: qs.secondary_locale ? null : counterpart, page: qs.page });
+  const onSec = () => {
+    secondaryLoading = true;
+    router.get(
+      buildDiffHref({ secondaryLocale: qs.secondary_locale ? null : counterpart, page: qs.page }),
+      {},
+      {
+        preserveState: true,
+        preserveScroll: true,
+        onFinish: () => (secondaryLoading = false),
+      },
+    );
+  };
   const setQ = (v: string) => (qIn = v);
   const subQ = () => go({ q: qIn.trim(), page: 1 });
   const onKind = (k: CK | null) => go({ kind: k, page: 1 });
@@ -362,7 +373,7 @@
           data-variant={toolsOpen || qs.field !== null ? "accent" : "subtle"}
           class="ui-btn ml-auto shrink-0 sm:hidden"
         >
-          <Ic.SlidersHorizontal class="size-3.5" />{cm.filtersAndTools}{#if qs.field !== null}
+          <Ic.SlidersHorizontal class="size-3.5" />{cm.filters}{#if qs.field !== null}
             <span class="ui-badge" data-size="xs" data-tone="primary">1</span>
           {/if}
         </button>
@@ -413,4 +424,10 @@
   </div>
 {/snippet}
 
-<ExcelPageLayout {...epM} diffCounts={p.diff?.counts ?? null} {...epH} children={diffBody} />
+<ExcelPageLayout
+  {...epM}
+  diffCounts={p.diff?.counts ?? null}
+  {secondaryLoading}
+  {...epH}
+  children={diffBody}
+/>

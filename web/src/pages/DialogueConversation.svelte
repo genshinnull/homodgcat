@@ -15,7 +15,6 @@
     AppLink,
     breadcrumbs,
     localeSwitcher,
-    secondaryToggle,
     type BreadcrumbItem,
     type HistoryTarget,
   } from "@/components/shared";
@@ -277,12 +276,13 @@
                 secondaryLocale: p.secondary_locale ? (loc === "CHS" ? "EN" : "CHS") : null,
               }),
             p.supported_locales,
-          )}
-          {@render secondaryToggle(
-            counterpart,
-            p.secondary_locale !== null,
-            () => nav({ secondaryLocale: p.secondary_locale ? null : counterpart }),
-            { loading: secondaryLoading },
+            {
+              secondary: {
+                active: p.secondary_locale !== null,
+                onToggle: () => nav({ secondaryLocale: p.secondary_locale ? null : counterpart }),
+                loading: secondaryLoading,
+              },
+            },
           )}
           <button
             type="button"

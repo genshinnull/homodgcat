@@ -696,7 +696,6 @@
   } as const;
   const mobileToolsCount = $derived(
     activeCount +
-      Number(qs.secondary_locale !== null) +
       Number(!isCl && qs.include_history) +
       Number(isCl && Boolean(qs.changelog) && qs.changelog !== "all") +
       Number(!isKeyMode && qs.sort !== null && qs.sort !== (hasQuery ? "relevance" : "newest")) +
@@ -704,10 +703,9 @@
       Number(!isKeyMode && limit !== 50),
   );
   const badgeCount = $derived(isSm.current ? activeCount : mobileToolsCount);
-  const trayTitle = $derived(isSm.current ? cm.filters : cm.filtersAndTools);
   const trayC = $derived(trayOpen ? "search-filter-tray" : undefined);
   const trayV = $derived(trayOpen || badgeCount > 0 ? "accent" : undefined);
-  const trayLbl = $derived(badgeCount > 0 ? UI.parenCount(trayTitle, badgeCount) : trayTitle);
+  const trayLbl = $derived(badgeCount > 0 ? UI.parenCount(cm.filters, badgeCount) : cm.filters);
   const trayA = $derived({ ...BTN, "aria-expanded": trayOpen, "aria-controls": trayC });
   const chipBtn = (on: boolean, onclick: VoidFn, cls: string, act = on) => {
     const d = act ? "" : undefined;
@@ -1010,9 +1008,6 @@
   </search>
 {/snippet}
 {#snippet secondaryControls()}
-  {@render UI.secondaryToggle(otherLocale, qs.secondary_locale !== null, onSecTog, {
-    loading: pendingSecondary,
-  })}
   {#if isCl}
     <UI.SegmentedToggle {...clSegA} ariaLabel={cm.filters} size="md" />
   {:else}
@@ -1127,7 +1122,13 @@
 {#snippet filterBar()}
   <div class="flex flex-col gap-2.5 border-t border-border-subtle pt-2.5 sm:pt-3">
     <div class={isSm.current ? "ui-row" : "flex items-center justify-between gap-2"}>
-      {@render UI.localeSwitcher(qs.locale, onLoc)}
+      {@render UI.localeSwitcher(qs.locale, onLoc, undefined, {
+        secondary: {
+          active: qs.secondary_locale !== null,
+          onToggle: onSecTog,
+          loading: pendingSecondary,
+        },
+      })}
       {#if isSm.current}
         {@render secondaryControls()}
         <div class="ui-row ml-auto">
