@@ -2,7 +2,7 @@
 
 Source for [homodgcat.wiki](https://homodgcat.wiki) — compiles Genshin Impact game data into an immutable, read-only SQLite + Tantivy bundle for `CHS`/`EN` text search and history, dialogue browsing, and localized Excel tables, with `REL`/`BETA` patch changelogs and diffs across all three.
 
-Latest indexed versions: `REL` `7.3` (from `0.9`) and `BETA` `7.3.51`.
+Latest indexed versions: `REL` `7.3` (from `0.9`) and `BETA` `7.3.52`.
 
 ## Quick Start
 
