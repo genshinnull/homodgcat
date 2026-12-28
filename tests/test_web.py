@@ -10,6 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import override
 
 import anyio
 import msgspec
@@ -1323,3 +1324,91 @@ async def test_dialogue_changelog_partial_reload_skips_inactive_queries(
         assert "dialogue_quest_tags" not in p_exc
         assert p_exc["dialogue_changelog"] is not None and p_exc["dialogue_tab_counts"] is not None
         assert len(tag_calls) == 0
+
+
+@pytest.mark.anyio
+async def test_structured_request_logging_middleware(
+    compiled_bundle_rel_beta: tuple[Path, Manifest],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bdir, _ = compiled_bundle_rel_beta
+    monkeypatch.delenv("HOMODGCAT_LOG_REQUESTS", raising=False)
+    assert settings.load_web_settings().log_requests is False
+    monkeypatch.setenv("HOMODGCAT_LOG_REQUESTS", "1")
+    assert settings.load_web_settings().log_requests is True
+    monkeypatch.delenv("HOMODGCAT_LOG_REQUESTS", raising=False)
+
+    records: list[dict[str, object]] = []
+    fmt = JsonLogFormatter()
+
+    class _CaptureHandler(logging.Handler):
+        @override
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(json.loads(fmt.format(record)))
+
+    req_logger = logging.getLogger("homodgcat.web.request")
+    handler = _CaptureHandler()
+    wapp_off = wh.build_test_app(bdir, tmp_path / "reqlog_off", cache_max_entries=16)
+    async with AsyncTestClient(app=wapp_off) as c_off:
+        req_logger.addHandler(handler)
+        try:
+            assert (await c_off.get("/text?q=test")).status_code == 200
+            assert (await c_off.get("/wordpress")).status_code == 404
+        finally:
+            req_logger.removeHandler(handler)
+    assert records == []
+
+    wapp = wh.build_test_app(bdir, tmp_path / "reqlog", cache_max_entries=16, log_requests=True)
+    async with AsyncTestClient(app=wapp) as c:
+        req_logger.addHandler(handler)
+        try:
+            assert (await c.get("/health")).status_code == 200
+            assert (await c.get("/favicon.ico")).status_code == 200
+            assert (await c.get("/static/assets/main-test1234.js")).status_code == 200
+            assert records == []
+
+            r_search = await c.get(
+                "/text?q=%E8%8A%99%E5%AE%81%E5%A8%9C&locale=CHS&channel=REL&speaker=Paimon",
+                headers={
+                    "CF-Ray": "a70d92e9afe07f18-HKG",
+                    "CF-IPCountry": "CN",
+                    "CF-Connecting-IP": "203.0.113.10",
+                    "Referer": "https://homodgcat.wiki/",
+                    "User-Agent": "TestAgent/1.0",
+                    **_IH,
+                },
+            )
+            assert r_search.status_code == 200
+
+            r_404 = await c.get("/wordpress")
+            assert r_404.status_code == 404
+
+            r_405 = await c.post("/health")
+            assert r_405.status_code == 405
+        finally:
+            req_logger.removeHandler(handler)
+
+    assert len(records) == 3
+    rec_search, rec_404, rec_405 = records
+    assert rec_search["event"] == "http_request"
+    assert rec_search["level"] == "INFO"
+    assert rec_search["method"] == "GET"
+    assert rec_search["path"] == "/text"
+    assert rec_search["status"] == 200
+    assert rec_search["q"] == "芙宁娜"
+    assert rec_search["speaker"] == "Paimon"
+    assert rec_search["locale"] == "CHS"
+    assert rec_search["channel"] == "REL"
+    assert rec_search["query"] == "q=芙宁娜&locale=CHS&channel=REL&speaker=Paimon"
+    assert rec_search["cf_ray"] == "a70d92e9afe07f18-HKG"
+    assert rec_search["cf_country"] == "CN"
+    assert rec_search["cf_ip"] == "203.0.113.10"
+    assert rec_search["referer"] == "https://homodgcat.wiki/"
+    assert rec_search["user_agent"] == "TestAgent/1.0"
+    assert rec_search["is_inertia"] is True
+    assert isinstance(rec_search["duration_ms"], float)
+
+    assert (rec_404["path"], rec_404["status"], rec_404["level"]) == ("/wordpress", 404, "INFO")
+    assert "query" not in rec_404 and "q" not in rec_404
+    assert (rec_405["path"], rec_405["status"], rec_405["level"]) == ("/health", 405, "WARNING")

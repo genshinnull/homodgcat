@@ -16,7 +16,8 @@ dist/
 
 # Local machine-specific configuration
 /sources.json
-/.agents/skills/deploy/
+/.agents/skills/*
+!/.agents/skills/patch-update/
 
 # OS metadata
 .DS_Store

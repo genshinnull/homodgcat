@@ -100,6 +100,7 @@ class WebSettings(msgspec.Struct, frozen=True, kw_only=True):
     max_concurrency: int = 8
     log_json: bool = True
     log_level: str = "INFO"
+    log_requests: bool = False
     voice_url: str | None = None
     voice_dir: Path | None = None
     voice_refresh_seconds: int = 900
@@ -156,6 +157,7 @@ def load_web_settings() -> WebSettings:
         max_concurrency=_i("HOMODGCAT_MAX_CONCURRENCY", 8, 1),
         log_json=_b("HOMODGCAT_LOG_JSON", not dev),
         log_level=env("HOMODGCAT_LOG_LEVEL", "DEBUG" if debug else "INFO").strip().upper(),
+        log_requests=_b("HOMODGCAT_LOG_REQUESTS", False),
         voice_url=voice_url,
         voice_dir=Path(raw_dir).expanduser().resolve() if raw_dir else None,
         voice_refresh_seconds=_i("HOMODGCAT_VOICE_REFRESH_SECONDS", 900, 0),

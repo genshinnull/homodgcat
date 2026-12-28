@@ -30,7 +30,12 @@ from litestar_vite.inertia.types import PageProps
 from homodgcat.core.types import LOCALES
 from homodgcat.web import codec, controllers
 from homodgcat.web import models as wm
-from homodgcat.web.logging import build_logging_config
+from homodgcat.web.logging import (
+    build_logging_config,
+    is_static_path,
+    normalize_path,
+    wrap_request_logging,
+)
 from homodgcat.web.settings import WebSettings, load_web_settings
 from homodgcat.web.state import RUNTIME_STATE_KEY, WebRuntime, build_runtime_lifespan
 
@@ -52,16 +57,6 @@ _FALLBACK_404_HTML = (
 )
 
 
-def _norm_path(path: str) -> str:
-    return "/" + path.lstrip("/") if path else "/"
-
-
-def _is_static_path(path: str, pfx: str | None) -> bool:
-    if path in {"/favicon.ico", "/static"} or path.startswith("/static/"):
-        return True
-    return pfx is not None and (path == pfx.rstrip("/") or path.startswith(pfx))
-
-
 def _is_hashed_asset_path(path: str, pfx: str | None) -> bool:
     if path.startswith("/static/assets/"):
         return True
@@ -81,14 +76,14 @@ class ResponseHeadersMiddleware(ASGIMiddleware):
 
     @override
     async def handle(self, scope: Scope, receive: Receive, send: Send, next_app: ASGIApp) -> None:
-        path, pfx = _norm_path(str(scope.get("path", ""))), self.asset_prefix
+        path, pfx = normalize_path(str(scope.get("path", ""))), self.asset_prefix
         bypass = (path == "/" and not scope.get("query_string")) or path in {
             "/robots.txt",
             "/favicon.ico",
         }
         if not bypass and pfx is not None:
             bypass = path.startswith(pfx)
-        is_static = _is_static_path(path, pfx)
+        is_static = is_static_path(path, pfx)
         is_unhashed_static = is_static and not _is_hashed_asset_path(path, pfx)
 
         async def send_wrapper(message: Message) -> None:
@@ -266,9 +261,9 @@ def _safe_inertia_url(request: Request[object, object, State]) -> str:
     raw_p, raw_q = request.scope.get("raw_path"), request.scope.get("query_string")
     if isinstance(raw_p, (bytes, bytearray)) and raw_p:
         p = bytes(raw_p).split(b"?", 1)[0].decode("utf-8", "replace")
-        safe_path = quote(_norm_path(p), safe=f"{_SAFE_CHARS}%")
+        safe_path = quote(normalize_path(p), safe=f"{_SAFE_CHARS}%")
     else:
-        safe_path = quote(_norm_path(request.url.path), safe=_SAFE_CHARS)
+        safe_path = quote(normalize_path(request.url.path), safe=_SAFE_CHARS)
     if isinstance(raw_q, (bytes, bytearray)) and raw_q:
         q = bytes(raw_q).decode("utf-8", "replace")
     else:
@@ -305,7 +300,7 @@ def _handle_not_found(
     asset_prefix: str | None,
 ) -> Response[object] | Template:
     detail, is_head = exc.detail or "Not Found", request.method == "HEAD"
-    path, is_inertia = _norm_path(request.url.path), request.headers.get("x-inertia") == "true"
+    path, is_inertia = normalize_path(request.url.path), request.headers.get("x-inertia") == "true"
 
     def _resp(body: object, media: MediaType, hdrs: dict[str, str]) -> Response[object]:
         return Response(b"" if is_head else body, status_code=404, media_type=media, headers=hdrs)
@@ -314,7 +309,7 @@ def _handle_not_found(
     if path.startswith("/_internal/") or (not is_inertia and _prefers_json(acc)):
         return _resp({"status_code": 404, "detail": detail}, MediaType.JSON, _no_store())
     is_voice = path == "/_voice" or path.startswith("/_voice/")
-    if is_voice or _is_static_path(path, asset_prefix):
+    if is_voice or is_static_path(path, asset_prefix):
         return _resp("404 Not Found", MediaType.TEXT, _no_store(robots=is_voice))
     rt, vite, inertia = request.app.state.get(RUNTIME_STATE_KEY), None, None
     with suppress(KeyError):
@@ -385,7 +380,7 @@ def create_app(settings: WebSettings | None = None, *, enable_vite: bool | None 
     ex = [r"^/favicon\.ico$", r"^/_internal/excel/", r"^/_voice/", excl]
     vp = VitePlugin(config=build_vite_config(s, enabled=enable_vite))
     tpl_dir, cb = s.web_root / "templates", _build_jinja_callback(s.asset_url)
-    return Litestar(
+    app = Litestar(
         route_handlers=controllers.get_route_handlers(include_voice=s.voice_dir is not None),
         exception_handlers={
             NotFoundException: lambda req, exc: _handle_not_found(req, exc, esc_pfx, pfx),
@@ -405,3 +400,6 @@ def create_app(settings: WebSettings | None = None, *, enable_vite: bool | None 
         logging_config=build_logging_config(level=s.log_level, json_logs=s.log_json),
         debug=s.debug,
     )
+    if s.log_requests:
+        app.asgi_handler = wrap_request_logging(app.asgi_handler, asset_prefix=pfx)
+    return app
