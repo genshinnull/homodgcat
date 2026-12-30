@@ -171,5 +171,5 @@ def build_logging_config(*, level: str, json_logs: bool) -> LoggingConfig:
         loggers={"litestar": {"level": level, "handlers": ["queue_listener"], "propagate": False}},
         formatters={"standard": fmt},
         log_exceptions="always",
-        disable_stack_trace={404, 405, ValueError},
+        disable_stack_trace=set[int | type[Exception]](range(400, 500)),
     )

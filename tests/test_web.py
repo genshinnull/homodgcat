@@ -16,6 +16,7 @@ import anyio
 import msgspec
 import pytest
 from click.testing import CliRunner
+from litestar import Litestar, get
 from litestar.testing import AsyncTestClient
 from litestar_vite import StaticPlacement, VitePlugin
 
@@ -274,6 +275,8 @@ def test_logging_settings_manifest_pin_and_runner_builders(
     for lvl, js in (("ERROR", True), ("DEBUG", False)):
         cfg = build_logging_config(level=lvl, json_logs=js)
         assert (cfg.root["level"], cfg.loggers["litestar"]["level"]) == (lvl, lvl)
+        assert cfg.disable_stack_trace == set(range(400, 500))
+        assert ValueError not in cfg.disable_stack_trace
     c_pin = _pm("HOMODGCAT_DEV_MODE=1 HOMODGCAT_ALLOW_UNPINNED=1 HOMODGCAT_REQUIRE_PIN=1")
     e_s1 = "HOMODGCAT_DEV_MODE=maybe HOMODGCAT_CACHE_MAX_ENTRIES=abc HOMODGCAT_CACHE_MAX_ENTRIES=-5"
     e_s2 = "HOMODGCAT_MAX_CONCURRENCY=0 VITE_PORT=0"
@@ -1340,15 +1343,22 @@ async def test_structured_request_logging_middleware(
     monkeypatch.delenv("HOMODGCAT_LOG_REQUESTS", raising=False)
 
     records: list[dict[str, object]] = []
+    litestar_records: list[dict[str, object]] = []
     fmt = JsonLogFormatter()
 
     class _CaptureHandler(logging.Handler):
+        def __init__(self, target: list[dict[str, object]]) -> None:
+            super().__init__()
+            self._target = target
+
         @override
         def emit(self, record: logging.LogRecord) -> None:
-            records.append(json.loads(fmt.format(record)))
+            self._target.append(json.loads(fmt.format(record)))
 
     req_logger = logging.getLogger("homodgcat.web.request")
-    handler = _CaptureHandler()
+    ls_logger = logging.getLogger("litestar")
+    handler = _CaptureHandler(records)
+    ls_handler = _CaptureHandler(litestar_records)
     wapp_off = wh.build_test_app(bdir, tmp_path / "reqlog_off", cache_max_entries=16)
     async with AsyncTestClient(app=wapp_off) as c_off:
         req_logger.addHandler(handler)
@@ -1362,6 +1372,7 @@ async def test_structured_request_logging_middleware(
     wapp = wh.build_test_app(bdir, tmp_path / "reqlog", cache_max_entries=16, log_requests=True)
     async with AsyncTestClient(app=wapp) as c:
         req_logger.addHandler(handler)
+        ls_logger.addHandler(ls_handler)
         try:
             assert (await c.get("/health")).status_code == 200
             assert (await c.get("/favicon.ico")).status_code == 200
@@ -1386,11 +1397,16 @@ async def test_structured_request_logging_middleware(
 
             r_405 = await c.post("/health")
             assert r_405.status_code == 405
+
+            r_400 = await c.get("/_internal/excel/content?table=Foo")
+            assert r_400.status_code == 400
         finally:
             req_logger.removeHandler(handler)
+            ls_logger.removeHandler(ls_handler)
 
-    assert len(records) == 3
-    rec_search, rec_404, rec_405 = records
+    assert litestar_records == []
+    assert len(records) == 4
+    rec_search, rec_404, rec_405, rec_400 = records
     assert rec_search["event"] == "http_request"
     assert rec_search["level"] == "INFO"
     assert rec_search["method"] == "GET"
@@ -1412,3 +1428,28 @@ async def test_structured_request_logging_middleware(
     assert (rec_404["path"], rec_404["status"], rec_404["level"]) == ("/wordpress", 404, "INFO")
     assert "query" not in rec_404 and "q" not in rec_404
     assert (rec_405["path"], rec_405["status"], rec_405["level"]) == ("/health", 405, "WARNING")
+    assert (rec_400["path"], rec_400["status"], rec_400["level"], rec_400["query"]) == (
+        "/_internal/excel/content",
+        400,
+        "WARNING",
+        "table=Foo",
+    )
+
+    @get("/boom")
+    async def _boom() -> str:
+        raise ValueError("unexpected failure")
+
+    err_app = Litestar(
+        route_handlers=[_boom],
+        logging_config=build_logging_config(level="INFO", json_logs=True),
+    )
+    async with AsyncTestClient(app=err_app) as ec:
+        ls_logger.addHandler(ls_handler)
+        try:
+            assert (await ec.get("/boom")).status_code == 500
+        finally:
+            ls_logger.removeHandler(ls_handler)
+    assert len(litestar_records) == 1
+    assert litestar_records[0]["level"] == "ERROR"
+    assert "/boom" in str(litestar_records[0]["message"])
+    assert "ValueError: unexpected failure" in str(litestar_records[0]["exception"])
