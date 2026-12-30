@@ -80,7 +80,8 @@
     "channel": "BETA",
     "commits": {
       "7.3.50": "bf215cb1c22961d375991e859146ab663a19b24f",
-      "7.3.51": "d6cc14989d23c7dcf300f422ce4224472e141fbf"
+      "7.3.51": "d6cc14989d23c7dcf300f422ce4224472e141fbf",
+      "7.3.52": "82e9abd78f57baf098a7dba9dbb137574806ea17"
     }
   }
 }
