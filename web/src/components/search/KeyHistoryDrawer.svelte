@@ -1,7 +1,16 @@
 <script lang="ts" module>
   import { MediaQuery } from "svelte/reactivity";
 
+  import type * as T from "@/generated/types";
+
   const isMd = new MediaQuery("(min-width: 48rem)", false);
+
+  export const isHistoryRetired = (
+    entries: readonly T.KeyHistoryEntry[],
+    channel: T.KeyHistoryResponse["channel"],
+  ): boolean =>
+    entries.length > 0 &&
+    !entries.some((e) => (channel === "BETA" ? e.in_latest_beta : e.in_latest_rel));
 </script>
 
 <script lang="ts">
@@ -13,7 +22,6 @@
   import DiffView, { computeRubyDiff } from "@/components/search/DiffView.svelte";
   import * as UI from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
-  import type * as T from "@/generated/types";
   import {
     buildHistoryTimelineBands as buildBands,
     type AlignedHistoryBand as AlignedBand,
@@ -69,6 +77,8 @@
   const cached = $derived(!!tKey && (lk === `${tKey}:2` || (!showSec && lk === `${tKey}:1`)));
   const data = $derived(tKey && lk?.startsWith(`${tKey}:`) ? history.data : null);
   const secEntries = $derived(data?.secondary_entries ?? []);
+  const priRetired = $derived(data ? isHistoryRetired(data.entries, data.channel) : false);
+  const secRetired = $derived(data ? isHistoryRetired(secEntries, data.channel) : false);
   const biReady = $derived(!!(showSec && data && lk === `${tKey}:2`));
   const isError = $derived(!cached && reqKey !== null && history.isError(reqKey));
   const isLoading = $derived(!cached && reqKey !== null && !isError);
@@ -122,12 +132,16 @@
     cn("min-w-0", isSec ? "border-l border-border-subtle pl-4" : "pr-4 pl-2");
   const alignedMeta = (b: AlignedBand) => {
     const { primary: pr, secondary: sc, primaryPrev: pp, secondaryPrev: sp } = b;
+    const priRet = priRetired && pr === data?.entries[0];
+    const secRet = secRetired && sc === secEntries[0];
     const exact =
-      b.exactSpanMatch && (pr.value_first_seen ?? null) === (sc.value_first_seen ?? null);
+      b.exactSpanMatch &&
+      (pr.value_first_seen ?? null) === (sc.value_first_seen ?? null) &&
+      priRet === secRet;
     const [pD, sD] = [resolveDiff(pr, pp), resolveDiff(sc, sp)];
     const sides = [
-      [pr, pp, priLoc, "primary", false],
-      [sc, sp, secLoc, "secondary", true],
+      [pr, pp, priLoc, "primary", false, priRet],
+      [sc, sp, secLoc, "secondary", true, secRet],
     ] as const;
     const a = { primaryLocale: priLoc, primaryText: pr.text, primaryRubies: pr.rubies };
     const s2 = { secondaryLocale: secLoc, secondary: BT.makeSecondary(sc.text, sc) };
@@ -139,7 +153,7 @@
     const bi = diffOn
       ? { ...a, ...s2, ...c, ...d1, ...d2 }
       : { ...a, ...s2, ...c, collapsible: false };
-    return { exact, sides, bi };
+    return { exact, priRet, sides, bi };
   };
   const stagCols = (b: StaggeredBand) =>
     [
@@ -155,7 +169,14 @@
 {#snippet notPresent(loc: Locale, compact = false)}{@render UI.emptyState(
     emptyO(loc, compact),
   )}{/snippet}
-{#snippet entryHdr(e: Entry, loc: Locale | null, cid?: string, cls?: string, showLoc = true)}
+{#snippet entryHdr(
+  e: Entry,
+  loc: Locale | null,
+  cid?: string,
+  cls?: string,
+  showLoc = true,
+  retired = false,
+)}
   {const diff = $derived(!!(e.value_first_seen && e.value_first_seen !== e.pair_first_seen))}
   {const tc = $derived(
     cn(TIME_C, diff ? "text-muted-foreground" : "font-semibold text-foreground"),
@@ -177,16 +198,24 @@
     <div class="ui-row-sm">
       {#if e.in_latest_rel}<span {...B_MD} data-tone="sec">{d.latestRel}</span>{/if}
       {#if e.in_latest_beta}<span {...B_MD} data-tone="beta">{d.latestBeta}</span>{/if}
+      {#if retired}{@render UI.changeBadge("removed")}{/if}
       {#if cid && loc}{@render UI.copyBtn(BT.localeCopy(cb, cid, loc, e.text))}{/if}
     </div>
   </div>
 {/snippet}
-{#snippet card(e: Entry, prev: Entry | null, loc: Locale, cid: string, showLoc = true)}
+{#snippet card(
+  e: Entry,
+  prev: Entry | null,
+  loc: Locale,
+  cid: string,
+  showLoc = true,
+  retired = false,
+)}
   {const { hasDiff, blocks } = $derived(resolveDiff(e, prev))}
   {const { text, rubies } = $derived(e)}
   {const lang = $derived(BT.localeLang(loc))}
   <article class="ui-panel-subtle flex flex-col gap-2.5 p-3.5">
-    {@render entryHdr(e, loc, cid, undefined, showLoc)}
+    {@render entryHdr(e, loc, cid, undefined, showLoc, retired)}
     {#if viewMode === "diff" && hasDiff}
       <DiffView {blocks} {text} {rubies} oldRubies={prev?.rubies} oldText={prev?.text} {lang} />
     {:else}
@@ -201,11 +230,11 @@
   {#if m.exact || isMd.current}
     <article class={BAND_EX}>
       {#if m.exact}
-        {@render entryHdr(b.primary, null)}
+        {@render entryHdr(b.primary, null, undefined, undefined, true, m.priRet)}
       {:else}
         <div class="grid grid-cols-2 border-b border-border-subtle pb-2.5">
-          {#each m.sides as [e, , loc, slot, isSec] (slot)}
-            {@render entryHdr(e, loc, `${b.id}:${slot}`, hdrCls(isSec))}
+          {#each m.sides as [e, , loc, slot, isSec, retired] (slot)}
+            {@render entryHdr(e, loc, `${b.id}:${slot}`, hdrCls(isSec), true, retired)}
           {/each}
         </div>
       {/if}
@@ -213,8 +242,8 @@
     </article>
   {:else}
     <div class="flex flex-col gap-2.5">
-      {#each m.sides as [e, prev, loc, slot] (slot)}
-        {@render card(e, prev, loc, `${b.id}:m:${slot}`)}
+      {#each m.sides as [e, prev, loc, slot, , retired] (slot)}
+        {@render card(e, prev, loc, `${b.id}:m:${slot}`, true, retired)}
       {/each}
     </div>
   {/if}
@@ -228,7 +257,14 @@
         {:else}
           <div class={colCls(items.length, other)}>
             {#each items as it (`${tag}-${it.sourceIndex}-${it.entry.doc_id}`)}
-              {@render card(it.entry, it.prevEntry, loc, `${b.id}:${tag}:${it.sourceIndex}`)}
+              {@render card(
+                it.entry,
+                it.prevEntry,
+                loc,
+                `${b.id}:${tag}:${it.sourceIndex}`,
+                true,
+                (tag === "p" ? priRetired : secRetired) && it.sourceIndex === 0,
+              )}
             {/each}
           </div>
         {/if}
@@ -238,7 +274,14 @@
     <div class="flex flex-col gap-2.5">
       {#each b.chronological as it (`m-${it.side}-${it.sourceIndex}-${it.entry.doc_id}`)}
         {const loc = $derived(it.side === "primary" ? priLoc : secLoc)}
-        {@render card(it.entry, it.prevEntry, loc, `${b.id}:m:${it.side}:${it.sourceIndex}`)}
+        {@render card(
+          it.entry,
+          it.prevEntry,
+          loc,
+          `${b.id}:m:${it.side}:${it.sourceIndex}`,
+          true,
+          (it.side === "primary" ? priRetired : secRetired) && it.sourceIndex === 0,
+        )}
       {/each}
       {#if !b.primaryItems.length || !b.secondaryItems.length}
         {@render notPresent(!b.primaryItems.length ? priLoc : secLoc, true)}
@@ -320,7 +363,14 @@
             {/each}
           {:else}
             {#each data.entries as e, i (`${e.doc_id}-${i}`)}
-              {@render card(e, prevAt(i), priLoc, `single:${i}:${e.doc_id}`, false)}
+              {@render card(
+                e,
+                prevAt(i),
+                priLoc,
+                `single:${i}:${e.doc_id}`,
+                false,
+                priRetired && i === 0,
+              )}
             {/each}
           {/if}
         </div>

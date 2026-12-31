@@ -1,7 +1,14 @@
 <script lang="ts" module>
   import { MediaQuery } from "svelte/reactivity";
 
+  import type { Channel } from "@/lib/search-url.ts";
+
   const isSm = new MediaQuery("(min-width: 40rem)", false);
+
+  export const isItemLiveInChannel = (
+    item: { readonly in_latest_rel: boolean; readonly in_latest_beta: boolean },
+    channel: Channel,
+  ): boolean => (channel === "BETA" ? item.in_latest_beta : item.in_latest_rel);
 </script>
 
 <script lang="ts">
@@ -760,6 +767,12 @@
   const priCopy = (h: Hit, k: string) =>
     BT.localeCopy(cb, `text:${k}:primary`, h.locale, h.text, PRI_CP);
   const moreKeys = () => void fetchKeysBatch(false);
+  const isLiveInChannel = (item: {
+    readonly in_latest_rel: boolean;
+    readonly in_latest_beta: boolean;
+  }) => isItemLiveInChannel(item, qs.channel);
+  const hitBadgeKind = (hit: Hit) =>
+    isCl ? hit.change?.kind : qs.include_history && !isLiveInChannel(hit) ? "removed" : null;
   const deferKey = (i: number) => i >= DOC_KEYS_DEFER_AFTER_INDEX;
   const errKeys = $derived(fmt(cm.loadError, { target: kd.title }));
   function keyInfo(hit: Hit, k: HKey, dupes: StrSet, scope: string, alt?: Alt, dm: Dm = "diff") {
@@ -1217,6 +1230,9 @@
         <div class="flex min-w-0 items-center gap-1.5">
           <code lang="en" class={KEY_C}>{k.text_key}</code>
           {@render UI.copyBtn(BT.copyProps(cb, `key:${ki.expKey}`, k.text_key, r.copyKey))}
+          {#if !isCl && qs.include_history && isLiveInChannel(hit) && !isLiveInChannel(k)}
+            {@render UI.changeBadge("removed", "px-1.5")}
+          {/if}
         </div>
         {#if shouldShowKeyVersionSpan(k, hit.value_first_seen, qs.channel)}
           <span class="ui-meta" title={fmt(r.keySpanTooltip, { version: k.pair_first_seen })}>
@@ -1284,7 +1300,7 @@
             {/if}
           </span>
         {/if}
-        {@render UI.changeBadge(hit.change?.kind)}
+        {@render UI.changeBadge(hitBadgeKind(hit))}
         {@render UI.firstSeenBadge(hit.value_first_seen)}
       </div>
       {#if hi.anyD || !qs.secondary_locale}
@@ -1370,7 +1386,7 @@
           {const d = $derived(drawerInfo)}
           <div class="ui-row-sm gap-1 sm:gap-1.5">
             {@render UI.sourceBadges(keysHit.text_source, keysHit.locale, qs.channel)}
-            {@render UI.changeBadge(keysHit.change?.kind)}
+            {@render UI.changeBadge(hitBadgeKind(keysHit))}
             {@render UI.firstSeenBadge(keysHit.value_first_seen)}
           </div>
           {#if d.dTitle}<p lang={d.dLang} title={d.dTitle} class={DRW_TTL}>{d.dTitle}</p>{/if}

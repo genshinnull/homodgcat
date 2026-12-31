@@ -2,7 +2,7 @@
   import type { Snippet } from "svelte";
   import { MediaQuery } from "svelte/reactivity";
 
-  import { copyBtn } from "@/components/shared";
+  import { changeBadge, copyBtn } from "@/components/shared";
   import type * as T from "@/generated/types";
   import { createBilingualGridAttachment } from "@/lib/bilingual-grid.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
@@ -15,6 +15,7 @@
     readonly primaryText: string;
     readonly secondaryLocale: Locale | null;
     readonly secondary: T.SecondaryText | null;
+    readonly secondaryChangeKind?: "added" | "modified" | "removed" | null;
     readonly showLocaleHeaders?: boolean;
     readonly copy?: readonly [ClipboardCopy, string, number?];
   }
@@ -252,15 +253,15 @@
 
 {#snippet hdr(pri: boolean)}
   {const loc = $derived(pri ? p.primaryLocale : p.secondaryLocale)}
+  {const secKind = $derived(
+    p.secondaryChangeKind !== undefined
+      ? p.secondaryChangeKind
+      : (p.secondary?.change?.kind ?? null),
+  )}
   {#if loc}
     <div class="flex items-center gap-1.5">
       <span lang="en" class="ui-meta font-medium">{loc}</span>
-      {#if !pri && p.secondary?.change?.kind === "added"}<span
-          class="ui-badge px-1.5"
-          data-tone="add"
-        >
-          {i18n.t.common.added}
-        </span>{/if}
+      {#if !pri}{@render changeBadge(secKind, "px-1.5")}{/if}
       {#if hdrCopy(p, pri)}{@render copyBtn(hdrCopy(p, pri)!)}{/if}
     </div>
   {/if}

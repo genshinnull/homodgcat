@@ -27,6 +27,7 @@ export {
   pathWbr,
   selectField,
   sourceBadges,
+  statusBadge,
   tabBarScroll,
   type BadgeTone,
   type BreadcrumbItem,

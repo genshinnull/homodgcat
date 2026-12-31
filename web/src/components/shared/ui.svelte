@@ -109,6 +109,11 @@
     selectClass?: string;
     children?: Snippet;
   };
+  type StatusBadgeOpts = {
+    size?: "xs" | "md";
+    version?: string | null;
+    class?: string;
+  };
   type TouchHintOpts = {
     text: string;
     title?: string;
@@ -123,6 +128,7 @@
   };
 
   const DEFAULT_LOCALES: readonly Locale[] = ["CHS", "EN"];
+  const CHANGE_TONES = { added: "add", modified: "mod", removed: "del" } as const;
   const B_MD = { class: "ui-badge", "data-size": "md" } as const;
   const B_MONO = { class: "ui-badge font-mono", "data-size": "md" } as const;
   const GHOST_B = { type: "button", "data-variant": "ghost" } as const;
@@ -202,6 +208,7 @@
     pathWbr,
     selectField,
     sourceBadges,
+    statusBadge,
   };
 </script>
 
@@ -233,13 +240,31 @@
 {/snippet}
 
 {#snippet changeBadge(k: string | null | undefined, cls?: string)}
-  {#if k === "added" || k === "modified"}
+  {#if k === "added" || k === "modified" || k === "removed"}
     <span
       class={cn("ui-badge", cls)}
-      data-tone={k === "added" ? "add" : "mod"}
+      data-tone={CHANGE_TONES[k]}
       data-size={cls ? undefined : "md"}
     >
       {i18n.t.common[k]}
+    </span>
+  {/if}
+{/snippet}
+
+{#snippet statusBadge(status: "new" | "changed" | null | undefined, o?: StatusBadgeOpts)}
+  {#if status === "new" || status === "changed"}
+    <span
+      class={cn("ui-badge", o?.class)}
+      data-tone={status === "new" ? "add" : "mod"}
+      data-size={o?.size ?? "xs"}
+    >
+      {o?.version
+        ? i18n.fmt(status === "new" ? i18n.t.common.badgeAddedIn : i18n.t.common.badgeModifiedIn, {
+            to: o.version,
+          })
+        : status === "new"
+          ? i18n.t.common.added
+          : i18n.t.common.modified}
     </span>
   {/if}
 {/snippet}
