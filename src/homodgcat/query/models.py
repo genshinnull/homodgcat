@@ -561,6 +561,7 @@ class ChapterSiblingRef(Struct, frozen=True, kw_only=True):
     line_count: int = 0
     redacted_line_count: int = 0
     redacted_voiced_line_count: int = 0
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class ChapterRef(_ChapterBase, frozen=True, kw_only=True):
@@ -591,6 +592,7 @@ class ChapterQuestSummary(_QuestBase, frozen=True, kw_only=True):
     redacted_line_count: int = 0
     redacted_voiced_line_count: int = 0
     redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class ActivitySummary(Struct, frozen=True, kw_only=True):
@@ -640,6 +642,7 @@ class QuestSeriesQuest(_QuestBase, frozen=True, kw_only=True):
     redacted_line_count: int = 0
     redacted_voiced_line_count: int = 0
     redacted_voice_cues: list[RedactedVoiceCueView] = field(default_factory=list)
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class QuestSeriesResponse(_DR, frozen=True, kw_only=True):
@@ -792,6 +795,7 @@ class ActivityResponse(Struct, frozen=True, kw_only=True):
     chapters: list[ChapterSummary] = field(default_factory=list)
     quests: list[CollectionSummary] = field(default_factory=list)
     direct_talks: CollectionSummary | None = None
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class QuestTagSummary(Struct, frozen=True, kw_only=True):
@@ -816,6 +820,7 @@ class QuestTagQuest(Struct, frozen=True, kw_only=True):
     conversation_count: int = 0
     subtitle_count: int = 0
     redacted_line_count: int = 0
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class QuestTagResponse(Struct, frozen=True, kw_only=True):
@@ -823,6 +828,7 @@ class QuestTagResponse(Struct, frozen=True, kw_only=True):
     tag: str
     locale: Locale
     quests: list[QuestTagQuest] = field(default_factory=list)
+    changelog_status: DialogueChangelogStatus | None = None
 
 
 class CollectionSearchHit(Struct, frozen=True, kw_only=True):
@@ -957,6 +963,7 @@ class ExcelRecordTextField(Struct, frozen=True, kw_only=True, gc=False):
     text: str | None = None
     secondary_doc_id: int | None = None
     secondary_text: str | None = None
+    change_kind: ChangeKind | None = None
 
 
 class ExcelRecordMatchedLine(Struct, frozen=True, kw_only=True, gc=False):

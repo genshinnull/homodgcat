@@ -140,6 +140,9 @@ def load_series_catalog(
         tit = next(ut, "") or select_primary_quest_title([str(q["title"]) for q in oq])
         fset = {f for q in oq for f in ct.QUEST_FAMILIES if q["quest_family"] == f}
         fams = sorted(fset, key=lambda f: _FP.get(f, _NFP))
+        if inc_cl:
+            for q in oq:
+                q["changelog_status"] = ("new" if q["_cl_n"] else "changed") if q["_cl_a"] else None
         st: ct.DialogueChangelogStatus | None = None
         if any(q["_cl_a"] for q in oq):
             cq = [q for q in oq if as_int(q["line_count"]) + as_int(q["redacted_line_count"]) > 0]

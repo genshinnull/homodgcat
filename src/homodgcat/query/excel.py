@@ -548,6 +548,21 @@ class ExcelService(sq.ServiceBase):
         ch_ln = {
             r.new_line: r.change_kind for r in drecs if r.new_line and r.change_kind != "removed"
         }
+        fch_fld: dict[tuple[int, str], ChangeKind] = {}
+        fch_ln: dict[tuple[int, int], ChangeKind] = {}
+        for r in drecs:
+            if r.change_kind != "modified" or not r.new_line:
+                continue
+            for f in r.fields:
+                if isinstance(f, exl.AddedExcelField):
+                    fk: ChangeKind = "added"
+                elif isinstance(f, exl.ModifiedExcelField):
+                    fk = "modified"
+                else:
+                    continue
+                fch_fld[(r.new_line, f.field)] = fk
+                if f.new_line:
+                    fch_ln[(r.new_line, f.new_line)] = fk
         id_f, rpage, hri, hln = (dblob.id_field if dblob else None), page, None, None
         if cq is not None and scope == "raw":
             pg = (rpage, limit, max_raw_matches)
@@ -603,10 +618,17 @@ class ExcelService(sq.ServiceBase):
             lp = exl.index_record_line_paths(
                 rlns, start_line=sln, target_lines={ln for ln, _ in rh}
             )
-            tfs = [_tm_dict(ln, tk, pm, sm, lp.get(ln, f"L{ln}")) for ln, tk in rh]
+            rck = ch_ln.get(sln)
+            tfs: list[_Row] = []
+            for ln, tk in rh:
+                fld = lp.get(ln, f"L{ln}")
+                td = _tm_dict(ln, tk, pm, sm, fld)
+                if rck == "modified":
+                    td["change_kind"] = fch_ln.get((sln, ln)) or fch_fld.get((sln, fld))
+                tfs.append(td)
             rts = {rt for tf in tfs if (rt := str(tf["field"]).split(".", 1)[0].split("[", 1)[0])}
             tfv, oc = convert_rows(m.ExcelRecordTextField, tfs), max(0, nf - len(rts))
-            rv = (ridx, rid, sln, eln, oc, ch_ln.get(sln), tfv, mlns, "\n".join(rlns))
+            rv = (ridx, rid, sln, eln, oc, rck, tfv, mlns, "\n".join(rlns))
             recs_out.append(pack(m.ExcelRecordView, *rv))
         bsz = as_int(row["byte_size"]) or len(raw)
         row["secondary_locale"], row["total_lines"], row["total_records"] = sec, tot_l, tot_r

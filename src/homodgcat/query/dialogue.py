@@ -75,9 +75,6 @@ ORDER BY dl.conversation_id, dl.seq_idx, dl.line_id"""
 _SPK_CNT_SQL = """SELECT collection_id, speaker_id, line_count, voiced_line_count,
 is_metadata_fallback, override_variants_json, title_variants_json FROM collection_speaker_counts
 WHERE channel = ? AND collection_id IN ({ph}) ORDER BY collection_id, line_count DESC, speaker_id"""
-_ACT_SUM_SQL = """SELECT a.activity_id, a.name_{s} AS title, (SELECT COUNT(*) FROM activity_links al
-WHERE al.channel = a.channel AND al.activity_id = a.activity_id) AS link_count FROM activities a
-WHERE a.channel = ? AND a.activity_id IN ({{ph}}) ORDER BY a.activity_id"""
 _BROWSE_SQL = f"""SELECT (SELECT COUNT(*) FROM chapters WHERE channel = ?) AS chapters,
 (SELECT COUNT(*) FROM {_DC} dc {j_ch("quests", "q", "dc", left=True)}
 WHERE dc.channel = ? AND dc.kind = 'quest' AND {_NON_EMPTY_Q}) AS non_empty_quests,
@@ -127,12 +124,13 @@ FROM quests q2 {j_ch(_DC, "dc2", "q2")} WHERE q2.channel = ? AND q2.chapter_id I
 GROUP BY q2.chapter_id, dc2.quest_family) """
 _Q_JOIN = """ LEFT JOIN ch_min ON ch_min.chapter_id = q.chapter_id
 AND ch_min.quest_family IS dc.quest_family"""
-_CH_CL_SQL = f"""WITH ch_cl AS (SELECT q.chapter_id, COUNT(*) AS changed_q,
+_CH_IS_N = "(c.is_new = 1 OR (c.quest_count > 0 AND COALESCE(ch_cl.new_q, 0) = c.quest_count))"
+_CH_CL_SEL = f"""WITH ch_cl AS (SELECT q.chapter_id, COUNT(*) AS changed_q,
 SUM(dcc.is_new_collection = 1) AS new_q FROM quests q {j_ch(_DCC, "dcc", "q")}
 WHERE q.channel = ? AND q.chapter_id IS NOT NULL AND {{acl}} GROUP BY q.chapter_id)
 SELECT {{chc}}, c.num_chs AS _num_chs, CASE WHEN COALESCE(ch_cl.changed_q, 0) = 0 THEN NULL
-WHEN {{is_n}} THEN 'new' ELSE 'changed' END AS changelog_status FROM chapters c
-LEFT JOIN ch_cl ON ch_cl.chapter_id = c.chapter_id WHERE {{wh}} ORDER BY {{ord}}, c.chapter_id"""
+WHEN {_CH_IS_N} THEN 'new' ELSE 'changed' END AS changelog_status FROM chapters c
+LEFT JOIN ch_cl ON ch_cl.chapter_id = c.chapter_id"""
 _OTHER_CL_SQL = f"""SELECT 1 FROM {_DCC} WHERE channel = ? AND collection_id = ?
 AND is_new_collection = 0 AND (new_line_count_chs + new_line_count_en
 + modified_line_count_chs + modified_line_count_en) > 0 LIMIT 1"""
@@ -204,6 +202,10 @@ def _dt_join(a: str, ctx: _Ctx, ruby: bool = False) -> tuple[str, str]:
         sc += f", {a}.doc_id_{ss} AS secondary_doc_id, COALESCE(d2.text, '') AS secondary_text{srb}"
         jn += f" LEFT JOIN distinct_texts d2 ON d2.doc_id = {a}.doc_id_{ss}"
     return sc, jn
+
+
+def _ch_cl_sel(loc: str) -> str:
+    return _CH_CL_SEL.format(acl=sq.active_cl_sql("dcc", loc), chc=_CH_C.format(p="c.", l=loc))
 
 
 def _coll_from(
@@ -699,7 +701,12 @@ class DialogueService(sq.ServiceBase):
     def _acts(self, conn: _Conn, aids: _Ints, ctx: _Ctx) -> _Acts:
         if not aids:
             return []
-        rows = sq.chunked_dicts(conn, _ACT_SUM_SQL.format(s=ctx.sfx), sorted(set(aids)), (ctx.ch,))
+        sql = _LIST_ACT_SQL.format(
+            acl=sq.active_cl_sql("dcc", ctx.sfx),
+            s=ctx.sfx,
+            wx=" AND a.activity_id IN ({ph})",
+        )
+        rows = sq.chunked_dicts(conn, sql, sorted(set(aids)), (ctx.ch, ctx.ch, ctx.ch))
         return convert_rows(m.ActivitySummary, rows)
 
     def _hyd_qgrp(self, conn: _Conn, qrs: _Rows, ctx: _Ctx, extra_aids: _Ints = ()) -> _QGrp:
@@ -1140,12 +1147,12 @@ WHERE c.conv_key = ? AND c.in_{ctx.ch.lower()} = 1"""
         if chapter_style is not None:
             cls.append("c.chapter_style = ?")
             ps.append(chapter_style)
-        is_n = "(c.is_new = 1 OR (c.quest_count > 0 AND COALESCE(ch_cl.new_q, 0) = c.quest_count))"
         if cf != "all":
-            cls.append(f"COALESCE(ch_cl.changed_q, 0) > 0{f' AND {is_n}' if cf == 'new' else ''}")
+            cls.append(
+                f"COALESCE(ch_cl.changed_q, 0) > 0{f' AND {_CH_IS_N}' if cf == 'new' else ''}"
+            )
         cf_ord = _case_ord("c.quest_family", ct.QUEST_FAMILY_PRIORITY)
-        acl, chc = sq.active_cl_sql("dcc", ctx.sfx), _CH_C.format(p="c.", l=ctx.sfx)
-        sql = _CH_CL_SQL.format(acl=acl, chc=chc, is_n=is_n, wh=" AND ".join(cls), ord=cf_ord)
+        sql = f"{_ch_cl_sel(ctx.sfx)} WHERE {' AND '.join(cls)} ORDER BY {cf_ord}, c.chapter_id"
         with self._db_conn.acquire() as conn:
             ord_ = _enrich_chaps(conn, sq.query_dicts(conn, sql, ps), ctx, True)
         return convert_rows(m.ChapterSummary, ord_)
@@ -1154,13 +1161,10 @@ WHERE c.conv_key = ? AND c.in_{ctx.ch.lower()} = 1"""
         self, chapter_id: int, *, channel: Channel = "REL", locale: Locale = "CHS"
     ) -> m.ChapterResponse:
         ctx = self._ctx(channel, locale)
-        base = (
-            f"SELECT {_CH_C.format(p='', l=ctx.sfx)}, num_chs AS _num_chs "
-            "FROM chapters WHERE channel = ? "
-        )
+        base = f"{_ch_cl_sel(ctx.sfx)} WHERE c.channel = ? "
         q_ex = ", q.quest_id, q.chapter_seq_idx AS seq_idx, q.activity_id"
         qsql = (
-            f"{_coll_from(ctx.sfx, extra=q_ex)} WHERE dc.channel = ? AND q.chapter_id = ? "
+            f"{_coll_from(ctx.sfx, True, extra=q_ex)} WHERE dc.channel = ? AND q.chapter_id = ? "
             "ORDER BY q.chapter_seq_idx, q.quest_id"
         )
         asql = (
@@ -1169,7 +1173,9 @@ WHERE c.conv_key = ? AND c.in_{ctx.ch.lower()} = 1"""
         )
         with self._db_conn.acquire() as conn:
             if not (
-                chrs := sq.query_dicts(conn, f"{base}AND chapter_id = ?", (ctx.ch, chapter_id))
+                chrs := sq.query_dicts(
+                    conn, f"{base}AND c.chapter_id = ?", (ctx.ch, ctx.ch, chapter_id)
+                )
             ):
                 raise KeyError(f"Chapter not found: {chapter_id}")
             chap = conv(m.ChapterSummary, _enrich_chaps(conn, chrs, ctx)[0])
@@ -1178,20 +1184,20 @@ WHERE c.conv_key = ? AND c.in_{ctx.ch.lower()} = 1"""
             acts, spks, _, cues = self._hyd_qgrp(conn, qrs, ctx, ch_a)
             sibs, rel, gid, gids = list[_Row](), None, None, set[int]()
             if chap.group_id is not None:
-                gsql = f"{base}AND group_id = ? ORDER BY chapter_id"
-                if len(cs := sq.query_dicts(conn, gsql, (ctx.ch, chap.group_id))) >= 2:
+                gsql = f"{base}AND c.group_id = ? ORDER BY c.chapter_id"
+                if len(cs := sq.query_dicts(conn, gsql, (ctx.ch, ctx.ch, chap.group_id))) >= 2:
                     sibs, rel, gid = cs, "group", chap.group_id
                     gids = {as_int(r["chapter_id"]) for r in cs}
             ssql = (
                 "SELECT DISTINCT chapter_id FROM quests WHERE channel = ? AND series = ? "
                 "AND chapter_id IS NOT NULL ORDER BY chapter_id"
             )
-            in_sql = f"{base}AND chapter_id IN ({{ph}}) ORDER BY chapter_id"
+            in_sql = f"{base}AND c.chapter_id IN ({{ph}}) ORDER BY c.chapter_id"
             for sid in chap.series_ids:
                 cids = [as_int(r[0]) for r in conn.execute(ssql, (ctx.ch, sid))]
                 if len(cids) < 2 or (sibs and not (set(cids) > gids)):
                     continue
-                cs = sq.chunked_dicts(conn, in_sql, cids, (ctx.ch,))
+                cs = sq.chunked_dicts(conn, in_sql, cids, (ctx.ch, ctx.ch))
                 if len(cs) >= 2 and (not sibs or len(cs) > len(sibs)):
                     sibs, rel, gid = cs, "series", None
                     break
@@ -1272,29 +1278,35 @@ WHERE c.conv_key = ? AND c.in_{ctx.ch.lower()} = 1"""
         self, activity_id: int, *, channel: Channel = "REL", locale: Locale = "CHS"
     ) -> m.ActivityResponse:
         ctx = self._ctx(channel, locale)
-        asql = (
-            f"SELECT activity_id, name_{ctx.sfx} FROM activities "
-            "WHERE channel = ? AND activity_id = ?"
-        )
-        ch_ord = _case_ord("ch.quest_family", ct.QUEST_FAMILY_PRIORITY)
-        chsql = f"""SELECT {_CH_C.format(p="ch.", l=ctx.sfx)}, ch.num_chs AS _num_chs
-FROM activity_links al JOIN chapters ch ON ch.channel = al.channel
-AND CAST(ch.chapter_id AS TEXT) = al.target_id WHERE al.channel = ? AND al.activity_id = ?
-AND al.target_kind = 'chapter' ORDER BY {ch_ord}, ch.chapter_id"""
-        qsql = f"""{_coll_from(ctx.sfx)} JOIN activity_links al ON al.channel = dc.channel
+        ch_ord = _case_ord("c.quest_family", ct.QUEST_FAMILY_PRIORITY)
+        chsql = f"""{_ch_cl_sel(ctx.sfx)} JOIN activity_links al ON al.channel = c.channel
+AND CAST(c.chapter_id AS TEXT) = al.target_id WHERE al.channel = ? AND al.activity_id = ?
+AND al.target_kind = 'chapter' ORDER BY {ch_ord}, c.chapter_id"""
+        qsql = f"""{_coll_from(ctx.sfx, True)} JOIN activity_links al ON al.channel = dc.channel
 AND al.target_kind = 'quest' AND al.target_id = CAST(q.quest_id AS TEXT)
 WHERE dc.channel = ? AND al.activity_id = ? ORDER BY {_ORD_FAM}, dc.sort_order, dc.collection_id"""
-        dsql = f"{_coll_from(ctx.sfx)} WHERE dc.channel = ? AND dc.collection_id = ?"
+        dsql = f"{_coll_from(ctx.sfx, True)} WHERE dc.channel = ? AND dc.collection_id = ?"
         with self._db_conn.acquire() as conn:
-            if (row := conn.execute(asql, (ctx.ch, activity_id)).fetchone()) is None:
+            if not (ar := self._acts(conn, [activity_id], ctx)):
                 raise KeyError(f"Activity not found: {activity_id}")
-            ch_rs = sq.query_dicts(conn, chsql, (ctx.ch, activity_id))
+            act = ar[0]
+            ch_rs = sq.query_dicts(conn, chsql, (ctx.ch, ctx.ch, activity_id))
             chrs = _enrich_chaps(conn, ch_rs, ctx, True)
             qs = sq.query_structs(conn, m.CollectionSummary, qsql, (ctx.ch, activity_id))
             ap = (ctx.ch, f"activity_talk:{activity_id}")
             dir_ = sq.query_structs(conn, m.CollectionSummary, dsql, ap)
         cs, dt = convert_rows(m.ChapterSummary, chrs), (dir_[0] if dir_ else None)
-        return pack(m.ActivityResponse, ctx.ch, as_int(row[0]), ctx.loc, str(row[1]), cs, qs, dt)
+        return pack(
+            m.ActivityResponse,
+            ctx.ch,
+            act.activity_id,
+            ctx.loc,
+            act.title,
+            cs,
+            qs,
+            dt,
+            act.changelog_status,
+        )
 
     def _qtags(
         self, ctx: _Ctx, cf: _ChgF = "all", cl_only: bool = False, fam: _OptFam = None
@@ -1363,12 +1375,19 @@ AND (dcs.new_line_count_chs + dcs.new_line_count_en + dcs.is_metadata_fallback) 
         self, tag: str, *, channel: Channel = "REL", locale: Locale = "CHS"
     ) -> m.QuestTagResponse:
         ctx = self._ctx(channel, locale)
-        sql = f"""{_coll_from(ctx.sfx, extra=", q.quest_id")} WHERE dc.channel = ?
+        sql = f"""{_coll_from(ctx.sfx, True, extra=", q.quest_id")} WHERE dc.channel = ?
 AND q.quest_tag IS NOT NULL AND q.quest_tag = ?
 ORDER BY q.chapter_id IS NULL, q.chapter_id, q.chapter_seq_idx, q.quest_id"""
         if not (qs := self._qs(m.QuestTagQuest, sql, (ctx.ch, tag))):
             raise KeyError(f"Quest tag not found: {tag!r}")
-        return m.QuestTagResponse(channel=ctx.ch, tag=tag, locale=locale, quests=qs)
+        st: ct.DialogueChangelogStatus | None = (
+            "new"
+            if all(q.changelog_status == "new" for q in qs)
+            else ("changed" if any(q.changelog_status is not None for q in qs) else None)
+        )
+        return m.QuestTagResponse(
+            channel=ctx.ch, tag=tag, locale=locale, quests=qs, changelog_status=st
+        )
 
     def changelog(
         self,
