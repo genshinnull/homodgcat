@@ -16,6 +16,9 @@ dist/
 
 # Local machine-specific configuration
 /sources.json
+/skills-lock.json
+/.agents/*
+!/.agents/skills/
 /.agents/skills/*
 !/.agents/skills/patch-update/
 
