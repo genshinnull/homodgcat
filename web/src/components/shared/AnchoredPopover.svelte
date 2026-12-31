@@ -48,6 +48,7 @@
   let dismissed: HTMLElement | null = null;
   let dismissedPinned = false;
   let suppressPreview: HTMLElement | null = null;
+  let returnEl: HTMLElement | null = null;
   let switching = false;
   let showSeq = 0;
 
@@ -99,13 +100,21 @@
     stopAll();
     showSeq += 1;
     const prev = trigger;
+    const prevReturn = returnEl;
     trigger = null;
+    returnEl = null;
     pinned = false;
     setExp(prev, false);
     if (el?.matches(":popover-open")) el.hidePopover();
     if (restoreFocus && prev?.isConnected) {
+      const focusTarget =
+        prevReturn?.isConnected && prev.contains(prevReturn)
+          ? prevReturn
+          : prev.matches("button, a[href], input, select, textarea, [tabindex]")
+            ? prev
+            : (prev.querySelector<HTMLElement>("button:not([disabled]), a[href]") ?? prev);
       suppressPreview = prev;
-      prev.focus({ preventScroll: true });
+      focusTarget.focus({ preventScroll: true });
       suppressPreview = null;
     }
   }
@@ -120,6 +129,8 @@
       el.hidePopover();
       switching = false;
     }
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    returnEl = activeEl instanceof HTMLElement && tr.contains(activeEl) ? activeEl : null;
     [target, trigger, pinned] = [next, tr, isPin];
     const useAnchor =
       typeof CSS !== "undefined" &&
@@ -189,6 +200,8 @@
     stop("close");
     stop("dismiss");
     if (el.matches(":popover-open") && trigger === tr) {
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      if (activeEl instanceof HTMLElement && tr.contains(activeEl)) returnEl = activeEl;
       target = next;
       pinned = true;
       if (kb) focusFirst(el);
@@ -229,6 +242,7 @@
     const closed = trigger;
     setExp(closed, false);
     trigger = null;
+    returnEl = null;
     stop("dismiss");
     [dismissed, dismissedPinned] = [closed, wasPin];
     timers.dismiss = setTimeout(() => stop("dismiss"), 0);
@@ -236,15 +250,17 @@
 
   function onFocusOut(e: FocusEvent): void {
     if (!el?.matches(":popover-open")) return;
+    const isInTrigger = (node: EventTarget | null) =>
+      node instanceof Node && Boolean(trigger?.contains(node));
     const rel = e.relatedTarget;
-    if (rel instanceof Node && (el.contains(rel) || rel === trigger)) return;
+    if (rel instanceof Node && (el.contains(rel) || isInTrigger(rel))) return;
     if (rel !== null) return close(false);
     if (!p.hoverBridge)
       queueMicrotask(() => {
         if (
           el?.matches(":popover-open") &&
           !el.contains(document.activeElement) &&
-          document.activeElement !== trigger
+          !isInTrigger(document.activeElement)
         )
           close(false);
       });

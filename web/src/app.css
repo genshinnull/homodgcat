@@ -458,9 +458,15 @@
     &[data-mode="floating"] {
       @apply hidden min-w-0 sm:pointer-events-none sm:absolute sm:top-1 sm:right-2 sm:z-10 sm:flex sm:flex-nowrap sm:rounded-lg sm:border sm:border-border-subtle sm:bg-card/95 sm:p-0.5 sm:opacity-0 sm:shadow-sm sm:backdrop-blur-xs sm:transition-opacity sm:group-hover/line:pointer-events-auto sm:group-hover/line:opacity-100 sm:has-focus-visible:pointer-events-auto sm:has-focus-visible:opacity-100 sm:[@media(hover:none)]:group-focus-within/line:pointer-events-auto sm:[@media(hover:none)]:group-focus-within/line:opacity-100;
       &[data-voice-offset] {
-        @apply sm:right-10;
+        @apply sm:-top-0.5 sm:right-full sm:mr-1.5;
       }
     }
+  }
+  .ui-voice-twins {
+    @apply inline-flex min-h-6 shrink-0 items-stretch rounded-md border bg-card transition-colors;
+  }
+  .ui-voice-twin-btn {
+    @apply relative inline-flex min-h-[1.375rem] min-w-6 cursor-pointer items-center justify-center border-l border-border-subtle/75 px-1.5 text-xs leading-none font-medium whitespace-nowrap transition-colors last:rounded-r-[5px] focus-visible:relative focus-visible:z-10;
   }
   .ui-seg {
     @apply inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-control-border bg-surface-subtle p-0.5;
@@ -933,6 +939,20 @@
         content: "";
         position: absolute;
         inset: -0.25rem;
+      }
+    }
+    .ui-voice-twins {
+      min-height: 1.75rem;
+    }
+    .ui-voice-twin-btn {
+      min-width: 1.75rem;
+      min-height: 1.625rem;
+      padding-inline: 0.4375rem;
+      &::after {
+        content: "";
+        position: absolute;
+        inset-block: -0.25rem;
+        inset-inline: 0;
       }
     }
     .ruby-float::after {

@@ -52,9 +52,21 @@
     readonly pillLabel?: string;
     readonly key: string;
   };
+  type VoiceTwinsControl = {
+    readonly kind: "twins";
+    readonly menu: VoiceMenuController;
+    readonly target: VoiceMenuTarget;
+    readonly items: readonly VoiceBtnItem[];
+    readonly playing: boolean;
+    readonly paused: boolean;
+    readonly Icon: dui.IconComp;
+    readonly wrapCls: string;
+    readonly prefixCls: string;
+    readonly iCls: string;
+  };
   type VoiceColControl =
     | { readonly kind: "button"; readonly item: VoiceBtnItem }
-    | { readonly kind: "twins"; readonly items: readonly VoiceBtnItem[] };
+    | VoiceTwinsControl;
 
   interface Props extends Omit<VoiceRefsSharedProps, "onCopyPath"> {
     channel: Channel;
@@ -85,15 +97,18 @@
   const VOICE_ERR = "border-destructive/50 bg-destructive/5 text-destructive";
   const VOICE_OFF = "text-muted-foreground/65";
   const VOICE_NONE = "text-muted-foreground/65 hover:text-muted-foreground";
-  const TWIN_BASE =
-    "ui-hit-expand inline-flex min-h-6 cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition-colors";
+  const TWIN_OK = "text-foreground/80 hover:bg-accent hover:text-primary";
+  const TWIN_PLAY = "bg-accent font-semibold text-primary";
+  const TWIN_PAUSE = "bg-accent/60 text-accent-foreground";
+  const TWIN_ERR = "bg-destructive/10 text-destructive";
+  const TWIN_NONE = "text-muted-foreground/55 hover:bg-muted/60 hover:text-muted-foreground";
   const CH_TONE = [
     ["border-border text-foreground/80", "text-muted-foreground"],
     ["border-border-subtle text-muted-foreground", "text-muted-foreground/80"],
   ] as const;
   const SPOT_BG =
     "border-l-[3px] border-l-[var(--spot-color)] bg-[color-mix(in_oklch,var(--spot-color)_10%,transparent)] dark:bg-[color-mix(in_oklch,var(--spot-color)_16%,transparent)]";
-  const SEC_CELL = "ui-stack-xs ui-bilingual-split min-w-0";
+  const SEC_CELL = "ui-stack-xs ui-bilingual-split relative min-w-0";
   const ART_C =
     "ui-scroll-target ui-stack-sm rounded-xl border border-border-subtle bg-card/70 px-3.5 py-3 transition-colors sm:px-4";
   const LINE_BASE =
@@ -191,7 +206,7 @@
   const scoped = (scope: string, action: string) => i18n.fmt(vt.scopedAction, { scope, action });
   const vCol = (v: boolean, withMore: boolean) =>
     cn(
-      "shrink-0 items-start justify-end gap-0.5",
+      "relative shrink-0 items-start justify-end gap-0.5",
       v ? "flex" : withMore ? "flex sm:hidden" : "hidden",
     );
   const grpCls = (d: number) => {
@@ -242,12 +257,17 @@
     key: string,
     colLocale: Locale,
     voices: readonly T.DialogueVoiceRefView[],
-    opts: { directRef: T.DialogueVoiceRefView | null; pillLabel?: string; playable: boolean },
+    opts: {
+      directRef: T.DialogueVoiceRefView | null;
+      pillLabel?: string;
+      playable: boolean;
+      keySuffix?: string;
+    },
   ): VoiceBtnItem {
     const menu = p.voiceMenu!;
     const vp = p.voicePlayer;
     const audioOn = p.voiceConfig != null;
-    const { directRef, pillLabel, playable } = opts;
+    const { directRef, pillLabel, playable, keySuffix } = opts;
     const st: va.VoicePlaybackStatus = directRef
       ? (vp?.getTakeStatus(va.voiceTakeKey(key, directRef.source_file), colLocale) ?? "idle")
       : playable && vp
@@ -297,10 +317,13 @@
             : unavailPop
               ? i18n.fmt(vt.audioUnavailablePopover, { locale: colLocale })
               : vt.openVoicePopover;
-    const scope =
-      pillLabel && hasSec
+    const scope = pillLabel
+      ? hasSec && !unavailPop
         ? `${colLocale} · ${pillLabel}`
-        : (pillLabel ?? (hasSec && !unavailPop ? colLocale : null));
+        : pillLabel
+      : hasSec && !unavailPop
+        ? colLocale
+        : null;
     const label = scope ? scoped(scope, baseAction) : baseAction;
     const tone = live
       ? VOICE_PLAY
@@ -313,16 +336,25 @@
             : playable
               ? VOICE_OK
               : VOICE_NONE;
+    const twinTone = live
+      ? TWIN_PLAY
+      : paused
+        ? TWIN_PAUSE
+        : error
+          ? TWIN_ERR
+          : playable
+            ? TWIN_OK
+            : TWIN_NONE;
     const cls = pillLabel
-      ? cn(TWIN_BASE, tone, !playable && "border-border-subtle/70 bg-transparent")
+      ? cn("ui-voice-twin-btn", twinTone)
       : cn("ui-icon-btn border-transparent bg-transparent", tone);
     const iCls = cn(
-      pillLabel ? "size-3 shrink-0" : "size-3.5",
+      "size-3.5",
       loading ? "animate-spin" : playing && !directRef && "motion-safe:animate-pulse",
     );
     const title = live || paused || error || (audioOn && !playable) ? label : undefined;
     const target: VoiceMenuTarget = { lineKey: key, voices, locale: colLocale };
-    const itemKey = `${key}:${colLocale}:${voices[0]?.source_file ?? ""}`;
+    const itemKey = `${key}:${colLocale}:${keySuffix ?? voices[0]?.source_file ?? ""}`;
     return {
       menu,
       target,
@@ -357,16 +389,59 @@
       va.isGenderedTwinRefs(voices) &&
       playableVoices.length > 0
     ) {
+      const target: VoiceMenuTarget = { lineKey: key, voices, locale: colLocale };
       const items = voices.map((v) => {
         const ok = va.hasVoiceAudioForRef(p.voiceConfig, voiceAudio, v.source_file, colLocale);
         const pillLabel = v.gender === 2 ? vt.travelerAether : vt.travelerLumine;
-        return buildBtnItem(key, colLocale, [v], {
+        return buildBtnItem(key, colLocale, voices, {
           directRef: ok ? v : null,
           pillLabel,
           playable: ok,
+          keySuffix: v.source_file,
         });
       });
-      return { kind: "twins", items };
+      const loading = items.some((i) => i.loading);
+      const playing = items.some((i) => i.playing && !i.loading);
+      const live = loading || playing;
+      const paused = !live && items.some((i) => i.paused);
+      const error = !live && !paused && items.some((i) => i.error);
+      const Icon: dui.IconComp = loading ? Ic.LoaderCircle : error ? CircleAlert : Ic.Volume2;
+      const wrapCls = cn(
+        "ui-voice-twins",
+        live
+          ? "border-primary/50 shadow-xs"
+          : paused
+            ? "border-border"
+            : error
+              ? "border-destructive/50"
+              : "border-border-subtle",
+      );
+      const prefixCls = cn(
+        "inline-flex w-6 shrink-0 items-center justify-center rounded-l-[5px]",
+        live
+          ? "bg-accent/45 text-primary"
+          : paused
+            ? "bg-accent/30 text-accent-foreground"
+            : error
+              ? "bg-destructive/8 text-destructive"
+              : "bg-surface-subtle/50 text-muted-foreground/80",
+      );
+      const iCls = cn(
+        "size-3.5 shrink-0",
+        loading ? "animate-spin" : playing && "motion-safe:animate-pulse",
+      );
+      return {
+        kind: "twins",
+        menu: p.voiceMenu,
+        target,
+        items,
+        playing: live,
+        paused,
+        Icon,
+        wrapCls,
+        prefixCls,
+        iCls,
+      };
     }
     const directRef =
       audioOn && p.voicePlayer !== undefined && voices.length === 1 && playableVoices.length === 1
@@ -547,15 +622,52 @@
     class={vb.cls}
   >
     <vb.Icon class={vb.iCls} aria-hidden="true" />
-    {#if vb.pillLabel}<span>{vb.pillLabel}</span>{/if}
   </button>
 {/snippet}
-{#snippet twinBtns(items: readonly VoiceBtnItem[])}
-  <div class="mt-1 flex flex-wrap items-center gap-1.5">
-    {#each items as item (item.key)}
-      {@render vBtn(item)}
+{#snippet twinPill(tw: VoiceTwinsControl)}
+  <div
+    role="group"
+    aria-label={vt.popoverTitle}
+    data-voice-twins=""
+    data-voice-playing={tw.playing ? "true" : undefined}
+    data-voice-active={tw.playing || tw.paused ? "true" : undefined}
+    onpointerenter={(e) => e.pointerType === "mouse" && tw.menu.preview(e.currentTarget, tw.target)}
+    onpointerleave={(e) => e.pointerType === "mouse" && tw.menu.scheduleClose(e.currentTarget)}
+    onfocusin={(e) =>
+      e.target instanceof HTMLElement &&
+      e.target.matches(":focus-visible") &&
+      tw.menu.preview(e.currentTarget, tw.target)}
+    onfocusout={(e) => {
+      const rel = e.relatedTarget;
+      if (rel instanceof Node && e.currentTarget.contains(rel)) return;
+      tw.menu.scheduleClose(e.currentTarget, rel);
+    }}
+    class={tw.wrapCls}
+  >
+    <span class={tw.prefixCls} aria-hidden="true">
+      <tw.Icon class={tw.iCls} />
+    </span>
+    {#each tw.items as item (item.key)}
+      <button
+        type="button"
+        {...item.directRef === null ? DLG_A : {}}
+        data-voice-playing={item.playing ? "true" : undefined}
+        data-voice-active={item.playing || item.paused ? "true" : undefined}
+        data-voice-playable={item.audioOn ? (item.playable ? "true" : "false") : undefined}
+        onclick={(e) =>
+          handleVoiceClick(e.currentTarget.parentElement ?? e.currentTarget, item, e.detail === 0)}
+        aria-label={item.label}
+        title={item.title}
+        class={item.cls}
+      >
+        {item.pillLabel}
+      </button>
     {/each}
   </div>
+{/snippet}
+{#snippet voiceCtrl(vc: VoiceColControl)}
+  {#if vc.kind === "button"}{@render vBtn(vc.item)}
+  {:else}{@render twinPill(vc)}{/if}
 {/snippet}
 {#snippet lineBody(line: Line, isPri: boolean)}
   {const src = $derived(isPri ? line : (line.secondary ?? null))}
@@ -623,9 +735,6 @@
   {const showC = $derived(!g.isChoice && changes)}
   {const priV = $derived(voiceColInfo(line, st.key, p.locale))}
   {const secV = $derived(sec !== null ? voiceColInfo(line, st.key, sec) : null)}
-  {const priBtn = $derived(priV?.kind === "button" ? priV.item : null)}
-  {const secBtn = $derived(secV?.kind === "button" ? secV.item : null)}
-  {const floatOffset = $derived(hasSec ? Boolean(priBtn || secBtn) : Boolean(priBtn))}
   <div
     id={p.duplicateNodeIds?.has(line.dialog_node_id) ? undefined : `node-${line.dialog_node_id}`}
     tabindex="-1"
@@ -655,7 +764,7 @@
         {#if !p.showTechIds}
           <div class="flex shrink-0 items-center gap-0.5 sm:gap-1">
             {@render dui.lineActions(actOpts(line, "choice", false, "hidden sm:flex"))}
-            {#if !hasSec && priBtn}{@render vBtn(priBtn)}{/if}
+            {#if !hasSec && priV}{@render voiceCtrl(priV)}{/if}
             {@render moreBtn(line)}
           </div>
         {/if}
@@ -667,14 +776,13 @@
           {#if showC && st.priChg}<div>{@render chgBadge(st.priChg)}</div>{/if}
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">{@render lineBody(line, true)}</div>
-            {#if !p.showTechIds && (priBtn !== null || !g.isChoice)}
-              <div class={vCol(priBtn !== null, !g.isChoice)}>
-                {#if priBtn}{@render vBtn(priBtn)}{/if}
+            {#if !p.showTechIds && (priV !== null || !g.isChoice)}
+              <div class={vCol(priV !== null, !g.isChoice)}>
+                {#if priV}{@render voiceCtrl(priV)}{/if}
                 {#if !g.isChoice}{@render moreBtn(line)}{/if}
               </div>
             {/if}
           </div>
-          {#if priV?.kind === "twins"}{@render twinBtns(priV.items)}{/if}
           <div class="hidden md:block">{@render edges(line, g.exitHints, true)}</div>
         </div>
         <div class={SEC_CELL}>
@@ -686,16 +794,21 @@
           {/if}
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">{@render lineBody(line, false)}</div>
-            {#if secBtn}
-              <div class="flex shrink-0 items-start gap-0.5">
-                {@render vBtn(secBtn)}
+            {#if secV}
+              <div class="relative flex shrink-0 items-start gap-0.5">
+                {#if !p.showTechIds && !g.isChoice}
+                  {@render dui.lineActions(actOpts(line, "floating", true))}
+                {/if}
+                {@render voiceCtrl(secV)}
                 {#if !g.isChoice && p.onOpenLineMenu !== undefined}
                   <span class="size-6 shrink-0 sm:hidden" aria-hidden="true"></span>
                 {/if}
               </div>
             {/if}
           </div>
-          {#if secV?.kind === "twins"}{@render twinBtns(secV.items)}{/if}
+          {#if !p.showTechIds && !g.isChoice && !secV}
+            {@render dui.lineActions(actOpts(line, "floating", false, "sm:-top-0.5 sm:right-0"))}
+          {/if}
           <div class="hidden md:block">{@render edges(line, g.exitHints, false, false)}</div>
         </div>
         <div class="md:hidden">{@render edges(line, g.exitHints, true)}</div>
@@ -705,19 +818,21 @@
         <div class="min-w-0 flex-1">
           {#if showC && st.ck}<div class="mb-1">{@render chgBadge(st.ck)}</div>{/if}
           {@render lineBody(line, true)}
-          {#if priV?.kind === "twins"}{@render twinBtns(priV.items)}{/if}
           {@render edges(line, g.exitHints, true)}
         </div>
         {#if !p.showTechIds && !g.isChoice}
-          <div class={vCol(priBtn !== null, true)}>
-            {#if priBtn}{@render vBtn(priBtn)}{/if}
+          <div class={vCol(priV !== null, true)}>
+            {#if priV}{@render dui.lineActions(actOpts(line, "floating", true))}{/if}
+            {#if priV}{@render voiceCtrl(priV)}{/if}
             {@render moreBtn(line)}
           </div>
         {/if}
       </div>
     {/if}
     {#if p.showTechIds}{@render techIdsBar(line, st.key)}
-    {:else if !g.isChoice}{@render dui.lineActions(actOpts(line, "floating", floatOffset))}{/if}
+    {:else if !g.isChoice && !hasSec && !priV}
+      {@render dui.lineActions(actOpts(line, "floating", false))}
+    {/if}
   </div>
 {/snippet}
 <article id={`conv-${cKey}`} tabindex="-1" data-conversation-key={cKey} class={ART_C}>
