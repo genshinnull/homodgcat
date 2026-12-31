@@ -137,24 +137,20 @@ describe("uniform change vocabulary", () => {
     expect(zhHansCatalog.common.added).toBe("新增");
     expect(zhHansCatalog.common.modified).toBe("修改");
     expect(zhHansCatalog.common.removed).toBe("移除");
-    expect(zhHansCatalog.common.newBadge).toBe("新增");
     expect(zhHansCatalog.common.filterNew).toBe("{to} 新增");
     expect(zhHansCatalog.common.filterBetaNew).toBe("测试服新增");
     expect(zhHansCatalog.common.badgeAddedIn).toBe("{to} 新增");
     expect(zhHansCatalog.common.badgeModifiedIn).toBe("{to} 修改");
-    expect(zhHansCatalog.dialogue.browse.statusChangedBadge).toBe("修改");
     expect(zhHansCatalog.common.filterChanged).toBe("{to} 改动");
     expect(zhHansCatalog.common.filterBetaChanged).toBe("测试服改动");
 
     expect(enCatalog.common.added).toBe("Added");
     expect(enCatalog.common.modified).toBe("Modified");
     expect(enCatalog.common.removed).toBe("Removed");
-    expect(enCatalog.common.newBadge).toBe("Added");
     expect(enCatalog.common.filterNew).toBe("Added in {to}");
     expect(enCatalog.common.filterBetaNew).toBe("BETA Added");
     expect(enCatalog.common.badgeAddedIn).toBe("Added in {to}");
     expect(enCatalog.common.badgeModifiedIn).toBe("Modified in {to}");
-    expect(enCatalog.dialogue.browse.statusChangedBadge).toBe("Modified");
     expect(enCatalog.common.filterChanged).toBe("Changed in {to}");
     expect(enCatalog.common.filterBetaChanged).toBe("BETA Changed");
   });

@@ -3,6 +3,7 @@
 
   import AppShell from "@/components/AppShell.svelte";
   import {
+    activityPills,
     buildChapterLabel,
     localeToHtmlLang,
     redactedBadges,
@@ -148,25 +149,7 @@
           </AppLink>
         </div>
       </div>
-      {#if (d.activities?.length ?? 0) > 0}
-        <div class="ui-row pt-1 text-xs">
-          <span class="font-medium text-muted-foreground">
-            {cp.linkedActivities}{i18n.lang === "zh-Hans" ? "：" : ":"}
-          </span>
-          {#each d.activities ?? [] as act (act.activity_id)}
-            <AppLink
-              href={dlgUrl.buildDialogueActivityUrl(act.activity_id, p.locale, p.channel)}
-              class="archival-pill gap-1.5 border-border px-2.5 py-0.5 text-xs font-medium text-foreground"
-            >
-              <Ic.Calendar class="size-3" />
-              <span lang={act.title ? dataLang : undefined}>
-                {act.title || i18n.fmt(bt.untitledActivity, { id: act.activity_id })}
-              </span>
-              {@render statusBadge(act.changelog_status)}
-            </AppLink>
-          {/each}
-        </div>
-      {/if}
+      {@render activityPills(d.activities ?? [], p.locale, p.channel, cp.linkedActivities)}
       {#if siblingItems.length >= 2}
         <div class="ui-panel-subtle ui-stack-sm bg-surface-subtle/50 p-3">
           <div class="ui-between text-xs">

@@ -2,7 +2,7 @@
   import PanelRightClose from "@lucide/svelte/icons/panel-right-close";
   import type { Component } from "svelte";
 
-  import { AppLink, copyBtn } from "@/components/shared";
+  import { AppLink, copyBtn, statusBadge } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type { SpeakerLineCount } from "@/generated/types";
   import { formatVoiceCueLabel } from "@/lib/dialogue-script.ts";
@@ -29,7 +29,11 @@
     hideOverflowLabel?: boolean;
     onToggleExpand?: () => void;
   };
-  type Act = { readonly activity_id: number; readonly title?: string | null };
+  type Act = {
+    readonly activity_id: number;
+    readonly title?: string | null;
+    readonly changelog_status?: "changed" | "new" | null;
+  };
   type LineAct = {
     copiedId: string | null;
     copyLineId: string;
@@ -213,6 +217,7 @@
         <AppLink href={u} class={ACT_CLS}>
           <Ic.Calendar class="size-3" />
           <span lang={a.title ? localeToHtmlLang(l) : undefined}>{t}</span>
+          {@render statusBadge(a.changelog_status)}
         </AppLink>
       {/each}
     </div>

@@ -3,11 +3,14 @@
   import Layers from "@lucide/svelte/icons/layers";
 
   import AppShell from "@/components/AppShell.svelte";
-  import { localeToHtmlLang, redactedBadges } from "@/components/dialogue/dialogue-ui.svelte";
+  import {
+    activityPills,
+    localeToHtmlLang,
+    redactedBadges,
+  } from "@/components/dialogue/dialogue-ui.svelte";
   import DialogueCastSidebar from "@/components/dialogue/DialogueCastSidebar.svelte";
   import DialogueQuestList from "@/components/dialogue/DialogueQuestList.svelte";
-  import { AppLink, breadcrumbs, localeSwitcher, statusBadge } from "@/components/shared";
-  import * as Ic from "@/components/shared/icons.ts";
+  import { breadcrumbs, localeSwitcher, statusBadge } from "@/components/shared";
   import type { DialogueSeriesPageProps } from "@/generated/types";
   import * as dlgUrl from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
@@ -82,25 +85,12 @@
         </div>
         {@render localeSwitcher(p.locale, (next) => nav(next, p.channel), p.supported_locales)}
       </div>
-      {#if (p.series.activities?.length ?? 0) > 0}
-        <div class="ui-row pt-1 text-xs">
-          <span class="font-medium text-muted-foreground">
-            {i18n.t.dialogue.chapterPage.linkedActivities}{i18n.lang === "zh-Hans" ? "：" : ":"}
-          </span>
-          {#each p.series.activities ?? [] as act (act.activity_id)}
-            <AppLink
-              href={dlgUrl.buildDialogueActivityUrl(act.activity_id, p.locale, p.channel)}
-              class="archival-pill gap-1.5 border-border px-2.5 py-0.5 text-xs font-medium text-foreground"
-            >
-              <Ic.Calendar class="size-3" />
-              <span lang={act.title ? dataLang : undefined}>
-                {act.title || i18n.fmt(bt.untitledActivity, { id: act.activity_id })}
-              </span>
-              {@render statusBadge(act.changelog_status)}
-            </AppLink>
-          {/each}
-        </div>
-      {/if}
+      {@render activityPills(
+        p.series.activities ?? [],
+        p.locale,
+        p.channel,
+        i18n.t.dialogue.chapterPage.linkedActivities,
+      )}
     </div>
     <div class="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <section class="flex flex-col gap-3">
