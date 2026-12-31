@@ -39,7 +39,6 @@
   const MOB_SORT_C =
     "ui-between border-t border-border-subtle pt-2 text-xs text-muted-foreground md:hidden";
   const R_COL = "px-2.5 py-2.5 text-right whitespace-nowrap";
-  const B_XS = { class: "ui-badge", "data-size": "xs" } as const;
   const COL_C: Record<SortCol, string> = {
     file: "px-4 py-2.5",
     debut: "hidden px-2.5 py-2.5 whitespace-nowrap lg:block",
@@ -257,11 +256,7 @@
         <UI.AppLink href={fh} prefetch class={NAME_C}>
           {@render EP.splitName(file.filename, true)}
         </UI.AppLink>
-        {#if fresh || file.diff != null}
-          <span {...B_XS} data-tone={fresh ? "add" : "mod"}>
-            {fresh ? cm.newBadge : cm.modified}
-          </span>
-        {/if}
+        {#if fresh}{@render UI.statusBadge("new")}{/if}
       </div>
     </div>
     <div class="ui-meta flex flex-wrap items-center gap-x-3 gap-y-1 md:contents">

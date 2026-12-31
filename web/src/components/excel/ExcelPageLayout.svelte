@@ -81,6 +81,7 @@
     activeTab: "records" | "json" | "diff";
     meta: ExcelPageMeta | null;
     diffCounts?: T.ExcelDiffCounts | null;
+    diffToVersion?: string | null;
     highlightLine?: number | null;
     recordsLimit?: number;
     searchQuery?: string;
@@ -114,6 +115,9 @@
   const f = $derived(i18n.t.excel.file);
   const base = $derived({ channel, locale, secondaryLocale: secLoc });
   const diff = $derived(p.diffCounts !== undefined ? p.diffCounts : (p.meta?.diff ?? null));
+  const toVer = $derived(
+    p.diffToVersion ?? (channel === "BETA" ? bundle.latest_beta : bundle.latest_rel),
+  );
   const hl = $derived(p.highlightLine ?? null);
   const fileUrl = (view: "records" | "json", line?: number | null, limit?: number) =>
     exUrl.buildExcelFileUrl(filename, { ...base, view, line, limit });
@@ -309,6 +313,9 @@
             {@render UI.copyBtn(nameCopy)}
           </div>
           <div class="ui-meta ui-row gap-y-1 font-sans">
+            {#if diff?.change_kind === "added"}
+              {@render UI.statusBadge("new", { size: "md", version: toVer })}
+            {/if}
             {#if p.meta?.first_seen}
               <span title={i18n.t.excel.directory.debutTooltip} class={DEBUT_C}>
                 {fmt(f.metaDebut, { version: p.meta.first_seen })}

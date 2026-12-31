@@ -18,10 +18,14 @@
   type CK = exUrl.ExcelChangeKind;
   type ChangedField = T.AddedExcelField | T.RemovedExcelField | T.ModifiedExcelField;
   type AnyField = T.UnchangedExcelField | ChangedField;
-  type Sec = { text: T.SecondaryText | null; diff: readonly DiffBlock[]; removed: boolean };
+  type Sec = {
+    text: T.SecondaryText | null;
+    diff: readonly DiffBlock[];
+    removed: boolean;
+    changeKind: CK | null;
+  };
   type OpenH = (k: string) => void;
-  const NO_SEC: Sec = { text: null, diff: [], removed: false };
-  const TONES: Record<CK, UI.BadgeTone> = { added: "add", modified: "mod", removed: "del" };
+  const NO_SEC: Sec = { text: null, diff: [], removed: false, changeKind: null };
   const FLD_CODE = "archival-code rounded-md py-0.5 text-xs font-medium break-words text-code-key";
   const CTX_STRIP =
     "flex flex-col gap-1.5 border-b border-border-subtle bg-surface-subtle/50 px-4 py-2.5 text-xs md:py-2";
@@ -43,8 +47,8 @@
         : s.kind === "removed"
           ? [{ kind: "delete", text: s.text }]
           : [];
-    const meta = s.kind === "added" ? { change: { kind: "added" as const } } : undefined;
-    return { text: BT.makeSecondary(raw, meta), diff, removed: s.kind === "removed" };
+    const changeKind: CK | null = s.kind === "unchanged" ? null : s.kind;
+    return { text: BT.makeSecondary(raw), diff, removed: s.kind === "removed", changeKind };
   }
 
   let p: T.ExcelDiffPageProps = $props();
@@ -67,6 +71,7 @@
       p.diff?.to_version ?? (qs.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
     return from && to ? `${from} → ${to}` : "";
   });
+  const isNewTable = $derived(p.diff?.counts.change_kind === "added");
   const records = $derived(p.diff?.records ?? []);
   const fieldSummaries = $derived(p.diff?.field_summaries ?? []);
   const totalRecords = $derived(p.diff?.total_records ?? records.length);
@@ -149,7 +154,7 @@
   });
   const modBiP = (fld: T.ModifiedExcelField, latest: string, sec: Sec) => {
     const a = { primaryLocale: qs.locale, primaryText: latest, secondaryLocale: secLocale! };
-    const b = { secondary: sec.text, showLocaleHeaders: true };
+    const b = { secondary: sec.text, secondaryChangeKind: sec.changeKind, showLocaleHeaders: true };
     const c =
       viewMode === "diff"
         ? { primaryDiff: fld.diff, secondaryDiffOverride: sec.diff }
@@ -202,7 +207,10 @@
       <div lang={priLang} class="ui-prose">{priTxt}</div>
     </div>
     <div class="ui-bilingual-split flex min-w-0 flex-col gap-0.5 md:gap-1">
-      <span lang="en" class="ui-meta font-medium">{secLoc}</span>
+      <div class="flex items-center gap-1.5">
+        <span lang="en" class="ui-meta font-medium">{secLoc}</span>
+        {@render UI.changeBadge(sec.changeKind, "px-1.5")}
+      </div>
       {#if showDiff}
         <DiffView blocks={sec.diff} text={sec.text?.text} lang={secLang} />
       {:else if sec.removed || !sec.text}
@@ -222,7 +230,7 @@
       <div class="ui-row-sm min-w-0">
         <code lang="en" class={FLD_CODE}>{@render UI.camelWbr(fld.field)}</code>
         {#if rec.change_kind === "modified"}
-          <span class="ui-badge px-1.5" data-tone={TONES[fld.kind]}>{cm[fld.kind]}</span>
+          {@render UI.changeBadge(fld.kind, "px-1.5")}
         {/if}
         <span lang="en" class="ui-meta break-all">
           {chgKey && fld.kind === "modified"
@@ -266,9 +274,7 @@
   <article class={cn("ui-card", idx >= 8 && "deferred-card")}>
     <div class="ui-card-hdr">
       <div class="ui-row min-w-0">
-        <span class="ui-badge" data-tone={TONES[rec.change_kind]} data-size="md">
-          {cm[rec.change_kind]}
-        </span>
+        {#if !isNewTable}{@render UI.changeBadge(rec.change_kind)}{/if}
         {@render EP.recordHeading(rec.record_id, p.diff?.id_field ?? "id", rangeStart + idx)}
       </div>
       {#if rec.new_line != null}
@@ -427,6 +433,7 @@
 <ExcelPageLayout
   {...epM}
   diffCounts={p.diff?.counts ?? null}
+  diffToVersion={p.diff?.to_version ?? null}
   {secondaryLoading}
   {...epH}
   children={diffBody}

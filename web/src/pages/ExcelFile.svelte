@@ -66,6 +66,7 @@
   const activeLine = $derived(isJson ? (live.line ?? s.line) : (data?.highlight_line ?? s.line));
   const priLang = $derived(BT.localeLang(data?.locale ?? s.locale));
   const secLocale = $derived(data?.secondary_locale ?? null);
+  const isNewTable = $derived(data?.diff?.change_kind === "added");
   const records = $derived(data?.records ?? []);
   const curPage = $derived(data?.page ?? s.page);
   const curLimit = $derived(data?.limit ?? s.limit);
@@ -247,6 +248,9 @@
     <div class="ui-between">
       <div class="ui-row-sm min-w-0">
         <code lang="en" class={FLD_CODE}>{fld.field}</code>
+        {#if rec.change_kind === "modified"}
+          {@render UI.changeBadge(fld.change_kind, "px-1.5")}
+        {/if}
         <button type="button" onclick={() => openH(fld.text_key)} title={hTip} class={HASH_BTN}>
           <span lang="en">#{fld.text_key}</span>
         </button>
@@ -321,7 +325,7 @@
     <div class={cn("ui-card-hdr", isTarget && "bg-excel-highlight")}>
       <div class="ui-row">
         {@render EP.recordHeading(rec.record_id, data?.id_field ?? "id", rec.record_index, true)}
-        {@render UI.changeBadge(rec.change_kind)}
+        {#if !isNewTable}{@render UI.changeBadge(rec.change_kind)}{/if}
       </div>
       <div class="ui-row-sm">
         {#if isF}
