@@ -295,7 +295,7 @@ it("handles unattached lines, meta strip, redacted cast, hero/heroine cues, and 
   const uOpts = { unattached_conversations: [c9], unattached_redacted_talks: [rt] };
   const flat = ds.flattenBoundedScript(h.mkQuest(700, [sq7], uOpts));
   expect(flat.lines.map((i) => i.isUnattached)).toEqual([false, false, true, true]);
-  same(Object.values(flat.unattachedSummary ?? {}), [1, 2, 0, 1, 3]);
+  same(Object.values(flat.unattachedSummary ?? {}), [1, 2, 0, 1, 3, 0, 0]);
   const frac = (ls: typeof flat.lines) =>
     ds.buildMinimapModel(ls, new Map(), new Set(), null, false).unattachedStartFrac;
   const un = flat.lines.filter((i) => i.isUnattached);
@@ -433,4 +433,102 @@ it("coalesces subquest and preserves mid-step cutscene interleaving on flatten",
   const tl = ds.interleaveSubquestContent(flat.steps[0]!.conversations, flat.steps[0]!.subtitles);
   const exp = expK(7017, "70171401:CS_OPEN c701714 70171402:CS_MID c701715 70171403:CS_END");
   expect(tl.map((i) => i.key)).toEqual(exp);
+});
+
+it("computes per-step and unattached added/modified counts without bilingual double-counting", () => {
+  const add = { kind: "added" as const };
+  const mod = (old_doc_id: number) => ({ kind: "modified" as const, old_doc_id, diff: [] });
+  const biBothAdd = h.mkLine({
+    conversation_key: "quest:5/talk:1:101:0",
+    collection_id: "quest:5",
+    dialog_node_id: 101,
+    seq_idx: 0,
+    change: add,
+    secondary: { text: "EN add", change: add },
+  });
+  const biDiv = h.mkLine({
+    conversation_key: "quest:5/talk:1:101:0",
+    collection_id: "quest:5",
+    dialog_node_id: 102,
+    seq_idx: 1,
+    change: add,
+    secondary: { text: "EN mod", change: mod(10) },
+  });
+  const biSecOnlyAdd = h.mkLine({
+    conversation_key: "quest:5/talk:1:101:0",
+    collection_id: "quest:5",
+    dialog_node_id: 103,
+    seq_idx: 2,
+    change: null,
+    secondary: { text: "EN only", change: add },
+  });
+  const unch = h.mkLine({
+    conversation_key: "quest:5/talk:1:101:0",
+    collection_id: "quest:5",
+    dialog_node_id: 104,
+    seq_idx: 3,
+  });
+  const c1 = h.mkConv("quest:5", 1, [biBothAdd, biDiv, biSecOnlyAdd, unch]);
+  const s1Sub = h.mkSub(501, "CS_501", {
+    text: "字幕",
+    change: mod(20),
+    secondary: { text: "Sub EN", change: mod(21) },
+  });
+  const cUn = h.mkConv("quest:5", 9, [
+    h.mkLine({
+      conversation_key: "quest:5/talk:9:901:0",
+      collection_id: "quest:5",
+      dialog_node_id: 901,
+      change: add,
+    }),
+  ]);
+  const unSub = h.mkSub(502, "CS_502", { text: "外置字幕", change: mod(30) });
+  const q = h.mkQuest(
+    5,
+    [
+      h.mkSq(5, 501, 1, "步骤一", { conversations: [c1], subtitles: [s1Sub] }),
+      h.mkSq(5, 502, 2, "步骤二"),
+    ],
+    {
+      secondary_locale: "EN",
+      unattached_conversations: [cUn],
+      unattached_subtitles: [unSub],
+    },
+  );
+  const flat = ds.flattenBoundedScript(q);
+  same(
+    flat.outline.map((o) => [o.addedCount, o.modifiedCount]),
+    [
+      [2, 2],
+      [0, 0],
+    ],
+  );
+  same([flat.unattachedSummary?.addedCount, flat.unattachedSummary?.modifiedCount], [1, 1]);
+  same([flat.addedCount, flat.modifiedCount], [3, 3]);
+});
+
+it("resolves inline change badges for single-locale, matching bilingual, and divergent bilingual", () => {
+  same(ds.resolveInlineChangeBadges(null, null, "CHS", null), []);
+  same(ds.resolveInlineChangeBadges("added", null, "CHS", null), [
+    { kind: "added", tone: "add", localePrefix: null },
+  ]);
+  same(ds.resolveInlineChangeBadges("modified", "added", "CHS", null), [
+    { kind: "modified", tone: "mod", localePrefix: null },
+  ]);
+  same(ds.resolveInlineChangeBadges("added", "added", "CHS", "EN"), [
+    { kind: "added", tone: "add", localePrefix: null },
+  ]);
+  same(ds.resolveInlineChangeBadges("modified", "modified", "CHS", "EN"), [
+    { kind: "modified", tone: "mod", localePrefix: null },
+  ]);
+  same(ds.resolveInlineChangeBadges("modified", null, "CHS", "EN"), [
+    { kind: "modified", tone: "mod", localePrefix: "CHS" },
+  ]);
+  same(ds.resolveInlineChangeBadges(null, "added", "CHS", "EN"), [
+    { kind: "added", tone: "add", localePrefix: "EN" },
+  ]);
+  same(ds.resolveInlineChangeBadges("modified", "added", "CHS", "EN"), [
+    { kind: "modified", tone: "mod", localePrefix: "CHS" },
+    { kind: "added", tone: "add", localePrefix: "EN" },
+  ]);
 });

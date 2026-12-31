@@ -5,7 +5,13 @@
   import AppShell from "@/components/AppShell.svelte";
   import { localeToHtmlLang, redactedBadges } from "@/components/dialogue/dialogue-ui.svelte";
   import DialogueQuestList from "@/components/dialogue/DialogueQuestList.svelte";
-  import { AppLink, breadcrumbs, emptyState, localeSwitcher } from "@/components/shared";
+  import {
+    AppLink,
+    breadcrumbs,
+    emptyState,
+    localeSwitcher,
+    statusBadge,
+  } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type { DialogueActivityPageProps } from "@/generated/types";
   import * as dlgUrl from "@/lib/dialogue-url.ts";
@@ -22,6 +28,7 @@
   let p: DialogueActivityPageProps = $props();
   const a = $derived(p.activity);
   const dataLang = $derived(localeToHtmlLang(p.locale));
+  const toVer = $derived(p.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
   const bt = $derived(i18n.t.dialogue.browse);
   const chapters = $derived(a.chapters ?? []);
   const quests = $derived(a.quests ?? []);
@@ -60,7 +67,10 @@
       ])}
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="ui-stack-xs">
-          <code lang="en" class="ui-meta">activity:{a.activity_id}</code>
+          <div class="ui-row-sm">
+            <code lang="en" class="ui-meta">activity:{a.activity_id}</code>
+            {@render statusBadge(a.changelog_status, { size: "md", version: toVer })}
+          </div>
           <h1 lang={a.title ? dataLang : undefined} class="ui-h1">{heading}</h1>
         </div>
         <div class="ui-row">
@@ -93,9 +103,12 @@
               class="ui-link-card group gap-2.5"
             >
               <div class="ui-stack-xs">
-                <span class="ui-badge font-mono" data-tone="sec" data-size="md" lang="en">
-                  {ch.quest_family}
-                </span>
+                <div class="ui-row-sm">
+                  <span class="ui-badge font-mono" data-tone="sec" data-size="md" lang="en">
+                    {ch.quest_family}
+                  </span>
+                  {@render statusBadge(ch.changelog_status)}
+                </div>
                 {#if ch.num}<span lang={dataLang} class="text-xs text-muted-foreground">
                     {ch.num}
                   </span>{/if}
@@ -145,6 +158,7 @@
                 {dlgUrl.getCollectionKindLabel("activity_talk", i18n.t)}
               </span>
               <code lang="en" class="ui-meta">{directTalks.collection_id}</code>
+              {@render statusBadge(directTalks.changelog_status)}
             </div>
             <span
               lang={directTalks.title || a.title ? dataLang : undefined}

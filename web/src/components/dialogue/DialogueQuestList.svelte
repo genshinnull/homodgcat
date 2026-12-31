@@ -19,6 +19,7 @@
     readonly redacted_line_count?: number;
     readonly redacted_voiced_line_count?: number;
     readonly redacted_voice_cues?: readonly RedactedVoiceCueView[];
+    readonly changelog_status?: "changed" | "new" | null;
   }
 </script>
 
@@ -26,7 +27,7 @@
   import { onDestroy } from "svelte";
 
   import * as dui from "@/components/dialogue/dialogue-ui.svelte";
-  import { AppLink } from "@/components/shared";
+  import { AppLink, statusBadge } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import { voiceCueKey } from "@/lib/dialogue-script.ts";
   import * as du from "@/lib/dialogue-url.ts";
@@ -133,6 +134,7 @@
             <span lang={q.title ? lang : undefined}>{title}</span>
           </AppLink>
           <code lang="en" class="ui-meta-xs">{cid}</code>
+          {@render statusBadge(q.changelog_status)}
         </div>
         {#if q.desc}<p {lang} class="line-clamp-2 text-xs text-muted-foreground">{q.desc}</p>{/if}
         {#if p.showChapterLink && q.chapter_id != null}

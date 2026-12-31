@@ -1118,6 +1118,7 @@
   const bndNavProps = $derived({
     locale: loc,
     isCue: isRedVoice,
+    changesMode: q.changes,
     speakers,
     voiceCues: isRedVoice ? cues : [],
     outline: flat?.outline ?? [],
@@ -1584,6 +1585,11 @@
 {#snippet subtitleCard(sub: T.SubtitleView)}
   {const domId = $derived(`subtitle-${sub.cutscene_id}-${sub.text_key}`)}
   {const sk = $derived(ds.resolveSubtitleChangeKind(sub))}
+  {const subBadges = $derived(
+    q.changes
+      ? ds.resolveInlineChangeBadges(sub.change?.kind, sub.secondary?.change?.kind, loc, secLoc)
+      : [],
+  )}
   <article id={domId} tabindex="-1" class={subCls(sk, effHl.subtitleId === domId)}>
     <header class="ui-between">
       <div class="ui-row-sm">
@@ -1592,11 +1598,11 @@
         {#if showTechIds}<code lang="en" class="ui-meta-xs">
             cutscene:{sub.cutscene_id} · {sub.text_key}
           </code>{/if}
-        {#if q.changes && (sk === "added" || sk === "modified")}
-          <span class="ui-badge" data-tone={sk === "added" ? "add" : "mod"} data-size="xs">
-            {sk === "added" ? cm.added : cm.modified}
+        {#each subBadges as b (`${b.localePrefix ?? "all"}:${b.kind}`)}
+          <span class="ui-badge" data-tone={b.tone} data-size="xs">
+            {b.localePrefix ? `${b.localePrefix} ${cm[b.kind]}` : cm[b.kind]}
           </span>
-        {/if}
+        {/each}
       </div>
       {@render dui.lineActions({
         copiedId: clip.copiedId,
@@ -1690,9 +1696,11 @@
           {#if d.series_ref}{@render dui.seriesPill(d.series_ref.series_id, loc, ch, {
               title: d.series_ref.title,
             })}{/if}
-          {#if d.is_new_in_changelog && chVer}<span class="ui-badge py-0.5" data-tone="add">
-              {fmt(cm.filterNew, { to: chVer })}
-            </span>{/if}
+          {#if d.is_new_in_changelog}
+            {@render sh.statusBadge("new", { size: "md", version: chVer })}
+          {:else if !du.hasCollectionChangelogUpdates(d, secLoc !== null) && (d.changelog_redacted_line_count ?? 0) > 0}
+            {@render sh.statusBadge("changed", { size: "md", version: chVer })}
+          {/if}
         </div>
         <h1 lang={d.is_bounded ? priLang : undefined} class="ui-h1">{displayTitle}</h1>
         {#if secLoc && d.is_bounded && d.secondary_title}

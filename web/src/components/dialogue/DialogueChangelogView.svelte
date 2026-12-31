@@ -1,21 +1,37 @@
+<script lang="ts" module>
+  import * as dui from "@/components/dialogue/dialogue-ui.svelte";
+  import * as sh from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
+  import type * as T from "@/generated/types";
+  import * as du from "@/lib/dialogue-url.ts";
+  import { i18n } from "@/lib/i18n.svelte.ts";
+  import { cn } from "@/lib/utils.ts";
+
+  type IC = dui.IconComp;
+  export type BdEntry = T.ChangelogSpeakerCollection | T.ChangelogRedactedVoiceCollection;
+  export type BreakdownRowMeta = {
+    readonly title: string;
+    readonly tLang: string | undefined;
+    readonly ch: string;
+    readonly href: string;
+    readonly voiced: number;
+    readonly counts: readonly [number, number, number, number];
+    readonly icon: IC;
+    readonly label: string;
+  };
+  export { breakdownRow };
+</script>
+
 <script lang="ts">
   import { router } from "@inertiajs/svelte";
   import { onDestroy } from "svelte";
   import type { Attachment } from "svelte/attachments";
   import { SvelteMap, SvelteSet } from "svelte/reactivity";
 
-  import * as dui from "@/components/dialogue/dialogue-ui.svelte";
-  import * as sh from "@/components/shared";
-  import * as Ic from "@/components/shared/icons.ts";
-  import type * as T from "@/generated/types";
   import * as ds from "@/lib/dialogue-script.ts";
-  import * as du from "@/lib/dialogue-url.ts";
-  import { i18n } from "@/lib/i18n.svelte.ts";
   import type * as su from "@/lib/search-url.ts";
   import { AsyncResource, ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
-  import { cn } from "@/lib/utils.ts";
 
-  type IC = dui.IconComp;
   type SecF = "all" | "updated" | "new" | "pools";
   type RowV = "updated" | "chapter_new" | "group_new" | "pool";
   type CardV = "chapter_new" | "group_new";
@@ -25,7 +41,6 @@
   type Coll = Entry["collection"];
   type SList = readonly T.SpeakerLineCount[];
   type SO = sh.SelectOption[];
-  type BdEntry = T.ChangelogSpeakerCollection | T.ChangelogRedactedVoiceCollection;
   type CardHdr = readonly [IC, string, boolean, string, du.QuestFamily?, string?];
   type Grp = { entries: readonly unknown[]; totalNewLines: number; totalRedactedLines: number };
   type Chip = { name: string; addedCount: number; modifiedCount: number };
@@ -478,12 +493,12 @@
 {/snippet}
 {#snippet collBadge(fam: du.QuestFamily | null | undefined, kind: du.CollectionKind)}
   <span data-tone="sec" lang={fam ? "en" : undefined} class={cn("ui-badge", fam && "font-mono")}>
-    {fam ?? kLbl(kind)}
+    {fam ?? du.getCollectionKindLabel(kind, i18n.t)}
   </span>
 {/snippet}
 {#snippet countPills(c: readonly [number, number, number, number])}
   <div class="ui-row-sm text-[11px]">
-    {#each [["add", c[0], clT.addedLinesShort, null], ["mod", c[1], clT.modifiedLinesShort, null], ["warn", c[2], cm.redactedLines, Ic.EyeOff], ["primary", c[3], cm.voicedLines, Ic.Volume2]] as const as [tone, cnt, tpl, Icon] (tone)}
+    {#each [["add", c[0], i18n.t.changelog.dialogue.addedLinesShort, null], ["mod", c[1], i18n.t.changelog.dialogue.modifiedLinesShort, null], ["warn", c[2], i18n.t.common.redactedLines, Ic.EyeOff], ["primary", c[3], i18n.t.common.voicedLines, Ic.Volume2]] as const as [tone, cnt, tpl, Icon] (tone)}
       {#if cnt > 0}
         <span data-tone={tone} class="ui-badge">
           {#if Icon}<Icon class="size-3 shrink-0" />{/if}{i18n.count(tpl, cnt)}
@@ -493,11 +508,36 @@
   </div>
 {/snippet}
 {#snippet actionLink(href: string, Icon: IC, label: string, primary = false, title?: string)}
-  {const v = $derived(primary ? "primary" : undefined)}
-  {const cls = $derived(cn(primary ? "ui-btn" : "archival-action", "max-w-full"))}
-  <sh.AppLink {href} {title} data-variant={v} data-size="sm" class={cls}>
+  <sh.AppLink
+    {href}
+    {title}
+    data-variant={primary ? "primary" : undefined}
+    data-size="sm"
+    class={cn(primary ? "ui-btn" : "archival-action", "max-w-full")}
+  >
     <Icon class="size-3.5 shrink-0" />{label}
   </sh.AppLink>
+{/snippet}
+{#snippet breakdownRow(raw: BdEntry, bi: BreakdownRowMeta, dataLang: string)}
+  <li class="ui-between rounded-lg border border-border-subtle bg-card px-3 py-2 text-xs">
+    <div class="ui-row-sm min-w-0">
+      {@render collBadge(raw.quest_family, raw.kind)}
+      <sh.AppLink href={bi.href} class="ui-link min-w-0 font-medium break-words">
+        <span lang={bi.tLang}>{bi.title}</span>
+      </sh.AppLink>
+      {@render sh.statusBadge(raw.is_new_collection ? "new" : "changed")}
+      {#if bi.ch}<span lang={dataLang} class="min-w-0 break-words text-muted-foreground">
+          · {bi.ch}
+        </span>{/if}
+    </div>
+    <div class="ui-row max-w-full min-w-0 sm:shrink-0">
+      {#if bi.voiced > 0}
+        {@render dui.voicedCount(bi.voiced, undefined, "gap-0.5 text-[11px]")}
+      {/if}
+      {@render countPills(bi.counts)}
+      {@render actionLink(bi.href, bi.icon, bi.label)}
+    </div>
+  </li>
 {/snippet}
 {#snippet secHead(Icon: IC, iconCls: string, title: string, count: number)}
   <div class="flex items-center gap-2">
@@ -687,25 +727,7 @@
     {:else if rawItems !== null}
       <ul class="flex flex-col gap-1.5">
         {#each rawItems as raw (raw.collection_id)}
-          {const bi = $derived(mapBreakdown(raw, row.key, row.label))}
-          <li class="ui-between rounded-lg border border-border-subtle bg-card px-3 py-2 text-xs">
-            <div class="ui-row-sm min-w-0">
-              {@render collBadge(raw.quest_family, raw.kind)}
-              <sh.AppLink href={bi.href} class="ui-link min-w-0 font-medium break-words">
-                <span lang={bi.tLang}>{bi.title}</span>
-              </sh.AppLink>
-              {#if bi.ch}<span {lang} class="min-w-0 break-words text-muted-foreground">
-                  · {bi.ch}
-                </span>{/if}
-            </div>
-            <div class="ui-row max-w-full min-w-0 sm:shrink-0">
-              {#if bi.voiced > 0}
-                {@render dui.voicedCount(bi.voiced, undefined, "gap-0.5 text-[11px]")}
-              {/if}
-              {@render countPills(bi.counts)}
-              {@render actionLink(bi.href, bi.icon, bi.label)}
-            </div>
-          </li>
+          {@render breakdownRow(raw, mapBreakdown(raw, row.key, row.label), lang)}
         {/each}
       </ul>
     {/if}

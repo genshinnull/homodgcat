@@ -14,7 +14,13 @@
   import { AsyncResource, ChunkedListController, DebouncedValue } from "@/lib/ui.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
-  type OutR = { lineCount: number; subtitleCount: number; redactedLineCount: number };
+  type OutR = {
+    lineCount: number;
+    subtitleCount: number;
+    redactedLineCount: number;
+    addedCount: number;
+    modifiedCount: number;
+  };
   type Sp = T.CollectionSpeakerBreakdown;
   const ASIDE_C =
     "sticky top-[calc(var(--sticky-header-offset)+0.75rem)] hidden max-h-[calc(100dvh-var(--sticky-header-offset)-1.5rem)] w-72 shrink-0 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs xl:flex";
@@ -55,6 +61,7 @@
       totalSpeakerCount: number;
     };
     isCue?: boolean;
+    changesMode?: boolean;
     speakers?: readonly Sp[];
     voiceCues?: readonly T.RedactedVoiceCueView[];
     outline?: readonly ds.SubquestOutlineItem[];
@@ -254,6 +261,8 @@
   {/if}
 {/snippet}
 {#snippet outlineRow(label: string, r: OutR, onclick: () => void, idx?: number, muted = false)}
+  {const showChg = $derived(Boolean(p.changesMode && (r.addedCount > 0 || r.modifiedCount > 0)))}
+  {const hasCount = $derived(r.lineCount > 0 || r.subtitleCount > 0 || r.redactedLineCount > 0)}
   <button
     type="button"
     {onclick}
@@ -270,13 +279,29 @@
         {label}
       </span>
     </span>
-    {#if r.lineCount > 0}<span class="ui-meta-xs shrink-0">{i18n.num(r.lineCount)}</span>
-    {:else if r.subtitleCount > 0}<span class="ui-meta-xs shrink-0">
-        {i18n.fmt(i18n.t.dialogue.browse.subtitlesCount, { count: r.subtitleCount })}
+    {#if showChg || hasCount}
+      <span class="flex shrink-0 items-center gap-1.5">
+        {#if showChg}
+          <span
+            class="inline-flex items-center gap-1 font-mono text-[11px] font-medium tabular-nums"
+          >
+            {#if r.addedCount > 0}
+              <span class="text-diff-add-foreground">+{i18n.num(r.addedCount)}</span>
+            {/if}
+            {#if r.modifiedCount > 0}
+              <span class="text-diff-mod-foreground">~{i18n.num(r.modifiedCount)}</span>
+            {/if}
+          </span>
+        {/if}
+        {#if r.lineCount > 0}<span class="ui-meta-xs">{i18n.num(r.lineCount)}</span>
+        {:else if r.subtitleCount > 0}<span class="ui-meta-xs">
+            {i18n.fmt(i18n.t.dialogue.browse.subtitlesCount, { count: r.subtitleCount })}
+          </span>
+        {:else if r.redactedLineCount > 0}<span class={RED_C}>
+            <Ic.EyeOff class="size-3 shrink-0" />{i18n.num(r.redactedLineCount)}
+          </span>{/if}
       </span>
-    {:else if r.redactedLineCount > 0}<span class={RED_C}>
-        <Ic.EyeOff class="size-3 shrink-0" />{i18n.num(r.redactedLineCount)}
-      </span>{/if}
+    {/if}
   </button>
 {/snippet}
 {#snippet castBody(isDrawer: boolean)}

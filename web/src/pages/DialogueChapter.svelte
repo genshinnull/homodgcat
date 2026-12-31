@@ -3,7 +3,6 @@
 
   import AppShell from "@/components/AppShell.svelte";
   import {
-    activityPills,
     buildChapterLabel,
     localeToHtmlLang,
     redactedBadges,
@@ -11,7 +10,7 @@
   } from "@/components/dialogue/dialogue-ui.svelte";
   import DialogueCastSidebar from "@/components/dialogue/DialogueCastSidebar.svelte";
   import DialogueQuestList from "@/components/dialogue/DialogueQuestList.svelte";
-  import { AppLink, breadcrumbs, localeSwitcher } from "@/components/shared";
+  import { AppLink, breadcrumbs, localeSwitcher, statusBadge } from "@/components/shared";
   import * as Ic from "@/components/shared/icons.ts";
   import type { DialogueChapterPageProps } from "@/generated/types";
   import * as dlgUrl from "@/lib/dialogue-url.ts";
@@ -31,6 +30,7 @@
   const cues = $derived(d.redacted_voice_cues ?? []);
   const siblings = $derived(d.sibling_chapters ?? []);
   const dataLang = $derived(localeToHtmlLang(p.locale));
+  const toVer = $derived(p.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
   const bt = $derived(i18n.t.dialogue.browse);
   const cp = $derived(i18n.t.dialogue.chapterPage);
   const voicedCount = $derived(d.redacted_voiced_line_count ?? ch.redacted_voiced_line_count ?? 0);
@@ -55,6 +55,7 @@
           pq ||
           i18n.fmt(bt.untitledChapter, { id: s.chapter_id }),
         isCurrent: s.chapter_id === ch.chapter_id,
+        changelogStatus: s.changelog_status,
       };
     });
   });
@@ -119,6 +120,7 @@
                 p.locale,
                 p.channel,
               )}{/each}
+            {@render statusBadge(ch.changelog_status, { size: "md", version: toVer })}
           </div>
           {#if ch.num}<span lang={dataLang} class="text-sm text-muted-foreground">
               {ch.num}
@@ -146,7 +148,25 @@
           </AppLink>
         </div>
       </div>
-      {@render activityPills(d.activities ?? [], p.locale, p.channel, cp.linkedActivities)}
+      {#if (d.activities?.length ?? 0) > 0}
+        <div class="ui-row pt-1 text-xs">
+          <span class="font-medium text-muted-foreground">
+            {cp.linkedActivities}{i18n.lang === "zh-Hans" ? "：" : ":"}
+          </span>
+          {#each d.activities ?? [] as act (act.activity_id)}
+            <AppLink
+              href={dlgUrl.buildDialogueActivityUrl(act.activity_id, p.locale, p.channel)}
+              class="archival-pill gap-1.5 border-border px-2.5 py-0.5 text-xs font-medium text-foreground"
+            >
+              <Ic.Calendar class="size-3" />
+              <span lang={act.title ? dataLang : undefined}>
+                {act.title || i18n.fmt(bt.untitledActivity, { id: act.activity_id })}
+              </span>
+              {@render statusBadge(act.changelog_status)}
+            </AppLink>
+          {/each}
+        </div>
+      {/if}
       {#if siblingItems.length >= 2}
         <div class="ui-panel-subtle ui-stack-sm bg-surface-subtle/50 p-3">
           <div class="ui-between text-xs">
@@ -189,6 +209,7 @@
                 class={cn("ui-pill h-auto py-0.5", !sib.isCurrent && "bg-card hover:text-primary")}
               >
                 <span lang={dataLang} class="max-w-64 truncate">{sib.label}</span>
+                {@render statusBadge(sib.changelogStatus)}
               </AppLink>
             {/each}
           </div>

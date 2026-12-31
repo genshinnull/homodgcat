@@ -54,6 +54,12 @@ const SPEAKER_PALETTE = [
   "oklch(0.60 0.14 32)",
 ] as const;
 
+export type InlineChangeBadge = Readonly<{
+  kind: "added" | "modified";
+  tone: "add" | "mod";
+  localePrefix: string | null;
+}>;
+
 const resolveChange = (it: HasChange): ChangeKind => {
   const [p, s] = [it.change?.kind, it.secondary?.change?.kind];
   return p === "modified" || s === "modified"
@@ -64,6 +70,27 @@ const resolveChange = (it: HasChange): ChangeKind => {
 };
 export const resolveLineChangeKind: (line: Line) => ChangeKind = resolveChange;
 export const resolveSubtitleChangeKind: (subtitle: Sub) => ChangeKind = resolveChange;
+
+export function resolveInlineChangeBadges(
+  priChg: "added" | "modified" | null | undefined,
+  secChg: "added" | "modified" | null | undefined,
+  primaryLocale: string,
+  secondaryLocale: string | null,
+): readonly InlineChangeBadge[] {
+  const pri = priChg ?? null;
+  const sec = secondaryLocale !== null ? (secChg ?? null) : null;
+  const mk = (kind: "added" | "modified", localePrefix: string | null): InlineChangeBadge => ({
+    kind,
+    tone: kind === "added" ? "add" : "mod",
+    localePrefix,
+  });
+  if (secondaryLocale === null) return pri !== null ? [mk(pri, null)] : [];
+  if (pri !== null && pri === sec) return [mk(pri, null)];
+  const badges: InlineChangeBadge[] = [];
+  if (pri !== null) badges.push(mk(pri, primaryLocale));
+  if (sec !== null) badges.push(mk(sec, secondaryLocale));
+  return badges;
+}
 
 export function buildSpeakerTooltip(
   sig: FormattedSpeakerSignals | null,
@@ -298,10 +325,20 @@ export function flattenBoundedScript(content: Bounded) {
     steps.flatMap((s) => s.subquestIds.map((id) => [id, s.subquestId] as const)),
   );
   const stepLines: ReturnType<typeof collectConvs> = [];
+  const stepChangedSubs: ReturnType<typeof collectSubs> = [];
   const outline = steps.map((s) => {
     const start = nextIdx;
-    stepLines.push(...collectConvs(s.conversations, s.subquestId, s.label, false));
+    const curLines = collectConvs(s.conversations, s.subquestId, s.label, false);
+    stepLines.push(...curLines);
+    const curSubs = collectSubs(s.subtitles, s.subquestId);
+    stepChangedSubs.push(...curSubs);
     const [lineCount, redactedLineCount] = [nextIdx - start, countRedacted(s.redactedTalks)];
+    const addedCount =
+      curLines.filter((l) => l.changeKind === "added").length +
+      curSubs.filter((c) => c.changeKind === "added").length;
+    const modifiedCount =
+      curLines.filter((l) => l.changeKind === "modified").length +
+      curSubs.filter((c) => c.changeKind === "modified").length;
     return {
       subquestId: s.subquestId,
       subOrder: s.subOrder,
@@ -310,6 +347,8 @@ export function flattenBoundedScript(content: Bounded) {
       lineCount,
       subtitleCount: s.subtitles.length,
       redactedLineCount,
+      addedCount,
+      modifiedCount,
       hasDialogue: Boolean(lineCount || s.subtitles.length || redactedLineCount),
       firstLineIndex: lineCount > 0 ? start : null,
       fraction: 0,
@@ -323,17 +362,14 @@ export function flattenBoundedScript(content: Bounded) {
       ]
     : [[], [], []];
   const unStart = nextIdx;
+  const unLines = isQuest ? collectConvs(unConvs, null, null, true) : [];
+  const unChangedSubs = isQuest ? collectSubs(unSubs, null) : [];
   const lines = isQuest
-    ? [...stepLines, ...collectConvs(unConvs, null, null, true)]
+    ? [...stepLines, ...unLines]
     : collectConvs(content.conversations ?? [], null, null, false);
   const total = Math.max(1, lines.length);
   for (const o of outline) if (o.firstLineIndex !== null) o.fraction = o.firstLineIndex / total;
-  const changedSubtitles = isQuest
-    ? [
-        ...steps.flatMap((s) => collectSubs(s.subtitles, s.subquestId)),
-        ...collectSubs(unSubs, null),
-      ]
-    : [];
+  const changedSubtitles = isQuest ? [...stepChangedSubs, ...unChangedSubs] : [];
   const unattachedSummary =
     isQuest && (unConvs.length || unSubs.length || unRed.length)
       ? {
@@ -342,6 +378,12 @@ export function flattenBoundedScript(content: Bounded) {
           subtitleCount: unSubs.length,
           redactedTalkCount: unRed.length,
           redactedLineCount: countRedacted(unRed),
+          addedCount:
+            unLines.filter((l) => l.changeKind === "added").length +
+            unChangedSubs.filter((c) => c.changeKind === "added").length,
+          modifiedCount:
+            unLines.filter((l) => l.changeKind === "modified").length +
+            unChangedSubs.filter((c) => c.changeKind === "modified").length,
         }
       : null;
   const countKind = (k: "added" | "modified") =>

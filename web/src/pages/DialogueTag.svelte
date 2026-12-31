@@ -11,9 +11,15 @@
     FilterPillBar,
     localeSwitcher,
     SearchInput,
+    statusBadge,
+    type FilterPillOption,
   } from "@/components/shared";
   import type { DialogueTagPageProps } from "@/generated/types";
-  import { matchesTagQuestQuery, prepareFilterQuery } from "@/lib/dialogue-filter.ts";
+  import {
+    countDialogueChanges,
+    matchesTagQuestQuery,
+    prepareFilterQuery,
+  } from "@/lib/dialogue-filter.ts";
   import * as dlgUrl from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import type { Channel, Locale } from "@/lib/search-url.ts";
@@ -26,6 +32,7 @@
   const resetKey = $derived(`${tag}:${p.locale}:${p.channel}`);
   let query = $derived.by(() => (void resetKey, ""));
   let family = $derived.by<dlgUrl.QuestFamily | null>(() => (void resetKey, null));
+  let selChg = $derived.by<dlgUrl.DialogueChangeFilter>(() => (void resetKey, "all"));
   const debouncedQ = new DebouncedValue("", 135);
   $effect(() => {
     void resetKey;
@@ -33,16 +40,42 @@
   });
   onDestroy(debouncedQ.dispose);
   const bt = $derived(i18n.t.dialogue.browse);
+  const cm = $derived(i18n.t.common);
+  const toVer = $derived(p.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
   const tagLabel = $derived(dlgUrl.getQuestTagLabel(tag, i18n.t));
   const quests = $derived(p.tag_data.quests ?? []);
   const families = $derived(FAMILIES.filter((f) => quests.some((q) => q.quest_family === f)));
   const prepared = $derived(prepareFilterQuery(debouncedQ.value));
-  const filtered = $derived(
+  const baseFiltered = $derived(
     quests.filter(
       (q) => (!family || q.quest_family === family) && matchesTagQuestQuery(q, prepared),
     ),
   );
-  const filteredActive = $derived(query.trim().length > 0 || family !== null);
+  const chgCounts = $derived(countDialogueChanges(baseFiltered));
+  const effChg = $derived<dlgUrl.DialogueChangeFilter>(toVer === null ? "all" : selChg);
+  const showChg = $derived(
+    toVer !== null && (chgCounts.changed > 0 || chgCounts.new > 0 || effChg !== "all"),
+  );
+  const chgOpts = $derived<readonly FilterPillOption<dlgUrl.DialogueChangeFilter>[]>([
+    { value: "all", label: i18n.t.dialogue.families.all },
+    ...(
+      [
+        ["changed", chgCounts.changed, cm.filterBetaChanged, cm.filterChanged, "mod"],
+        ["new", chgCounts.new, cm.filterBetaNew, cm.filterNew, "add"],
+      ] as const
+    )
+      .filter(([v, n]) => Boolean(toVer && (n > 0 || effChg === v)))
+      .map(([value, n, beta, rel, tone]) => ({
+        value,
+        label: p.channel === "BETA" ? beta : i18n.fmt(rel, { to: toVer! }),
+        count: i18n.num(n),
+        tone,
+      })),
+  ]);
+  const filtered = $derived(
+    baseFiltered.filter((q) => dlgUrl.matchesDialogueChangeFilter(q.changelog_status, effChg)),
+  );
+  const filteredActive = $derived(query.trim().length > 0 || family !== null || effChg !== "all");
   const idxHref = (tab: "chapters" | "tags") =>
     dlgUrl.buildDialogueIndexUrl({ channel: p.channel, locale: p.locale, tab });
   const nav = (locale: Locale, channel: Channel) =>
@@ -76,6 +109,7 @@
             <span class="ui-badge font-mono" data-tone="outline" data-size="md" lang="en">
               {tag}
             </span>
+            {@render statusBadge(p.tag_data.changelog_status, { size: "md", version: toVer })}
           </div>
           <p class="text-xs text-muted-foreground">{i18n.count(bt.questsCount, quests.length)}</p>
         </div>
@@ -95,15 +129,26 @@
     {#if quests.length > 0}
       <div class="ui-stack">
         <search class="ui-panel">
-          <SearchInput
-            bind:value={query}
-            oninput={() => debouncedQ.set(query)}
-            onclear={() => debouncedQ.flush("")}
-            placeholder={bt.filterQuestsPlaceholder}
-            ariaLabel={bt.filterQuestsPlaceholder}
-            surface="background"
-            class="w-full"
-          />
+          <div class="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+            <SearchInput
+              bind:value={query}
+              oninput={() => debouncedQ.set(query)}
+              onclear={() => debouncedQ.flush("")}
+              placeholder={bt.filterQuestsPlaceholder}
+              ariaLabel={bt.filterQuestsPlaceholder}
+              surface="background"
+              class="flex-1"
+            />
+            {#if showChg}
+              <FilterPillBar
+                options={chgOpts}
+                value={effChg}
+                onSelect={(next) => (selChg = next)}
+                ariaLabel={cm.filters}
+                class="shrink-0 gap-1"
+              />
+            {/if}
+          </div>
           {#if families.length > 1}
             <FilterPillBar
               value={family}
@@ -131,7 +176,7 @@
         actionLabel: quests.length && filteredActive ? i18n.t.common.clearFilters : undefined,
         onAction:
           quests.length && filteredActive
-            ? () => ((query = ""), debouncedQ.flush(""), (family = null))
+            ? () => ((query = ""), debouncedQ.flush(""), (family = null), (selChg = "all"))
             : undefined,
       })}
     {:else}

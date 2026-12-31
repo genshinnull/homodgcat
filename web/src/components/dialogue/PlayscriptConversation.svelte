@@ -128,7 +128,6 @@
     "ui-chip rounded-md border-border px-2 py-0.5 font-mono font-medium text-primary hover:border-primary/50 hover:bg-accent";
   const EXIT_C =
     "ui-chip rounded-md px-2 py-0.5 text-muted-foreground hover:border-primary/40 hover:text-primary";
-  const SEC_LOC_C = "font-mono text-[10px] font-medium text-muted-foreground md:hidden";
   const SEC_SPK_C = "min-w-0 md:border-l md:border-border-subtle md:pl-4";
   const OPEN_C = "ui-icon-btn hover:border-primary/40 hover:text-primary";
   const HR_C = "my-1.5 border-0 border-t border-dashed border-border-subtle";
@@ -669,7 +668,14 @@
   {#if vc.kind === "button"}{@render vBtn(vc.item)}
   {:else}{@render twinPill(vc)}{/if}
 {/snippet}
-{#snippet lineBody(line: Line, isPri: boolean)}
+{#snippet inlineChgBadges(badges: readonly ds.InlineChangeBadge[], cls?: string)}
+  {#each badges as b (`${b.localePrefix ?? "all"}:${b.kind}`)}
+    <span data-tone={b.tone} data-size="xs" class={cn("ui-badge", cls)}>
+      {b.localePrefix ? `${b.localePrefix} ${i18n.t.common[b.kind]}` : i18n.t.common[b.kind]}
+    </span>
+  {/each}
+{/snippet}
+{#snippet lineBody(line: Line, isPri: boolean, badges: readonly ds.InlineChangeBadge[] = [])}
   {const src = $derived(isPri ? line : (line.secondary ?? null))}
   {const lang = $derived(isPri ? priLang : secLang)}
   {#if src !== null && (isPri || (src.text ?? "").length > 0)}
@@ -677,13 +683,31 @@
     {const text = $derived(src.text ?? "")}
     {const rubies = $derived(src.rubies ?? [])}
     {#if chg?.kind === "modified" && p.diffDisplayMode !== "latest" && (chg.diff?.length ?? 0) > 0}
-      <DiffView blocks={chg.diff!} {text} {rubies} oldRubies={chg.old_rubies} {lang} />
+      {#if badges.length > 0}
+        <div class="flex items-start gap-1.5">
+          <span class="inline-flex shrink-0 items-center gap-1 pt-0.5">
+            {@render inlineChgBadges(badges)}
+          </span>
+          <div class="min-w-0 flex-1">
+            <DiffView blocks={chg.diff!} {text} {rubies} oldRubies={chg.old_rubies} {lang} />
+          </div>
+        </div>
+      {:else}
+        <DiffView blocks={chg.diff!} {text} {rubies} oldRubies={chg.old_rubies} {lang} />
+      {/if}
     {:else}
       <div {lang} class={cn("text-sm leading-relaxed", isPri && "text-foreground")}>
-        <AnnotatedText {text} {rubies} />
+        {#if badges.length > 0}{@render inlineChgBadges(
+            badges,
+            "mr-1.5 align-middle",
+          )}{/if}<AnnotatedText {text} {rubies} />
       </div>
     {/if}
-  {:else if sec !== null}<p class="ui-italic-note">{noSecT}</p>{/if}
+  {:else if sec !== null}
+    <p class="ui-italic-note">
+      {#if badges.length > 0}{@render inlineChgBadges(badges, "mr-1.5 align-middle")}{/if}{noSecT}
+    </p>
+  {/if}
 {/snippet}
 {#snippet edges(line: Line, hints: readonly Hint[], isPri: boolean, back = true)}
   {#if back && (line.back_edge_ids?.length ?? 0) > 0}
@@ -704,11 +728,6 @@
         </button>
       {/each}
     </div>
-  {/if}
-{/snippet}
-{#snippet chgBadge(k: "added" | "modified" | null)}
-  {#if changes && k !== null}
-    <span data-tone={k.slice(0, 3)} data-size="xs" class="ui-badge">{i18n.t.common[k]}</span>
   {/if}
 {/snippet}
 {#snippet techIdsBar(line: Line, key: string)}
@@ -733,6 +752,15 @@
   {#if lIdx > 0 && isDiv(line.dialog_node_id)}<hr class={HR_C} />{/if}
   {const st = $derived(lineState(g, line))}
   {const showC = $derived(!g.isChoice && changes)}
+  {const allBadges = $derived(
+    changes ? ds.resolveInlineChangeBadges(st.priChg, st.secChg, p.locale, sec) : [],
+  )}
+  {const priBadges = $derived(
+    showC ? allBadges.filter((b) => b.localePrefix === null || b.localePrefix === p.locale) : [],
+  )}
+  {const secBadges = $derived(
+    showC && sec !== null ? allBadges.filter((b) => b.localePrefix === sec) : [],
+  )}
   {const priV = $derived(voiceColInfo(line, st.key, p.locale))}
   {const secV = $derived(sec !== null ? voiceColInfo(line, st.key, sec) : null)}
   <div
@@ -759,7 +787,7 @@
             ></span>
           {/if}
           <span class={cn("archival-pill bg-card font-medium", pT)}>{dt.reader.choiceBadge}</span>
-          {@render chgBadge(st.ck)}
+          {@render inlineChgBadges(allBadges)}
         </div>
         {#if !p.showTechIds}
           <div class="flex shrink-0 items-center gap-0.5 sm:gap-1">
@@ -773,9 +801,8 @@
     {#if sec !== null}
       <div class="flex flex-col gap-1 md:grid md:grid-cols-2 md:gap-0">
         <div class="ui-stack-xs min-w-0 md:pr-4">
-          {#if showC && st.priChg}<div>{@render chgBadge(st.priChg)}</div>{/if}
           <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0 flex-1">{@render lineBody(line, true)}</div>
+            <div class="min-w-0 flex-1">{@render lineBody(line, true, priBadges)}</div>
             {#if !p.showTechIds && (priV !== null || !g.isChoice)}
               <div class={vCol(priV !== null, !g.isChoice)}>
                 {#if priV}{@render voiceCtrl(priV)}{/if}
@@ -786,14 +813,8 @@
           <div class="hidden md:block">{@render edges(line, g.exitHints, true)}</div>
         </div>
         <div class={SEC_CELL}>
-          {#if showC && st.secChg}
-            <div class="flex items-center gap-1.5">
-              <span lang="en" class={SEC_LOC_C}>{sec}</span>
-              {@render chgBadge(st.secChg)}
-            </div>
-          {/if}
           <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0 flex-1">{@render lineBody(line, false)}</div>
+            <div class="min-w-0 flex-1">{@render lineBody(line, false, secBadges)}</div>
             {#if secV}
               <div class="relative flex shrink-0 items-start gap-0.5">
                 {#if !p.showTechIds && !g.isChoice}
@@ -816,8 +837,7 @@
     {:else}
       <div class="flex items-start gap-2">
         <div class="min-w-0 flex-1">
-          {#if showC && st.ck}<div class="mb-1">{@render chgBadge(st.ck)}</div>{/if}
-          {@render lineBody(line, true)}
+          {@render lineBody(line, true, priBadges)}
           {@render edges(line, g.exitHints, true)}
         </div>
         {#if !p.showTechIds && !g.isChoice}

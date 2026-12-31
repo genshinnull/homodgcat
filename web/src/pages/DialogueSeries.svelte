@@ -3,14 +3,11 @@
   import Layers from "@lucide/svelte/icons/layers";
 
   import AppShell from "@/components/AppShell.svelte";
-  import {
-    activityPills,
-    localeToHtmlLang,
-    redactedBadges,
-  } from "@/components/dialogue/dialogue-ui.svelte";
+  import { localeToHtmlLang, redactedBadges } from "@/components/dialogue/dialogue-ui.svelte";
   import DialogueCastSidebar from "@/components/dialogue/DialogueCastSidebar.svelte";
   import DialogueQuestList from "@/components/dialogue/DialogueQuestList.svelte";
-  import { breadcrumbs, localeSwitcher } from "@/components/shared";
+  import { AppLink, breadcrumbs, localeSwitcher, statusBadge } from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
   import type { DialogueSeriesPageProps } from "@/generated/types";
   import * as dlgUrl from "@/lib/dialogue-url.ts";
   import { i18n } from "@/lib/i18n.svelte.ts";
@@ -26,6 +23,7 @@
   const quests = $derived(p.series.quests ?? []);
   const cues = $derived(p.series.redacted_voice_cues ?? []);
   const dataLang = $derived(localeToHtmlLang(p.locale));
+  const toVer = $derived(p.channel === "BETA" ? p.bundle.latest_beta : p.bundle.latest_rel);
   const bt = $derived(i18n.t.dialogue.browse);
   const heading = $derived(s.title?.trim() || i18n.fmt(bt.untitledSeries, { id: s.series_id }));
   const stats = $derived(
@@ -74,6 +72,7 @@
               <span class="ui-badge font-mono" data-tone="sec" data-size="md" lang="en">{fam}</span>
             {/each}
             <code lang="en" class="ui-meta">series:{s.series_id}</code>
+            {@render statusBadge(s.changelog_status, { size: "md", version: toVer })}
           </div>
           <h1 lang={s.title?.trim() ? dataLang : undefined} class="ui-h1">{heading}</h1>
           <div class="ui-row text-xs text-muted-foreground">
@@ -83,12 +82,25 @@
         </div>
         {@render localeSwitcher(p.locale, (next) => nav(next, p.channel), p.supported_locales)}
       </div>
-      {@render activityPills(
-        p.series.activities ?? [],
-        p.locale,
-        p.channel,
-        i18n.t.dialogue.chapterPage.linkedActivities,
-      )}
+      {#if (p.series.activities?.length ?? 0) > 0}
+        <div class="ui-row pt-1 text-xs">
+          <span class="font-medium text-muted-foreground">
+            {i18n.t.dialogue.chapterPage.linkedActivities}{i18n.lang === "zh-Hans" ? "：" : ":"}
+          </span>
+          {#each p.series.activities ?? [] as act (act.activity_id)}
+            <AppLink
+              href={dlgUrl.buildDialogueActivityUrl(act.activity_id, p.locale, p.channel)}
+              class="archival-pill gap-1.5 border-border px-2.5 py-0.5 text-xs font-medium text-foreground"
+            >
+              <Ic.Calendar class="size-3" />
+              <span lang={act.title ? dataLang : undefined}>
+                {act.title || i18n.fmt(bt.untitledActivity, { id: act.activity_id })}
+              </span>
+              {@render statusBadge(act.changelog_status)}
+            </AppLink>
+          {/each}
+        </div>
+      {/if}
     </div>
     <div class="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_20rem]">
       <section class="flex flex-col gap-3">

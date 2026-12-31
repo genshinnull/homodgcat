@@ -467,13 +467,6 @@
   });
 </script>
 
-{#snippet statusBadge(status?: "changed" | "new" | null)}
-  {#if status === "new" || status === "changed"}
-    <span class="ui-badge" data-tone={status === "new" ? "add" : "mod"} data-size="xs">
-      {status === "new" ? cm.newBadge : bt.statusChangedBadge}
-    </span>
-  {/if}
-{/snippet}
 {#snippet chgPills()}
   {#if showChg}<sh.FilterPillBar
       options={chgOpts}
@@ -492,7 +485,7 @@
           <h2 class="text-base font-semibold text-foreground group-hover:text-primary">
             {card.title}
           </h2>
-          {@render statusBadge(card.status)}
+          {@render sh.statusBadge(card.status)}
         </div>
         <code lang="en" class="archival-code rounded-md px-2 py-0.5">{card.code}</code>
       </div>
@@ -512,7 +505,7 @@
         {#if card.code && card.codePos === "inline"}<code lang="en" class="ui-meta-xs">
             {card.code}
           </code>{/if}
-        {@render statusBadge(card.status)}
+        {@render sh.statusBadge(card.status)}
       </div>
       {#if card.eyebrow}<span lang={dataLang} class="text-xs text-muted-foreground">
           {card.eyebrow}
@@ -691,7 +684,7 @@
               <span lang={row.title ? dataLang : undefined}>{title}</span>
             </sh.AppLink>
             <code lang="en" class="ui-meta-xs">{row.collection_id}</code>
-            {@render statusBadge(row.changelog_status)}
+            {@render sh.statusBadge(row.changelog_status)}
           </div>
           {#if isQuest && "chapter_id" in row}
             <div class="ui-row text-xs text-muted-foreground">
