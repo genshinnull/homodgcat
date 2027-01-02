@@ -263,9 +263,11 @@
             </p>
           {/if}
           {#if subDesc}<p lang={priLang} class="text-xs text-muted-foreground">{subDesc}</p>{/if}
-          {#if secSubDesc}<p lang={secLang} class="text-xs text-muted-foreground/85">
+          {#if secSubDesc}
+            <p lang={secLang} class="text-xs text-muted-foreground/85">
               {secSubDesc}
-            </p>{/if}
+            </p>
+          {/if}
         </div>
         <div class="ui-row">
           {@render localeSwitcher(
@@ -337,7 +339,8 @@
       dlgUrl.buildDialogueCollectionUrl(conv.collection_id, {
         ...navBase,
         speaker,
-      })}
+      })
+    }
   />
   <LineActionPopover bind:this={linePop} copiedId={clip.copiedId} />
   <VoiceRefsList

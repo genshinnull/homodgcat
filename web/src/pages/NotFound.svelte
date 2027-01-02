@@ -100,11 +100,13 @@
     },
   ]);
   const canGoBack = $derived(
-    (void currentUrl,
-    typeof window !== "undefined" &&
-      (typeof window.navigation?.canGoBack === "boolean"
-        ? window.navigation.canGoBack
-        : window.history.length > 1)),
+    (
+      void currentUrl,
+      typeof window !== "undefined" &&
+        (typeof window.navigation?.canGoBack === "boolean"
+          ? window.navigation.canGoBack
+          : window.history.length > 1)
+    ),
   );
   function handleChannelSwitch(next: su.Channel): void {
     const decision = nfLib.resolveNotFoundChannelSwitch(
@@ -116,7 +118,9 @@
   }
 </script>
 
-<svelte:head><title>404 — {nf.headings.page} — {i18n.t.siteName}</title></svelte:head>
+<svelte:head>
+  <title>404 — {nf.headings.page} — {i18n.t.siteName}</title>
+</svelte:head>
 
 <AppShell
   bundle={p.bundle}
@@ -157,9 +161,11 @@
         >
           <div class="ui-stack-xs min-w-0">
             <p class="text-sm font-semibold text-foreground">{callout.title}</p>
-            {#if callout.description}<p class="text-xs leading-relaxed text-muted-foreground">
+            {#if callout.description}
+              <p class="text-xs leading-relaxed text-muted-foreground">
                 {callout.description}
-              </p>{/if}
+              </p>
+            {/if}
           </div>
           <div class="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
             {#each callout.options as opt (opt.channel)}

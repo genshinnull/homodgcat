@@ -303,7 +303,13 @@
     </div>
     <div class="flex flex-wrap items-center justify-between gap-2 md:contents">
       <div class="flex flex-wrap items-center gap-1.5 md:contents">
-        {#each EP.diffCounts(entry.added_records, entry.modified_records, entry.removed_records) as [pfx, n, cTone], ci (pfx)}
+        {#each
+          EP.diffCounts(entry.added_records, entry.modified_records, entry.removed_records) as [
+            pfx,
+            n,
+            cTone,
+          ], ci (pfx)
+        }
           <div
             class={cn(
               "font-mono text-xs whitespace-nowrap tabular-nums md:block md:px-3 md:py-2.5 md:text-right",
@@ -395,7 +401,9 @@
   </div>
 {/snippet}
 
-<svelte:head><title>{pageTitle}</title></svelte:head>
+<svelte:head>
+  <title>{pageTitle}</title>
+</svelte:head>
 <AppShell {...shA} activeNav="changelog" requiresDialogue={tab === "dialogue"}>
   <div class="ui-stack">
     <div class="flex flex-col gap-3 border-b border-border">
@@ -418,8 +426,11 @@
         {#each tabs as [id, label, Icon, href, count] (id)}
           <UI.AppLink {...TAB_A} {href} {...curA(tab === id)}>
             <Icon class="hidden size-4 sm:inline-block" />{label}
-            {#if count !== null}<span class={TAB_CNT}>{num(count)}</span>
-            {:else}<span class={TAB_DIS}>{cl.dialogueTabUnavailable}</span>{/if}
+            {#if count !== null}
+              <span class={TAB_CNT}>{num(count)}</span>
+            {:else}
+              <span class={TAB_DIS}>{cl.dialogueTabUnavailable}</span>
+            {/if}
           </UI.AppLink>
         {/each}
       </nav>

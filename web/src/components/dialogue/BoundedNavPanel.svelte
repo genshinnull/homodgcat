@@ -269,9 +269,9 @@
     class={cn("ui-row-btn items-start", muted ? "text-muted-foreground/75" : "text-foreground")}
   >
     <span class="flex min-w-0 items-start gap-1.5">
-      {#if idx !== undefined}<span class={cn("ui-meta-xs shrink-0", muted && "opacity-65")}>
-          {idx}.
-        </span>{/if}
+      {#if idx !== undefined}
+        <span class={cn("ui-meta-xs shrink-0", muted && "opacity-65")}>{idx}.</span>
+      {/if}
       <span
         lang={idx !== undefined ? lang : undefined}
         class={cn("min-w-0 break-words", idx === undefined && "font-medium")}
@@ -293,13 +293,17 @@
             {/if}
           </span>
         {/if}
-        {#if r.lineCount > 0}<span class="ui-meta-xs">{i18n.num(r.lineCount)}</span>
-        {:else if r.subtitleCount > 0}<span class="ui-meta-xs">
+        {#if r.lineCount > 0}
+          <span class="ui-meta-xs">{i18n.num(r.lineCount)}</span>
+        {:else if r.subtitleCount > 0}
+          <span class="ui-meta-xs">
             {i18n.fmt(i18n.t.dialogue.browse.subtitlesCount, { count: r.subtitleCount })}
           </span>
-        {:else if r.redactedLineCount > 0}<span class={RED_C}>
+        {:else if r.redactedLineCount > 0}
+          <span class={RED_C}>
             <Ic.EyeOff class="size-3 shrink-0" />{i18n.num(r.redactedLineCount)}
-          </span>{/if}
+          </span>
+        {/if}
       </span>
     {/if}
   </button>
@@ -404,12 +408,9 @@
                   </span>
                   <span class="ui-meta-xs flex shrink-0 items-center gap-1.5">
                     {i18n.num(sp.line_count)}
-                    {#if vc > 0}{@render dui.voicedCount(
-                        vc,
-                        undefined,
-                        V_CLS,
-                        "size-2.5 shrink-0",
-                      )}{/if}
+                    {#if vc > 0}
+                      {@render dui.voicedCount(vc, undefined, V_CLS, "size-2.5 shrink-0")}
+                    {/if}
                   </span>
                 </div>
                 {@render dui.speakerVariants(p.locale, sp.override_variants, sp.title_variants, {
@@ -447,14 +448,9 @@
             )}
           {/each}
         {:else}
-          {#each fSp as sp (sp.name)}{@render castItem(
-              sp.name,
-              sp.name,
-              sp.line_count,
-              isDrawer,
-              undefined,
-              sp,
-            )}{/each}
+          {#each fSp as sp (sp.name)}
+            {@render castItem(sp.name, sp.name, sp.line_count, isDrawer, undefined, sp)}
+          {/each}
         {/if}
       </ul>
     {/if}
@@ -517,9 +513,9 @@
       id={`${idPfx}-panel-${tab}`}
       role="tabpanel"
       aria-labelledby={`${idPfx}-tab-${tab}`}
-      class={tab === "cast"
-        ? "flex min-h-0 flex-1 flex-col"
-        : "min-h-0 flex-1 overflow-y-auto px-2 py-2"}
+      class={
+        tab === "cast" ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1 overflow-y-auto px-2 py-2"
+      }
     >
       {#if tab === "cast"}
         {@render castBody(isDrawer)}
@@ -554,9 +550,11 @@
 {/snippet}
 
 <div {@attach syncWide} {@attach syncPool} class="contents">
-  {#if p.desktopOpen}<aside aria-label={rt.navPanelAriaLabel} class={ASIDE_C}>
+  {#if p.desktopOpen}
+    <aside aria-label={rt.navPanelAriaLabel} class={ASIDE_C}>
       {@render panelBody(false)}
-    </aside>{/if}
+    </aside>
+  {/if}
   <sh.DrawerDialog
     open={p.mobileOpen}
     onClose={close(true)}

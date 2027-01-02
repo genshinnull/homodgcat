@@ -236,9 +236,9 @@
       {const SI = $derived(act ? (sortDir === "asc" ? Ic.ArrowUp : Ic.ArrowDown) : Ic.ArrowUpDown)}
       <div class={COL_C[col]}>
         <button {...colBtn(col)}>
-          {colLabel(col)}{#if col === "debut"}<Ic.Info
-              class="size-3 text-muted-foreground/70"
-            />{/if}
+          {colLabel(col)}{#if col === "debut"}
+            <Ic.Info class="size-3 text-muted-foreground/70" />
+          {/if}
           <SI class={siC(act)} />
         </button>
       </div>
@@ -323,7 +323,9 @@
   </li>
 {/snippet}
 
-<svelte:head><title>{cm.excelTables} — {i18n.t.siteName}</title></svelte:head>
+<svelte:head>
+  <title>{cm.excelTables} — {i18n.t.siteName}</title>
+</svelte:head>
 <AppShell bundle={p.bundle} {...navOpts} activeNav="excel" onChannelSwitch={onCh}>
   <div {@attach syncInitQ} {@attach attachChunked} class="ui-stack">
     <div class="ui-between min-h-8.5 gap-3">

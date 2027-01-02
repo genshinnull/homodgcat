@@ -468,13 +468,15 @@
 </script>
 
 {#snippet chgPills()}
-  {#if showChg}<sh.FilterPillBar
+  {#if showChg}
+    <sh.FilterPillBar
       options={chgOpts}
       value={effChg}
       onSelect={selectChg}
       ariaLabel={cm.filters}
       class="shrink-0 gap-1"
-    />{/if}
+    />
+  {/if}
 {/snippet}
 
 {#snippet cardInner(card: BrowseCard, stretched: boolean)}
@@ -502,14 +504,18 @@
             {b.label}
           </span>
         {/each}
-        {#if card.code && card.codePos === "inline"}<code lang="en" class="ui-meta-xs">
+        {#if card.code && card.codePos === "inline"}
+          <code lang="en" class="ui-meta-xs">
             {card.code}
-          </code>{/if}
+          </code>
+        {/if}
         {@render sh.statusBadge(card.status)}
       </div>
-      {#if card.eyebrow}<span lang={dataLang} class="text-xs text-muted-foreground">
+      {#if card.eyebrow}
+        <span lang={dataLang} class="text-xs text-muted-foreground">
           {card.eyebrow}
-        </span>{/if}
+        </span>
+      {/if}
       <h2
         data-card-title={stretched ? "" : undefined}
         lang={stretched ? undefined : card.titleLang}
@@ -528,11 +534,15 @@
           >
             <span lang={card.titleLang}>{card.title}</span>
           </sh.AppLink>
-        {:else}{card.title}{/if}
+        {:else}
+          {card.title}
+        {/if}
       </h2>
-      {#if card.code && card.codePos === "below"}<code lang="en" class="ui-meta-xs truncate">
+      {#if card.code && card.codePos === "below"}
+        <code lang="en" class="ui-meta-xs truncate">
           {card.code}
-        </code>{/if}
+        </code>
+      {/if}
     {/if}
     {#if card.desc}
       <p
@@ -548,10 +558,12 @@
     {/if}
     {#if (card.seriesIds?.length ?? 0) > 0}
       <div class="ui-row-sm pt-0.5">
-        {#each card.seriesIds ?? [] as sid (sid)}{@render dui.seriesPill(sid, s.locale, s.channel, {
+        {#each card.seriesIds ?? [] as sid (sid)}
+          {@render dui.seriesPill(sid, s.locale, s.channel, {
             compact: true,
             class: NEST_PILL,
-          })}{/each}
+          })}
+        {/each}
       </div>
     {/if}
   </div>
@@ -590,7 +602,8 @@
                 q: "",
                 change: effChg,
                 page: 1,
-              })}
+              })
+            }
           />
         </div>
       {/if}
@@ -640,7 +653,8 @@
           onSelect={(f) =>
             isServer
               ? visitSrv({ quest_family: f, page: 1 })
-              : ((selFam = f), (selArc = selStyle = null), syncUrl())}
+              : ((selFam = f), (selArc = selStyle = null), syncUrl())
+          }
           class="border-t border-border-subtle pt-2.5"
         />
       {/if}
@@ -677,9 +691,11 @@
       <div class={SRV_ROW}>
         <div class="ui-stack-xs min-w-0">
           <div class="ui-row-sm">
-            {#if "quest_family" in row && row.quest_family}<span {...FAM_A}>
+            {#if "quest_family" in row && row.quest_family}
+              <span {...FAM_A}>
                 {row.quest_family}
-              </span>{/if}
+              </span>
+            {/if}
             <sh.AppLink {href} data-row-link="" class={SRV_TITLE}>
               <span lang={row.title ? dataLang : undefined}>{title}</span>
             </sh.AppLink>
@@ -698,19 +714,12 @@
                   </span>
                 </sh.AppLink>
               {/if}
-              {#if row.series != null && (row.series_quest_count ?? 0) >= 2}{@render dui.seriesPill(
-                  row.series,
-                  s.locale,
-                  s.channel,
-                  { class: NEST_PILL },
-                )}{/if}
-              {#if row.quest_tag}{@render dui.tagPill(
-                  row.quest_tag,
-                  s.locale,
-                  s.channel,
-                  true,
-                  NEST_PILL,
-                )}{/if}
+              {#if row.series != null && (row.series_quest_count ?? 0) >= 2}
+                {@render dui.seriesPill(row.series, s.locale, s.channel, { class: NEST_PILL })}
+              {/if}
+              {#if row.quest_tag}
+                {@render dui.tagPill(row.quest_tag, s.locale, s.channel, true, NEST_PILL)}
+              {/if}
             </div>
           {/if}
         </div>
@@ -751,11 +760,14 @@
     total={serverTotal}
     limit={s.limit}
     buildPageUrl={(page) =>
-      du.buildDialogueIndexUrl({ ...s, tab, ...(tab === "npc" ? { sub: null } : {}), page })}
+      du.buildDialogueIndexUrl({ ...s, tab, ...(tab === "npc" ? { sub: null } : {}), page })
+    }
   />
 {/snippet}
 
-<svelte:head><title>{cm.dialogueBrowser} — {i18n.t.siteName}</title></svelte:head>
+<svelte:head>
+  <title>{cm.dialogueBrowser} — {i18n.t.siteName}</title>
+</svelte:head>
 
 <AppShell
   bundle={p.bundle}

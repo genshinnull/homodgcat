@@ -118,7 +118,8 @@
         speakerSearchHref={(speaker_name) =>
           buildTextSearchUrl(
             createDefaultSearchState({ channel: p.channel, locale: p.locale, speaker_name }),
-          )}
+          )
+        }
         {quests}
         preferZeroLines
         showSecondaryVoiceCues

@@ -102,12 +102,16 @@
         p.buttonClass,
       )}
     >
-      {#if p.renderLabel}{@render p.renderLabel(opt, active)}{:else}
+      {#if p.renderLabel}
+        {@render p.renderLabel(opt, active)}
+      {:else}
         {#if Icon}<Icon class="size-3.5 shrink-0" />{/if}
         <span lang={opt.lang}>{opt.label}</span>
-        {#if opt.badge !== undefined}<span class="font-mono text-[10px] tabular-nums opacity-80">
+        {#if opt.badge !== undefined}
+          <span class="font-mono text-[10px] tabular-nums opacity-80">
             {opt.badge}
-          </span>{/if}
+          </span>
+        {/if}
       {/if}
     </button>
   {/each}

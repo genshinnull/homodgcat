@@ -167,7 +167,13 @@
       </search>
       <div class="ui-row-sm text-xs sm:gap-2">
         <span class="ui-kicker">{pt.quickJumpsLabel}</span>
-        {#each [[pt.quickJumps[0]!, Blocks, toSearch( { mode: "exact" } )], [pt.quickJumps[1]!, Ic.Hash, toSearch( { mode: "key" } )], [pt.quickJumps[2]!, FileClock, toSearch()]] as const as [label, Icon, href] (label)}
+        {#each
+          [
+            [pt.quickJumps[0]!, Blocks, toSearch({ mode: "exact" })],
+            [pt.quickJumps[1]!, Ic.Hash, toSearch({ mode: "key" })],
+            [pt.quickJumps[2]!, FileClock, toSearch()],
+          ] as const as [label, Icon, href] (label)
+        }
           <AppLink
             {href}
             prefetch
@@ -248,7 +254,34 @@
         {pt.slicesSectionTitle}
       </h2>
       <div class="grid gap-4 md:grid-cols-3">
-        {#each [["excel", Ic.Table2, navUrl("/excel"), p.archive_stats.excel_files, pt.sliceTitles[0]!, cm.tablesCount], ["text", Ic.Search, navUrl("/text"), p.archive_stats.distinct_texts, pt.sliceTitles[1]!, cm.textsCount], ["dialogue", Ic.MessagesSquare, navUrl("/dialogue", dialCh(su.channelHasDialogue(p.bundle, p.channel))), p.archive_stats.dialogue_collections, cm.dialogueBrowser, cm.collectionsCount]] as const as [key, Icon, href, count, title, metric], idx (key)}
+        {#each
+          [
+            [
+              "excel",
+              Ic.Table2,
+              navUrl("/excel"),
+              p.archive_stats.excel_files,
+              pt.sliceTitles[0]!,
+              cm.tablesCount,
+            ],
+            [
+              "text",
+              Ic.Search,
+              navUrl("/text"),
+              p.archive_stats.distinct_texts,
+              pt.sliceTitles[1]!,
+              cm.textsCount,
+            ],
+            [
+              "dialogue",
+              Ic.MessagesSquare,
+              navUrl("/dialogue", dialCh(su.channelHasDialogue(p.bundle, p.channel))),
+              p.archive_stats.dialogue_collections,
+              cm.dialogueBrowser,
+              cm.collectionsCount,
+            ],
+          ] as const as [key, Icon, href, count, title, metric], idx (key)
+        }
           <AppLink {href} prefetch class="ui-link-card group gap-4">
             <div class="flex flex-col gap-1.5">
               <div

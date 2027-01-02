@@ -11,14 +11,14 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.15"
 dependencies = [
-    "anyio>=4.16.0",
+    "anyio>=4.17.0",
     "click>=8.5.1",
     "jinja2>=3.1.6",
     "litestar>=2.25.0",
-    "litestar-granian>=0.17.1",
-    "litestar-vite>=0.36.2",
+    "litestar-granian>=0.19.1",
+    "litestar-vite>=0.38.0",
     "msgspec>=0.23.0",
-    "pypinyin>=0.55.0",
+    "pypinyin>=0.56.0",
     "pysubs2>=1.9.1",
     "tantivy>=0.27.0",
 ]

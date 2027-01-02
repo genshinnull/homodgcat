@@ -584,10 +584,14 @@
       >
         {@render inner(true)}
       </button>
-    {:else}<div class="flex min-w-0 flex-col leading-snug" title={tip}>
+    {:else}
+      <div class="flex min-w-0 flex-col leading-snug" title={tip}>
         {@render inner(false)}
-      </div>{/if}
-  {:else if !hideNarrator}<div class="ui-italic-note">{dt.reader.narratorLabel}</div>{/if}
+      </div>
+    {/if}
+  {:else if !hideNarrator}
+    <div class="ui-italic-note">{dt.reader.narratorLabel}</div>
+  {/if}
 {/snippet}
 {#snippet moreBtn(line: Line)}
   {#if p.onOpenLineMenu !== undefined}
@@ -613,7 +617,8 @@
     onpointerenter={(e) => e.pointerType === "mouse" && vb.menu.preview(e.currentTarget, vb.target)}
     onpointerleave={(e) => e.pointerType === "mouse" && vb.menu.scheduleClose(e.currentTarget)}
     onfocusin={(e) =>
-      e.currentTarget.matches(":focus-visible") && vb.menu.preview(e.currentTarget, vb.target)}
+      e.currentTarget.matches(":focus-visible") && vb.menu.preview(e.currentTarget, vb.target)
+    }
     onfocusout={(e) => vb.menu.scheduleClose(e.currentTarget, e.relatedTarget)}
     onclick={(e) => handleVoiceClick(e.currentTarget, vb, e.detail === 0)}
     aria-label={vb.label}
@@ -635,7 +640,8 @@
     onfocusin={(e) =>
       e.target instanceof HTMLElement &&
       e.target.matches(":focus-visible") &&
-      tw.menu.preview(e.currentTarget, tw.target)}
+      tw.menu.preview(e.currentTarget, tw.target)
+    }
     onfocusout={(e) => {
       const rel = e.relatedTarget;
       if (rel instanceof Node && e.currentTarget.contains(rel)) return;
@@ -654,7 +660,8 @@
         data-voice-active={item.playing || item.paused ? "true" : undefined}
         data-voice-playable={item.audioOn ? (item.playable ? "true" : "false") : undefined}
         onclick={(e) =>
-          handleVoiceClick(e.currentTarget.parentElement ?? e.currentTarget, item, e.detail === 0)}
+          handleVoiceClick(e.currentTarget.parentElement ?? e.currentTarget, item, e.detail === 0)
+        }
         aria-label={item.label}
         title={item.title}
         class={item.cls}
@@ -665,8 +672,11 @@
   </div>
 {/snippet}
 {#snippet voiceCtrl(vc: VoiceColControl)}
-  {#if vc.kind === "button"}{@render vBtn(vc.item)}
-  {:else}{@render twinPill(vc)}{/if}
+  {#if vc.kind === "button"}
+    {@render vBtn(vc.item)}
+  {:else}
+    {@render twinPill(vc)}
+  {/if}
 {/snippet}
 {#snippet inlineChgBadges(badges: readonly ds.InlineChangeBadge[], cls?: string)}
   {#each badges as b (`${b.localePrefix ?? "all"}:${b.kind}`)}
@@ -697,10 +707,9 @@
       {/if}
     {:else}
       <div {lang} class={cn("text-sm leading-relaxed", isPri && "text-foreground")}>
-        {#if badges.length > 0}{@render inlineChgBadges(
-            badges,
-            "mr-1.5 align-middle",
-          )}{/if}<AnnotatedText {text} {rubies} />
+        {#if badges.length > 0}
+          {@render inlineChgBadges(badges, "mr-1.5 align-middle")}
+        {/if}<AnnotatedText {text} {rubies} />
       </div>
     {/if}
   {:else if sec !== null}
@@ -849,7 +858,8 @@
         {/if}
       </div>
     {/if}
-    {#if p.showTechIds}{@render techIdsBar(line, st.key)}
+    {#if p.showTechIds}
+      {@render techIdsBar(line, st.key)}
     {:else if !g.isChoice && !hasSec && !priV}
       {@render dui.lineActions(actOpts(line, "floating", false))}
     {/if}

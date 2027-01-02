@@ -64,7 +64,9 @@
   onclick={(e) => (e.stopPropagation(), toggle())}
   class={cn(triggerCls, p.class)}
 >
-  {#if p.children}{@render p.children()}{:else if p.variant === "icon"}
+  {#if p.children}
+    {@render p.children()}
+  {:else if p.variant === "icon"}
     <Ic.Info class="size-3.5 shrink-0" />
   {:else}
     <span>{p.label}</span>

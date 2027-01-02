@@ -312,9 +312,16 @@
           )}
         >
           {#if p.bundle.has_beta}
-            {#each [["REL", p.bundle.latest_rel], ["BETA", p.bundle.latest_beta]] as const as [id, ver], idx (id)}
+            {#each
+              [
+                ["REL", p.bundle.latest_rel],
+                ["BETA", p.bundle.latest_beta],
+              ] as const as [id, ver], idx (id)
+            }
               {#if idx > 0 && !chSel}
-                <span class="my-1.5 w-px self-stretch bg-control-border/70" aria-hidden="true"
+                <span
+                  class="my-1.5 w-px self-stretch bg-control-border/70"
+                  aria-hidden="true"
                 ></span>
               {/if}
               <button {...chBtnA(id)}>{@render chLabel(i18n.t.channels[id], ver)}</button>
@@ -367,7 +374,8 @@
     align="end"
     showClose
     title={(t: DisabledChannelHint) =>
-      i18n.fmt(nt.channelUnavailableTitle, { channel: i18n.t.channels[t.channel] })}
+      i18n.fmt(nt.channelUnavailableTitle, { channel: i18n.t.channels[t.channel] })
+    }
     ariaLabel={(t: DisabledChannelHint) => t.message}
     class="w-64 p-3 text-xs"
   >
@@ -410,9 +418,11 @@
                 <Icon class="size-4 shrink-0" />
                 <span class="flex min-w-0 flex-1 flex-col">
                   <span>{label}</span>
-                  {#if note}<span class="text-xs font-normal text-muted-foreground">
+                  {#if note}
+                    <span class="text-xs font-normal text-muted-foreground">
                       {note}
-                    </span>{/if}
+                    </span>
+                  {/if}
                 </span>
                 <Ic.ChevronRight class="size-4 shrink-0 text-muted-foreground" />
               </AppLink>
@@ -527,13 +537,11 @@
         </dd>
         <dt class="ui-kicker pt-1 sm:pt-0">{ft.bundleLabel}</dt>
         <dd class="ui-meta flex flex-wrap items-center gap-x-2 gap-y-1">
-          {#if p.bundle.dev_mode}<span
-              data-tone="beta"
-              lang="en"
-              class="ui-badge rounded-md font-mono font-semibold"
-            >
+          {#if p.bundle.dev_mode}
+            <span data-tone="beta" lang="en" class="ui-badge rounded-md font-mono font-semibold">
               DEV
-            </span>{/if}
+            </span>
+          {/if}
           <button
             type="button"
             lang="en"

@@ -353,9 +353,13 @@
     title={o.copied ? (o.copiedLabel ?? o.label) : o.label}
     class={cn(o.displayText !== undefined ? "ui-btn" : "ui-icon-btn", o.class)}
   >
-    {#if o.copied}<Ic.Check class={cn(ic, "text-diff-add-foreground")} />
-    {:else if o.icon === "link"}<Link2 class={ic} />
-    {:else}<Ic.Copy class={ic} />{/if}
+    {#if o.copied}
+      <Ic.Check class={cn(ic, "text-diff-add-foreground")} />
+    {:else if o.icon === "link"}
+      <Link2 class={ic} />
+    {:else}
+      <Ic.Copy class={ic} />
+    {/if}
     {#if o.displayText !== undefined}
       <span>
         {o.copied ? (o.copiedDisplayText ?? o.copiedLabel ?? o.displayText) : o.displayText}
@@ -553,7 +557,9 @@
             {/each}
           </optgroup>
         {/each}
-      {:else}{@render o.children?.()}{/if}
+      {:else}
+        {@render o.children?.()}
+      {/if}
     </select>
     <Ic.ChevronDown class="ui-input-icon right-2" />
   </div>

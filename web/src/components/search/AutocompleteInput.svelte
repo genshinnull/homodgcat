@@ -165,9 +165,9 @@
       role="combobox"
       aria-expanded={isOpen}
       aria-controls={isOpen && !ui.loading && items.length ? `${p.id}-listbox` : undefined}
-      aria-activedescendant={isOpen && ui.idx >= 0 && ui.idx < items.length
-        ? `${p.id}-option-${ui.idx}`
-        : undefined}
+      aria-activedescendant={
+        isOpen && ui.idx >= 0 && ui.idx < items.length ? `${p.id}-option-${ui.idx}` : undefined
+      }
       aria-autocomplete="list"
       autocomplete="off"
       autocorrect="off"

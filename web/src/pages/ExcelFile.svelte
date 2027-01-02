@@ -241,8 +241,11 @@
   loc: string,
   inheritColor = false,
 )}
-  {#if text != null}<div {lang} class={cn("ui-prose", inheritColor && "text-inherit")}>{text}</div>
-  {:else}<p class="ui-italic-note">{fmt(f.unresolvedHash, { locale: loc })}</p>{/if}
+  {#if text != null}
+    <div {lang} class={cn("ui-prose", inheritColor && "text-inherit")}>{text}</div>
+  {:else}
+    <p class="ui-italic-note">{fmt(f.unresolvedHash, { locale: loc })}</p>
+  {/if}
 {/snippet}
 {#snippet fieldRow(rec: T.ExcelRecordView, fld: T.ExcelRecordTextField, openH: OpenH)}
   {const isTarget = $derived(data?.highlight_line === fld.line)}
@@ -265,9 +268,9 @@
         </UI.AppLink>
       </div>
       <div class="flex shrink-0 items-center gap-1.5">
-        {#if !secLocale && fld.text != null && data}{@render UI.copyBtn(
-            txtCp(scope, fld.text),
-          )}{/if}
+        {#if !secLocale && fld.text != null && data}
+          {@render UI.copyBtn(txtCp(scope, fld.text))}
+        {/if}
         {@render UI.historyBtn(() => openH(fld.text_key))}
       </div>
     </div>
@@ -275,7 +278,12 @@
       <BilingualText {...biP(fld, scope)} />
     {:else if secLocale && data}
       <div class="grid gap-2 md:grid-cols-2 md:gap-0">
-        {#each [[data.locale, priLang, null, false], [secLocale, BT.localeLang(secLocale), fld.secondary_text, true]] as const as [loc, lang, txt, isSec] (loc)}
+        {#each
+          [
+            [data.locale, priLang, null, false],
+            [secLocale, BT.localeLang(secLocale), fld.secondary_text, true],
+          ] as const as [loc, lang, txt, isSec] (loc)
+        }
           <div class={isSec ? SEC_COL : "flex min-w-0 flex-col gap-0.5 md:gap-1 md:pr-4"}>
             <span lang="en" class="ui-meta font-medium">{loc}</span>
             {@render textOrUnresolved(txt, lang, loc, isSec)}
@@ -308,7 +316,8 @@
           <pre
             lang="en"
             style:--ln-digits={lnDigits}
-            class="font-mono text-xs leading-relaxed">{#each rawLines as rawLine, off (`raw-${rec.record_index}-${off}`)}{const p =
+            class="font-mono text-xs leading-relaxed"
+          >{#each rawLines as rawLine, off (`raw-${rec.record_index}-${off}`)}{const p =
                 $derived(parseCanonicalJsonLine(rawLine))}<span class="block"
                 ><span class={LINE_NO}>{rec.start_line + off}</span><span>{p.indent}</span
                 >{#if p.keyToken !== null}<span class="text-code-key">{p.keyToken}</span><span

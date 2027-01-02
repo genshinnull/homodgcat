@@ -21,12 +21,16 @@
 
 {#snippet inner(opt: FilterPillOption<string | number | null>)}
   <span>{opt.label}</span>
-  {#if opt.code !== undefined}<span lang="en" class="font-mono text-[10px] opacity-75">
+  {#if opt.code !== undefined}
+    <span lang="en" class="font-mono text-[10px] opacity-75">
       {opt.code}
-    </span>{/if}
-  {#if opt.count !== undefined}<span class="font-mono text-[10px] tabular-nums opacity-80">
+    </span>
+  {/if}
+  {#if opt.count !== undefined}
+    <span class="font-mono text-[10px] tabular-nums opacity-80">
       {opt.count}
-    </span>{/if}
+    </span>
+  {/if}
 {/snippet}
 
 <div role="group" aria-label={p.ariaLabel} class={cn("ui-row-sm", p.class)}>

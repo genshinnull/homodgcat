@@ -56,7 +56,9 @@
     );
 </script>
 
-<svelte:head><title>{pageTitle}</title></svelte:head>
+<svelte:head>
+  <title>{pageTitle}</title>
+</svelte:head>
 
 <AppShell
   bundle={p.bundle}

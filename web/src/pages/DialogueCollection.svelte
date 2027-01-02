@@ -1202,10 +1202,17 @@
 
 {#snippet stepControls(idx: number, total: number, onStep: (d: -1 | 1) => void, compact = false)}
   <div class="inline-flex items-center gap-1">
-    {#each [[-1, rt.prevMatch], [1, rt.nextMatch]] as const as [dl, lbl] (dl)}
-      {#if dl === 1}<span class="ui-meta-xs min-w-12 text-center">
+    {#each
+      [
+        [-1, rt.prevMatch],
+        [1, rt.nextMatch],
+      ] as const as [dl, lbl] (dl)
+    }
+      {#if dl === 1}
+        <span class="ui-meta-xs min-w-12 text-center">
           {total > 0 ? `${idx + 1} / ${total}` : "0 / 0"}
-        </span>{/if}
+        </span>
+      {/if}
       <button
         {...BTN_XS}
         disabled={!total}
@@ -1263,11 +1270,9 @@
     </div>
     <div class="ui-row">
       {@render stepControls(st.safeIndex(total), total, (dl) => stepSpot(kind, dl))}
-      {#if isSp || isRedVoice}{@render filterCheck(
-          filterMatch,
-          rt.filterMatchingConvs,
-          (v) => (filterMatch = v),
-        )}{/if}
+      {#if isSp || isRedVoice}
+        {@render filterCheck(filterMatch, rt.filterMatchingConvs, (v) => (filterMatch = v))}
+      {/if}
     </div>
   </div>
 {/snippet}
@@ -1346,7 +1351,18 @@
         {/if}
       {/if}
       {#if !isPool}
-        {#each [...(hasCueSpot ? cueStep.selected.map((key) => ["cue", key, cueLabels.get(key) ?? key, cueColors.get(key)] as const) : []), ...(hasSpSpot ? spStep.selected.map((key) => ["speaker", key, key, spColors.get(key)] as const) : [])] as const as [kind, key, label, color] (`${kind}:${key}`)}
+        {#each
+          [
+            ...(hasCueSpot
+              ? cueStep.selected.map(
+                  (key) => ["cue", key, cueLabels.get(key) ?? key, cueColors.get(key)] as const,
+                )
+              : []),
+            ...(hasSpSpot
+              ? spStep.selected.map((key) => ["speaker", key, key, spColors.get(key)] as const)
+              : []),
+          ] as const as [kind, key, label, color] (`${kind}:${key}`)
+        }
           {const isAct = $derived(activeMobStep === kind)}
           {#if bothActive}
             <span
@@ -1475,7 +1491,8 @@
         aria-label={cm.moreActions}
         title={cm.moreActions}
         onclick={(e) =>
-          stickyToolsPop?.open(e.currentTarget, isPool ? "pool" : "bounded", e.detail === 0)}
+          stickyToolsPop?.open(e.currentTarget, isPool ? "pool" : "bounded", e.detail === 0)
+        }
         class={cn(
           "ui-icon-btn ui-hit-expand",
           toolsActive && "border-primary/50 bg-accent text-accent-foreground",
@@ -1493,9 +1510,11 @@
       <span class="inline-flex items-center gap-1.5 font-semibold text-foreground">
         <Ic.FileDiff class="size-4 text-diff-mod-foreground" />{rt.changesBarTitle}
       </span>
-      {#each chgBadges(isPool) as b, i (i)}<span class="ui-badge py-0.5" data-tone={b.tone}>
+      {#each chgBadges(isPool) as b, i (i)}
+        <span class="ui-badge py-0.5" data-tone={b.tone}>
           {b.text}
-        </span>{/each}
+        </span>
+      {/each}
       {#if isPool && p.pool_page?.changes_only && poolSpeaker === null}
         <span class="ui-meta-xs">
           {cnt(rt.poolChangedConvsCount, p.pool_page.total_conversations)}
@@ -1561,13 +1580,17 @@
           : step.subquestIds.length > 1 && "text-muted-foreground/80",
       )}
     >
-      {#each step.subquestIds as id, i (id)}{i === 0 ? "subquest:" : ", "}<span
-          class={step.subquestIds.length > 1 && step.hasContent && id === step.subquestId
-            ? "font-semibold text-foreground"
-            : undefined}
+      {#each step.subquestIds as id, i (id)}
+        {i === 0 ? "subquest:" : ", "}<span
+          class={
+            step.subquestIds.length > 1 && step.hasContent && id === step.subquestId
+              ? "font-semibold text-foreground"
+              : undefined
+          }
         >
           {id}
-        </span>{/each}
+        </span>
+      {/each}
     </code>
   {/if}
 {/snippet}
@@ -1577,9 +1600,16 @@
   change: { readonly kind?: string; readonly diff?: readonly DiffBlock[] } | null | undefined,
   lang: string,
 )}
-  {#if q.changes && diffMode === "diff" && change?.kind === "modified" && (change.diff?.length ?? 0) > 0}
+  {#if
+    q.changes &&
+    diffMode === "diff" &&
+    change?.kind === "modified" &&
+    (change.diff?.length ?? 0) > 0
+  }
     <DiffView blocks={change.diff ?? []} {text} {lang} />
-  {:else}{text}{/if}
+  {:else}
+    {text}
+  {/if}
 {/snippet}
 
 {#snippet subtitleCard(sub: T.SubtitleView)}
@@ -1595,9 +1625,9 @@
       <div class="ui-row-sm">
         <Film class="size-3.5 text-primary" />
         <span class="text-xs font-semibold text-foreground">{rt.cutsceneSubtitleBadge}</span>
-        {#if showTechIds}<code lang="en" class="ui-meta-xs">
-            cutscene:{sub.cutscene_id} · {sub.text_key}
-          </code>{/if}
+        {#if showTechIds}
+          <code lang="en" class="ui-meta-xs">cutscene:{sub.cutscene_id} · {sub.text_key}</code>
+        {/if}
         {#each subBadges as b (`${b.localePrefix ?? "all"}:${b.kind}`)}
           <span class="ui-badge" data-tone={b.tone} data-size="xs">
             {b.localePrefix ? `${b.localePrefix} ${cm[b.kind]}` : cm[b.kind]}
@@ -1627,14 +1657,13 @@
       </div>
       {#if secLoc !== null}
         <div lang={secLang} class="ui-prose ui-bilingual-split">
-          {#if sub.secondary?.text}{@render subText(
-              sub.secondary.text,
-              sub.secondary.change,
-              secLang,
-            )}
-          {:else}<span class="ui-italic-note">
+          {#if sub.secondary?.text}
+            {@render subText(sub.secondary.text, sub.secondary.change, secLang)}
+          {:else}
+            <span class="ui-italic-note">
               {fmt(i18n.t.search.results.noSecondary, { locale: secLoc })}
-            </span>{/if}
+            </span>
+          {/if}
         </div>
       {/if}
     </div>
@@ -1667,9 +1696,9 @@
     selectedVoiceCues={bounded && hasCues ? cueStep.selectedSet : undefined}
     voiceCueColors={bounded && hasCues ? cueColors : undefined}
     highlightedRedactedKey={bounded ? effHl.redactedKey : undefined}
-    onToggleVoiceCue={bounded && hasCues
-      ? (ck, dk) => void toggleSpot("cue", ck, "inline-popover", dk)
-      : undefined}
+    onToggleVoiceCue={
+      bounded && hasCues ? (ck, dk) => void toggleSpot("cue", ck, "inline-popover", dk) : undefined
+    }
     {...voiceProps}
     onCopyText={(id, val) => void clip.copy(id, val)}
   />
@@ -1693,12 +1722,17 @@
           </span>
           <code lang="en" class="ui-meta">{cid}</code>
           {#if col.quest_tag}{@render dui.tagPill(col.quest_tag, loc, ch)}{/if}
-          {#if d.series_ref}{@render dui.seriesPill(d.series_ref.series_id, loc, ch, {
+          {#if d.series_ref}
+            {@render dui.seriesPill(d.series_ref.series_id, loc, ch, {
               title: d.series_ref.title,
-            })}{/if}
+            })}
+          {/if}
           {#if d.is_new_in_changelog}
             {@render sh.statusBadge("new", { size: "md", version: chVer })}
-          {:else if !du.hasCollectionChangelogUpdates(d, secLoc !== null) && (d.changelog_redacted_line_count ?? 0) > 0}
+          {:else if
+            !du.hasCollectionChangelogUpdates(d, secLoc !== null) &&
+            (d.changelog_redacted_line_count ?? 0) > 0
+          }
             {@render sh.statusBadge("changed", { size: "md", version: chVer })}
           {/if}
         </div>
@@ -1744,15 +1778,15 @@
               </button>
             {/if}
           </div>
-        {:else if !d.is_bounded && poolDesc}<p lang="en" class="ui-meta max-w-3xl">
+        {:else if !d.is_bounded && poolDesc}
+          <p lang="en" class="ui-meta max-w-3xl">
             {poolDesc}
-          </p>{/if}
+          </p>
+        {/if}
         <div class="ui-row text-xs text-muted-foreground">
           <span>
-            {cnt(bt.conversationsCount, col.conversation_count ?? 0)} · {cnt(
-              i18n.t.search.filters.speakerLines,
-              col.line_count ?? 0,
-            )}
+            {cnt(bt.conversationsCount, col.conversation_count ?? 0)} ·
+            {cnt(i18n.t.search.filters.speakerLines, col.line_count ?? 0)}
           </span>
           {#if d.is_bounded && (d.voiced_line_count ?? 0) > 0}
             <span aria-hidden="true">·</span>{@render dui.voicedCount(
@@ -1765,10 +1799,12 @@
               {cnt(bt.subtitlesCount, d.subtitle_count ?? 0)}
             </span>
           {/if}
-          {#if redLines > 0}{@render dui.redactedBadges(redLines, d.redacted_voiced_line_count, {
+          {#if redLines > 0}
+            {@render dui.redactedBadges(redLines, d.redacted_voiced_line_count, {
               voicedTone: "neutral",
               voicedTitle: dt.voice.scriptedTooltip,
-            })}{/if}
+            })}
+          {/if}
           {#if qCont && flat?.unattachedSummary}
             <span aria-hidden="true">·</span>
             <button
@@ -1809,7 +1845,10 @@
         >
           <Ic.Hash class="size-3.5" />{rt.showTechIds}
         </button>
-        {#if du.hasCollectionChangelogUpdates(d, secLoc !== null) && (!q.changes || view === "redacted")}
+        {#if
+          du.hasCollectionChangelogUpdates(d, secLoc !== null) &&
+          (!q.changes || view === "redacted")
+        }
           <button
             type="button"
             data-variant="mod"
@@ -1818,7 +1857,8 @@
                 d.is_bounded
                   ? { changes: true }
                   : { view: "conversations", changes: true, node: null, page: 1 },
-              )}
+              )
+            }
             class="ui-btn max-w-full"
           >
             <Ic.FileDiff class="size-3.5 shrink-0" />
@@ -1927,10 +1967,13 @@
             onScrubToLine={(it, o) =>
               "line" in it
                 ? void scrollLine(it.convKey, it.nodeId, { highlight: false })
-                : void scrollRedLine(it, { highlight: false, autoOpen: !(o?.dragging ?? false) })}
+                : void scrollRedLine(it, { highlight: false, autoOpen: !(o?.dragging ?? false) })
+            }
           />
         </div>
-        {#if q.changes && flat && !flat.changedLineIndices.length && !flat.changedSubtitles.length}{@render noChangesBanner()}{/if}
+        {#if q.changes && flat && !flat.changedLineIndices.length && !flat.changedSubtitles.length}
+          {@render noChangesBanner()}
+        {/if}
       {:else if minimapLines.length > 0}
         <VerticalMinimap
           model={minimapModel}
@@ -1944,7 +1987,8 @@
           onScrubToLine={(it, o) =>
             "line" in it
               ? void scrollLine(it.convKey, it.nodeId, { highlight: false })
-              : void scrollRedLine(it, { highlight: false, autoOpen: !(o?.dragging ?? false) })}
+              : void scrollRedLine(it, { highlight: false, autoOpen: !(o?.dragging ?? false) })
+          }
         />
       {/if}
       {#if redLines > 0}
@@ -2003,9 +2047,11 @@
               >
                 <div class="ui-section-div">{@render subquestHdr(step, stepIdx, false)}</div>
                 {#each ds.interleaveSubquestContent(sqConvs, sqSubs) as item (item.key)}
-                  {#if item.kind === "conversation"}{@render playscript(
-                      item.conversation,
-                    )}{:else}{@render subtitleCard(item.subtitle)}{/if}
+                  {#if item.kind === "conversation"}
+                    {@render playscript(item.conversation)}
+                  {:else}
+                    {@render subtitleCard(item.subtitle)}
+                  {/if}
                 {/each}
                 {#if sqRed.length > 0}{@render redactedSec(sqRed)}{/if}
               </section>
@@ -2036,9 +2082,9 @@
                   >
                     {rt.unattachedSubtitles}
                   </h2>
-                  {#each uSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}{@render subtitleCard(
-                      sub,
-                    )}{/each}
+                  {#each uSubs as sub (`${sub.cutscene_id}:${sub.text_key}`)}
+                    {@render subtitleCard(sub)}
+                  {/each}
                 </section>
               {/if}
               {#if uRed.length > 0}{@render redactedSec(uRed, rdt.unattachedRedactedHeading)}{/if}
@@ -2064,7 +2110,24 @@
   <div class="ui-stack">
     {#if redLines > 0}
       <nav aria-label={cm.viewsAria} class="ui-seg grid w-full grid-cols-2 sm:inline-flex sm:w-fit">
-        {#each [["conversations", poolUrl(), rdt.tabConversations, num(col.conversation_count ?? 0), "bg-primary font-semibold text-primary-foreground"], ["redacted", poolUrl( { view: "redacted" } ), rdt.tabRedacted, redCount, "border border-warning-border bg-warning font-semibold text-warning-foreground"]] as const as [id, href, label, count, actCls] (id)}
+        {#each
+          [
+            [
+              "conversations",
+              poolUrl(),
+              rdt.tabConversations,
+              num(col.conversation_count ?? 0),
+              "bg-primary font-semibold text-primary-foreground",
+            ],
+            [
+              "redacted",
+              poolUrl({ view: "redacted" }),
+              rdt.tabRedacted,
+              redCount,
+              "border border-warning-border bg-warning font-semibold text-warning-foreground",
+            ],
+          ] as const as [id, href, label, count, actCls] (id)
+        }
           <sh.AppLink
             {href}
             aria-current={view === id ? "page" : undefined}
@@ -2123,9 +2186,11 @@
                 </span>
               </button>
             {/each}
-            {#if unvoiced > 0}<span class="ui-badge bg-card px-2.5 py-0.5 font-normal">
+            {#if unvoiced > 0}
+              <span class="ui-badge bg-card px-2.5 py-0.5 font-normal">
                 {sh.parenCount(rt.unvoicedLineLabel, unvoiced)}
-              </span>{/if}
+              </span>
+            {/if}
           </div>
           {#if activeCue}
             <div class="ui-between border-t border-border-subtle pt-2 text-xs">
@@ -2191,12 +2256,19 @@
         </form>
         {#if p.pool_window}
           <div class="ui-row-sm">
-            {#each [["earlier", rt.poolWindowEarlier], ["later", rt.poolWindowLater]] as const as [dir, lbl] (dir)}
+            {#each
+              [
+                ["earlier", rt.poolWindowEarlier],
+                ["later", rt.poolWindowLater],
+              ] as const as [dir, lbl] (dir)
+            }
               {const href = $derived(poolStepHref(dir))}
               <button {...BTN_XS} disabled={!href} onclick={() => href && router.get(href)}>
-                {#if dir === "earlier"}<Ic.ChevronLeft
-                    class="size-3.5"
-                  />{/if}{lbl}{#if dir === "later"}<Ic.ChevronRight class="size-3.5" />{/if}
+                {#if dir === "earlier"}<Ic.ChevronLeft class="size-3.5" />{/if}{lbl}{#if
+                  dir === "later"
+                }
+                  <Ic.ChevronRight class="size-3.5" />
+                {/if}
               </button>
             {/each}
             <sh.AppLink
@@ -2225,8 +2297,10 @@
     {/if}
     <div class="flex items-start gap-5">
       <div {@attach runLanding} class="flex min-w-0 flex-1 flex-col gap-3">
-        {#if poolEmpty === "no_changes"}{@render noChangesBanner()}
-        {:else if poolEmpty && poolEmpty !== "hidden"}{@render sh.emptyState(poolEmpty)}
+        {#if poolEmpty === "no_changes"}
+          {@render noChangesBanner()}
+        {:else if poolEmpty && poolEmpty !== "hidden"}
+          {@render sh.emptyState(poolEmpty)}
         {:else if view === "redacted"}
           <section
             id="redacted-talks"
@@ -2247,16 +2321,17 @@
         {#if view === "redacted" ? p.redacted_page !== null : p.pool_page !== null}
           <PaginationBar
             page={q.page}
-            total={view === "redacted"
-              ? p.redacted_page!.total_talks
-              : p.pool_page!.total_conversations}
+            total={
+              view === "redacted" ? p.redacted_page!.total_talks : p.pool_page!.total_conversations
+            }
             limit={q.limit}
             buildPageUrl={(page) =>
               poolUrl(
                 view === "redacted"
                   ? { view: "redacted", page }
                   : { changes: q.changes, speaker: poolSpeaker, page },
-              )}
+              )
+            }
           />
         {/if}
       </div>
@@ -2281,7 +2356,9 @@
 {/snippet}
 
 <svelte:window onhashchange={() => void applyHash()} />
-<svelte:head><title>{displayTitle} — {cm.dialogueBrowser} — {i18n.t.siteName}</title></svelte:head>
+<svelte:head>
+  <title>{displayTitle} — {cm.dialogueBrowser} — {i18n.t.siteName}</title>
+</svelte:head>
 
 <AppShell
   bundle={p.bundle}
@@ -2432,7 +2509,8 @@
               ? { convKey: t.convKey, nodeId: t.nodeId }
               : null,
           )
-        : togglePoolSpeaker(name)}
+        : togglePoolSpeaker(name)
+    }
   />
   <LineActionPopover bind:this={linePop} copiedId={clip.copiedId} />
   <VoiceRefsList

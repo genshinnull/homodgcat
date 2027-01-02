@@ -104,37 +104,35 @@
             <span class="ui-badge font-mono" data-tone="sec" data-size="md" lang="en">
               {ch.quest_family}
             </span>
-            {#if ch.image_title}<span
-                class="ui-badge"
-                data-tone="outline"
-                data-size="md"
-                lang={dataLang}
-              >
+            {#if ch.image_title}
+              <span class="ui-badge" data-tone="outline" data-size="md" lang={dataLang}>
                 {ch.image_title}
-              </span>{/if}
-            {#if styleBadge}<span class="ui-badge" data-tone="outline" data-size="md">
+              </span>
+            {/if}
+            {#if styleBadge}
+              <span class="ui-badge" data-tone="outline" data-size="md">
                 {styleBadge}
-              </span>{/if}
+              </span>
+            {/if}
             <code lang="en" class="ui-meta">chapter:{ch.chapter_id}</code>
-            {#each d.series_ids ?? [] as sid (sid)}{@render seriesPill(
-                sid,
-                p.locale,
-                p.channel,
-              )}{/each}
+            {#each d.series_ids ?? [] as sid (sid)}
+              {@render seriesPill(sid, p.locale, p.channel)}
+            {/each}
             {@render statusBadge(ch.changelog_status, { size: "md", version: toVer })}
           </div>
-          {#if ch.num}<span lang={dataLang} class="text-sm text-muted-foreground">
+          {#if ch.num}
+            <span lang={dataLang} class="text-sm text-muted-foreground">
               {ch.num}
-            </span>{/if}
+            </span>
+          {/if}
           <h1 lang={ch.title ? dataLang : undefined} class="ui-h1">
             {ch.title || i18n.fmt(bt.untitledChapter, { id: ch.chapter_id })}
           </h1>
           <div class="ui-row text-xs text-muted-foreground">
             <span>
-              {i18n.count(bt.questsCount, ch.quest_count ?? 0)} · {i18n.count(
-                bt.conversationsCount,
-                ch.conversation_count ?? 0,
-              )} · {i18n.count(i18n.t.search.filters.speakerLines, ch.line_count ?? 0)}
+              {i18n.count(bt.questsCount, ch.quest_count ?? 0)} ·
+              {i18n.count(bt.conversationsCount, ch.conversation_count ?? 0)} ·
+              {i18n.count(i18n.t.search.filters.speakerLines, ch.line_count ?? 0)}
             </span>
             {@render redactedBadges(ch.redacted_line_count, voicedCount)}
           </div>

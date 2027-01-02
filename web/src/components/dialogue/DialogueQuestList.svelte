@@ -94,16 +94,14 @@
         <span lang={chLbl ? lang : undefined}>{ct}</span>
       </AppLink>
     {/if}
-    {#if hasSer(q)}{@render dui.seriesPill(q.series!, p.locale, p.channel, {
+    {#if hasSer(q)}
+      {@render dui.seriesPill(q.series!, p.locale, p.channel, {
         class: NEST_PILL,
-      })}{/if}
-    {#if hasTag(q)}{@render dui.tagPill(
-        q.quest_tag!,
-        p.locale,
-        p.channel,
-        !!p.showTagCode,
-        NEST_PILL,
-      )}{/if}
+      })}
+    {/if}
+    {#if hasTag(q)}
+      {@render dui.tagPill(q.quest_tag!, p.locale, p.channel, !!p.showTagCode, NEST_PILL)}
+    {/if}
     {#if hasAct(q)}
       {const at = $derived(q.activity_title || unt(bt.untitledActivity, q.activity_id!))}
       <AppLink href={actUrl(q.activity_id!)} class={cn("archival-pill", NEST_PILL)}>

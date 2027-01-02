@@ -219,7 +219,9 @@
       {#each info.cues as c (`l-${info.dk}-${c.key}`)}
         {#if p.onToggleVoiceCue !== undefined}
           <button {...cueA(c.sel, c.key, info.dk)}>{@render cueLabel(c.label, c.col)}</button>
-        {:else}<span class={CUE_SPAN}>{@render cueLabel(c.label, c.col)}</span>{/if}
+        {:else}
+          <span class={CUE_SPAN}>{@render cueLabel(c.label, c.col)}</span>
+        {/if}
       {/each}
       {#if info.hasSpk}
         <span class="ui-chip flex-wrap rounded-md border-border font-semibold text-foreground">
@@ -235,7 +237,9 @@
         <code lang="en" class="archival-code bg-card text-[10px]">{l.text_key}</code>
       {/if}
     </div>
-    {#if info.vp.voices.length}<div class="pl-1"><VoiceRefsList {...vr} {...info.vp} /></div>{/if}
+    {#if info.vp.voices.length}
+      <div class="pl-1"><VoiceRefsList {...vr} {...info.vp} /></div>
+    {/if}
     {#if info.br || info.back.length > 0}
       <div class="ui-row-sm pl-1">
         {#if info.br}
@@ -263,7 +267,9 @@
         </div>
       {:else if p.heading !== undefined}
         <h2 class="text-sm font-semibold text-foreground">{p.heading}</h2>
-      {:else}<span class="ui-kicker tabular-nums">{sumTxt}</span>{/if}
+      {:else}
+        <span class="ui-kicker tabular-nums">{sumTxt}</span>
+      {/if}
       {#if !p.hideHeaderExpandButton}
         <button type="button" data-size="xs" aria-expanded={allExp} onclick={togAll} class="ui-btn">
           {allExp ? rt.collapseAll : rt.expandAll}

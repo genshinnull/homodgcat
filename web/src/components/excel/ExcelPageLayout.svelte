@@ -227,19 +227,18 @@
 {#snippet splitName(fn: string, hov = false)}
   <span lang="en" class={cn("text-foreground", hov && "group-hover:text-primary")}>
     {@render UI.camelWbr(splitExcelFilename(fn)[0])}
-  </span>{#if splitExcelFilename(fn)[1]}<wbr /><span
-      lang="en"
-      class="font-normal text-muted-foreground"
-    >
+  </span>{#if splitExcelFilename(fn)[1]}
+    <wbr /><span lang="en" class="font-normal text-muted-foreground">
       {@render UI.camelWbr(splitExcelFilename(fn)[1])}
-    </span>{/if}
+    </span>
+  {/if}
 {/snippet}
 {#snippet diffCountRow(c: DiffObj, cls = "text-xs", fmtN = true, modFirst = false)}
   {#if fromDiff(c, modFirst).some(([, n]) => n > 0)}
     <span class={cn("inline-flex items-center gap-1 font-mono tabular-nums", cls)}>
-      {#each fromDiff(c, modFirst) as [pfx, n, t] (pfx)}{#if n > 0}<span class={t}>
-            {pfx}{fmtN ? i18n.num(n) : n}
-          </span>{/if}{/each}
+      {#each fromDiff(c, modFirst) as [pfx, n, t] (pfx)}
+        {#if n > 0}<span class={t}>{pfx}{fmtN ? i18n.num(n) : n}</span>{/if}
+      {/each}
     </span>
   {/if}
 {/snippet}
@@ -290,9 +289,11 @@
         </button>
         {#if clr}
           <button {...clrA(clr, sm)}>
-            <Ic.X class="size-3.5" />{#if !sm}<span class="hidden sm:inline">
+            <Ic.X class="size-3.5" />{#if !sm}
+              <span class="hidden sm:inline">
                 {i18n.t.excel.file.filterClear}
-              </span>{/if}
+              </span>
+            {/if}
           </button>
         {/if}
       </div>
@@ -300,7 +301,9 @@
   </search>
 {/snippet}
 
-<svelte:head><title>{pageTitle}</title></svelte:head>
+<svelte:head>
+  <title>{pageTitle}</title>
+</svelte:head>
 <AppShell {bundle} {channel} {locale} activeNav="excel" onChannelSwitch={p.onChannelSwitch}>
   <div class="flex flex-col gap-3 sm:gap-4">
     <header class="flex flex-col gap-2.5 border-b border-border sm:gap-4">
@@ -384,17 +387,17 @@
             {...actA(p.activeTab === id)}
             class={tabC(id)}
           >
-            <Icon class="hidden size-4 sm:inline-block" />{#if shortLabel !== label}<span
-                lang={shortLang}
-                class="sm:hidden"
-              >
+            <Icon class="hidden size-4 sm:inline-block" />{#if shortLabel !== label}
+              <span lang={shortLang} class="sm:hidden">
                 {shortLabel}
               </span><span class="hidden sm:inline">
                 {label}
-              </span>{:else}{label}{/if}{#if id === "diff" && diff}{@render diffCountRow(
-                diff,
-                "text-[11px] sm:text-xs",
-              )}{/if}
+              </span>
+            {:else}
+              {label}
+            {/if}{#if id === "diff" && diff}
+              {@render diffCountRow(diff, "text-[11px] sm:text-xs")}
+            {/if}
           </UI.AppLink>
         {/each}
       </nav>

@@ -32,30 +32,44 @@
   const scope = $derived(`${p.text}\0${p.rubies.length}\0`);
 </script>
 
-{#snippet rs(slices: readonly HighlightSlice[])}{#each slices as s, i (i)}{#if s.highlighted}<mark
-        class={markCls(s)}
-      >
+{#snippet rs(slices: readonly HighlightSlice[])}
+  {#each slices as s, i (i)}
+    {#if s.highlighted}
+      <mark class={markCls(s)}>
         {s.text}
-      </mark>{:else}{s.text}{/if}{/each}{/snippet}
+      </mark>
+    {:else}
+      {s.text}
+    {/if}
+  {/each}
+{/snippet}
 
-{#if hasRubies}<span class="sr-only select-none" role="status" aria-live="polite">
+{#if hasRubies}
+  <span class="sr-only select-none" role="status" aria-live="polite">
     {cb.copiedId?.startsWith(scope) ? i18n.t.common.copied : ""}
-  </span>{/if}<span {@attach attachRuby} class={cn("break-words whitespace-pre-wrap", p.class)}>
-  {#each runs as run, idx (idx)}{#if run.kind === "text"}{@render rs(run.slices)}{:else}{const id =
-        $derived(`${scope}${idx}`)}{const ok = $derived(cb.isCopied(id))}<span
-        class="ruby-unit"
-        data-ruby-wrap
-      >
-        <span class="ruby-strut" data-ruby-strut aria-hidden="true"></span><span
-          class="ruby-anchor-wrap"
-        >
-          {#if run.prefixSlices.length}<span data-ruby-prefix>
+  </span>
+{/if}<span {@attach attachRuby} class={cn("break-words whitespace-pre-wrap", p.class)}>
+  {#each runs as run, idx (idx)}
+    {#if run.kind === "text"}
+      {@render rs(run.slices)}
+    {:else}
+      {const id = $derived(`${scope}${idx}`)}{const ok = $derived(cb.isCopied(id))}
+      <span class="ruby-unit" data-ruby-wrap>
+        <span class="ruby-strut" data-ruby-strut aria-hidden="true"></span
+        ><span class="ruby-anchor-wrap">
+          {#if run.prefixSlices.length}
+            <span data-ruby-prefix>
               {@render rs(run.prefixSlices)}
-            </span>{/if}{#if run.anchorMode === "single"}<span data-ruby-anchor="single">
+            </span>
+          {/if}{#if run.anchorMode === "single"}
+            <span data-ruby-anchor="single">
               {@render rs(run.baseSlices)}
-            </span>{/if}{#if run.suffixSlices.length}<span data-ruby-suffix>
+            </span>
+          {/if}{#if run.suffixSlices.length}
+            <span data-ruby-suffix>
               {@render rs(run.suffixSlices)}
-            </span>{/if}<button
+            </span>
+          {/if}<button
             type="button"
             class="ruby-float"
             data-ruby-float
@@ -69,5 +83,7 @@
             </span>
           </button>
         </span>
-      </span>{/if}{/each}
+      </span>
+    {/if}
+  {/each}
 </span>

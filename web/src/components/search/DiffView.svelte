@@ -65,29 +65,39 @@
 </script>
 
 {#snippet rich(it: Rich, force = false)}
-  {#if !it.text}<span class="block min-h-4" aria-hidden="true">&nbsp;</span>
-  {:else if force || it.rubies?.length || it.highlights.length || it.rubyHighlights?.length}<AnnotatedText
+  {#if !it.text}
+    <span class="block min-h-4" aria-hidden="true">&nbsp;</span>
+  {:else if force || it.rubies?.length || it.highlights.length || it.rubyHighlights?.length}
+    <AnnotatedText
       text={it.text}
       rubies={it.rubies ?? []}
       highlights={it.highlights}
       rubyHighlights={it.rubyHighlights ?? []}
     />
-  {:else}{it.text}{/if}
+  {:else}
+    {it.text}
+  {/if}
 {/snippet}
 {#snippet diffBlockLine(b: TR.AnnotatedDiffBlock)}
-  {#if b.kind === "equal"}{@render rich(b, true)}
-  {:else if b.kind === "replace"}<span class="break-words whitespace-pre-wrap">
-      {#each b.segments as s, i (i)}{#if s.op === "equal"}{@render rich(
-            s,
-            true,
-          )}{:else}<svelte:element
+  {#if b.kind === "equal"}
+    {@render rich(b, true)}
+  {:else if b.kind === "replace"}
+    <span class="break-words whitespace-pre-wrap">
+      {#each b.segments as s, i (i)}
+        {#if s.op === "equal"}
+          {@render rich(s, true)}
+        {:else}
+          <svelte:element
             this={s.op === "insert" ? "ins" : "del"}
             class={cn("rounded-xs border px-0.5", TONE[+(s.op === "insert")])}
           >
             {@render rich(s)}
-          </svelte:element>{/if}{/each}
+          </svelte:element>
+        {/if}
+      {/each}
     </span>
-  {:else}<svelte:element
+  {:else}
+    <svelte:element
       this={b.kind === "insert" ? "ins" : "del"}
       class={cn(
         "block rounded-md border px-2 py-0.5",
@@ -96,7 +106,8 @@
       )}
     >
       {@render rich(b, b.kind === "insert")}
-    </svelte:element>{/if}
+    </svelte:element>
+  {/if}
 {/snippet}
 {#snippet chip(v: string, lang: string | undefined, add: boolean)}
   <svelte:element
@@ -159,7 +170,11 @@
     {#if e.kind === "collapsed" && !expanded[e.id]}
       {@render expandDiffBtn(e.count, () => (expanded = { ...expanded, [e.id]: true }))}
     {:else}
-      {#each e.kind === "collapsed" ? e.blocks : [e.block] as blk, i (`${e.kind === "collapsed" ? e.id : e.index}-${i}`)}
+      {#each
+        e.kind === "collapsed"
+          ? e.blocks
+          : [e.block] as blk, i (`${e.kind === "collapsed" ? e.id : e.index}-${i}`)
+      }
         <div lang={p.lang}>{@render diffBlockLine(blk)}</div>
       {/each}
     {/if}

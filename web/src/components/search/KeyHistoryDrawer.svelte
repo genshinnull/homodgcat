@@ -166,9 +166,9 @@
   const dlgC = $derived(showSec ? "sm:max-w-5xl xl:max-w-6xl" : "sm:max-w-2xl");
 </script>
 
-{#snippet notPresent(loc: Locale, compact = false)}{@render UI.emptyState(
-    emptyO(loc, compact),
-  )}{/snippet}
+{#snippet notPresent(loc: Locale, compact = false)}
+  {@render UI.emptyState(emptyO(loc, compact))}
+{/snippet}
 {#snippet entryHdr(
   e: Entry,
   loc: Locale | null,
@@ -184,9 +184,11 @@
   <div class={cn("ui-between", cls)}>
     <div class="ui-row">
       {#if loc && showLoc}<span lang="en" class="ui-meta font-medium">{loc}</span>{/if}
-      {#if diff}<span class={DEBUT_C}>
+      {#if diff}
+        <span class={DEBUT_C}>
           {fmt(cm.textDebut, { version: e.value_first_seen ?? "" })}
-        </span>{/if}
+        </span>
+      {/if}
       <span class={tc}>
         <Ic.Clock class={cn("size-3", !diff && "text-muted-foreground")} />
         {diff ? fmt(d.keyFirstSeen, { version: e.pair_first_seen }) : e.pair_first_seen}
@@ -334,9 +336,11 @@
             },
           })}
         {/if}
-        {#if hasAnyDiff}{@render UI.diffToggle(viewMode, setMode, {
+        {#if hasAnyDiff}
+          {@render UI.diffToggle(viewMode, setMode, {
             latestLabel: d.snapshotText,
-          })}{/if}
+          })}
+        {/if}
       </div>
     {/if}
   </div>
@@ -346,20 +350,24 @@
     {:else if isError && !data}
       {@render UI.errorAlert(loadErr, { onRetry: history.retry })}
     {:else if data}
-      {#if isError}{@render UI.errorAlert(loadErr, {
+      {#if isError}
+        {@render UI.errorAlert(loadErr, {
           compact: true,
           onRetry: history.retry,
           class: "mb-3",
-        })}{/if}
+        })}
+      {/if}
       {#if biReady ? !bands.length : !data.entries.length}
         <p class="py-8 text-sm text-muted-foreground">{d.empty}</p>
       {:else}
         <div class="flex flex-col gap-3">
           {#if biReady}
             {#each bands as band (band.id)}
-              {#if band.kind === "aligned"}{@render alignedBand(band)}{:else}{@render staggeredBand(
-                  band,
-                )}{/if}
+              {#if band.kind === "aligned"}
+                {@render alignedBand(band)}
+              {:else}
+                {@render staggeredBand(band)}
+              {/if}
             {/each}
           {:else}
             {#each data.entries as e, i (`${e.doc_id}-${i}`)}

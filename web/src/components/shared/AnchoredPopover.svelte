@@ -292,11 +292,13 @@
   bind:this={el}
   popover="auto"
   role="dialog"
-  aria-label={typeof p.ariaLabel === "function"
-    ? target !== null
-      ? p.ariaLabel(target)
-      : undefined
-    : p.ariaLabel}
+  aria-label={
+    typeof p.ariaLabel === "function"
+      ? target !== null
+        ? p.ariaLabel(target)
+        : undefined
+      : p.ariaLabel
+  }
   tabindex="-1"
   data-anchored={anchored ? "true" : "false"}
   data-align={p.align === "end" ? "end" : undefined}
@@ -307,9 +309,11 @@
   onkeydown={(e) => e.key === "Escape" && (e.preventDefault(), close(true))}
   onpointerdown={p.hoverBridge ? pin : undefined}
   onpointerenter={p.hoverBridge ? (e) => e.pointerType === "mouse" && stop("close") : undefined}
-  onpointerleave={p.hoverBridge
-    ? (e) => e.pointerType === "mouse" && trigger && scheduleClose(trigger)
-    : undefined}
+  onpointerleave={
+    p.hoverBridge
+      ? (e) => e.pointerType === "mouse" && trigger && scheduleClose(trigger)
+      : undefined
+  }
   style:--pop-top={`${top}px`}
   style:--pop-left={`${left}px`}
   class={cn(
@@ -325,9 +329,11 @@
           p.headerClass,
         )}
       >
-        {#if headerTitle}<span class="text-xs font-semibold text-foreground">
+        {#if headerTitle}
+          <span class="text-xs font-semibold text-foreground">
             {headerTitle}
-          </span>{/if}
+          </span>
+        {/if}
         {#if p.showClose}
           <button
             type="button"

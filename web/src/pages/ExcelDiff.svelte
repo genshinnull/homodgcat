@@ -358,12 +358,16 @@
         <span class="ui-kicker">{d.fieldsLabel}</span>
         {#each [null, ...fieldSummaries] as fs (fs?.field ?? "__all__")}
           <button {...fcA(fs, qs.field === (fs?.field ?? null))}>
-            {#if fs}<span lang="en">{fs.field}</span>{@render EP.diffCountRow(
+            {#if fs}
+              <span lang="en">{fs.field}</span>{@render EP.diffCountRow(
                 fs,
                 "text-[11px]",
                 false,
                 true,
-              )}{:else}{d.allFields}{/if}
+              )}
+            {:else}
+              {d.allFields}
+            {/if}
           </button>
         {/each}
       </div>
@@ -418,7 +422,9 @@
         {@render UI.emptyState(emptyCfg(out))}
       {:else}
         <div class="flex flex-col gap-3">
-          {#each records as rec, idx (`diff-rec-${idx}-${rec.record_id ?? "none"}-${rec.new_line ?? "none"}`)}
+          {#each
+            records as rec, idx (`diff-rec-${idx}-${rec.record_id ?? "none"}-${rec.new_line ?? "none"}`)
+          }
             {@render diffCard(rec, idx, openH)}
           {/each}
         </div>

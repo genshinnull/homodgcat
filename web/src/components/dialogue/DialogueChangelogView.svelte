@@ -498,7 +498,14 @@
 {/snippet}
 {#snippet countPills(c: readonly [number, number, number, number])}
   <div class="ui-row-sm text-[11px]">
-    {#each [["add", c[0], i18n.t.changelog.dialogue.addedLinesShort, null], ["mod", c[1], i18n.t.changelog.dialogue.modifiedLinesShort, null], ["warn", c[2], i18n.t.common.redactedLines, Ic.EyeOff], ["primary", c[3], i18n.t.common.voicedLines, Ic.Volume2]] as const as [tone, cnt, tpl, Icon] (tone)}
+    {#each
+      [
+        ["add", c[0], i18n.t.changelog.dialogue.addedLinesShort, null],
+        ["mod", c[1], i18n.t.changelog.dialogue.modifiedLinesShort, null],
+        ["warn", c[2], i18n.t.common.redactedLines, Ic.EyeOff],
+        ["primary", c[3], i18n.t.common.voicedLines, Ic.Volume2],
+      ] as const as [tone, cnt, tpl, Icon] (tone)
+    }
       {#if cnt > 0}
         <span data-tone={tone} class="ui-badge">
           {#if Icon}<Icon class="size-3 shrink-0" />{/if}{i18n.count(tpl, cnt)}
@@ -526,9 +533,9 @@
         <span lang={bi.tLang}>{bi.title}</span>
       </sh.AppLink>
       {@render sh.statusBadge(raw.is_new_collection ? "new" : "changed")}
-      {#if bi.ch}<span lang={dataLang} class="min-w-0 break-words text-muted-foreground">
-          · {bi.ch}
-        </span>{/if}
+      {#if bi.ch}
+        <span lang={dataLang} class="min-w-0 break-words text-muted-foreground">· {bi.ch}</span>
+      {/if}
     </div>
     <div class="ui-row max-w-full min-w-0 sm:shrink-0">
       {#if bi.voiced > 0}
@@ -667,11 +674,9 @@
       totalEntries,
     )}
     <div {@attach syncAtt} class="archival-list">
-      {#each entries as e, idx (e.collection.collection_id)}{@render collectionRow(
-          e,
-          v,
-          idx,
-        )}{/each}
+      {#each entries as e, idx (e.collection.collection_id)}
+        {@render collectionRow(e, v, idx)}
+      {/each}
     </div>
   </section>
 {/snippet}
@@ -696,19 +701,21 @@
           >
             <span lang={isData ? lang : undefined}>{title}</span>
           </sh.AppLink>
-          {#if code}<code lang="en" class="ui-meta-xs min-w-0 [overflow-wrap:anywhere] break-words">
+          {#if code}
+            <code lang="en" class="ui-meta-xs min-w-0 [overflow-wrap:anywhere] break-words">
               {code}
-            </code>{/if}
+            </code>
+          {/if}
         </div>
         {#if summary}<span class="text-xs text-muted-foreground">{summary}</span>{/if}
-      {:else}{title}{/if}
+      {:else}
+        {title}
+      {/if}
     </div>
     <div {@attach syncAtt} class="flex flex-col divide-y divide-border-subtle">
-      {#each entries as e, idx (e.collection.collection_id)}{@render collectionRow(
-          e,
-          v,
-          idx,
-        )}{/each}
+      {#each entries as e, idx (e.collection.collection_id)}
+        {@render collectionRow(e, v, idx)}
+      {/each}
     </div>
   </div>
 {/snippet}
@@ -829,11 +836,11 @@
             {const Icon = $derived(opt.icon)}
             {#if Icon}<Icon class="hidden size-3.5 shrink-0 sm:inline" />{/if}
             <span>{opt.label}</span>
-            {#if opt.badge !== undefined}<span
-                class="font-mono text-[10px] tabular-nums opacity-80"
-              >
+            {#if opt.badge !== undefined}
+              <span class="font-mono text-[10px] tabular-nums opacity-80">
                 {opt.badge}
-              </span>{/if}
+              </span>
+            {/if}
           {/snippet}
         </sh.SegmentedToggle>
       </div>

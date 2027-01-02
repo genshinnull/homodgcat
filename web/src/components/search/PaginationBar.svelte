@@ -88,19 +88,25 @@
   {const cls = $derived(
     cn(NAV, prev ? "order-1 sm:order-none" : "order-3 flex-row-reverse sm:order-none", !ok && DIS),
   )}
-  {#snippet inner()}<Icon class="size-4" /><span class="hidden min-[420px]:inline">
+  {#snippet inner()}
+    <Icon class="size-4" /><span class="hidden min-[420px]:inline">
       {label}
-    </span>{/snippet}
-  {#if ok}<UI.AppLink
+    </span>
+  {/snippet}
+  {#if ok}
+    <UI.AppLink
       href={p.buildPageUrl(p.page + (prev ? -1 : 1))}
       prefetch
       aria-label={label}
       class={cls}
     >
       {@render inner()}
-    </UI.AppLink>{:else}<a role="link" aria-disabled="true" aria-label={label} class={cls}>
+    </UI.AppLink>
+  {:else}
+    <a role="link" aria-disabled="true" aria-label={label} class={cls}>
       {@render inner()}
-    </a>{/if}
+    </a>
+  {/if}
 {/snippet}
 
 {#if totalPages > 1}
@@ -109,12 +115,15 @@
       <div class="contents sm:flex sm:flex-wrap sm:items-center sm:gap-1">
         {@render navBtn(true)}
         {#each pageTokens as tok (tok)}
-          {#if tok < 0}<span
+          {#if tok < 0}
+            <span
               aria-hidden="true"
               class="ui-meta hidden h-9 items-center px-1.5 select-none sm:inline-flex"
             >
               …
-            </span>{:else}<UI.AppLink
+            </span>
+          {:else}
+            <UI.AppLink
               href={p.buildPageUrl(tok)}
               prefetch
               aria-current={tok === p.page ? "page" : undefined}
@@ -122,7 +131,8 @@
               class="ui-btn hidden h-9 min-w-9 rounded-md font-mono tabular-nums sm:inline-flex"
             >
               {num(tok)}
-            </UI.AppLink>{/if}
+            </UI.AppLink>
+          {/if}
         {/each}
         {@render navBtn(false)}
       </div>

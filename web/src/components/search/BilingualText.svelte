@@ -296,7 +296,9 @@
           {#if p.showLocaleHeaders ?? true}{@render hdr(pri)}{/if}
           {#if !pri && !p.secondary}
             <p class="ui-italic-note">{i18n.fmt(r.noSecondary, { locale: p.secondaryLocale })}</p>
-          {:else}{@render sideFn(pri)}{/if}
+          {:else}
+            {@render sideFn(pri)}
+          {/if}
         </div>
       {/each}
     </div>
@@ -337,7 +339,9 @@
             highlights={pri ? row.primaryHighlights : []}
             rubyHighlights={pri ? row.primaryRubyHighlights : []}
           />
-        {:else}<span class="block min-h-4" aria-hidden="true">&nbsp;</span>{/if}
+        {:else}
+          <span class="block min-h-4" aria-hidden="true">&nbsp;</span>
+        {/if}
       </div>
     {/each}
   {/each}
@@ -374,9 +378,11 @@
     {:else}
       {#each e.kind === "collapsed" ? e.rows : [e.row] as row (row.index)}
         <div
-          class={row.isBlank
-            ? "hidden md:contents"
-            : "flex flex-col gap-1 border-b border-border-subtle/60 pb-2 last:border-b-0 last:pb-0 md:contents"}
+          class={
+            row.isBlank
+              ? "hidden md:contents"
+              : "flex flex-col gap-1 border-b border-border-subtle/60 pb-2 last:border-b-0 last:pb-0 md:contents"
+          }
         >
           {#each [true, false] as pri (pri)}
             {const cell = $derived(pri ? row.primary : row.secondary)}
@@ -395,19 +401,21 @@
               )}
             >
               {#if cell.kind === "diff"}
-                {#each cell.blocks as block, idx (`${pri ? "p" : "s"}-${row.index}-${idx}`)}{@render DV.diffBlockLine(
-                    block,
-                  )}{/each}
+                {#each cell.blocks as block, idx (`${pri ? "p" : "s"}-${row.index}-${idx}`)}
+                  {@render DV.diffBlockLine(block)}
+                {/each}
               {:else if cell.text}
                 <AnnotatedText
                   text={cell.text}
                   rubies={cell.rubies}
                   highlights={pri && row.primary.kind === "plain" ? row.primary.highlights : []}
-                  rubyHighlights={pri && row.primary.kind === "plain"
-                    ? row.primary.rubyHighlights
-                    : []}
+                  rubyHighlights={
+                    pri && row.primary.kind === "plain" ? row.primary.rubyHighlights : []
+                  }
                 />
-              {:else}<span class="block min-h-4" aria-hidden="true">&nbsp;</span>{/if}
+              {:else}
+                <span class="block min-h-4" aria-hidden="true">&nbsp;</span>
+              {/if}
             </div>
           {/each}
         </div>

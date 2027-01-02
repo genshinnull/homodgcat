@@ -199,16 +199,20 @@
       <div style:--lens-pos={pct(lensTop)} style:--lens-scale={lensH} class={c.lensFill}></div>
       <div style:--lens-pos={pct(lensTop)} class={c.lensCap}>
         <span
-          class={v
-            ? "absolute inset-x-0 top-0 h-px bg-foreground/75"
-            : "absolute inset-y-0 left-0 w-px bg-foreground/75"}
+          class={
+            v
+              ? "absolute inset-x-0 top-0 h-px bg-foreground/75"
+              : "absolute inset-y-0 left-0 w-px bg-foreground/75"
+          }
         ></span>
       </div>
       <div style:--lens-pos={pct(lensEnd)} class={c.lensCap}>
         <span
-          class={v
-            ? "absolute inset-x-0 -top-px h-px bg-foreground/75"
-            : "absolute inset-y-0 -left-px w-px bg-foreground/75"}
+          class={
+            v
+              ? "absolute inset-x-0 -top-px h-px bg-foreground/75"
+              : "absolute inset-y-0 -left-px w-px bg-foreground/75"
+          }
         ></span>
       </div>
     </div>

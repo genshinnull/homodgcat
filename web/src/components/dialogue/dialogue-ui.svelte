@@ -143,9 +143,11 @@
           type="button"
           aria-expanded={isExp}
           onclick={o.onToggleExpand}
-          class={boxed
-            ? "archival-pill ui-hit-expand bg-card font-medium text-primary hover:bg-accent hover:text-accent-foreground"
-            : "ui-hit-expand font-medium text-primary hover:underline"}
+          class={
+            boxed
+              ? "archival-pill ui-hit-expand bg-card font-medium text-primary hover:bg-accent hover:text-accent-foreground"
+              : "ui-hit-expand font-medium text-primary hover:underline"
+          }
         >
           {isExp ? i18n.t.common.showFewer : i18n.count(i18n.t.common.moreItems, hidden)}
         </button>
@@ -164,7 +166,12 @@
   {const off = o.hasVoiceButton ? "" : undefined}
   {const cls = cn("ui-line-actions", o.class)}
   <div data-mode={o.mode ?? "inline"} data-voice-offset={off} class={cls}>
-    {#each [["copy", o.copyLineId, o.onCopyLine, rt.copyLine], ["link", o.copyLinkId, o.onCopyPermalink, rt.copyPermalink]] as const as [icon, id, onclick, label] (icon)}
+    {#each
+      [
+        ["copy", o.copyLineId, o.onCopyLine, rt.copyLine],
+        ["link", o.copyLinkId, o.onCopyPermalink, rt.copyPermalink],
+      ] as const as [icon, id, onclick, label] (icon)
+    }
       {@render copyBtn({ icon, copied: o.copiedId === id, onclick, label, copiedLabel: c })}
     {/each}
     <button type="button" onclick={o.onOpenHistory} aria-label={l} title={l} class="ui-icon-btn">
@@ -192,9 +199,11 @@
 {#snippet tagPill(tag: string, l: Loc, ch: Ch, showCode = true, cls?: string)}
   <AppLink href={dlgUrl.buildDialogueTagUrl(tag, l, ch)} class={cn("archival-pill", cls)}>
     <Ic.Tag class="size-3 shrink-0" /><span>{dlgUrl.getQuestTagLabel(tag, i18n.t)}</span>
-    {#if showCode}<span lang="en" class="hidden font-mono text-[10px] opacity-75 sm:inline">
+    {#if showCode}
+      <span lang="en" class="hidden font-mono text-[10px] opacity-75 sm:inline">
         {tag}
-      </span>{/if}
+      </span>
+    {/if}
   </AppLink>
 {/snippet}
 {#snippet seriesPill(id: number, l: Loc, ch: Ch, o?: SerOpts)}

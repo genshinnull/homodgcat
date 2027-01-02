@@ -745,13 +745,21 @@
 
 <svelte:window onkeydown={onWinKey} />
 {#snippet tok([text, col, cls]: Tok, spans: MatchSpans)}
-  {#if !spans.length}<span lang="en" class={cls}>{text}</span>{:else}<span lang="en" class={cls}>
-      {#each ej.splitTokenWithHighlights(text, col, spans) as seg, i (i)}{#if seg.hit}<mark
-            class={seg.active ? MK_ACT : MK_DEF}
-          >
+  {#if !spans.length}
+    <span lang="en" class={cls}>{text}</span>
+  {:else}
+    <span lang="en" class={cls}>
+      {#each ej.splitTokenWithHighlights(text, col, spans) as seg, i (i)}
+        {#if seg.hit}
+          <mark class={seg.active ? MK_ACT : MK_DEF}>
             {seg.text}
-          </mark>{:else}{seg.text}{/if}{/each}
-    </span>{/if}
+          </mark>
+        {:else}
+          {seg.text}
+        {/if}
+      {/each}
+    </span>
+  {/if}
 {/snippet}
 {#snippet annContent(ann: ResolvedAnn, block: boolean)}
   {const sides = $derived(annSides(ann))}
@@ -777,13 +785,19 @@
 {/snippet}
 {#snippet jsonTokens(pr: FmtLine, spans: MatchSpans, ann: ResolvedAnn | null, inlineAnn: boolean)}
   <div class="min-w-0 flex-1 whitespace-pre">
-    {#each lineToks(pr, ann !== null) as t, i (i)}{#if t[3] && ann}<button {...hashBtnA(ann)}>
+    {#each lineToks(pr, ann !== null) as t, i (i)}
+      {#if t[3] && ann}
+        <button {...hashBtnA(ann)}>
           {@render tok(t, spans)}
-        </button>{:else}{@render tok(t, spans)}{/if}{/each}{#if inlineAnn && ann}<span
-        class={INLINE_ANN}
-      >
+        </button>
+      {:else}
+        {@render tok(t, spans)}
+      {/if}
+    {/each}{#if inlineAnn && ann}
+      <span class={INLINE_ANN}>
         {@render annContent(ann, false)}
-      </span>{/if}
+      </span>
+    {/if}
   </div>
 {/snippet}
 {#snippet jsonRow(rowIdx: number, exp: boolean)}
@@ -927,7 +941,12 @@
       </div>
       <div class="flex flex-wrap items-center justify-between gap-1 sm:contents">
         <div class="flex items-center gap-0.5 sm:contents">
-          {#each [["cs", st.cs, f.jsonCaseSensitive, "Aa"], ["regex", st.regex, f.jsonRegex, ".*"]] as const as [opt, pr, lbl, glyph] (opt)}
+          {#each
+            [
+              ["cs", st.cs, f.jsonCaseSensitive, "Aa"],
+              ["regex", st.regex, f.jsonRegex, ".*"],
+            ] as const as [opt, pr, lbl, glyph] (opt)
+          }
             <button {...togBtn(OPT_A, pr, "ghost", () => togOpt(opt), lbl)}>
               <span lang="en">{glyph}</span>
             </button>
@@ -935,7 +954,12 @@
           {#if queryActive && searchRes}
             <span class="mx-0.5 h-4 w-px shrink-0 bg-border" aria-hidden="true"></span>
             <span aria-live="polite" class={statC}>{matchStat}</span>
-            {#each [[Ic.ArrowUp, f.jsonPrevMatch, -1], [Ic.ArrowDown, f.jsonNextMatch, 1]] as const as [I, lbl, delta] (delta)}
+            {#each
+              [
+                [Ic.ArrowUp, f.jsonPrevMatch, -1],
+                [Ic.ArrowDown, f.jsonNextMatch, 1],
+              ] as const as [I, lbl, delta] (delta)
+            }
               {@render UI.iconBtn(
                 I,
                 lbl,
@@ -962,9 +986,7 @@
     {#if hasEraData}
       <button {...eraBtnA}><Ic.Clock class="size-3.5" />{eraT.toggle}</button>
     {/if}
-    <button {...expBtnA(exp, expLbl)}>
-      <ExpIcon class="size-3.5" />{expLbl}
-    </button>
+    <button {...expBtnA(exp, expLbl)}><ExpIcon class="size-3.5" />{expLbl}</button>
   </div>
 {/snippet}
 {#snippet statusBar(exp: boolean)}
@@ -977,7 +999,7 @@
         >
           {@render UI.camelWbr(filename)}
         </span>
-        <span class="text-muted-foreground" aria-hidden="true"> · </span>
+        <span class="text-muted-foreground" aria-hidden="true">·</span>
       {/if}
       <span class="ui-meta">{lineCnt}</span>
       {#if isAnnLoading}
@@ -1130,11 +1152,13 @@
             {#each ei.axisTicks as tickItem (tickItem.index)}
               <span
                 style:--tick-x={`${tickItem.pct}%`}
-                data-edge={tickItem.index === 0
-                  ? "start"
-                  : tickItem.index === ei.buckets.length - 1
-                    ? "end"
-                    : undefined}
+                data-edge={
+                  tickItem.index === 0
+                    ? "start"
+                    : tickItem.index === ei.buckets.length - 1
+                      ? "end"
+                      : undefined
+                }
                 class="debut-tick"
               >
                 {tickItem.label}

@@ -222,9 +222,11 @@
         {#if pfx}<span class="shrink-0">{pfx}</span>{/if}
         {#if pfx && dataT}<span aria-hidden="true" class="shrink-0">·</span>{/if}
         {#if dataT}<span {lang} class="min-w-0 truncate">{dataT}</span>{/if}
-        {#if code}<span lang={sp ? undefined : "en"} class="min-w-0 truncate font-mono">
+        {#if code}
+          <span lang={sp ? undefined : "en"} class="min-w-0 truncate font-mono">
             {code}
-          </span>{/if}
+          </span>
+        {/if}
         {#if sp}<Ic.ArrowUpRight class="hidden size-3 shrink-0 sm:inline" />{/if}
       </span>
     {/if}

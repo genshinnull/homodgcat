@@ -229,14 +229,20 @@
                     </button>
                   {/each}
                 </div>
-              {:else if !isPop}<StaticIc class={stCls} aria-hidden="true" />{/if}
-              {#if hasTrav}<span aria-hidden={r.lbl ? undefined : "true"} class={r.tc}>
+              {:else if !isPop}
+                <StaticIc class={stCls} aria-hidden="true" />
+              {/if}
+              {#if hasTrav}
+                <span aria-hidden={r.lbl ? undefined : "true"} class={r.tc}>
                   {r.lbl ?? ""}
-                </span>{/if}
+                </span>
+              {/if}
               <code lang="en" class="min-w-0 flex-1 font-mono text-[11px] break-words select-all">
-                {#if r.parts.dir}<span class="text-muted-foreground">
+                {#if r.parts.dir}
+                  <span class="text-muted-foreground">
                     {@render pathWbr(r.parts.dir)}
-                  </span>{/if}<span class="font-medium text-foreground">
+                  </span>
+                {/if}<span class="font-medium text-foreground">
                   {@render pathWbr(r.parts.filename)}
                 </span>
               </code>
@@ -293,13 +299,15 @@
     ariaLabel={vt.popoverTitle}
     class="w-max max-w-[min(36rem,calc(100dvw-1rem))] p-2"
   >
-    {#snippet children(t: VoiceMenuTarget, { pin })}{@render voiceBody(
+    {#snippet children(t: VoiceMenuTarget, { pin })}
+      {@render voiceBody(
         t.lineKey,
         t.voices,
         [t.locale],
         `voice-pop:${t.lineKey}:${t.locale}`,
         pin,
-      )}{/snippet}
+      )}
+    {/snippet}
   </AnchoredPopover>
 {:else}
   {const locs = $derived<readonly Locale[]>(

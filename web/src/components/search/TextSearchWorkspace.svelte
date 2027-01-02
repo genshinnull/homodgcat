@@ -1136,9 +1136,11 @@
         <span class="text-[0.8125rem] font-semibold text-foreground md:text-xs">
           {f.textSources}
         </span>
-        {#if isKeyMode}<span class="text-xs text-muted-foreground">
+        {#if isKeyMode}
+          <span class="text-xs text-muted-foreground">
             {f.textSourcesSingleHint}
-          </span>{/if}
+          </span>
+        {/if}
       </div>
       <div class="ui-row-sm">
         {#each TEXT_SOURCES as src (src)}
@@ -1455,13 +1457,15 @@
           <span
             class="order-last flex min-w-0 basis-full flex-col gap-0.5 sm:order-none sm:inline-flex sm:basis-auto sm:flex-row sm:items-center sm:gap-1.5"
           >
-            {#if hi.title}<span lang={hi.lang} title={hi.title} class={TTL_PRI}>
+            {#if hi.title}
+              <span lang={hi.lang} title={hi.title} class={TTL_PRI}>
                 {hi.title}
-              </span>{/if}
+              </span>
+            {/if}
             {#if hi.secTitle && hi.secTitle !== hi.title}
-              {#if hi.title}<span class="hidden text-border sm:inline" aria-hidden="true">
-                  /
-                </span>{/if}
+              {#if hi.title}
+                <span class="hidden text-border sm:inline" aria-hidden="true">/</span>
+              {/if}
               <span lang={secLang} title={hi.secTitle} class={TTL_SEC}>{hi.secTitle}</span>
             {/if}
           </span>
@@ -1477,14 +1481,17 @@
     </header>
     <div>
       {#if hi.mainD && hi.mode === "diff"}
-        {#if !qs.secondary_locale}<DiffView {...hi.d1} {...hi.d2} />
-        {:else}<BilingualText
+        {#if !qs.secondary_locale}
+          <DiffView {...hi.d1} {...hi.d2} />
+        {:else}
+          <BilingualText
             {...hi.b1}
             {...hi.b2}
             {...hi.b3}
             {...hi.bDiff}
             primaryDiff={hi.d1.blocks}
-          />{/if}
+          />
+        {/if}
       {:else}
         <BilingualText {...hi.b1} {...hi.b2} {...hi.b3} />
       {/if}
@@ -1515,8 +1522,11 @@
 {/snippet}
 {#snippet pageRangeEmpty(title: string, message: string, lastPage: number, isAlert: boolean)}
   {#snippet body()}
-    {#if isAlert}<Ic.CircleX class="order-first size-6 text-diff-del-foreground" />
-    {:else}<SearchX class={EM_ICO} />{/if}
+    {#if isAlert}
+      <Ic.CircleX class="order-first size-6 text-diff-del-foreground" />
+    {:else}
+      <SearchX class={EM_ICO} />
+    {/if}
     <div class="ui-row justify-center">
       {#each pageBtns(lastPage) as [pg, lbl, isLast] (pg)}
         {const v = $derived(isLast || lastPage <= 1 ? "primary" : undefined)}
@@ -1578,8 +1588,11 @@
           {:else if canLoadMoreKeys}
             <div>
               <button {...BTN} disabled={keysLoading} onclick={moreKeys} class={MORE_BTN}>
-                {#if keysLoading}<Ic.LoaderCircle class="size-3.5 animate-spin" />{cm.loading}
-                {:else}{loadMoreLabel}{/if}
+                {#if keysLoading}
+                  <Ic.LoaderCircle class="size-3.5 animate-spin" />{cm.loading}
+                {:else}
+                  {loadMoreLabel}
+                {/if}
               </button>
             </div>
           {:else if d.capNotice}
@@ -1594,9 +1607,9 @@
 {/snippet}
 {#snippet keyIcon()}<Ic.Hash class={EM_ICO} />{/snippet}
 {#snippet emptyIcon()}<SearchX class={EM_ICO} />{/snippet}
-{#snippet loadingIcon()}<Ic.LoaderCircle
-    class="order-first size-5 animate-spin text-muted-foreground"
-  />{/snippet}
+{#snippet loadingIcon()}
+  <Ic.LoaderCircle class="order-first size-5 animate-spin text-muted-foreground" />
+{/snippet}
 
 <div class="ui-stack gap-3 sm:gap-4" aria-busy={modeLoading || pendingSecondary || undefined}>
   {@render UI.copyLive(cb)}

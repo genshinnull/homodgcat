@@ -109,9 +109,11 @@
                   </span>
                   {@render statusBadge(ch.changelog_status)}
                 </div>
-                {#if ch.num}<span lang={dataLang} class="text-xs text-muted-foreground">
+                {#if ch.num}
+                  <span lang={dataLang} class="text-xs text-muted-foreground">
                     {ch.num}
-                  </span>{/if}
+                  </span>
+                {/if}
                 <h3
                   lang={ch.title ? dataLang : undefined}
                   class="text-sm font-semibold text-foreground group-hover:text-primary"
@@ -122,10 +124,8 @@
               <div class="ui-between text-xs text-muted-foreground">
                 <div class="ui-row">
                   <span>
-                    {i18n.count(bt.questsCount, ch.quest_count ?? 0)} · {i18n.count(
-                      i18n.t.search.filters.speakerLines,
-                      ch.line_count ?? 0,
-                    )}
+                    {i18n.count(bt.questsCount, ch.quest_count ?? 0)} ·
+                    {i18n.count(i18n.t.search.filters.speakerLines, ch.line_count ?? 0)}
                   </span>
                   {@render redactedBadges(ch.redacted_line_count)}
                 </div>
@@ -169,10 +169,8 @@
           </div>
           <div class="ui-row gap-2.5 text-xs text-muted-foreground">
             <span>
-              {i18n.count(bt.conversationsCount, directTalks.conversation_count ?? 0)} · {i18n.count(
-                i18n.t.search.filters.speakerLines,
-                directTalks.line_count ?? 0,
-              )}
+              {i18n.count(bt.conversationsCount, directTalks.conversation_count ?? 0)} ·
+              {i18n.count(i18n.t.search.filters.speakerLines, directTalks.line_count ?? 0)}
             </span>
             {@render redactedBadges(directTalks.redacted_line_count)}
             <Ic.ArrowRight class="size-3.5 shrink-0 group-hover:text-primary" />
