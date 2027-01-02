@@ -95,8 +95,21 @@
   const NO_SPK = { speaker_name: null, talk_role_id: null };
   const NO_CON = { collection_id: null, chapter_id: null, activity_id: null };
   const NO_VER = { first_seen_kind: "value" as const, first_seen_min: null, first_seen_max: null };
+  const NO_LS = { last_seen_min: null, last_seen_max: null };
   const NO_ARR = { text_sources: [], ref_kinds: [], excel_filename: null };
-  const CLEAR: Partial<T.TextSearchQueryState> = { ...NO_SPK, ...NO_CON, ...NO_VER, ...NO_ARR };
+  const NO_LIVE_REFS: Partial<T.TextSearchQueryState> = {
+    ...NO_SPK,
+    ...NO_CON,
+    ref_kinds: [],
+    excel_filename: null,
+  };
+  const CLEAR: Partial<T.TextSearchQueryState> = {
+    ...NO_SPK,
+    ...NO_CON,
+    ...NO_VER,
+    ...NO_LS,
+    ...NO_ARR,
+  };
   const EM_ICO = "order-first size-6 text-muted-foreground";
   const HELP_POP =
     "search-help-popover w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-popover p-3.5 text-xs text-popover-foreground shadow-lg sm:w-88";
@@ -120,8 +133,6 @@
     "flex flex-col gap-1.5 rounded-md border border-border-subtle bg-card px-2.5 py-1.5 text-xs leading-relaxed";
   const ALT_LBL =
     "mr-1.5 inline-flex items-center gap-1.5 font-mono font-medium text-muted-foreground";
-  const MODE_BTN =
-    "ui-btn border-border hover:border-primary/50 hover:bg-accent hover:text-accent-foreground";
   const ARR_ICO =
     "mt-0.5 size-3 shrink-0 text-muted-foreground/70 transition-colors group-hover:text-primary";
   const TERM_IN = "ui-input w-full min-w-0 flex-1 rounded-md sm:w-52 sm:flex-none";
@@ -136,8 +147,6 @@
   const CS_LBL = "inline-flex items-center gap-1.5 select-none";
   const CS_DIS = `${CS_LBL} cursor-not-allowed text-muted-foreground`;
   const CS_EN = `${CS_LBL} cursor-pointer text-foreground`;
-  const HIST_IN = "size-3.5 rounded-xs border-input accent-primary focus-visible:outline-offset-2";
-  const HIST_LBL = "ui-btn cursor-pointer gap-2 hover:bg-surface-subtle";
   const PAGE_BTN = "ui-btn h-auto min-h-10 rounded-md px-3.5 sm:min-h-8";
   const PAGE_LAST = `${PAGE_BTN} font-semibold`;
   const BROWSE_B = "ui-btn";
@@ -152,9 +161,12 @@
   const DRW_PREV = "line-clamp-1 text-xs leading-relaxed text-muted-foreground sm:line-clamp-2";
   const SPK_WRAP = "inline-flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5";
   const EX_LBL = "min-w-0 font-mono font-medium break-words text-foreground";
-  const R_C = "size-3.5 accent-primary";
-  const R_BASE = { type: "radio" as const, name: "filter-first-seen-kind", class: R_C };
-  const V_BASE = { mono: true, class: "w-full" } as const;
+  const SCOPE_ITEM =
+    "inline-flex h-auto min-h-7 flex-1 items-center justify-center gap-1 rounded-md px-2.5 py-1 text-center text-[0.8125rem] leading-tight whitespace-nowrap transition-colors sm:flex-none md:text-xs";
+  const SCOPE_ON = "bg-primary font-semibold text-primary-foreground";
+  const SCOPE_OFF = "text-muted-foreground hover:bg-muted hover:text-foreground";
+  const SCOPE_SEL_WRAP = `${SCOPE_ITEM} ${SCOPE_ON} relative has-[select:focus-visible]:ring-2 has-[select:focus-visible]:ring-ring has-[select:focus-visible]:ring-offset-1`;
+  const V_BASE = { mono: true, class: "min-w-0 flex-1" } as const;
   const toOpts = <V extends string>(vs: readonly V[], lbls: Record<V, string>) =>
     vs.map((value) => ({ value, label: lbls[value] }));
   const hitUid = (h: Hit) =>
@@ -268,16 +280,21 @@
     BT.flipLocale(qs.locale),
   ]);
   const [isKeyMode, hasQuery] = $derived([effQs.mode === "key", S.hasActiveQuery(effQs)]);
+  const liveRefsAllowed = $derived(isCl || S.scopeSupportsLiveRefs(qs.scope));
+  const lastSeenAllowed = $derived(!isCl && S.scopeSupportsLastSeen(qs.scope));
   const activeCount = $derived(S.countActiveAdvancedFilters(effQs));
   const [dlgActive, excelActive] = $derived([S.hasDialogueFilters(qs), qs.excel_filename !== null]);
-  const dlgDisabled = $derived(!hasDlg || excelActive);
+  const dlgDisabled = $derived(!liveRefsAllowed || !hasDlg || excelActive);
   const chName = $derived(i18n.t.channels[qs.channel]);
+  const liveVersion = $derived(qs.channel === "BETA" ? bundle.latest_beta : bundle.latest_rel);
   const dlgHint = $derived(
-    !hasDlg
-      ? fmt(f.disabledInChannel, { channel: chName })
-      : excelActive
-        ? f.disabledByExcel
-        : null,
+    !liveRefsAllowed
+      ? null
+      : !hasDlg
+        ? fmt(f.disabledInChannel, { channel: chName })
+        : excelActive
+          ? f.disabledByExcel
+          : null,
   );
   const dlgAc = $derived({ optionLang: dataLang, disabled: dlgDisabled, hint: dlgHint });
   const speakerVal = $derived(
@@ -294,12 +311,57 @@
   const lagMap = $derived(
     new Map(laggingTextSources(bundle, qs.channel).map((it) => [it.source, it])),
   );
-  const versionOpts = $derived.by(() => {
-    const vs = qs.channel === "REL" ? versions.filter((v) => v.channel === "REL") : versions;
-    return [
-      { value: "", label: f.anyVersion },
-      ...vs.map((v) => ({ value: v.label, label: v.label })),
+  const chVersions = $derived(
+    qs.channel === "REL" ? versions.filter((v) => v.channel === "REL") : versions,
+  );
+  const versionMinOpts = $derived([
+    { value: "", label: f.rangeFrom },
+    ...chVersions.map((v) => ({ value: v.label, label: v.label })),
+  ]);
+  const versionMaxOpts = $derived([
+    { value: "", label: f.rangeTo },
+    ...chVersions.map((v) => ({ value: v.label, label: v.label })),
+  ]);
+  const isVersionScope = $derived(qs.scope === "latest" || qs.scope === "snapshot");
+  const latestCompactLabel = $derived(
+    liveVersion ? fmt(s.scopeLatestCompact, { version: liveVersion }) : s.scopes.latest,
+  );
+  const activeVersionLabel = $derived(
+    qs.scope === "snapshot" && qs.as_of_version
+      ? fmt(s.scopeSnapshotCompact, { version: qs.as_of_version })
+      : latestCompactLabel,
+  );
+  const scopeSelectVal = $derived(
+    qs.scope === "snapshot" ? `snapshot:${qs.as_of_version ?? ""}` : "latest",
+  );
+  const scopeVersionOpts = $derived.by<readonly UI.SelectOption[]>(() => {
+    const opts: UI.SelectOption[] = [
+      {
+        value: "latest",
+        label: liveVersion
+          ? fmt(s.scopeLatestWithVersion, { version: liveVersion })
+          : s.scopes.latest,
+      },
     ];
+    const cur = qs.scope === "snapshot" ? qs.as_of_version : null;
+    if (cur && cur === liveVersion) {
+      opts.push({
+        value: `snapshot:${liveVersion}`,
+        label: fmt(s.scopeSnapshotCompact, { version: liveVersion }),
+      });
+    }
+    for (const v of chVersions.toReversed()) {
+      if (v.label === liveVersion) continue;
+      opts.push({ value: `snapshot:${v.label}`, label: v.label, lang: "en" });
+    }
+    if (qs.scope === "snapshot" && (!cur || !opts.some((o) => o.value === scopeSelectVal))) {
+      opts.push({
+        value: scopeSelectVal,
+        label: cur ?? s.scopes.snapshot,
+        disabled: true,
+      });
+    }
+    return opts;
   });
   const modeOpts = $derived(
     toOpts(isCl ? (["fuzzy", "exact"] as const) : (["fuzzy", "exact", "key"] as const), s.modes),
@@ -326,7 +388,8 @@
         ["mode", effQs.mode !== "fuzzy" ? effQs.mode : ""],
         ["op", !isSm.current && effQs.mode === "fuzzy" && opDraft !== "and" ? opDraft : ""],
         ["change", isCl && effQs.changelog && effQs.changelog !== "all" ? effQs.changelog : ""],
-        ["history", !isCl && effQs.include_history ? "1" : ""],
+        ["scope", !isCl && effQs.scope !== "latest" ? effQs.scope : ""],
+        ["as_of", !isCl && effQs.scope === "snapshot" ? (effQs.as_of_version ?? "") : ""],
       ] as const
     ).filter(([, v]) => v),
   );
@@ -339,7 +402,14 @@
     return [fmt(fz ? h.fuzzyTitle : h.exactTitle, v), items];
   });
   const activeChips = $derived.by<readonly Chip[]>(() => {
-    const { text_sources: ts, ref_kinds: rks, first_seen_min: mn, first_seen_max: mx } = effQs;
+    const {
+      text_sources: ts,
+      ref_kinds: rks,
+      first_seen_min: mn,
+      first_seen_max: mx,
+      last_seen_min: lsMn,
+      last_seen_max: lsMx,
+    } = effQs;
     const out: Chip[] = (isKeyMode ? ts.slice(0, 1) : ts).map((src) => [
       `source-${src}`,
       f.textSources,
@@ -348,18 +418,28 @@
       "en",
     ]);
     if (isKeyMode) return out;
-    for (const rk of rks)
-      out.push([
-        `ref-${rk}`,
-        f.refKinds,
-        f.refKindLabels[rk],
-        { ref_kinds: rks.filter((x) => x !== rk) },
-      ]);
+    if (liveRefsAllowed) {
+      for (const rk of rks)
+        out.push([
+          `ref-${rk}`,
+          f.refKinds,
+          f.refKindLabels[rk],
+          { ref_kinds: rks.filter((x) => x !== rk) },
+        ]);
+    }
     if (mn || mx) {
       const pfx = qs.first_seen_kind === "pair" ? f.firstSeenPair : f.firstSeenValue;
       out.push(["version-range", pfx, `${mn ?? f.anyVersion} → ${mx ?? f.anyVersion}`, NO_VER]);
     }
-    if (speakerVal)
+    if (lastSeenAllowed && (lsMn || lsMx)) {
+      out.push([
+        "last-seen-range",
+        f.lastSeen,
+        `${lsMn ?? f.anyVersion} → ${lsMx ?? f.anyVersion}`,
+        NO_LS,
+      ]);
+    }
+    if (liveRefsAllowed && speakerVal)
       out.push([
         "speaker",
         f.speaker,
@@ -367,11 +447,11 @@
         NO_SPK,
         qs.speaker_name !== null ? dataLang : "en",
       ]);
-    if (containerVal) {
+    if (liveRefsAllowed && containerVal) {
       const l = !isPool && p.activeContainerLabel !== null ? dataLang : undefined;
       out.push(["container", f.container, containerVal, NO_CON, l]);
     }
-    if (qs.excel_filename)
+    if (liveRefsAllowed && qs.excel_filename)
       out.push(["excel", f.excelFile, qs.excel_filename, { excel_filename: null }, "en"]);
     return out;
   });
@@ -521,7 +601,8 @@
   };
   const onHelpTog = (ev: ToggleEvent) => (helpOpen = ev.newState === "open");
   const refOff = (k: S.RefKind) =>
-    k === "dialogue" ? dlgDisabled : k === "excel" ? dlgActive : dlgActive || excelActive;
+    !liveRefsAllowed ||
+    (k === "dialogue" ? dlgDisabled : k === "excel" ? dlgActive : dlgActive || excelActive);
   const acFetch =
     <V>(ep: string, extra?: Record<string, string>) =>
     (q: string, sig: AbortSignal) => {
@@ -578,8 +659,8 @@
   ]);
   const clOpts = $derived(toOpts(CHANGELOG_OPTS, s.changelogFilter));
   const fuzzyOps = $derived([
-    { value: "and", label: s.fuzzyOpAnd },
-    { value: "or", label: s.fuzzyOpOr },
+    { value: "and" as const, label: s.fuzzyOpAnd },
+    { value: "or" as const, label: s.fuzzyOpOr },
   ]);
   const onLoc = (locale: S.Locale) => {
     if (locale === qs.locale) return;
@@ -635,18 +716,31 @@
     if (!isSm.current && qs.q.trim() && qDraft === qs.q) fPatch({ operator: next });
   };
   const onCs = (e: InEv) => (csDraft = e.currentTarget.checked);
-  const togHist = () => fPatch({ include_history: !qs.include_history });
+  const onScope = (scope: S.TextScope) => {
+    if (scope === qs.scope) return;
+    fPatch({
+      scope,
+      as_of_version: null,
+      ...(S.scopeSupportsLiveRefs(scope) ? {} : NO_LIVE_REFS),
+      ...(S.scopeSupportsLastSeen(scope) ? {} : NO_LS),
+    });
+  };
+  const onAsOf = (v: string) => {
+    if (!v || (qs.scope === "snapshot" && v === qs.as_of_version)) return;
+    fPatch({ scope: "snapshot", as_of_version: v, ...NO_LIVE_REFS, ...NO_LS });
+  };
+  const onScopeSelect = (val: string) => {
+    if (val.startsWith("snapshot:")) {
+      const ver = val.slice("snapshot:".length);
+      if (ver) onAsOf(ver);
+      return;
+    }
+    onScope(val as S.TextScope);
+  };
   const togTray = () => (trayOpen = !trayOpen);
   const onQIn = (ev: InEv) =>
     effMode === "fuzzy" ? (qDraft = ev.currentTarget.value) : (keyDraft = ev.currentTarget.value);
   const onQClr = () => (effMode === "fuzzy" ? (qDraft = "") : (keyDraft = ""));
-  const modeHref = $derived.by(() => {
-    const [include_history, changelog] = [
-      isCl && effQs.include_history,
-      isCl ? null : ("all" as const),
-    ];
-    return buildUrl({ ...effQs, include_history, changelog, page: 1 }, !isCl);
-  });
   const spkFetch = $derived(acFetch<T.SpeakerSummary>("speakers", { locale: qs.locale }));
   const colFetch = $derived(
     acFetch<T.CollectionSearchHit>("collections", { locale: qs.locale, include_series: "0" }),
@@ -695,20 +789,7 @@
     onclear: onQClr,
     class: "min-w-0 flex-1 [&_input]:h-10 sm:[&_input]:h-8",
   };
-  const HIST_A = {
-    id: "filter-include-history",
-    type: "checkbox",
-    onchange: togHist,
-    class: HIST_IN,
-  } as const;
-  const mobileToolsCount = $derived(
-    activeCount +
-      Number(!isCl && qs.include_history) +
-      Number(isCl && Boolean(qs.changelog) && qs.changelog !== "all") +
-      Number(!isKeyMode && qs.sort !== null && qs.sort !== (hasQuery ? "relevance" : "newest")) +
-      Number(effMode === "fuzzy" && opDraft !== "and") +
-      Number(!isKeyMode && limit !== 50),
-  );
+  const mobileToolsCount = $derived(activeCount + Number(effMode === "fuzzy" && opDraft !== "and"));
   const badgeCount = $derived(isSm.current ? activeCount : mobileToolsCount);
   const trayC = $derived(trayOpen ? "search-filter-tray" : undefined);
   const trayV = $derived(trayOpen || badgeCount > 0 ? "accent" : undefined);
@@ -732,16 +813,30 @@
     const click = () => !disabled && fPatch({ ref_kinds: toggleOrd(qs.ref_kinds, REF_KINDS, k) });
     return { ...chipBtn(on, click, "ui-toggle-chip", on && !disabled), disabled };
   };
-  const fsRadioA = (value: "value" | "pair") => {
-    const checked = qs.first_seen_kind === value;
-    const onchange = () => !checked && fPatch({ first_seen_kind: value });
-    return { ...R_BASE, value, checked, onchange };
-  };
   const verSel = (b: "min" | "max", val: string | null) => {
-    const [id, value, options] = [`filter-version-${b}`, val ?? "", versionOpts];
+    const [id, value, options] = [
+      `filter-version-${b}`,
+      val ?? "",
+      b === "min" ? versionMinOpts : versionMaxOpts,
+    ];
+    const ariaLabel = b === "min" ? f.versionMin : f.versionMax;
     const onchange = (v: string) =>
-      fPatch(b === "min" ? { first_seen_min: v || null } : { first_seen_max: v || null });
-    return { ...V_BASE, id, value, options, onchange };
+      fPatch({
+        first_seen_kind: "value",
+        ...(b === "min" ? { first_seen_min: v || null } : { first_seen_max: v || null }),
+      });
+    return { ...V_BASE, id, value, options, ariaLabel, onchange };
+  };
+  const lsSel = (b: "min" | "max", val: string | null) => {
+    const [id, value, options] = [
+      `filter-last-seen-${b}`,
+      val ?? "",
+      b === "min" ? versionMinOpts : versionMaxOpts,
+    ];
+    const ariaLabel = b === "min" ? f.versionMin : f.versionMax;
+    const onchange = (v: string) =>
+      fPatch(b === "min" ? { last_seen_min: v || null } : { last_seen_max: v || null });
+    return { ...V_BASE, id, value, options, ariaLabel, onchange };
   };
   function acM(id: string, label: string, placeholder: string, value: string) {
     return { id, label, placeholder, value };
@@ -753,8 +848,9 @@
   const exAc = $derived(
     acM("filter-excel-input", f.excelFile, f.excelPlaceholder, qs.excel_filename ?? ""),
   );
-  const exHint = $derived(dlgActive ? f.disabledByDialogue : null);
-  const exOpt = $derived({ optionLang: "en", disabled: dlgActive, hint: exHint });
+  const exDisabled = $derived(!liveRefsAllowed || dlgActive);
+  const exHint = $derived(!liveRefsAllowed ? null : dlgActive ? f.disabledByDialogue : null);
+  const exOpt = $derived({ optionLang: "en", disabled: exDisabled, hint: exHint });
   const spk1 = { getItemKey: spkName, getItemLabel: spkName, getItemMeta: spkMeta };
   const spk2 = { onSelect: onSpk, onClear: clrSpk };
   const col1 = { getItemKey: colKey, getItemLabel: colLabel, getItemMeta: colMeta };
@@ -771,8 +867,6 @@
     readonly in_latest_rel: boolean;
     readonly in_latest_beta: boolean;
   }) => isItemLiveInChannel(item, qs.channel);
-  const hitBadgeKind = (hit: Hit) =>
-    isCl ? hit.change?.kind : qs.include_history && !isLiveInChannel(hit) ? "removed" : null;
   const deferKey = (i: number) => i >= DOC_KEYS_DEFER_AFTER_INDEX;
   const errKeys = $derived(fmt(cm.loadError, { target: kd.title }));
   function keyInfo(hit: Hit, k: HKey, dupes: StrSet, scope: string, alt?: Alt, dm: Dm = "diff") {
@@ -1020,50 +1114,21 @@
     </form>
   </search>
 {/snippet}
-{#snippet secondaryControls()}
-  {#if isCl}
-    <UI.SegmentedToggle {...clSegA} ariaLabel={cm.filters} size="md" />
-  {:else}
-    <label for="filter-include-history" class={HIST_LBL}>
-      <input {...HIST_A} checked={qs.include_history} />{s.includeHistory}
-    </label>
-  {/if}
-  {#if isCl || !isKeyMode}
-    {const ModeIcon = $derived(isCl ? Ic.Search : Ic.FileDiff)}
-    <UI.AppLink href={modeHref} prefetch data-variant="subtle" class={MODE_BTN}>
-      <ModeIcon class="size-3.5" />{isCl ? s.searchInAllText : s.searchInChangelog}
-    </UI.AppLink>
-  {/if}
-{/snippet}
 {#snippet filterTray()}
   <div
     id="search-filter-tray"
     class="ui-panel-subtle ui-stack rounded-xl border-border p-3.5 sm:p-4"
   >
-    {#if !isSm.current}
-      <div class="ui-stack-sm border-b border-border-subtle pb-3">
-        <div class="ui-row">
-          {@render secondaryControls()}
-        </div>
-        {#if !isKeyMode}
-          <div class="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
-            {#if effMode === "fuzzy"}
-              {@render UI.selectField({
-                ...opSel,
-                ariaLabel: opAria,
-                onchange: onOp,
-                class: "w-full",
-              })}
-            {/if}
-            <div class="flex items-center gap-1.5">
-              <label for="filter-sort" class="ui-kicker shrink-0">{cm.sortLabel}</label>
-              {@render UI.selectField({ ...sortSel, onchange: onSort, class: "min-w-0 flex-1" })}
-            </div>
-          </div>
-          {#if total > 0}
-            {@render pageSizeToggle([25, 50, 100], limit, (l) => patch({ limit: l }))}
-          {/if}
-        {/if}
+    {#if !isSm.current && effMode === "fuzzy"}
+      <div class="ui-between gap-2 border-b border-border-subtle pb-3">
+        <span class="text-[0.8125rem] font-semibold text-foreground">{f.fuzzyMatchMode}</span>
+        <UI.SegmentedToggle
+          options={fuzzyOps}
+          value={opDraft}
+          onSelect={onOp}
+          ariaLabel={f.fuzzyMatchMode}
+          size="sm"
+        />
       </div>
     {/if}
     <div class="ui-stack-sm">
@@ -1090,7 +1155,7 @@
       </div>
     </div>
     {#if !isKeyMode}
-      <div class="grid gap-4 md:grid-cols-2">
+      {#snippet refKindsSection()}
         <div class="ui-stack-sm">
           <span class="text-[0.8125rem] font-semibold text-foreground md:text-xs">
             {f.refKinds}
@@ -1100,30 +1165,44 @@
               <button {...refBtnA(kind)}>{f.refKindLabels[kind]}</button>
             {/each}
           </div>
+          {#if !liveRefsAllowed}
+            <p class="text-xs text-muted-foreground">{f.disabledByScope}</p>
+          {/if}
         </div>
+      {/snippet}
+      {#snippet firstSeenSection()}
         <div class="ui-stack-sm">
-          <div class="ui-between">
+          <span class="text-[0.8125rem] font-semibold text-foreground md:text-xs">
+            {f.firstSeen}
+          </span>
+          <div class="flex items-center gap-2">
+            {@render UI.selectField(verSel("min", qs.first_seen_min))}
+            <span class="shrink-0 text-muted-foreground" aria-hidden="true">—</span>
+            {@render UI.selectField(verSel("max", qs.first_seen_max))}
+          </div>
+        </div>
+      {/snippet}
+      {#if lastSeenAllowed}
+        {@render refKindsSection()}
+        <div class="grid gap-4 md:grid-cols-2">
+          {@render firstSeenSection()}
+          <div class="ui-stack-sm">
             <span class="text-[0.8125rem] font-semibold text-foreground md:text-xs">
-              {f.firstSeen}
+              {f.lastSeen}
             </span>
-            <div class="ui-row gap-3 text-[0.8125rem] text-foreground md:text-xs">
-              {#each [["value", f.firstSeenValue], ["pair", f.firstSeenPair]] as const as [kind, label] (kind)}
-                <label class="inline-flex cursor-pointer items-center gap-1.5">
-                  <input {...fsRadioA(kind)} />{label}
-                </label>
-              {/each}
+            <div class="flex items-center gap-2">
+              {@render UI.selectField(lsSel("min", qs.last_seen_min))}
+              <span class="shrink-0 text-muted-foreground" aria-hidden="true">—</span>
+              {@render UI.selectField(lsSel("max", qs.last_seen_max))}
             </div>
           </div>
-          <div class="grid grid-cols-2 gap-2">
-            {#each [["min", f.versionMin, qs.first_seen_min], ["max", f.versionMax, qs.first_seen_max]] as const as [b, label, val] (b)}
-              <div class="ui-stack-xs">
-                <label for={`filter-version-${b}`} class="ui-kicker">{label}</label>
-                {@render UI.selectField(verSel(b, val))}
-              </div>
-            {/each}
-          </div>
         </div>
-      </div>
+      {:else}
+        <div class="grid gap-4 md:grid-cols-2">
+          {@render refKindsSection()}
+          {@render firstSeenSection()}
+        </div>
+      {/if}
       <div class="grid gap-4 md:grid-cols-3">
         <AutocompleteInput {...spkAc} {...dlgAc} fetchItems={spkFetch} {...spk1} {...spk2} />
         <AutocompleteInput {...colAc} {...dlgAc} fetchItems={colFetch} {...col1} {...col2} />
@@ -1132,9 +1211,62 @@
     {/if}
   </div>
 {/snippet}
+{#snippet scopeControl()}
+  <div
+    role="group"
+    aria-label={s.scopeLabel}
+    data-seg-size="md"
+    class="ui-seg h-auto min-h-8 w-full items-stretch sm:w-auto"
+  >
+    {#if isVersionScope}
+      <div class={SCOPE_SEL_WRAP}>
+        <span aria-hidden="true" class="pointer-events-none inline-flex items-center gap-1">
+          <span>{activeVersionLabel}</span>
+          <Ic.ChevronDown class="size-3.5 shrink-0 opacity-85" />
+        </span>
+        <select
+          id="filter-scope"
+          value={scopeSelectVal}
+          aria-label={s.scopeVersionPickerAria}
+          onchange={(e) => onScopeSelect(e.currentTarget.value)}
+          class="absolute inset-0 size-full cursor-pointer text-base opacity-0 outline-none"
+        >
+          {#each scopeVersionOpts as opt (opt.value)}
+            <option value={opt.value} disabled={opt.disabled} lang={opt.lang}>{opt.label}</option>
+          {/each}
+        </select>
+      </div>
+    {:else}
+      <button
+        {...BTN}
+        aria-pressed={false}
+        onclick={() => onScope("latest")}
+        class={cn(SCOPE_ITEM, SCOPE_OFF)}
+      >
+        {latestCompactLabel}
+      </button>
+    {/if}
+    <button
+      {...BTN}
+      aria-pressed={qs.scope === "all"}
+      onclick={() => onScope("all")}
+      class={cn(SCOPE_ITEM, qs.scope === "all" ? SCOPE_ON : SCOPE_OFF)}
+    >
+      {s.scopes.all}
+    </button>
+    <button
+      {...BTN}
+      aria-pressed={qs.scope === "removed"}
+      onclick={() => onScope("removed")}
+      class={cn(SCOPE_ITEM, qs.scope === "removed" ? SCOPE_ON : SCOPE_OFF)}
+    >
+      {s.scopes.removed}
+    </button>
+  </div>
+{/snippet}
 {#snippet filterBar()}
   <div class="flex flex-col gap-2.5 border-t border-border-subtle pt-2.5 sm:pt-3">
-    <div class={isSm.current ? "ui-row" : "flex items-center justify-between gap-2"}>
+    <div class="flex flex-wrap items-center justify-between gap-2 sm:justify-start">
       {@render UI.localeSwitcher(qs.locale, onLoc, undefined, {
         secondary: {
           active: qs.secondary_locale !== null,
@@ -1142,24 +1274,27 @@
           loading: pendingSecondary,
         },
       })}
-      {#if isSm.current}
-        {@render secondaryControls()}
-        <div class="ui-row ml-auto">
-          {#if !isKeyMode}
-            <div class="inline-flex items-center gap-1.5">
-              <label for="filter-sort" class="ui-kicker">{cm.sortLabel}</label>
-              {@render UI.selectField({ ...sortSel, onchange: onSort })}
-            </div>
-          {/if}
-          <button {...trayA} data-variant={trayV} onclick={togTray} class="ui-btn">
-            <Ic.SlidersHorizontal class="size-3.5" />{trayLbl}
-          </button>
-        </div>
-      {:else}
-        <button {...trayA} data-variant={trayV} onclick={togTray} class="ui-btn">
-          <Ic.SlidersHorizontal class="size-3.5" />{trayLbl}
-        </button>
-      {/if}
+      <div class="order-3 w-full sm:order-none sm:w-auto">
+        {#if isCl}
+          <UI.SegmentedToggle
+            {...clSegA}
+            ariaLabel={cm.filters}
+            size="md"
+            class="w-full sm:w-auto"
+            buttonClass="flex-1 sm:flex-none"
+          />
+        {:else}
+          {@render scopeControl()}
+        {/if}
+      </div>
+      <button
+        {...trayA}
+        data-variant={trayV}
+        onclick={togTray}
+        class="ui-btn order-2 sm:order-none sm:ml-auto"
+      >
+        <Ic.SlidersHorizontal class="size-3.5" />{trayLbl}
+      </button>
     </div>
     {#if trayOpen}{@render filterTray()}{/if}
     {#if activeCount > 0}
@@ -1176,6 +1311,37 @@
       </div>
     {/if}
   </div>
+{/snippet}
+{#snippet hitLifecycleBadges(hit: Hit)}
+  {#if isCl}
+    {@render UI.changeBadge(hit.change?.kind)}
+    {@render UI.firstSeenBadge(hit.value_first_seen)}
+  {:else if qs.scope !== "latest" && !isLiveInChannel(hit)}
+    {#if hit.value_last_seen}
+      {const span = $derived(
+        hit.value_first_seen === hit.value_last_seen
+          ? hit.value_first_seen
+          : `${hit.value_first_seen}–${hit.value_last_seen}`,
+      )}
+      <span
+        class="ui-badge font-mono"
+        data-tone="del"
+        data-size="md"
+        title={fmt(r.retiredSpanTooltip, {
+          first: hit.value_first_seen,
+          last: hit.value_last_seen,
+          channel: chName,
+        })}
+      >
+        {fmt(r.retiredSpanBadge, { span })}
+      </span>
+    {:else}
+      {@render UI.changeBadge("removed")}
+      {@render UI.firstSeenBadge(hit.value_first_seen)}
+    {/if}
+  {:else}
+    {@render UI.firstSeenBadge(hit.value_first_seen)}
+  {/if}
 {/snippet}
 {#snippet refChip(chip: RefChip, priLang: string)}
   {const ChipIcon = $derived(chip.kind === "excel" ? Ic.Table2 : Ic.MessagesSquare)}
@@ -1230,7 +1396,7 @@
         <div class="flex min-w-0 items-center gap-1.5">
           <code lang="en" class={KEY_C}>{k.text_key}</code>
           {@render UI.copyBtn(BT.copyProps(cb, `key:${ki.expKey}`, k.text_key, r.copyKey))}
-          {#if !isCl && qs.include_history && isLiveInChannel(hit) && !isLiveInChannel(k)}
+          {#if !isCl && qs.scope !== "latest" && isLiveInChannel(hit) && !isLiveInChannel(k)}
             {@render UI.changeBadge("removed", "px-1.5")}
           {/if}
         </div>
@@ -1300,8 +1466,7 @@
             {/if}
           </span>
         {/if}
-        {@render UI.changeBadge(hitBadgeKind(hit))}
-        {@render UI.firstSeenBadge(hit.value_first_seen)}
+        {@render hitLifecycleBadges(hit)}
       </div>
       {#if hi.anyD || !qs.secondary_locale}
         <div class="flex shrink-0 items-center gap-1.5">
@@ -1386,8 +1551,7 @@
           {const d = $derived(drawerInfo)}
           <div class="ui-row-sm gap-1 sm:gap-1.5">
             {@render UI.sourceBadges(keysHit.text_source, keysHit.locale, qs.channel)}
-            {@render UI.changeBadge(hitBadgeKind(keysHit))}
-            {@render UI.firstSeenBadge(keysHit.value_first_seen)}
+            {@render hitLifecycleBadges(keysHit)}
           </div>
           {#if d.dTitle}<p lang={d.dLang} title={d.dTitle} class={DRW_TTL}>{d.dTitle}</p>{/if}
           {#if d.dPreview}<p lang={d.dLang} class={DRW_PREV}>{d.dPreview}</p>{/if}
@@ -1477,10 +1641,18 @@
     })}
   {:else if response !== null}
     <div class={cn("ui-stack gap-3 transition-opacity sm:gap-4", modeLoading && "opacity-60")}>
-      <div class="ui-between text-xs text-muted-foreground">
+      <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span class="ui-meta">{summaryText}</span>
-        {#if isSm.current && !isKeyMode && total > 0}
-          {@render pageSizeToggle([25, 50, 100], limit, (l) => patch({ limit: l }))}
+        {#if !isKeyMode}
+          <div class="ui-row-sm ml-auto">
+            <div class="inline-flex items-center gap-1.5">
+              <label for="filter-sort" class="ui-kicker shrink-0">{cm.sortLabel}</label>
+              {@render UI.selectField({ ...sortSel, onchange: onSort })}
+            </div>
+            {#if isSm.current && total > 0}
+              {@render pageSizeToggle([25, 50, 100], limit, (l) => patch({ limit: l }))}
+            {/if}
+          </div>
         {/if}
       </div>
       {#if !shownHits.length}
@@ -1503,6 +1675,11 @@
         </div>
         {#if !isKeyMode && total > 0}
           <PaginationBar {page} {total} {limit} maxOffset={p.maxSearchOffset} {buildPageUrl} />
+          {#if !isSm.current}
+            <div class="flex justify-center sm:hidden">
+              {@render pageSizeToggle([25, 50, 100], limit, (l) => patch({ limit: l }))}
+            </div>
+          {/if}
         {/if}
       {/if}
     </div>

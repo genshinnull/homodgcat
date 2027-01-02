@@ -40,10 +40,11 @@ _LIMIT_FIELDS = tuple(f.name for f in msgspec.structs.fields(QueryLimits))
 _EXACT_PROBE, _EXACT_256 = "exact_match_probe", "风" * qm.MAX_SEARCH_QUERY_CHARS
 _REP, _DIFF, _ER = msgspec.structs.replace, compute_diff_blocks, encode_ruby_annotations
 _ve = partial(ar, ValueError, match=None)
-_SR_S = """ch:channel hist:include_history cl:changelog srcs:text_sources fsk:first_seen_kind
-fmin:first_seen_min fmax:first_seen_max rk:ref_kinds xl:excel_filename spk:speaker_name
-rid:talk_role_id cid:collection_id chap:chapter_id act:activity_id sec:secondary_locale
-lim:limit off:offset klim:key_limit ck:change_kind old:old_doc_id loc:locale"""
+_SR_S = """ch:channel sc:scope as_of:as_of_version cl:changelog srcs:text_sources
+fsk:first_seen_kind fmin:first_seen_min fmax:first_seen_max lmin:last_seen_min lmax:last_seen_max
+rk:ref_kinds xl:excel_filename spk:speaker_name rid:talk_role_id cid:collection_id
+chap:chapter_id act:activity_id sec:secondary_locale lim:limit off:offset klim:key_limit
+ck:change_kind old:old_doc_id loc:locale"""
 _SR_K = {a: b for p in _SR_S.split() for a, b in (p.split(":"),)}
 
 type _L = Locale
@@ -168,7 +169,9 @@ class _W:
         self.s.close()
 
     def q(self, query: _Q = None, lc: _L = "CHS", /, **kw: object) -> _SR:
-        k = {"xl": self.xl, "lim": 100} | kw if self.xl else kw
+        k = ({"xl": self.xl, "lim": 100} | kw) if self.xl else dict(kw)
+        if "hist" in k:
+            k["scope"] = "all" if k.pop("hist") else "latest"
         m = {_SR_K.get(a, a): b for a, b in k.items()}
         return self.s.text.search(_REP(_REQ(query=query, locale=lc), **m))
 
@@ -176,14 +179,35 @@ class _W:
         return self.q(query, lc, **kw).hits[0]
 
     def dk(self, did: int, /, **kw: object) -> qm.DocKeysResponse:
-        m = {_SR_K.get(k, k): v for k, v in kw.items()}
+        k = dict(kw)
+        if "hist" in k:
+            k["scope"] = "all" if k.pop("hist") else "latest"
+        m = {_SR_K.get(a, a): v for a, v in k.items()}
         return self.s.text.doc_keys(_REP(qm.DocKeysRequest(doc_id=did), **m))
 
-    def lk(self, k: str, lc: _L = "CHS", sc: _OS = None, m: str = "R", sec: _OL = None) -> _SR:
+    def lk(
+        self,
+        k: str,
+        lc: _L = "CHS",
+        sc: _OS = None,
+        m: str = "R",
+        sec: _OL = None,
+        *,
+        scope: qm.TextScope | None = None,
+        as_of: _OT = None,
+    ) -> _SR:
         ch = cast("_C", {"R": "REL", "H": "REL", "B": "BETA", "BH": "BETA"}.get(m, m))
-        h = m in ("H", "BH")
+        eff_scope: qm.TextScope = (
+            scope if scope is not None else ("all" if m in ("H", "BH") else "latest")
+        )
         return self.s.text.lookup_key(
-            k, locale=lc, text_source=sc, channel=ch, include_history=h, secondary_locale=sec
+            k,
+            locale=lc,
+            text_source=sc,
+            channel=ch,
+            scope=eff_scope,
+            as_of_version=as_of,
+            secondary_locale=sec,
         )
 
     def hi(self, k: str, lc: _L = "CHS", sc: _S = "TextMap", c: _C = "REL", sec: _OL = None) -> _H:
@@ -369,7 +393,13 @@ BETA\t1\t旧版蒙德诗歌|新版蒙德诗歌|测试版初稿蒙德诗歌|测�
     k0, sec = res.hits[0].keys[0], res.hits[0].keys[0].secondary
     assert (res.total, res.secondary_locale, k0.text_key) == (1, "EN", str(fx.TM_STABLE_RUBY))
     assert sec is not None and "Venti" in sec.text and sec.rubies[0].text == "DAnemo"
-    assert _ck(sec, version_spans="0.9-7.2", pair_first_seen="0.9", change=None)
+    assert _ck(
+        sec,
+        version_spans="0.9-7.2",
+        span_ranges=[qm.VersionSpanRange(start_seq=0, end_seq=2)],
+        pair_first_seen="0.9",
+        change=None,
+    )
     with _open(compiled_bundle_rel_only[0]) as rw:
         rel_r, sr_k = rw.q(_ex("蒙德诗歌"), ch="REL"), str(fx.TM_STABLE_RUBY)
         assert _pl(rel_r.hits, "text") == ["新版蒙德诗歌"]
@@ -571,9 +601,9 @@ anecdote:50\tanecdote\t\t50\t100\tExactText||anecdote:100\tanecdote\t\t100\t序\
             b.collection("REL", cid, ck_, (tc, te), **fx.row(ckw, (qf or None, n, n, 1, 1)))
         b.quest("REL", 999, chapter_id=1, seq=0).activity("REL", 888, "无对话活动", "No Talk Event")
         xl_n = ["AlphaItemConfig", "Item", "ItemExcelConfigData", "ZetaConfig", "BetaOnlyConfig"]
-        fk = "file_id filename filename_lower in_rel in_beta"
+        fk = "file_id filename filename_lower span_id in_rel in_beta"
         for i, fn in enumerate(xl_n, 1):
-            b.insert("excel_files", fx.row(fk, (i, fn, fn.casefold(), int(i < 5), int(i == 5))))
+            b.insert("excel_files", fx.row(fk, (i, fn, fn.casefold(), 1, int(i < 5), int(i == 5))))
     finally:
         b.commit_close()
     with _open(out) as acs:
@@ -637,8 +667,8 @@ added_speakers modified_speakers"""
     assert dec(enc(browse), type=_REQ) == browse and '"mode":"fuzzy"' in fw
     assert dec(fw, type=_REQ) == fuzzy and dec(ew, type=_REQ) == ex_req
     assert all(tag in ew for tag in ('"mode":"exact"', '"op":"and"', '"op":"or"', '"op":"term"'))
-    rk = "query locale channel include_history changelog sort limit offset key_limit total hits"
-    rv = (nested, "EN", "REL", False, None, "relevance", 20, 0, 5, 0, [])
+    rk = "query locale channel scope as_of_version changelog sort limit offset key_limit total hits"
+    rv = (nested, "EN", "REL", "latest", None, None, "relevance", 20, 0, 5, 0, [])
     resp = _mc(qm.SearchResponse, rk, rv)
     assert dec(enc(resp), type=qm.SearchResponse) == resp
     b_m = {"sr": _REQ, "tq": qm.TextQuery, "ee": qm.ExactExpr}
@@ -720,14 +750,17 @@ k_both_mod\t5\t2\tB||k_both_mod\t108\t102\tB,E"""
     vs = ("7.1", "7.2", ("7.2.50", True))
     cls_ = [cl("k_both_mod", 102, 101, loc="EN", diff_json=encode_diff_json(d_en))]
     bdir = _qb(tmp_path / "sec_cl", vs, dt2, tr2, cl2, trs=m_trs, cls=cls_, rt=rt)
-    sk_s = "doc_id text rubies version_spans pair_first_seen change"
+    sk_s = "doc_id text rubies version_spans span_ranges pair_first_seen change"
+    v_seq = {"7.1": 0, "7.2": 1, "7.2.50": 2}
 
     def sm(ks: Sequence[qm.HydratedKey]) -> dict[str, qm.SecondaryText | None]:
         return {k.text_key: k.secondary for k in ks}
 
     def st(d: int, t: str, ch: object = None, rb: str = "", sp: str = "7.2") -> qm.SecondaryText:
         rbs = _rb([rb], "EN") if rb else []
-        return _mc(qm.SecondaryText, sk_s, (d, t, rbs, sp, sp.partition("-")[0], ch))
+        a, _, b = sp.partition("-")
+        sr = [qm.VersionSpanRange(start_seq=v_seq[a], end_seq=v_seq[b or a])]
+        return _mc(qm.SecondaryText, sk_s, (d, t, rbs, sp, sr, a, ch))
 
     def mc_(o: int, d: list[qm.DiffBlock], rb: str = "") -> qm.ModifiedChange:
         return qm.ModifiedChange(old_doc_id=o, old_rubies=_rb([rb], "EN") if rb else [], diff=d)
@@ -760,9 +793,11 @@ k_both_mod\t5\t2\tB||k_both_mod\t108\t102\tB,E"""
             assert all((x := rm[k]) is not None and x.change is None for k in present)
             assert rm["k_mod_missing"] is None
         hr, lk = w.q(_ex("仅历史中文"), hist=True, sec="EN"), w.lk("k_both_mod", m="H", sec="EN")
-        ls0 = lk.hits[0].keys[0].secondary
+        ls0, ls1 = lk.hits[0].keys[0].secondary, lk.hits[1].keys[0].secondary
         assert (hr.total, hr.secondary_locale, hr.hits[0].keys[0].secondary) == (1, "EN", None)
-        assert _pl(lk.hits, "doc_id") == [2, 1] and lk.hits[1].keys[0].secondary is None
+        assert _pl(lk.hits, "doc_id") == [2, 1] and ls1 == st(
+            101, "Old shield text", None, "oldnote", "7.1"
+        )
         h1, h2 = w.hi("k_both_mod"), w.hi("k_both_mod", sec="EN")
         hb, hm = w.hi("k_both_mod", c="BETA", sec="EN"), w.hi("k_mod_missing", sec="EN")
         s2, sb = h2.secondary_entries, hb.secondary_entries
@@ -852,9 +887,10 @@ record_count_rel byte_size_rel"""
     assert s_sec.diff and mo.records and all(r.change_kind == "modified" for r in mo.records)
     _vk(ex, "get_file:secondary_locale=CHS|get_diff:secondary_locale=CHS", _XL)
     rn, rb = ex.get_raw_content(f"{_XL}.json")
-    an, al_, ak_, at_ = ex.get_file_annotations(f"{_XL}.json")
+    an, al_, ak_, at_, afs_ = ex.get_file_annotations(f"{_XL}.json")
     assert (rn, rb.decode(), an) == (_XL, full.content, _XL) and at_[ki.text_key] == "新版蒙德诗歌"
     assert (al_, ak_) == (_pl(full.annotations, "line"), _pl(full.annotations, "text_key"))
+    assert set(afs_) == set(at_) and isinstance(afs_[ki.text_key], int)
     assert ex.get_file_annotations(_XL, locale="EN")[3][ki.text_key] == "New Mondstadt ballad"
     ms_nf = "get_file|get_diff|get_raw_content|get_file_annotations"
     _vk(ex, ms_nf, "NoSuchExcelConfigData", exc=KeyError)
@@ -1486,7 +1522,10 @@ get_conversation\tquest:1/talk:1\tquest:999999999/talk:1||get_activity\t{_ACT}\t
         assert _pl(cr.hits[2].keys[0].excel_refs, "filename") == ["ItemExcelConfigData"]
         assert _pl(rh.hits, "doc_id") == [1, 4] and _pl(bh.hits, "doc_id") == [5, 1, 4]
         assert bh.secondary_locale == "EN" and s0 is not None and s0.text == "Shared EN text"
-        assert (bh.hits[1].keys[0].secondary, bh.hits[2].keys[0].secondary) == (None, None)
+        s1 = bh.hits[1].keys[0].secondary
+        assert (
+            s1 is not None and s1.text == "Shared EN text" and bh.hits[2].keys[0].secondary is None
+        )
 
 
 def test_speaker_name_filter_dedup_metadata_and_chapter_merge(tmp_path: Path) -> None:
@@ -1631,3 +1670,309 @@ talk_type:FREE\tCHS\ttalk_type\t0\t自由对话"""
         assert ac_a[0].direct_collection_id == "activity_talk:2001"
         assert (ace("chapter:10")[0].chapter_id, ace("activity:2001")[0].activity_id) == (10, 2001)
         assert _ck(at0, match_kind="collection", collection_id="activity_talk:2001")
+
+
+def test_temporal_scopes_bilingual_subtitle_carryover_and_excel_spans(
+    _rb_s: _W, tmp_path: Path
+) -> None:
+    vr = qm.VersionSpanRange
+    vs: tuple[fx.VersionSpec, ...] = (
+        ("0.9", True, False),
+        ("7.1", True, True),
+        ("7.2", True, True),
+        ("7.2.50", True, False),
+    )
+
+    def _d(
+        did: int, txt: str, mask: int, loc: _L = "CHS", src: _S = "TextMap"
+    ) -> bm.DistinctTextRow:
+        rel_bit = 1 << 2
+        beta_bit = (1 << 2) if src == "Subtitle" else (1 << 3)
+        return dt(
+            did,
+            txt,
+            loc,
+            src,
+            mask=mask,
+            rel=bool(mask & rel_bit),
+            beta=bool(mask & beta_bit),
+            hr=bool(mask & 0b0111),
+        )
+
+    def _r(did: int, key: str, mask: int, loc: _L = "CHS", src: _S = "TextMap") -> bm.TextRecordRow:
+        rel_bit = 1 << 2
+        beta_bit = (1 << 2) if src == "Subtitle" else (1 << 3)
+        return tr(
+            did,
+            key,
+            loc,
+            src,
+            mask=mask,
+            rel=bool(mask & rel_bit),
+            beta=bool(mask & beta_bit),
+            hr=bool(mask & 0b0111),
+        )
+
+    dts = [
+        _d(1, "共享持久文案", 0b1111),
+        _d(2, "三测绝版文案", 0b0001),
+        _d(3, "正式服在测试服被移除", 0b0110),
+        _d(4, "继承过场字幕", 0b0110, src="Subtitle"),
+        _d(5, "已删除旧字幕", 0b0010, src="Subtitle"),
+        _d(6, "测试服新增文案", 0b1000),
+        _d(7, "跨版本中文", 0b0111),
+        _d(8, "平局中文", 0b0110),
+        _d(9, "测试服隔离中文", 0b1010),
+        _d(10, "七点二新表文本", 0b0100),
+        _d(102, "CBT3 retired EN", 0b0001, loc="EN"),
+        _d(107, "Short overlap EN", 0b0001, loc="EN"),
+        _d(108, "Long overlap EN", 0b0110, loc="EN"),
+        _d(109, "Tie retired EN", 0b0010, loc="EN"),
+        _d(110, "Tie live EN", 0b0100, loc="EN"),
+        _d(111, "Beta only EN", 0b1000, loc="EN"),
+    ]
+    trs = [
+        _r(1, "k_persist_dl", 0b1111),
+        _r(1, "k_persist_xl", 0b1111),
+        _r(1, "k_rotated", 0b0011),
+        _r(2, "k_cbt3", 0b0001),
+        _r(3, "k_rel_only_val", 0b0110),
+        _r(4, "k_sub_carry", 0b0110, src="Subtitle"),
+        _r(5, "k_sub_old", 0b0010, src="Subtitle"),
+        _r(6, "k_beta_new", 0b1000),
+        _r(7, "k_bilingual_ov", 0b0111),
+        _r(8, "k_bilingual_tie", 0b0110),
+        _r(9, "k_bilingual_beta_iso", 0b1010),
+        _r(10, "k_v72_xl", 0b0100),
+        _r(102, "k_cbt3", 0b0001, loc="EN"),
+        _r(107, "k_bilingual_ov", 0b0001, loc="EN"),
+        _r(108, "k_bilingual_ov", 0b0110, loc="EN"),
+        _r(109, "k_bilingual_tie", 0b0010, loc="EN"),
+        _r(110, "k_bilingual_tie", 0b0100, loc="EN"),
+        _r(111, "k_bilingual_beta_iso", 0b1000, loc="EN"),
+    ]
+    payload = [{"id": 1, "aTextMapHash": "k_persist_xl", "bTextMapHash": "k_v72_xl"}]
+    raw_xl = xl_loc.format_canonical_excel_json(payload)
+    xl_lines = raw_xl.decode("utf-8").splitlines()
+    lh = [
+        (i, k)
+        for i, ln in enumerate(xl_lines, 1)
+        for k in ("k_persist_xl", "k_v72_xl")
+        if f'"{k}"' in ln
+    ]
+    fn_xl = "EraSpanExcelConfigData"
+    ef_row = bm.ExcelFileRow(
+        file_id=1,
+        filename=fn_xl,
+        in_rel=True,
+        in_beta=True,
+        line_count_rel=len(xl_lines),
+        line_count_beta=len(xl_lines),
+        hash_count_rel=len(lh),
+        hash_count_beta=len(lh),
+        version_mask=0b1110,
+        record_count_rel=1,
+        record_count_beta=1,
+        byte_size_rel=len(raw_xl),
+        byte_size_beta=len(raw_xl),
+    )
+    ec_rows = [
+        bm.ExcelFileContentRow(
+            filename=fn_xl,
+            channel=ch,
+            line_count=len(xl_lines),
+            byte_size=len(raw_xl),
+            content_zstd=xl_loc.compress_excel_bytes(raw_xl),
+            line_hashes_zstd=xl_loc.encode_line_hashes(lh),
+        )
+        for ch in ("REL", "BETA")
+    ]
+    ed_row = bm.ExcelDiffRow(
+        channel="REL",
+        locale="CHS",
+        filename=fn_xl,
+        change_kind="modified",
+        added_records=1,
+        removed_records=0,
+        modified_records=0,
+    )
+    xrs = [xref("k_persist_xl", fn_xl, beta=True, line=lh[0][0], cnt=1)]
+    xrs.append(xref("k_v72_xl", fn_xl, beta=False, line=lh[1][0], cnt=1))
+    dlg = dfx.dlg_result(
+        speakers=[dfx.spk(1, "派蒙", "Paimon", lines=1)],
+        collections=[dfx.coll("reminder", "reminder", "提示", "Reminder", sort_order=1, lines=1)],
+        conversations=[dfx.conv(1, "reminder/1", "reminder", source_kind="reminder", lines=1)],
+        dialogue_lines=[dfx.dline(1, 1, "reminder", 0, 1, "k_persist_dl", 1, None, 1)],
+    )
+    bdir = qb(
+        tmp_path / "temporal",
+        vs,
+        dts,
+        trs,
+        dlg=dlg,
+        xrefs=xrs,
+        ef=[ef_row],
+        ec=ec_rows,
+        ed=[ed_row],
+    )
+    with _open(bdir) as w:
+        rel_rem = w.q(sc="removed", sec="EN")
+        assert (rel_rem.scope, rel_rem.as_of_version) == ("removed", None)
+        assert set(_pl(rel_rem.hits, "doc_id")) == {2, 5, 9}
+        h2 = next(h for h in rel_rem.hits if h.doc_id == 2)
+        assert _ck(
+            h2,
+            value_first_seen="0.9",
+            value_last_seen="0.9",
+            value_span_ranges=[vr(start_seq=0, end_seq=0)],
+        )
+        assert h2.keys[0].secondary is not None and h2.keys[0].secondary.doc_id == 102
+        assert h2.keys[0].secondary.span_ranges == [vr(start_seq=0, end_seq=0)]
+        h9_rel = next(h for h in rel_rem.hits if h.doc_id == 9)
+        assert h9_rel.value_last_seen == "7.1" and h9_rel.keys[0].secondary is None
+
+        beta_rem = w.q(ch="BETA", sc="removed", sec="EN")
+        assert set(_pl(beta_rem.hits, "doc_id")) == {2, 3, 5, 7, 8, 10}
+        assert 4 not in _pl(beta_rem.hits, "doc_id")
+        h3 = next(h for h in beta_rem.hits if h.doc_id == 3)
+        assert (h3.in_latest_rel, h3.in_latest_beta, h3.value_last_seen) == (True, False, "7.2")
+        h7_rm = next(h for h in beta_rem.hits if h.doc_id == 7)
+        assert h7_rm.keys[0].secondary is not None and h7_rm.keys[0].secondary.doc_id == 108
+
+        beta_lat = w.q(ch="BETA", sc="latest")
+        assert set(_pl(beta_lat.hits, "doc_id")) == {1, 4, 6, 9}
+        h4 = next(h for h in beta_lat.hits if h.doc_id == 4)
+        assert (h4.in_latest_rel, h4.in_latest_beta) == (True, True)
+        bp_71 = w.q(ch="BETA", sc="latest", fsk="pair", fmin="7.1", fmax="7.1")
+        assert set(_pl(bp_71.hits, "doc_id")) == {4, 9}
+        bp_b = w.q(ch="BETA", sc="latest", fsk="pair", fmin="7.2.50", fmax="7.2.50")
+        assert _pl(bp_b.hits, "doc_id") == [6]
+
+        sn09 = w.q(sc="snapshot", as_of="0.9", sec="EN")
+        assert (sn09.scope, sn09.as_of_version) == ("snapshot", "0.9")
+        assert set(_pl(sn09.hits, "doc_id")) == {1, 2, 7}
+        h7_09 = next(h for h in sn09.hits if h.doc_id == 7)
+        assert h7_09.keys[0].secondary is not None and h7_09.keys[0].secondary.doc_id == 107
+
+        sn71 = w.q(sc="snapshot", as_of="7.1", sec="EN")
+        assert set(_pl(sn71.hits, "doc_id")) == {1, 3, 4, 5, 7, 8, 9}
+        h1_71 = next(h for h in sn71.hits if h.doc_id == 1)
+        assert (h1_71.value_last_seen, h1_71.value_span_ranges) == (
+            "7.2",
+            [vr(start_seq=0, end_seq=2)],
+        )
+        kmap = {k.text_key: k for k in h1_71.keys}
+        assert set(kmap) == {"k_persist_dl", "k_persist_xl", "k_rotated"}
+        assert len(kmap["k_persist_dl"].dialogue_refs) == 1
+        assert len(kmap["k_persist_xl"].excel_refs) == 1
+        assert kmap["k_rotated"].dialogue_refs == [] and kmap["k_rotated"].excel_refs == []
+        h7_71 = next(h for h in sn71.hits if h.doc_id == 7)
+        assert h7_71.keys[0].secondary is not None and h7_71.keys[0].secondary.doc_id == 108
+
+        sn_b = w.q(ch="BETA", sc="snapshot", as_of="7.2.50", sec="EN")
+        assert set(_pl(sn_b.hits, "doc_id")) == {1, 6, 9}
+        h1_b = next(h for h in sn_b.hits if h.doc_id == 1)
+        assert (h1_b.value_last_seen, h1_b.value_span_ranges) == (
+            "7.2.50",
+            [vr(start_seq=0, end_seq=3)],
+        )
+        h9_b = next(h for h in sn_b.hits if h.doc_id == 9)
+        assert h9_b.keys[0].secondary is not None and h9_b.keys[0].secondary.doc_id == 111
+
+        sn_pair = w.q(sc="snapshot", as_of="7.1", fsk="pair", fmin="0.9", fmax="0.9")
+        assert set(_pl(sn_pair.hits, "doc_id")) == {1, 7}
+
+        all_rel = w.q(sc="all", sec="EN")
+        h8_rel = next(h for h in all_rel.hits if h.doc_id == 8)
+        assert h8_rel.keys[0].secondary is not None and h8_rel.keys[0].secondary.doc_id == 110
+        all_b = w.q(ch="BETA", sc="all", sec="EN")
+        h9_ab = next(h for h in all_b.hits if h.doc_id == 9)
+        assert h9_ab.keys[0].secondary is not None and h9_ab.keys[0].secondary.doc_id == 111
+
+        assert _pl(w.q(sc="removed", lmin="0.9", lmax="0.9").hits, "doc_id") == [2]
+        assert set(_pl(w.q(sc="removed", lmin="7.1", lmax="7.1").hits, "doc_id")) == {5, 9}
+        ls_rel72 = set(_pl(w.q(sc="all", lmin="7.2", lmax="7.2").hits, "doc_id"))
+        assert {1, 3, 4, 7, 8, 10} == ls_rel72
+        ls_beta72 = set(_pl(w.q(ch="BETA", sc="all", lmin="7.2", lmax="7.2").hits, "doc_id"))
+        assert ls_beta72 == {3, 4, 7, 8, 10}
+        ls_pair = w.q(sc="all", fsk="pair", fmin="0.9", fmax="0.9", lmin="7.2", lmax="7.2")
+        assert set(_pl(ls_pair.hits, "doc_id")) == {1, 7}
+
+        assert w.dk(1, sc="removed").total == 0
+        assert w.dk(2, sc="removed", lmin="7.1").total == 0
+        assert w.dk(2, sc="removed", lmin="0.9", lmax="0.9").total == 1
+        assert set(_tks(w.dk(1, sc="snapshot", as_of="7.1").keys)) == {
+            "k_persist_dl",
+            "k_persist_xl",
+            "k_rotated",
+        }
+        assert w.lk("k_cbt3", scope="removed", sec="EN").total == 1
+        assert w.lk("k_rotated", scope="removed").total == 0
+        lk_09 = w.lk("k_bilingual_ov", scope="snapshot", as_of="0.9", sec="EN")
+        assert lk_09.total == 1 and lk_09.hits[0].keys[0].secondary is not None
+        assert lk_09.hits[0].keys[0].secondary.doc_id == 107
+
+        hist_ov = w.hi("k_bilingual_ov")
+        assert hist_ov.entries[0].span_ranges == [vr(start_seq=0, end_seq=2)]
+        assert hist_ov.entries[0].value_span_ranges == [vr(start_seq=0, end_seq=2)]
+
+        bad_q = (
+            "sc=snapshot|sc=latest,as_of=7.2|sc=all,as_of=7.2|sc=removed,as_of=7.2|"
+            "sc=snapshot,as_of=7.2.50|sc=snapshot,as_of=9.9|sc=all,cl=added|"
+            "sc=removed,cl=modified|sc=snapshot,as_of=7.2,cl=all|"
+            "sc=latest,lmin=0.9|sc=snapshot,as_of=7.1,lmax=7.2|sc=removed,lmin=7.2,lmax=7.1|"
+            f"sc=snapshot,as_of=7.1,rk=[excel]|sc=snapshot,as_of=7.1,xl={fn_xl}|"
+            "sc=snapshot,as_of=7.1,spk=派蒙|sc=snapshot,as_of=7.1,rid=1|"
+            "sc=snapshot,as_of=7.1,cid=reminder|sc=snapshot,as_of=7.1,chap=1|"
+            "sc=snapshot,as_of=7.1,act=1|sc=removed,rk=[none]|"
+            f"sc=removed,xl={fn_xl}|sc=removed,spk=派蒙"
+        )
+        _vk(w.q, bad_q)
+        _vk(w.dk, "sc=snapshot|sc=removed,rk=[excel]|sc=snapshot,as_of=7.1,spk=派蒙", 1)
+        _ve(w.lk, "k_cbt3", scope="snapshot")
+        _ve(w.lk, "k_cbt3", scope="latest", as_of="7.2")
+
+        ex = w.s.excel
+        ef_rel = ex.list_files(channel="REL").files[0]
+        ef_beta = ex.list_files(channel="BETA").files[0]
+        assert _ck(
+            ef_rel,
+            first_seen="7.1",
+            first_seen_seq=1,
+            version_spans="7.1-7.2",
+            span_ranges=[vr(start_seq=1, end_seq=2)],
+        )
+        assert _ck(
+            ef_beta,
+            first_seen="7.1",
+            first_seen_seq=1,
+            version_spans="7.1-7.2.50",
+            span_ranges=[vr(start_seq=1, end_seq=3)],
+        )
+        gf_rel = ex.get_file(fn_xl, channel="REL")
+        gr_rel = ex.get_records(fn_xl, channel="REL")
+        gd_rel = ex.get_diff(fn_xl, channel="REL")
+        for view in (gf_rel, gr_rel, gd_rel):
+            assert _ck(
+                view,
+                first_seen="7.1",
+                first_seen_seq=1,
+                version_spans="7.1-7.2",
+                span_ranges=[vr(start_seq=1, end_seq=2)],
+            )
+        an_fn, an_lns, an_ks, an_tx, an_seqs = ex.get_file_annotations(fn_xl, channel="REL")
+        assert (an_fn, len(an_lns), an_ks) == (fn_xl, 2, ["k_persist_xl", "k_v72_xl"])
+        assert an_tx == {"k_persist_xl": "共享持久文案", "k_v72_xl": "七点二新表文本"}
+        assert an_seqs == {"k_persist_xl": 0, "k_v72_xl": 2}
+
+    cbt3_r = _rb_s.q(sc="snapshot", as_of="0.9", sec="EN")
+    assert cbt3_r.total >= 2
+    old_bk = next(h for h in cbt3_r.hits if h.text == "三测旧书正文")
+    assert old_bk.keys[0].secondary is not None and old_bk.keys[0].secondary.text == "CBT3 old book"
+    rel_rm = _rb_s.q(sc="removed", sec="EN")
+    assert any(
+        h.text == "三测旧书正文"
+        and h.keys[0].secondary is not None
+        and h.keys[0].secondary.text == "CBT3 old book"
+        for h in rel_rm.hits
+    )

@@ -108,7 +108,7 @@ def _open_runtime(s: WebSettings) -> WebRuntime:
     order = favs if s.dev_mode else reversed(favs)
     fav = next((p.read_bytes() for p in order if p.is_file()), None)
     cache = QueryCache(max_entries=s.cache_max_entries, max_concurrency=s.max_concurrency)
-    vers = [VersionOption(r.label, r.channel) for r in v_rows]
+    vers = [VersionOption(r.label, r.channel, r.seq_idx) for r in v_rows]
     return WebRuntime(searcher, cache, info, vers, stats, patches, s.asset_url, fav, voice)
 
 

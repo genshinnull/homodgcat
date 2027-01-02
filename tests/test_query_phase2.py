@@ -61,13 +61,16 @@ def _oi(s: str) -> int | None:
 def build_phase2_query_bundle(bundle_dir: Path) -> tuple[Path, str]:
     b = SqliteBundleBuilder(bundle_dir)
     b.versions(("7.2", "REL", 1, 0, 0), ("7.3", "REL", 1, 0, 0), ("7.3.50", "BETA", 1, 0, 0))
+    b.spans((1, "7.2-7.3", "7.2-7.3.50"), (2, "7.3", "7.3-7.3.50"))
     lc = "这是一段非常长的中文对话开场白，用来测试在三十六个字符之后是否会被正确截断并添加省略号"
     le = "This is a deliberately verbose English opening line used to verify truncation "
     le += "beyond forty-eight characters"
     rows_t = [p.split("\t") for ln in _P2_TXT.splitlines() for p in ln.split("||")]
     rows_t.insert(3, [f"换行\n   {lc}", f"Line\n   {le}", "0"])
     for i, (ct, et, vf) in enumerate(rows_t):
-        b.text_pair(2 * i + 1, 2 * i + 2, ct, et, V73 if vf == "1" else V72)
+        b.text_pair(
+            2 * i + 1, 2 * i + 2, ct, et, V73 if vf == "1" else V72, span_id=2 if vf == "1" else 1
+        )
     b.role_types((1, "TALK_ROLE_NPC"), (2, "TALK_ROLE_PLAYER"))
     for sid, chs, en in ((1, "瓦格纳", "Wagner"), (2, "阿圆", "Tubby"), (3, "迪奥娜", "Diona")):
         b.speaker(sid, chs, en, in_beta=1, lines_rel=5, lines_beta=5)

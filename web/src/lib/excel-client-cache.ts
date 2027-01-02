@@ -21,6 +21,7 @@ const makeAnnotations = (key: string, d: ExcelFileAnnotationsResponse) => ({
   lines: Int32Array.from(d.lines),
   keys: d.keys as readonly string[],
   texts: d.texts as Readonly<Record<string, string>>,
+  valueFirstSeenSeqs: (d.value_first_seen_seqs ?? {}) as Readonly<Record<string, number>>,
   lineToIndex: new Map(d.lines.map((ln, i) => [ln, i])) as ReadonlyMap<number, number>,
 });
 export type ExcelContentCacheEntry = ReturnType<typeof makeContent>;

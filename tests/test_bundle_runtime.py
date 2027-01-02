@@ -169,15 +169,15 @@ def test_bundle_runtime_contracts(
     for vc, sha, pat in ((True, _Z64, "sha256"), (False, _Z64, "sha256"), (True, "bad", "64 hex")):
         _ER(ValueError, iv, verify_checksums=vc, expected_manifest_sha256=sha, match=pat)
     with closing(sql_fx.open_sqlite_db(edb := t / "e.sqlite")) as c, c:
-        c.execute("INSERT INTO versions VALUES (70200, '7.2', 'REL', 0, 1, 1, 0)")
+        c.execute("INSERT INTO versions VALUES (0, 70200, '7.2', 'REL', 1, 1, 0)")
     vs, cnt = mm.read_sqlite_stats(edb)
     assert len(vs) == 1
-    _has(vs[0], code=70200, label="7.2", channel="REL", has_subtitle=False)
+    _has(vs[0], seq_idx=0, code=70200, label="7.2", channel="REL", has_subtitle=False)
     _has(cnt, versions=1, distinct_texts=0, changelog={}, excel_changelogs=None, dialogue=None)
     with closing(sqlite3.connect(bdb := t / "b.sqlite")) as c, c:
-        cols = "code, label, channel, seq_idx, has_textmap, has_readable, has_subtitle"
+        cols = "seq_idx, code, label, channel, has_textmap, has_readable, has_subtitle"
         c.execute(f"CREATE TABLE versions ({cols})")
-        c.execute("INSERT INTO versions VALUES (70200, '7.2', 'DEV', 0, 1, 1, 1)")
+        c.execute("INSERT INTO versions VALUES (0, 70200, '7.2', 'DEV', 1, 1, 1)")
     _ER(ValueError, mm.read_sqlite_stats, bdb, match="Invalid version channel")
     _ER(FileNotFoundError, mm.read_sqlite_stats, t / "missing.sqlite")
     _ER(ValueError, ia, _wtar(t / "bf.z", [("data.sqlite", b"1234")]), match="first archive member")
@@ -270,10 +270,20 @@ def test_bundle_runtime_contracts(
     _ER(FileNotFoundError, pc, t / "nonexistent.sqlite")
     with pc(compiled_bundle_rel_only[0] / "data.sqlite") as ro:
         assert not hasattr(ro, "has_beta") and set(ro.version_labels.values()) == set(vl[:3])
+        assert ro.effective_latest_rel_seq == (2, 2, 2)
+        assert ro.effective_latest_beta_seq == (None, None, None)
     with pc(ds) as bc:
-        vs_ = bc.version_spans
+        se_ = bc.span_entries
         assert bc.path == ds.resolve() and set(bc.version_labels.values()) == set(vl)
-        assert vs_ and all(isinstance(k, int) and len(v) == 2 for k, v in vs_.items())
+        assert [v.label for v in bc.versions] == vl
+        assert bc.seq_to_label == dict(enumerate(vl))
+        assert bc.label_to_seq == {lb: i for i, lb in enumerate(vl)}
+        assert bc.effective_latest_rel_seq == (2, 2, 2)
+        assert bc.effective_latest_beta_seq == (4, 3, 4)
+        assert bc.source_latest_groups("BETA") == ((4, ("TextMap", "Subtitle")), (3, ("Readable",)))
+        assert se_ and all(
+            isinstance(k, int) and isinstance(v, models.SpanInfo) for k, v in se_.items()
+        )
         assert not hasattr(bc, "conn") and not hasattr(bc, "autocomplete_cache")
         with bc.acquire() as c:
             assert c.execute("PRAGMA query_only").fetchone() == (1,)
@@ -314,7 +324,13 @@ def test_bundle_runtime_contracts(
             q_ = c.execute
             assert q_("SELECT 1").fetchone() == (1,) and not list(q_("PRAGMA foreign_key_check"))
             assert (q_("SELECT COUNT(*) FROM sqlite_stat1").fetchone() or (0,))[0] > 0
-            q1 = "SELECT span_id, COUNT(*) FROM text_records GROUP BY span_id ORDER BY span_id"
+            q1 = (
+                "SELECT span_id, COUNT(*) FROM ("
+                "SELECT span_id FROM distinct_texts "
+                "UNION ALL SELECT span_id FROM text_records "
+                "UNION ALL SELECT span_id FROM excel_files"
+                ") GROUP BY span_id ORDER BY span_id"
+            )
             q2 = "SELECT talk_role_type_id, COUNT(*) FROM dialogue_lines WHERE talk_role_type_id "
             q2 += "IS NOT NULL GROUP BY talk_role_type_id ORDER BY talk_role_type_id ASC"
             for q in (q1, q2):
@@ -336,7 +352,7 @@ def test_bundle_runtime_contracts(
     proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", timeout=60, check=False)
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     fx.compile_synthetic_bundle(synthetic_workspace, r_b := t / "rb", rel_only=False)
-    req, snaps = SearchRequest(locale="CHS", include_history=True, limit=None, key_limit=None), []
+    req, snaps = SearchRequest(locale="CHS", scope="all", limit=None, key_limit=None), []
     for bd_ in (bdir, r_b):
         with BundleSearcher(bd_, manifest_sha256=None, limits=QueryLimits.unbounded()) as s:
             hs, dl = s.text.search(req).hits, s.dialogue
@@ -365,3 +381,96 @@ def test_bundle_runtime_contracts(
             tags, cids = {x.tag for x in dl.list_quest_tags()}, {c.collection_id for c in cols}
             snaps.append((tks, cids, chs, cks, nids, qids, acts, tags, rids, exf, cds))
     assert all(snaps[0]) and snaps[0] == snaps[1]
+
+
+def test_version_spans_epack2_and_wide_bitsets(tmp_path: Path) -> None:
+    for seq in (0, 1, 53, 64, 255, 300):
+        for rkr, rkb in ((0, 0), (1, 2), (3, 3)):
+            meta = models.pack_record_meta(
+                pair_first_seen_seq=seq,
+                in_latest_rel=seq % 2 == 0,
+                in_latest_beta=seq % 3 == 0,
+                has_rel=seq < 255,
+                ref_kind_rel=rkr,
+                ref_kind_beta=rkb,
+            )
+            assert models.unpack_record_meta(meta) == (
+                seq,
+                seq % 2 == 0,
+                seq % 3 == 0,
+                seq < 255,
+                rkr,
+                rkb,
+            )
+            assert models.record_meta_first_seen_seq(meta) == seq
+            assert models.record_meta_ref_kind(meta, "REL") == rkr
+            assert models.record_meta_ref_kind(meta, "BETA") == rkb
+            assert models.record_meta_in_latest(meta, "REL") is (seq % 2 == 0)
+            assert models.record_meta_in_latest(meta, "BETA") is (seq % 3 == 0)
+            assert models.record_meta_has_rel(meta) is (seq < 255)
+    max_2b = models.pack_record_meta(
+        pair_first_seen_seq=255,
+        in_latest_rel=True,
+        in_latest_beta=True,
+        has_rel=True,
+        ref_kind_rel=3,
+        ref_kind_beta=3,
+    )
+    assert max_2b == 32_767
+    _ER(
+        ValueError,
+        models.pack_record_meta,
+        pair_first_seen_seq=-1,
+        in_latest_rel=False,
+        in_latest_beta=False,
+        has_rel=False,
+    )
+    wide_n = 70
+    b = sql_fx.SqliteBundleBuilder(tmp_path / "wide")
+    vspecs: list[sql_fx.SqlVersionSpec] = [
+        (f"{1 + i // 10}.{i % 10}", "REL", 1, int(i != 65), int(i <= 66)) for i in range(68)
+    ]
+    vspecs.extend([("7.8.50", "BETA", 1, 0, 0), ("7.8.51", "BETA", 1, 0, 0)])
+    assert len(vspecs) == wide_n
+    b.versions(*vspecs)
+    m_carry = 1 << 66
+    m_gap = (1 << 64) | (1 << 66)
+    m_beta = 1 << 69
+    b.spans((1, m_carry), (2, m_gap), (3, m_beta))
+    b.commit_close()
+    with connection.SqliteConnectionPool(tmp_path / "wide/data.sqlite") as pool:
+        assert len(pool.versions) == wide_n
+        assert pool.effective_latest_rel_seq == (67, 67, 66)
+        assert pool.effective_latest_beta_seq == (69, 67, 66)
+        assert pool.source_latest_groups("REL") == (
+            (67, ("TextMap", "Readable")),
+            (66, ("Subtitle",)),
+        )
+        assert pool.source_latest_groups("BETA") == (
+            (69, ("TextMap",)),
+            (67, ("Readable",)),
+            (66, ("Subtitle",)),
+        )
+        sp1 = pool.span_entries[1]
+        assert sp1.mask == m_carry and sp1.first_seen_seq == 66 and sp1.last_seen_seq == 66
+        assert sp1.in_latest_rel(models.TEXT_SOURCE_SUBTITLE)
+        assert not sp1.in_latest_rel(models.TEXT_SOURCE_TEXTMAP)
+        assert sp1.in_latest_beta(models.TEXT_SOURCE_SUBTITLE)
+        assert not sp1.in_latest_beta(models.TEXT_SOURCE_TEXTMAP)
+        assert pool.span_ids_matching(
+            channel="BETA", text_source="Subtitle", require_in_latest=True
+        ) == (1, 2)
+        assert pool.span_ids_matching(
+            channel="BETA", text_source="TextMap", require_in_latest=True
+        ) == (3,)
+        assert pool.span_ids_matching(
+            channel="BETA", text_source="TextMap", exclude_in_latest=True
+        ) == (1, 2)
+        assert pool.span_ids_matching(channel="REL", as_of_seq=64) == (2,)
+        assert pool.format_span(2, "REL", "Readable") == (((64, 66),), "7.4-7.6")
+        assert pool.format_span(2, "REL", "TextMap") == (((64, 64), (66, 66)), "7.4, 7.6")
+        assert pool.format_span(3, "REL") == ((), "")
+        assert pool.format_span(3, "BETA") == (((69, 69),), "7.8.51")
+        with pool.acquire() as c:
+            blobs = [bytes(r[0]) for r in c.execute("SELECT mask_blob FROM version_spans")]
+            assert all(len(bl) == models.version_mask_byte_len(wide_n) == 9 for bl in blobs)

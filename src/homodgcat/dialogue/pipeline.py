@@ -13,7 +13,7 @@ from typing import Literal
 
 import msgspec
 
-from homodgcat.bundle.models import CODE_TO_LOCALE
+from homodgcat.bundle.models import CODE_TO_LOCALE, record_meta_in_latest_bit
 from homodgcat.config.models import SubstitutionTable
 from homodgcat.core.codec import dump_msgpack, load_msgpack
 from homodgcat.core.logging import spawn_executor
@@ -136,9 +136,12 @@ class _RunOpts:
 def read_channel_doc_ids(
     conn: sqlite3.Connection, channel: Channel, text_source: int
 ) -> dict[Locale, dict[str, int]]:
-    flag = "in_latest_beta" if channel == "BETA" else "in_latest_rel"
+    bit = record_meta_in_latest_bit(channel)
     out: dict[Locale, dict[str, int]] = {"CHS": {}, "EN": {}}
-    sql = f"SELECT locale, text_key, doc_id FROM text_records WHERE text_source = ? AND {flag} = 1"
+    sql = (
+        f"SELECT locale, text_key, doc_id FROM text_records "
+        f"WHERE text_source = ? AND (meta & {bit}) != 0"
+    )
     for loc_raw, tk, doc_id in conn.execute(sql, (text_source,)):
         if (loc := CODE_TO_LOCALE.get(int(loc_raw))) is not None:
             out[loc][str(tk)] = int(doc_id)

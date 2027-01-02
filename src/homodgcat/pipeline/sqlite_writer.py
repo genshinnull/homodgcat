@@ -37,9 +37,7 @@ type _LinePayload = tuple[
     str, int, int, str, _OptInt, _OptInt, _OptInt, _OptInt, _OptInt, _OptStr, _OptStr, int, str
 ]
 type _ExcelRefTuple = tuple[str, int, int, int, int, int, int, int]
-type _RecordSpans = tuple[
-    list[bm.TextRecordRow], list[tuple[int, str, str]], dict[str, dict[str, int]]
-]
+type _SpanMeta = tuple[int, int, int, int]
 type _SpkMetric = dm.CollectionSpeakerCountRecord | dm.DialogueChangelogSpeakerRecord
 
 _JSON_ENCODER: Final = msgspec.json.Encoder()
@@ -66,15 +64,21 @@ _PLAIN_DLG_TABLES: Final[tuple[tuple[str, str, tuple[str, ...], bool], ...]] = (
 
 
 @dataclass(slots=True)
+class PreparedVersionSpans:
+    span_rows: list[_SqlRow]
+    span_id_by_mask: dict[int, int]
+    span_meta_by_id: dict[int, _SpanMeta]
+
+
+@dataclass(slots=True)
 class PreparedTextWriteData:
     excel_file_tuples: list[_SqlRow]
     ref_tuples: list[_ExcelRefTuple]
     content_tuples: list[_SqlRow]
     diff_tuples: list[_SqlRow]
     ordered_records: list[bm.TextRecordRow]
-    ordered_spans: list[tuple[int, str, str]]
-    span_nested_ids: dict[str, dict[str, int]]
-    ref_kinds: bytearray | None
+    version_spans: PreparedVersionSpans
+    record_metas: array[int]
 
 
 @dataclass(slots=True)
@@ -221,6 +225,7 @@ def _prepare_excel_data(
     excel_file_contents: Iterable[bm.ExcelFileContentRow],
     excel_diffs: Iterable[bm.ExcelDiffRow],
     dlg_keys: Mapping[Channel, set[str]],
+    span_id_by_mask: Mapping[int, int],
 ) -> tuple[list[_SqlRow], list[_ExcelRefTuple], list[_SqlRow], list[_SqlRow], set[str], set[str]]:
     file_list, raw_refs = list(excel_files), list(excel_refs)
     fid_map = {ef.filename: ef.file_id for ef in file_list}
@@ -271,7 +276,8 @@ def _prepare_excel_data(
         zr, zb = int(in_r or not pruned_any), int(in_b or not pruned_any)
         hr = rel_cnts.get(fid, 0) if pruned_any else ef.hash_count_rel
         hb = beta_cnts.get(fid, 0) if pruned_any else ef.hash_count_beta
-        head = (fid, ef.filename, ef.filename.casefold(), ef.first_seen_code, int(in_r), int(in_b))
+        sid = span_id_by_mask[ef.version_mask]
+        head = (fid, ef.filename, ef.filename.casefold(), sid, int(in_r), int(in_b))
         l_pair = (ef.line_count_rel * zr, ef.line_count_beta * zb, hr, hb)
         r_pair = (ef.record_count_rel * zr, ef.record_count_beta * zb)
         b_pair = (ef.byte_size_rel * zr, ef.byte_size_beta * zb)
@@ -316,26 +322,58 @@ def _build_dialogue_lookups(
     return keys, lks
 
 
-def prepare_record_spans(records: Iterable[bm.TextRecordRow]) -> _RecordSpans:
-    ordered = sorted(records, key=attrgetter("doc_id"))
-    span_counts: dict[str, dict[str, int]] = {}
-    nested_get = span_counts.get
-    for rec in ordered:
-        sr, sa = rec.spans_rel, rec.spans_all
-        if (inner := nested_get(sr)) is None:
-            span_counts[sr] = {sa: 1}
-        else:
-            inner[sa] = inner.get(sa, 0) + 1
-    ord_pairs = sorted(
-        ((sr, sa, c) for sr, inner in span_counts.items() for sa, c in inner.items()),
-        key=lambda x: (-x[2], x[0], x[1]),
-    )
-    span_ids: dict[str, dict[str, int]] = {}
-    ord_spans: list[tuple[int, str, str]] = []
-    for idx, (sr, sa, _) in enumerate(ord_pairs, start=1):
-        span_ids.setdefault(sr, {})[sa] = idx
-        ord_spans.append((idx, sr, sa))
-    return ordered, ord_spans, span_ids
+def prepare_version_spans(
+    versions: Iterable[bm.VersionRow],
+    distinct_texts: Iterable[bm.DistinctTextRow],
+    text_records: Iterable[bm.TextRecordRow],
+    excel_files: Iterable[bm.ExcelFileRow] = (),
+) -> PreparedVersionSpans:
+    ver_list = list(versions)
+    n_vers = len(ver_list)
+    rel_mask = sum(1 << v.seq_idx for v in ver_list if v.channel == "REL")
+    has_beta = any(v.channel == "BETA" for v in ver_list)
+    rel_bits: list[int] = []
+    beta_bits: list[int] = []
+    for attr in ("has_textmap", "has_readable", "has_subtitle"):
+        r_seq = next(
+            (v.seq_idx for v in reversed(ver_list) if v.channel == "REL" and getattr(v, attr)),
+            None,
+        )
+        b_seq = (
+            next(
+                (v.seq_idx for v in reversed(ver_list) if v.channel == "BETA" and getattr(v, attr)),
+                r_seq,
+            )
+            if has_beta
+            else None
+        )
+        rel_bits.append((1 << r_seq) if r_seq is not None else 0)
+        beta_bits.append((1 << b_seq) if b_seq is not None else 0)
+
+    mask_get = attrgetter("version_mask")
+    counts: Counter[int] = Counter(map(mask_get, distinct_texts))
+    counts.update(map(mask_get, text_records))
+    counts.update(map(mask_get, excel_files))
+
+    ord_masks = sorted(counts.items(), key=lambda x: (-x[1], x[0]))
+    span_id_by_mask: dict[int, int] = {}
+    span_rows: list[_SqlRow] = []
+    span_meta_by_id: dict[int, _SpanMeta] = {}
+    rb0, rb1, rb2 = rel_bits
+    bb0, bb1, bb2 = beta_bits
+    for sid, (mask, _) in enumerate(ord_masks, start=1):
+        span_id_by_mask[mask] = sid
+        fs = bm.mask_first_seen_seq(mask)
+        ls = bm.mask_last_seen_seq(mask)
+        rm = mask & rel_mask
+        hr = 1 if rm else 0
+        lsr = bm.mask_last_seen_seq(rm) if rm else -1
+        irm = (1 if mask & rb0 else 0) | (2 if mask & rb1 else 0) | (4 if mask & rb2 else 0)
+        ibm = (1 if mask & bb0 else 0) | (2 if mask & bb1 else 0) | (4 if mask & bb2 else 0)
+        blob = bm.encode_version_mask(mask, n_vers)
+        span_rows.append((sid, fs, ls, lsr, hr, irm, ibm, blob))
+        span_meta_by_id[sid] = (fs, hr, irm, ibm)
+    return PreparedVersionSpans(span_rows, span_id_by_mask, span_meta_by_id)
 
 
 def _prepare_records_and_ref_kinds(
@@ -343,19 +381,20 @@ def _prepare_records_and_ref_kinds(
     populate: bool,
     dialogue_lookups: Mapping[Channel, _DialogueLookup],
     excel_keys: tuple[set[str], set[str]],
+    span_id_by_mask: Mapping[int, int],
     rec_shard_targets: Mapping[Locale, Sequence[tuple[int, int, Path]]] | None = None,
-    pre_record_spans: _RecordSpans | None = None,
-) -> tuple[
-    list[bm.TextRecordRow], list[tuple[int, str, str]], dict[str, dict[str, int]], bytearray | None
-]:
-    ordered, ord_spans, span_ids = (
-        pre_record_spans if pre_record_spans is not None else prepare_record_spans(records)
-    )
+) -> tuple[list[bm.TextRecordRow], array[int]]:
+    ordered = sorted(records, key=attrgetter("doc_id"))
     loc_get, src_get = bm.LOCALE_TO_CODE.get, bm.TEXT_SOURCE_TO_CODE.get
+    sp_get = span_id_by_mask.__getitem__
     src_tm, rk_o, rk_n = bm.TEXT_SOURCE_TEXTMAP, bm.REF_KIND_OTHER, bm.REF_KIND_NONE
     rk_e, rk_d = bm.REF_KIND_EXCEL, bm.REF_KIND_DIALOGUE
-    def_rk = rk_o | (rk_o << 3)
-    ref_kinds = bytearray(len(ordered)) if populate else None
+    rkr_shift, rkb_shift, fs_shift = (
+        bm.REC_META_REF_KIND_REL_SHIFT,
+        bm.REC_META_REF_KIND_BETA_SHIFT,
+        bm.REC_META_FIRST_SEEN_SEQ_SHIFT,
+    )
+    record_metas: array[int] = array("I", [0]) * len(ordered)
     bufs = (
         tuple(_RecShardBuf(rec_shard_targets.get(loc, ())) for loc in ("CHS", "EN"))
         if rec_shard_targets is not None
@@ -372,30 +411,32 @@ def _prepare_records_and_ref_kinds(
             raise check_locale_source_error("text_records", rec.locale, rec.text_source)
         did, in_r, in_b = rec.doc_id, rec.in_latest_rel, rec.in_latest_beta
         ex_key: _OptStr = None
-        if ref_kinds is not None:
-            if sc == src_tm and (in_r or in_b):
-                rkr = rkb = rk_o
-                tk = rec.text_key
-                if in_r:
-                    if rel_p[lc](tk) == did or (rel_he[lc] and (tk, did) in rel_e[lc]):
-                        rkr = rk_d
-                    elif in_rel_ex(tk):
-                        rkr, ex_key = rk_e, tk
-                    else:
-                        rkr = rk_n
-                if in_b:
-                    if beta_p[lc](tk) == did or (beta_he[lc] and (tk, did) in beta_e[lc]):
-                        rkb = rk_d
-                    elif in_beta_ex(tk):
-                        rkb, ex_key = rk_e, tk
-                    else:
-                        rkb = rk_n
-                rk_byte = rkr | (rkb << 3)
-            else:
-                rk_byte = def_rk
-            ref_kinds[idx] = rk_byte
-        else:
-            rk_byte = def_rk
+        rkr = rkb = rk_o
+        if populate and sc == src_tm and (in_r or in_b):
+            tk = rec.text_key
+            if in_r:
+                if rel_p[lc](tk) == did or (rel_he[lc] and (tk, did) in rel_e[lc]):
+                    rkr = rk_d
+                elif in_rel_ex(tk):
+                    rkr, ex_key = rk_e, tk
+                else:
+                    rkr = rk_n
+            if in_b:
+                if beta_p[lc](tk) == did or (beta_he[lc] and (tk, did) in beta_e[lc]):
+                    rkb = rk_d
+                elif in_beta_ex(tk):
+                    rkb, ex_key = rk_e, tk
+                else:
+                    rkb = rk_n
+        meta = (
+            (rec.pair_first_seen_seq << fs_shift)
+            | (1 if in_r else 0)
+            | (2 if in_b else 0)
+            | (4 if rec.has_rel else 0)
+            | (rkr << rkr_shift)
+            | (rkb << rkb_shift)
+        )
+        record_metas[idx] = meta
         if bufs:
             buf = bufs[lc]
             if did >= buf.lo and (did < buf.hi or buf.advance(did)):
@@ -403,20 +444,16 @@ def _prepare_records_and_ref_kinds(
                     buf.ex_append((len(buf.u64) >> 1, ex_key))
                 u64_app = buf.u64_append
                 u64_app(did)
-                u64_app(
-                    (rec.pair_first_seen_code << 9)
-                    | (1 if in_r else 0)
-                    | (2 if in_b else 0)
-                    | (4 if rec.has_rel else 0)
-                    | (rk_byte << 3)
-                )
+                u64_app((sp_get(rec.version_mask) << 32) | meta)
     for buf in bufs:
         buf.advance(_EXHAUSTED_DOC_ID)
-    return ordered, ord_spans, span_ids, ref_kinds
+    return ordered, record_metas
 
 
 def prepare_text_write_data(
     *,
+    versions: Iterable[bm.VersionRow] = (),
+    distinct_texts: Iterable[bm.DistinctTextRow] = (),
     text_records: Iterable[bm.TextRecordRow],
     excel_files: Iterable[bm.ExcelFileRow],
     excel_refs: Iterable[bm.ExcelRefRow],
@@ -426,7 +463,7 @@ def prepare_text_write_data(
     populate_ref_kinds: bool | None = None,
     prepared_dialogue: PreparedDialogueWriteData | None = None,
     rec_shard_targets: Mapping[Locale, Sequence[tuple[int, int, Path]]] | None = None,
-    pre_record_spans: _RecordSpans | None = None,
+    pre_version_spans: PreparedVersionSpans | None = None,
 ) -> PreparedTextWriteData:
     if prepared_dialogue is not None:
         populate = True if populate_ref_kinds is None else populate_ref_kinds
@@ -445,40 +482,42 @@ def prepare_text_write_data(
             if (res := by_ch.get(ch)) is not None
             for ln in res.dialogue_lines
         )
+    rec_seq = text_records if isinstance(text_records, Sequence) else list(text_records)
+    ef_seq = excel_files if isinstance(excel_files, Sequence) else list(excel_files)
+    ver_spans = (
+        pre_version_spans
+        if pre_version_spans is not None
+        else prepare_version_spans(versions, distinct_texts, rec_seq, ef_seq)
+    )
     dlg_keys, dlg_lookups = _build_dialogue_lookups(line_iter)
     ef_t, ref_t, cnt_t, diff_t, ex_r, ex_b = _prepare_excel_data(
-        excel_files, excel_refs, excel_file_contents, excel_diffs, dlg_keys
+        ef_seq, excel_refs, excel_file_contents, excel_diffs, dlg_keys, ver_spans.span_id_by_mask
     )
     dlg_keys.clear()
-    ord_recs, ord_spans, span_ids, ref_kinds = _prepare_records_and_ref_kinds(
-        text_records,
+    ord_recs, rec_metas = _prepare_records_and_ref_kinds(
+        rec_seq,
         populate,
         dlg_lookups,
         (ex_r, ex_b),
+        ver_spans.span_id_by_mask,
         rec_shard_targets=rec_shard_targets,
-        pre_record_spans=pre_record_spans,
     )
-    return PreparedTextWriteData(
-        ef_t, ref_t, cnt_t, diff_t, ord_recs, ord_spans, span_ids, ref_kinds
-    )
+    return PreparedTextWriteData(ef_t, ref_t, cnt_t, diff_t, ord_recs, ver_spans, rec_metas)
 
 
-def _iter_distinct_text_rows(distinct_texts: Iterable[bm.DistinctTextRow]) -> Iterator[_SqlRow]:
-    loc_get, src_get = bm.LOCALE_TO_CODE.get, bm.TEXT_SOURCE_TO_CODE.get
+def _iter_distinct_text_rows(
+    distinct_texts: Iterable[bm.DistinctTextRow],
+    span_id_by_mask: Mapping[int, int],
+) -> Iterator[_SqlRow]:
+    loc_get, src_get, sp_get = (
+        bm.LOCALE_TO_CODE.get,
+        bm.TEXT_SOURCE_TO_CODE.get,
+        span_id_by_mask.__getitem__,
+    )
     for r in distinct_texts:
         if (lc := loc_get(r.locale)) is None or (sc := src_get(r.text_source)) is None:
             raise check_locale_source_error("distinct_texts", r.locale, r.text_source)
-        yield (
-            r.doc_id,
-            lc,
-            sc,
-            r.text,
-            r.ruby_json,
-            r.value_first_seen_code,
-            r.in_latest_rel,
-            r.in_latest_beta,
-            r.has_rel,
-        )
+        yield (r.doc_id, lc, sc, r.text, r.ruby_json, sp_get(r.version_mask))
 
 
 def _backfill_changelog_diffs(conn: sqlite3.Connection) -> None:
@@ -509,13 +548,18 @@ def write_static_text_tables(
     conn: sqlite3.Connection,
     versions: Iterable[bm.VersionRow],
     distinct_texts: Iterable[bm.DistinctTextRow],
-    ordered_spans: Sequence[tuple[int, str, str]],
+    version_spans: PreparedVersionSpans,
 ) -> None:
     _insert_rows(conn, "versions", map(_astuple, versions))
     conn.execute("PRAGMA ignore_check_constraints = ON")
     try:
-        _insert_rows(conn, "distinct_texts", _iter_distinct_text_rows(distinct_texts), bulk=True)
-        _insert_rows(conn, "version_spans", ordered_spans, bulk=True)
+        _insert_rows(conn, "version_spans", version_spans.span_rows, bulk=True)
+        _insert_rows(
+            conn,
+            "distinct_texts",
+            _iter_distinct_text_rows(distinct_texts, version_spans.span_id_by_mask),
+            bulk=True,
+        )
     finally:
         conn.execute("PRAGMA ignore_check_constraints = OFF")
 
@@ -538,7 +582,11 @@ def write_text_tables(
     static_written: bool = False,
     in_transaction: bool = False,
 ) -> None:
+    ver_seq = versions if isinstance(versions, Sequence) else list(versions)
+    dt_seq = distinct_texts if isinstance(distinct_texts, Sequence) else list(distinct_texts)
     prep = prepared or prepare_text_write_data(
+        versions=ver_seq,
+        distinct_texts=dt_seq,
         text_records=text_records,
         excel_files=excel_files,
         excel_refs=excel_refs,
@@ -550,39 +598,26 @@ def write_text_tables(
     loc_c, src_c = bm.LOCALE_TO_CODE, bm.TEXT_SOURCE_TO_CODE
     with contextlib.nullcontext() if in_transaction else sqlite_transaction(conn):
         if not static_written:
-            write_static_text_tables(conn, versions, distinct_texts, prep.ordered_spans)
+            write_static_text_tables(conn, ver_seq, dt_seq, prep.version_spans)
         conn.execute("PRAGMA ignore_check_constraints = ON")
         try:
-            lg, sg, spg = loc_c.__getitem__, src_c.__getitem__, prep.span_nested_ids.__getitem__
-            def_rk = bm.REF_KIND_OTHER | (bm.REF_KIND_OTHER << 3)
-            rks: Iterable[int] = (
-                prep.ref_kinds
-                if prep.ref_kinds is not None
-                else itertools.repeat(def_rk, len(prep.ordered_records))
+            lg, sg, spg = (
+                loc_c.__getitem__,
+                src_c.__getitem__,
+                prep.version_spans.span_id_by_mask.__getitem__,
             )
             rec_rows = (
-                (
-                    r.doc_id,
-                    lg(r.locale),
-                    sg(r.text_source),
-                    r.text_key,
-                    r.pair_first_seen_code,
-                    spg(r.spans_rel)[r.spans_all],
-                    r.in_latest_rel,
-                    r.in_latest_beta,
-                    r.has_rel,
-                    rk & 7,
-                    rk >> 3,
-                )
-                for r, rk in zip(prep.ordered_records, rks, strict=True)
+                (r.doc_id, lg(r.locale), sg(r.text_source), r.text_key, spg(r.version_mask), meta)
+                for r, meta in zip(prep.ordered_records, prep.record_metas, strict=True)
             )
             _insert_rows(conn, "text_records", rec_rows, bulk=True)
         finally:
             conn.execute("PRAGMA ignore_check_constraints = OFF")
-        for col in (prep.ordered_records, prep.ordered_spans, prep.span_nested_ids):
-            col.clear()
-        if prep.ref_kinds is not None:
-            prep.ref_kinds.clear()
+        prep.ordered_records.clear()
+        del prep.record_metas[:]
+        prep.version_spans.span_rows.clear()
+        prep.version_spans.span_id_by_mask.clear()
+        prep.version_spans.span_meta_by_id.clear()
         for tbl, rows, bulk in (
             ("excel_files", prep.excel_file_tuples, False),
             ("text_excel_refs", prep.ref_tuples, True),
@@ -913,9 +948,9 @@ _PRUNE_SQL: Final[tuple[str, ...]] = (
 )
 
 
-def _ref_kind_case_sql(s: str) -> str:
+def _ref_kind_case_sql(s: str, bit: int) -> str:
     return (
-        f"CASE WHEN text_source = {bm.TEXT_SOURCE_TEXTMAP} AND in_latest_{s} = 1 THEN CASE "
+        f"CASE WHEN text_source = {bm.TEXT_SOURCE_TEXTMAP} AND (meta & {bit}) != 0 THEN CASE "
         f"WHEN EXISTS (SELECT 1 FROM dialogue_lines dl WHERE dl.text_key = text_records.text_key "
         f"AND dl.in_{s} = 1 AND ("
         f"(text_records.locale = {bm.LOCALE_CHS} AND dl.doc_id_chs = text_records.doc_id) OR "
@@ -927,10 +962,18 @@ def _ref_kind_case_sql(s: str) -> str:
     )
 
 
+_REL_RK_SQL: Final = (
+    f"({_ref_kind_case_sql('rel', bm.REC_META_IN_LATEST_REL)}) << {bm.REC_META_REF_KIND_REL_SHIFT}"
+)
+_BETA_RK_SQL: Final = (
+    f"({_ref_kind_case_sql('beta', bm.REC_META_IN_LATEST_BETA)}) "
+    f"<< {bm.REC_META_REF_KIND_BETA_SHIFT}"
+)
 _BACKFILL_REF_KINDS_SQL: Final = (
-    f"UPDATE text_records SET ref_kind_rel = {_ref_kind_case_sql('rel')}, "
-    f"ref_kind_beta = {_ref_kind_case_sql('beta')} "
-    f"WHERE text_source = {bm.TEXT_SOURCE_TEXTMAP} AND (in_latest_rel = 1 OR in_latest_beta = 1)"
+    f"UPDATE text_records SET meta = (meta & ~{bm.REC_META_REF_KINDS_MASK}) "
+    f"| ({_REL_RK_SQL}) | ({_BETA_RK_SQL}) "
+    f"WHERE text_source = {bm.TEXT_SOURCE_TEXTMAP} "
+    f"AND (meta & {bm.REC_META_IN_LATEST_REL | bm.REC_META_IN_LATEST_BETA}) != 0"
 )
 
 

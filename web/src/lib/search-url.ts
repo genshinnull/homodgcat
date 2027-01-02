@@ -6,6 +6,7 @@ type DlgBundle = Pick<G.BundleInfo, "has_rel_dialogue" | "has_beta_dialogue">;
 export type Channel = State["channel"];
 export type Locale = State["locale"];
 export type SearchMode = State["mode"];
+export type TextScope = State["scope"];
 export type TextSource = State["text_sources"][number];
 export type RefKind = State["ref_kinds"][number];
 export type SearchSort = NonNullable<State["sort"]>;
@@ -31,13 +32,16 @@ export const createDefaultSearchState = (overrides: Partial<State> = {}): State 
   exact: null,
   case_sensitive: false,
   key: "",
-  include_history: false,
+  scope: "latest",
+  as_of_version: null,
   changelog: null,
   text_sources: [],
   ref_kinds: [],
   first_seen_kind: "value",
   first_seen_min: null,
   first_seen_max: null,
+  last_seen_min: null,
+  last_seen_max: null,
   ...CLEARED_DIALOGUE,
   excel_filename: null,
   sort: null,
@@ -46,6 +50,10 @@ export const createDefaultSearchState = (overrides: Partial<State> = {}): State 
   ...overrides,
 });
 
+export const scopeSupportsLiveRefs = (scope: TextScope): boolean =>
+  scope === "latest" || scope === "all";
+export const scopeSupportsLastSeen = (scope: TextScope): boolean =>
+  scope === "all" || scope === "removed";
 export const channelHasDialogue = (bundle: DlgBundle, ch: Channel) =>
   ch === "BETA" ? bundle.has_beta_dialogue : bundle.has_rel_dialogue;
 export const hasDialogueFilters = (s: State) =>
@@ -54,6 +62,12 @@ export const withClearedDialogueFilters = (s: State): State => ({
   ...s,
   ...CLEARED_DIALOGUE,
   ref_kinds: s.ref_kinds.filter((rk) => rk !== "dialogue"),
+});
+export const withClearedLiveRefFilters = (s: State): State => ({
+  ...s,
+  ...CLEARED_DIALOGUE,
+  ref_kinds: [],
+  excel_filename: null,
 });
 export function switchTextSearchChannel(
   state: State,
@@ -65,12 +79,19 @@ export function switchTextSearchChannel(
       ? new Set(ctx.versions.filter((v) => v.channel === "BETA").map((v) => v.label))
       : null;
   const drop = (v: string | null) => (v !== null && beta?.has(v) ? null : v);
+  const nextAsOf = drop(state.as_of_version);
+  const nextScope: TextScope =
+    state.scope === "snapshot" && nextAsOf === null ? "latest" : state.scope;
   const nextState: State = {
     ...state,
     channel: next,
     page: 1,
+    scope: nextScope,
+    as_of_version: nextScope === "snapshot" ? nextAsOf : null,
     first_seen_min: drop(state.first_seen_min),
     first_seen_max: drop(state.first_seen_max),
+    last_seen_min: drop(state.last_seen_min),
+    last_seen_max: drop(state.last_seen_max),
   };
   return channelHasDialogue(ctx.bundle, next) ? nextState : withClearedDialogueFilters(nextState);
 }
@@ -86,27 +107,33 @@ export const countActiveAdvancedFilters = (s: State): number =>
     ...(s.mode === "key"
       ? []
       : [
-          s.ref_kinds.length > 0,
+          scopeSupportsLiveRefs(s.scope) && s.ref_kinds.length > 0,
           (s.first_seen_min ?? s.first_seen_max) !== null,
-          (s.speaker_name ?? s.talk_role_id) !== null,
-          (s.collection_id ?? s.chapter_id ?? s.activity_id) !== null,
-          s.excel_filename !== null,
+          scopeSupportsLastSeen(s.scope) && (s.last_seen_min ?? s.last_seen_max) !== null,
+          scopeSupportsLiveRefs(s.scope) && (s.speaker_name ?? s.talk_role_id) !== null,
+          scopeSupportsLiveRefs(s.scope) &&
+            (s.collection_id ?? s.chapter_id ?? s.activity_id) !== null,
+          scopeSupportsLiveRefs(s.scope) && s.excel_filename !== null,
         ]),
   ].filter(Boolean).length;
 
-const filterQueryParams = (s: State, trim: boolean) => {
+const filterQueryParams = (s: State, effScope: TextScope, trim: boolean) => {
   const str = (v: string | null) => (trim ? u.nonEmpty(v) : v);
+  const liveRefs = scopeSupportsLiveRefs(effScope);
+  const lastSeen = scopeSupportsLastSeen(effScope);
   return {
-    refs: s.ref_kinds.length ? s.ref_kinds.join(",") : undefined,
+    refs: liveRefs && s.ref_kinds.length ? s.ref_kinds.join(",") : undefined,
     fs_kind: s.first_seen_kind !== "value" ? s.first_seen_kind : undefined,
     fs_min: str(s.first_seen_min),
     fs_max: str(s.first_seen_max),
-    speaker: str(s.speaker_name),
-    role_id: str(s.talk_role_id),
-    collection: str(s.collection_id),
-    chapter: s.chapter_id,
-    activity: s.activity_id,
-    excel: str(s.excel_filename),
+    ls_min: lastSeen ? str(s.last_seen_min) : undefined,
+    ls_max: lastSeen ? str(s.last_seen_max) : undefined,
+    speaker: liveRefs ? str(s.speaker_name) : undefined,
+    role_id: liveRefs ? str(s.talk_role_id) : undefined,
+    collection: liveRefs ? str(s.collection_id) : undefined,
+    chapter: liveRefs ? s.chapter_id : undefined,
+    activity: liveRefs ? s.activity_id : undefined,
+    excel: liveRefs ? str(s.excel_filename) : undefined,
   };
 };
 
@@ -115,7 +142,9 @@ export function buildTextSearchUrl(
   opts: Readonly<{ changelogMode?: boolean; hasChannelDialogue?: boolean }> = {},
 ): string {
   const changelog = opts.changelogMode ?? false;
-  const s = (opts.hasChannelDialogue ?? true) ? rawState : withClearedDialogueFilters(rawState);
+  const effScope: TextScope = changelog ? "latest" : rawState.scope;
+  const sBase = (opts.hasChannelDialogue ?? true) ? rawState : withClearedDialogueFilters(rawState);
+  const s = scopeSupportsLiveRefs(effScope) ? sBase : withClearedLiveRefFilters(sBase);
   const mode: SearchMode = changelog && s.mode === "key" ? "fuzzy" : s.mode;
   const [hasFuzzy, hasExact, notKey] = [
     mode === "fuzzy" && s.q.trim().length > 0,
@@ -139,9 +168,12 @@ export function buildTextSearchUrl(
     cs: mode === "exact" && s.case_sensitive && s.locale === "EN",
     key: mode === "key" ? u.nonEmpty(s.key) : undefined,
     change: changelog && s.changelog && s.changelog !== "all" ? s.changelog : undefined,
-    history: !changelog && s.include_history,
+    scope: effScope !== "latest" ? effScope : undefined,
+    as_of: effScope === "snapshot" ? u.nonEmpty(s.as_of_version) : undefined,
     sources,
-    ...(notKey ? { ...filterQueryParams(s, true), sort, ...u.pageParams(s.page, s.limit) } : {}),
+    ...(notKey
+      ? { ...filterQueryParams(s, effScope, true), sort, ...u.pageParams(s.page, s.limit) }
+      : {}),
   });
 }
 
@@ -172,18 +204,21 @@ export function buildDocKeysHelperUrl(
   limit = 100,
   hasChannelDialogue = true,
 ): string {
-  const s = hasChannelDialogue ? state : withClearedDialogueFilters(state);
+  const effScope: TextScope = state.changelog !== null ? "latest" : state.scope;
+  const sBase = hasChannelDialogue ? state : withClearedDialogueFilters(state);
+  const s = scopeSupportsLiveRefs(effScope) ? sBase : withClearedLiveRefFilters(sBase);
   const ch = hit.change ?? null;
   const params = {
     doc_id: hit.doc_id,
     channel: u.channelQuery(s.channel),
     locale: hit.locale,
-    history: s.include_history && s.changelog === null ? "1" : undefined,
+    scope: effScope !== "latest" ? effScope : undefined,
+    as_of: effScope === "snapshot" ? u.nonEmpty(s.as_of_version) : undefined,
     change: s.changelog ?? undefined,
     change_kind: ch?.kind,
     old_doc_id: ch?.kind === "modified" ? ch.old_doc_id : undefined,
     sources: s.text_sources.length ? s.text_sources.join(",") : undefined,
-    ...filterQueryParams(s, false),
+    ...filterQueryParams(s, effScope, false),
     limit,
     offset,
   };

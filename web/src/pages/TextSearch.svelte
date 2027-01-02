@@ -3,9 +3,14 @@
 
   import AppShell from "@/components/AppShell.svelte";
   import TextSearchWorkspace from "@/components/search/TextSearchWorkspace.svelte";
+  import * as UI from "@/components/shared";
+  import * as Ic from "@/components/shared/icons.ts";
   import type { TextSearchPageProps } from "@/generated/types";
   import { i18n } from "@/lib/i18n.svelte.ts";
   import * as S from "@/lib/search-url.ts";
+
+  const MODE_BTN =
+    "ui-btn border-border hover:border-primary/50 hover:bg-accent hover:text-accent-foreground";
 
   let p: TextSearchPageProps = $props();
   const s = $derived(p.state);
@@ -21,6 +26,23 @@
     ]
       .filter(Boolean)
       .join(" — "),
+  );
+  const changelogHref = $derived(
+    S.buildTextSearchUrl(
+      {
+        ...s,
+        scope: "latest",
+        as_of_version: null,
+        last_seen_min: null,
+        last_seen_max: null,
+        changelog: "all",
+        page: 1,
+      },
+      {
+        changelogMode: true,
+        hasChannelDialogue: S.channelHasDialogue(p.bundle, s.channel),
+      },
+    ),
   );
   const onChannelSwitch = (next: S.Channel) =>
     router.get(
@@ -48,6 +70,9 @@
       <h1 class="text-lg leading-tight font-semibold tracking-tight sm:text-xl">
         {i18n.t.search.pageTitle}
       </h1>
+      <UI.AppLink href={changelogHref} prefetch data-variant="subtle" class={MODE_BTN}>
+        <Ic.FileDiff class="size-3.5" />{i18n.t.search.searchInChangelog}
+      </UI.AppLink>
     </div>
     <TextSearchWorkspace
       bundle={p.bundle}

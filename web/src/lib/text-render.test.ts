@@ -96,7 +96,7 @@ it("builds excerpts, collapses diffs, and aligns bilingual plain and diff text",
 });
 
 it("deduplicates secondary translations and separates differing changelog states", () => {
-  const b = { pair_first_seen: "1.0", version_spans: "1.0-7.2" };
+  const b = { pair_first_seen: "1.0", version_spans: "1.0-7.2", span_ranges: [] };
   type Ch = NonNullable<HydratedKey["secondary"]>["change"];
   const mkK = (k: string, doc_id: number, text: string, change?: Ch): HydratedKey =>
     Object.assign(

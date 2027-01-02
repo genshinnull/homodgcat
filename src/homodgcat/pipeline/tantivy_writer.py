@@ -24,6 +24,7 @@ from homodgcat.core.resources import BuildConcurrency, resolve_build_concurrency
 from homodgcat.core.ruby import decode_ruby_annotations
 from homodgcat.core.types import LOCALES, Locale
 from homodgcat.pipeline import index_stream
+from homodgcat.pipeline import sqlite_writer as sw
 
 _RUBY_GAP: Final = "\x1f \x1f \x1f"
 _DEFAULT_HEAP_SIZE: Final = 512_000_000
@@ -34,13 +35,8 @@ _RAW_FIELDS: Final = (
     "text_source scopes ref_scopes excel_scopes changelog_scopes "
     "speaker_scopes talk_role_scopes collection_scopes chapter_scopes activity_scopes"
 )
-_U64_FAST: Final = (
-    "doc_id browse_newest_key browse_oldest_key alpha_rank length_sort_key value_first_seen_code"
-)
-_U64_IDX: Final = (
-    "pair_first_seen_codes_latest_rel pair_first_seen_codes_latest_beta "
-    "pair_first_seen_codes_rel pair_first_seen_codes_all"
-)
+_U64_FAST: Final = "doc_id browse_newest_key browse_oldest_key alpha_rank length_sort_key"
+_U64_IDX: Final = "span_id record_span_ids"
 
 type _AlphaSource = tuple[Path | None, int, Mapping[int, int] | None]
 type _MemShard = tuple[int, int, Path, Path, Path]
@@ -230,6 +226,7 @@ class OverlappedTantivySession:
         self,
         bundle_dir: Path,
         distinct_texts: Sequence[bm.DistinctTextRow],
+        version_spans: sw.PreparedVersionSpans,
         *,
         heap_size: int = _DEFAULT_HEAP_SIZE,
         num_threads: int = 0,
@@ -267,7 +264,12 @@ class OverlappedTantivySession:
                     for i, (s_lo, s_hi) in enumerate(bounds):
                         dp, rp = td / f"mem_docs_{pfx}_{i}.bin", td / f"mem_recs_{pfx}_{i}.bin"
                         jp, ap = td / f"{pfx}_{i}.jsonl", td / f"alpha_part_{pfx}_{i}.bin"
-                        d_lo, d_hi = index_stream.write_locale_doc_shard(loc_docs[s_lo:s_hi], dp)
+                        d_lo, d_hi = index_stream.write_locale_doc_shard(
+                            loc_docs[s_lo:s_hi],
+                            dp,
+                            span_id_by_mask=version_spans.span_id_by_mask,
+                            span_meta_by_id=version_spans.span_meta_by_id,
+                        )
                         self._shards[loc].append((d_lo, d_hi, dp, rp, jp))
                         self._alpha_parts[loc].append(
                             sub(index_stream.write_alpha_key_part_from_mem_shard, dp, loc, ap)

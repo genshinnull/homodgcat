@@ -12,7 +12,7 @@ from homodgcat.core.version import Version
 
 type _Normalizer = Callable[[Mapping[str, str]], tuple[list[tuple[str, str]], dict[str, str]]]
 type _CapturedMap = dict[int, dict[tuple[Locale, TextSource], dict[str, int]]]
-type _RecMeta = tuple[TextSource, str, str, bool, bool, bool, bool, tuple[dict[str, int], ...]]
+type _RecMeta = tuple[TextSource, int, int, bool, bool, bool, bool, tuple[dict[str, int], ...]]
 
 _SOURCE_HAS_ATTRS: tuple[str, ...] = ("has_textmap", "has_readable", "has_subtitle")
 
@@ -20,16 +20,15 @@ _SOURCE_HAS_ATTRS: tuple[str, ...] = ("has_textmap", "has_readable", "has_subtit
 class ChunkAggregationData(msgspec.Struct):
     locale: Locale
     versions: list[bm.VersionRow]
+    mask_palette: list[bytes]
     distinct_sources: bytes
     distinct_texts: list[str]
     distinct_rubies: dict[int, str]
-    distinct_first_seen_codes: list[int]
-    distinct_version_masks: list[int]
+    distinct_mask_ids: list[int]
     record_sources: bytes
     record_doc_ids: list[int]
     record_keys: list[str]
-    record_first_seen_codes: list[int]
-    record_version_masks: list[int]
+    record_mask_ids: list[int]
     version_cap: dict[int, dict[TextSource, dict[str, int]]]
 
 
@@ -56,23 +55,6 @@ class AggregatedTextData:
     latest_beta_subtitles: dict[Locale, dict[str, int]]
 
 
-def _format_mask(mask: int, present: tuple[list[int], list[str]], cache: dict[int, str]) -> str:
-    if not mask:
-        return ""
-    if (cached := cache.get(mask)) is not None:
-        return cached
-    indices, labels = present
-    parts, start, end = list[str](), -1, -1
-    for pos, slot in (*enumerate(indices), (-1, -1)):
-        if slot >= 0 and (mask >> slot) & 1:
-            start, end = pos if start == -1 else start, pos
-        elif start != -1:
-            parts.append(labels[start] if start == end else f"{labels[start]}-{labels[end]}")
-            start = -1
-    res = cache[mask] = ", ".join(parts)
-    return res
-
-
 def finalize_from_chunk(
     chunk: ChunkAggregationData,
     *,
@@ -82,29 +64,30 @@ def finalize_from_chunk(
     textmap_changed_out: dict[tuple[int, Locale], set[str]] | None = None,
 ) -> AggregatedTextData:
     versions, loc = list(merged_versions), chunk.locale
-    rel_idx = [(i, v) for i, v in enumerate(versions) if v.channel == "REL"]
-    beta_idx = [(i, v) for i, v in enumerate(versions) if v.channel == "BETA"]
+    rel_idx = [(v.seq_idx, v) for v in versions if v.channel == "REL"]
+    beta_idx = [(v.seq_idx, v) for v in versions if v.channel == "BETA"]
     lr_code = rel_idx[-1][1].code if rel_idx else None
     pr_code = rel_idx[-2][1].code if len(rel_idx) >= 2 else None
     lb_code = beta_idx[-1][1].code if beta_idx else None
     pb_code = beta_idx[-2][1].code if len(beta_idx) >= 2 else (lr_code if beta_idx else None)
-    rel_mask = sum(1 << i for i, _ in rel_idx)
+    rel_mask = sum(1 << si for si, _ in rel_idx)
     eff_rel, eff_beta = dict[TextSource, int | None](), dict[TextSource, int | None]()
     rel_bits, beta_bits = list[int](), list[int]()
-    rel_pres, all_pres = list[tuple[list[int], list[str]]](), list[tuple[list[int], list[str]]]()
     for attr, src in zip(_SOURCE_HAS_ATTRS, TEXT_SOURCES, strict=True):
-        ai = [i for i, v in enumerate(versions) if getattr(v, attr)]
-        ri = [i for i in ai if versions[i].channel == "REL"]
-        bi = [i for i in ai if versions[i].channel == "BETA"]
-        rc, rb = (versions[ri[-1]].code, 1 << ri[-1]) if ri else (None, 0)
-        bc, bb = (
-            ((versions[bi[-1]].code, 1 << bi[-1]) if bi else (rc, rb)) if beta_idx else (None, 0)
-        )
+        ri = [v for v in versions if v.channel == "REL" and getattr(v, attr)]
+        bi = [v for v in versions if v.channel == "BETA" and getattr(v, attr)]
+        rc, rb = (ri[-1].code, 1 << ri[-1].seq_idx) if ri else (None, 0)
+        bc, bb = ((bi[-1].code, 1 << bi[-1].seq_idx) if bi else (rc, rb)) if beta_idx else (None, 0)
         eff_rel[src], eff_beta[src] = rc, bc
         rel_bits.append(rb)
         beta_bits.append(bb)
-        all_pres.append((ai, [versions[i].label for i in ai]))
-        rel_pres.append((ri, [versions[i].label for i in ri]))
+
+    masks = [bm.decode_version_mask(b) for b in chunk.mask_palette]
+    n_pal = len(masks)
+    pal_fs = [bm.mask_first_seen_seq(m) for m in masks]
+    pal_hr = [bool(m & rel_mask) for m in masks]
+    pal_rel = [[bool(m & rb) for m in masks] for rb in rel_bits]
+    pal_beta = [[bool(m & bb) for m in masks] for bb in beta_bits]
 
     has_rub, rub_get = bool(chunk.distinct_rubies), chunk.distinct_rubies.get
     d_cls, r_cls, base_did = bm.DistinctTextRow, bm.TextRecordRow, doc_id_offset + 1
@@ -115,59 +98,58 @@ def finalize_from_chunk(
             text_source=TEXT_SOURCES[sc],
             text=text,
             ruby_json=rub_get(idx, "") if has_rub else "",
-            value_first_seen_code=fs,
-            in_latest_rel=bool(mask & rel_bits[sc]),
-            in_latest_beta=bool(mask & beta_bits[sc]),
-            has_rel=bool(mask & rel_mask),
+            version_mask=masks[mid],
+            value_first_seen_seq=pal_fs[mid],
+            in_latest_rel=pal_rel[sc][mid],
+            in_latest_beta=pal_beta[sc][mid],
+            has_rel=pal_hr[mid],
         )
-        for idx, sc, text, fs, mask in zip(
+        for idx, sc, text, mid in zip(
             itertools.count(),
             chunk.distinct_sources,
             chunk.distinct_texts,
-            chunk.distinct_first_seen_codes,
-            chunk.distinct_version_masks,
+            chunk.distinct_mask_ids,
             strict=False,
         )
     ]
 
     cap_codes = set(capture_version_codes)
     cap_recs = [
-        (v.code, 1 << i, {src: dict[str, int]() for src in TEXT_SOURCES})
-        for i, v in enumerate(versions)
+        (v.code, 1 << v.seq_idx, {src: dict[str, int]() for src in TEXT_SOURCES})
+        for v in versions
         if v.code in cap_codes and v.code not in chunk.version_cap
     ]
     cap_union = sum(bit for _, bit, _ in cap_recs)
     cb = tuple((bit, b) for _, bit, b in cap_recs)
     has_common = len(cb) >= 2
     common_tm: dict[str, int] = {}
-    rel_sc, all_sc = [dict[int, str]() for _ in range(3)], [dict[int, str]() for _ in range(3)]
-    mcache: list[dict[int, _RecMeta]] = [{}, {}, {}]
-    tm_mget = mcache[0].get
+    mcache: list[list[_RecMeta | None]] = [[None] * n_pal for _ in range(3)]
+    tm_mc = mcache[0]
     rel_sub_l, beta_sub_l, r_rows = dict[str, int](), dict[str, int](), list[bm.TextRecordRow]()
     app_r = r_rows.append
-    for sc, did, tk, fs, mask in zip(
+    for sc, did, tk, mid in zip(
         chunk.record_sources,
         chunk.record_doc_ids,
         chunk.record_keys,
-        chunk.record_first_seen_codes,
-        chunk.record_version_masks,
+        chunk.record_mask_ids,
         strict=True,
     ):
-        if (meta := (tm_mget(mask) if sc == 0 else mcache[sc].get(mask))) is None:
+        if (meta := (tm_mc[mid] if sc == 0 else mcache[sc][mid])) is None:
+            mask = masks[mid]
             m, src = mask & cap_union, TEXT_SOURCES[sc]
             cf = has_common and sc == 0 and m == cap_union
             ct = tuple(b[src] for bit, b in cb if m & bit) if m and not cf else ()
-            meta = mcache[sc][mask] = (
+            meta = mcache[sc][mid] = (
                 src,
-                _format_mask(mask & rel_mask, rel_pres[sc], rel_sc[sc]),
-                _format_mask(mask, all_pres[sc], all_sc[sc]),
-                bool(mask & rel_bits[sc]),
-                bool(mask & beta_bits[sc]),
-                bool(mask & rel_mask),
+                mask,
+                pal_fs[mid],
+                pal_rel[sc][mid],
+                pal_beta[sc][mid],
+                pal_hr[mid],
                 cf,
                 ct,
             )
-        src_str, sr, sa, in_rel, in_beta, has_rel, cf, ct = meta
+        src_str, mask, fs, in_rel, in_beta, has_rel, cf, ct = meta
         gdid = did + doc_id_offset if doc_id_offset else did
         app_r(
             r_cls(
@@ -175,9 +157,8 @@ def finalize_from_chunk(
                 locale=loc,
                 text_source=src_str,
                 text_key=tk,
-                pair_first_seen_code=fs,
-                spans_rel=sr,
-                spans_all=sa,
+                version_mask=mask,
+                pair_first_seen_seq=fs,
                 in_latest_rel=in_rel,
                 in_latest_beta=in_beta,
                 has_rel=has_rel,
@@ -242,9 +223,9 @@ class TextAggregator:
 
     def _reset_columns(self) -> None:
         self._d_src, self._d_txt, self._d_rub = bytearray(), list[str](), dict[int, str]()
-        self._d_fs, self._d_msk = list[int](), list[int]()
+        self._d_msk = list[int]()
         self._r_src, self._r_did, self._r_key = bytearray(), list[int](), list[str]()
-        self._r_fs, self._r_msk = list[int](), list[int]()
+        self._r_msk = list[int]()
 
     @property
     def distinct_count(self) -> int:
@@ -288,7 +269,6 @@ class TextAggregator:
     def _ingest_items(
         self,
         src: TextSource,
-        code: int,
         bit: int,
         items: Sequence[tuple[str, str]],
         rubies: Mapping[str, str],
@@ -298,10 +278,9 @@ class TextAggregator:
         sc = bm.TEXT_SOURCE_TO_CODE[src]
         plain, ruby = self._plain[sc], self._ruby[sc]
         pget, rget, rubget, hrub = plain.get, ruby.get, rubies.get, bool(rubies)
-        d_src, d_txt, d_rub = self._d_src, self._d_txt, self._d_rub
-        d_fs, d_msk = self._d_fs, self._d_msk
+        d_src, d_txt, d_rub, d_msk = self._d_src, self._d_txt, self._d_rub, self._d_msk
         r_src, r_did, r_key = self._r_src, self._r_did, self._r_key
-        r_fs, r_msk, rbd = self._r_fs, self._r_msk, self._rec_by_doc
+        r_msk, rbd = self._r_msk, self._rec_by_doc
         next_did, next_rec = len(d_txt) + 1, len(r_key)
         for tk, text in items:
             if not text:
@@ -315,7 +294,6 @@ class TextAggregator:
                     plain[text] = did
                 d_src.append(sc)
                 d_txt.append(text)
-                d_fs.append(code)
                 d_msk.append(bit)
                 rec_idx = next_rec
                 rbd.append(rec_idx)
@@ -341,14 +319,12 @@ class TextAggregator:
                 r_src.append(sc)
                 r_did.append(did)
                 r_key.append(tk)
-                r_fs.append(code)
                 r_msk.append(bit)
             active_out[tk] = (did - 1, rec_idx, start_pos)
 
     def _ingest_source(
         self,
         src: TextSource,
-        code: int,
         bit: int,
         raw_map: Mapping[str, str],
         norm: _Normalizer,
@@ -375,7 +351,7 @@ class TextAggregator:
             state.prev_raw = raw_d
         po.append(end_p | bit)
         if changed and (res := norm(changed))[0]:
-            self._ingest_items(src, code, bit, res[0], res[1], active, len(po) - 1)
+            self._ingest_items(src, bit, res[0], res[1], active, len(po) - 1)
         if should_cap and active:
             captured[src] = {k: e[0] + 1 for k, e in active.items()}
         return state, bool(active)
@@ -404,10 +380,10 @@ class TextAggregator:
         bit, should_cap = 1 << bit_idx, code in self._capture_codes
         captured: dict[TextSource, dict[str, int]] = {}
         tm_state, has_tm = self._ingest_source(
-            "TextMap", code, bit, raw_textmap, normalize_textmap, should_cap, captured, delta
+            "TextMap", bit, raw_textmap, normalize_textmap, should_cap, captured, delta
         )
         has_rd, has_sub = (
-            self._ingest_source(src, code, bit, raw, normalize_textmap, should_cap, captured)[1]
+            self._ingest_source(src, bit, raw, normalize_textmap, should_cap, captured)[1]
             if raw is not None
             else False
             for src, raw in zip(TEXT_SOURCES[1:], (raw_readable, raw_subtitle), strict=True)
@@ -416,10 +392,10 @@ class TextAggregator:
             self._captured[code] = captured
         self._versions.append(
             bm.VersionRow(
+                seq_idx=seq_idx,
                 code=code,
                 label=version.label,
                 channel=version.channel,
-                seq_idx=seq_idx,
                 has_textmap=has_tm,
                 has_readable=has_rd,
                 has_subtitle=has_sub,
@@ -441,17 +417,17 @@ class TextAggregator:
         doc_id_map: list[int] | None = None
         if chunk.distinct_texts or chunk.record_keys:
             plain_by, ruby_by, c = self._plain, self._ruby, chunk
+            c_masks = [bm.decode_version_mask(b) for b in c.mask_palette]
+            mask_at = c_masks.__getitem__
             if not self._d_txt and not self._r_key:
                 d_src = self._d_src = bytearray(c.distinct_sources)
                 d_txt = self._d_txt = list(c.distinct_texts)
                 d_rub = self._d_rub = dict(c.distinct_rubies)
-                self._d_fs = list(c.distinct_first_seen_codes)
-                self._d_msk = list(c.distinct_version_masks)
+                self._d_msk = list(map(mask_at, c.distinct_mask_ids))
                 self._r_src = bytearray(c.record_sources)
                 r_did = self._r_did = list(c.record_doc_ids)
                 r_key = self._r_key = list(c.record_keys)
-                self._r_fs = list(c.record_first_seen_codes)
-                self._r_msk = list(c.record_version_masks)
+                self._r_msk = list(map(mask_at, c.record_mask_ids))
                 n_dt = len(d_txt)
                 rget, hrub = d_rub.get, bool(d_rub)
                 for idx, sc, tx in zip(itertools.count(), d_src, d_txt, strict=False):
@@ -469,21 +445,20 @@ class TextAggregator:
                         slot[tk] = ri
                 self._rec_by_doc = rbd
             else:
-                d_src, d_txt, d_rub = self._d_src, self._d_txt, self._d_rub
-                d_fs, d_msk = self._d_fs, self._d_msk
+                d_src, d_txt, d_rub, d_msk = self._d_src, self._d_txt, self._d_rub, self._d_msk
                 r_src, r_did, r_key = self._r_src, self._r_did, self._r_key
-                r_fs, r_msk, rbd = self._r_fs, self._r_msk, self._rec_by_doc
+                r_msk, rbd = self._r_msk, self._rec_by_doc
                 tm_p, tm_get = plain_by[0], plain_by[0].get
                 doc_id_map, next_did = [0], len(d_txt) + 1
                 hrub, rget = bool(c.distinct_rubies), c.distinct_rubies.get
-                for idx, sc, tx, fs, msk in zip(
+                for idx, sc, tx, mid in zip(
                     itertools.count(),
                     c.distinct_sources,
                     c.distinct_texts,
-                    c.distinct_first_seen_codes,
-                    c.distinct_version_masks,
+                    c.distinct_mask_ids,
                     strict=False,
                 ):
+                    msk = c_masks[mid]
                     rj = rget(idx) if hrub else None
                     did = (
                         ruby_by[sc].get((tx, rj))
@@ -498,21 +473,20 @@ class TextAggregator:
                             (tm_p if sc == 0 else plain_by[sc])[tx] = did
                         d_src.append(sc)
                         d_txt.append(tx)
-                        d_fs.append(fs)
                         d_msk.append(msk)
                         rbd.append(None)
                     else:
                         d_msk[did - 1] |= msk
                     doc_id_map.append(did)
                 next_rec = len(r_key)
-                for sc, ldid, tk, fs, msk in zip(
+                for sc, ldid, tk, mid in zip(
                     c.record_sources,
                     c.record_doc_ids,
                     c.record_keys,
-                    c.record_first_seen_codes,
-                    c.record_version_masks,
+                    c.record_mask_ids,
                     strict=True,
                 ):
+                    msk = c_masks[mid]
                     gdid = doc_id_map[ldid]
                     slot = rbd[gdid]
                     if isinstance(slot, int):
@@ -531,7 +505,6 @@ class TextAggregator:
                     r_src.append(sc)
                     r_did.append(gdid)
                     r_key.append(tk)
-                    r_fs.append(fs)
                     r_msk.append(msk)
         for code, smap in chunk.version_cap.items():
             self._captured.setdefault(code, {}).update(
@@ -550,19 +523,26 @@ class TextAggregator:
         self._ruby.clear()
         self._rec_by_doc.clear()
         vcap, self._captured, s = self._captured, {}, self
+        uniq = set(s._d_msk)
+        uniq.update(s._r_msk)
+        pal_list = sorted(uniq)
+        pal_map = {m: i for i, m in enumerate(pal_list)}
+        palette = [m.to_bytes((m.bit_length() + 7) // 8, "little") for m in pal_list]
+        pal_get = pal_map.__getitem__
+        d_mids = list(map(pal_get, s._d_msk))
+        r_mids = list(map(pal_get, s._r_msk))
         chunk = ChunkAggregationData(
             s._locale if locale is None else locale,
             list(s._versions),
+            palette,
             bytes(s._d_src),
             s._d_txt,
             s._d_rub,
-            s._d_fs,
-            s._d_msk,
+            d_mids,
             bytes(s._r_src),
             s._r_did,
             s._r_key,
-            s._r_fs,
-            s._r_msk,
+            r_mids,
             vcap,
         )
         self._reset_columns()

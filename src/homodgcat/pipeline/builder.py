@@ -293,12 +293,16 @@ def build_bundle_from_pipeline_result(
             and len(result.distinct_texts) >= 1_000
         )
         with contextlib.ExitStack() as build_stack:
+            ver_spans = sw.prepare_version_spans(
+                result.versions, result.distinct_texts, result.text_records, result.excel_files
+            )
             session: OverlappedTantivySession | None = None
             if can_overlap:
                 session = build_stack.enter_context(
                     OverlappedTantivySession(
                         staging_dir,
                         result.distinct_texts,
+                        ver_spans,
                         heap_size=heap_size,
                         num_threads=num_threads,
                         concurrency=resolved,
@@ -306,13 +310,11 @@ def build_bundle_from_pipeline_result(
                 )
             conn, tmp_path = sw.open_sqlite_staging(sqlite_path)
             try:
-                pre_rec_spans = None
                 static_written = False
                 with sw.sqlite_transaction(conn):
                     if not dlg_by_ch and dialogue_builder is not None:
-                        pre_rec_spans = sw.prepare_record_spans(result.text_records)
                         sw.write_static_text_tables(
-                            conn, result.versions, result.distinct_texts, pre_rec_spans[1]
+                            conn, result.versions, result.distinct_texts, ver_spans
                         )
                         static_written = True
                         if session is not None:
@@ -323,6 +325,8 @@ def build_bundle_from_pipeline_result(
                         prep_dlg = sw.prepare_dialogue_write_data(dlg_by_ch)
                         session.start_alpha_merge()
                     prep_text = sw.prepare_text_write_data(
+                        versions=result.versions,
+                        distinct_texts=result.distinct_texts,
                         text_records=result.text_records,
                         excel_files=result.excel_files,
                         excel_refs=result.excel_refs,
@@ -334,9 +338,8 @@ def build_bundle_from_pipeline_result(
                         rec_shard_targets=session.rec_shard_targets
                         if session is not None
                         else None,
-                        pre_record_spans=pre_rec_spans,
+                        pre_version_spans=ver_spans,
                     )
-                    pre_rec_spans = None
                     if session is not None:
                         meta_path, dlg_bkts = (
                             index_stream.prepare_in_memory_stream_data_with_buckets(
@@ -360,6 +363,7 @@ def build_bundle_from_pipeline_result(
                     )
                 del result
                 prep_text = None
+                ver_spans = None
                 if not high_mem:
                     gc.collect()
                 effective_latest = bm.EffectiveLatest(

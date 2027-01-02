@@ -60,7 +60,7 @@ def test_excel_records_field_change_kind(tmp_path: Path) -> None:
             "file_id": 1,
             "filename": fname,
             "filename_lower": fname.lower(),
-            "first_seen_code": V72,
+            "span_id": 1,
             "in_rel": 1,
             "in_beta": 0,
             "line_count_rel": len(lines),

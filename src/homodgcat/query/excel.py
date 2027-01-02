@@ -18,7 +18,6 @@ from homodgcat.core import types as ct
 from homodgcat.core.diff import DiffDeleteBlock, DiffEqualBlock, DiffInsertBlock, DiffReplaceBlock
 from homodgcat.core.tokenize import MAX_SEARCH_QUERY_CHARS
 from homodgcat.core.types import ChangeKind, Channel, ExcelChangeKind, ExcelSearchScope, Locale
-from homodgcat.core.version import format_version
 from homodgcat.query import _sql as sq
 from homodgcat.query import models as m
 from homodgcat.query._sql import as_int, conv, convert_rows, iter_chunked, pack, query_dicts, reject
@@ -43,7 +42,7 @@ FROM excel_changelogs WHERE channel = ? AND locale = ?"""
 
 type _Conn = sqlite3.Connection
 type _Row = dict[str, object]
-type _TM = dict[str, tuple[int, str]]
+type _TM = dict[str, tuple[int, str, int]]
 type _LH = list[tuple[int, str]]
 type _DFSec = exl.ExcelDiffFieldSecondary
 type _DFRecs = list[exl.ExcelDiffRecord]
@@ -72,7 +71,7 @@ class _ExcelIdx(msgspec.Struct, frozen=True):
 
 def _ef_cols(cs: str, ln_al: str) -> str:
     return (
-        f"ef.first_seen_code, ef.line_count_{cs} AS {ln_al}, ef.hash_count_{cs} AS hash_count, "
+        f"ef.span_id, ef.line_count_{cs} AS {ln_al}, ef.hash_count_{cs} AS hash_count, "
         f"ef.record_count_{cs} AS record_count, ef.byte_size_{cs} AS byte_size"
     )
 
@@ -102,23 +101,30 @@ def _lookup_tm(
     if not keys:
         return {}, {}
     lc, lcond = bm.LOCALE_TO_CODE[loc], ("AND r.locale IN (?, ?) " if sec else "AND r.locale = ? ")
+    lbit = bm.record_meta_in_latest_bit(ch)
     sql = (
-        "SELECT r.locale, r.text_key, d.doc_id, d.text FROM text_records r "
+        "SELECT r.locale, r.text_key, d.doc_id, d.text, d.span_id FROM text_records r "
         "JOIN distinct_texts d ON d.doc_id = r.doc_id "
         f"WHERE r.text_source = {bm.TEXT_SOURCE_TEXTMAP} AND r.text_key IN ({{ph}}) "
-        f"{lcond}AND r.in_latest_{ch.lower()} = 1"
+        f"{lcond}AND (r.meta & {lbit}) != 0"
     )
     sfx: tuple[object, ...] = (lc, bm.LOCALE_TO_CODE[sec]) if sec else (lc,)
-    pri, secm = dict[str, tuple[int, str]](), dict[str, tuple[int, str]]()
-    for rl, k, did, txt in iter_chunked(conn, sql, list(keys), sfx=sfx):
-        (pri if as_int(rl) == lc else secm)[str(k)] = (as_int(did), str(txt))
+    pri, secm = dict[str, tuple[int, str, int]](), dict[str, tuple[int, str, int]]()
+    for rl, k, did, txt, sid in iter_chunked(conn, sql, list(keys), sfx=sfx):
+        (pri if as_int(rl) == lc else secm)[str(k)] = (as_int(did), str(txt), as_int(sid))
     return pri, secm
 
 
 def _tm_dict(ln: int, tk: str, pm: _TM, sm: _TM, fld: _OptStr = None) -> _Row:
-    p, s = pm.get(tk, (None, None)), sm.get(tk, (None, None))
-    d: _Row = {"line": ln, "text_key": tk, "doc_id": p[0], "text": p[1]}
-    d["secondary_doc_id"], d["secondary_text"] = s[0], s[1]
+    p, s = pm.get(tk), sm.get(tk)
+    d: _Row = {
+        "line": ln,
+        "text_key": tk,
+        "doc_id": p[0] if p else None,
+        "text": p[1] if p else None,
+        "secondary_doc_id": s[0] if s else None,
+        "secondary_text": s[1] if s else None,
+    }
     return d if fld is None else (d | {"field": fld})
 
 
@@ -332,7 +338,7 @@ class ExcelService(sq.ServiceBase):
         limits: m.QueryLimits = sq.DEFAULT_QUERY_LIMITS,
     ) -> None:
         self._db_conn, self._manifest, self._limits = db_conn, manifest, limits
-        self._has_beta, self._vlabels = manifest.latest_beta is not None, db_conn.version_labels
+        self._has_beta = manifest.latest_beta is not None
         self._text_service = text_service
         self._cd: OrderedDict[tuple[Channel, str], _ExcelIdx] = OrderedDict()
         self._clock, self._ctot = threading.Lock(), 0
@@ -379,10 +385,20 @@ class ExcelService(sq.ServiceBase):
                     self._ctot -= self._cd.popitem(last=False)[1].est_bytes
         return idx
 
-    def _ver_opt(self, raw: object) -> _OptStr:
-        if raw is None or (c := as_int(raw)) <= 0:
-            return None
-        return self._vlabels.get(c) or format_version(c)
+    def _set_span_meta(self, r: _Row, ch: Channel) -> None:
+        sid = sq.opt_int(r.get("span_id"))
+        if sid is None or sid <= 0:
+            r["first_seen"] = None
+            r["first_seen_seq"] = None
+            r["version_spans"] = ""
+            r["span_ranges"] = []
+            return
+        raw_ranges, label = self._db_conn.format_span(sid, ch, None)
+        fs_seq = raw_ranges[0][0] if raw_ranges else None
+        r["first_seen"] = self._db_conn.seq_to_label.get(fs_seq) if fs_seq is not None else None
+        r["first_seen_seq"] = fs_seq
+        r["version_spans"] = label
+        r["span_ranges"] = sq.to_span_ranges(raw_ranges)
 
     def _val(
         self, ch: Channel, loc: Locale, sec: _OptLoc = None
@@ -410,7 +426,8 @@ class ExcelService(sq.ServiceBase):
         cols = f"{_ef_cols(ch.lower(), 'total_lines')}, {bc}{_EC_COLS}{extra}"
         r = self._fetch_row(conn, norm, ch, cols, loc)
         r["filename"], r["channel"], r["locale"] = norm, ch, loc
-        r["first_seen"], r["diff"] = self._ver_opt(r["first_seen_code"]), _diff_counts(r)
+        self._set_span_meta(r, ch)
+        r["diff"] = _diff_counts(r)
         if not blob:
             return r, None, b"", []
         if cached:
@@ -434,7 +451,8 @@ class ExcelService(sq.ServiceBase):
         )
         rows = self._qd(sql, (channel, bm.LOCALE_TO_CODE[locale]))
         for r in rows:
-            r["first_seen"], r["diff"] = self._ver_opt(r["first_seen_code"]), _diff_counts(r)
+            self._set_span_meta(r, channel)
+            r["diff"] = _diff_counts(r)
         fs = convert_rows(m.ExcelFileSummary, rows)
         return pack(m.ExcelFileListResponse, channel, locale, fs)
 
@@ -609,7 +627,7 @@ class ExcelService(sq.ServiceBase):
                 specs.append((i + 1, rids[i], *spans[i], rlns, ri.field_counts[i], []))
         per_lh = [_slice_lhs(lhs, sp[2], sp[3]) for sp in specs]
         all_k = list(dict.fromkeys(tk for rh in per_lh for _, tk in rh))
-        pm, sm = dict[str, tuple[int, str]](), dict[str, tuple[int, str]]()
+        pm, sm = dict[str, tuple[int, str, int]](), dict[str, tuple[int, str, int]]()
         if all_k:
             with self._db_conn.acquire() as conn:
                 pm, sm = _lookup_tm(conn, all_k, channel, locale, sec)
@@ -679,7 +697,7 @@ ORDER BY CASE change_kind WHEN 'modified' THEN 0 ELSE 1 END, filename"""
         sq.validate_bound(offset, None, "offset")
         cf, cq, norm = sq.clean_str(field), _clean_q(query), ct.normalize_excel_name(filename)
         lc, lcond = bm.LOCALE_TO_CODE[locale], ("ec.locale IN (?, ?)" if sec else "ec.locale = ?")
-        sql = f"""SELECT ec.locale, {_EC_COLS}, ec.diff_zstd, ef.first_seen_code
+        sql = f"""SELECT ec.locale, {_EC_COLS}, ec.diff_zstd, ef.span_id
 FROM excel_changelogs ec LEFT JOIN excel_files ef ON ef.filename = ec.filename
 WHERE ec.channel = ? AND ec.filename = ? AND {lcond}"""
         p: tuple[object, ...] = (channel, norm, lc, *((bm.LOCALE_TO_CODE[sec],) if sec else ()))
@@ -711,10 +729,11 @@ WHERE ec.channel = ? AND ec.filename = ? AND {lcond}"""
             tot, recs = len(recs), sq.slice_page(recs, offset, limit)
             if cq is None:
                 recs = _hyd_diff_sec(conn, recs, channel, sec, sblob, id_f)
-        fs, cnts = self._ver_opt(row["first_seen_code"]), _diff_counts(row)
+        cnts = _diff_counts(row)
+        self._set_span_meta(row, channel)
         row["filename"], row["channel"], row["locale"] = norm, channel, locale
         row["secondary_locale"], row["from_version"], row["to_version"] = sec, fver, tver
-        row["first_seen"], row["counts"], row["id_field"] = fs, cnts, id_f
+        row["counts"], row["id_field"] = cnts, id_f
         row["total_records"], row["limit"], row["offset"] = tot, limit, offset
         row["field_summaries"], row["records"] = (blob.field_summaries if blob else []), recs
         return conv(m.ExcelDiffResponse, row)
@@ -728,16 +747,21 @@ WHERE ec.channel = ? AND ec.filename = ? AND {lcond}"""
 
     def get_file_annotations(
         self, filename: str, *, channel: Channel = "REL", locale: Locale = "CHS"
-    ) -> tuple[str, list[int], list[str], dict[str, str]]:
+    ) -> tuple[str, list[int], list[str], dict[str, str], dict[str, int]]:
         self._val(channel, locale)
         norm = ct.normalize_excel_name(filename)
         with self._db_conn.acquire() as conn:
             r = self._fetch_row(conn, norm, channel, "efc.line_hashes_zstd")
             if not (lhs := exl.decode_line_hashes(_as_bytes(r["line_hashes_zstd"]))):
-                return norm, [], [], {}
+                return norm, [], [], {}, {}
             lns, ks = [ln for ln, _ in lhs], [tk for _, tk in lhs]
             pm, _ = _lookup_tm(conn, ks, channel, locale)
-            return norm, lns, ks, {k: v[1] for k, v in pm.items()}
+            spans = self._db_conn.span_entries
+            texts = {k: v[1] for k, v in pm.items()}
+            fs_seqs = {
+                k: sp.first_seen_seq for k, v in pm.items() if (sp := spans.get(v[2])) is not None
+            }
+            return norm, lns, ks, texts, fs_seqs
 
     def autocomplete_files(
         self, query: str, *, channel: Channel = "REL", limit: _OptInt = 20

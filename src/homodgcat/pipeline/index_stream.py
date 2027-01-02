@@ -25,7 +25,7 @@ _U32_MAX: Final = 0xFFFFFFFF
 
 type _DialogueRow = tuple[int, int, int | None, int | None, int | None, str | None, int]
 type _ScopeTriple = tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]
-type _DocStreamRow = tuple[int, str, str, int, int]
+type _DocStreamRow = tuple[int, str, str, int, int, int]
 type _RecStreamRow = tuple[int, int, str | None]
 type _SubRow = tuple[str, str, int | None, int | None, int | None]
 type _DlgMeta = tuple[
@@ -50,12 +50,6 @@ _DLG_FIELDS: Final = (
     "collection_scopes",
     "chapter_scopes",
     "activity_scopes",
-)
-_CODE_FIELDS: Final = (
-    "pair_first_seen_codes_all",
-    "pair_first_seen_codes_rel",
-    "pair_first_seen_codes_latest_rel",
-    "pair_first_seen_codes_latest_beta",
 )
 
 
@@ -153,20 +147,29 @@ def split_slice_bounds(
     return [(c, min(total, c + step)) for c in range(0, total, step)]
 
 
-def write_locale_doc_shard(rows: Sequence[bm.DistinctTextRow], out_path: Path) -> tuple[int, int]:
+def write_locale_doc_shard(
+    rows: Sequence[bm.DistinctTextRow],
+    out_path: Path,
+    *,
+    span_id_by_mask: Mapping[int, int],
+    span_meta_by_id: Mapping[int, tuple[int, int, int, int]],
+) -> tuple[int, int]:
     src_get = bm.TEXT_SOURCE_TO_CODE.get
+    sp_get, sm_get = span_id_by_mask.__getitem__, span_meta_by_id.__getitem__
     packed: list[_DocStreamRow] = []
     for r in rows:
         if (src := src_get(r.text_source)) is None:
             raise sw.check_locale_source_error("distinct_texts", r.locale, r.text_source)
         if r.text and (not r.text[0].isspace() or r.text.strip()):
+            sid = sp_get(r.version_mask)
+            fs_seq, has_rel, in_rel_m, in_beta_m = sm_get(sid)
             fl = (
                 src
-                | (int(r.in_latest_rel) << 2)
-                | (int(r.in_latest_beta) << 3)
-                | (int(r.has_rel) << 4)
+                | (((in_rel_m >> src) & 1) << 2)
+                | (((in_beta_m >> src) & 1) << 3)
+                | (has_rel << 4)
             )
-            packed.append((r.doc_id, r.text, r.ruby_json, r.value_first_seen_code, fl))
+            packed.append((r.doc_id, r.text, r.ruby_json, sid, fs_seq, fl))
     out_path.write_bytes(encode_msgpack(packed) if packed else _EMPTY_LIST_BIN)
     return rows[0].doc_id, rows[-1].doc_id + 1
 
@@ -420,16 +423,16 @@ def _iter_doc_payloads_stream(
     alpha_vlen = len(alpha_view) if alpha_view is not None else 0
     alpha_map_get = alpha_ranks.get if isinstance(alpha_ranks, Mapping) else None
     rk_bit, ref_table, scopes_by_flags = _RK_BIT, _REF_TABLE, _SCOPES_BY_FLAGS
-    src_names, src_ranks, code_fields, dlg_fields = (
-        _SRC_NAMES,
-        _SRC_RANKS,
-        _CODE_FIELDS,
-        _DLG_FIELDS,
-    )
+    src_names, src_ranks, dlg_fields = _SRC_NAMES, _SRC_RANKS, _DLG_FIELDS
     src_tm, src_sub = bm.TEXT_SOURCE_TEXTMAP, bm.TEXT_SOURCE_SUBTITLE
     rk_ex, u32_max, add_ex = bm.REF_KIND_EXCEL, _U32_MAX, _add_excel_scopes
+    rkr_shift, rkb_shift, rk_mask = (
+        bm.REC_META_REF_KIND_REL_SHIFT,
+        bm.REC_META_REF_KIND_BETA_SHIFT,
+        bm.REC_META_REF_KIND_MASK,
+    )
 
-    for doc_id, text, ruby_json, v_code, doc_flags in doc_rows:
+    for doc_id, text, ruby_json, doc_span_id, v_seq, doc_flags in doc_rows:
         if not text or (text[0].isspace() and not text.strip()):
             continue
         src_code = doc_flags & 3
@@ -437,40 +440,31 @@ def _iter_doc_payloads_stream(
         while rec_row is not None and rec_row[0] < doc_id:
             rec_row = next(rec_iter, None)
 
-        codes: tuple[list[int] | None, ...] = ()
+        rec_span_ids: list[int] | None = None
         rel_bits = beta_bits = 0
         ex_scopes: set[str] | None = None
         if rec_row is not None and rec_row[0] == doc_id:
             first_row, rec_row = rec_row, next(rec_iter, None)
             if rec_row is None or rec_row[0] != doc_id:
                 _, pr, ex_k = first_row
-                pc = pr >> 9
-                codes = (
-                    [pc],
-                    [pc] if pr & 4 else None,
-                    [pc] if pr & 1 else None,
-                    [pc] if pr & 2 else None,
-                )
+                rec_span_ids = [pr >> 32]
                 if is_tm:
-                    rk_r, rk_b = (pr >> 3) & 7, (pr >> 6) & 7
+                    rk_r = (pr >> rkr_shift) & rk_mask
+                    rk_b = (pr >> rkb_shift) & rk_mask
                     rel_bits, beta_bits = rk_bit[rk_r], rk_bit[rk_b]
                     if ex_k is not None:
                         ex_scopes = add_ex(
                             None, ex_k, rk_r == rk_ex, rk_b == rk_ex, ex_refs_get, ex_names
                         )
             else:
-                rsets: tuple[set[int], ...] = (set(), set(), set(), set())
-                all_s, rel_s, lrel_s, lbeta_s = rsets
+                span_set: set[int] = set()
                 cur = first_row
                 while True:
                     _, pr, ex_k = cur
-                    pc = pr >> 9
-                    all_s.add(pc)
-                    for bit, s in ((4, rel_s), (1, lrel_s), (2, lbeta_s)):
-                        if pr & bit:
-                            s.add(pc)
+                    span_set.add(pr >> 32)
                     if is_tm:
-                        rk_r, rk_b = (pr >> 3) & 7, (pr >> 6) & 7
+                        rk_r = (pr >> rkr_shift) & rk_mask
+                        rk_b = (pr >> rkb_shift) & rk_mask
                         rel_bits |= rk_bit[rk_r]
                         beta_bits |= rk_bit[rk_b]
                         if ex_k is not None:
@@ -480,7 +474,7 @@ def _iter_doc_payloads_stream(
                     if rec_row is None or rec_row[0] != doc_id:
                         break
                     cur, rec_row = rec_row, next(rec_iter, None)
-                codes = tuple(_finish_set(s) if s else None for s in rsets)
+                rec_span_ids = _finish_set(span_set)
 
         src_rank = src_ranks[src_code]
         ref_scopes_t, ref_rank = ref_table[(rel_bits << 3) | beta_bits] if is_tm else ((), 0)
@@ -490,7 +484,7 @@ def _iter_doc_payloads_stream(
             )
         else:
             alpha_rank = alpha_map_get(doc_id, 0) if alpha_map_get is not None else 0
-        m_fs, m_id = (v_code & 0xFFFFFF) << 36, doc_id & u32_max
+        m_fs, m_id = (max(0, v_seq) & 0xFFFFFF) << 36, doc_id & u32_max
         bn_key = m_fs | ((3 - src_rank) << 34) | ((3 - ref_rank) << 32) | (u32_max - m_id)
         doc: dict[str, object] = {
             "doc_id": doc_id,
@@ -499,14 +493,14 @@ def _iter_doc_payloads_stream(
             "alpha_rank": alpha_rank,
             "length_sort_key": (min(len(text), u32_max) << 32) | m_id,
             "text_source": src_names[src_code],
-            "value_first_seen_code": v_code,
+            "span_id": doc_span_id,
         }
         if st := scopes_by_flags[(doc_flags >> 2) & 7]:
             doc["scopes"] = list(st)
         if cls := cl_get(doc_id):
             doc["changelog_scopes"] = cls
-        if codes:
-            doc.update((fn, cv) for fn, cv in zip(code_fields, codes, strict=True) if cv)
+        if rec_span_ids:
+            doc["record_span_ids"] = rec_span_ids
         if ref_scopes_t:
             doc["ref_scopes"] = list(ref_scopes_t)
         if ex_scopes:
@@ -657,20 +651,43 @@ def iter_doc_payloads(
             conn.execute("SELECT text_key, file_id, in_rel, in_beta FROM text_excel_refs"),
             dlg_meta,
         )
+        span_meta: dict[int, tuple[int, int, int, int]] = {
+            int(sid): (int(fs), int(hr), int(irm), int(ibm))
+            for sid, fs, hr, irm, ibm in conn.execute(
+                "SELECT span_id, first_seen_seq, has_rel, in_latest_rel_mask, in_latest_beta_mask "
+                "FROM version_spans"
+            )
+        }
         doc_sql = (
-            "SELECT doc_id, text, ruby_json, value_first_seen_code, "
-            "text_source | (in_latest_rel << 2) | (in_latest_beta << 3) | (has_rel << 4) "
+            "SELECT doc_id, text, ruby_json, span_id, text_source "
             "FROM distinct_texts WHERE locale = ? ORDER BY doc_id ASC"
         )
+
+        def _iter_docs() -> Iterator[_DocStreamRow]:
+            sm_get = span_meta.__getitem__
+            rows = cast(
+                "Iterator[tuple[int, str, str, int, int]]",
+                conn.execute(doc_sql, (loc_code,)),
+            )
+            for did, text, rj, sid, src in rows:
+                fs, hr, irm, ibm = sm_get(sid)
+                fl = src | (((irm >> src) & 1) << 2) | (((ibm >> src) & 1) << 3) | (hr << 4)
+                yield (did, text, rj, sid, fs, fl)
+
+        rkr_s, rkb_s, rk_m = (
+            bm.REC_META_REF_KIND_REL_SHIFT,
+            bm.REC_META_REF_KIND_BETA_SHIFT,
+            bm.REC_META_REF_KIND_MASK,
+        )
         rec_sql = (
-            f"SELECT doc_id, (pair_first_seen_code << 9) | in_latest_rel | (in_latest_beta << 1) "
-            f"| (has_rel << 2) | (ref_kind_rel << 3) | (ref_kind_beta << 6), "
-            f"CASE WHEN ref_kind_rel = {bm.REF_KIND_EXCEL} OR ref_kind_beta = {bm.REF_KIND_EXCEL} "
+            f"SELECT doc_id, (span_id << 32) | meta, "
+            f"CASE WHEN ((meta >> {rkr_s}) & {rk_m}) = {bm.REF_KIND_EXCEL} "
+            f"OR ((meta >> {rkb_s}) & {rk_m}) = {bm.REF_KIND_EXCEL} "
             f"THEN text_key END FROM text_records WHERE locale = ? ORDER BY doc_id ASC"
         )
         yield from _iter_doc_payloads_stream(
             locale,
-            conn.execute(doc_sql, (loc_code,)),
+            _iter_docs(),
             conn.execute(rec_sql, (loc_code,)),
             alpha_ranks,
             0,

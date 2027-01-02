@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import tantivy
 from tantivy import Filter, Occur, Order, Query, Schema
 
+from homodgcat.bundle.connection import SqliteConnectionPool
 from homodgcat.core import tokenize as tok
+from homodgcat.core import types as ct
 from homodgcat.core.tokenize import parse_fuzzy_query, tokenize_stem_input
-from homodgcat.core.types import Channel, Locale, SearchSort
+from homodgcat.core.types import Channel, Locale, SearchSort, TextSource
 from homodgcat.query._sql import ResolvedTextFilter
 from homodgcat.query.models import ExactExpr, ExactOr, ExactQuery, ExactTerm, TextQuery
 
@@ -27,12 +29,6 @@ SORT_SPECS: dict[SearchSort, tuple[str | None, Order | None]] = {
     "alpha_desc": ("alpha_rank", Order.Desc),
     "length_asc": ("length_sort_key", Order.Asc),
     "length_desc": ("length_sort_key", Order.Desc),
-}
-_PAIR_FS = {
-    (False, False): "pair_first_seen_codes_latest_rel",
-    (False, True): "pair_first_seen_codes_latest_beta",
-    (True, False): "pair_first_seen_codes_rel",
-    (True, True): "pair_first_seen_codes_all",
 }
 _CHS_LIT = {
     "sub": tok.literal_unigram_tokens,
@@ -291,39 +287,180 @@ def _tset(s: Schema, fld: str, vs: Sequence[str]) -> tuple[Occur, Query]:
     return _zm(_comb([Query.term_query(s, fld, v) for v in vs]))
 
 
+def _src_grouped_span_clause(
+    s: Schema,
+    fld: str,
+    rf: ResolvedTextFilter,
+    db: SqliteConnectionPool,
+    ids_for_src: Callable[[TextSource], tuple[int, ...]],
+) -> tuple[tuple[Occur, Query], bool] | None:
+    groups = db.source_latest_groups(rf.channel, rf.text_sources)
+    if len(groups) == 1:
+        ids = ids_for_src(groups[0][1][0])
+        if not ids:
+            return None
+        return _zm(Query.term_set_query(s, fld, list(ids))), False
+    by_ids: dict[tuple[int, ...], list[TextSource]] = {}
+    for _, gsrcs in groups:
+        if ids := ids_for_src(gsrcs[0]):
+            by_ids.setdefault(ids, []).extend(gsrcs)
+    if not by_ids:
+        return None
+    if len(by_ids) == 1:
+        only_ids, only_srcs = next(iter(by_ids.items()))
+        req_srcs = rf.text_sources or ct.TEXT_SOURCES
+        if set(only_srcs) == set(req_srcs):
+            return _zm(Query.term_set_query(s, fld, list(only_ids))), False
+        src_q = _comb([Query.term_query(s, "text_source", x) for x in only_srcs])
+        sp_q = Query.term_set_query(s, fld, list(only_ids))
+        return _zm(Query.boolean_query([(Occur.Must, src_q), (Occur.Must, sp_q)])), True
+    branches: list[Query] = []
+    for ids, gsrcs in by_ids.items():
+        src_q = _comb([Query.term_query(s, "text_source", x) for x in gsrcs])
+        sp_q = Query.term_set_query(s, fld, list(ids))
+        branches.append(Query.boolean_query([(Occur.Must, src_q), (Occur.Must, sp_q)]))
+    return _zm(_comb(branches, Occur.Should)), True
+
+
 def build_search_query(
     idx: tantivy.Index,
     q: TextQuery | None,
     rf: ResolvedTextFilter,
+    db: SqliteConnectionPool,
     *,
     locale: Locale,
     cl_tok: str | None = None,
 ) -> Query:
     s, bq, is_b = idx.schema, _text_q(idx, q, locale), rf.channel == "BETA"
     ch = "beta" if is_b else "rel"
-    scope = f"latest_{ch}" if not rf.include_history else (None if is_b else "has_rel")
+    cls: list[tuple[Occur, Query]] = []
+    src_folded = False
+    has_fs = rf.first_seen_min_seq is not None or rf.first_seen_max_seq is not None
+    has_ls = rf.last_seen_min_seq is not None or rf.last_seen_max_seq is not None
+    is_pair_fs = rf.first_seen_kind != "value"
+    val_fs_min = None if is_pair_fs else rf.first_seen_min_seq
+    val_fs_max = None if is_pair_fs else rf.first_seen_max_seq
+
+    if rf.scope == "latest":
+        cls.append(_zm(Query.term_query(s, "scopes", f"latest_{ch}")))
+        if has_fs:
+            if not is_pair_fs:
+                v_ids = db.span_ids_matching(
+                    channel=rf.channel,
+                    require_in_latest=True,
+                    first_seen_min_seq=val_fs_min,
+                    first_seen_max_seq=val_fs_max,
+                )
+                if not v_ids:
+                    return Query.empty_query()
+                cls.append(_zm(Query.term_set_query(s, "span_id", list(v_ids))))
+            else:
+                res = _src_grouped_span_clause(
+                    s,
+                    "record_span_ids",
+                    rf,
+                    db,
+                    lambda src: db.span_ids_matching(
+                        channel=rf.channel,
+                        text_source=src,
+                        require_in_latest=True,
+                        first_seen_min_seq=rf.first_seen_min_seq,
+                        first_seen_max_seq=rf.first_seen_max_seq,
+                    ),
+                )
+                if res is None:
+                    return Query.empty_query()
+                cls.append(res[0])
+                src_folded = res[1]
+    elif rf.scope == "all":
+        if not is_b:
+            cls.append(_zm(Query.term_query(s, "scopes", "has_rel")))
+        if (has_fs and not is_pair_fs) or has_ls:
+            v_ids = db.span_ids_matching(
+                channel=rf.channel,
+                first_seen_min_seq=val_fs_min,
+                first_seen_max_seq=val_fs_max,
+                last_seen_min_seq=rf.last_seen_min_seq,
+                last_seen_max_seq=rf.last_seen_max_seq,
+            )
+            if not v_ids:
+                return Query.empty_query()
+            cls.append(_zm(Query.term_set_query(s, "span_id", list(v_ids))))
+        if has_fs and is_pair_fs:
+            p_ids = db.span_ids_matching(
+                channel=rf.channel,
+                first_seen_min_seq=rf.first_seen_min_seq,
+                first_seen_max_seq=rf.first_seen_max_seq,
+            )
+            if not p_ids:
+                return Query.empty_query()
+            cls.append(_zm(Query.term_set_query(s, "record_span_ids", list(p_ids))))
+    elif rf.scope == "removed":
+        res = _src_grouped_span_clause(
+            s,
+            "span_id",
+            rf,
+            db,
+            lambda src: db.span_ids_matching(
+                channel=rf.channel,
+                text_source=src,
+                exclude_in_latest=True,
+                first_seen_min_seq=val_fs_min,
+                first_seen_max_seq=val_fs_max,
+                last_seen_min_seq=rf.last_seen_min_seq,
+                last_seen_max_seq=rf.last_seen_max_seq,
+            ),
+        )
+        if res is None:
+            return Query.empty_query()
+        cls.append(res[0])
+        src_folded = res[1]
+        if has_fs and is_pair_fs:
+            p_ids = db.span_ids_matching(
+                channel=rf.channel,
+                first_seen_min_seq=rf.first_seen_min_seq,
+                first_seen_max_seq=rf.first_seen_max_seq,
+            )
+            if not p_ids:
+                return Query.empty_query()
+            cls.append(_zm(Query.term_set_query(s, "record_span_ids", list(p_ids))))
+    elif has_fs and is_pair_fs:
+        p_ids = db.span_ids_matching(
+            channel=rf.channel,
+            as_of_seq=rf.as_of_seq,
+            first_seen_min_seq=rf.first_seen_min_seq,
+            first_seen_max_seq=rf.first_seen_max_seq,
+        )
+        if not p_ids:
+            return Query.empty_query()
+        cls.append(_zm(Query.term_set_query(s, "record_span_ids", list(p_ids))))
+    else:
+        v_ids = db.span_ids_matching(
+            channel=rf.channel,
+            as_of_seq=rf.as_of_seq,
+            first_seen_min_seq=val_fs_min,
+            first_seen_max_seq=val_fs_max,
+        )
+        if not v_ids:
+            return Query.empty_query()
+        cls.append(_zm(Query.term_set_query(s, "span_id", list(v_ids))))
+
     flds = ("excel", "talk_role", "collection", "chapter", "activity")
     vals = (rf.excel_filename, rf.talk_role_id, rf.collection_id, rf.chapter_id, rf.activity_id)
-    terms = [(f, v) for f, v in (("scopes", scope), ("changelog_scopes", cl_tok)) if v is not None]
+    terms = [("changelog_scopes", cl_tok)] if cl_tok is not None else []
     terms.extend(
         (f"{f}_scopes", f"{ch}:{v}") for f, v in zip(flds, vals, strict=True) if v is not None
     )
-    cls = [_zm(Query.term_query(s, f, v)) for f, v in terms]
+    cls.extend(_zm(Query.term_query(s, f, v)) for f, v in terms)
     if rf.speaker_ids is not None:
         cls.append(_tset(s, "speaker_scopes", [f"{ch}:{i}" for i in rf.speaker_ids]))
-    if 1 <= len(u := list(dict.fromkeys(rf.text_sources))) < 3:
+    if not src_folded and 1 <= len(u := list(dict.fromkeys(rf.text_sources))) < 3:
         cls.append(_tset(s, "text_source", u))
-    mn, mx = rf.first_seen_min_code, rf.first_seen_max_code
-    if mn is not None or mx is not None:
-        inv, ft = rf.first_seen_kind != "value", tantivy.FieldType.Unsigned
-        fld = _PAIR_FS[(rf.include_history, is_b)] if inv else "value_first_seen_code"
-        rq = Query.range_query(
-            s, fld, ft, mn, mx, include_lower=True, include_upper=True, use_inverted_index=inv
-        )
-        cls.append(_zm(rq))
     if rf.ref_kinds:
         cls.append(_tset(s, "ref_scopes", [f"{ch}:{rk}" for rk in rf.ref_kinds]))
-    return Query.boolean_query([(Occur.Must, bq), *cls]) if cls else bq
+    if not cls:
+        return bq
+    return Query.boolean_query(cls) if q is None else Query.boolean_query([(Occur.Must, bq), *cls])
 
 
 def build_old_changelog_query(

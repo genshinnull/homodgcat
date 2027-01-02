@@ -8,7 +8,16 @@
   import { i18n } from "@/lib/i18n.svelte.ts";
   import { cn } from "@/lib/utils.ts";
 
-  type MetaF = "first_seen" | "total_lines" | "record_count" | "hash_count" | "byte_size" | "diff";
+  type MetaF =
+    | "first_seen"
+    | "first_seen_seq"
+    | "version_spans"
+    | "span_ranges"
+    | "total_lines"
+    | "record_count"
+    | "hash_count"
+    | "byte_size"
+    | "diff";
   export type ExcelPageMeta = Partial<
     Pick<T.ExcelFileMeta, MetaF> & Pick<T.ExcelRecordsResponse, "total_records">
   >;
@@ -61,7 +70,7 @@
   import AppShell from "@/components/AppShell.svelte";
   import AutocompleteInput from "@/components/search/AutocompleteInput.svelte";
   import * as BT from "@/components/search/BilingualText.svelte";
-  import { formatByteSize } from "@/lib/excel-format.ts";
+  import { formatByteSize, hasNonTrivialVersionSpans } from "@/lib/excel-format.ts";
   import * as exUrl from "@/lib/excel-url.ts";
   import * as S from "@/lib/search-url.ts";
   import { ClipboardCopy } from "@/lib/ui.svelte.ts";
@@ -117,6 +126,19 @@
   const diff = $derived(p.diffCounts !== undefined ? p.diffCounts : (p.meta?.diff ?? null));
   const toVer = $derived(
     p.diffToVersion ?? (channel === "BETA" ? bundle.latest_beta : bundle.latest_rel),
+  );
+  const hasComplexSpans = $derived(
+    hasNonTrivialVersionSpans(
+      p.meta?.first_seen,
+      p.meta?.version_spans,
+      p.meta?.span_ranges,
+      toVer,
+    ),
+  );
+  const debutTitle = $derived(
+    hasComplexSpans && p.meta?.version_spans
+      ? `${fmt(i18n.t.excel.directory.spansTooltip, { spans: p.meta.version_spans })} · ${i18n.t.excel.directory.debutTooltip}`
+      : i18n.t.excel.directory.debutTooltip,
   );
   const hl = $derived(p.highlightLine ?? null);
   const fileUrl = (view: "records" | "json", line?: number | null, limit?: number) =>
@@ -317,7 +339,10 @@
               {@render UI.statusBadge("new", { size: "md", version: toVer })}
             {/if}
             {#if p.meta?.first_seen}
-              <span title={i18n.t.excel.directory.debutTooltip} class={DEBUT_C}>
+              <span
+                title={debutTitle}
+                class={cn(DEBUT_C, hasComplexSpans && "cursor-help border-dashed")}
+              >
                 {fmt(f.metaDebut, { version: p.meta.first_seen })}
               </span>
             {/if}

@@ -13,8 +13,15 @@ it("caches/deduplicates fetches, enforces LRU eviction, and caches per-locale an
     if (!url.includes("annotations")) return okJson(`[\n  {"url": "${url}"}\n]`);
     const en = url.includes("locale=EN");
     const texts = en ? { "100": "Furina" } : { "100": "芙宁娜", "200": "水" };
+    const value_first_seen_seqs = en ? { "100": 28 } : { "100": 28, "200": 3 };
     const b = { filename: "AvatarExcelConfigData", channel: "REL", locale: en ? "EN" : "CHS" };
-    const body = JSON.stringify({ ...b, lines: [4, 9], keys: ["100", "200"], texts });
+    const body = JSON.stringify({
+      ...b,
+      lines: [4, 9],
+      keys: ["100", "200"],
+      texts,
+      value_first_seen_seqs,
+    });
     return new Response(body, { status: 200, headers: { "Content-Type": "application/json" } });
   });
   const pA = [ec.fetchExcelContent(req("TableA")), ec.fetchExcelContent(req("TableA"))] as const;
@@ -41,6 +48,8 @@ it("caches/deduplicates fetches, enforces LRU eviction, and caches per-locale an
   );
   is(ec.getCachedExcelAnnotations("abc12345", "REL", av, "CHS"), chs);
   is(ec.getCachedExcelAnnotations("abc12345", "REL", av, "EN"), en);
+  same(chs.valueFirstSeenSeqs, { "100": 28, "200": 3 });
+  same(en.valueFirstSeenSeqs, { "100": 28 });
 });
 
 it("handles pre-aborted signals, sync re-fetch after abort, and mixed waiters", async () => {

@@ -41,6 +41,7 @@
     text,
     rubies: [],
     version_spans: "",
+    span_ranges: [],
     pair_first_seen: "",
     ...extra,
   });

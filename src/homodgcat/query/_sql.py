@@ -42,11 +42,15 @@ type _Ids = Collection[int]
 
 class ResolvedTextFilter(msgspec.Struct, frozen=True):
     channel: Channel
-    include_history: bool = False
+    scope: ct.TextScope = "latest"
+    as_of_seq: int | None = None
+    snapshot_span_ids: tuple[int, ...] = ()
     text_sources: tuple[ct.TextSource, ...] = ()
     first_seen_kind: ct.FirstSeenKind = "value"
-    first_seen_min_code: int | None = None
-    first_seen_max_code: int | None = None
+    first_seen_min_seq: int | None = None
+    first_seen_max_seq: int | None = None
+    last_seen_min_seq: int | None = None
+    last_seen_max_seq: int | None = None
     ref_kinds: tuple[ct.RefKind, ...] = ()
     excel_filename: str | None = None
     speaker_name: str | None = None
@@ -147,6 +151,10 @@ def opt_int(v: object) -> _OptI:
 
 def decode_int_list(raw: str) -> list[int]:
     return _INT_LIST_DEC.decode(raw) if raw else []
+
+
+def to_span_ranges(raw: Sequence[tuple[int, int]]) -> list[m.VersionSpanRange]:
+    return [m.VersionSpanRange(start_seq=s, end_seq=e) for s, e in raw]
 
 
 def slice_page[T](items: Sequence[T], offset: int, limit: _OptI) -> list[T]:

@@ -261,8 +261,9 @@ def test_text_pipeline_end_to_end(
         r1, r2 = qm(first_seen_min="7.2", first_seen_max="7.2"), qm(query=fq(text="蒙德"))
         assert all((r_.total, [h.doc_id for h in r_.hits]) == (1, [2]) for r_ in (r1, r2))
     with closing(sqlite3.connect(f"{(ro_d / 'data.sqlite').as_uri()}?mode=ro", uri=True)) as cn:
-        for tbl in ("distinct_texts", "text_records"):
-            assert cn.execute(f"SELECT 1 FROM {tbl} WHERE in_latest_beta!=0").fetchone() is None
+        q_vs = "SELECT 1 FROM version_spans WHERE in_latest_beta_mask!=0"
+        q_tr = f"SELECT 1 FROM text_records WHERE (meta & {models.REC_META_IN_LATEST_BETA}) != 0"
+        assert cn.execute(q_vs).fetchone() is None and cn.execute(q_tr).fetchone() is None
     for sub in ("chs", "en"):
         idx = tantivy.Index.open(str(ro_d / "tantivy" / sub))
         tq = tantivy.Query.term_query(idx.schema, "scopes", "latest_beta")
@@ -271,7 +272,7 @@ def test_text_pipeline_end_to_end(
         assert ro_s.manifest.latest_beta is None
         _ER(ValueError, _srch, ro_s, channel="BETA")
         for loc in types.LOCALES:
-            r_ = _srch(ro_s, locale=loc, include_history=True, limit=None)
+            r_ = _srch(ro_s, locale=loc, scope="all", limit=None)
             assert r_.total > 0 and not any(x.in_latest_beta for h in r_.hits for x in (h, *h.keys))
     sws = cfg_loader.load_substitutions((ws := synthetic_workspace).substitutions_path)
     with timeline.load_timeline(ws.sources_path, registry_path=ws.registry_path) as tl:
@@ -432,10 +433,14 @@ for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
     assert _ENC(d0) == _ENC(ref)
     assert calls == [["k_const", "k_gap"], ["BookA"], ["SubA"], ["k_gap"]]
     bk = {(r.text_source, r.text_key): r for r in d0.text_records}
-    esp = "TextMap:k_const:0.9-7.2:0.9-7.2.50|TextMap:k_gap:0.9, 7.2:0.9, 7.2-7.2.50|"
-    esp += "Subtitle:SubA:7.1-7.2:7.1-7.2.50|Readable:BookA:0.9-7.2:0.9-7.2"
-    exp_sp = {(a, b): (c, d) for a, b, c, d in (x.split(":") for x in esp.split("|"))}
-    assert {k: (r.spans_rel, r.spans_all) for k, r in bk.items()} == exp_sp
+    exp_m = {
+        ("TextMap", "k_const"): (0b1111, 0),
+        ("TextMap", "k_gap"): (0b1101, 0),
+        ("Subtitle", "SubA"): (0b1110, 1),
+        ("Readable", "BookA"): (0b0111, 0),
+    }
+    assert {k: (r.version_mask, r.pair_first_seen_seq) for k, r in bk.items()} == exp_m
+    assert all(d.version_mask > 0 for d in d0.distinct_texts)
     assert bk[("Readable", "BookA")].in_latest_beta and d0.effective_latest_beta["Readable"] == c72
     _ER(ValueError, _feed, "7.2;;-;-||7.1;;-;-")
     s3_s = "7.1;1=甲|2=共享;Book1=卷一;-||7.2;1=乙|2=共享;Book1=卷一;-||7.2.50;1=甲|9=测;;-"
@@ -454,7 +459,7 @@ for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
     assert r1.effective_latest_rel == {"TextMap": c73, "Readable": c73, "Subtitle": c72}
     assert r1.effective_latest_beta == {"TextMap": c50, "Readable": c73, "Subtitle": c72}
     sr1 = next(r for r in r1.text_records if r.text_source == "Subtitle")
-    _has(sr1, spans_rel="7.2", spans_all="7.2", in_latest_rel=True, in_latest_beta=True)
+    _has(sr1, version_mask=1, pair_first_seen_seq=0, in_latest_rel=True, in_latest_beta=True)
     cl1 = _bcl(r1, c73, c72, c50, c73)
     assert {(e.channel, e.text_source) for e in cl1} == {("REL", "TextMap"), ("BETA", "TextMap")}
     s2 = "7.2;1=甲;-;SubOld=旧字幕||7.3;1=乙;-;||7.4;1=丙;-;SubOld=旧字幕|SubNew=新字幕"
@@ -497,8 +502,15 @@ for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
     c1, v1 = [dlg.coll("quest:1", "quest")], [dlg.conv(1, "quest:1/talk:1:1:0", "quest:1")]
     l1 = [dlg.dline(1, 1, "quest:1", 0, 1, "1001", 1)]
     d_res_p = dlg.dlg_result("7.2", collections=c1, conversations=v1, dialogue_lines=l1)
-    ek_ = "file_id filename in_beta line_count_rel line_count_beta hash_count_rel hash_count_beta"
-    ef_t = ((1, p, True, 20, 25, 2, 2), (2, k, True, 15, 18, 1, 1), (3, o, False, 10, 0, 1, 0))
+    ek_ = (
+        "file_id filename in_beta line_count_rel line_count_beta "
+        "hash_count_rel hash_count_beta version_mask"
+    )
+    ef_t = (
+        (1, p, True, 20, 25, 2, 2, 0b11),
+        (2, k, True, 15, 18, 1, 1, 0b11),
+        (3, o, False, 10, 0, 1, 0, 0b01),
+    )
     efs = [mc(fx.row(ek_, r) | {"in_rel": True}, models.ExcelFileRow) for r in ef_t]
     xr_t = (("1001", p, 4, 2, 5, 3), ("1002", p, 10, 1, 11, 1), ("1001", k, 7, 4, 8, 2))
     ers = [fx.xref(x, f, beta=True, line=a, cnt=b, b_line=c, b_cnt=d) for x, f, a, b, c, d in xr_t]
@@ -510,8 +522,8 @@ for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
     ed_t = [("REL", k, "modified", b"rel-diff"), ("BETA", k, "modified", b"beta-diff")]
     ed_t.append(("REL", o, "added", b"rel-only-add"))
     eds = [mc(fx.row(ed_k, r) | {"locale": "CHS", f"{r[2]}_records": 1}, ed_r) for r in ed_t]
-    dts = [fx.dt(1, "重叠文本", beta=True), fx.dt(2, "保留文本", beta=True)]
-    trs = [fx.tr(i, f"100{i}", spans="7.2", sa="7.2-7.2.50", beta=True) for i in (1, 2)]
+    dts = [fx.dt(1, "重叠文本", mask=0b11, beta=True), fx.dt(2, "保留文本", mask=0b11, beta=True)]
+    trs = [fx.tr(i, f"100{i}", mask=0b11, beta=True) for i in (1, 2)]
     exp_c, exp_r = {(1, "REL"), (1, "BETA"), (2, "BETA")}, {("1001", 2, 0, 1, 0, 0, 8, 2)}
     exp_r |= {("1001", 1, 0, 1, 0, 0, 5, 3), ("1002", 1, 1, 1, 10, 1, 11, 1)}
     ins = "INSERT INTO excel_changelogs VALUES('REL',0,'BadRemoved','removed',0,0,0,X'')"
@@ -741,8 +753,8 @@ for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
     r_c = {"kind": "git", "channel": "REL", "commits": {"7.3": mgr(rr, [("7.3", f72)])[0]}}
     bk_, rk_ = {"kind": "git", "channel": "BETA"}, ("CHS", "Readable", "BetaStay")
     lag_c = (
-        ("rlag", bp1, br1, subs, "7.3.50", [True, False], "7.3.50", {}),
-        ("rgap", bp2, br2, subs, "7.3.52", [True, False, True], "7.3.50-7.3.52", exp_g),
+        ("rlag", bp1, br1, subs, "7.3.50", [True, False], 1 << 1, {}),
+        ("rgap", bp2, br2, subs, "7.3.52", [True, False, True], (1 << 1) | (1 << 3), exp_g),
         ("rpw", bp3, br1, subs999, "7.3.51", [True, True], None, exp_p),
     )
     for nm_, bp, brc, sub_, ev, ehr, esp_, ecl in lag_c:
@@ -761,7 +773,7 @@ for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
             assert [vb[k].has_readable for k in bp] == ehr and _bcl_m(res, "Readable") == ecl
             if esp_ is not None:
                 st = next(r for r in trs if (r.locale, r.text_source, r.text_key) == rk_)
-                assert st.in_latest_beta and st.spans_all == esp_
+                assert st.in_latest_beta and st.version_mask == esp_
     xr, c2, e2 = "SharedItem:1|Reverted:2", "2=稳态文案", "2=Stable text"
     xb, c3, e3 = "SharedItem:1,3|Reverted:2|BetaEarlyAdded:3", "3=测服早增", "3=Beta early add"
     m72 = _ms(f"1=七二文案|{c2}", f"1=Rel 7.2 text|{e2}", xr)
@@ -826,3 +838,15 @@ for l,t in((g.NOTSET,'notset'),(g.ERROR,'err'))if __name__=='__main__'else():
     assert bts(t / "wide/rel", rshas[:2], "NoSuchTree") == [0, 0]
     ws1, ws10 = _sp(wsp, wrp, ("6.2", "6.2.5x"), subs, 10)
     assert _ENC(ws10) == _ENC(ws1)
+    ex_masks = excel.collect_excel_version_masks(
+        [
+            (0, _xmr({"Alpha": [], "OnlyEarly": []})),
+            (1, _xmr({"Alpha": []})),
+            (2, _xmr({"Alpha": [], "OnlyEarly": [], "BetaNew": []})),
+        ]
+    )
+    assert ex_masks == {
+        _ex("Alpha"): 0b111,
+        _ex("OnlyEarly"): 0b101,
+        _ex("BetaNew"): 0b100,
+    }

@@ -208,7 +208,12 @@
     actionHref: out ? buildPageUrl(1) : undefined,
     onAction: !out && isF ? clrF : undefined,
   });
-  const jv1 = $derived({ filename: p.filename, shortSha: p.bundle.short_sha, state: s });
+  const jv1 = $derived({
+    filename: p.filename,
+    shortSha: p.bundle.short_sha,
+    state: s,
+    versions: p.versions,
+  });
   const jv2 = $derived({ meta: p.file_meta!, error: p.error });
   const jvCb = {
     onHighlightLineChange: (line: number | null) => (live = { ...live, line }),

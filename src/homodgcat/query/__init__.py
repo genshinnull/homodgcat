@@ -136,9 +136,11 @@ from homodgcat.query.models import (
     SubtitleView,
     TextFilterBase,
     TextQuery,
+    TextScope,
     TextSource,
     UnchangedExcelField,
     UnchangedExcelFieldSecondary,
+    VersionSpanRange,
 )
 from homodgcat.query.searcher import BundleSearcher
 from homodgcat.query.text import TextService
@@ -280,8 +282,10 @@ __all__ = [
     "SubtitleView",
     "TextFilterBase",
     "TextQuery",
+    "TextScope",
     "TextService",
     "TextSource",
     "UnchangedExcelField",
     "UnchangedExcelFieldSecondary",
+    "VersionSpanRange",
 ]

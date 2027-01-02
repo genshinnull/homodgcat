@@ -277,6 +277,43 @@ describe("ExcelIndex change badges", () => {
     expect(betaList).not.toContain('data-tone="mod"');
     expect(betaList).not.toContain("Modified");
   });
+
+  it("shows version_spans tooltip only when file spans have gaps or differ from simple debut-to-latest", async () => {
+    await initI18n("en");
+    const html = render(ExcelIndex, {
+      props: {
+        bundle: BUNDLE,
+        supported_locales: SUPPORTED_LOCALES,
+        versions: VERSIONS,
+        state: { channel: "REL", locale: "EN", q: "" },
+        data: {
+          channel: "REL",
+          locale: "EN",
+          files: [
+            mkFileSummary("GappedTableExcelConfigData.json", {
+              first_seen: "1.4",
+              first_seen_seq: 1,
+              version_spans: "1.4-2.8, 4.0-7.3",
+              span_ranges: [
+                { start_seq: 1, end_seq: 14 },
+                { start_seq: 24, end_seq: 53 },
+              ],
+            }),
+            mkFileSummary("ContinuousTableExcelConfigData.json", {
+              first_seen: "1.4",
+              first_seen_seq: 1,
+              version_spans: "1.4-7.3",
+              span_ranges: [{ start_seq: 1, end_seq: 53 }],
+            }),
+          ],
+        },
+      },
+    }).body;
+
+    const list = extractSection(html, "ul");
+    expect(list).toContain('title="Archive spans: 1.4-2.8, 4.0-7.3"');
+    expect(list).not.toContain('title="Archive spans: 1.4-7.3"');
+  });
 });
 
 describe("ExcelPageLayout header badge", () => {
@@ -339,6 +376,26 @@ describe("ExcelPageLayout header badge", () => {
       "header",
     );
     expect(enBetaNew).toContain("Added in 7.3.52");
+
+    const gappedHeader = extractSection(
+      render(ExcelPageLayout, {
+        props: {
+          ...mkLayoutProps("REL", null, "7.3"),
+          meta: mkFileMeta("GappedTableExcelConfigData.json", {
+            first_seen: "1.4",
+            first_seen_seq: 1,
+            version_spans: "1.4-2.8, 4.0-7.3",
+            span_ranges: [
+              { start_seq: 1, end_seq: 14 },
+              { start_seq: 24, end_seq: 53 },
+            ],
+          }),
+        },
+      }).body,
+      "header",
+    );
+    expect(gappedHeader).toContain("Archive spans: 1.4-2.8, 4.0-7.3");
+    expect(gappedHeader).toContain("border-dashed");
   });
 });
 
@@ -484,6 +541,8 @@ describe("ExcelFile change badges", () => {
     }).body;
 
     expect(extractSection(html, "header")).toContain("Added in 7.3");
+    expect(html).not.toContain("era-hist-bars");
+    expect(html).not.toContain("era-gutter");
   });
 });
 

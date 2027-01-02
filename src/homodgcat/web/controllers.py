@@ -307,13 +307,15 @@ async def _render_text(
         txt = rt.searcher.text
         try:
             if (lk := dec.key_lookup) is not None:
-                bi, src, hist = (
-                    _bi(lk.channel, lk.locale, lk.secondary_locale),
-                    lk.text_source,
-                    lk.include_history,
-                )
+                bi, src = _bi(lk.channel, lk.locale, lk.secondary_locale), lk.text_source
                 resp = await _c(
-                    rt, txt.lookup_key, lk.text_key, **bi, text_source=src, include_history=hist
+                    rt,
+                    txt.lookup_key,
+                    lk.text_key,
+                    **bi,
+                    text_source=src,
+                    scope=lk.scope,
+                    as_of_version=lk.as_of_version,
                 )
             elif dec.search_request is not None:
                 resp = await _c(rt, txt.search, dec.search_request)
@@ -1044,9 +1046,11 @@ async def _excel_blob(request: Request[object, object, State]) -> Response[bytes
 
     def _load() -> tuple[bytes, bool]:
         if is_ann:
-            name, lines, keys, texts = ex.get_file_annotations(file, channel=ch, locale=loc)
+            name, lines, keys, texts, fs_seqs = ex.get_file_annotations(
+                file, channel=ch, locale=loc
+            )
             raw = _JSON_ENC.encode(
-                wm.ExcelFileAnnotationsResponse(name, ch, loc, lines, keys, texts)
+                wm.ExcelFileAnnotationsResponse(name, ch, loc, lines, keys, texts, fs_seqs)
             )
         else:
             raw = ex.get_raw_content(file, channel=ch)[1]

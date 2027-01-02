@@ -8,7 +8,7 @@ import msgspec
 
 from homodgcat.core import types as ct
 from homodgcat.core.tokenize import MAX_EXACT_DEPTH, MAX_EXACT_TERMS, MAX_SEARCH_QUERY_CHARS
-from homodgcat.core.version import encode_version
+from homodgcat.core.version import encode_version, parse_version
 from homodgcat.query import models as qm
 from homodgcat.web import models as wm
 
@@ -32,7 +32,8 @@ class KeyLookupParams(msgspec.Struct, frozen=True, gc=False):
     locale: ct.Locale
     text_source: ct.TextSource | None = None
     channel: ct.Channel = "REL"
-    include_history: bool = False
+    scope: ct.TextScope = "latest"
+    as_of_version: str | None = None
     secondary_locale: ct.Locale | None = None
 
 
@@ -53,13 +54,16 @@ class _BilingualCtx(_ChLocCtx):
 
 
 class _SharedTextFilters(TypedDict):
-    include_history: bool
+    scope: ct.TextScope
+    as_of_version: str | None
     changelog: ct.ChangelogFilter | None
     text_sources: list[ct.TextSource]
     ref_kinds: list[ct.RefKind]
     first_seen_kind: ct.FirstSeenKind
     first_seen_min: str | None
     first_seen_max: str | None
+    last_seen_min: str | None
+    last_seen_max: str | None
     speaker_name: str | None
     talk_role_id: str | None
     collection_id: str | None
@@ -310,16 +314,28 @@ def _parse_shared_filters(
 ) -> tuple[_SharedTextFilters, bool]:
     if changelog_mode:
         cl: ct.ChangelogFilter | None = p.choice("change", ct.ChangelogFilter, "all")
+        scope: ct.TextScope = "latest"
+        as_of: str | None = None
+        ls_min: str | None = None
+        ls_max: str | None = None
     else:
         cl = p.opt("change", ct.ChangelogFilter, "changelog filter") if p.strict else None
+        raw_scope: ct.TextScope | None = p.opt("scope", ct.TextScope, "scope")
+        scope = raw_scope if raw_scope is not None else ("all" if p.flag("history") else "latest")
+        as_of = p.bounded("as_of", err=True)
+        ls_min = p.bounded("ls_min") if p.strict else p.text("ls_min")
+        ls_max = p.bounded("ls_max") if p.strict else p.text("ls_max")
     shared: _SharedTextFilters = {
-        "include_history": False if changelog_mode else p.flag("history"),
+        "scope": scope,
+        "as_of_version": as_of,
         "changelog": cl,
         "text_sources": p.multi("sources", ct.TextSource, "text source"),
         "ref_kinds": p.multi("refs", ct.RefKind, "reference kind"),
         "first_seen_kind": p.opt("fs_kind", ct.FirstSeenKind, "first-seen kind") or "value",
         "first_seen_min": p.bounded("fs_min") if p.strict else p.text("fs_min"),
         "first_seen_max": p.bounded("fs_max") if p.strict else p.text("fs_max"),
+        "last_seen_min": ls_min,
+        "last_seen_max": ls_max,
         "speaker_name": p.bounded("speaker", err=True),
         "talk_role_id": p.bounded("role_id", err=True),
         "collection_id": p.bounded("collection", err=True),
@@ -330,7 +346,58 @@ def _parse_shared_filters(
     has_dlg = any(shared[k] is not None for k in _DLG_KEYS)
     if check_dlg and not has_ch_dlg and (has_dlg or "dialogue" in shared["ref_kinds"]):
         p.errors.append(f"Dialogue filters are not available on the {ch} channel")
+    if cl is not None and scope != "latest":
+        p.errors.append("Cannot combine changelog with non-latest scope")
     return shared, has_dlg
+
+
+def _validate_version_bounds(
+    lo: str | None, hi: str | None, kind_label: str, err: list[str]
+) -> None:
+    vc: list[int | None] = []
+    for val, lbl in ((lo, "minimum"), (hi, "maximum")):
+        try:
+            vc.append(None if val is None else encode_version(val))
+        except ValueError:
+            err.append(f"Invalid {lbl} {kind_label}version: {val!r}")
+            vc.append(None)
+    if vc[0] is not None and vc[1] is not None and vc[0] > vc[1]:
+        err.append(f"Minimum {kind_label}version cannot be greater than maximum version")
+
+
+def _validate_scope_params(
+    shared: _SharedTextFilters,
+    ch: ct.Channel,
+    has_dlg: bool,
+    err: list[str],
+    *,
+    is_key_mode: bool = False,
+) -> None:
+    scope, as_of = shared["scope"], shared["as_of_version"]
+    if scope == "snapshot":
+        if as_of is None:
+            err.append("as_of is required when scope is 'snapshot'")
+        else:
+            try:
+                pv = parse_version(as_of)
+            except ValueError:
+                err.append(f"Invalid snapshot version: {as_of!r}")
+            else:
+                if ch == "REL" and pv.channel == "BETA":
+                    err.append(f"Version {as_of!r} is not available on the REL channel")
+    elif as_of is not None:
+        err.append("as_of can only be used when scope is 'snapshot'")
+    if is_key_mode:
+        return
+    ls_min, ls_max = shared["last_seen_min"], shared["last_seen_max"]
+    if ls_min is not None or ls_max is not None:
+        if scope not in ("all", "removed"):
+            err.append("Last-seen filters are only available when scope is 'all' or 'removed'")
+        else:
+            _validate_version_bounds(ls_min, ls_max, "last-seen ", err)
+    has_live_ref = bool(shared["ref_kinds"]) or shared["excel_filename"] is not None or has_dlg
+    if scope in ("snapshot", "removed") and has_live_ref:
+        err.append(f"Reference filters are not available when scope is {scope!r}")
 
 
 def decode_text_search(
@@ -354,15 +421,10 @@ def decode_text_search(
     exact_expr, cs = _decode_exact_expr(p.first("exact"), p.errors), p.flag("cs")
     has_ch_dlg = has_beta_dialogue if ch == "BETA" else has_rel_dialogue
     shared, has_dlg = _parse_shared_filters(p, ch, has_ch_dlg, changelog_mode, mode != "key")
-    vc: list[int | None] = []
-    for val, lbl in ((shared["first_seen_min"], "minimum"), (shared["first_seen_max"], "maximum")):
-        try:
-            vc.append(None if val is None else encode_version(val))
-        except ValueError:
-            err(f"Invalid {lbl} version: {val!r}")
-            vc.append(None)
-    if vc[0] is not None and vc[1] is not None and vc[0] > vc[1]:
-        err("Minimum first-seen version cannot be greater than maximum version")
+    _validate_version_bounds(
+        shared["first_seen_min"], shared["first_seen_max"], "first-seen ", p.errors
+    )
+    _validate_scope_params(shared, ch, has_dlg, p.errors, is_key_mode=mode == "key")
     sort: ct.SearchSort | None = p.opt("sort", ct.SearchSort)
     page, limit = p.page_limit(50, limits.max_search_limit or 100, err=True)
     offset, eff_limit = (page - 1) * limit, limit
@@ -417,8 +479,16 @@ def decode_text_search(
     if p.errors:
         return DecodedTextSearch(state, error=p.errors[0])
     if mode == "key":
-        srcs, hist, sec = shared["text_sources"], shared["include_history"], bi["secondary_locale"]
-        lk = KeyLookupParams(key_raw, loc, srcs[0] if srcs else None, ch, hist, sec)
+        srcs, sec = shared["text_sources"], bi["secondary_locale"]
+        lk = KeyLookupParams(
+            key_raw,
+            loc,
+            srcs[0] if srcs else None,
+            ch,
+            shared["scope"],
+            shared["as_of_version"],
+            sec,
+        )
         return DecodedTextSearch(state, key_lookup=lk if key_raw else None)
     kl = 5 if (mkl := limits.max_search_key_limit) is None else min(5, mkl)
     req = qm.SearchRequest(
@@ -447,7 +517,8 @@ def decode_doc_keys_request(
         p.errors.append(f"Invalid change_kind: {raw_ck!r}")
     old_id = p.num("old_doc_id", 0, _MAX_SQLITE_INT)
     has_ch_dlg = has_beta_dialogue if ch == "BETA" else has_rel_dialogue
-    shared, _ = _parse_shared_filters(p, ch, has_ch_dlg, False, True)
+    shared, has_dlg = _parse_shared_filters(p, ch, has_ch_dlg, False, True)
+    _validate_scope_params(shared, ch, has_dlg, p.errors)
     max_lim = 100 if limits.max_doc_keys_limit is None else limits.max_doc_keys_limit
     max_dk = limits.max_doc_keys_offset
     lim_cap = min(20, max_lim, max_dk) if max_dk and max_dk > 0 else min(20, max_lim)

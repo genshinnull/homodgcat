@@ -3,8 +3,9 @@ from __future__ import annotations
 import re
 import sqlite3
 import unicodedata as ud
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import NamedTuple, cast
 
@@ -17,7 +18,7 @@ from homodgcat.core import tokenize as tok
 from homodgcat.core import types as ct
 from homodgcat.core.diff import compute_diff_blocks
 from homodgcat.core.ruby import RubyAnnotation, decode_ruby_annotations
-from homodgcat.core.types import ChangeKind, Channel, Locale, SearchSort, TextSource
+from homodgcat.core.types import ChangeKind, Channel, Locale, SearchSort, TextScope, TextSource
 from homodgcat.core.version import encode_version
 from homodgcat.query import _sql as sq
 from homodgcat.query import models as m
@@ -28,11 +29,8 @@ from homodgcat.query.dialogue import fetch_refs_for_keys
 _WS_RE = re.compile(
     r"^[ \t\n\r\x0b\x0c\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$"
 )
-_REC_C = (
-    "r.doc_id, r.text_key, r.pair_first_seen_code, r.span_id, r.in_latest_rel, r.in_latest_beta"
-)
-_DIST_C = """d.doc_id, d.locale, d.text_source, d.text, d.ruby_json,
-d.value_first_seen_code, d.in_latest_rel, d.in_latest_beta"""
+_REC_C = "r.doc_id, r.text_key, r.span_id, r.meta"
+_DIST_C = "d.doc_id, d.locale, d.text_source, d.text, d.ruby_json, d.span_id"
 _J_CL = """JOIN text_records r ON r.doc_id = cl.new_doc_id AND r.text_key = cl.text_key
 AND r.text_source = cl.text_source AND r.locale = cl.locale"""
 _DOC_M = (
@@ -40,13 +38,17 @@ _DOC_M = (
     f"OR (r.locale = {bm.LOCALE_EN} AND {{a}}.doc_id_en = r.doc_id))"
 )
 _DESC = frozenset({"relevance", "newest", "alpha_desc", "length_desc"})
+_BOTH_LATEST: int = bm.REC_META_IN_LATEST_REL | bm.REC_META_IN_LATEST_BETA
 _B_PHASES = (
-    " AND r.in_latest_beta = 1 AND r.in_latest_rel = 1",
-    " AND r.in_latest_beta = 1 AND r.in_latest_rel = 0",
-    " AND r.in_latest_beta = 0 AND r.in_latest_rel = 1",
-    " AND r.in_latest_beta = 0 AND r.in_latest_rel = 0",
+    f" AND (r.meta & {_BOTH_LATEST}) = {_BOTH_LATEST}",
+    f" AND (r.meta & {_BOTH_LATEST}) = {bm.REC_META_IN_LATEST_BETA}",
+    f" AND (r.meta & {_BOTH_LATEST}) = {bm.REC_META_IN_LATEST_REL}",
+    f" AND (r.meta & {_BOTH_LATEST}) = 0",
 )
-_R_PHASES = (" AND r.in_latest_rel = 1", " AND r.in_latest_rel = 0")
+_R_PHASES = (
+    f" AND (r.meta & {bm.REC_META_IN_LATEST_REL}) != 0",
+    f" AND (r.meta & {bm.REC_META_IN_LATEST_REL}) = 0",
+)
 _SRC_RANK = (
     "CASE r.text_source "
     + " ".join(f"WHEN {bm.TEXT_SOURCE_TO_CODE[s]} THEN {r}" for s, r in ct.TEXT_SOURCE_RANK.items())
@@ -56,18 +58,17 @@ _SUB_EX_SQL = f"""(r.text_source = {bm.TEXT_SOURCE_SUBTITLE} AND EXISTS (
 SELECT 1 FROM quest_subtitles qs JOIN quests q ON q.channel = qs.channel
 AND q.quest_id = qs.quest_id WHERE qs.channel = ? AND qs.subtitle_key = r.text_key
 AND {{dm}} AND {{w}}))"""
-_SEC_SQL = """SELECT r.text_key, d.doc_id, d.text, d.ruby_json, r.span_id, r.pair_first_seen_code
+_SEC_SQL = """SELECT r.text_key, d.doc_id, d.text, d.ruby_json, r.span_id, r.meta
 FROM text_records r JOIN distinct_texts d ON d.doc_id = r.doc_id
-WHERE r.text_source = ? AND r.text_key IN ({{ph}}) AND r.locale = ? AND r.in_latest_{cs} = 1"""
+WHERE r.text_source = ? AND r.text_key IN ({{ph}}) AND r.locale = ?{extra}"""
 _XL_REF_SQL = """SELECT er.text_key, ef.filename, er.first_line_{cs} AS first_line,
 MAX(1, er.match_count_{cs}) AS match_count FROM text_excel_refs er
 JOIN excel_files ef ON ef.file_id = er.file_id
 WHERE er.text_key IN ({{ph}}) AND er.in_{cs} = 1 ORDER BY er.text_key, ef.filename"""
-_HIST_SQL = """SELECT d.doc_id, d.text, d.ruby_json, d.value_first_seen_code,
-r.pair_first_seen_code, r.span_id, r.in_latest_rel, r.in_latest_beta
+_HIST_SQL = f"""SELECT d.doc_id, d.text, d.ruby_json, d.span_id AS value_span_id, r.span_id, r.meta
 FROM text_records r JOIN distinct_texts d ON d.doc_id = r.doc_id
-WHERE r.text_source = ? AND r.text_key = ? AND r.locale = ?{cs}
-ORDER BY r.pair_first_seen_code, r.doc_id"""
+WHERE r.text_source = ? AND r.text_key = ? AND r.locale = ?{{cs}}
+ORDER BY (r.meta >> {bm.REC_META_FIRST_SEEN_SEQ_SHIFT}), r.doc_id"""
 
 type _Conn = sqlite3.Connection
 type _Row = dict[str, object]
@@ -75,7 +76,7 @@ type _DMap = Mapping[int, _Row]
 type _Cnts = Mapping[int, int]
 type _RF = ResolvedTextFilter
 type _Ints = Sequence[int]
-type _SecK = tuple[TextSource, str]
+type _SecK = tuple[TextSource, str, int]
 type _SortOrd = tuple[str | None, tantivy.Order | None]
 type _DocCand = tuple[float, int, int]
 type _SKey = tuple[float | int, int, int, int]
@@ -265,19 +266,59 @@ def _skey(sort: SearchSort, sc: float, sk: int, grp: int, did: int, oid: int) ->
     return (-sc if sort == "relevance" else (-sk if sort in _DESC else sk), grp, did, oid)
 
 
-def _pres(ch: Channel, hist: bool) -> str:
-    return f"r.in_latest_{ch.lower()} = 1" if not hist else ("r.has_rel = 1" if ch == "REL" else "")
+def _pres_sql(rf: _RF) -> tuple[str, list[int]]:
+    if rf.scope == "latest":
+        return f"(r.meta & {bm.record_meta_in_latest_bit(rf.channel)}) != 0", []
+    if rf.scope == "snapshot":
+        if not rf.snapshot_span_ids:
+            return "0 = 1", []
+        return sq.sql_in("r.span_id", len(rf.snapshot_span_ids)), list(rf.snapshot_span_ids)
+    return (f"(r.meta & {bm.REC_META_HAS_REL}) != 0", []) if rf.channel == "REL" else ("", [])
 
 
 def _kord(ch: Channel) -> str:
-    return f"r.ref_kind_{ch.lower()} DESC, r.pair_first_seen_code DESC, r.text_key"
+    rk_s = bm.record_meta_ref_kind_shift(ch)
+    return (
+        f"((r.meta >> {rk_s}) & {bm.REC_META_REF_KIND_MASK}) DESC, "
+        f"(r.meta >> {bm.REC_META_FIRST_SEEN_SEQ_SHIFT}) DESC, r.text_key"
+    )
 
 
 def _fs_sql(col: str, rf: _RF, cls: list[str], ps: list[int | str]) -> None:
-    for op, c in ((">=", rf.first_seen_min_code), ("<=", rf.first_seen_max_code)):
+    for op, c in ((">=", rf.first_seen_min_seq), ("<=", rf.first_seen_max_seq)):
         if c is not None:
             cls.append(f"{col} {op} ?")
             ps.append(c)
+
+
+def _resolve_bounds(
+    lo_s: str | None, hi_s: str | None, codes: Sequence[int], label: str
+) -> tuple[int | None, int | None]:
+    lo_c = encode_version(lo_s) if lo_s is not None else None
+    hi_c = encode_version(hi_s) if hi_s is not None else None
+    if lo_c is not None and hi_c is not None and lo_c > hi_c:
+        raise ValueError(f"{label}_min cannot be greater than {label}_max")
+    lo_seq = bisect_left(codes, lo_c) if lo_c is not None else None
+    hi_seq = (bisect_right(codes, hi_c) - 1) if hi_c is not None else None
+    return lo_seq, hi_seq
+
+
+def _resolve_as_of(
+    scope: TextScope, as_of: str | None, ch: Channel, db: SqliteConnectionPool
+) -> tuple[int | None, tuple[int, ...]]:
+    if scope != "snapshot":
+        sq.reject(as_of is not None, "as_of_version can only be used with scope='snapshot'")
+        return None, ()
+    sq.reject(as_of is None, "as_of_version is required when scope='snapshot'")
+    assert as_of is not None
+    cleaned = sq.clean_str(as_of, "as_of_version")
+    assert cleaned is not None
+    seq = db.label_to_seq.get(cleaned)
+    if seq is None:
+        raise ValueError(f"Unknown version {cleaned!r} for snapshot")
+    if ch == "REL" and db.versions[seq].channel != "REL":
+        raise ValueError(f"Version {cleaned!r} is not available on the REL channel")
+    return seq, db.span_ids_matching(channel=ch, as_of_seq=seq)
 
 
 def _hit(
@@ -326,29 +367,41 @@ def _val_query(q: _OptTQ, loc: Locale) -> None:
 
 
 def _val_filters(
-    req: m.TextFilterBase, has_beta: bool, has_dlg: Callable[[Channel], bool], loc: _OptLoc = None
+    req: m.TextFilterBase,
+    has_beta: bool,
+    db: SqliteConnectionPool,
+    vcodes: Sequence[int],
+    loc: _OptLoc = None,
 ) -> _RF:
     ch, ce = sq.validate_channel(req.channel, has_beta=has_beta), sq.check_enum
+    scope = ce(req.scope, ct.TEXT_SCOPES, "scope")
+    as_of_seq, snap_ids = _resolve_as_of(scope, req.as_of_version, ch, db)
     sec = sq.validate_secondary_locale(req.secondary_locale, loc)
     srcs = tuple(dict.fromkeys(ce(s, ct.TEXT_SOURCES, "text_source") for s in req.text_sources))
     ce(req.first_seen_kind, ("value", "pair"), "first_seen_kind")
     if req.changelog is not None:
         ce(req.changelog, ("added", "modified", "all"), "changelog")
-        sq.reject(req.include_history, "Cannot combine changelog with include_history=True")
-    mn = encode_version(req.first_seen_min) if req.first_seen_min is not None else None
-    mx = encode_version(req.first_seen_max) if req.first_seen_max is not None else None
-    if mn is not None and mx is not None and mn > mx:
-        raise ValueError("first_seen_min cannot be greater than first_seen_max")
+        sq.reject(scope != "latest", "changelog can only be used with scope='latest'")
+    fs_min, fs_max = _resolve_bounds(req.first_seen_min, req.first_seen_max, vcodes, "first_seen")
+    if req.last_seen_min is not None or req.last_seen_max is not None:
+        sq.reject(
+            scope not in ("all", "removed"),
+            "last_seen filters are only valid when scope is 'all' or 'removed'",
+        )
+    ls_min, ls_max = _resolve_bounds(req.last_seen_min, req.last_seen_max, vcodes, "last_seen")
     rko = ("excel", "dialogue", "none")
     rks = tuple(dict.fromkeys(ce(r, rko, "ref_kind") for r in req.ref_kinds))
     spk = sq.clean_str(req.speaker_name, "speaker_name")
     conts = (req.collection_id, req.chapter_id, req.activity_id)
     dlg_f = any(v is not None for v in (spk, req.talk_role_id, *conts))
-    if (dlg_f or "dialogue" in rks) and not has_dlg(ch):
-        raise ValueError(f"Dialogue filters are not available on the {ch} channel")
     xfn = ct.normalize_excel_name(req.excel_filename) if req.excel_filename is not None else None
     if req.excel_filename is not None:
         sq.reject(not xfn, "excel_filename cannot be empty")
+    if scope in ("snapshot", "removed") and (bool(rks) or req.excel_filename is not None or dlg_f):
+        raise ValueError(f"Reference filters are not available when scope is {scope!r}")
+    if (dlg_f or "dialogue" in rks) and not db.has_dialogue(ch):
+        raise ValueError(f"Dialogue filters are not available on the {ch} channel")
+    if req.excel_filename is not None:
         sq.reject(dlg_f, "Cannot combine excel_filename with dialogue filters")
         if rks and set(rks) != {"excel"}:
             raise ValueError("excel_filename can only be combined with ref_kinds=['excel']")
@@ -363,8 +416,26 @@ def _val_filters(
         sq.clean_str(req.talk_role_id, "talk_role_id"),
         sq.clean_str(req.collection_id, "collection_id"),
     )
-    v1 = (ch, req.include_history, srcs, req.first_seen_kind, mn, mx, rks, xfn)
-    return ResolvedTextFilter(*v1, spk, trid, cid, req.chapter_id, req.activity_id, sec)
+    return ResolvedTextFilter(
+        channel=ch,
+        scope=scope,
+        as_of_seq=as_of_seq,
+        snapshot_span_ids=snap_ids,
+        text_sources=srcs,
+        first_seen_kind=req.first_seen_kind,
+        first_seen_min_seq=fs_min,
+        first_seen_max_seq=fs_max,
+        last_seen_min_seq=ls_min,
+        last_seen_max_seq=ls_max,
+        ref_kinds=rks,
+        excel_filename=xfn,
+        speaker_name=spk,
+        talk_role_id=trid,
+        collection_id=cid,
+        chapter_id=req.chapter_id,
+        activity_id=req.activity_id,
+        secondary_locale=sec,
+    )
 
 
 def _cl_where(
@@ -383,11 +454,14 @@ def _cl_where(
 
 def _rec_filter_sql(rf: _RF, include_cl: bool = True) -> tuple[str, list[int | str]]:
     cls, ps, cs = list[str](), list[int | str](), rf.channel.lower()
-    if pr := _pres(rf.channel, rf.include_history):
-        cls.append(pr)
+    pr_sql, pr_ps = _pres_sql(rf)
+    if pr_sql:
+        cls.append(pr_sql)
+        ps.extend(pr_ps)
     if rf.first_seen_kind == "pair":
-        _fs_sql("r.pair_first_seen_code", rf, cls, ps)
-    rcol = f"r.ref_kind_{cs}"
+        _fs_sql(f"(r.meta >> {bm.REC_META_FIRST_SEEN_SEQ_SHIFT})", rf, cls, ps)
+    rk_s = bm.record_meta_ref_kind_shift(rf.channel)
+    rcol = f"((r.meta >> {rk_s}) & {bm.REC_META_REF_KIND_MASK})"
     if rf.ref_kinds:
         cds = [bm.REF_KIND_TO_CODE[rk] for rk in rf.ref_kinds]
         cls.append(sq.sql_in(rcol, len(cds)))
@@ -475,20 +549,26 @@ class TextService(sq.ServiceBase):
     ) -> None:
         self._db_conn, self._indexes, self._has_beta = db_conn, indexes, has_beta
         self._limits = limits
-        self._vlabels, self._vspans = db_conn.version_labels, db_conn.version_spans
+        self._seq_labels = db_conn.seq_to_label
+        self._vcodes = tuple(v.code for v in db_conn.versions)
+        self._rel_mask = sum(1 << v.seq_idx for v in db_conn.versions if v.channel == "REL")
 
     def _idx(self, loc: Locale) -> tantivy.Index:
         if (idx := self._indexes.get(loc)) is None:
             raise sqlite3.ProgrammingError("Cannot operate on a closed BundleSearcher")
         return idx
 
-    def _vlabel(self, c: int) -> str:
-        return self._vlabels.get(c, str(c))
+    def _seq_label(self, seq: int) -> str:
+        return self._seq_labels.get(seq, str(seq)) if seq >= 0 else ""
 
-    def _set_meta(self, r: _Row, ch: Channel, with_ruby: bool = False) -> None:
-        r["pair_first_seen"] = self._vlabel(as_int(r["pair_first_seen_code"]))
-        p = self._vspans.get(as_int(r["span_id"]))
-        r["version_spans"] = "" if p is None else p[0 if ch == "REL" else 1]
+    def _set_meta(self, r: _Row, ch: Channel, src: TextSource, with_ruby: bool = False) -> None:
+        fs_seq, in_rel, in_beta, _, _, _ = bm.unpack_record_meta(as_int(r["meta"]))
+        raw_ranges, label = self._db_conn.format_span(as_int(r["span_id"]), ch, src)
+        r["pair_first_seen"] = self._seq_label(fs_seq)
+        r["version_spans"] = label
+        r["span_ranges"] = sq.to_span_ranges(raw_ranges)
+        r["in_latest_rel"] = in_rel
+        r["in_latest_beta"] = in_beta
         if with_ruby:
             r["rubies"] = decode_ruby_annotations(str(r["ruby_json"]))
 
@@ -505,15 +585,32 @@ class TextService(sq.ServiceBase):
         sids = tuple(as_int(r[0] if isinstance(r, tuple) else r["speaker_id"]) for r in rows)
         return replace(rf, speaker_ids=sids)
 
-    def _dmap(self, conn: _Conn, dids: _Ints) -> dict[int, _Row]:
+    def _dmap(self, conn: _Conn, dids: _Ints, ch: Channel) -> dict[int, _Row]:
         if not dids:
             return {}
         sql = f"SELECT {_DIST_C} FROM distinct_texts d WHERE d.doc_id IN ({{ph}})"
+        spans = self._db_conn.span_entries
         out: dict[int, _Row] = {}
         for r in sq.chunked_dicts(conn, sql, dids):
+            src_code = as_int(r["text_source"])
+            src = bm.CODE_TO_TEXT_SOURCE[src_code]
+            sid = as_int(r["span_id"])
+            sp = spans.get(sid)
             r["locale"] = bm.CODE_TO_LOCALE[as_int(r["locale"])]
-            r["text_source"] = bm.CODE_TO_TEXT_SOURCE[as_int(r["text_source"])]
-            r["value_first_seen"] = self._vlabel(as_int(r["value_first_seen_code"]))
+            r["text_source"] = src
+            if sp is not None:
+                raw_ranges = self._db_conn.span_ranges(sid, ch, src_code)
+                r["value_first_seen"] = self._seq_label(sp.first_seen_seq)
+                r["value_last_seen"] = self._seq_label(sp.last_seen_for(ch))
+                r["value_span_ranges"] = sq.to_span_ranges(raw_ranges)
+                r["in_latest_rel"] = sp.in_latest_rel(src_code)
+                r["in_latest_beta"] = sp.in_latest_beta(src_code)
+            else:
+                r["value_first_seen"] = ""
+                r["value_last_seen"] = ""
+                r["value_span_ranges"] = []
+                r["in_latest_rel"] = False
+                r["in_latest_beta"] = False
             out[as_int(r["doc_id"])] = r
         return out
 
@@ -543,7 +640,8 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
         if not uids or lim == 0:
             return {d: [] for d in uids}
         ew, fp, ord_s = *_rec_filter_sql(rf), _kord(rf.channel)
-        phs = (_B_PHASES if rf.channel == "BETA" else _R_PHASES) if rf.include_history else ("",)
+        use_phases = rf.scope in ("all", "snapshot")
+        phs = (_B_PHASES if rf.channel == "BETA" else _R_PHASES) if use_phases else ("",)
         out: dict[int, list[_Row]] = {}
         for d in uids:
             acc, rl, ro = list[_Row](), lim, off
@@ -567,23 +665,71 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
         return out
 
     def _hyd_sec(
-        self, conn: _Conn, pairs: Sequence[_SecK], sec: Locale, ch: Channel, cl_ch: Channel | None
+        self, conn: _Conn, pairs: Sequence[_SecK], sec: Locale, rf: _RF
     ) -> dict[_SecK, m.SecondaryText]:
         if not pairs:
             return {}
+        ch, cl_ch = rf.channel, rf.changelog_channel
+        latest_bit = bm.record_meta_in_latest_bit(ch)
+        if rf.scope == "latest":
+            extra = f" AND (r.meta & {latest_bit}) != 0"
+        elif ch == "REL":
+            extra = f" AND (r.meta & {bm.REC_META_HAS_REL}) != 0"
+        else:
+            extra = ""
         by_s: dict[TextSource, list[str]] = defaultdict(list)
-        for s, k in dict.fromkeys(pairs):
+        uniq_pairs = list(dict.fromkeys(pairs))
+        for s, k, _ in uniq_pairs:
             by_s[s].append(k)
-        sc, sql = bm.LOCALE_TO_CODE[sec], _SEC_SQL.format(cs=ch.lower())
-        srows, found = dict[_SecK, _Row](), defaultdict[TextSource, list[str]](list)
+        sc, sql = bm.LOCALE_TO_CODE[sec], _SEC_SQL.format(extra=extra)
+        cands: dict[tuple[TextSource, str], list[_Row]] = defaultdict(list)
         for s, ks in by_s.items():
             for r in sq.chunked_dicts(conn, sql, ks, (bm.TEXT_SOURCE_TO_CODE[s],), (sc,)):
-                tk = str(r["text_key"])
-                srows[(s, tk)] = r
-                found[s].append(tk)
-        stits = _rd_titles(conn, found.get("Readable", ()), sec, ch)
-        scl, oids = dict[_SecK, tuple[object, int | None, str]](), list[int]()
-        if cl_ch and srows:
+                cands[(s, str(r["text_key"]))].append(r)
+        spans, is_rel = self._db_conn.span_entries, ch == "REL"
+        chosen: dict[_SecK, _Row] = {}
+        found: dict[TextSource, list[str]] = defaultdict(list)
+        v_bit = (1 << rf.as_of_seq) if rf.as_of_seq is not None else 0
+        for pk in uniq_pairs:
+            src, tk, pri_sid = pk
+            if not (cs := cands.get((src, tk))):
+                continue
+            best: _Row | None = None
+            if rf.scope == "latest":
+                best = cs[0]
+            elif rf.scope == "snapshot":
+                ms = [
+                    r
+                    for r in cs
+                    if (sp := spans.get(as_int(r["span_id"]))) is not None and (sp.mask & v_bit)
+                ]
+                if ms:
+                    best = max(
+                        ms,
+                        key=lambda r: (bool(as_int(r["meta"]) & latest_bit), as_int(r["doc_id"])),
+                    )
+            else:
+                if (pri_sp := spans.get(pri_sid)) is None:
+                    continue
+                pri_m = pri_sp.mask & self._rel_mask if is_rel else pri_sp.mask
+                best_k = (0, False, -1)
+                for r in cs:
+                    if (sec_sp := spans.get(as_int(r["span_id"]))) is None:
+                        continue
+                    sec_m = sec_sp.mask & self._rel_mask if is_rel else sec_sp.mask
+                    if (ov := (pri_m & sec_m).bit_count()) <= 0:
+                        continue
+                    cur_k = (ov, bool(as_int(r["meta"]) & latest_bit), as_int(r["doc_id"]))
+                    if cur_k > best_k:
+                        best_k, best = cur_k, r
+            if best is not None:
+                chosen[pk] = best
+                found[src].append(tk)
+        if not chosen:
+            return {}
+        stits = _rd_titles(conn, found.get("Readable", ()), sec, ch, rf.scope != "latest")
+        scl, oids = dict[tuple[TextSource, str], tuple[object, int | None, str]](), list[int]()
+        if cl_ch:
             for s, ks in found.items():
                 src_c = bm.TEXT_SOURCE_TO_CODE[s]
                 for tk, ck, oid, _, dj in sq.fetch_cl_entries(conn, cl_ch, sec, src_c, ks):
@@ -591,22 +737,29 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
                     scl[(s, str(tk))] = (ck, oi, str(dj))
                     if ck == "modified" and oi is not None:
                         oids.append(oi)
-        ots, out = sq.fetch_old_texts(conn, oids), dict[_SecK, m.SecondaryText]()
-        for pk, r in srows.items():
-            chg: _OptChg = None
-            if cr := scl.get(pk):
-                op = ots.get(cr[1]) if cr[1] is not None else None
-                chg = sq.build_hit_change(cr[0], cr[1], str(r["text"]), sec, op, cr[2])
-            self._set_meta(r, ch, True)
-            r["readable_title"] = stits.get(pk[1]) if pk[0] == "Readable" else None
-            r["change"] = chg
-            out[pk] = conv(m.SecondaryText, r)
+        ots = sq.fetch_old_texts(conn, oids)
+        built: dict[tuple[TextSource, str, int, int], m.SecondaryText] = {}
+        out: dict[_SecK, m.SecondaryText] = {}
+        for pk, raw_r in chosen.items():
+            src, tk, _ = pk
+            bk = (src, tk, as_int(raw_r["doc_id"]), as_int(raw_r["span_id"]))
+            if (val := built.get(bk)) is None:
+                r = dict(raw_r)
+                chg: _OptChg = None
+                if cr := scl.get((src, tk)):
+                    op = ots.get(cr[1]) if cr[1] is not None else None
+                    chg = sq.build_hit_change(cr[0], cr[1], str(r["text"]), sec, op, cr[2])
+                self._set_meta(r, ch, src, True)
+                r["readable_title"] = stits.get(tk) if src == "Readable" else None
+                r["change"] = chg
+                val = built[bk] = conv(m.SecondaryText, r)
+            out[pk] = val
         return out
 
     def _hyd_keys[K](
         self, conn: _Conn, its: _Its[K], dm: _DMap, rby: _RBy[K], loc: Locale, rf: _RF
     ) -> dict[K, _HKs]:
-        ic = "in_latest_beta" if rf.channel == "BETA" else "in_latest_rel"
+        latest_bit = bm.record_meta_in_latest_bit(rf.channel)
         allow_d = self._db_conn.has_dialogue(rf.channel)
         rdk, xlk, secp = list[str](), list[str](), list[_SecK]()
         ddocs, sdocs = dict[str, int](), dict[str, int]()
@@ -615,7 +768,8 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
                 continue
             src = cast("TextSource", dist["text_source"])
             for r in rby.get(ik, ()):
-                tk, inc = str(r["text_key"]), bool(r[ic])
+                tk = str(r["text_key"])
+                inc = bool(as_int(r["meta"]) & latest_bit)
                 if src == "Readable":
                     rdk.append(tk)
                 elif src == "TextMap" and inc:
@@ -624,15 +778,15 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
                         ddocs[tk] = as_int(r["doc_id"])
                 elif src == "Subtitle" and allow_d and inc:
                     sdocs[tk] = as_int(r["doc_id"])
-                if rf.secondary_locale and inc:
-                    secp.append((src, tk))
-        rdt = _rd_titles(conn, rdk, loc, rf.channel, rf.include_history)
+                if rf.secondary_locale:
+                    secp.append((src, tk, as_int(r["span_id"])))
+        rdt = _rd_titles(conn, rdk, loc, rf.channel, rf.scope != "latest")
         xlr: dict[str, list[m.ExcelRef]] = defaultdict(list)
         if xlk:
             for row in sq.chunked_dicts(conn, _XL_REF_SQL.format(cs=rf.channel.lower()), xlk):
                 xlr[str(row["text_key"])].append(conv(m.ExcelRef, row))
-        sec_l, cl_c = rf.secondary_locale, rf.changelog_channel
-        secm = self._hyd_sec(conn, secp, sec_l, rf.channel, cl_c) if secp and sec_l else {}
+        sec_l = rf.secondary_locale
+        secm = self._hyd_sec(conn, secp, sec_l, rf) if secp and sec_l else {}
         drefs = fetch_refs_for_keys(conn, self._db_conn, False, list(ddocs), rf, loc, ddocs)
         srefs = fetch_refs_for_keys(conn, self._db_conn, True, list(sdocs), rf, loc, sdocs)
         out: dict[K, _HKs] = {}
@@ -643,11 +797,12 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
             is_tm = src == "TextMap"
             ref_m = drefs if is_tm else (srefs if src == "Subtitle" else None)
             for r in rs:
-                inc, tk = bool(r[ic]), str(r["text_key"])
-                self._set_meta(r, rf.channel)
+                inc = bool(as_int(r["meta"]) & latest_bit)
+                tk, sid = str(r["text_key"]), as_int(r["span_id"])
+                self._set_meta(r, rf.channel, src)
                 r["readable_title"] = rdt.get(tk) if src == "Readable" else None
                 r["excel_refs"] = [*xlr[tk]] if is_tm and inc else []
-                r["secondary"] = secm.get((src, tk)) if sec_l and inc else None
+                r["secondary"] = secm.get((src, tk, sid)) if sec_l else None
                 r["dialogue_refs"] = [*ref_m.get(tk, ())] if allow_d and inc and ref_m else []
             out[ik] = convert_rows(m.HydratedKey, rs)
         return out
@@ -659,7 +814,8 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
             return []
         dids = [d for _, _, d in cands]
         with self._db_conn.acquire() as conn:
-            dm, pgs = self._dmap(conn, dids), self._fetch_pages(conn, dids, rf, req.key_limit)
+            dm = self._dmap(conn, dids, rf.channel)
+            pgs = self._fetch_pages(conn, dids, rf, req.key_limit)
             hyd = self._hyd_keys(conn, [(d, d) for d in dids], dm, pgs, req.locale, rf)
         q, loc = req.query, req.locale
         return [
@@ -674,7 +830,7 @@ WHERE r.doc_id IN ({{ph}}){ew} GROUP BY r.doc_id"""
         if not grps:
             return []
         ch = rf.channel
-        nhf = replace(rf, include_history=False, changelog_channel=ch, changelog_kind="modified")
+        nhf = replace(rf, scope="latest", changelog_channel=ch, changelog_kind="modified")
         rw, rp = _rec_filter_sql(nhf, False)
         sql = f"""SELECT {_REC_C} FROM changelog_entries cl {_J_CL} WHERE cl.channel = ?
 AND cl.locale = ? AND cl.change_kind = 'modified' AND cl.new_doc_id = ? AND cl.old_doc_id = ?{rw}
@@ -682,7 +838,7 @@ ORDER BY {_kord(ch)} LIMIT ?"""
         klim, lc = (-1 if req.key_limit is None else req.key_limit), bm.LOCALE_TO_CODE[req.locale]
         pairs = list(dict.fromkeys((g.old_doc_id, g.new_doc_id) for g in grps))
         with self._db_conn.acquire() as conn:
-            dm = self._dmap(conn, [d for g in grps for d in (g.new_doc_id, g.old_doc_id)])
+            dm = self._dmap(conn, [d for g in grps for d in (g.new_doc_id, g.old_doc_id)], ch)
             pgs: dict[tuple[int, int], list[_Row]] = {}
             for o, n in pairs:
                 ps = [ch, lc, n, o, *rp, klim]
@@ -708,10 +864,12 @@ ORDER BY {_kord(ch)} LIMIT ?"""
         srch, ord_, is_r = idx.searcher(), tq.SORT_SPECS[sort], sort == "relevance"
         cch, ckd = rf.changelog_channel, rf.changelog_kind
         stok = f"{cch.lower()}:{ckd}" if cch and ckd else None
-        qobj = tq.build_search_query(idx, req.query, rf, locale=req.locale, cl_tok=stok)
+        qobj = tq.build_search_query(
+            idx, req.query, rf, self._db_conn, locale=req.locale, cl_tok=stok
+        )
         spk = rf.speaker_ids is not None or rf.talk_role_id is not None
         cont = any(v is not None for v in (rf.collection_id, rf.chapter_id, rf.activity_id))
-        has_fs = rf.first_seen_min_code is not None or rf.first_seen_max_code is not None
+        has_fs = rf.first_seen_min_seq is not None or rf.first_seen_max_seq is not None
         pair = rf.first_seen_kind == "pair" and has_fs
         extra = spk or cont or rf.excel_filename is not None or bool(rf.ref_kinds)
         over = (pair or extra) if cch is not None else ((spk and cont) or (pair and extra))
@@ -746,13 +904,15 @@ ORDER BY {_kord(ch)} LIMIT ?"""
         nsc, osc = dict[int, float](), dict[int, float]()
         if req.query is not None:
             tk_ = f"{rf.channel.lower()}:modified"
-            nq = tq.build_search_query(idx, req.query, rf, locale=req.locale, cl_tok=tk_)
+            nq = tq.build_search_query(
+                idx, req.query, rf, self._db_conn, locale=req.locale, cl_tok=tk_
+            )
             oq = tq.build_old_changelog_query(idx, req.query, rf, locale=req.locale)
             nsc = {d: float(s) for s, d in _all_hits(srch, nq)}
             osc = {d: float(s) for s, d in _all_hits(srch, oq)}
             if not nsc and not osc:
                 return []
-        rw, rp = _rec_filter_sql(replace(rf, include_history=False), False)
+        rw, rp = _rec_filter_sql(replace(rf, scope="latest"), False)
         cls = [
             "cl.channel = ? AND cl.locale = ?",
             "cl.change_kind = 'modified' AND cl.old_doc_id IS NOT NULL",
@@ -761,8 +921,6 @@ ORDER BY {_kord(ch)} LIMIT ?"""
         if 1 <= len(rf.text_sources) < 3:
             cls.append(sq.sql_in("d.text_source", len(rf.text_sources)))
             ps.extend(bm.TEXT_SOURCE_TO_CODE[s] for s in rf.text_sources)
-        if rf.first_seen_kind == "value":
-            _fs_sql("d.value_first_seen_code", rf, cls, ps)
         py_f = False
         if req.query is not None:
             nids, oids = sorted(nsc), sorted(osc)
@@ -773,14 +931,28 @@ ORDER BY {_kord(ch)} LIMIT ?"""
                 cls.append(f"({' OR '.join(ors)})")
             else:
                 py_f = True
-        sql = f"""SELECT cl.old_doc_id, cl.new_doc_id, MIN(cl.diff_json), COUNT(*)
+        sql = f"""SELECT cl.old_doc_id, cl.new_doc_id, MIN(cl.diff_json), COUNT(*), MIN(d.span_id)
 FROM changelog_entries cl JOIN distinct_texts d ON d.doc_id = cl.new_doc_id {_J_CL}
 WHERE {" AND ".join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"""
         with self._db_conn.acquire() as conn:
             rows = conn.execute(sql, [*ps, *rp]).fetchall()
-        grps = [(as_int(ro), as_int(rn), str(dj), as_int(c)) for ro, rn, dj, c in rows]
-        if py_f:
-            grps = [g for g in grps if g[1] in nsc or g[0] in osc]
+        spans = self._db_conn.span_entries
+        v_mn = rf.first_seen_min_seq if rf.first_seen_kind == "value" else None
+        v_mx = rf.first_seen_max_seq if rf.first_seen_kind == "value" else None
+        grps: list[tuple[int, int, str, int]] = []
+        for ro, rn, dj, c, sid in rows:
+            oid_, nid_ = as_int(ro), as_int(rn)
+            if py_f and nid_ not in nsc and oid_ not in osc:
+                continue
+            if v_mn is not None or v_mx is not None:
+                sp = spans.get(as_int(sid))
+                if sp is None:
+                    continue
+                if v_mn is not None and sp.first_seen_seq < v_mn:
+                    continue
+                if v_mx is not None and sp.first_seen_seq > v_mx:
+                    continue
+            grps.append((oid_, nid_, str(dj), as_int(c)))
         if not grps:
             return []
         sks: dict[int, int] = {}
@@ -802,7 +974,7 @@ WHERE {" AND ".join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"""
         sq.validate_bound(req.offset, self._limits.max_search_offset, "offset")
         sq.validate_bound(req.key_limit, self._limits.max_search_key_limit, "key_limit")
         _val_query(req.query, req.locale)
-        rf = _val_filters(req, self._has_beta, self._db_conn.has_dialogue, req.locale)
+        rf = _val_filters(req, self._has_beta, self._db_conn, self._vcodes, req.locale)
         empty_q = req.query is None
         if req.sort is not None:
             sq.check_enum(req.sort, tq.SORT_SPECS, "sort")
@@ -810,7 +982,14 @@ WHERE {" AND ".join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"""
             raise ValueError("sort='relevance' requires a non-empty query")
         self._idx(req.locale)
         sort: SearchSort = ("newest" if empty_q else "relevance") if req.sort is None else req.sort
-        bv = (req.query, req.locale, rf.secondary_locale, req.channel, req.include_history)
+        bv = (
+            req.query,
+            req.locale,
+            rf.secondary_locale,
+            req.channel,
+            rf.scope,
+            req.as_of_version.strip() if req.as_of_version is not None else None,
+        )
         tail = (req.changelog, sort, req.limit, req.offset, req.key_limit, 0, [])
         base = pack(m.SearchResponse, *bv, *tail)
         if (rf := self._resolve_spk(rf, req.locale)).speaker_ids == ():
@@ -859,7 +1038,7 @@ WHERE {" AND ".join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"""
             sq.validate_locale(req.locale)
         sq.validate_bound(req.limit, self._limits.max_doc_keys_limit)
         sq.validate_bound(req.offset, self._limits.max_doc_keys_offset, "offset")
-        rf = _val_filters(req, self._has_beta, self._db_conn.has_dialogue, req.locale)
+        rf = _val_filters(req, self._has_beta, self._db_conn, self._vcodes, req.locale)
         if req.change_kind is not None:
             sq.check_enum(req.change_kind, sq.CHANGE_KINDS, "change_kind")
             sq.reject(req.changelog is None, "change_kind requires changelog to be set")
@@ -874,19 +1053,32 @@ WHERE {" AND ".join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"""
         did = req.doc_id
         empty = pack(m.DocKeysResponse, did, rf.secondary_locale, req.limit, req.offset, 0, [])
         with self._db_conn.acquire() as conn:
-            dm = self._dmap(conn, [did])
+            dm = self._dmap(conn, [did], rf.channel)
             if (dist := dm.get(did)) is None:
                 return empty
             dloc = cast("Locale", dist["locale"])
             if req.locale is None:
                 sq.validate_secondary_locale(rf.secondary_locale, dloc)
-            v_fs = as_int(dist["value_first_seen_code"])
-            mn, mx = rf.first_seen_min_code, rf.first_seen_max_code
+            sp = self._db_conn.span_entries.get(as_int(dist["span_id"]))
+            if sp is None:
+                return empty
+            src_code = bm.TEXT_SOURCE_TO_CODE[cast("TextSource", dist["text_source"])]
+            if rf.channel == "REL" and not sp.has_rel:
+                return empty
+            if rf.scope == "removed" and sp.in_latest(rf.channel, src_code):
+                return empty
+            if rf.scope == "snapshot" and (rf.as_of_seq is None or not sp.has_seq(rf.as_of_seq)):
+                return empty
+            mn, mx = rf.first_seen_min_seq, rf.first_seen_max_seq
             fs_bad = rf.first_seen_kind == "value" and (
-                (mn is not None and v_fs < mn) or (mx is not None and v_fs > mx)
+                (mn is not None and sp.first_seen_seq < mn)
+                or (mx is not None and sp.first_seen_seq > mx)
             )
+            ls_seq = sp.last_seen_for(rf.channel)
+            lmn, lmx = rf.last_seen_min_seq, rf.last_seen_max_seq
+            ls_bad = (lmn is not None and ls_seq < lmn) or (lmx is not None and ls_seq > lmx)
             bad_s = rf.text_sources and dist["text_source"] not in rf.text_sources
-            if (req.locale and req.locale != dloc) or bad_s or fs_bad:
+            if (req.locale and req.locale != dloc) or bad_s or fs_bad or ls_bad:
                 return empty
             if (rf := self._resolve_spk(rf, dloc, conn)).speaker_ids == ():
                 return empty
@@ -904,13 +1096,18 @@ WHERE {" AND ".join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"""
     def _hist(
         self, conn: _Conn, loc: Locale, src: TextSource, tk: str, ch: Channel
     ) -> list[m.KeyHistoryEntry]:
-        sql = _HIST_SQL.format(cs=" AND r.has_rel = 1" if ch == "REL" else "")
+        cs = f" AND (r.meta & {bm.REC_META_HAS_REL}) != 0" if ch == "REL" else ""
+        sql = _HIST_SQL.format(cs=cs)
         rows = sq.query_dicts(conn, sql, (bm.TEXT_SOURCE_TO_CODE[src], tk, bm.LOCALE_TO_CODE[loc]))
+        spans = self._db_conn.span_entries
         prev: str | None = None
         for r in rows:
             txt = str(r["text"])
-            self._set_meta(r, ch, True)
-            r["value_first_seen"] = self._vlabel(as_int(r["value_first_seen_code"]))
+            self._set_meta(r, ch, src, True)
+            vsid = as_int(r["value_span_id"])
+            vsp = spans.get(vsid)
+            r["value_first_seen"] = self._seq_label(vsp.first_seen_seq) if vsp is not None else None
+            r["value_span_ranges"] = sq.to_span_ranges(self._db_conn.span_ranges(vsid, ch, src))
             r["diff_from_prev"] = [] if prev is None else compute_diff_blocks(prev, txt, locale=loc)
             prev = txt
         rows.reverse()
@@ -940,32 +1137,65 @@ WHERE {" AND ".join(cls)}{rw} GROUP BY cl.old_doc_id, cl.new_doc_id"""
         locale: Locale,
         text_source: TextSource | None = None,
         channel: Channel = "REL",
-        include_history: bool = False,
+        scope: TextScope = "latest",
+        as_of_version: str | None = None,
         secondary_locale: _OptLoc = None,
     ) -> m.SearchResponse:
         sec = self._val_cl(channel, locale, secondary_locale)
+        sq.check_enum(scope, ct.TEXT_SCOPES, "scope")
+        as_of_seq, snap_ids = _resolve_as_of(scope, as_of_version, channel, self._db_conn)
         if text_source is not None:
             sq.check_enum(text_source, ct.TEXT_SOURCES, "text_source")
         tk = sq.clean_str(text_key, "text_key") or ""
         srcs: tuple[TextSource, ...] = ct.TEXT_SOURCES if text_source is None else (text_source,)
-        pr = _pres(channel, include_history)
-        pres = f" AND {pr}" if pr else ""
-        bpfx = "r.in_latest_beta DESC, " if channel == "BETA" else ""
+        if scope == "latest":
+            pres = f" AND (r.meta & {bm.record_meta_in_latest_bit(channel)}) != 0"
+        elif channel == "REL":
+            pres = f" AND (r.meta & {bm.REC_META_HAS_REL}) != 0"
+        else:
+            pres = ""
+        bpfx = f"((r.meta & {bm.REC_META_IN_LATEST_BETA}) != 0) DESC, " if channel == "BETA" else ""
         sql = f"""SELECT {_REC_C} FROM text_records r WHERE {sq.sql_in("r.text_source", len(srcs))}
-AND r.text_key = ? AND r.locale = ?{pres} ORDER BY {bpfx}r.in_latest_rel DESC,
-r.pair_first_seen_code DESC, {_SRC_RANK}, r.doc_id DESC"""
-        rf = ResolvedTextFilter(channel, include_history, srcs, secondary_locale=sec)
+AND r.text_key = ? AND r.locale = ?{pres} ORDER BY {bpfx}
+((r.meta & {bm.REC_META_IN_LATEST_REL}) != 0) DESC,
+(r.meta >> {bm.REC_META_FIRST_SEEN_SEQ_SHIFT}) DESC, {_SRC_RANK}, r.doc_id DESC"""
+        rf = ResolvedTextFilter(
+            channel=channel,
+            scope=scope,
+            as_of_seq=as_of_seq,
+            snapshot_span_ids=snap_ids,
+            text_sources=srcs,
+            secondary_locale=sec,
+        )
         scodes = [bm.TEXT_SOURCE_TO_CODE[s] for s in srcs]
         ps: list[object] = [*scodes, tk, bm.LOCALE_TO_CODE[locale]]
         dm, its, hyd = dict[int, _Row](), list[tuple[int, int]](), dict[int, _HKs]()
         with self._db_conn.acquire() as conn:
-            if recs := sq.query_dicts(conn, sql, ps):
+            recs = sq.query_dicts(conn, sql, ps)
+            if scope == "snapshot" and as_of_seq is not None:
+                spans = self._db_conn.span_entries
+                recs = [
+                    r
+                    for r in recs
+                    if (sp := spans.get(as_int(r["span_id"]))) is not None and sp.has_seq(as_of_seq)
+                ]
+            if recs:
                 dids = [as_int(r["doc_id"]) for r in recs]
-                dm, its = self._dmap(conn, dids), list(enumerate(dids))
-                rm = {i: [r] for i, r in enumerate(recs)}
-                hyd = self._hyd_keys(conn, its, dm, rm, locale, rf)
+                dm = self._dmap(conn, dids, channel)
+                if scope == "removed":
+                    lkey = "in_latest_beta" if channel == "BETA" else "in_latest_rel"
+                    recs = [
+                        r
+                        for r in recs
+                        if (d := dm.get(as_int(r["doc_id"]))) is not None and not bool(d[lkey])
+                    ]
+                if recs:
+                    its = [(i, as_int(r["doc_id"])) for i, r in enumerate(recs)]
+                    rm = {i: [r] for i, r in enumerate(recs)}
+                    hyd = self._hyd_keys(conn, its, dm, rm, locale, rf)
         hits = [_hit(d, 0.0, 1, hyd.get(i, []), None, locale) for i, di in its if (d := dm.get(di))]
-        v1 = (None, locale, sec, channel, include_history, None)
+        as_of_clean = as_of_version.strip() if as_of_version is not None else None
+        v1 = (None, locale, sec, channel, scope, as_of_clean, None)
         v2 = ("newest", None, 0, 1, len(hits), hits)
         return pack(m.SearchResponse, *v1, *v2)
 
@@ -990,15 +1220,17 @@ r.pair_first_seen_code DESC, {_SRC_RANK}, r.doc_id DESC"""
         rf = ResolvedTextFilter(channel, text_sources=("TextMap",), excel_filename=norm)
         for loc in (locale, sec) if sec else (locale,):
             srch = (idx := self._idx(loc)).searcher()
-            res = _tv(srch, tq.build_search_query(idx, fz, rf, locale=loc), max_docs, 0)
+            q = tq.build_search_query(idx, fz, rf, self._db_conn, locale=loc)
+            res = _tv(srch, q, max_docs, 0)
             cap = cap or int(getattr(res, "count", None) or 0) > max_docs
             for sc, d in _ext_hits(srch, res):
                 if (sf := float(sc)) > dsc.get(d, float("-inf")):
                     dsc[d] = sf
         if not dsc:
             return {}, cap
+        lbit = bm.record_meta_in_latest_bit(channel)
         sql = f"""SELECT text_key, doc_id FROM text_records WHERE
-text_source = {bm.TEXT_SOURCE_TEXTMAP} AND doc_id IN ({{ph}}) AND in_latest_{channel.lower()} = 1"""
+text_source = {bm.TEXT_SOURCE_TEXTMAP} AND doc_id IN ({{ph}}) AND (meta & {lbit}) != 0"""
         ksc: dict[str, float] = {}
         with self._db_conn.acquire() as conn:
             for rtk, rdid in iter_chunked(conn, sql, list(dsc)):

@@ -1,4 +1,4 @@
-import type { KeyHistoryEntry, VersionOption } from "@/generated/types";
+import type { KeyHistoryEntry, VersionOption, VersionSpanRange } from "@/generated/types";
 import type { Channel } from "@/lib/search-url.ts";
 import { pushMap } from "@/lib/utils.ts";
 
@@ -13,61 +13,34 @@ const EXACT_SPAN_KEYS = [
   "in_latest_beta",
 ] as const;
 
-export function parseVersionCode(label: string): number {
-  const [maj, min = 0, pat = 0] = label
-    .trim()
-    .split(".")
-    .map((p) => Number.parseInt(p, 10));
-  return Number.isNaN(maj ?? Number.NaN)
-    ? -1
-    : maj! * 10000 + (Number.isNaN(min) ? 0 : min) * 100 + (Number.isNaN(pat) ? 0 : pat);
-}
+const rangesEqual = (a: readonly VersionSpanRange[], b: readonly VersionSpanRange[]) =>
+  a.length === b.length &&
+  a.every((r, i) => r.start_seq === b[i]?.start_seq && r.end_seq === b[i]?.end_seq);
 
-function extractSpanPairs(entry: KeyHistoryEntry): Array<readonly [string, string]> {
-  const fb = entry.pair_first_seen.trim();
-  const pairs = entry.version_spans.split(",").flatMap((raw) => {
-    const seg = raw.trim();
-    if (!seg) return [];
-    const dash = seg.indexOf("-");
-    if (dash === -1) return [[seg, seg] as const];
-    const s = seg.slice(0, dash).trim() || fb;
-    return [[s, seg.slice(dash + 1).trim() || s] as const];
-  });
-  return pairs.length ? pairs : [[fb, fb]];
-}
-
-export const resolveSpanIntervals = (entry: KeyHistoryEntry, vMap: ReadonlyMap<string, number>) =>
-  extractSpanPairs(entry)
-    .map(([startLabel, endLabel]) => {
-      const [sm, em] = [vMap.get(startLabel), vMap.get(endLabel)];
-      const [a, b] =
-        sm !== undefined && em !== undefined
-          ? [sm, em]
-          : [parseVersionCode(startLabel), parseVersionCode(endLabel)];
-      return { startLabel, endLabel, startIdx: Math.min(a, b), endIdx: Math.max(a, b) };
-    })
-    .toSorted((a, b) => a.startIdx - b.startIdx || a.endIdx - b.endIdx);
-
-function buildVersionIndexMap(
+function buildSeqIndexMap(
   versions: readonly VersionOption[],
   channel: Channel,
-  entries: readonly KeyHistoryEntry[],
-) {
-  const items = new Map<string, { code: number; order: number }>();
-  const add = (l: string, order: number) =>
-    Boolean(l && !items.has(l) && items.set(l, { code: parseVersionCode(l), order }));
-  (channel === "REL" ? versions.filter((v) => v.channel === "REL") : versions).forEach((v, i) =>
-    add(v.label, i),
-  );
-  let unseen = false;
-  for (const e of entries)
-    for (const pair of extractSpanPairs(e))
-      for (const v of pair) if (add(v, Infinity)) unseen = true;
-  const rows = [...items];
-  if (unseen)
-    rows.sort(([al, a], [bl, b]) => a.code - b.code || a.order - b.order || al.localeCompare(bl));
-  return new Map(rows.map(([l], i) => [l, i]));
+): ReadonlyMap<number, number> {
+  const active = channel === "REL" ? versions.filter((v) => v.channel === "REL") : versions;
+  return new Map(active.map((v, i) => [v.seq_idx, i]));
 }
+
+export const resolveSpanIntervals = (
+  entry: Pick<KeyHistoryEntry, "span_ranges">,
+  seqMap?: ReadonlyMap<number, number>,
+) =>
+  entry.span_ranges
+    .map(({ start_seq, end_seq }) => {
+      const a = seqMap?.get(start_seq) ?? start_seq;
+      const b = seqMap?.get(end_seq) ?? end_seq;
+      return {
+        startSeq: Math.min(start_seq, end_seq),
+        endSeq: Math.max(start_seq, end_seq),
+        startIdx: Math.min(a, b),
+        endIdx: Math.max(a, b),
+      };
+    })
+    .toSorted((a, b) => a.startIdx - b.startIdx || a.endIdx - b.endIdx);
 
 export function buildHistoryTimelineBands(
   primaryEntries: readonly KeyHistoryEntry[],
@@ -75,18 +48,20 @@ export function buildHistoryTimelineBands(
   versions: readonly VersionOption[],
   channel: Channel,
 ) {
-  const vMap = buildVersionIndexMap(versions, channel, [...primaryEntries, ...secondaryEntries]);
+  const seqMap = buildSeqIndexMap(versions, channel);
   const tagSide = (side: "primary" | "secondary", list: readonly KeyHistoryEntry[]) =>
     list.map((entry, sourceIndex) => {
-      const intervals = resolveSpanIntervals(entry, vMap);
+      const intervals = resolveSpanIntervals(entry, seqMap);
+      const first = intervals[0];
+      const last = intervals.at(-1);
       return {
         side,
         entry,
         prevEntry: list[sourceIndex + 1] ?? null,
         intervals,
-        startIdx: intervals[0]!.startIdx,
-        endIdx: intervals[0]!.endIdx,
-        maxEndIdx: intervals.at(-1)!.endIdx,
+        startIdx: first?.startIdx ?? -1,
+        endIdx: first?.endIdx ?? -1,
+        maxEndIdx: last?.endIdx ?? -1,
         sourceIndex,
       };
     });
@@ -133,7 +108,9 @@ export function buildHistoryTimelineBands(
       return {
         kind: "aligned" as const,
         id: `aligned-${p.sourceIndex}-${pe.doc_id}-${s.sourceIndex}-${se.doc_id}`,
-        exactSpanMatch: EXACT_SPAN_KEYS.every((k) => pe[k] === se[k]),
+        exactSpanMatch:
+          EXACT_SPAN_KEYS.every((k) => pe[k] === se[k]) &&
+          rangesEqual(pe.span_ranges, se.span_ranges),
         primary: pe,
         primaryPrev: p.prevEntry,
         secondary: se,

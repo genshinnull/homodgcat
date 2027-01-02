@@ -529,8 +529,14 @@ WHERE channel='BETA' AND collection_id='quest:1' AND speaker_id=?"""
         ecl_q = "SELECT channel,filename FROM excel_changelogs"
         got_ec = {(str(ch), str(fn)) for ch, fn in c.execute(ecl_q)}
         assert got_ec == {("REL", "PruneBetaKeepRel"), ("BETA", "PruneRelKeepBeta")}
-        rk_q = "SELECT doc_id,text_key,ref_kind_rel,ref_kind_beta FROM text_records"
-        rks = {(int(d), str(tk)): (int(rr), int(rb)) for d, tk, rr, rb in c.execute(rk_q)}
+        rk_q = "SELECT doc_id,text_key,meta FROM text_records"
+        rks = {
+            (int(d), str(tk)): (
+                bm.record_meta_ref_kind(int(m), "REL"),
+                bm.record_meta_ref_kind(int(m), "BETA"),
+            )
+            for d, tk, m in c.execute(rk_q)
+        }
         rd_, rx_ = bm.REF_KIND_DIALOGUE, bm.REF_KIND_EXCEL
         rn_, ro_ = bm.REF_KIND_NONE, bm.REF_KIND_OTHER
         exp_rk = (
@@ -863,17 +869,27 @@ def test_in_memory_stream_and_overlapped_stage45_parity(
     tr, by_ch = _build_rich()
     _write_db(db := tmp_path / "ref.sqlite", tr, by_ch, sp=True, rk=True)
     (md := tmp_path / "mem_shards").mkdir()
+    vspans = sw.prepare_version_spans(
+        tr.versions, tr.distinct_texts, tr.text_records, tr.excel_files
+    )
     dbl = index_stream.split_distinct_texts_by_locale(list(reversed(tr.distinct_texts)))
     specs: dict[Locale, list[tuple[int, int, Path, Path]]] = {"CHS": [], "EN": []}
     for loc in LOCALES:
         ld = dbl[loc]
         for i, (lo, hi) in enumerate(index_stream.split_slice_bounds(len(ld), 3, starters=False)):
             dp, rp = md / f"d_{loc.lower()}_{i}.bin", md / f"r_{loc.lower()}_{i}.bin"
-            dlo, dhi = index_stream.write_locale_doc_shard(ld[lo:hi], dp)
+            dlo, dhi = index_stream.write_locale_doc_shard(
+                ld[lo:hi],
+                dp,
+                span_id_by_mask=vspans.span_id_by_mask,
+                span_meta_by_id=vspans.span_meta_by_id,
+            )
             specs[loc].append((dlo, dhi, dp, rp))
     pd = sw.prepare_dialogue_write_data(by_ch)
     r_tgts = {loc: [(lo, hi, rp) for lo, hi, _, rp in specs[loc]] for loc in LOCALES}
     pt = sw.prepare_text_write_data(
+        versions=tr.versions,
+        distinct_texts=tr.distinct_texts,
         text_records=list(reversed(tr.text_records)),
         excel_files=tr.excel_files,
         excel_refs=tr.excel_refs,
@@ -883,6 +899,7 @@ def test_in_memory_stream_and_overlapped_stage45_parity(
         populate_ref_kinds=True,
         prepared_dialogue=pd,
         rec_shard_targets=r_tgts,
+        pre_version_spans=vspans,
     )
     srngs = {loc: [(lo, hi) for lo, hi, _, _ in specs[loc]] for loc in LOCALES}
     meta_p, dbks = index_stream.prepare_in_memory_stream_data_with_buckets(
@@ -934,7 +951,7 @@ def test_in_memory_stream_and_overlapped_stage45_parity(
         _sr("EN", query=_exq("paimon’s", False)),
         _sr("EN", channel="BETA", activity_id=502, sort="newest"),
         _sr("EN", speaker_name="Amber"),
-        _sr("EN", include_history=True, sort="oldest"),
+        _sr("EN", scope="all", sort="oldest"),
     )
     _sr_eq(oseq, oovl, reqs)
     fout = tmp_path / "ovl_fail"

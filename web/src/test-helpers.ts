@@ -54,13 +54,22 @@ const BREF: Ref = {
   dialog_node_id: 3061101,
 };
 export const mkRef = (o: Partial<Ref> = {}): Ref => ({ ...BREF, ...o });
-const BH = { rubies: [], in_latest_rel: false, in_latest_beta: false };
+const BH = {
+  rubies: [],
+  span_ranges: [] as T.VersionSpanRange[],
+  in_latest_rel: false,
+  in_latest_beta: false,
+};
 export const mkHist = (doc_id: number, first: string, spans: string, o: Partial<H> = {}): H => {
   const b = { ...BH, doc_id, text: `text-${doc_id}`, pair_first_seen: first, version_spans: spans };
   return Object.assign(b, o);
 };
 export const mkVersions = (labels: string): T.VersionOption[] =>
-  labels.split(" ").map((l) => ({ label: l, channel: l.split(".").length >= 3 ? "BETA" : "REL" }));
+  labels.split(" ").map((l, seq_idx) => ({
+    label: l,
+    channel: l.split(".").length >= 3 ? "BETA" : "REL",
+    seq_idx,
+  }));
 export const eq = (text: string): DiffBlock => ({ kind: "equal", text });
 export const del = (text: string): DiffBlock => ({ kind: "delete", text });
 export const ins = (text: string): DiffBlock => ({ kind: "insert", text });

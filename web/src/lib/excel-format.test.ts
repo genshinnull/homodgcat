@@ -1,7 +1,7 @@
 import { it } from "vitest";
 
 import * as ef from "@/lib/excel-format.ts";
-import { is, ok, rows, same } from "@/test-helpers.ts";
+import { is, no, ok, rows, same } from "@/test-helpers.ts";
 
 const SPLITS =
   "MaterialExcelConfigData|Material|ExcelConfigData;ManualTextMapConfigData|ManualTextMap|ConfigData;HyperLinkNameExcelConifgData|HyperLinkName|ExcelConifgData;CustomData|Custom|Data;Data|Data|";
@@ -17,12 +17,24 @@ it.each(rows(MATCHES))("matches %s", (row) => {
   is(ef.matchesExcelFilenameQuery(n, q), f === "1");
 });
 
-it("formats byte sizes and orders version sort keys", () => {
+it("formats byte sizes and detects non-trivial version spans", () => {
   const sizes = [0, 512, 4_300, 254_000, 14_890_000].map(ef.formatByteSize);
   same(sizes, ["0 B", "512 B", "4.2 KB", "248 KB", "14.2 MB"]);
-  const k = ["1.0", "5.8", "7.2", "7.2.54"].map(ef.versionSortKey);
-  ok(k[0]! < k[1]! && k[1]! < k[2]! && k[2]! < k[3]!);
-  is(ef.versionSortKey(null), -1);
+  no(ef.hasNonTrivialVersionSpans("1.4", "1.4-7.3", [{ start_seq: 1, end_seq: 53 }], "7.3"));
+  no(ef.hasNonTrivialVersionSpans("7.3", "7.3", [{ start_seq: 53, end_seq: 53 }], "7.3"));
+  no(ef.hasNonTrivialVersionSpans("1.4", "", [], "7.3"));
+  ok(
+    ef.hasNonTrivialVersionSpans(
+      "1.4",
+      "1.4-2.8, 4.0-7.3",
+      [
+        { start_seq: 1, end_seq: 14 },
+        { start_seq: 24, end_seq: 53 },
+      ],
+      "7.3",
+    ),
+  );
+  ok(ef.hasNonTrivialVersionSpans("1.4", "1.4-5.0", [{ start_seq: 1, end_seq: 35 }], "7.3"));
 });
 
 it("splits CamelCase filenames and slash/underscore paths for wbr wrapping", () => {

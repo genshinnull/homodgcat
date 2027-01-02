@@ -48,6 +48,7 @@ from homodgcat.core.types import (
     QuestFamily,
     RefKind,
     SearchSort,
+    TextScope,
     TextSource,
 )
 
@@ -112,7 +113,15 @@ class _ExcelFileBase(Struct, frozen=True, kw_only=True):
 
 class _ExcelViewBase(_ExcelFileBase, frozen=True, kw_only=True):
     first_seen: str | None = None
+    first_seen_seq: int | None = None
+    version_spans: str = ""
+    span_ranges: list[VersionSpanRange] = field(default_factory=list)
     total_lines: int
+
+
+class VersionSpanRange(Struct, frozen=True, kw_only=True, gc=False):
+    start_seq: int
+    end_seq: int
 
 
 class ExactTerm(_Strict, frozen=True, kw_only=True, gc=False, tag="term", tag_field="op"):
@@ -159,6 +168,7 @@ class SecondaryText(Struct, frozen=True, kw_only=True):
     text: str
     rubies: list[RubyAnnotation]
     version_spans: str
+    span_ranges: list[VersionSpanRange]
     pair_first_seen: str
     readable_title: str | None = None
     change: HitChange | None = None
@@ -200,6 +210,7 @@ class HydratedKey(Struct, frozen=True, kw_only=True):
     text_key: str
     pair_first_seen: str
     version_spans: str
+    span_ranges: list[VersionSpanRange]
     in_latest_rel: bool
     in_latest_beta: bool
     readable_title: str | None = None
@@ -231,6 +242,8 @@ class SearchHit(Struct, frozen=True, kw_only=True):
     rubies: list[RubyAnnotation]
     score: float
     value_first_seen: str
+    value_last_seen: str
+    value_span_ranges: list[VersionSpanRange]
     in_latest_rel: bool
     in_latest_beta: bool
     total_key_count: int
@@ -242,12 +255,15 @@ class SearchHit(Struct, frozen=True, kw_only=True):
 
 class TextFilterBase(_Strict, frozen=True, kw_only=True):
     channel: Channel = "REL"
-    include_history: bool = False
+    scope: TextScope = "latest"
+    as_of_version: str | None = None
     changelog: ChangelogFilter | None = None
     text_sources: list[TextSource] = field(default_factory=list)
     first_seen_kind: FirstSeenKind = "value"
     first_seen_min: str | None = None
     first_seen_max: str | None = None
+    last_seen_min: str | None = None
+    last_seen_max: str | None = None
     ref_kinds: list[RefKind] = field(default_factory=list)
     excel_filename: str | None = None
     speaker_name: str | None = None
@@ -297,7 +313,8 @@ class SearchResponse(Struct, frozen=True, kw_only=True):
     locale: Locale
     secondary_locale: Locale | None = None
     channel: Channel
-    include_history: bool
+    scope: TextScope
+    as_of_version: str | None = None
     changelog: ChangelogFilter | None
     sort: SearchSort
     limit: int | None
@@ -332,6 +349,8 @@ class KeyHistoryEntry(Struct, frozen=True, kw_only=True):
     pair_first_seen: str
     value_first_seen: str | None = None
     version_spans: str
+    span_ranges: list[VersionSpanRange]
+    value_span_ranges: list[VersionSpanRange] = field(default_factory=list)
     in_latest_rel: bool
     in_latest_beta: bool
     diff_from_prev: list[DiffBlock] = field(default_factory=list)
@@ -919,6 +938,9 @@ class ExcelFileSummary(Struct, frozen=True, kw_only=True):
     in_rel: bool
     in_beta: bool
     first_seen: str | None = None
+    first_seen_seq: int | None = None
+    version_spans: str = ""
+    span_ranges: list[VersionSpanRange] = field(default_factory=list)
     line_count: int
     hash_count: int
     record_count: int = 0
@@ -1004,6 +1026,9 @@ class ExcelDiffResponse(_ExcelFileBase, frozen=True, kw_only=True):
     from_version: str | None
     to_version: str | None
     first_seen: str | None = None
+    first_seen_seq: int | None = None
+    version_spans: str = ""
+    span_ranges: list[VersionSpanRange] = field(default_factory=list)
     counts: ExcelDiffCounts
     id_field: str | None
     total_records: int = 0
@@ -1159,7 +1184,9 @@ __all__ = [
     "SubtitleView",
     "TextFilterBase",
     "TextQuery",
+    "TextScope",
     "TextSource",
     "UnchangedExcelField",
     "UnchangedExcelFieldSecondary",
+    "VersionSpanRange",
 ]

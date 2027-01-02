@@ -63,6 +63,7 @@ class BundleInfo(Struct, frozen=True, kw_only=True):
 class VersionOption(Struct, frozen=True, gc=False):
     label: str
     channel: ct.Channel
+    seq_idx: int
 
 
 class ArchiveStats(Struct, frozen=True, gc=False):
@@ -183,13 +184,16 @@ class TextSearchQueryState(Struct, frozen=True, kw_only=True):
     exact: qm.ExactExpr | None
     case_sensitive: bool
     key: str
-    include_history: bool
+    scope: ct.TextScope
+    as_of_version: str | None
     changelog: ct.ChangelogFilter | None
     text_sources: list[ct.TextSource]
     ref_kinds: list[ct.RefKind]
     first_seen_kind: ct.FirstSeenKind
     first_seen_min: str | None
     first_seen_max: str | None
+    last_seen_min: str | None
+    last_seen_max: str | None
     speaker_name: str | None
     talk_role_id: str | None
     collection_id: str | None
@@ -212,7 +216,7 @@ class TextSearchQueryState(Struct, frozen=True, kw_only=True):
             "operator": "and",
             "case_sensitive": False,
             "key": "",
-            "include_history": False,
+            "scope": "latest",
             "changelog": changelog,
             "text_sources": [],
             "ref_kinds": [],
@@ -400,6 +404,9 @@ class ExcelFileMeta(Struct, frozen=True, kw_only=True):
     locale: ct.Locale
     secondary_locale: ct.Locale | None = None
     first_seen: str | None = None
+    first_seen_seq: int | None = None
+    version_spans: str = ""
+    span_ranges: list[qm.VersionSpanRange] = field(default_factory=list)
     total_lines: int
     hash_count: int = 0
     record_count: int = 0
@@ -414,6 +421,7 @@ class ExcelFileAnnotationsResponse(Struct, frozen=True):
     lines: list[int]
     keys: list[str]
     texts: dict[str, str]
+    value_first_seen_seqs: dict[str, int]
 
 
 class ExcelFileQueryState(_BilingualQuery, frozen=True, kw_only=True):

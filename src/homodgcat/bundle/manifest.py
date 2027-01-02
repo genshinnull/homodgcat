@@ -17,7 +17,7 @@ from homodgcat.core.types import CHANNELS
 
 _MANIFEST_ENCODER = msgspec.json.Encoder(order="deterministic")
 _MANIFEST_DECODER = msgspec.json.Decoder(bm.Manifest)
-_VER_COLS = ("code", "label", "channel", "seq_idx", "has_textmap", "has_readable", "has_subtitle")
+_VER_COLS = ("seq_idx", "code", "label", "channel", "has_textmap", "has_readable", "has_subtitle")
 _DLG_BASE = ("chapters", "quests", "subquests", "quest_subtitles", "activities")
 _DLG_CL = ("changelog_collections", "changelog_speakers")
 _DLG_SHARED = ("conversations", "lines", "speakers")
@@ -194,7 +194,7 @@ def read_sqlite_stats(sqlite_path: str | Path) -> tuple[list[bm.VersionRow], bm.
         raw_vs = c.execute(
             f"SELECT {','.join(_VER_COLS)} FROM versions ORDER BY seq_idx"
         ).fetchall()
-        if bad := next((r[2] for r in raw_vs if r[2] not in ("BETA", "REL")), None):
+        if bad := next((r[3] for r in raw_vs if r[3] not in ("BETA", "REL")), None):
             raise ValueError(f"Invalid version channel in {Path(sqlite_path).name}: {bad!r}")
         versions = [
             conv(dict(zip(_VER_COLS, r, strict=True)), bm.VersionRow, strict=False) for r in raw_vs

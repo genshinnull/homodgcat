@@ -169,12 +169,22 @@
         "TextMap：数字 Hash（如 3501264984）",
         "阅读物：不含 _CHS/_EN 后缀与 .txt 的键名（如 Book1）",
         "字幕：不含 _CHS/_EN 后缀与 .srt 的键名（如 Cs_…）",
-        "勾选「包含历史版本」可查找已移除或历史版本的键名记录。"
+        "将版本范围切换为「指定版本」「全部历史」或「已移除」可查找历史或已移除版本的键名记录。"
       ]
     },
     "dataLocaleLabel": "数据语言",
     "secondaryToggle": "双语对照 (+{locale})",
-    "includeHistory": "包含历史版本",
+    "scopeLabel": "版本范围",
+    "scopeLatestWithVersion": "最新（{version}）",
+    "scopeLatestCompact": "最新 {version}",
+    "scopeSnapshotCompact": "快照 {version}",
+    "scopeVersionPickerAria": "选择快照版本",
+    "scopes": {
+      "latest": "最新",
+      "snapshot": "指定版本",
+      "all": "全部历史",
+      "removed": "已移除"
+    },
     "searchInChangelog": "在改动中搜索",
     "searchInAllText": "在全量文本中搜索",
     "sorts": {
@@ -230,9 +240,13 @@
         "excel": "Excel",
         "none": "无引用"
       },
-      "firstSeen": "首发版本范围",
+      "firstSeen": "首发版本",
       "firstSeenValue": "文本首发",
       "firstSeenPair": "键值首发",
+      "lastSeen": "最后出现",
+      "rangeFrom": "起始：不限",
+      "rangeTo": "截止：不限",
+      "fuzzyMatchMode": "多词匹配",
       "versionMin": "起始版本",
       "versionMax": "截止版本",
       "anyVersion": "不限",
@@ -245,6 +259,7 @@
       "disabledInChannel": "{channel}不支持对话筛选。",
       "disabledByExcel": "请先清空 Excel 筛选再使用对话筛选。",
       "disabledByDialogue": "请先清空对话筛选再按 Excel 表筛选。",
+      "disabledByScope": "快照与已移除模式不支持按对话或 Excel 引用筛选。",
       "loadingSuggestions": "搜索中…",
       "matchKinds": {
         "collection": "合集",
@@ -264,6 +279,8 @@
       "summaryTotal": "共 {total} 条结果",
       "emptyHint": "尝试调整关键词、切换模糊/精确模式或放宽筛选条件。",
       "firstSeenTooltip": "该文本内容首次在任意键名下出现的版本",
+      "retiredSpanBadge": "{span} · 已移除",
+      "retiredSpanTooltip": "最后出现于 {last}（首发 {first}），已不在最新{channel}中",
       "keySpan": "此键版本 {spans}",
       "keySpanTooltip": "此键名对应该文本的版本范围（键值首发：{version}）",
       "speakerRoleLabel": "原角色",
@@ -615,6 +632,7 @@
         "diff": "版本改动"
       },
       "debutTooltip": "该表在归档中的首发版本（空占位表在首发时可能尚未包含本地化文本）。",
+      "spansTooltip": "归档跨度：{spans}",
       "emptyBody": "请尝试其他文件名，或切回「全部」。",
       "showMore": "显示其余 {count} 张表"
     },
@@ -668,13 +686,33 @@
       "jsonRecordNotFound": "在 {filename} 中未找到记录 #{record}",
       "jsonEmptyFilterBody": "请尝试其他关键词，或调整大小写 / 正则选项。",
       "jsonOpenHashHistory": "查看 Hash {hash} 的历史版本",
+      "jsonOpenHashHistoryWithDebut": "查看 Hash {hash} 的历史版本 · 文本首发 {version}",
       "jsonOpenRecordView": "在记录视图中打开",
       "switchTable": "切换数据表",
       "toolsToggle": "工具",
       "jsonFind": "查找",
       "jsonModeAll": "全部",
       "jsonModeRecordsShort": "记录",
-      "jsonModeLinesShort": "行"
+      "jsonModeLinesShort": "行",
+      "era": {
+        "toggle": "文本首发",
+        "caption": "按文本内容首发版本分布",
+        "captionTooltip": "每条记录按其本地化字段中最新的文本内容首发版本归类（不受 Hash 重算影响）。点击版本柱筛选，按住 Shift 点击可框选范围。",
+        "singlePatchSummary": "全部 {count} 条含文本记录均首发于 {version}",
+        "allEras": "全部",
+        "unlocalized": "无文本",
+        "barTooltip": "{version}：{count} 条记录",
+        "unlocalizedTooltip": "无本地化文本：{count} 条记录",
+        "filterSingle": "版本 {version}（{count}）",
+        "filterRange": "{from}–{to}（{count}）",
+        "filterMajor": "{major}（{count}）",
+        "filterUnlocalized": "无本地化文本（{count}）",
+        "recordDebutTooltip": "记录文本首发：{version}",
+        "unlocalizedRecordTooltip": "该记录无本地化文本",
+        "emptyFilterBody": "没有符合所选首发版本筛选条件的 JSON 记录。",
+        "clearFilter": "清空版本筛选",
+        "histogramAria": "按文本首发版本分布的记录直方图"
+      }
     },
     "diff": {
       "subtitleNoWindow": "本地化文本改动",

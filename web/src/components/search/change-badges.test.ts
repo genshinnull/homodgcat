@@ -32,7 +32,7 @@ const BUNDLE: T.BundleInfo = {
   dev_mode: false,
 };
 
-const VERSIONS = mkVersions("6.4 6.5.50");
+const VERSIONS = mkVersions("0.9 4.6 6.4 6.5.50");
 
 const baseState = (ov: Partial<T.TextSearchQueryState> = {}): T.TextSearchQueryState => ({
   channel: "REL",
@@ -44,13 +44,16 @@ const baseState = (ov: Partial<T.TextSearchQueryState> = {}): T.TextSearchQueryS
   exact: null,
   case_sensitive: false,
   key: "",
-  include_history: false,
+  scope: "latest",
+  as_of_version: null,
   changelog: null,
   text_sources: [],
   ref_kinds: [],
   first_seen_kind: "value",
   first_seen_min: null,
   first_seen_max: null,
+  last_seen_min: null,
+  last_seen_max: null,
   speaker_name: null,
   talk_role_id: null,
   collection_id: null,
@@ -67,6 +70,7 @@ const mkKey = (text_key: string, ov: Partial<T.HydratedKey> = {}): T.HydratedKey
   text_key,
   pair_first_seen: "6.0",
   version_spans: "6.0-6.4",
+  span_ranges: [{ start_seq: 1, end_seq: 2 }],
   in_latest_rel: true,
   in_latest_beta: true,
   ...ov,
@@ -84,6 +88,8 @@ const mkHit = (
   rubies: [],
   score: 1,
   value_first_seen: "6.0",
+  value_last_seen: "6.4",
+  value_span_ranges: [{ start_seq: 1, end_seq: 2 }],
   in_latest_rel: true,
   in_latest_beta: true,
   total_key_count: keys.length,
@@ -104,7 +110,8 @@ const mkWorkspaceProps = (
     locale: state.locale,
     secondary_locale: state.secondary_locale,
     channel: state.channel,
-    include_history: state.include_history,
+    scope: state.scope,
+    as_of_version: state.as_of_version,
     changelog: state.changelog,
     sort: state.sort ?? "newest",
     limit: state.limit,
@@ -282,29 +289,29 @@ describe("TextSearchWorkspace retired badges", () => {
     expect(isItemLiveInChannel({ in_latest_rel: false, in_latest_beta: true }, "BETA")).toBe(true);
   });
 
-  it("stays patch-agnostic on normal /text without include_history", async () => {
+  it("stays patch-agnostic on normal /text with scope=latest", async () => {
     await initI18n("zh-Hans");
     const hit = mkHit(1, [mkKey("100", { in_latest_rel: false })], { in_latest_rel: false });
     const html = render(TextSearchWorkspace, {
-      props: mkWorkspaceProps(baseState({ include_history: false }), [hit], false),
+      props: mkWorkspaceProps(baseState({ scope: "latest" }), [hit], false),
     }).body;
     expect(html).not.toContain('data-tone="del"');
     expect(html).not.toContain('data-tone="add"');
     expect(html).not.toContain('data-tone="mod"');
   });
 
-  it("badges retired hit card once without double-badging retired keys", async () => {
+  it("badges retired hit card once with value_last_seen lifespan without double-badging retired keys", async () => {
     await initI18n("zh-Hans");
     const hit = mkHit(
       1,
       [mkKey("100", { in_latest_rel: false }), mkKey("101", { in_latest_rel: false })],
-      { in_latest_rel: false },
+      { value_first_seen: "0.9", value_last_seen: "4.6", in_latest_rel: false },
     );
     const html = render(TextSearchWorkspace, {
-      props: mkWorkspaceProps(baseState({ include_history: true }), [hit], false),
+      props: mkWorkspaceProps(baseState({ scope: "all" }), [hit], false),
     }).body;
     expect(html.match(/data-tone="del"/g)).toHaveLength(1);
-    expect(html).toContain("移除");
+    expect(html).toContain("0.9–4.6 · 已移除");
   });
 
   it("badges retired keys individually when the parent hit is still live", async () => {
@@ -315,7 +322,7 @@ describe("TextSearchWorkspace retired badges", () => {
       { in_latest_rel: true },
     );
     const html = render(TextSearchWorkspace, {
-      props: mkWorkspaceProps(baseState({ include_history: true }), [hit], false),
+      props: mkWorkspaceProps(baseState({ scope: "all" }), [hit], false),
     }).body;
     expect(html.match(/data-tone="del"/g)).toHaveLength(1);
     expect(html).toContain("px-1.5");
@@ -324,14 +331,100 @@ describe("TextSearchWorkspace retired badges", () => {
   it("uses in_latest_beta when channel is BETA", async () => {
     await initI18n("en");
     const hit = mkHit(1, [mkKey("100", { in_latest_rel: true, in_latest_beta: false })], {
+      value_first_seen: "6.0",
+      value_last_seen: "6.4",
       in_latest_rel: true,
       in_latest_beta: false,
     });
     const html = render(TextSearchWorkspace, {
-      props: mkWorkspaceProps(baseState({ channel: "BETA", include_history: true }), [hit], false),
+      props: mkWorkspaceProps(baseState({ channel: "BETA", scope: "removed" }), [hit], false),
     }).body;
     expect(html.match(/data-tone="del"/g)).toHaveLength(1);
+    expect(html).toContain("6.0–6.4 · Removed");
+  });
+
+  it("renders 3-parallel-state scope control with versions-only native select when active and sort in results bar", async () => {
+    await initI18n("en");
+    const sec = makeSecondary("CBT3 English Text", {
+      version_spans: "0.9",
+      pair_first_seen: "0.9",
+    });
+    const retiredHit = mkHit(
+      10,
+      [mkKey("300", { in_latest_rel: false, in_latest_beta: false, secondary: sec })],
+      {
+        value_first_seen: "0.9",
+        value_last_seen: "0.9",
+        in_latest_rel: false,
+        in_latest_beta: false,
+      },
+    );
+    const persistingHit = mkHit(
+      11,
+      [
+        mkKey("301", {
+          in_latest_rel: true,
+          excel_refs: [{ filename: "AvatarExcelConfigData", first_line: 12, match_count: 1 }],
+        }),
+      ],
+      { value_first_seen: "0.9", value_last_seen: "6.4", in_latest_rel: true },
+    );
+    const html = render(TextSearchWorkspace, {
+      props: mkWorkspaceProps(
+        baseState({ scope: "snapshot", as_of_version: "0.9", secondary_locale: "EN" }),
+        [retiredHit, persistingHit],
+        false,
+      ),
+    }).body;
+    expect(html).toContain("0.9 · Removed");
+    expect(html).toContain("CBT3 English Text");
+    expect(html).toContain("AvatarExcelConfigData");
+    expect(html).toContain('aria-label="Temporal scope"');
+    expect(html).toContain('id="filter-scope"');
+    expect(html).toContain('aria-label="Select snapshot version"');
+    expect(html).toContain("Patch 0.9");
+    expect(html).toContain("Latest (6.4)");
+    expect(html).toContain('value="snapshot:0.9"');
+    expect(html).not.toContain('value="snapshot:6.4"');
+    expect(html).not.toContain("<optgroup");
+    expect(html).not.toContain('value="all"');
+    expect(html).not.toContain('value="removed"');
+    expect(html).toContain("All history");
     expect(html).toContain("Removed");
+    expect(html).toContain("order-3 w-full sm:order-none sm:w-auto");
+    expect(html).toContain('id="filter-sort"');
+    expect(html).not.toContain("Live 6.4 ref");
+    expect(html).not.toContain("Links to live");
+    expect(html).not.toContain("Search in Changelog");
+  });
+
+  it("renders inactive Segment 1 button when scope is all or removed and includes liveVersion on explicit snapshot URL", async () => {
+    await initI18n("zh-Hans");
+    const allHtml = render(TextSearchWorkspace, {
+      props: mkWorkspaceProps(baseState({ scope: "all" }), [mkHit(12, [mkKey("302")])], false),
+    }).body;
+    expect(allHtml).toContain('aria-label="版本范围"');
+    expect(allHtml).not.toContain('id="filter-scope"');
+    expect(allHtml).toContain("最新 6.4");
+    expect(allHtml).toContain('aria-pressed="true"');
+
+    const remHtml = render(TextSearchWorkspace, {
+      props: mkWorkspaceProps(baseState({ scope: "removed" }), [mkHit(12, [mkKey("302")])], false),
+    }).body;
+    expect(remHtml).not.toContain('id="filter-scope"');
+    expect(remHtml).toContain("最新 6.4");
+
+    const snapLiveHtml = render(TextSearchWorkspace, {
+      props: mkWorkspaceProps(
+        baseState({ scope: "snapshot", as_of_version: "6.4" }),
+        [mkHit(12, [mkKey("302")])],
+        false,
+      ),
+    }).body;
+    expect(snapLiveHtml).toContain('id="filter-scope"');
+    expect(snapLiveHtml).toContain("最新（6.4）");
+    expect(snapLiveHtml).toContain('value="snapshot:6.4"');
+    expect(snapLiveHtml).toContain("快照 6.4");
   });
 
   it("keeps changelog badges including secondary modified badge in /changelog/text", async () => {
@@ -358,6 +451,9 @@ describe("TextSearchWorkspace retired badges", () => {
       ),
     }).body;
     expect(html.match(/data-tone="mod"/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(html).not.toContain('id="filter-scope"');
+    expect(html).not.toContain('aria-label="版本范围"');
+    expect(html).not.toContain("在全量文本中搜索");
   });
 });
 

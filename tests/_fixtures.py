@@ -144,12 +144,17 @@ _QB_S = (
     "ec:excel_file_contents ed:excel_diffs rt:readable_titles"
 )
 _QB_MAP = {a: b for p in _QB_S.split() for a, b in (p.split(":"),)}
-_K_VER = "code label channel seq_idx has_textmap has_readable has_subtitle"
-_K_DT = "doc_id locale text_source text value_first_seen_code in_latest_rel in_latest_beta has_rel"
-_K_TR = (
-    "doc_id locale text_source text_key pair_first_seen_code spans_rel spans_all "
+_K_VER = "seq_idx code label channel has_textmap has_readable has_subtitle"
+_K_DT = (
+    "doc_id locale text_source text version_mask value_first_seen_seq "
     "in_latest_rel in_latest_beta has_rel"
 )
+_K_TR = (
+    "doc_id locale text_source text_key version_mask pair_first_seen_seq "
+    "in_latest_rel in_latest_beta has_rel"
+)
+_legacy_dt_specs: dict[int, tuple[int, int | None]] = {}
+_legacy_tr_specs: dict[int, tuple[int, int | None, str | None, str | None]] = {}
 _K_CL = "channel locale text_source text_key change_kind old_doc_id new_doc_id"
 _K_XR = (
     "text_key filename in_rel in_beta first_line_rel match_count_rel "
@@ -704,7 +709,7 @@ def vers(*specs: VersionSpec) -> list[bm.VersionRow]:
             (s, False, False) if isinstance(s, str) else (*s, False) if len(s) == 2 else s
         )
         ch = "BETA" if lbl.count(".") >= 2 else "REL"
-        r = row(_K_VER, (encode_version(lbl), lbl, ch, i, True, rd, sub))
+        r = row(_K_VER, (i, encode_version(lbl), lbl, ch, True, rd, sub))
         out.append(msgspec.convert(r, bm.VersionRow))
     return out
 
@@ -713,18 +718,195 @@ def dt(
     did: int, text: str, loc: Loc = "CHS", src: Src = "TextMap", ver: int = V72, **kw: object
 ) -> bm.DistinctTextRow:
     rel, beta, hr = bool(kw.pop("rel", True)), bool(kw.pop("beta", False)), kw.pop("hr", None)
-    vals = (did, loc, src, text, ver, rel, beta, (rel or not beta) if hr is None else hr)
-    return msgspec.convert(row(_K_DT, vals) | kw, bm.DistinctTextRow)
+    mask_raw, seq_raw = kw.pop("mask", None), kw.pop("seq", None)
+    mask_v = int(mask_raw) if isinstance(mask_raw, int) else 0
+    seq_v = (
+        int(seq_raw)
+        if isinstance(seq_raw, int)
+        else (bm.mask_first_seen_seq(mask_v) if mask_v > 0 else 0)
+    )
+    vals = (did, loc, src, text, mask_v, seq_v, rel, beta, (rel or not beta) if hr is None else hr)
+    out = msgspec.convert(row(_K_DT, vals) | kw, bm.DistinctTextRow)
+    if mask_raw is None:
+        if len(_legacy_dt_specs) > 20_000:
+            _legacy_dt_specs.clear()
+        _legacy_dt_specs[id(out)] = (ver, int(seq_raw) if isinstance(seq_raw, int) else None)
+    else:
+        _legacy_dt_specs.pop(id(out), None)
+    return out
 
 
 def tr(
     did: int, key: str, loc: Loc = "CHS", src: Src = "TextMap", ver: int = V72, **kw: object
 ) -> bm.TextRecordRow:
     rel, beta = bool(kw.pop("rel", True)), bool(kw.pop("beta", False))
-    sp, sa, hr = str(kw.pop("spans", "7.2")), kw.pop("sa", None), kw.pop("hr", None)
+    sp_raw, sa_raw, hr = kw.pop("spans", None), kw.pop("sa", None), kw.pop("hr", None)
+    mask_raw, seq_raw = kw.pop("mask", None), kw.pop("seq", None)
+    mask_v = int(mask_raw) if isinstance(mask_raw, int) else 0
+    seq_v = (
+        int(seq_raw)
+        if isinstance(seq_raw, int)
+        else (bm.mask_first_seen_seq(mask_v) if mask_v > 0 else 0)
+    )
     hr_v = (rel or not beta) if hr is None else hr
-    vals = (did, loc, src, key, ver, sp, sp if sa is None else sa, rel, beta, hr_v)
-    return msgspec.convert(row(_K_TR, vals) | kw, bm.TextRecordRow)
+    vals = (did, loc, src, key, mask_v, seq_v, rel, beta, hr_v)
+    out = msgspec.convert(row(_K_TR, vals) | kw, bm.TextRecordRow)
+    if mask_raw is None:
+        if len(_legacy_tr_specs) > 20_000:
+            _legacy_tr_specs.clear()
+        sp_s = None if sp_raw is None else str(sp_raw)
+        sa_s = None if sa_raw is None else str(sa_raw)
+        _legacy_tr_specs[id(out)] = (
+            ver,
+            int(seq_raw) if isinstance(seq_raw, int) else None,
+            sp_s,
+            sa_s,
+        )
+    else:
+        _legacy_tr_specs.pop(id(out), None)
+    return out
+
+
+def _parse_span_expr(
+    expr: str, label_to_seq: Mapping[str, int], present_seqs: Sequence[int]
+) -> int:
+    mask = 0
+    for part in expr.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if "-" in tok:
+            a, _, b = tok.partition("-")
+            sa, sb = label_to_seq.get(a.strip()), label_to_seq.get(b.strip())
+            if sa is not None and sb is not None:
+                for si in present_seqs:
+                    if sa <= si <= sb:
+                        mask |= 1 << si
+        elif (si := label_to_seq.get(tok)) is not None:
+            mask |= 1 << si
+    return mask
+
+
+def _resolve_pipeline_rows(
+    versions: Sequence[bm.VersionRow],
+    distinct_texts: DtList,
+    text_records: TrList,
+    excel_files: list[bm.ExcelFileRow],
+) -> tuple[DtList, TrList, list[bm.ExcelFileRow]]:
+    if not versions:
+        return distinct_texts, text_records, excel_files
+    code_to_seq = {v.code: v.seq_idx for v in versions}
+    label_to_seq = {v.label: v.seq_idx for v in versions}
+    all_seqs = [v.seq_idx for v in versions]
+    rel_seqs = [v.seq_idx for v in versions if v.channel == "REL"]
+    rel_mask = sum(1 << s for s in rel_seqs)
+    has_beta = any(v.channel == "BETA" for v in versions)
+    src_attrs: tuple[tuple[Src, str], ...] = (
+        ("TextMap", "has_textmap"),
+        ("Readable", "has_readable"),
+        ("Subtitle", "has_subtitle"),
+    )
+    rel_bit: dict[Src, int] = {}
+    beta_bit: dict[Src, int] = {}
+    pres_all: dict[Src, list[int]] = {}
+    for src, attr in src_attrs:
+        ai = [v.seq_idx for v in versions if getattr(v, attr)] or all_seqs
+        ri = [v.seq_idx for v in versions if v.channel == "REL" and getattr(v, attr)] or rel_seqs
+        bi = [v.seq_idx for v in versions if v.channel == "BETA" and getattr(v, attr)]
+        rb = (1 << ri[-1]) if ri else 0
+        bb = ((1 << bi[-1]) if bi else rb) if has_beta else 0
+        rel_bit[src], beta_bit[src], pres_all[src] = rb, bb, ai
+
+    res_trs: TrList = []
+    rec_mask_by_doc: dict[int, int] = {}
+    for r in text_records:
+        if r.version_mask > 0:
+            res_trs.append(r)
+            rec_mask_by_doc[r.doc_id] = rec_mask_by_doc.get(r.doc_id, 0) | r.version_mask
+            continue
+        spec = _legacy_tr_specs.get(id(r))
+        ver_code, exp_seq, sp_rel, sp_all = spec if spec is not None else (0, None, None, None)
+        pseqs = pres_all[r.text_source]
+        mask = 0
+        if sp_all is not None:
+            mask = _parse_span_expr(sp_all, label_to_seq, pseqs)
+        elif sp_rel is not None:
+            mask = _parse_span_expr(sp_rel, label_to_seq, pseqs)
+        if mask == 0 and (vs := code_to_seq.get(ver_code)) is not None:
+            mask = 1 << vs
+        if sp_all is None:
+            rb, bb = rel_bit[r.text_source], beta_bit[r.text_source]
+            if r.in_latest_rel and rb:
+                mask |= rb
+            elif not r.in_latest_rel and rb:
+                mask &= ~rb
+            if r.in_latest_beta and bb:
+                mask |= bb
+            elif not r.in_latest_beta and bb and (bb != rb or not r.in_latest_rel):
+                mask &= ~bb
+            if not r.has_rel:
+                mask &= ~rel_mask
+        if (vs := code_to_seq.get(ver_code)) is not None and mask == 0:
+            mask = 1 << vs
+        if mask == 0:
+            mask = 1 << versions[0].seq_idx
+        fs_seq = (
+            exp_seq
+            if exp_seq is not None
+            else (
+                code_to_seq[ver_code]
+                if ver_code in code_to_seq and ((mask >> code_to_seq[ver_code]) & 1)
+                else bm.mask_first_seen_seq(mask)
+            )
+        )
+        nr = msgspec.structs.replace(r, version_mask=mask, pair_first_seen_seq=fs_seq)
+        res_trs.append(nr)
+        rec_mask_by_doc[r.doc_id] = rec_mask_by_doc.get(r.doc_id, 0) | mask
+
+    res_dts: DtList = []
+    for d in distinct_texts:
+        if d.version_mask > 0:
+            res_dts.append(d)
+            continue
+        spec_d = _legacy_dt_specs.get(id(d))
+        ver_code, exp_seq = spec_d if spec_d is not None else (0, None)
+        mask = rec_mask_by_doc.get(d.doc_id, 0)
+        if (vs := code_to_seq.get(ver_code)) is not None:
+            mask |= 1 << vs
+        rb, bb = rel_bit[d.text_source], beta_bit[d.text_source]
+        if d.in_latest_rel and rb:
+            mask |= rb
+        elif not d.in_latest_rel and rb:
+            mask &= ~rb
+        if d.in_latest_beta and bb:
+            mask |= bb
+        elif not d.in_latest_beta and bb and (bb != rb or not d.in_latest_rel):
+            mask &= ~bb
+        if not d.has_rel:
+            mask &= ~rel_mask
+        if mask == 0:
+            mask = 1 << (code_to_seq.get(ver_code, versions[0].seq_idx))
+        fs_seq = (
+            exp_seq
+            if exp_seq is not None
+            else (
+                code_to_seq[ver_code]
+                if ver_code in code_to_seq and ((mask >> code_to_seq[ver_code]) & 1)
+                else bm.mask_first_seen_seq(mask)
+            )
+        )
+        res_dts.append(msgspec.structs.replace(d, version_mask=mask, value_first_seen_seq=fs_seq))
+
+    res_efs: list[bm.ExcelFileRow] = []
+    for ef in excel_files:
+        if ef.version_mask > 0:
+            res_efs.append(ef)
+            continue
+        em = (rel_bit["TextMap"] if ef.in_rel else 0) | (beta_bit["TextMap"] if ef.in_beta else 0)
+        if em == 0:
+            em = 1 << versions[0].seq_idx
+        res_efs.append(msgspec.structs.replace(ef, version_mask=em))
+    return res_dts, res_trs, res_efs
 
 
 def cl(key: str, new_id: int, old_id: int | None = None, **kw: object) -> bm.ChangelogEntryRow:
@@ -752,7 +934,7 @@ def make_text_pipeline_result(
     raw_refs, raw_files = kw.pop("excel_refs", None), kw.pop("excel_files", None)
     refs = list(raw_refs) if isinstance(raw_refs, list) else []
     if isinstance(raw_files, list):
-        files: list[object] = list(raw_files)
+        files: list[bm.ExcelFileRow] = list(raw_files)
     else:
         fl: dict[str, list[bool]] = {}
         for ref in refs:
@@ -763,9 +945,30 @@ def make_text_pipeline_result(
             ef(file_id=i, filename=n, in_rel=g[0], in_beta=g[1])
             for i, (n, g) in enumerate(sorted(fl.items()), 1)
         ]
+    distinct_texts, text_records, files = _resolve_pipeline_rows(
+        versions, distinct_texts, text_records, files
+    )
+    has_beta = any(v.channel == "BETA" for v in versions)
+    er: dict[Src, int | None] = {}
+    eb: dict[Src, int | None] = {}
+    for src, attr in (
+        ("TextMap", "has_textmap"),
+        ("Readable", "has_readable"),
+        ("Subtitle", "has_subtitle"),
+    ):
+        rc = next(
+            (v.code for v in reversed(versions) if v.channel == "REL" and getattr(v, attr)), None
+        )
+        bc = (
+            next(
+                (v.code for v in reversed(versions) if v.channel == "BETA" and getattr(v, attr)),
+                rc,
+            )
+            if has_beta
+            else None
+        )
+        er[src], eb[src] = rc, bc
     lb = kw.get("latest_beta_code")
-    er = {"TextMap": latest_rel_code, "Readable": None, "Subtitle": None}
-    eb = {"TextMap": lb, "Readable": None, "Subtitle": None}
     a = (versions, distinct_texts, text_records, [], files, refs, [])
     b_ = (latest_rel_code, None, lb, None, er, eb)
     drop = {"readable_titles", "changelog_entries", "excel_file_contents", "excel_diffs"}
@@ -783,6 +986,10 @@ def quick_bundle(
     **kw: object,
 ) -> Path:
     vs = vers(*ver_specs)
+    if any(r.text_source == "Readable" for r in dts) and not any(v.has_readable for v in vs):
+        vs = [msgspec.structs.replace(v, has_readable=True) for v in vs]
+    if any(r.text_source == "Subtitle" for r in dts) and not any(v.has_subtitle for v in vs):
+        vs = [msgspec.structs.replace(v, has_subtitle=True) for v in vs]
     rels = [v.code for v in vs if v.channel == "REL"]
     betas = [v.code for v in vs if v.channel == "BETA"]
     pr = rels[-2] if len(rels) >= 2 else None

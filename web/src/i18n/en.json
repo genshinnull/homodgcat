@@ -169,12 +169,22 @@
         "TextMap: numeric hash (e.g. 3501264984)",
         "Readable: key without _CHS/_EN or .txt (e.g. Book1)",
         "Subtitle: key without _CHS/_EN or .srt (e.g. Cs_...)",
-        "Enable Include history to inspect older or removed versions of a key."
+        "Switch scope to As of patch, All history, or Removed to inspect older or retired versions of a key."
       ]
     },
     "dataLocaleLabel": "Data locale",
     "secondaryToggle": "Bilingual split (+{locale})",
-    "includeHistory": "Include history",
+    "scopeLabel": "Temporal scope",
+    "scopeLatestWithVersion": "Latest ({version})",
+    "scopeLatestCompact": "Latest {version}",
+    "scopeSnapshotCompact": "Patch {version}",
+    "scopeVersionPickerAria": "Select snapshot version",
+    "scopes": {
+      "latest": "Latest",
+      "snapshot": "As of patch",
+      "all": "All history",
+      "removed": "Removed"
+    },
     "searchInChangelog": "Search in Changelog",
     "searchInAllText": "Search in All Text",
     "sorts": {
@@ -230,9 +240,13 @@
         "excel": "Excel",
         "none": "Unreferenced"
       },
-      "firstSeen": "First-Seen Version",
+      "firstSeen": "Text debut",
       "firstSeenValue": "Text debut",
       "firstSeenPair": "Key-text debut",
+      "lastSeen": "Last seen",
+      "rangeFrom": "From: Any",
+      "rangeTo": "To: Any",
+      "fuzzyMatchMode": "Word match",
       "versionMin": "From version",
       "versionMax": "To version",
       "anyVersion": "Any",
@@ -245,6 +259,7 @@
       "disabledInChannel": "Dialogue filters are unavailable on {channel}.",
       "disabledByExcel": "Clear Excel filter to use dialogue filters.",
       "disabledByDialogue": "Clear dialogue filters to filter by Excel file.",
+      "disabledByScope": "Dialogue and Excel filters are unavailable in Snapshot and Removed scopes.",
       "loadingSuggestions": "Searching...",
       "matchKinds": {
         "collection": "Collection",
@@ -264,6 +279,8 @@
       "summaryTotal": "{total} results",
       "emptyHint": "Try adjusting your query terms, switching between Fuzzy and Exact, or relaxing active filters.",
       "firstSeenTooltip": "Version when this text content first appeared under any key",
+      "retiredSpanBadge": "{span} · Removed",
+      "retiredSpanTooltip": "Last seen in {last} (debut {first}); no longer in latest {channel}",
       "keySpan": "Key span {spans}",
       "keySpanTooltip": "Versions where this key held this text (key-text debut: {version})",
       "speakerRoleLabel": "Role",
@@ -615,6 +632,7 @@
         "diff": "Patch Diff"
       },
       "debutTooltip": "First archive version containing this file (empty stub files may have had no localized text yet).",
+      "spansTooltip": "Archive spans: {spans}",
       "emptyBody": "Try another filename or switch back to All tables.",
       "showMore": "Show all {count} remaining tables"
     },
@@ -668,13 +686,33 @@
       "jsonRecordNotFound": "Record #{record} not found in {filename}",
       "jsonEmptyFilterBody": "Try another search query or adjust case sensitivity / regex.",
       "jsonOpenHashHistory": "Open history for hash {hash}",
+      "jsonOpenHashHistoryWithDebut": "Open history for hash {hash} · Text debut {version}",
       "jsonOpenRecordView": "Open in Records view",
       "switchTable": "Switch table",
       "toolsToggle": "Tools",
       "jsonFind": "Find",
       "jsonModeAll": "All",
       "jsonModeRecordsShort": "Records",
-      "jsonModeLinesShort": "Lines"
+      "jsonModeLinesShort": "Lines",
+      "era": {
+        "toggle": "Text debut",
+        "caption": "Distribution by text-value debut",
+        "captionTooltip": "Each record is grouped by the newest text-value debut among its localized fields (immune to hash re-keying). Click a patch bar to filter, or Shift+click to select a range.",
+        "singlePatchSummary": "All {count} localized records debuted in {version}",
+        "allEras": "All",
+        "unlocalized": "No text",
+        "barTooltip": "{version}: {count} records",
+        "unlocalizedTooltip": "No localized text: {count} records",
+        "filterSingle": "Patch {version} ({count})",
+        "filterRange": "{from}–{to} ({count})",
+        "filterMajor": "{major} ({count})",
+        "filterUnlocalized": "No localized text ({count})",
+        "recordDebutTooltip": "Record text debut: {version}",
+        "unlocalizedRecordTooltip": "No localized text in this record",
+        "emptyFilterBody": "No JSON records match the selected text debut filter.",
+        "clearFilter": "Clear debut filter",
+        "histogramAria": "Record distribution by text debut patch"
+      }
     },
     "diff": {
       "subtitleNoWindow": "Localized text changes",

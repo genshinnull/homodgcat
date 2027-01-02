@@ -1,32 +1,58 @@
 import { expect, it } from "vitest";
 
+import type { VersionOption, VersionSpanRange } from "@/generated/types";
 import * as ht from "@/lib/history-timeline";
 import { is, mkHist as mkE, mkVersions, same } from "@/test-helpers.ts";
 
 const V = mkVersions(
   "1.5 1.6 2.0 2.4 2.5 2.6 2.7 2.8 3.2 3.3 3.4 3.5 3.7 3.8 4.0 4.2 4.4 4.5 4.6 4.7 4.8 5.0 5.3 5.4 6.1 6.4 6.6 6.7 7.0 7.1 7.2 7.2.50 7.2.52 7.2.54",
 );
-const parseE = (spec: string, off = 0) =>
+const seqOf = (v: readonly VersionOption[], label: string): number => {
+  const hit = v.find((x) => x.label === label);
+  if (!hit) throw new Error(`Unknown version: ${label}`);
+  return hit.seq_idx;
+};
+const toRanges = (spec: string, v: readonly VersionOption[]): VersionSpanRange[] =>
+  spec.split(",").map((raw) => {
+    const [a, b] = raw.trim().split("-");
+    const s = seqOf(v, a!.trim());
+    return { start_seq: s, end_seq: b ? seqOf(v, b.trim()) : s };
+  });
+const parseE = (spec: string, off = 0, v = V) =>
   spec.split(";").map((s, i, a) => {
     const [sp, fl = ""] = s.split("@");
-    const o = { in_latest_rel: fl.includes("R"), in_latest_beta: fl.includes("B") };
+    const o = {
+      span_ranges: toRanges(sp!, v),
+      in_latest_rel: fl.includes("R"),
+      in_latest_beta: fl.includes("B"),
+    };
     return mkE(off + a.length - i, sp!.split(/[-,]/)[0]!.trim(), sp!, o);
   });
 const run = (c: string, e: string, ch: "REL" | "BETA" = "REL", v = V) =>
-  ht.buildHistoryTimelineBands(parseE(c), parseE(e, 10), v, ch);
+  ht.buildHistoryTimelineBands(parseE(c, 0, v), parseE(e, 10, v), v, ch);
 type Band = ReturnType<typeof run>[number];
 const fmt1 = (b: Band) =>
   b.kind === "aligned"
     ? `A${b.exactSpanMatch ? "=" : "~"}${b.primary.pair_first_seen}`
     : `S:${b.primaryItems.length}x${b.secondaryItems.length}`;
 
-it("parses version codes and resolves discontinuous span intervals", () => {
-  same(["4.8", "5.0", "7.2.54", "invalid"].map(ht.parseVersionCode), [40800, 50000, 70254, -1]);
-  const idx = new Map(V.map((v, i) => [v.label, i]));
-  const mkI = (l: string) =>
-    Object.assign({ startLabel: l, endLabel: l, startIdx: idx.get(l), endIdx: idx.get(l) });
-  const got = ht.resolveSpanIntervals(mkE(1, "3.7", "3.7, 4.2, 4.4"), idx);
-  same(got, ["3.7", "4.2", "4.4"].map(mkI));
+it("resolves structured span_ranges directly using seq_idx without string parsing", () => {
+  const seqMap = new Map(V.map((v, i) => [v.seq_idx, i]));
+  const [s37, s42, s44] = [seqOf(V, "3.7"), seqOf(V, "4.2"), seqOf(V, "4.4")];
+  const entry = mkE(1, "3.7", "3.7, 4.2, 4.4", {
+    span_ranges: [
+      { start_seq: s44, end_seq: s44 },
+      { start_seq: s37, end_seq: s37 },
+      { start_seq: s42, end_seq: s42 },
+    ],
+  });
+  const got = ht.resolveSpanIntervals(entry, seqMap);
+  same(
+    got,
+    [s37, s42, s44].map((seq) => ({ startSeq: seq, endSeq: seq, startIdx: seq, endIdx: seq })),
+  );
+  const rawGot = ht.resolveSpanIntervals(entry);
+  same(rawGot, got);
 });
 
 const SHAPES =

@@ -508,22 +508,35 @@ def test_multi_beta_changelog_diff_unchanged_expanded_and_unredacted() -> None:
 def test_read_channel_doc_ids_filters_by_channel_and_text_source() -> None:
     lc, le, tm, sub = bm.LOCALE_CHS, bm.LOCALE_EN, bm.TEXT_SOURCE_TEXTMAP, bm.TEXT_SOURCE_SUBTITLE
     rows = [
-        (10, lc, tm, "a", "100", 720, 1, 0, 1),
-        (11, lc, tm, "b", "100", 725, 0, 1, 0),
-        (12, le, tm, "c", "100", 720, 1, 1, 1),
-        (20, lc, sub, "s1", "Intro", 720, 1, 1, 1),
-        (21, le, sub, "s2", "BetaSub", 725, 0, 1, 0),
+        (10, lc, tm, "a", "100", 0, 1, 0, 1),
+        (11, lc, tm, "b", "100", 1, 0, 1, 0),
+        (12, le, tm, "c", "100", 0, 1, 1, 1),
+        (20, lc, sub, "s1", "Intro", 0, 1, 1, 1),
+        (21, le, sub, "s2", "BetaSub", 1, 0, 1, 0),
     ]
-    dts = [(i, l_, s, tx, "", v, r, b, hr) for i, l_, s, tx, _, v, r, b, hr in rows]
-    trs = [(i, l_, s, k, v, 1, r, b, hr, 0, 0) for i, l_, s, _, k, v, r, b, hr in rows]
+    dts = [(i, l_, s, tx, "", 1) for i, l_, s, tx, *_ in rows]
+    trs = [
+        (
+            i,
+            l_,
+            s,
+            k,
+            1,
+            bm.pack_record_meta(
+                pair_first_seen_seq=v,
+                in_latest_rel=bool(r),
+                in_latest_beta=bool(b),
+                has_rel=bool(hr),
+            ),
+        )
+        for i, l_, s, _, k, v, r, b, hr in rows
+    ]
     with closing(sqlite3.connect(":memory:")) as conn:
         for ddl in TEXT_TABLES_DDL:
             conn.execute(ddl)
-        conn.execute(
-            "INSERT INTO version_spans (span_id, spans_rel, spans_all) VALUES (1, '7.2', '7.2')"
-        )
-        conn.executemany("INSERT INTO distinct_texts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", dts)
-        conn.executemany("INSERT INTO text_records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", trs)
+        conn.execute("INSERT INTO version_spans VALUES (1, 0, 0, 0, 1, 7, 7, X'01')")
+        conn.executemany("INSERT INTO distinct_texts VALUES (?, ?, ?, ?, ?, ?)", dts)
+        conn.executemany("INSERT INTO text_records VALUES (?, ?, ?, ?, ?, ?)", trs)
         assert dp.read_channel_doc_ids(conn, "REL", tm) == {"CHS": {"100": 10}, "EN": {"100": 12}}
         assert dp.read_channel_doc_ids(conn, "BETA", tm) == {"CHS": {"100": 11}, "EN": {"100": 12}}
         assert dp.read_channel_doc_ids(conn, "REL", sub) == {"CHS": {"Intro": 20}, "EN": {}}

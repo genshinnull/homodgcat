@@ -18,6 +18,95 @@ TEXT_SOURCE_TEXTMAP, TEXT_SOURCE_READABLE, TEXT_SOURCE_SUBTITLE = 0, 1, 2
 TEXT_SOURCE_TO_CODE: dict[ct.TextSource, int] = {"TextMap": 0, "Readable": 1, "Subtitle": 2}
 CODE_TO_TEXT_SOURCE: dict[int, ct.TextSource] = {v: k for k, v in TEXT_SOURCE_TO_CODE.items()}
 VOICE_NS_DIALOG, VOICE_NS_REMINDER = 0, 1
+REC_META_IN_LATEST_REL = 1 << 0
+REC_META_IN_LATEST_BETA = 1 << 1
+REC_META_HAS_REL = 1 << 2
+REC_META_REF_KIND_REL_SHIFT = 3
+REC_META_REF_KIND_BETA_SHIFT = 5
+REC_META_REF_KIND_MASK = 3
+REC_META_REF_KINDS_MASK: int = (REC_META_REF_KIND_MASK << REC_META_REF_KIND_REL_SHIFT) | (
+    REC_META_REF_KIND_MASK << REC_META_REF_KIND_BETA_SHIFT
+)
+REC_META_FIRST_SEEN_SEQ_SHIFT = 7
+SPAN_SRC_TEXTMAP = 1 << TEXT_SOURCE_TEXTMAP
+SPAN_SRC_READABLE = 1 << TEXT_SOURCE_READABLE
+SPAN_SRC_SUBTITLE = 1 << TEXT_SOURCE_SUBTITLE
+
+
+def pack_record_meta(
+    *,
+    pair_first_seen_seq: int,
+    in_latest_rel: bool,
+    in_latest_beta: bool,
+    has_rel: bool,
+    ref_kind_rel: int = REF_KIND_OTHER,
+    ref_kind_beta: int = REF_KIND_OTHER,
+) -> int:
+    if pair_first_seen_seq < 0:
+        raise ValueError(f"pair_first_seen_seq must be non-negative, got {pair_first_seen_seq}")
+    return (
+        (pair_first_seen_seq << REC_META_FIRST_SEEN_SEQ_SHIFT)
+        | ((ref_kind_beta & REC_META_REF_KIND_MASK) << REC_META_REF_KIND_BETA_SHIFT)
+        | ((ref_kind_rel & REC_META_REF_KIND_MASK) << REC_META_REF_KIND_REL_SHIFT)
+        | (REC_META_HAS_REL if has_rel else 0)
+        | (REC_META_IN_LATEST_BETA if in_latest_beta else 0)
+        | (REC_META_IN_LATEST_REL if in_latest_rel else 0)
+    )
+
+
+def unpack_record_meta(meta: int) -> tuple[int, bool, bool, bool, int, int]:
+    return (
+        meta >> REC_META_FIRST_SEEN_SEQ_SHIFT,
+        bool(meta & REC_META_IN_LATEST_REL),
+        bool(meta & REC_META_IN_LATEST_BETA),
+        bool(meta & REC_META_HAS_REL),
+        (meta >> REC_META_REF_KIND_REL_SHIFT) & REC_META_REF_KIND_MASK,
+        (meta >> REC_META_REF_KIND_BETA_SHIFT) & REC_META_REF_KIND_MASK,
+    )
+
+
+def record_meta_first_seen_seq(meta: int) -> int:
+    return meta >> REC_META_FIRST_SEEN_SEQ_SHIFT
+
+
+def record_meta_in_latest_bit(channel: ct.Channel) -> int:
+    return REC_META_IN_LATEST_BETA if channel == "BETA" else REC_META_IN_LATEST_REL
+
+
+def record_meta_ref_kind_shift(channel: ct.Channel) -> int:
+    return REC_META_REF_KIND_BETA_SHIFT if channel == "BETA" else REC_META_REF_KIND_REL_SHIFT
+
+
+def record_meta_ref_kind(meta: int, channel: ct.Channel) -> int:
+    return (meta >> record_meta_ref_kind_shift(channel)) & REC_META_REF_KIND_MASK
+
+
+def record_meta_in_latest(meta: int, channel: ct.Channel) -> bool:
+    return bool(meta & record_meta_in_latest_bit(channel))
+
+
+def record_meta_has_rel(meta: int) -> bool:
+    return bool(meta & REC_META_HAS_REL)
+
+
+def version_mask_byte_len(version_count: int) -> int:
+    return (version_count + 7) // 8
+
+
+def encode_version_mask(mask: int, version_count: int) -> bytes:
+    return mask.to_bytes(version_mask_byte_len(version_count), "little")
+
+
+def decode_version_mask(blob: bytes) -> int:
+    return int.from_bytes(blob, "little")
+
+
+def mask_first_seen_seq(mask: int) -> int:
+    return (mask & -mask).bit_length() - 1 if mask > 0 else -1
+
+
+def mask_last_seen_seq(mask: int) -> int:
+    return mask.bit_length() - 1 if mask > 0 else -1
 
 
 def unbounded_pool_collection_sql(column: str = "collection_id") -> str:
@@ -25,13 +114,40 @@ def unbounded_pool_collection_sql(column: str = "collection_id") -> str:
 
 
 class VersionRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+    seq_idx: int
     code: int
     label: str
     channel: ct.Channel
-    seq_idx: int
     has_textmap: bool
     has_readable: bool
     has_subtitle: bool
+
+
+class SpanInfo(msgspec.Struct, frozen=True, kw_only=True, gc=False):
+    span_id: int
+    mask: int
+    first_seen_seq: int
+    last_seen_seq: int
+    last_seen_rel_seq: int
+    has_rel: bool
+    in_latest_rel_mask: int
+    in_latest_beta_mask: int
+
+    def in_latest(self, channel: ct.Channel, text_source_code: int) -> bool:
+        bits = self.in_latest_beta_mask if channel == "BETA" else self.in_latest_rel_mask
+        return bool((bits >> text_source_code) & 1)
+
+    def in_latest_rel(self, text_source_code: int) -> bool:
+        return bool((self.in_latest_rel_mask >> text_source_code) & 1)
+
+    def in_latest_beta(self, text_source_code: int) -> bool:
+        return bool((self.in_latest_beta_mask >> text_source_code) & 1)
+
+    def last_seen_for(self, channel: ct.Channel) -> int:
+        return self.last_seen_seq if channel == "BETA" else self.last_seen_rel_seq
+
+    def has_seq(self, seq_idx: int) -> bool:
+        return seq_idx >= 0 and bool((self.mask >> seq_idx) & 1)
 
 
 class DistinctTextRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
@@ -40,7 +156,8 @@ class DistinctTextRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     text_source: ct.TextSource
     text: str
     ruby_json: str = ""
-    value_first_seen_code: int
+    version_mask: int
+    value_first_seen_seq: int
     in_latest_rel: bool
     in_latest_beta: bool
     has_rel: bool
@@ -51,9 +168,8 @@ class TextRecordRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     locale: ct.Locale
     text_source: ct.TextSource
     text_key: str
-    pair_first_seen_code: int
-    spans_rel: str
-    spans_all: str
+    version_mask: int
+    pair_first_seen_seq: int
     in_latest_rel: bool
     in_latest_beta: bool
     has_rel: bool
@@ -78,7 +194,7 @@ class ExcelFileRow(msgspec.Struct, frozen=True, kw_only=True, gc=False):
     line_count_beta: int = 0
     hash_count_rel: int = 0
     hash_count_beta: int = 0
-    first_seen_code: int = 0
+    version_mask: int = 0
     record_count_rel: int = 0
     record_count_beta: int = 0
     byte_size_rel: int = 0

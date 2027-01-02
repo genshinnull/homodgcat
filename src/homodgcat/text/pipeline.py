@@ -428,14 +428,14 @@ def run_text_pipeline(
         return out
 
     def _merge_ex(
-        re_: _ExcelMap, be_: _ExcelMap | None, fs: dict[str, int]
+        re_: _ExcelMap, be_: _ExcelMap | None, vms: dict[str, int]
     ) -> tuple[list[bm.ExcelFileRow], list[bm.ExcelRefRow], list[bm.ExcelFileContentRow]]:
         return tx_ex.merge_excel_snapshot_data(
             re_,
             be_,
-            first_seen_codes=fs,
-            default_rel_code=lrel.version.code,
-            default_beta_code=lbeta.version.code if lbeta else 0,
+            version_masks=vms,
+            default_rel_seq=lrel.seq_idx,
+            default_beta_seq=lbeta.seq_idx if lbeta else None,
         )
 
     with contextlib.ExitStack() as stack:
@@ -457,8 +457,8 @@ def run_text_pipeline(
                     for ch, s in zip(CHANNELS, (lrel, lbeta), strict=True)
                 )
                 rel_ex = rel_opt or {}
-                first_seen = tx_ex.collect_excel_first_seen_codes(
-                    [(s.version.code, s.primary_reader) for s in snaps]
+                excel_masks = tx_ex.collect_excel_version_masks(
+                    [(s.seq_idx, s.primary_reader) for s in snaps]
                 )
                 entries: list[_StreamEntry] = [
                     (
@@ -483,7 +483,7 @@ def run_text_pipeline(
                     doc_id_offset=len(chs_d.distinct_texts),
                     capture_version_codes=cap_codes,
                 )
-                ex_files, ex_refs, ex_contents = _merge_ex(rel_ex, beta_ex, first_seen)
+                ex_files, ex_refs, ex_contents = _merge_ex(rel_ex, beta_ex, excel_masks)
                 texts = [
                     "",
                     *(d.text for d in itertools.chain(chs_d.distinct_texts, en_d.distinct_texts)),
@@ -556,11 +556,8 @@ def run_text_pipeline(
                         ex_queue.append((ch, spec, vh_p, sub, f"{td}/ex_{ch}_{i}.mp"))
 
                 titles = _titles()
-                first_seen = tx_ex.collect_excel_first_seen_codes(
-                    [
-                        (s.version.code, st.narrow_reader(s.primary_reader, _EXCEL_PATHS))
-                        for s in snaps
-                    ]
+                excel_masks = tx_ex.collect_excel_version_masks(
+                    [(s.seq_idx, st.narrow_reader(s.primary_reader, _EXCEL_PATHS)) for s in snaps]
                 )
                 rel_ex = {}
                 beta_ex = {} if lbeta is not None else None
@@ -734,7 +731,7 @@ def run_text_pipeline(
                     chs_agg.version_presence(), [v for i in range(n_c) for v in en_vers[i]]
                 )
                 chs_d = chs_agg.finalize(merged_versions=mvers, textmap_changed_out=tm_ck)
-                ex_files, ex_refs, ex_contents = _merge_ex(rel_ex, beta_ex, first_seen)
+                ex_files, ex_refs, ex_contents = _merge_ex(rel_ex, beta_ex, excel_masks)
                 en_merged = load_msgpack(
                     en_final_f.result() if en_final_f is not None else en_ready[0],
                     ta.ChunkAggregationData,

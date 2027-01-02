@@ -1,3 +1,5 @@
+import type { VersionSpanRange } from "@/generated/types";
+
 const FILENAME_SUFFIXES = ["ExcelConfigData", "ExcelConifgData", "ConfigData", "Data"] as const;
 const VALUE_COLOR_CLASSES = {
   string: "text-code-string",
@@ -28,15 +30,14 @@ export function formatByteSize(bytes: number): string {
   const [val, unit] = kb < 1024 ? [kb, "KB"] : [kb / 1024, "MB"];
   return `${val >= 100 ? Math.round(val) : val.toFixed(1)} ${unit}`;
 }
-export function versionSortKey(version: string | null | undefined): number {
-  if (!version) return -1;
-  const [a = "0", b = "0", c] = version.split(".");
-  const [maj, min, pat] = [
-    Number.parseInt(a, 10),
-    Number.parseInt(b, 10),
-    c ? Number.parseInt(c, 10) : 0,
-  ];
-  return Number.isFinite(maj) && Number.isFinite(min) && Number.isFinite(pat)
-    ? maj * 10_000 + min * 100 + pat
-    : -1;
+export function hasNonTrivialVersionSpans(
+  firstSeen: string | null | undefined,
+  versionSpans: string | null | undefined,
+  spanRanges: readonly VersionSpanRange[] | null | undefined,
+  latestVersion: string | null | undefined,
+): boolean {
+  if (!versionSpans) return false;
+  if ((spanRanges?.length ?? 0) > 1) return true;
+  if (!firstSeen || !latestVersion) return false;
+  return versionSpans !== firstSeen && versionSpans !== `${firstSeen}-${latestVersion}`;
 }

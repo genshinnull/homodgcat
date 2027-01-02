@@ -84,6 +84,7 @@ async def test_health_home_shell_dev_custom_assets_and_readonly_prod(
         assert (el["rel"]["subtitle"], el["rel"]["dialogue"]) == (er.subtitle, er.dialogue)
         assert el["beta"] == msgspec.structs.asdict(eb)
         st_, ps = pr["archive_stats"], pr["patch_summary"]
+        assert [v["seq_idx"] for v in pr["versions"]] == list(range(len(pr["versions"])))
         assert "dialogue_lines" not in st_ and st_["version_count"] >= 1
         assert st_["distinct_texts"] >= 1 and (ps["channel"], ps["to_version"]) == ("REL", lr)
         assert "excel_removed_chs" not in ps and "excel_removed_en" not in ps
@@ -479,7 +480,7 @@ def test_page_codecs_text_dialogue_and_excel() -> None:
     expr = hq.ExactAnd(clauses=[or_e, et(text="Gamma")], exclude=[et(text="Skip")])
     w1 = "mode=exact locale=EN secondary_locale=CHS first_seen_kind=pair first_seen_min=1.0"
     w2 = "first_seen_max=7.2 speaker_name=Paimon collection_id=quest:100 sort=oldest"
-    w_a = {"exact": expr, "case_sensitive": True, "include_history": True, "page": 3, "limit": 25}
+    w_a = {"exact": expr, "case_sensitive": True, "scope": "all", "page": 3, "limit": 25}
     w_b = {"text_sources": ["TextMap", "Readable"], "ref_kinds": ["dialogue"]}
     d0 = msgspec.structs.asdict(models.TextSearchQueryState.default())
     want_d = d0 | _pm(f"{w1} {w2}") | w_a | w_b
@@ -489,8 +490,24 @@ def test_page_codecs_text_dialogue_and_excel() -> None:
     dec = dt(tp, has_beta=True, limits=lim)
     sr = dec.search_request
     assert dec.error is None and msgspec.structs.asdict(dec.state) == want_d
-    assert sr is not None and (sr.offset, sr.limit) == (50, 25)
+    assert sr is not None and (sr.offset, sr.limit, sr.scope) == (50, 25, "all")
     assert isinstance(sr.query, hq.ExactQuery) and sr.query.case_sensitive is True
+    snap_d = dt(_pm("scope=snapshot as_of=7.1 secondary=1"), has_beta=True, limits=lim)
+    assert snap_d.error is None and snap_d.search_request is not None
+    assert (snap_d.state.scope, snap_d.state.as_of_version) == ("snapshot", "7.1")
+    assert (snap_d.search_request.scope, snap_d.search_request.as_of_version) == ("snapshot", "7.1")
+    rem_d = dt(_pm("scope=removed ls_min=0.9 ls_max=7.1"), has_beta=True, limits=lim)
+    assert rem_d.error is None and rem_d.search_request is not None
+    assert (rem_d.state.scope, rem_d.state.last_seen_min, rem_d.state.last_seen_max) == (
+        "removed",
+        "0.9",
+        "7.1",
+    )
+    k_sn = dt(_pm("mode=key key=100001 scope=snapshot as_of=0.9"), has_beta=True, limits=lim)
+    assert k_sn.error is None and k_sn.key_lookup is not None
+    assert (k_sn.key_lookup.scope, k_sn.key_lookup.as_of_version) == ("snapshot", "0.9")
+    b_sn = dt(_pm("channel=BETA scope=snapshot as_of=7.2.50"), has_beta=True, limits=lim)
+    assert b_sn.error is None and b_sn.search_request is not None
     br = dt({"sort": "relevance"}, has_beta=True, limits=lim)
     cl = dt({}, has_beta=True, limits=hq.QueryLimits(max_search_limit=25))
     assert (br.error, br.state.sort, br.state.limit) == (None, None, 50)
@@ -510,7 +527,19 @@ def test_page_codecs_text_dialogue_and_excel() -> None:
     assert (dr.doc_id, dr.secondary_locale, dr.limit, dr.offset) == (42, "EN", 10, 5)
     assert (dc_c.offset, dc_c.limit, ub.offset) == (400, 100, 999)
     d42 = "doc_id=42"
-    dk_b = ((f"{d42} offset=500", "offset"), (f"{d42} offset=450 limit=100", r"offset \+ limit"))
+    dk_sn = dk(_pm(f"{d42} scope=snapshot as_of=7.1"), has_beta=True, limits=lim)
+    assert (dk_sn.scope, dk_sn.as_of_version) == ("snapshot", "7.1")
+    dk_rm = dk(_pm(f"{d42} scope=removed ls_min=0.9 ls_max=7.1"), has_beta=True, limits=lim)
+    assert (dk_rm.scope, dk_rm.last_seen_min, dk_rm.last_seen_max) == ("removed", "0.9", "7.1")
+    dk_b = (
+        (f"{d42} offset=500", "offset"),
+        (f"{d42} offset=450 limit=100", r"offset \+ limit"),
+        (f"{d42} scope=bogus", "scope"),
+        (f"{d42} scope=snapshot", "as_of"),
+        (f"{d42} scope=latest as_of=7.1", "as_of"),
+        (f"{d42} scope=removed refs=excel", "Reference filters"),
+        (f"{d42} scope=all change=added", "changelog"),
+    )
     for s_b, pat in (*dk_b, ("", "doc_id"), (f"{d42} collection={'c' * 300}", "collection")):
         assert_raises(ValueError, dk, _pm(s_b), has_beta=True, limits=lim, match=pat)
     deep = json.dumps({"op": "and", "clauses": [{"op": "or", "clauses": []}] * 40, "exclude": []})
@@ -518,13 +547,20 @@ def test_page_codecs_text_dialogue_and_excel() -> None:
     b1 = "channel=BETA&speaker=Paimon excel=AvatarExcelConfigData&speaker=Paimon"
     b2 = "speaker=Paimon&role_id=1 chapter=1&activity=2 fs_min=7.2&fs_max=1.0 page=0 limit=999"
     b3 = f"chapter={_I9} activity={_I9} mode=key&key=123&sources=TextMap,Readable page={10**40}"
+    b3b = (
+        "scope=snapshot scope=latest&as_of=7.1 scope=all&as_of=7.1 scope=snapshot&as_of=7.2.50 "
+        "scope=snapshot&as_of=bad scope=latest&ls_min=7.1 scope=snapshot&as_of=7.1&ls_min=0.9 "
+        "scope=removed&ls_min=7.2&ls_max=7.1 scope=snapshot&as_of=7.1&refs=excel "
+        "scope=snapshot&as_of=7.1&speaker=Paimon scope=removed&excel=ItemExcelConfigData "
+        "scope=removed&collection=quest:100"
+    )
     long_ks, x300 = "q speaker role_id collection excel", "x" * 300
     b4 = f"mode=key&key={x300} " + " ".join(f"{k}={x300}" for k in long_ks.split())
     bad_s = '{"kind":"term","text":"   "}'
     bad_ts = [({"mode": "exact", "exact": x}, False) for x in ("not-json", big, deep)]
     bad_ts += [({"mode": "exact", "exact": short, "cs": "1"}, False), ({"mode": "key"}, True)]
     bad_ts += [({"locale": "BOGUS", "mode": "exact", "exact": bad_s}, False)]
-    bad_ts += [(_pm(x.replace("&", " ")), False) for x in f"{b1} {b2} {b3} {b4}".split()]
+    bad_ts += [(_pm(x.replace("&", " ")), False) for x in f"{b1} {b2} {b3} {b3b} {b4}".split()]
     for bp, cl_m in bad_ts:
         r = dt(bp, has_beta=True, limits=lim, changelog_mode=cl_m)
         assert r.error is not None and r.search_request is None and r.key_lookup is None
@@ -532,12 +568,17 @@ def test_page_codecs_text_dialogue_and_excel() -> None:
         assert "exact" not in bp or bp.get("cs") == "1" or r.state.exact is None
     fb = dt({"channel": "BETA"}, has_beta=False, limits=lim)
     assert fb.error is None and fb.state.channel == "REL" and fb.search_request is not None
-    df1 = "locale=JP secondary=CHS mode=bogus op=xor cs=maybe history=maybe"
+    df1 = "locale=JP secondary=CHS mode=bogus op=xor cs=maybe history=maybe scope=bogus"
     df_p = _pm(f"{df1} fs_kind=bogus sort=bogus sources=bogus refs=bogus")
     df = dt(df_p, has_beta=True, limits=lim)
     ds = df.state
     assert df.error is None and (ds.locale, ds.secondary_locale, ds.mode) == ("CHS", None, "fuzzy")
-    assert (ds.operator, ds.case_sensitive, ds.include_history) == ("and", False, False)
+    assert (ds.operator, ds.case_sensitive, ds.scope, ds.as_of_version) == (
+        "and",
+        False,
+        "latest",
+        None,
+    )
     assert (ds.first_seen_kind, ds.sort, ds.text_sources, ds.ref_kinds) == ("value", None, [], [])
     cld = dt({"change": "bogus"}, has_beta=True, limits=lim, changelog_mode=True)
     assert cld.error is None and cld.state.changelog == "all"
@@ -658,6 +699,14 @@ async def test_text_dialogue_changelog_internal_once_props_and_robots(
         assert er["response"]["total"] >= 1 and kr["response"]["total"] >= 1
         iv = (await _GI(c, "/text?channel=BETA&speaker=Paimon")).json()["props"]
         assert iv["error"] is not None and iv["response"] is None
+        sn_p = (await _GI(c, "/text?scope=snapshot&as_of=0.9&secondary=1")).json()["props"]
+        assert sn_p["error"] is None and sn_p["response"]["scope"] == "snapshot"
+        assert sn_p["response"]["as_of_version"] == "0.9" and sn_p["response"]["total"] >= 1
+        rm_p = (await _GI(c, "/text?scope=removed&secondary=1")).json()["props"]
+        assert rm_p["error"] is None and rm_p["response"]["scope"] == "removed"
+        assert rm_p["response"]["total"] >= 1
+        bad_sn = (await _GI(c, "/text?scope=snapshot&as_of=7.1&refs=excel")).json()["props"]
+        assert bad_sn["error"] is not None and bad_sn["response"] is None
         if s_chap is not None:
             cp = (await _GI(c, f"/text?chapter={s_chap}")).json()["props"]
             assert cp["active_container_label"] is not None
@@ -850,6 +899,8 @@ async def test_excel_pages_internal_changelog_and_compression(
         files = ip["data"]["files"]
         sf, f0 = files[0]["filename"], files[0]
         assert "patch_summary" not in ip and f0["record_count"] >= 0 and f0["byte_size"] > 0
+        assert isinstance(f0["first_seen_seq"], int) and isinstance(f0["span_ranges"], list)
+        assert f0["span_ranges"] and isinstance(f0["version_spans"], str)
         bi = (await _GI(c, "/excel?channel=BETA&locale=EN")).json()["props"]["state"]
         assert (bi["channel"], bi["locale"]) == ("BETA", "EN")
         rr = await _GI(c, f"/excel/{sf}?secondary=1", component="ExcelFile")
@@ -867,6 +918,7 @@ async def test_excel_pages_internal_changelog_and_compression(
         fm, js = jp["file_meta"], jp["state"]
         assert "patch_summary" not in jp and jp["records_data"] is None
         assert fm["filename"] == sf and fm["total_lines"] > 0
+        assert isinstance(fm["first_seen_seq"], int) and fm["span_ranges"]
         assert "content" not in fm and "annotations" not in fm
         assert (js["line"], js["q"], js["cs"], js["regex"]) == (2, "id", True, True)
         c_bef = (await g("/health")).json()["cache_size"]
@@ -882,6 +934,8 @@ async def test_excel_pages_internal_changelog_and_compression(
         assert "immutable" in ar.headers[_CC]
         assert (ab["filename"], ab["channel"], ab["locale"]) == (sf, "REL", "CHS")
         assert len(ab["lines"]) == len(ab["keys"]) and isinstance(ab["texts"], dict)
+        assert isinstance(ab["value_first_seen_seqs"], dict)
+        assert set(ab["value_first_seen_seqs"]) == set(ab["texts"])
         au = await g(f"{ea_u}?file={sf}&locale=EN")
         assert (au.status_code, *_h(au, _CC)) == (200, "no-store") and au.json()["locale"] == "EN"
         assert (await g("/health")).json()["cache_size"] == c_bef
@@ -942,6 +996,7 @@ async def test_excel_pages_internal_changelog_and_compression(
     ljson = f"[\n{rows_j}\n]".encode()
     llines, lkeys = list(range(2, 162, 2)), [str(100_000 + i) for i in range(80)]
     ltexts = {k: f"Localized text entry {k} with enough bytes to compress" for k in lkeys}
+    lfs_seqs = {k: i % 3 for i, k in enumerate(lkeys)}
     sn = "SyntheticLargeConfigData"
     async with AsyncTestClient(app=c_app) as cc:
         for fp, raw in (("/favicon.ico", lico), ("/static/favicon.png", lpng)):
@@ -950,7 +1005,7 @@ async def test_excel_pages_internal_changelog_and_compression(
         ex_s, ms = c_app.state.web_runtime.searcher.excel, monkeypatch.setattr
         ac_l = [f"LongTableNameForCompressionTest{i:03d}ExcelConfigData" for i in range(40)]
         ms(ex_s, "get_raw_content", lambda *_, **__: (sn, ljson))
-        ms(ex_s, "get_file_annotations", lambda *_, **__: (sn, llines, lkeys, ltexts))
+        ms(ex_s, "get_file_annotations", lambda *_, **__: (sn, llines, lkeys, ltexts, lfs_seqs))
         ms(ex_s, "autocomplete_files", lambda *_, **__: ac_l)
         cg = await cc.get(f"{ec_u}?file={sn}&v={sha8}", headers={_AE: "gzip, br"})
         cp = await cc.get(f"{ec_u}?file={sn}&v={sha8}", headers={_AE: "identity"})
@@ -959,9 +1014,15 @@ async def test_excel_pages_internal_changelog_and_compression(
         assert (cg.status_code, *_h(cg, _CE, "vary", _CT)) == (200, "gzip", _AE, pt)
         assert (cp.status_code, *_h(cp, _CE, "vary")) == (200, None, _AE)
         assert cg.content == ljson and cp.content == ljson
-        assert (ag.status_code, *_h(ag, _CE, _CT, "vary")) == (200, "gzip", "application/json", _AE)
+        assert (ag.status_code, *_h(ag, _CE, _CT, "vary")) == (
+            200,
+            "gzip",
+            "application/json",
+            _AE,
+        )
         assert (ac.status_code, *_h(ac, _CE, "vary")) == (200, "gzip", _AE)
-        assert ag.json()["texts"] == ltexts and len(ac.json()["items"]) == 40
+        assert ag.json()["texts"] == ltexts and ag.json()["value_first_seen_seqs"] == lfs_seqs
+        assert len(ac.json()["items"]) == 40
 
 
 @pytest.mark.anyio

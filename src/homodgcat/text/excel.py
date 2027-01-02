@@ -247,18 +247,20 @@ class ExcelSnapshotFileData(msgspec.Struct, frozen=True, kw_only=True):
     raw_byte_size: int = 0
 
 
-def collect_excel_first_seen_codes(snapshots: Sequence[tuple[int, FileReader]]) -> dict[str, int]:
+def collect_excel_version_masks(snapshots: Sequence[tuple[int, FileReader]]) -> dict[str, int]:
     if len(snapshots) > 1 and any(isinstance(r, GitSnapshotReader) for _, r in snapshots):
         with ThreadPoolExecutor(max_workers=min(8, len(snapshots))) as tpool:
             all_paths = list(tpool.map(lambda p: p[1].list_files("ExcelBinOutput"), snapshots))
     else:
         all_paths = [r.list_files("ExcelBinOutput") for _, r in snapshots]
-    first_seen: dict[str, int] = {}
-    for (code, _), paths in zip(snapshots, all_paths, strict=True):
+    masks: dict[str, int] = {}
+    m_get = masks.get
+    for (seq_idx, _), paths in zip(snapshots, all_paths, strict=True):
+        bit = 1 << seq_idx
         for path in paths:
             if (name := eligible_excel_name(path)) is not None:
-                first_seen.setdefault(name, code)
-    return first_seen
+                masks[name] = m_get(name, 0) | bit
+    return masks
 
 
 def _read_excel_batch(
@@ -380,17 +382,20 @@ def merge_excel_snapshot_data(
     rel_data: Mapping[str, ExcelSnapshotFileData],
     beta_data: Mapping[str, ExcelSnapshotFileData] | None,
     *,
-    first_seen_codes: Mapping[str, int] | None = None,
-    default_rel_code: int = 0,
-    default_beta_code: int = 0,
+    version_masks: Mapping[str, int] | None = None,
+    default_rel_seq: int | None = None,
+    default_beta_seq: int | None = None,
 ) -> tuple[list[bm.ExcelFileRow], list[bm.ExcelRefRow], list[bm.ExcelFileContentRow]]:
-    bmap, fs_map = beta_data or {}, first_seen_codes or {}
+    bmap, vm_map = beta_data or {}, version_masks or {}
     files: list[bm.ExcelFileRow] = []
     refs: list[bm.ExcelRefRow] = []
     contents: list[bm.ExcelFileContentRow] = []
     for fid, fn in enumerate(sorted(rel_data.keys() | bmap.keys()), start=1):
         re_, be_ = rel_data.get(fn), bmap.get(fn)
         rp_map, bp_map = re_.ref_positions if re_ else {}, be_.ref_positions if be_ else {}
+        def_mask = (
+            (1 << default_rel_seq) if re_ is not None and default_rel_seq is not None else 0
+        ) | ((1 << default_beta_seq) if be_ is not None and default_beta_seq is not None else 0)
         files.append(
             bm.ExcelFileRow(
                 file_id=fid,
@@ -401,7 +406,7 @@ def merge_excel_snapshot_data(
                 line_count_beta=be_.line_count if be_ else 0,
                 hash_count_rel=len(rp_map),
                 hash_count_beta=len(bp_map),
-                first_seen_code=fs_map.get(fn, default_rel_code if re_ else default_beta_code),
+                version_mask=vm_map.get(fn) or def_mask,
                 record_count_rel=re_.record_count if re_ else 0,
                 record_count_beta=be_.record_count if be_ else 0,
                 byte_size_rel=re_.byte_size if re_ else 0,

@@ -46,6 +46,10 @@
     readonly disabled?: boolean;
     readonly lang?: string;
   }
+  export interface SelectOptionGroup {
+    readonly label: string;
+    readonly options: readonly SelectOption[];
+  }
   export interface FilterPillOption<T extends string | number | null = string | null> {
     readonly value: T;
     readonly label: string;
@@ -99,6 +103,7 @@
     value: string;
     onchange: (value: string) => void;
     options?: readonly SelectOption[];
+    groups?: readonly SelectOptionGroup[];
     ariaLabel?: string;
     id?: string;
     name?: string;
@@ -495,8 +500,9 @@
 {/snippet}
 
 {#snippet selectField(o: SelectOpts)}
-  {const sel = $derived(o.options?.find((opt) => opt.value === o.value) ?? o.options?.[0])}
-  {const hasVisual = $derived(o.options !== undefined)}
+  {const allOpts = $derived([...(o.options ?? []), ...(o.groups?.flatMap((g) => g.options) ?? [])])}
+  {const sel = $derived(allOpts.find((opt) => opt.value === o.value) ?? allOpts[0])}
+  {const hasVisual = $derived(o.options !== undefined || o.groups !== undefined)}
   <div
     class={cn(
       "relative inline-flex max-w-full min-w-0 items-center",
@@ -536,9 +542,16 @@
         o.selectClass,
       )}
     >
-      {#if o.options !== undefined}
-        {#each o.options as opt (opt.value)}
+      {#if hasVisual}
+        {#each o.options ?? [] as opt (opt.value)}
           <option value={opt.value} disabled={opt.disabled} lang={opt.lang}>{opt.label}</option>
+        {/each}
+        {#each o.groups ?? [] as group (group.label)}
+          <optgroup label={group.label}>
+            {#each group.options as opt (opt.value)}
+              <option value={opt.value} disabled={opt.disabled} lang={opt.lang}>{opt.label}</option>
+            {/each}
+          </optgroup>
         {/each}
       {:else}{@render o.children?.()}{/if}
     </select>

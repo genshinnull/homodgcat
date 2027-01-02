@@ -61,8 +61,8 @@
     size: numCmp((f) => f.byte_size ?? 0),
     hashes: numCmp((f) => f.hash_count),
     debut: (a, b, d) => {
-      const [va, vb] = [ef.versionSortKey(a.first_seen), ef.versionSortKey(b.first_seen)];
-      return va === vb ? tie(a, b) : va < 0 ? 1 : vb < 0 ? -1 : (va - vb) * d;
+      const [va, vb] = [a.first_seen_seq ?? null, b.first_seen_seq ?? null];
+      return va === vb ? tie(a, b) : va === null ? 1 : vb === null ? -1 : (va - vb) * d;
     },
     diff: (a, b, d) =>
       (a.diff && b.diff ? (diffTot(a) - diffTot(b)) * d : +!!b.diff - +!!a.diff) || tie(a, b),
@@ -250,6 +250,14 @@
   {const fh = $derived(exUrl.buildExcelFileUrl(file.filename, navOpts))}
   {const dh = $derived(exUrl.buildExcelDiffUrl(file.filename, navOpts))}
   {const fresh = $derived(isNew(file))}
+  {const complexSpans = $derived(
+    ef.hasNonTrivialVersionSpans(file.first_seen, file.version_spans, file.span_ranges, toVer),
+  )}
+  {const debutTitle = $derived(
+    complexSpans && file.version_spans
+      ? fmt(dt.spansTooltip, { spans: file.version_spans })
+      : undefined,
+  )}
   <li class={cn(ROW_C, idx >= 16 && "deferred-excel-row")}>
     <div class="min-w-0 md:px-4 md:py-2.5">
       <div class="ui-row-sm min-w-0">
@@ -261,13 +269,20 @@
     </div>
     <div class="ui-meta flex flex-wrap items-center gap-x-3 gap-y-1 md:contents">
       <div
+        title={debutTitle}
         class={cn(
           MET_LG,
           sortCol === "debut" ? "font-medium text-foreground" : "text-muted-foreground",
         )}
       >
         <span class="font-sans text-muted-foreground/80 md:hidden">{dt.columns.debut}</span>
-        <span>{file.first_seen ?? "—"}</span>
+        <span
+          class={cn(
+            complexSpans && "cursor-help border-b border-dotted border-muted-foreground/60",
+          )}
+        >
+          {file.first_seen ?? "—"}
+        </span>
       </div>
       <div
         class={cn(

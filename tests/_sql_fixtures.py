@@ -143,6 +143,9 @@ class SqliteBundleBuilder:
         self.bundle_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = bundle_dir / bm.SQLITE_FILENAME
         self.conn = open_sqlite_db(self.db_path, init_schema=init_schema)
+        self._ver_rows: list[tuple[int, int, str, Ch, int, int, int]] = []
+        self._code_to_seq: dict[int, int] = {}
+        self._label_to_seq: dict[str, int] = {}
 
     def ins(self, tbl: str, vals: Sequence[object]) -> Self:
         self.conn.execute(f"INSERT INTO {tbl} VALUES ({','.join('?' * len(vals))})", vals)
@@ -165,19 +168,84 @@ class SqliteBundleBuilder:
     def versions(self, *specs: SqlVersionSpec) -> Self:
         for i, s in enumerate(specs):
             lbl, ch, tm, rd, sub = (s[0], s[1], 1, 1, 1) if len(s) == 2 else s
-            self.ins("versions", (encode_version(lbl), lbl, ch, i, tm, rd, sub))
+            code = encode_version(lbl)
+            self._ver_rows.append((i, code, lbl, ch, tm, rd, sub))
+            self._code_to_seq[code] = i
+            self._label_to_seq[lbl] = i
+            self.ins("versions", (i, code, lbl, ch, tm, rd, sub))
         return self
 
-    def spans(self, *rows: tuple[int, str, str]) -> Self:
-        return self._many("version_spans", "?,?,?", rows)
+    def _mask_from_expr(self, expr: str) -> int:
+        mask = 0
+        all_seqs = [r[0] for r in self._ver_rows]
+        for part in expr.split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if "-" in tok:
+                a, _, b = tok.partition("-")
+                sa, sb = self._label_to_seq.get(a.strip()), self._label_to_seq.get(b.strip())
+                if sa is not None and sb is not None:
+                    for si in all_seqs:
+                        if sa <= si <= sb:
+                            mask |= 1 << si
+            elif (si := self._label_to_seq.get(tok)) is not None:
+                mask |= 1 << si
+        return mask
+
+    def _span_row(self, span_id: int, mask: int) -> tuple[object, ...]:
+        vs = self._ver_rows
+        n_vers = len(vs)
+        rel_mask = sum(1 << r[0] for r in vs if r[3] == "REL")
+        has_beta = any(r[3] == "BETA" for r in vs)
+        irm = ibm = 0
+        for sc, col in ((0, 4), (1, 5), (2, 6)):
+            r_seq = next((r[0] for r in reversed(vs) if r[3] == "REL" and r[col]), None)
+            b_seq = (
+                next((r[0] for r in reversed(vs) if r[3] == "BETA" and r[col]), r_seq)
+                if has_beta
+                else None
+            )
+            if r_seq is not None and ((mask >> r_seq) & 1):
+                irm |= 1 << sc
+            if b_seq is not None and ((mask >> b_seq) & 1):
+                ibm |= 1 << sc
+        fs = bm.mask_first_seen_seq(mask)
+        ls = bm.mask_last_seen_seq(mask)
+        rm = mask & rel_mask
+        hr = 1 if rm else 0
+        lsr = bm.mask_last_seen_seq(rm) if rm else -1
+        blob = bm.encode_version_mask(mask, n_vers)
+        return (span_id, fs, ls, lsr, hr, irm, ibm, blob)
+
+    def spans(self, *rows: tuple[int, str, str] | tuple[int, int]) -> Self:
+        built: list[tuple[object, ...]] = []
+        for item in rows:
+            if len(item) == 2:
+                sid, mask = item
+            else:
+                sid, sr, sa = item
+                mask = self._mask_from_expr(sa or sr)
+            built.append(self._span_row(sid, mask))
+        return self._many("version_spans", "?,?,?,?,?,?,?,?", built)
 
     def text_one(self, did: int, loc: int, txt: str, ver: int, **kw: object) -> Self:
         g, key = kw.get, kw.get("key")
         src, ir, ib, hr = g("src", 0), g("in_rel", 1), g("in_beta", 1), g("has_rel", 1)
-        self.ins("distinct_texts", (did, loc, src, txt, g("ruby_json", ""), ver, ir, ib, hr))
+        sp = int(cast("int", g("span_id", 1)))
+        self.ins("distinct_texts", (did, loc, src, txt, g("ruby_json", ""), sp))
         if key is not None:
-            sp, rr, br = g("span_id", 1), g("rel_ref", 1), g("beta_ref", 1)
-            self.ins("text_records", (did, loc, src, key, ver, sp, ir, ib, hr, rr, br))
+            rr, br = int(cast("int", g("rel_ref", 1))), int(cast("int", g("beta_ref", 1)))
+            vseq = self._code_to_seq.get(ver, ver if 0 <= ver < len(self._ver_rows) else 0)
+            meta = bm.pack_record_meta(
+                pair_first_seen_seq=vseq,
+                in_latest_rel=bool(ir),
+                in_latest_beta=bool(ib),
+                has_rel=bool(hr),
+                ref_kind_rel=rr,
+                ref_kind_beta=br,
+            )
+            self.ins("text_records", (did, loc, src, key, sp, meta))
         return self
 
     def text_pair(self, c: int, e: int, ct: str, et: str, ver: int, **kw: object) -> Self:
@@ -316,12 +384,23 @@ def build_beta_dialogue_bundle(
     vs: list[SqlVersionSpec] = [("7.2", "REL"), ("7.3", "REL")]
     if has_beta:
         vs.append(("7.3.50", "BETA"))
-    b.versions(*vs).spans((1, "7.2-7.3", "7.2-7.3.50"), (2, "7.3", "7.3-7.3.50"), (3, "", "7.3.50"))
+    b.versions(*vs)
+    if has_beta:
+        b.spans(
+            (1, "7.2-7.3", "7.2-7.3.50"),
+            (2, "7.3", "7.3-7.3.50"),
+            (3, "", "7.3.50"),
+            (4, "7.3", "7.3"),
+        )
+        old_sp = 4
+    else:
+        b.spans((1, "7.2-7.3", "7.2-7.3"), (2, "7.3", "7.3"), (3, "", ""))
+        old_sp = 2
     rr, br = 3 if rel_dialogue else 1, 3 if beta_dialogue else 1
     ib, web = int(has_beta), variant == "web"
     t_rows = (
         (1, 2, "共享星光台词", "Shared starlight line", vr, "k_shared", 0, 2, 1, ib, 1, rr, br),
-        (3, 4, "旧版测试服台词", "Old beta line", vr, "k_beta_mod", 0, 2, 1, 0, 1, 1, 1),
+        (3, 4, "旧版测试服台词", "Old beta line", vr, "k_beta_mod", 0, old_sp, 1, 0, 1, 1, 1),
         (5, 6, "新版测试服台词", "New beta line", vb, "k_beta_mod", 0, 3, 0, ib, 0, 1, br),
         (7, 8, "测试服新增池台词", "Beta pool line", vb, "k_beta_pool", 0, 3, 0, ib, 0, 1, br),
         (9, 10, "共享过场字幕", "Shared cutscene subtitle", vr, "sub_shared", 2, 2, 1, ib, 1, 1, 1),

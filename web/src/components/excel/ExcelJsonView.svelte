@@ -13,6 +13,7 @@
   import * as Ic from "@/components/shared/icons.ts";
   import type * as T from "@/generated/types";
   import * as cache from "@/lib/excel-client-cache.ts";
+  import * as era from "@/lib/excel-era.ts";
   import { valueColorClass } from "@/lib/excel-format.ts";
   import * as idx from "@/lib/excel-json-index.ts";
   import * as ej from "@/lib/excel-json.ts";
@@ -95,9 +96,9 @@
   } as const;
   const JUMP_B = "ui-badge border-primary/35 bg-accent font-mono text-accent-foreground";
   const REC_LNK = "ui-link inline-flex items-center gap-1 font-medium text-primary";
-  const CARD_E = "flex h-full w-full flex-col overflow-hidden bg-card";
+  const CARD_E = "debut-scope flex h-full w-full flex-col overflow-hidden bg-card";
   const CARD_I =
-    "flex h-[clamp(26rem,calc(100dvh-15rem),54rem)] flex-col overflow-hidden rounded-xl border border-border bg-card";
+    "debut-scope flex h-[clamp(26rem,calc(100dvh-15rem),54rem)] flex-col overflow-hidden rounded-xl border border-border bg-card";
   const VP_C = "relative min-h-0 flex-1 overflow-auto overscroll-contain py-1";
   const SPACER_C = "relative h-[var(--spacer-h)] min-w-full overflow-y-clip";
   const LIST_C = "absolute top-0 left-0 w-max min-w-full translate-y-[var(--list-y)]";
@@ -127,6 +128,7 @@
     shortSha: string;
     state: T.ExcelFileQueryState;
     meta: T.ExcelFileMeta;
+    versions: readonly T.VersionOption[];
     error: string | null;
     historyOpen?: boolean;
     onOpenHistory: (textKey: string) => void;
@@ -136,6 +138,7 @@
   } = $props();
   const { fmt, num, count } = i18n;
   const [cm, f, ctrl] = $derived([i18n.t.common, i18n.t.excel.file, i18n.t.controls]);
+  const eraT = $derived(f.era);
   const { filename, shortSha, meta, state: qs } = $derived(p);
   const { channel, locale, secondary_locale: secondaryLocale } = $derived(qs);
   const reqBase = $derived({ shortSha, channel, filename });
@@ -169,6 +172,9 @@
       jump,
       err,
       mobPanel,
+      eraMode: false,
+      eraFilter: null as era.EraFilter | null,
+      eraAnchor: null as number | null,
     });
     return s;
   });
@@ -207,7 +213,18 @@
   const priAnnErr = $derived(hasHashes && pRes.isError(pKey));
   const secAnnErr = $derived(hasHashes && secLocale !== null && sRes.isError(sKey));
   const isSecAnnLoading = $derived(showAnn && hasHashes && !!secLocale && !secAnn && !secAnnErr);
-  const isAnnLoading = $derived((showAnn && hasHashes && !priAnn && !priAnnErr) || isSecAnnLoading);
+  const isAnnLoading = $derived(
+    ((showAnn || st.eraMode) && hasHashes && !priAnn && !priAnnErr) || isSecAnnLoading,
+  );
+  const hasEraData = $derived(
+    hasHashes && priAnn !== null && Object.keys(priAnn.valueFirstSeenSeqs).length > 0,
+  );
+  const eraIndex = $derived.by(() =>
+    st.eraMode && hasEraData && activeContent && priAnn
+      ? era.computeExcelEraIndex(activeContent.index, priAnn, p.versions, channel)
+      : null,
+  );
+  const activeEraFilter = $derived(eraIndex ? st.eraFilter : null);
   const searchRes = $derived(
     activeContent && st.q
       ? idx.searchExcelJson(activeContent.index, st.q, { caseSensitive: st.cs, regex: st.regex })
@@ -219,13 +236,21 @@
   const effMode = $derived<idx.ExcelJsonFilterMode>(queryActive ? st.mode : "all");
   const proj = $derived(
     activeContent
-      ? idx.buildDisplayProjection(activeContent.index, searchRes, effMode)
+      ? era.buildEraDisplayProjection(
+          activeContent.index,
+          searchRes,
+          effMode,
+          eraIndex,
+          activeEraFilter,
+        )
       : EMPTY_PROJ,
   );
   const narrowVp = $derived(vp.w < 640);
   const lnDigits = $derived(
     Math.max(2, String(activeContent?.index.lineCount ?? meta.total_lines ?? 1).length),
   );
+  const gutterCols = $derived(lnDigits + (eraIndex ? 7 : 0));
+  const versionLabels = $derived(new Map(p.versions.map((v) => [v.seq_idx, v.label])));
   const annAt = (ln: number): ResolvedAnn | null => {
     const pri = hasHashes && priAnn ? cache.lookupAnnotationAtLine(priAnn, ln) : null;
     if (!pri) return null;
@@ -242,7 +267,14 @@
       if (!ann) return;
       const lineChars = activeContent ? idx.getExcelLine(activeContent.index, ln - 1).length : 24;
       if (
-        ej.shouldInlineAnnotation(ann.text, ann.secondaryText, hasSec, estVpW, lineChars, lnDigits)
+        ej.shouldInlineAnnotation(
+          ann.text,
+          ann.secondaryText,
+          hasSec,
+          estVpW,
+          lineChars,
+          gutterCols,
+        )
       )
         return model.setEstimatedHeight(r, 24);
       const ls = Math.max(
@@ -333,8 +365,10 @@
         applyScroll(rt.vpEl, heightModel, rowIdx, "center");
         rt.pending = null;
       } else queueScroll(rowIdx);
-    } else if (st.mode !== "all") {
+    } else if (st.mode !== "all" || st.eraFilter !== null) {
       st.mode = "all";
+      st.eraFilter = null;
+      st.eraAnchor = null;
       queueScroll(line0);
     }
     if (o.url) syncUrlNow();
@@ -477,14 +511,25 @@
   const attC = cRes.attach(() =>
     cachedC() ? null : { key: cKey, fetch: (sig) => cache.fetchExcelContent(reqBase, sig) },
   );
-  const annAtt = (r: AnnRes, getLoc: () => Locale | null) =>
+  const annAtt = (r: AnnRes, getLoc: () => Locale | null, need: () => boolean) =>
     r.attach(() => {
-      const l = hasHashes && showAnn ? getLoc() : null;
+      const l = hasHashes && need() ? getLoc() : null;
       if (!l || cachedAnn(l)) return null;
       const fetch = (s: AbortSignal) => cache.fetchExcelAnnotations({ ...reqBase, locale: l }, s);
       return { key: `${cKey}:${l}`, fetch };
     });
-  const [attP, attS] = [annAtt(pRes, () => locale), annAtt(sRes, () => secLocale)];
+  const [attP, attS] = [
+    annAtt(
+      pRes,
+      () => locale,
+      () => showAnn || st.eraMode,
+    ),
+    annAtt(
+      sRes,
+      () => secLocale,
+      () => showAnn,
+    ),
+  ];
   const syncInit: Attachment<HTMLElement> = () => {
     const [content, ann, failed] = [activeContent, priAnn, priAnnErr];
     if (!content) return;
@@ -579,7 +624,11 @@
     fmt(l ? f.jsonLoadingLocale : f.unresolvedHash, { locale: loc });
   const hashBtnA = (a: ResolvedAnn) => {
     const onclick = () => p.onOpenHistory(a.key);
-    return { ...HASH_B, onclick, title: fmt(f.jsonOpenHashHistory, { hash: a.key }) };
+    const debutVer = era.lookupHashDebutLabel(priAnn, versionLabels, a.key);
+    const title = debutVer
+      ? fmt(f.jsonOpenHashHistoryWithDebut, { hash: a.key, version: debutVer })
+      : fmt(f.jsonOpenHashHistory, { hash: a.key });
+    return { ...HASH_B, onclick, title };
   };
   const rowInfo = (rawEntry: number) => {
     const [lineNo, rawLine] = [rawEntry + 1, idx.getExcelLine(activeContent!.index, rawEntry)];
@@ -597,12 +646,15 @@
         hasSec,
         vp.w,
         rawLine.length,
-        lnDigits,
+        gutterCols,
       );
+    const recDebut = eraIndex
+      ? era.resolveRecordLineDebut(activeContent!.index, eraIndex, rawEntry)
+      : null;
     const onclick = () => land(lineNo, { rec: null, exit: isLines, url: true });
     const [title, cls] = [isLines ? f.jsonRevealInContext : undefined, isLines ? RN_ACT : RN_DEF];
     const lnBtn = { ...BTN, onclick, title, class: cls };
-    return { lineNo, pr, spans, ann, inlineAnn, lnBtn };
+    return { lineNo, pr, spans, ann, inlineAnn, recDebut, lnBtn };
   };
   const [oninput, onkeydown] = [onFindInput, onFindKeydown];
   const oncompositionend = (ev: CompositionEvent) => (rt.compEnd = ev.timeStamp);
@@ -616,6 +668,57 @@
   };
   const togAnn = () => (showAnn = !showAnn);
   const annBtnA = $derived(togBtn(showAnn ? ANN_ON : ANN_OFF, showAnn, "subtle", togAnn));
+  const togEra = () => {
+    st.eraMode = !st.eraMode;
+    if (!st.eraMode) {
+      st.eraFilter = null;
+      st.eraAnchor = null;
+    }
+  };
+  const eraBtnA = $derived(togBtn(st.eraMode ? ANN_ON : ANN_OFF, st.eraMode, "subtle", togEra));
+  const clearEraFilter = () => {
+    st.eraFilter = null;
+    st.eraAnchor = null;
+    vp.top = 0;
+    if (rt.vpEl) rt.vpEl.scrollTop = 0;
+  };
+  const applyEraFilter = (next: {
+    readonly filter: era.EraFilter | null;
+    readonly anchorSeq: number | null;
+  }) => {
+    st.eraFilter = next.filter;
+    st.eraAnchor = next.anchorSeq;
+    vp.top = 0;
+    if (rt.vpEl) rt.vpEl.scrollTop = 0;
+  };
+  const onBarClick = (seqIdx: number, e: MouseEvent) =>
+    applyEraFilter(era.selectPatchBar(st.eraFilter, st.eraAnchor, seqIdx, e.shiftKey));
+  const onMajorClick = (g: era.MajorEraGroup) =>
+    applyEraFilter(era.toggleMajorEraFilter(st.eraFilter, g));
+  const onUnlocClick = () => applyEraFilter(era.toggleUnlocalizedEraFilter(st.eraFilter));
+  const isBarSel = (seqIdx: number, flt: era.EraFilter | null) =>
+    flt !== null && flt.kind === "range" && seqIdx >= flt.minSeq && seqIdx <= flt.maxSeq;
+  const isMajorSel = (g: era.MajorEraGroup, flt: era.EraFilter | null) =>
+    flt !== null &&
+    flt.kind === "range" &&
+    flt.major === g.major &&
+    flt.minSeq === g.minSeq &&
+    flt.maxSeq === g.maxSeq;
+  const eraFilterCount = $derived(
+    eraIndex && activeEraFilter ? era.countEraFilterMatches(eraIndex, activeEraFilter) : 0,
+  );
+  const eraFilterLabel = $derived.by(() => {
+    if (!eraIndex || !activeEraFilter) return "";
+    const c = num(eraFilterCount);
+    if (activeEraFilter.kind === "unlocalized") return fmt(eraT.filterUnlocalized, { count: c });
+    if (activeEraFilter.major !== undefined)
+      return fmt(eraT.filterMajor, { major: `${activeEraFilter.major}.x`, count: c });
+    const from = eraIndex.seqToVersion.get(activeEraFilter.minSeq)?.label ?? "";
+    const to = eraIndex.seqToVersion.get(activeEraFilter.maxSeq)?.label ?? "";
+    if (activeEraFilter.minSeq === activeEraFilter.maxSeq || !to || from === to)
+      return fmt(eraT.filterSingle, { version: from || to, count: c });
+    return fmt(eraT.filterRange, { from, to, count: c });
+  });
   const expBtnA = (exp: boolean, title: string) => ({
     ...EXP_B,
     "aria-label": title,
@@ -691,14 +794,41 @@
     </div>
   {:else if activeContent}
     {const r = $derived(rowInfo(rawEntry))}
-    <div data-row-index={rowIdx} {@attach observeRow} class={st.hl === r.lineNo ? ROW_HL : ROW_DEF}>
+    {const showRowBorder = $derived(r.recDebut !== null && st.hl !== r.lineNo)}
+    {const locDebut = $derived(r.recDebut?.kind === "localized" ? r.recDebut : null)}
+    <div
+      data-row-index={rowIdx}
+      data-debut-seg={showRowBorder && locDebut ? String(locDebut.colorSeg) : undefined}
+      data-debut-unloc={showRowBorder && r.recDebut?.kind === "unlocalized" ? "true" : undefined}
+      style:--debut-mix={showRowBorder && locDebut ? `${locDebut.colorMixPct}%` : undefined}
+      {@attach observeRow}
+      class={cn(st.hl === r.lineNo ? ROW_HL : ROW_DEF, showRowBorder && "debut-row")}
+    >
       <div class={cn(ROW_LN, r.inlineAnn ? "py-0.5" : "py-px")}>
+        {#if eraIndex !== null}
+          <span class="debut-gutter">
+            {#if locDebut?.isOpening}
+              <span
+                lang="en"
+                data-debut-seg={String(locDebut.colorSeg)}
+                style:--debut-mix={`${locDebut.colorMixPct}%`}
+                title={fmt(eraT.recordDebutTooltip, { version: locDebut.label })}
+                class="debut-tag"
+              >
+                {locDebut.label}
+              </span>
+            {:else if r.recDebut?.kind === "unlocalized" && r.recDebut.isOpening}
+              <span title={eraT.unlocalizedRecordTooltip} class="debut-tag debut-tag-unloc">—</span>
+            {/if}
+          </span>
+        {/if}
         <button {...r.lnBtn}>{r.lineNo}</button>
         {@render jsonTokens(r.pr, r.spans, r.ann, r.inlineAnn)}
       </div>
       {#if showAnn && r.ann !== null && !r.inlineAnn}
         <div
           data-expanded={exp ? "true" : undefined}
+          data-debut-gutter={eraIndex !== null ? "true" : undefined}
           style:--ann-indent={Math.min(r.pr.indent.length, 8)}
           class={ANN_BOX}
         >
@@ -748,6 +878,20 @@
         <MessageSquareText class="size-3.5 shrink-0" /><span class="truncate">
           {f.jsonAnnotationsToggle}
         </span>
+      </button>
+    {/if}
+    {#if hasEraData}
+      <button
+        type="button"
+        aria-pressed={st.eraMode}
+        aria-label={eraT.toggle}
+        title={eraT.toggle}
+        data-size="sm"
+        data-variant={st.eraMode ? "primary" : "subtle"}
+        onclick={togEra}
+        class="ui-btn shrink-0 px-2"
+      >
+        <Ic.Clock class="size-3.5 shrink-0" />
       </button>
     {/if}
     <button
@@ -815,6 +959,9 @@
     {#if hasHashes}
       <button {...annBtnA}><MessageSquareText class="size-3.5" />{f.jsonAnnotationsToggle}</button>
     {/if}
+    {#if hasEraData}
+      <button {...eraBtnA}><Ic.Clock class="size-3.5" />{eraT.toggle}</button>
+    {/if}
     <button {...expBtnA(exp, expLbl)}>
       <ExpIcon class="size-3.5" />{expLbl}
     </button>
@@ -864,6 +1011,141 @@
     {/if}
   </div>
 {/snippet}
+{#snippet eraBar(ei: era.ExcelEraIndex)}
+  {const isSingle = $derived(ei.populatedPatchCount <= 1)}
+  {const showChips = $derived(ei.majorGroups.length >= 2 || ei.unlocalizedRecords > 0)}
+  <div class="flex flex-col gap-1.5 border-t border-border-subtle pt-1.5">
+    <div class="flex flex-wrap items-center justify-between gap-1.5 text-xs">
+      <div class="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-muted-foreground">
+        {#if isSingle && ei.singlePatchLabel !== null}
+          <span class="inline-flex items-center gap-1 text-[11px]">
+            <Ic.Clock class="size-3 shrink-0" />
+            <span>
+              {fmt(eraT.singlePatchSummary, {
+                count: num(ei.localizedRecords),
+                version: ei.singlePatchLabel,
+              })}
+            </span>
+          </span>
+        {:else}
+          <span
+            title={eraT.captionTooltip}
+            class="inline-flex cursor-help items-center gap-1 text-[11px]"
+          >
+            <Ic.Clock class="size-3 shrink-0" />
+            <span>{eraT.caption}</span>
+            <Ic.Info class="size-3 shrink-0 text-muted-foreground/70" />
+          </span>
+        {/if}
+        {#if activeEraFilter}
+          <span
+            class="ui-badge border-primary/35 bg-accent font-mono text-accent-foreground"
+            data-size="xs"
+          >
+            <span>{eraFilterLabel}</span>
+            <button
+              type="button"
+              onclick={clearEraFilter}
+              aria-label={eraT.clearFilter}
+              title={eraT.clearFilter}
+              class="ml-0.5 inline-flex items-center hover:text-primary"
+            >
+              <Ic.X class="size-3" />
+            </button>
+          </span>
+        {/if}
+      </div>
+      {#if showChips}
+        <div class="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            aria-pressed={activeEraFilter === null}
+            data-active={activeEraFilter === null ? "accent" : undefined}
+            onclick={clearEraFilter}
+            class="ui-toggle-chip h-5 px-1.5 text-[11px]"
+          >
+            {eraT.allEras}
+          </button>
+          {#if ei.majorGroups.length >= 2}
+            {#each ei.majorGroups as g (g.major)}
+              {const active = $derived(isMajorSel(g, activeEraFilter))}
+              <button
+                type="button"
+                aria-pressed={active}
+                data-active={active ? "accent" : undefined}
+                onclick={() => onMajorClick(g)}
+                class="ui-toggle-chip h-5 gap-1 px-1.5 font-mono text-[11px] tabular-nums"
+              >
+                <span lang="en">{g.label}</span>
+                <span class="text-muted-foreground">{num(g.count)}</span>
+              </button>
+            {/each}
+          {/if}
+          {#if ei.unlocalizedRecords > 0}
+            {const unlocActive = $derived(activeEraFilter?.kind === "unlocalized")}
+            <button
+              type="button"
+              aria-pressed={unlocActive}
+              data-active={unlocActive ? "accent" : undefined}
+              title={fmt(eraT.unlocalizedTooltip, { count: num(ei.unlocalizedRecords) })}
+              onclick={onUnlocClick}
+              class="ui-toggle-chip h-5 gap-1 px-1.5 text-[11px] tabular-nums"
+            >
+              <span>{eraT.unlocalized}</span>
+              <span class="font-mono text-muted-foreground">{num(ei.unlocalizedRecords)}</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+    </div>
+    {#if !isSingle && ei.buckets.length > 0}
+      <div class="rounded-md border border-border-subtle bg-surface-subtle/50 px-1.5 pt-1.5 pb-1">
+        <div role="group" aria-label={eraT.histogramAria} class="debut-hist-bars">
+          {#each ei.buckets as b (b.seqIdx)}
+            {const sel = $derived(isBarSel(b.seqIdx, activeEraFilter))}
+            {const dim = $derived(activeEraFilter !== null && !sel)}
+            {const tip = $derived(fmt(eraT.barTooltip, { version: b.label, count: num(b.count) }))}
+            <button
+              type="button"
+              data-debut-seg={String(b.colorSeg)}
+              style:--debut-mix={`${b.colorMixPct}%`}
+              data-active={sel ? "true" : undefined}
+              data-dimmed={dim ? "true" : undefined}
+              data-zero={b.count === 0 ? "true" : undefined}
+              aria-pressed={sel}
+              aria-label={tip}
+              title={tip}
+              onclick={(e) => onBarClick(b.seqIdx, e)}
+              class="debut-bar"
+            >
+              <span
+                class="debut-bar-fill"
+                style:--bar-h={`${era.computeEraBarHeightPct(b.count, ei.maxBucketCount)}%`}
+              ></span>
+            </button>
+          {/each}
+        </div>
+        {#if ei.axisTicks.length > 0}
+          <div lang="en" class="debut-axis">
+            {#each ei.axisTicks as tickItem (tickItem.index)}
+              <span
+                style:--tick-x={`${tickItem.pct}%`}
+                data-edge={tickItem.index === 0
+                  ? "start"
+                  : tickItem.index === ei.buckets.length - 1
+                    ? "end"
+                    : undefined}
+                class="debut-tick"
+              >
+                {tickItem.label}
+              </span>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
+{/snippet}
 {#snippet viewerCard(exp: boolean)}
   <div class={exp ? CARD_E : CARD_I}>
     <div
@@ -874,6 +1156,7 @@
     >
       {@render toolbar(exp)}
       {@render statusBar(exp)}
+      {#if eraIndex !== null}{@render eraBar(eraIndex)}{/if}
       {#if combinedErr !== null}{@render UI.errorAlert(combinedErr, { compact: true })}{/if}
     </div>
     {#if !activeContent || !proj.rowCount}
@@ -888,10 +1171,19 @@
           <button {...BTN} onclick={retryAll} class="ui-btn">
             <Ic.RotateCw class="size-3.5" />{ctrl.retry}
           </button>
+        {:else if activeEraFilter && !queryActive}
+          <h2 class="text-sm font-semibold text-foreground">{cm.emptyTitle}</h2>
+          <p class="max-w-md text-xs text-muted-foreground">{eraT.emptyFilterBody}</p>
+          <button {...BTN} onclick={clearEraFilter} class="ui-btn">{eraT.clearFilter}</button>
         {:else if queryActive}
           <h2 class="text-sm font-semibold text-foreground">{cm.emptyTitle}</h2>
           <p class="max-w-md text-xs text-muted-foreground">{f.jsonEmptyFilterBody}</p>
-          <button {...BTN} onclick={clearFind} class="ui-btn">{f.filterClear}</button>
+          <div class="flex flex-wrap items-center justify-center gap-2">
+            <button {...BTN} onclick={clearFind} class="ui-btn">{f.filterClear}</button>
+            {#if activeEraFilter}
+              <button {...BTN} onclick={clearEraFilter} class="ui-btn">{eraT.clearFilter}</button>
+            {/if}
+          </div>
         {:else}
           <p class="max-w-md text-xs text-muted-foreground">{f.emptyTableBody}</p>
         {/if}
@@ -929,6 +1221,164 @@
 </div>
 
 <style>
+  .debut-scope {
+    --debut-s0: light-dark(oklch(0.46 0.16 278), oklch(0.73 0.15 278));
+    --debut-s1: light-dark(oklch(0.48 0.16 238), oklch(0.74 0.14 238));
+    --debut-s2: light-dark(oklch(0.47 0.13 172), oklch(0.75 0.13 172));
+    --debut-s3: light-dark(oklch(0.54 0.16 70), oklch(0.79 0.14 78));
+    --debut-s4: light-dark(oklch(0.51 0.19 25), oklch(0.74 0.17 25));
+  }
+  .debut-scope [data-debut-seg="0"] {
+    --debut-color: color-mix(in oklab, var(--debut-s0), var(--debut-s1) var(--debut-mix, 0%));
+  }
+  .debut-scope [data-debut-seg="1"] {
+    --debut-color: color-mix(in oklab, var(--debut-s1), var(--debut-s2) var(--debut-mix, 0%));
+  }
+  .debut-scope [data-debut-seg="2"] {
+    --debut-color: color-mix(in oklab, var(--debut-s2), var(--debut-s3) var(--debut-mix, 0%));
+  }
+  .debut-scope [data-debut-seg="3"] {
+    --debut-color: color-mix(in oklab, var(--debut-s3), var(--debut-s4) var(--debut-mix, 0%));
+  }
+  .debut-row {
+    border-left-color: color-mix(in oklab, var(--debut-color) 75%, transparent);
+  }
+  .debut-row[data-debut-unloc="true"] {
+    border-left-color: color-mix(in oklab, var(--border) 75%, transparent);
+  }
+  .debut-gutter {
+    display: inline-flex;
+    align-items: baseline;
+    justify-content: flex-end;
+    min-width: 2.75rem;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .debut-tag {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 0.25rem;
+    border: 1px solid color-mix(in oklab, var(--debut-color) 32%, transparent);
+    background-color: color-mix(in oklab, var(--debut-color) 14%, transparent);
+    padding: 0 0.3125rem;
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    font-weight: 500;
+    line-height: 1.35;
+    font-variant-numeric: tabular-nums;
+    color: var(--debut-color);
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .debut-tag-unloc {
+    border-color: transparent;
+    background-color: transparent;
+    color: var(--muted-foreground);
+    opacity: 0.55;
+  }
+  .debut-hist-bars {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 2.25rem;
+    width: 100%;
+    overflow-x: auto;
+  }
+  .debut-bar {
+    display: flex;
+    flex: 1 1 0%;
+    min-width: 5px;
+    height: 100%;
+    align-items: flex-end;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    border-radius: 2px;
+    transition: background-color 120ms ease;
+    &:hover {
+      background-color: color-mix(in oklab, var(--debut-color) 16%, transparent);
+    }
+    &:focus-visible {
+      outline: 2px solid var(--ring);
+      outline-offset: -1px;
+    }
+  }
+  .debut-bar-fill {
+    display: block;
+    width: 100%;
+    height: var(--bar-h, 0%);
+    min-height: 3px;
+    border-radius: 2px 2px 0 0;
+    background-color: color-mix(in oklab, var(--debut-color) 85%, transparent);
+    transition:
+      opacity 120ms ease,
+      background-color 120ms ease;
+  }
+  .debut-bar[data-zero="true"] .debut-bar-fill {
+    min-height: 2px;
+    height: 2px;
+    background-color: color-mix(in oklab, var(--border) 75%, transparent);
+  }
+  .debut-bar[data-dimmed="true"] .debut-bar-fill {
+    opacity: 0.25;
+  }
+  .debut-bar[data-active="true"] {
+    background-color: color-mix(in oklab, var(--debut-color) 18%, transparent);
+    box-shadow: inset 0 -2px 0 var(--primary);
+  }
+  .debut-bar[data-active="true"] .debut-bar-fill {
+    background-color: var(--debut-color);
+    opacity: 1;
+  }
+  .debut-axis {
+    position: relative;
+    height: 0.875rem;
+    margin-top: 0.1875rem;
+    font-family: var(--font-mono);
+    font-size: 0.625rem;
+    line-height: 1;
+    color: color-mix(in oklab, var(--muted-foreground) 80%, transparent);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+  }
+  .debut-tick {
+    position: absolute;
+    top: 0;
+    left: var(--tick-x, 0%);
+    transform: translateX(-50%);
+    white-space: nowrap;
+  }
+  .debut-tick[data-edge="start"] {
+    transform: translateX(0);
+  }
+  .debut-tick[data-edge="end"] {
+    transform: translateX(-100%);
+  }
+  @media (forced-colors: active) {
+    .debut-tag {
+      border-color: ButtonText;
+      color: CanvasText;
+      background-color: Canvas;
+    }
+    .debut-tag-unloc {
+      border-color: transparent;
+    }
+    .debut-row {
+      border-left-color: ButtonText;
+    }
+    .debut-bar-fill {
+      background-color: ButtonText;
+      forced-color-adjust: none;
+    }
+    .debut-bar[data-active="true"] {
+      outline: 2px solid Highlight;
+      outline-offset: -1px;
+    }
+    .debut-bar[data-active="true"] .debut-bar-fill {
+      background-color: Highlight;
+    }
+  }
   .json-ln {
     min-width: calc(var(--ln-digits, 3) * 1ch + 0.25ch);
   }
@@ -937,6 +1387,9 @@
     margin-left: var(--ann-left);
     width: calc(var(--vp-w, 320px) - var(--ann-left) - 0.75rem);
     max-width: calc(var(--vp-w, 320px) - 1rem);
+  }
+  .json-ann-box[data-debut-gutter="true"] {
+    --ann-left: calc(var(--ln-digits, 3) * 1ch + 0.25ch + var(--ann-indent, 0) * 1ch + 3.5rem);
   }
   .json-dlg-hdr {
     padding-top: calc(0.5rem + env(safe-area-inset-top, 0px));
@@ -949,11 +1402,17 @@
     padding-right: env(safe-area-inset-right, 0px);
   }
   @media (min-width: 40rem) {
+    .debut-gutter {
+      min-width: 3.25rem;
+    }
     .json-ann-box {
       --ann-left: calc(var(--ln-digits, 3) * 1ch + 0.25ch + var(--ann-indent, 0) * 1ch + 1.25rem);
       margin-left: var(--ann-left);
       width: auto;
       max-width: min(48rem, calc(var(--vp-w, 640px) - var(--ann-left) - 1rem));
+    }
+    .json-ann-box[data-debut-gutter="true"] {
+      --ann-left: calc(var(--ln-digits, 3) * 1ch + 0.25ch + var(--ann-indent, 0) * 1ch + 5rem);
     }
     .json-ann-box[data-expanded="true"] {
       max-width: min(64rem, calc(var(--vp-w, 640px) - var(--ann-left) - 1rem));

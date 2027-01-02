@@ -232,6 +232,25 @@
     maxSearchOffset: p.max_search_offset,
     maxDocKeysOffset: p.max_doc_keys_offset,
   });
+  const allTextHref = $derived(
+    su.buildTextSearchUrl(
+      {
+        ...s,
+        scope: "latest",
+        as_of_version: null,
+        last_seen_min: null,
+        last_seen_max: null,
+        changelog: null,
+        page: 1,
+      },
+      {
+        changelogMode: false,
+        hasChannelDialogue: su.channelHasDialogue(bundle, s.channel),
+      },
+    ),
+  );
+  const ALL_TEXT_BTN =
+    "ui-btn border-border hover:border-primary/50 hover:bg-accent hover:text-accent-foreground";
   const rowActs = (fn: string, o: { channel: su.Channel; locale: su.Locale }) =>
     [
       [exUrl.buildExcelDiffUrl(fn, o), cm.diff, Ic.FileDiff, true],
@@ -382,11 +401,18 @@
     <div class="flex flex-col gap-3 border-b border-border">
       <div class="ui-between min-h-8.5">
         <h1 class="ui-h1">{cl.heading}</h1>
-        {#if fromVer && ps.to_version}
-          <span data-tone={ps.channel === "BETA" ? "beta" : "sec"} data-size="md" class={verC}>
-            {`${i18n.t.channels[ps.channel]} ${fromVer} → ${ps.to_version}`}
-          </span>
-        {/if}
+        <div class="ui-row-sm">
+          {#if fromVer && ps.to_version}
+            <span data-tone={ps.channel === "BETA" ? "beta" : "sec"} data-size="md" class={verC}>
+              {`${i18n.t.channels[ps.channel]} ${fromVer} → ${ps.to_version}`}
+            </span>
+          {/if}
+          {#if tab === "text"}
+            <UI.AppLink href={allTextHref} prefetch data-variant="subtle" class={ALL_TEXT_BTN}>
+              <Ic.Search class="size-3.5" />{i18n.t.search.searchInAllText}
+            </UI.AppLink>
+          {/if}
+        </div>
       </div>
       <nav {@attach UI.tabBarScroll} aria-label={cm.viewsAria} class="ui-tab-bar border-b-0">
         {#each tabs as [id, label, Icon, href, count] (id)}

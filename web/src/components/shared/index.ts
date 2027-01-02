@@ -36,4 +36,5 @@ export {
   type HistoryTarget,
   type IconComp,
   type SelectOption,
+  type SelectOptionGroup,
 } from "./ui.svelte";

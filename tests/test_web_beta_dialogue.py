@@ -53,7 +53,11 @@ def test_generated_typescript_types_match_web_models(tmp_path: Path) -> None:
         "secondary_speaker_name?: string | null;||export interface RedactedTalksPageResponse||"
         'redacted_page?: RedactedTalksPageResponse | null;||view?: "conversations" | "redacted";||'
         "export interface DialogueChangelogTabCounts||"
-        "dialogue_tab_counts?: DialogueChangelogTabCounts | null;"
+        "dialogue_tab_counts?: DialogueChangelogTabCounts | null;||"
+        "export interface VersionSpanRange {||value_span_ranges: VersionSpanRange[];||"
+        "value_last_seen: string;||value_first_seen_seqs: Record<string, number>;||"
+        'scope: "all" | "latest" | "removed" | "snapshot";||as_of_version: string | null;||'
+        "last_seen_min: string | null;||last_seen_max: string | null;||seq_idx: number;"
     )
     assert all(s in actual for s in snips.split("||"))
 
