@@ -98,10 +98,37 @@ def _run_checked(
         raise RuntimeError(f"{err_prefix} (exit code {p.returncode}){sfx}")
 
 
-def ensure_web_dependencies(web_root: Path, *, capture_output: bool = False) -> bool:
-    if (web_root / "node_modules" / ".modules.yaml").is_file():
+def _project_lockfile_section(raw: str) -> str:
+    norm = raw.replace("\r\n", "\n")
+    if "\n---\n" in norm:
+        return norm.rsplit("\n---\n", 1)[1].lstrip("\n")
+    return norm.removeprefix("---\n").lstrip("\n")
+
+
+def _is_web_dependencies_synced(web_root: Path) -> bool:
+    if not (web_root / "node_modules" / ".modules.yaml").is_file():
         return False
-    cmd, env = [ensure_pnpm_available(), "install"], {**os.environ, "HOMODGCAT_SKIP_TYPEGEN": "1"}
+    lock_file = web_root / "pnpm-lock.yaml"
+    if not lock_file.is_file():
+        return True
+    installed_lock = web_root / "node_modules" / ".pnpm" / "lock.yaml"
+    if not installed_lock.is_file():
+        return False
+    try:
+        expected = _project_lockfile_section(lock_file.read_text(encoding="utf-8"))
+        actual = installed_lock.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\n")
+    except OSError:
+        return False
+    return actual == expected
+
+
+def ensure_web_dependencies(web_root: Path, *, capture_output: bool = False) -> bool:
+    if _is_web_dependencies_synced(web_root):
+        return False
+    lock_exists = (web_root / "pnpm-lock.yaml").is_file()
+    install_args = ["install", "--frozen-lockfile"] if lock_exists else ["install"]
+    cmd = [ensure_pnpm_available(), *install_args]
+    env = {**os.environ, "HOMODGCAT_SKIP_TYPEGEN": "1"}
     msg = f"pnpm install failed in {web_root}"
     _run_checked(cmd, cwd=web_root, env=env, capture=capture_output, err_prefix=msg)
     return True

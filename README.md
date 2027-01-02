@@ -20,6 +20,12 @@ uv run homodgcat build web                                             # build f
 uv run homodgcat serve [BUNDLE] [--pin]                                # serve built UI at http://127.0.0.1:8000 (pass --pin in prod)
 uv run homodgcat dev [BUNDLE]                                          # Vite HMR + scoped Python reload (no build web needed)
 
+# Update an existing checkout
+git pull --ff-only
+uv sync
+uv run homodgcat fetch --overwrite                                     # update dist/bundle if pin changed (no-op if current)
+uv run homodgcat build web                                             # syncs web/node_modules if lockfile changed, then rebuilds web/dist
+
 # Or build a bundle from local upstream repos
 cp sources.example.json sources.json                                   # gitignored; local read-only repo paths
 uv run homodgcat check                                                 # read-only pre-build check (--only sources|schemas|substitutions)

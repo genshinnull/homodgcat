@@ -436,14 +436,27 @@ def test_cli_typegen_and_runner_cleanup(
     wr, ad = wh.make_stub_web_env(tmp_path / "runner_ws")
     (wr / "src").mkdir()
     (wr / "node_modules").mkdir()
-    ic, bc, sh = list[bool](), list[tuple[list[str], bool]](), list[bool]()
+    ic, ia, bc, sh = (
+        list[bool](),
+        list[list[str]](),
+        list[tuple[list[str], bool]](),
+        list[bool](),
+    )
 
     def _fake_run(
         args: list[str], *, capture_output: bool = False, **_: object
     ) -> subprocess.CompletedProcess[str]:
         if args[0] == "/fake/pnpm":
             ic.append(capture_output)
+            ia.append(args)
             (wr / "node_modules/.modules.yaml").write_text("ok: true\n", encoding="utf-8")
+            lf = wr / "pnpm-lock.yaml"
+            if lf.is_file():
+                raw = lf.read_text(encoding="utf-8")
+                body = raw.rsplit("\n---\n", 1)[-1].lstrip("\n")
+                pdir = wr / "node_modules/.pnpm"
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "lock.yaml").write_text(body, encoding="utf-8")
         else:
             bc.append((args, capture_output))
             (wr / ".litestar.json").write_text('{"assetUrl":"/static/"}', encoding="utf-8")
@@ -452,10 +465,21 @@ def test_cli_typegen_and_runner_cleanup(
     monkeypatch.setattr(runner, "ensure_pnpm_available", lambda: "/fake/pnpm")
     monkeypatch.setattr(subprocess, "run", _fake_run)
     assert runner.ensure_web_dependencies(wr, capture_output=True) is True and ic == [True]
+    assert ia[-1] == ["/fake/pnpm", "install"]
+    assert runner.ensure_web_dependencies(wr, capture_output=True) is False
+    lock_v1 = "---\nlockfileVersion: '9.0'\nimporters: {}\n---\nlockfileVersion: '9.0'\nv: 1\n"
+    lock_v2 = "---\nlockfileVersion: '9.0'\nimporters: {}\n---\nlockfileVersion: '9.0'\nv: 2\n"
+    (wr / "pnpm-lock.yaml").write_text(lock_v1, encoding="utf-8")
+    assert runner.ensure_web_dependencies(wr, capture_output=True) is True
+    assert ia[-1] == ["/fake/pnpm", "install", "--frozen-lockfile"]
+    assert runner.ensure_web_dependencies(wr, capture_output=True) is False
+    (wr / "pnpm-lock.yaml").write_text(lock_v2, encoding="utf-8")
+    assert runner.ensure_web_dependencies(wr, capture_output=True) is True
+    assert ia[-1] == ["/fake/pnpm", "install", "--frozen-lockfile"]
     assert runner.ensure_web_dependencies(wr, capture_output=True) is False
     (wr / "node_modules/.modules.yaml").unlink()
     opt = runner.WebBuildOptions(web_root=wr, bundle_output_dir=ad, quiet=True)
-    assert runner.run_web_build(opt).installed_deps is True and ic == [True, True] and bc[-1][1]
+    assert runner.run_web_build(opt).installed_deps is True and len(ic) == 4 and bc[-1][1]
     assert not (wr / ".litestar.json").exists()
     for hf in ("hot", "hot.hmr"):
         (ad / hf).write_text("http://127.0.0.1:9999", encoding="utf-8")
